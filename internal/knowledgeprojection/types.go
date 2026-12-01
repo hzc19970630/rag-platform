@@ -43,6 +43,9 @@ const (
 	StageProcessing = status.Processing
 	StageSucceeded  = status.Succeeded
 	StageFailed     = status.Failed
+	// StageCancelled closes a unit whose run reached a terminal state while the
+	// unit was still PROCESSING; no handler result will ever arrive.
+	StageCancelled = status.Cancelled
 
 	ReviewPending  = status.Pending
 	ReviewApproved = status.ReviewApproved

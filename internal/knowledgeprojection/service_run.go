@@ -741,15 +741,48 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, runID s
 }
 
 // Reconcile is the worker maintenance sweep. It stales pages and graph
-// snapshots whose sources or ACL are no longer current. It never touches
-// Pipeline A.
+// snapshots whose sources or ACL are no longer current, and closes units whose
+// run can never finish them. It never touches Pipeline A.
 func (s *Service) Reconcile(ctx context.Context) (int, error) {
 	wikiCount, err := s.reconcileWiki(ctx)
 	if err != nil {
 		return wikiCount, err
 	}
 	graphCount, err := s.reconcileGraph(ctx)
-	return wikiCount + graphCount, err
+	if err != nil {
+		return wikiCount + graphCount, err
+	}
+	unitCount, err := s.reconcileUnits(ctx)
+	return wikiCount + graphCount + unitCount, err
+}
+
+// terminalRunStatuses can never finish another unit. Wiki runs carry no units
+// today; they are listed so a future unit-bearing run type cannot regress.
+var terminalRunStatuses = []string{
+	ProjectionReady, ProjectionFailed, RelationReady, RelationFailed,
+	ProjectionCancelled, ProjectionSuperseded,
+}
+
+// reconcileUnits closes units of terminal runs that are still PROCESSING. A
+// cancelled or superseded run leaves its in-flight rows behind otherwise, and
+// a stale PROCESSING row makes operator views claim work is still running.
+func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
+	now := time.Now()
+	terminal := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: terminal runs across tenants").
+		Model(&models.ProjectionRun{}).Select("id").Where("status IN ?", terminalRunStatuses)
+	result := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: close units of terminal runs across tenants").
+		Model(&models.ProjectionUnit{}).
+		Where("status = ?", StageProcessing).
+		Where("projection_run_id IN (?)", terminal).
+		Updates(map[string]any{
+			"status": StageCancelled, "error_code": "run_terminal",
+			"error_message": "projection run reached a terminal state before this unit finished",
+			"completed_at":  &now, "updated_at": now,
+		})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return int(result.RowsAffected), nil
 }
 
 func (s *Service) reconcileWiki(ctx context.Context) (int, error) {

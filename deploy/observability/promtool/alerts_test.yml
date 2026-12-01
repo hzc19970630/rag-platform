@@ -57,6 +57,42 @@ tests:
 
   - interval: 1m
     input_series:
+      - series: 'queue_depth{queue="ingestion",state="pending"}'
+        values: '1x13'
+      - series: 'queue_depth{queue="ingestion",state="active"}'
+        values: '0x13'
+      - series: 'queue_depth{queue="projection",state="pending"}'
+        values: '0x13'
+      - series: 'queue_depth{queue="projection",state="active"}'
+        values: '0x13'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RagQueueStalled
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: rag-worker
+              queue: ingestion
+            exp_annotations:
+              summary: "Queue ingestion has pending tasks with no active worker"
+              description: "A task has waited 10 minutes while every queue reports zero active tasks. The worker is down, disconnected or Redis is unavailable; check the container state and Redis health. Waits behind a busy pool raise no alert."
+
+  - interval: 1m
+    input_series:
+      - series: 'queue_depth{queue="ingestion",state="pending"}'
+        values: '1x13'
+      - series: 'queue_depth{queue="ingestion",state="active"}'
+        values: '0x13'
+      - series: 'queue_depth{queue="projection",state="active"}'
+        values: '4x13'
+    alert_rule_test:
+      # A pending task behind an active pool is queueing, not a stall.
+      - eval_time: 10m
+        alertname: RagQueueStalled
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
       - series: 'http_requests_total{job="rag-api",status="500",method="GET",path="/search"}'
         values: '0+3x12'
       - series: 'http_requests_total{job="rag-api",status="200",method="GET",path="/search"}'

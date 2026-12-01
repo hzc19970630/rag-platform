@@ -597,3 +597,67 @@ func TestMergeUnitsCombinesSucceededPayloads(t *testing.T) {
 		t.Fatalf("unexpected merged package: %+v", merged)
 	}
 }
+
+func TestReconcileClosesUnitsOfTerminalRuns(t *testing.T) {
+	db := openRelationUnitTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	runs := []models.ProjectionRun{
+		{
+			ID: "prj-live", TenantID: "t1", KnowledgeBaseID: "kb1", EvidencePackageID: "pkg-1",
+			ProjectionType: ProjectionTypeRelation, Status: RelationExtracting, ACLVersion: 1,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "prj-cancelled", TenantID: "t1", KnowledgeBaseID: "kb1", EvidencePackageID: "pkg-1",
+			ProjectionType: ProjectionTypeRelation, Status: ProjectionCancelled, ACLVersion: 1,
+			CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	if err := db.Create(&runs).Error; err != nil {
+		t.Fatalf("create runs: %v", err)
+	}
+	units := []models.ProjectionUnit{
+		{
+			ID: "unit-live", ProjectionRunID: "prj-live", PackageID: "pkg-1", BatchIndex: 0,
+			ChunkIDs: "[]", Status: StageProcessing, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "unit-stuck", ProjectionRunID: "prj-cancelled", PackageID: "pkg-1", BatchIndex: 0,
+			ChunkIDs: "[]", Status: StageProcessing, CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "unit-done", ProjectionRunID: "prj-cancelled", PackageID: "pkg-1", BatchIndex: 1,
+			ChunkIDs: "[]", Status: StageSucceeded, CompletedAt: &now, CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	if err := db.Create(&units).Error; err != nil {
+		t.Fatalf("create units: %v", err)
+	}
+	service := &Service{db: db}
+	closed, err := service.reconcileUnits(ctx)
+	if err != nil {
+		t.Fatalf("reconcile units: %v", err)
+	}
+	if closed != 1 {
+		t.Fatalf("closed units = %d, want 1", closed)
+	}
+	load := func(id string) models.ProjectionUnit {
+		t.Helper()
+		var unit models.ProjectionUnit
+		if err := db.First(&unit, "id = ?", id).Error; err != nil {
+			t.Fatalf("load unit %s: %v", id, err)
+		}
+		return unit
+	}
+	if live := load("unit-live"); live.Status != StageProcessing {
+		t.Fatalf("active run unit status = %s, want %s", live.Status, StageProcessing)
+	}
+	stuck := load("unit-stuck")
+	if stuck.Status != StageCancelled || stuck.CompletedAt == nil || stuck.ErrorCode != "run_terminal" {
+		t.Fatalf("stuck unit = %+v, want cancelled with run_terminal", stuck)
+	}
+	if done := load("unit-done"); done.Status != StageSucceeded {
+		t.Fatalf("finished unit status = %s, want %s", done.Status, StageSucceeded)
+	}
+}

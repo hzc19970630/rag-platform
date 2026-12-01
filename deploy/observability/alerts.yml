@@ -59,6 +59,18 @@ groups:
         annotations:
           summary: "Queue {{ $labels.queue }} has more than 100 pending tasks"
           description: "Pending depth has stayed above 100 for 10 minutes. Check worker health and pool weights."
+      - alert: RagQueueStalled
+        # Pending work while no pool is active means the worker itself is not
+        # consuming: a crash, a stopped container or a Redis outage. A single
+        # stuck task is invisible to RagQueueBacklog (threshold 100).
+        expr: (max by (queue) (queue_depth{state="pending"}) > 0) and on() (max(queue_depth{state="active"}) == 0)
+        for: 10m
+        labels:
+          severity: page
+          service: rag-worker
+        annotations:
+          summary: "Queue {{ $labels.queue }} has pending tasks with no active worker"
+          description: "A task has waited 10 minutes while every queue reports zero active tasks. The worker is down, disconnected or Redis is unavailable; check the container state and Redis health. Waits behind a busy pool raise no alert."
       - alert: RagQueueRetries
         expr: max by (queue) (queue_depth{state="retry"}) > 0
         for: 15m

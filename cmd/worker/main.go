@@ -392,7 +392,7 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 	if reconciled, err := application.Projection.Reconcile(ctx); err != nil {
 		logger.Error("projection_reconcile_failed", "error", err)
 	} else if reconciled > 0 {
-		logger.Info("projection_reconciled", "rows_staled", reconciled)
+		logger.Info("projection_reconciled", "rows", reconciled)
 	}
 	if purged, err := application.Projection.PurgeGenerationCache(ctx, 500); err != nil {
 		logger.Error("projection_cache_purge_failed", "error", err)

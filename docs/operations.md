@@ -165,6 +165,15 @@ RTO_TARGET_SECONDS=3600 RPO_TARGET_SECONDS=900 ./scripts/m13_pitr_drill.sh \
 - 发布是 at-least-once：进程在发布后、标记前崩溃会重投，由 Asynq `TaskID` 与 `task_inbox` 去重。
 - 超过 `OUTBOX_MAX_ATTEMPTS` 的事件不再计入 `outboxBacklog`，其对应任务由错误处理或 reconciliation 记录为死信。
 
+### 队列停滞（pending 但无消费者）
+
+- 现象：`queue_depth{state="pending"} > 0` 且**所有队列** `active == 0` 持续 10 分钟，对应告警 `RagQueueStalled`。单个任务卡住不会触发 `RagQueueBacklog`（阈值 100），2026-11-22 本地事故即属此类。
+- 区分位置：`outbox_events.published_at` 与阶段行 `created_at` 相差很小、但 `stage_runs.started_at` 晚很多，说明任务已投递而无人消费（worker/Redis 侧）；`published_at` 很晚则问题在 Outbox Publisher。`stage_runs.started_at - created_at` 是等待消费的可核对区间。
+- 排查：`docker compose ps worker` 看容器是否在运行/反复重启；`docker logs` 查 `worker_stopped`/`worker_bootstrap_ready`；`redis-cli ping` 与 `INFO` 看 Redis 可用性。
+- 处置：`docker compose restart worker` 会立即重新拉取 pending；恢复后确认告警解除、`retry`/`archived` 为 0。
+- 长驻服务（postgres、redis、minio、docreader、tablehouse、api、worker、web 与 oidc profile 的 keycloak）均声明 `restart: unless-stopped`：进程崩溃或 Docker 守护进程重启后自动拉起；`migrate`/`seed` 是 `run --rm` 一次性任务，不参与重启。`restart` 不覆盖 `docker compose stop` 与 `make dev-down`。
+- 非停滞的合法排队：各池共享 `WORKER_CONCURRENCY`（默认 4），单个关系投影单元最长 `PROJECTION_UNIT_TIMEOUT_SECONDS`（默认 600s）；projection 占满全部槽位时 ingestion 的 pending 可等待数分钟，此时其他队列 `active > 0`，`RagQueueStalled` 不触发。
+
 ## 5. 重复投递、Inbox 与死信
 
 - 每个阶段任务的 `TaskID` 等于 `idempotency_key`（`<pipeline_run_id>:<stage>`），Asynq 会拒绝重复入队；Worker 的 `task_inbox` 以同一键做二次幂等，`SUCCEEDED` 的任务直接跳过。
@@ -310,7 +319,7 @@ Worker 每分钟（`RECONCILE_INTERVAL_SECONDS`）把部署级积压写为 gauge
 
 | 指标 | 含义 | 告警阈值（`deploy/observability/alerts.yml`） |
 | --- | --- | --- |
-| `queue_depth{queue,state}` | Asynq 各队列 pending/active/retry/archived | pending > 100 持续 10 分钟；retry > 0 持续 15 分钟 |
+| `queue_depth{queue,state}` | Asynq 各队列 pending/active/retry/archived | pending > 100 持续 10 分钟；retry > 0 持续 15 分钟；pending > 0 且全部队列 active == 0 持续 10 分钟（`RagQueueStalled`） |
 | `outbox_backlog` | 未发布且未达 `OUTBOX_MAX_ATTEMPTS` 的事件数 | > 100 持续 10 分钟 |
 | `inbox_expired_leases` | `PROCESSING` 且租约已过期的 inbox 行数 | > 0 持续 5 分钟 |
 | `projection_pending_runs` | 非终态 projection run 数 | 用于排查，不单独告警 |
@@ -329,7 +338,7 @@ API 进程还会写入两类容量 gauge，用来把 M13 D6/D7/D9 的触发条�
 
 `deploy/observability/` 提供可直接部署的 Prometheus、Alertmanager、Grafana 配置：
 
-- `prometheus.yml`：抓取 `api:9090` 与 `worker:9091`；`alerts.yml`：可用性、5xx、P95、解析失败、队列积压、outbox、inbox 过期租约、投影滞后、模型错误与检索质量回归共 11 条规则，另有 4 条容量触发规则（SSE tail 并发、图快照规模、连接池占用、连接池等待），合计 15 条；`alertmanager.yml`：`severity=page` 走值班 webhook、`severity=ticket` 走工单 webhook（URL 由部署方替换）。
+- `prometheus.yml`：抓取 `api:9090` 与 `worker:9091`；`alerts.yml`：可用性、5xx、P95、解析失败、队列积压、队列停滞、outbox、inbox 过期租约、投影滞后、模型错误与检索质量回归共 12 条规则，另有 4 条容量触发规则（SSE tail 并发、图快照规模、连接池占用、连接池等待），合计 16 条；`alertmanager.yml`：`severity=page` 走值班 webhook、`severity=ticket` 走工单 webhook（URL 由部署方替换）。
 - `grafana/`：数据源、dashboard provider 与 `RAG Platform Overview` 面板（5xx、P95、队列、outbox、inbox、投影滞后、解析失败、模型错误）。
 - 本地或 POC 可叠加 `deploy/docker-compose/observability.compose.yml`：为 api/worker 打开 metrics 监听器，并启动 Prometheus `:9092`、Alertmanager `:9093`、Grafana `:3000`。该 overlay 不是生产清单；生产必须把 `METRICS_ADDR` 绑定到回环/私网地址，并替换 Grafana 默认密码与 webhook。
 - `make observability-check`（CI `observability` job）校验 Prometheus 配置、规则、告警单元测试、Compose overlay 与面板 JSON，不需要运行栈。
