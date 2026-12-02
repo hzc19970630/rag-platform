@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,14 +23,15 @@ import (
 // RemoteChatter calls an OpenAI-compatible /chat/completions endpoint, which
 // covers hosted providers and self-hosted gateways without provider SDKs.
 type RemoteChatter struct {
-	baseURL       string
-	apiKey        string
-	model         string
-	maxTokens     int
-	healthURL     string
-	supportsTools bool
-	client        *http.Client
-	guard         *resilience.Guard
+	baseURL        string
+	apiKey         string
+	model          string
+	maxTokens      int
+	healthURL      string
+	supportsTools  bool
+	supportsVision bool
+	client         *http.Client
+	guard          *resilience.Guard
 }
 
 type RemoteChatterOptions struct {
@@ -46,6 +48,9 @@ type RemoteChatterOptions struct {
 	// SupportsTools declares the model can accept function schemas. Nil means
 	// true for OpenAI-compatible endpoints; a model entry may opt out.
 	SupportsTools *bool
+	// SupportsVision declares the model accepts image parts. Nil means false:
+	// OCR must never assume an endpoint renders images.
+	SupportsVision *bool
 }
 
 func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
@@ -74,15 +79,20 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 	if opts.SupportsTools != nil {
 		supportsTools = *opts.SupportsTools
 	}
+	supportsVision := false
+	if opts.SupportsVision != nil {
+		supportsVision = *opts.SupportsVision
+	}
 	return &RemoteChatter{
-		baseURL:       baseURL,
-		apiKey:        opts.APIKey,
-		model:         opts.Model,
-		maxTokens:     opts.MaxTokens,
-		healthURL:     healthURL,
-		supportsTools: supportsTools,
-		client:        &http.Client{Timeout: opts.Timeout},
-		guard:         guard,
+		baseURL:        baseURL,
+		apiKey:         opts.APIKey,
+		model:          opts.Model,
+		maxTokens:      opts.MaxTokens,
+		healthURL:      healthURL,
+		supportsTools:  supportsTools,
+		supportsVision: supportsVision,
+		client:         &http.Client{Timeout: opts.Timeout},
+		guard:          guard,
 	}, nil
 }
 
@@ -93,6 +103,12 @@ func (c *RemoteChatter) SupportsTools() bool { return c.supportsTools }
 
 // SupportsToolCalls implements the per-model resolver for routing adapters.
 func (c *RemoteChatter) SupportsToolCalls(context.Context, string) bool { return c.supportsTools }
+
+// SupportsVision reports whether this model accepts image parts.
+func (c *RemoteChatter) SupportsVision() bool { return c.supportsVision }
+
+// SupportsVisionModel implements the per-model resolver for routing adapters.
+func (c *RemoteChatter) SupportsVisionModel(context.Context, string) bool { return c.supportsVision }
 
 // Probe reports provider reachability for the model catalog. The catalog caches
 // the result, so this runs at most once per health TTL.
@@ -131,13 +147,33 @@ type chatMessage struct {
 	FunctionCall *chatToolCallFunction `json:"function_call,omitempty"`
 }
 
+// chatRequestMessage is the outbound shape: Content is a plain string, or a
+// list of content parts when images are attached.
+type chatRequestMessage struct {
+	Role       string         `json:"role"`
+	Content    any            `json:"content,omitempty"`
+	ToolCalls  []chatToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+	Name       string         `json:"name,omitempty"`
+}
+
+type chatContentPart struct {
+	Type     string        `json:"type"`
+	Text     string        `json:"text,omitempty"`
+	ImageURL *chatImageURL `json:"image_url,omitempty"`
+}
+
+type chatImageURL struct {
+	URL string `json:"url"`
+}
+
 type chatRequest struct {
-	Model       string        `json:"model"`
-	Messages    []chatMessage `json:"messages"`
-	Tools       []chatTool    `json:"tools,omitempty"`
-	ToolChoice  string        `json:"tool_choice,omitempty"`
-	MaxTokens   int           `json:"max_tokens,omitempty"`
-	Temperature float64       `json:"temperature"`
+	Model       string               `json:"model"`
+	Messages    []chatRequestMessage `json:"messages"`
+	Tools       []chatTool           `json:"tools,omitempty"`
+	ToolChoice  string               `json:"tool_choice,omitempty"`
+	MaxTokens   int                  `json:"max_tokens,omitempty"`
+	Temperature float64              `json:"temperature"`
 }
 
 type chatResponse struct {
@@ -179,12 +215,36 @@ func (c *RemoteChatter) Complete(ctx context.Context, request model.ChatRequest)
 	if len(request.Tools) > 0 && !c.supportsTools {
 		return model.ChatResponse{}, fmt.Errorf("%w: model %s", model.ErrToolsUnsupported, modelName)
 	}
-	messages := make([]chatMessage, 0, len(request.History)+2)
-	messages = append(messages, chatMessage{Role: "system", Content: request.SystemInstruction})
-	for _, turn := range request.History {
-		messages = append(messages, turnMessage(turn))
+	if len(request.Images) > 0 && !c.supportsVision {
+		return model.ChatResponse{}, fmt.Errorf("%w: model %s", model.ErrVisionUnsupported, modelName)
 	}
-	messages = append(messages, chatMessage{Role: "user", Content: model.ApplyContextTemplate(request.ContextTemplate, request.Query, request.Evidence)})
+	messages := make([]chatRequestMessage, 0, len(request.History)+2)
+	system := chatRequestMessage{Role: "system"}
+	if strings.TrimSpace(request.SystemInstruction) != "" {
+		system.Content = request.SystemInstruction
+	}
+	messages = append(messages, system)
+	for _, turn := range request.History {
+		messages = append(messages, turnRequestMessage(turn))
+	}
+	userText := model.ApplyContextTemplate(request.ContextTemplate, request.Query, request.Evidence)
+	user := chatRequestMessage{Role: "user"}
+	if len(request.Images) > 0 {
+		parts := make([]chatContentPart, 0, len(request.Images)+1)
+		if strings.TrimSpace(userText) != "" {
+			parts = append(parts, chatContentPart{Type: "text", Text: userText})
+		}
+		for _, image := range request.Images {
+			parts = append(parts, chatContentPart{
+				Type:     "image_url",
+				ImageURL: &chatImageURL{URL: "data:" + image.MimeType + ";base64," + base64.StdEncoding.EncodeToString(image.Content)},
+			})
+		}
+		user.Content = parts
+	} else {
+		user.Content = userText
+	}
+	messages = append(messages, user)
 	tools := make([]chatTool, 0, len(request.Tools))
 	for _, spec := range request.Tools {
 		tools = append(tools, chatTool{
@@ -281,8 +341,11 @@ func (c *RemoteChatter) Complete(ctx context.Context, request model.ChatRequest)
 	return response, nil
 }
 
-func turnMessage(turn model.Turn) chatMessage {
-	message := chatMessage{Role: turn.Role, Content: turn.Content}
+func turnRequestMessage(turn model.Turn) chatRequestMessage {
+	message := chatRequestMessage{Role: turn.Role}
+	if strings.TrimSpace(turn.Content) != "" {
+		message.Content = turn.Content
+	}
 	if turn.Role == "tool" {
 		message.ToolCallID = turn.ToolCallID
 		message.Name = turn.Name

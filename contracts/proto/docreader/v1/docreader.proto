@@ -28,6 +28,9 @@ message ParseDocumentChunk {
   string filename = 3;
   string mime_type = 4;
   bytes content = 5;
+  // want_ocr asks the reader to render pages without a text layer. The caller
+  // must consume ParseDocumentEvent.ocr_pages or the rendering is wasted.
+  bool want_ocr = 6;
 }
 
 message ParseDocumentResponse {
@@ -59,6 +62,8 @@ message ParseDocumentResponse {
   int32 skipped_images = 18;
   int32 skipped_charts = 19;
   int32 skipped_notes = 20;
+  // Pages the reader refused to render for OCR, with the reason per page.
+  repeated OcrPageSkip skipped_ocr_pages = 21;
 }
 
 message SheetMeta {
@@ -118,8 +123,30 @@ message TableRowBatch {
   string content_hash = 9;
 }
 
+// OcrPage carries one rendered page whose text layer is empty. The worker
+// transcribes it with the configured vision model; the bytes never enter the
+// block stream, so page budgets and coverage stay explicit.
+message OcrPage {
+  int32 page_number = 1;
+  string mime_type = 2;
+  bytes content = 3;
+  int32 width = 4;
+  int32 height = 5;
+  // scanned_pdf = the page had no text layer; image_document = uploaded image.
+  string reason = 6;
+}
+
+// OcrPageSkip records a page the reader could not hand to the worker, so the
+// coverage manifest can name the reason instead of silently dropping it.
+message OcrPageSkip {
+  int32 page_number = 1;
+  // ocr_budget_exhausted | render_failed | page_too_large
+  string reason = 2;
+}
+
 message ParseDocumentEvent {
   repeated DocumentBlock blocks = 1;
   ParseDocumentResponse summary = 2;
   repeated TableRowBatch table_rows = 3;
+  repeated OcrPage ocr_pages = 4;
 }

@@ -555,7 +555,7 @@ func TestPurgeUploadSessionsOnlyRemovesOldTerminalSessions(t *testing.T) {
 func TestCreateUploadSessionRejectsOversizeAndUnsupportedFormat(t *testing.T) {
 	service, _, _, principal := newUploadFixture(t, UploadSupport{PartSize: 4})
 	_, err := service.CreateUploadSession(context.Background(), principal, CreateUploadInput{
-		KnowledgeBaseID: "kb-a", Filename: "a.png", SizeBytes: 4,
+		KnowledgeBaseID: "kb-a", Filename: "a.gif", SizeBytes: 4,
 	})
 	if err == nil || !strings.Contains(err.Error(), "unsupported mime type") {
 		t.Fatalf("unsupported format error = %v", err)

@@ -56,6 +56,18 @@ type PipelineWorker struct {
 	leaseTTL           time.Duration
 	formats            formats.Registry
 	materializer       TableMaterializer
+	// ocr transcribes rendered pages; nil disables OCR (pages are skipped with
+	// an explicit reason). ocrBudget bounds all transcription of one document.
+	ocr       OCRTranscriber
+	ocrBudget time.Duration
+}
+
+// SetOCR wires vision-model transcription for pages without a text layer. A
+// nil transcriber disables OCR; the reader then reports skipped pages instead
+// of rendering them.
+func (w *PipelineWorker) SetOCR(transcriber OCRTranscriber, documentBudget time.Duration) {
+	w.ocr = transcriber
+	w.ocrBudget = documentBudget
 }
 
 // ChunkingResolver resolves the chunking policy for one tenant. The worker
@@ -304,11 +316,55 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 	materialized := map[string]TableMaterializeResult{}
 	blockStreaming, blockStreamOK := w.reader.(BlockStreamingDocumentReader)
 	rowStreaming, rowStreamOK := w.reader.(RowStreamingDocumentReader)
+	ocrStreaming, ocrStreamOK := w.reader.(OCRStreamingDocumentReader)
 	target := TableMaterializeTarget{
 		TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID,
 		DocumentID: version.DocumentID, VersionID: version.ID,
 	}
-	if w.materializer != nil && rowStreamOK && w.streamChunkBytes > 0 {
+	ocrEntries := map[int]OCRTranscript{}
+	if w.ocr != nil && ocrStreamOK && w.streamChunkBytes > 0 {
+		if w.materializer != nil && rowStreamOK {
+			if err := w.materializer.ClearVersion(parseCtx, target); err != nil {
+				return fmt.Errorf("tablehouse clear: %w", err)
+			}
+		}
+		body, openErr := w.objects.Open(parseCtx, version.SourceObjectKey)
+		if openErr != nil {
+			return openErr
+		}
+		defer body.Close()
+		ocrCtx := parseCtx
+		if w.ocrBudget > 0 {
+			var cancel context.CancelFunc
+			ocrCtx, cancel = context.WithTimeout(parseCtx, w.ocrBudget)
+			defer cancel()
+		}
+		onRows := func(TableRowBatch) error { return nil }
+		if w.materializer != nil && rowStreamOK {
+			onRows = w.rowForwarder(parseCtx, target, materialized)
+		}
+		ocrBlocks := make([]DocumentBlock, 0, 8)
+		onOCR := func(page OCRPage) error {
+			entry := w.ocr.Transcribe(ocrCtx, version.TenantID, version.ContentHash, page)
+			if entry.SkipReason == OCRSkipTimeout && ocrCtx.Err() != nil {
+				entry.SkipReason = OCRSkipBudgetExhausted
+			}
+			ocrEntries[page.PageNumber] = entry
+			text := strings.TrimSpace(entry.Text)
+			if entry.SkipReason != "" || text == "" {
+				return nil
+			}
+			ocrBlocks = append(ocrBlocks, DocumentBlock{
+				BlockID: fmt.Sprintf("ocr-page-%d", page.PageNumber), Kind: "paragraph", Text: text,
+				PageNumber: page.PageNumber, SourcePath: fmt.Sprintf("ocr:page:%d", page.PageNumber),
+			})
+			return nil
+		}
+		result, err = ocrStreaming.ParseBlocksStreamOCR(parseCtx, source, body, version.SizeBytes, w.streamChunkBytes, onRows, onOCR)
+		if err == nil {
+			result.Blocks = mergeOCRBlocks(result.Blocks, ocrBlocks)
+		}
+	} else if w.materializer != nil && rowStreamOK && w.streamChunkBytes > 0 {
 		if err := w.materializer.ClearVersion(parseCtx, target); err != nil {
 			return fmt.Errorf("tablehouse clear: %w", err)
 		}
@@ -345,12 +401,18 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		"indexed_rows", result.IndexedRows, "total_sheets", result.TotalSheets, "indexed_sheets", result.IndexedSheets,
 		"skipped_images", result.SkippedImages, "skipped_charts", result.SkippedCharts, "skipped_notes", result.SkippedNotes)
 	if result.ErrorCode != "" {
+		if result.ErrorCode == "unsupported_scanned_pdf" && w.ocr == nil {
+			return apperror.Terminalf("ocr_unavailable", "document has no text layer and OCR_VISION_MODEL is not configured")
+		}
 		if terminalParserCode(result.ErrorCode) {
 			return apperror.Terminalf(result.ErrorCode, "%s", result.ErrorMessage)
 		}
 		return fmt.Errorf("%s: %s", result.ErrorCode, result.ErrorMessage)
 	}
 	if len(result.Blocks) == 0 {
+		if w.ocr == nil && len(result.SkippedOCRPages) > 0 {
+			return apperror.Terminalf("ocr_unavailable", "scanned pages need OCR_VISION_MODEL; no page was transcribed")
+		}
 		return apperror.Terminalf("empty_document", "parser returned no text blocks")
 	}
 	normalized := NormalizedDocument{SchemaVersion: SchemaNormalizedDocument, Envelope: Envelope{SchemaVersion: SchemaNormalizedDocument, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID, DocumentID: version.DocumentID, DocumentVersionID: version.ID, PipelineRunID: task.PipelineRunID, StageRunID: task.StageRunID, TraceID: task.TraceID, RequestID: task.RequestID, ActorID: task.ActorID, IdempotencyKey: task.IdempotencyKey, ContentHash: version.ContentHash, CreatedAt: time.Now().UTC()}, Title: result.Title, Language: result.Language, ParserVersion: result.ParserVersion, Blocks: result.Blocks, Truncated: result.Truncated, TotalRows: result.TotalRows, IndexedRows: result.IndexedRows, TotalSheets: result.TotalSheets, IndexedSheets: result.IndexedSheets, Sheets: result.Sheets, StorageMode: result.StorageMode, SkippedImages: result.SkippedImages, SkippedCharts: result.SkippedCharts, SkippedNotes: result.SkippedNotes}
@@ -365,9 +427,17 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 	if err := w.objects.Put(ctx, key, data, "application/json"); err != nil {
 		return fmt.Errorf("store normalized document: %w", err)
 	}
+	coverageJSON := "[]"
+	if coverage := buildPageCoverage(result, ocrEntries, w.ocr == nil); len(coverage) > 0 {
+		encoded, marshalErr := json.Marshal(coverage)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal page coverage: %w", marshalErr)
+		}
+		coverageJSON = string(encoded)
+	}
 	updated := w.db.WithContext(ctx).Model(&models.DocumentVersion{}).
 		Where("id = ? AND status <> ?", version.ID, StatusCancelled).
-		Updates(statusFields(StatusParsed, map[string]any{"normalized_key": key, "updated_at": time.Now()}))
+		Updates(statusFields(StatusParsed, map[string]any{"normalized_key": key, "page_coverage": coverageJSON, "updated_at": time.Now()}))
 	if updated.Error != nil {
 		return updated.Error
 	}

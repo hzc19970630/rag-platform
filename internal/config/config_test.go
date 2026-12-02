@@ -53,7 +53,7 @@ func TestLoadFromAppliesDefaults(t *testing.T) {
 	if cfg.EmbeddingChunkWarningThreshold != 5000 || cfg.EmbeddingMaxChunksPerDocument != 0 {
 		t.Fatalf("embedding budgets default: %d/%d", cfg.EmbeddingChunkWarningThreshold, cfg.EmbeddingMaxChunksPerDocument)
 	}
-	wantFormats := map[string]bool{"pdf-text": true, "docx": true, "xlsx": true, "csv": true, "pptx": true, "markdown": true, "txt": true, "html": true}
+	wantFormats := map[string]bool{"pdf-text": true, "docx": true, "xlsx": true, "csv": true, "pptx": true, "markdown": true, "txt": true, "html": true, "image-png": true, "image-jpeg": true}
 	if len(cfg.SupportedFormats) != len(wantFormats) {
 		t.Fatalf("SupportedFormats default: %v", cfg.SupportedFormats)
 	}

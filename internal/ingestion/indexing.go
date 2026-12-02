@@ -61,6 +61,11 @@ type IndexEstimate struct {
 	MaterializeRows          int64           `json:"materializeRows"`
 	MaterializeBytes         int64           `json:"materializeBytes"`
 	Sheets                   []SheetCoverage `json:"sheets"`
+	// B7a page coverage: text/chart/ocr/media_skipped per page.
+	OCRPages     int                 `json:"ocrPages"`
+	SkippedPages int                 `json:"skippedPages"`
+	ChartPages   int                 `json:"chartPages"`
+	PageCoverage []PageCoverageEntry `json:"pageCoverage"`
 }
 
 // IndexEstimate describes what a deep index would cost for the current version.
@@ -83,6 +88,17 @@ func (s *Service) IndexEstimate(ctx context.Context, principal authz.Principal, 
 	}
 	if estimate.ParseStatus == "" {
 		estimate.ParseStatus = ParseStatusParsed
+	}
+	estimate.PageCoverage = parsePageCoverage(version.PageCoverage)
+	for _, entry := range estimate.PageCoverage {
+		switch entry.Source {
+		case CoverageSourceOCR:
+			estimate.OCRPages++
+		case CoverageSourceChart:
+			estimate.ChartPages++
+		case CoverageSourceMediaSkipped:
+			estimate.SkippedPages++
+		}
 	}
 	var assets []models.TableAsset
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.TableAsset{}).

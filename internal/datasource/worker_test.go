@@ -47,12 +47,12 @@ func TestUnchangedByMetadataUsesVersionAndChecksum(t *testing.T) {
 }
 
 func TestSupportedFilename(t *testing.T) {
-	for _, name := range []string{"a.pdf", "A.DOCX", "notes.md", "readme.txt", "report.xlsx", "deck.pptx", "page.html", "page.htm", "Page.HTM", "PAGE.XLSX"} {
+	for _, name := range []string{"a.pdf", "A.DOCX", "notes.md", "readme.txt", "report.xlsx", "deck.pptx", "page.html", "page.htm", "Page.HTM", "PAGE.XLSX", "scan.png", "SCAN.JPG", "photo.jpeg"} {
 		if !formats.Default().ExtensionSupported(name) {
 			t.Fatalf("expected %q to be supported", name)
 		}
 	}
-	for _, name := range []string{"", "image.png", "archive.zip", "noext", "legacy.xls", "legacy.ppt"} {
+	for _, name := range []string{"", "image.gif", "archive.zip", "noext", "legacy.xls", "legacy.ppt"} {
 		if formats.Default().ExtensionSupported(name) {
 			t.Fatalf("expected %q to be rejected", name)
 		}

@@ -2390,6 +2390,7 @@ export interface components {
             document: components["schemas"]["Document"];
         };
         DocumentIndexEstimate: {
+            chartPages?: number;
             coverageKnown?: boolean;
             /** Format: int64 */
             currentVectorTokens?: number;
@@ -2409,6 +2410,8 @@ export interface components {
             materializeReadySheets?: number;
             /** Format: int64 */
             materializeRows?: number;
+            ocrPages?: number;
+            pageCoverage?: components["schemas"]["PageCoverageEntry"][];
             parseStatus?: string;
             parseTruncated?: boolean;
             /** Format: int64 */
@@ -2418,6 +2421,7 @@ export interface components {
             skippedCharts?: number;
             skippedImages?: number;
             skippedNotes?: number;
+            skippedPages?: number;
             storageMode?: string;
             /** Format: int64 */
             tableCount?: number;
@@ -2499,6 +2503,7 @@ export interface components {
             /** Format: int64 */
             keywordRows?: number;
             knowledgeBaseId?: string;
+            pageCoverage?: string;
             parseStatus?: string;
             parseTruncated?: boolean;
             /** Format: int64 */
@@ -2947,6 +2952,7 @@ export interface components {
             providerId?: string;
             source?: string;
             supportsTools?: boolean;
+            supportsVision?: boolean;
             version?: string;
         };
         ModelCatalogEntryRequest: {
@@ -2956,6 +2962,7 @@ export interface components {
             enabled?: boolean;
             model: string;
             supports_tools?: boolean;
+            supports_vision?: boolean;
             version?: string;
         };
         ModelProvider: {
@@ -3021,6 +3028,12 @@ export interface components {
             stale?: number;
             /** Format: int64 */
             total?: number;
+        };
+        PageCoverageEntry: {
+            model?: string;
+            page?: number;
+            reason?: string;
+            source?: string;
         };
         PermissionMember: {
             role?: string;

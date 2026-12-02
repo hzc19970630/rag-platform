@@ -20,6 +20,18 @@ from xml.etree import ElementTree
 import grpc
 from pypdf import PdfReader
 
+try:
+    # OCR rendering is optional at import time so host-side fixture tests run
+    # without native wheels; the docreader image installs both packages.
+    import pypdfium2  # type: ignore
+    from PIL import Image  # type: ignore
+
+    RENDER_AVAILABLE = True
+except Exception:  # noqa: BLE001 - degrade to text-only parsing
+    pypdfium2 = None
+    Image = None
+    RENDER_AVAILABLE = False
+
 sys.path.insert(0, "/app/generated")
 import docreader_pb2  # type: ignore
 import docreader_pb2_grpc  # type: ignore
@@ -31,7 +43,7 @@ def _env_int(name, default):
         return default
 
 
-PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b40-v1")
+PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b7a-v1")
 SCHEMA_VERSION = "NormalizedDocumentV1"
 
 WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -103,6 +115,16 @@ SPOOL_CONCURRENCY = _env_int("DOCREADER_SPOOL_CONCURRENCY", 2)
 SPOOL_SEMAPHORE = threading.BoundedSemaphore(SPOOL_CONCURRENCY)
 SPOOL_WAIT_SECONDS = _env_int("DOCREADER_SPOOL_WAIT_SECONDS", 60)
 DOCREADER_BLOCK_BATCH = _env_int("DOCREADER_BLOCK_BATCH", 200)
+# B7a: pages without a text layer are rendered to JPEG for the worker's vision
+# model. Budgets are enforced per document so a 200-page scan cannot pin the
+# parser; the unrendered pages are reported with a reason, never dropped.
+OCR_MAX_PAGES = _env_int("OCR_MAX_PAGES", 10)
+OCR_RENDER_DPI = _env_int("OCR_RENDER_DPI", 170)
+OCR_PAGE_MAX_BYTES = _env_int("OCR_PAGE_MAX_BYTES", 1536 * 1024)
+OCR_RENDER_MAX_EDGE = _env_int("OCR_RENDER_MAX_EDGE", 1600)
+OCR_JPEG_QUALITIES = (80, 65, 50)
+IMAGE_PNG_MIME = "image/png"
+IMAGE_JPEG_MIME = "image/jpeg"
 _SPOOL_LOCK = threading.Lock()
 _SPOOL_USED = 0
 _STATS = threading.local()
@@ -139,6 +161,8 @@ def _stats_reset():
     _STATS.skipped_images = 0
     _STATS.skipped_charts = 0
     _STATS.skipped_notes = 0
+    _STATS.ocr_pages = 0
+    _STATS.skipped_ocr_pages = []
 
 
 def _stats_add_skipped(images=0, charts=0, notes=0):
@@ -184,6 +208,8 @@ def _stats_snapshot():
         "skipped_images": getattr(_STATS, "skipped_images", 0),
         "skipped_charts": getattr(_STATS, "skipped_charts", 0),
         "skipped_notes": getattr(_STATS, "skipped_notes", 0),
+        "ocr_pages": getattr(_STATS, "ocr_pages", 0),
+        "skipped_ocr_pages": list(getattr(_STATS, "skipped_ocr_pages", [])),
     }
 
 
@@ -405,17 +431,122 @@ def parse_docx(source, filename="", row_sink=None):
     return blocks, title
 
 
-def parse_pdf(source):
-    reader = PdfReader(source if not isinstance(source, (bytes, bytearray, memoryview)) else io.BytesIO(source))
+def _image_mime(payload):
+    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return IMAGE_PNG_MIME
+    if payload.startswith(b"\xff\xd8\xff"):
+        return IMAGE_JPEG_MIME
+    raise ValueError("unsupported_mime_type")
+
+
+def _image_size(payload, mime_type):
+    try:
+        if mime_type == IMAGE_PNG_MIME and len(payload) >= 24:
+            return int.from_bytes(payload[16:20], "big"), int.from_bytes(payload[20:24], "big")
+        if mime_type == IMAGE_JPEG_MIME:
+            index = 2
+            while index + 9 < len(payload):
+                if payload[index] != 0xFF:
+                    index += 1
+                    continue
+                marker = payload[index + 1]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    height = int.from_bytes(payload[index + 5:index + 7], "big")
+                    width = int.from_bytes(payload[index + 7:index + 9], "big")
+                    return width, height
+                length = int.from_bytes(payload[index + 2:index + 4], "big")
+                index += 2 + max(2, length)
+    except Exception:  # noqa: BLE001 - dimensions are advisory only
+        pass
+    return 0, 0
+
+
+def _render_ocr_page(document, page_index):
+    page = document.get_page(page_index)
+    bitmap = None
+    try:
+        width_points, height_points = page.get_size()
+        scale = OCR_RENDER_DPI / 72.0
+        longest = max(width_points, height_points) * scale
+        if longest > OCR_RENDER_MAX_EDGE:
+            scale *= OCR_RENDER_MAX_EDGE / longest
+        bitmap = page.render(scale=scale)
+        image = bitmap.to_pil().convert("RGB")
+        width, height = image.size
+        for quality in OCR_JPEG_QUALITIES:
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=quality, optimize=True)
+            payload = buffer.getvalue()
+            if len(payload) <= OCR_PAGE_MAX_BYTES:
+                return payload, width, height
+        raise ValueError("page_too_large")
+    finally:
+        if bitmap is not None:
+            bitmap.close()
+        page.close()
+
+
+def parse_pdf(source, ocr_sink=None):
+    payload = _source_bytes(source)
+    reader = PdfReader(io.BytesIO(payload))
     blocks = []
-    for page_index, page in enumerate(reader.pages):
-        text = (page.extract_text() or "").strip()
-        if not text:
-            raise ValueError("unsupported_scanned_pdf")
-        blocks.append(block(f"page-{page_index + 1}", "paragraph", text, "", page_index + 1, f"page:{page_index + 1}"))
-    if not blocks:
+    rendered = 0
+    skipped = []
+    document = pypdfium2.PdfDocument(payload) if RENDER_AVAILABLE else None
+    try:
+        for page_index, page in enumerate(reader.pages):
+            text = (page.extract_text() or "").strip()
+            if text:
+                blocks.append(block(f"page-{page_index + 1}", "paragraph", text, "", page_index + 1, f"page:{page_index + 1}"))
+                continue
+            page_number = page_index + 1
+            if ocr_sink is None:
+                # Unary clients and callers that did not ask for OCR have
+                # nowhere to receive page bytes.
+                skipped.append({"page_number": page_number, "reason": "ocr_not_requested"})
+                continue
+            if rendered >= OCR_MAX_PAGES:
+                skipped.append({"page_number": page_number, "reason": "ocr_budget_exhausted"})
+                continue
+            try:
+                jpeg, width, height = _render_ocr_page(document, page_index)
+            except ValueError:
+                skipped.append({"page_number": page_number, "reason": "page_too_large"})
+                continue
+            except Exception:  # noqa: BLE001 - one broken page must not fail the document
+                skipped.append({"page_number": page_number, "reason": "render_failed"})
+                continue
+            ocr_sink({
+                "page_number": page_number, "mime_type": "image/jpeg", "content": jpeg,
+                "width": width, "height": height, "reason": "scanned_pdf",
+            })
+            rendered += 1
+    finally:
+        if document is not None:
+            document.close()
+    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + rendered
+    _STATS.skipped_ocr_pages = getattr(_STATS, "skipped_ocr_pages", []) + skipped
+    if not blocks and rendered == 0:
         raise ValueError("unsupported_scanned_pdf")
     return blocks, ""
+
+
+def parse_image(source, ocr_sink=None):
+    payload = _source_bytes(source)
+    mime_type = _image_mime(payload)
+    if ocr_sink is None:
+        raise ValueError("ocr_requires_streaming")
+    if OCR_MAX_PAGES <= 0:
+        raise ValueError("ocr_budget_exhausted")
+    if len(payload) > OCR_PAGE_MAX_BYTES:
+        raise ValueError("page_too_large")
+    width, height = _image_size(payload, mime_type)
+    ocr_sink({
+        "page_number": 1, "mime_type": mime_type, "content": payload,
+        "width": width, "height": height, "reason": "image_document",
+    })
+    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + 1
+    return [], ""
 
 
 def _clean(value):
@@ -698,6 +829,17 @@ def _row_batch_message(batch):
         parsed_rows=batch["parsed_rows"], sheet_done=batch["sheet_done"],
         truncated=batch["truncated"], content_hash=batch["content_hash"],
     )
+
+
+def _ocr_page_message(page):
+    return docreader_pb2.OcrPage(
+        page_number=page["page_number"], mime_type=page["mime_type"], content=page["content"],
+        width=page["width"], height=page["height"], reason=page["reason"],
+    )
+
+
+def _ocr_skip_message(skip):
+    return docreader_pb2.OcrPageSkip(page_number=skip["page_number"], reason=skip["reason"])
 
 
 class SheetRowSink:
@@ -1641,11 +1783,13 @@ def parse_html(source, filename):
     return extractor.blocks, extractor.title
 
 
-def parse_content(filename, mime_type, source, row_sink=None):
+def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
     lowered = filename.lower()
     mime_type = (mime_type or "").lower()
     if lowered.endswith(".xls") or lowered.endswith(".ppt"):
         raise ValueError("unsupported_legacy_office")
+    if lowered.endswith((".png", ".jpg", ".jpeg")) or mime_type in (IMAGE_PNG_MIME, IMAGE_JPEG_MIME):
+        return parse_image(source, ocr_sink=ocr_sink)
     if lowered.endswith(".xlsx") or mime_type == SHEET_MIME:
         return parse_xlsx(source, filename, row_sink=row_sink)
     if lowered.endswith(".csv") or mime_type in ("text/csv", "application/csv"):
@@ -1655,7 +1799,7 @@ def parse_content(filename, mime_type, source, row_sink=None):
     if lowered.endswith(".html") or lowered.endswith(".htm") or mime_type in ("text/html", "application/xhtml+xml"):
         return parse_html(source, filename)
     if lowered.endswith(".pdf") or mime_type == "application/pdf":
-        return parse_pdf(source)
+        return parse_pdf(source, ocr_sink=ocr_sink)
     if lowered.endswith(".docx") or mime_type == WORD_MIME:
         return parse_docx(source, filename, row_sink=row_sink)
     if lowered.endswith(".md") or mime_type in ("text/markdown", "text/x-markdown"):
@@ -1683,11 +1827,11 @@ def _spool_release(size):
 def _log_parse(filename, started, blocks, stats, error_code=""):
     print(
         '{"level":"%s","msg":"parse_complete","filename":%s,"blocks":%d,"truncated":%s,'
-        '"total_rows":%d,"indexed_rows":%d,"total_sheets":%d,"indexed_sheets":%d,"elapsed_ms":%d,"error_code":"%s"}'
+        '"total_rows":%d,"indexed_rows":%d,"total_sheets":%d,"indexed_sheets":%d,"ocr_pages":%d,"elapsed_ms":%d,"error_code":"%s"}'
         % (
             "ERROR" if error_code else "INFO", json.dumps(filename), len(blocks), str(stats["truncated"]).lower(),
             stats["total_rows"], stats["indexed_rows"], stats["total_sheets"], stats["indexed_sheets"],
-            int((time.monotonic() - started) * 1000), error_code,
+            stats["ocr_pages"], int((time.monotonic() - started) * 1000), error_code,
         ),
         flush=True,
     )
@@ -1701,6 +1845,7 @@ class _SpoolUpload:
         self.hasher = hashlib.sha256()
         self.reserved = 0
         self.acquired = False
+        self.want_ocr = False
 
     def response(self, code, message, version_id="", mime_type=""):
         return docreader_pb2.ParseDocumentResponse(
@@ -1744,6 +1889,7 @@ def _receive_spool_upload(request_iterator):
                         error_code="schema_incompatible", error_message="unsupported source schema",
                     )
                 state.meta = (frame.document_version_id, frame.filename, frame.mime_type)
+                state.want_ocr = bool(frame.want_ocr)
             if not frame.content:
                 continue
             if not SPOOL_READY:
@@ -1853,11 +1999,19 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                 raise RuntimeError("client disconnected")
             batches.put(("rows", batch))
 
+        def emit_ocr(page):
+            if cancelled.is_set():
+                raise RuntimeError("client disconnected")
+            batches.put(("ocr", page))
+
         def produce():
             # Stats are thread-local, so reset and snapshot inside this thread.
             _stats_reset()
             try:
-                blocks, title = parse_content(meta[1], meta[2], state.spool_path, row_sink=emit)
+                blocks, title = parse_content(
+                    meta[1], meta[2], state.spool_path,
+                    row_sink=emit, ocr_sink=emit_ocr if state.want_ocr else None,
+                )
                 result["blocks"] = blocks
                 result["title"] = title
                 result["stats"] = _stats_snapshot()
@@ -1878,7 +2032,10 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                 if not context.is_active():
                     cancelled.set()
                     continue
-                yield docreader_pb2.ParseDocumentEvent(table_rows=[_row_batch_message(payload)])
+                if kind == "ocr":
+                    yield docreader_pb2.ParseDocumentEvent(ocr_pages=[_ocr_page_message(payload)])
+                else:
+                    yield docreader_pb2.ParseDocumentEvent(table_rows=[_row_batch_message(payload)])
             producer.join()
             if "error" in result:
                 code, message = result["error"]
@@ -1899,6 +2056,7 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                 sheets=stats["sheets"], storage_mode=stats["storage_mode"],
                 skipped_images=stats["skipped_images"], skipped_charts=stats["skipped_charts"],
                 skipped_notes=stats["skipped_notes"],
+                skipped_ocr_pages=[_ocr_skip_message(item) for item in stats["skipped_ocr_pages"]],
             ))
         finally:
             cancelled.set()
@@ -1915,9 +2073,9 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
 class HealthHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/healthz", "/readyz"):
-            payload = ('{"status":"ok","mode":"m2-grpc","ocr":false,"spool_ok":%s,"spool_dir":"%s",'
+            payload = ('{"status":"ok","mode":"m2-grpc","ocr":%s,"spool_ok":%s,"spool_dir":"%s",'
                        '"max_file_mb":%d,"spool_mb":%d,"spool_concurrency":%d}') % (
-                "true" if SPOOL_READY else "false", SPOOL_DIR,
+                "true" if RENDER_AVAILABLE else "false", "true" if SPOOL_READY else "false", SPOOL_DIR,
                 MAX_FILE_BYTES // MIB, min(SPOOL_MAX_BYTES, _spool_capacity_bytes()) // MIB, SPOOL_CONCURRENCY,
             )
             payload = payload.encode("utf-8")

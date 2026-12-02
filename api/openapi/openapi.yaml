@@ -793,6 +793,8 @@ components:
       type: object
     DocumentIndexEstimate:
       properties:
+        chartPages:
+          type: integer
         coverageKnown:
           type: boolean
         currentVectorTokens:
@@ -826,6 +828,12 @@ components:
         materializeRows:
           format: int64
           type: integer
+        ocrPages:
+          type: integer
+        pageCoverage:
+          items:
+            $ref: '#/components/schemas/PageCoverageEntry'
+          type: array
         parseStatus:
           type: string
         parseTruncated:
@@ -844,6 +852,8 @@ components:
         skippedImages:
           type: integer
         skippedNotes:
+          type: integer
+        skippedPages:
           type: integer
         storageMode:
           type: string
@@ -998,6 +1008,8 @@ components:
           format: int64
           type: integer
         knowledgeBaseId:
+          type: string
+        pageCoverage:
           type: string
         parseStatus:
           type: string
@@ -1883,6 +1895,8 @@ components:
           type: string
         supportsTools:
           type: boolean
+        supportsVision:
+          type: boolean
         version:
           type: string
       type: object
@@ -1899,6 +1913,8 @@ components:
         model:
           type: string
         supports_tools:
+          type: boolean
+        supports_vision:
           type: boolean
         version:
           type: string
@@ -2022,6 +2038,17 @@ components:
         total:
           format: int64
           type: integer
+      type: object
+    PageCoverageEntry:
+      properties:
+        model:
+          type: string
+        page:
+          type: integer
+        reason:
+          type: string
+        source:
+          type: string
       type: object
     PermissionMember:
       properties:

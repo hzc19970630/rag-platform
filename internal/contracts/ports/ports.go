@@ -28,6 +28,9 @@ type (
 	DocumentBlock       = ingestion.DocumentBlock
 	TableMeta           = ingestion.TableMeta
 	SheetMeta           = ingestion.SheetMeta
+	OCRPage             = ingestion.OCRPage
+	OCRPageSkip         = ingestion.OCRPageSkip
+	OCRStreamingReader  = ingestion.OCRStreamingDocumentReader
 	EvidenceIndexWriter = ingestion.EvidenceIndexWriter
 	EmbeddingRecord     = ingestion.EmbeddingRecord
 	ChunkDocument       = ingestion.ChunkDocument

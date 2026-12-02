@@ -171,6 +171,12 @@ b39-acceptance:
 b40-acceptance:
 	python3 scripts/b40_acceptance.py
 
+# B7a scanned-page OCR: uploads the fixtures written by scripts/b7a_fixtures.py
+# (B7A_FIXTURES_DIR, default /tmp/b7a) and asserts per-page coverage plus OCR
+# searchability. Needs OCR_VISION_MODEL configured on the stack.
+b7a-acceptance:
+	python3 scripts/b7a_acceptance.py
+
 # T5-2 multi-provider tool matrix: tool selection, table-row citations,
 # groundedness, tokens and latency vs the pure-RAG baseline. Needs the
 # development stack and >=2 tool-capable chat models; writes

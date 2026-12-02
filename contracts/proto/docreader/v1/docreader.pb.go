@@ -104,8 +104,11 @@ type ParseDocumentChunk struct {
 	Filename          string                 `protobuf:"bytes,3,opt,name=filename,proto3" json:"filename,omitempty"`
 	MimeType          string                 `protobuf:"bytes,4,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
 	Content           []byte                 `protobuf:"bytes,5,opt,name=content,proto3" json:"content,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// want_ocr asks the reader to render pages without a text layer. The caller
+	// must consume ParseDocumentEvent.ocr_pages or the rendering is wasted.
+	WantOcr       bool `protobuf:"varint,6,opt,name=want_ocr,json=wantOcr,proto3" json:"want_ocr,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ParseDocumentChunk) Reset() {
@@ -173,6 +176,13 @@ func (x *ParseDocumentChunk) GetContent() []byte {
 	return nil
 }
 
+func (x *ParseDocumentChunk) GetWantOcr() bool {
+	if x != nil {
+		return x.WantOcr
+	}
+	return false
+}
+
 type ParseDocumentResponse struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	SchemaVersion     string                 `protobuf:"bytes,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
@@ -203,8 +213,10 @@ type ParseDocumentResponse struct {
 	SkippedImages int32 `protobuf:"varint,18,opt,name=skipped_images,json=skippedImages,proto3" json:"skipped_images,omitempty"`
 	SkippedCharts int32 `protobuf:"varint,19,opt,name=skipped_charts,json=skippedCharts,proto3" json:"skipped_charts,omitempty"`
 	SkippedNotes  int32 `protobuf:"varint,20,opt,name=skipped_notes,json=skippedNotes,proto3" json:"skipped_notes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Pages the reader refused to render for OCR, with the reason per page.
+	SkippedOcrPages []*OcrPageSkip `protobuf:"bytes,21,rep,name=skipped_ocr_pages,json=skippedOcrPages,proto3" json:"skipped_ocr_pages,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ParseDocumentResponse) Reset() {
@@ -375,6 +387,13 @@ func (x *ParseDocumentResponse) GetSkippedNotes() int32 {
 		return x.SkippedNotes
 	}
 	return 0
+}
+
+func (x *ParseDocumentResponse) GetSkippedOcrPages() []*OcrPageSkip {
+	if x != nil {
+		return x.SkippedOcrPages
+	}
+	return nil
 }
 
 type SheetMeta struct {
@@ -851,18 +870,162 @@ func (x *TableRowBatch) GetContentHash() string {
 	return ""
 }
 
+// OcrPage carries one rendered page whose text layer is empty. The worker
+// transcribes it with the configured vision model; the bytes never enter the
+// block stream, so page budgets and coverage stay explicit.
+type OcrPage struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	PageNumber int32                  `protobuf:"varint,1,opt,name=page_number,json=pageNumber,proto3" json:"page_number,omitempty"`
+	MimeType   string                 `protobuf:"bytes,2,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
+	Content    []byte                 `protobuf:"bytes,3,opt,name=content,proto3" json:"content,omitempty"`
+	Width      int32                  `protobuf:"varint,4,opt,name=width,proto3" json:"width,omitempty"`
+	Height     int32                  `protobuf:"varint,5,opt,name=height,proto3" json:"height,omitempty"`
+	// scanned_pdf = the page had no text layer; image_document = uploaded image.
+	Reason        string `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OcrPage) Reset() {
+	*x = OcrPage{}
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OcrPage) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OcrPage) ProtoMessage() {}
+
+func (x *OcrPage) ProtoReflect() protoreflect.Message {
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OcrPage.ProtoReflect.Descriptor instead.
+func (*OcrPage) Descriptor() ([]byte, []int) {
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *OcrPage) GetPageNumber() int32 {
+	if x != nil {
+		return x.PageNumber
+	}
+	return 0
+}
+
+func (x *OcrPage) GetMimeType() string {
+	if x != nil {
+		return x.MimeType
+	}
+	return ""
+}
+
+func (x *OcrPage) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+func (x *OcrPage) GetWidth() int32 {
+	if x != nil {
+		return x.Width
+	}
+	return 0
+}
+
+func (x *OcrPage) GetHeight() int32 {
+	if x != nil {
+		return x.Height
+	}
+	return 0
+}
+
+func (x *OcrPage) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+// OcrPageSkip records a page the reader could not hand to the worker, so the
+// coverage manifest can name the reason instead of silently dropping it.
+type OcrPageSkip struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	PageNumber int32                  `protobuf:"varint,1,opt,name=page_number,json=pageNumber,proto3" json:"page_number,omitempty"`
+	// ocr_budget_exhausted | render_failed | page_too_large
+	Reason        string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OcrPageSkip) Reset() {
+	*x = OcrPageSkip{}
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OcrPageSkip) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OcrPageSkip) ProtoMessage() {}
+
+func (x *OcrPageSkip) ProtoReflect() protoreflect.Message {
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OcrPageSkip.ProtoReflect.Descriptor instead.
+func (*OcrPageSkip) Descriptor() ([]byte, []int) {
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *OcrPageSkip) GetPageNumber() int32 {
+	if x != nil {
+		return x.PageNumber
+	}
+	return 0
+}
+
+func (x *OcrPageSkip) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 type ParseDocumentEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Blocks        []*DocumentBlock       `protobuf:"bytes,1,rep,name=blocks,proto3" json:"blocks,omitempty"`
 	Summary       *ParseDocumentResponse `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
 	TableRows     []*TableRowBatch       `protobuf:"bytes,3,rep,name=table_rows,json=tableRows,proto3" json:"table_rows,omitempty"`
+	OcrPages      []*OcrPage             `protobuf:"bytes,4,rep,name=ocr_pages,json=ocrPages,proto3" json:"ocr_pages,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ParseDocumentEvent) Reset() {
 	*x = ParseDocumentEvent{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -874,7 +1037,7 @@ func (x *ParseDocumentEvent) String() string {
 func (*ParseDocumentEvent) ProtoMessage() {}
 
 func (x *ParseDocumentEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -887,7 +1050,7 @@ func (x *ParseDocumentEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ParseDocumentEvent.ProtoReflect.Descriptor instead.
 func (*ParseDocumentEvent) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{8}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ParseDocumentEvent) GetBlocks() []*DocumentBlock {
@@ -911,6 +1074,13 @@ func (x *ParseDocumentEvent) GetTableRows() []*TableRowBatch {
 	return nil
 }
 
+func (x *ParseDocumentEvent) GetOcrPages() []*OcrPage {
+	if x != nil {
+		return x.OcrPages
+	}
+	return nil
+}
+
 var File_contracts_proto_docreader_v1_docreader_proto protoreflect.FileDescriptor
 
 const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
@@ -921,13 +1091,14 @@ const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
 	"\x13document_version_id\x18\x02 \x01(\tR\x11documentVersionId\x12\x1a\n" +
 	"\bfilename\x18\x03 \x01(\tR\bfilename\x12\x1b\n" +
 	"\tmime_type\x18\x04 \x01(\tR\bmimeType\x12\x18\n" +
-	"\acontent\x18\x05 \x01(\fR\acontent\"\xbe\x01\n" +
+	"\acontent\x18\x05 \x01(\fR\acontent\"\xd9\x01\n" +
 	"\x12ParseDocumentChunk\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\tR\rschemaVersion\x12.\n" +
 	"\x13document_version_id\x18\x02 \x01(\tR\x11documentVersionId\x12\x1a\n" +
 	"\bfilename\x18\x03 \x01(\tR\bfilename\x12\x1b\n" +
 	"\tmime_type\x18\x04 \x01(\tR\bmimeType\x12\x18\n" +
-	"\acontent\x18\x05 \x01(\fR\acontent\"\xf1\x05\n" +
+	"\acontent\x18\x05 \x01(\fR\acontent\x12\x19\n" +
+	"\bwant_ocr\x18\x06 \x01(\bR\awantOcr\"\xb8\x06\n" +
 	"\x15ParseDocumentResponse\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\tR\rschemaVersion\x12.\n" +
 	"\x13document_version_id\x18\x02 \x01(\tR\x11documentVersionId\x12!\n" +
@@ -951,7 +1122,8 @@ const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
 	"\fstorage_mode\x18\x11 \x01(\tR\vstorageMode\x12%\n" +
 	"\x0eskipped_images\x18\x12 \x01(\x05R\rskippedImages\x12%\n" +
 	"\x0eskipped_charts\x18\x13 \x01(\x05R\rskippedCharts\x12#\n" +
-	"\rskipped_notes\x18\x14 \x01(\x05R\fskippedNotes\"\x84\x03\n" +
+	"\rskipped_notes\x18\x14 \x01(\x05R\fskippedNotes\x12E\n" +
+	"\x11skipped_ocr_pages\x18\x15 \x03(\v2\x19.docreader.v1.OcrPageSkipR\x0fskippedOcrPages\"\x84\x03\n" +
 	"\tSheetMeta\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06header\x18\x02 \x03(\tR\x06header\x12#\n" +
@@ -1003,12 +1175,25 @@ const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
 	"\n" +
 	"sheet_done\x18\a \x01(\bR\tsheetDone\x12\x1c\n" +
 	"\ttruncated\x18\b \x01(\bR\ttruncated\x12!\n" +
-	"\fcontent_hash\x18\t \x01(\tR\vcontentHash\"\xc4\x01\n" +
+	"\fcontent_hash\x18\t \x01(\tR\vcontentHash\"\xa7\x01\n" +
+	"\aOcrPage\x12\x1f\n" +
+	"\vpage_number\x18\x01 \x01(\x05R\n" +
+	"pageNumber\x12\x1b\n" +
+	"\tmime_type\x18\x02 \x01(\tR\bmimeType\x12\x18\n" +
+	"\acontent\x18\x03 \x01(\fR\acontent\x12\x14\n" +
+	"\x05width\x18\x04 \x01(\x05R\x05width\x12\x16\n" +
+	"\x06height\x18\x05 \x01(\x05R\x06height\x12\x16\n" +
+	"\x06reason\x18\x06 \x01(\tR\x06reason\"F\n" +
+	"\vOcrPageSkip\x12\x1f\n" +
+	"\vpage_number\x18\x01 \x01(\x05R\n" +
+	"pageNumber\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xf8\x01\n" +
 	"\x12ParseDocumentEvent\x123\n" +
 	"\x06blocks\x18\x01 \x03(\v2\x1b.docreader.v1.DocumentBlockR\x06blocks\x12=\n" +
 	"\asummary\x18\x02 \x01(\v2#.docreader.v1.ParseDocumentResponseR\asummary\x12:\n" +
 	"\n" +
-	"table_rows\x18\x03 \x03(\v2\x1b.docreader.v1.TableRowBatchR\ttableRows2\xa9\x02\n" +
+	"table_rows\x18\x03 \x03(\v2\x1b.docreader.v1.TableRowBatchR\ttableRows\x122\n" +
+	"\tocr_pages\x18\x04 \x03(\v2\x15.docreader.v1.OcrPageR\bocrPages2\xa9\x02\n" +
 	"\x0eDocumentReader\x12X\n" +
 	"\rParseDocument\x12\".docreader.v1.ParseDocumentRequest\x1a#.docreader.v1.ParseDocumentResponse\x12^\n" +
 	"\x13ParseDocumentStream\x12 .docreader.v1.ParseDocumentChunk\x1a#.docreader.v1.ParseDocumentResponse(\x01\x12]\n" +
@@ -1026,7 +1211,7 @@ func file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP() []byte {
 	return file_contracts_proto_docreader_v1_docreader_proto_rawDescData
 }
 
-var file_contracts_proto_docreader_v1_docreader_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_contracts_proto_docreader_v1_docreader_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_contracts_proto_docreader_v1_docreader_proto_goTypes = []any{
 	(*ParseDocumentRequest)(nil),  // 0: docreader.v1.ParseDocumentRequest
 	(*ParseDocumentChunk)(nil),    // 1: docreader.v1.ParseDocumentChunk
@@ -1036,27 +1221,31 @@ var file_contracts_proto_docreader_v1_docreader_proto_goTypes = []any{
 	(*DocumentBlock)(nil),         // 5: docreader.v1.DocumentBlock
 	(*TableRow)(nil),              // 6: docreader.v1.TableRow
 	(*TableRowBatch)(nil),         // 7: docreader.v1.TableRowBatch
-	(*ParseDocumentEvent)(nil),    // 8: docreader.v1.ParseDocumentEvent
+	(*OcrPage)(nil),               // 8: docreader.v1.OcrPage
+	(*OcrPageSkip)(nil),           // 9: docreader.v1.OcrPageSkip
+	(*ParseDocumentEvent)(nil),    // 10: docreader.v1.ParseDocumentEvent
 }
 var file_contracts_proto_docreader_v1_docreader_proto_depIdxs = []int32{
 	5,  // 0: docreader.v1.ParseDocumentResponse.blocks:type_name -> docreader.v1.DocumentBlock
 	3,  // 1: docreader.v1.ParseDocumentResponse.sheets:type_name -> docreader.v1.SheetMeta
-	4,  // 2: docreader.v1.DocumentBlock.table:type_name -> docreader.v1.TableMeta
-	6,  // 3: docreader.v1.TableRowBatch.rows:type_name -> docreader.v1.TableRow
-	5,  // 4: docreader.v1.ParseDocumentEvent.blocks:type_name -> docreader.v1.DocumentBlock
-	2,  // 5: docreader.v1.ParseDocumentEvent.summary:type_name -> docreader.v1.ParseDocumentResponse
-	7,  // 6: docreader.v1.ParseDocumentEvent.table_rows:type_name -> docreader.v1.TableRowBatch
-	0,  // 7: docreader.v1.DocumentReader.ParseDocument:input_type -> docreader.v1.ParseDocumentRequest
-	1,  // 8: docreader.v1.DocumentReader.ParseDocumentStream:input_type -> docreader.v1.ParseDocumentChunk
-	1,  // 9: docreader.v1.DocumentReader.ParseDocumentBlocks:input_type -> docreader.v1.ParseDocumentChunk
-	2,  // 10: docreader.v1.DocumentReader.ParseDocument:output_type -> docreader.v1.ParseDocumentResponse
-	2,  // 11: docreader.v1.DocumentReader.ParseDocumentStream:output_type -> docreader.v1.ParseDocumentResponse
-	8,  // 12: docreader.v1.DocumentReader.ParseDocumentBlocks:output_type -> docreader.v1.ParseDocumentEvent
-	10, // [10:13] is the sub-list for method output_type
-	7,  // [7:10] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	9,  // 2: docreader.v1.ParseDocumentResponse.skipped_ocr_pages:type_name -> docreader.v1.OcrPageSkip
+	4,  // 3: docreader.v1.DocumentBlock.table:type_name -> docreader.v1.TableMeta
+	6,  // 4: docreader.v1.TableRowBatch.rows:type_name -> docreader.v1.TableRow
+	5,  // 5: docreader.v1.ParseDocumentEvent.blocks:type_name -> docreader.v1.DocumentBlock
+	2,  // 6: docreader.v1.ParseDocumentEvent.summary:type_name -> docreader.v1.ParseDocumentResponse
+	7,  // 7: docreader.v1.ParseDocumentEvent.table_rows:type_name -> docreader.v1.TableRowBatch
+	8,  // 8: docreader.v1.ParseDocumentEvent.ocr_pages:type_name -> docreader.v1.OcrPage
+	0,  // 9: docreader.v1.DocumentReader.ParseDocument:input_type -> docreader.v1.ParseDocumentRequest
+	1,  // 10: docreader.v1.DocumentReader.ParseDocumentStream:input_type -> docreader.v1.ParseDocumentChunk
+	1,  // 11: docreader.v1.DocumentReader.ParseDocumentBlocks:input_type -> docreader.v1.ParseDocumentChunk
+	2,  // 12: docreader.v1.DocumentReader.ParseDocument:output_type -> docreader.v1.ParseDocumentResponse
+	2,  // 13: docreader.v1.DocumentReader.ParseDocumentStream:output_type -> docreader.v1.ParseDocumentResponse
+	10, // 14: docreader.v1.DocumentReader.ParseDocumentBlocks:output_type -> docreader.v1.ParseDocumentEvent
+	12, // [12:15] is the sub-list for method output_type
+	9,  // [9:12] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_contracts_proto_docreader_v1_docreader_proto_init() }
@@ -1070,7 +1259,7 @@ func file_contracts_proto_docreader_v1_docreader_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_contracts_proto_docreader_v1_docreader_proto_rawDesc), len(file_contracts_proto_docreader_v1_docreader_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

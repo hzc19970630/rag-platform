@@ -60,6 +60,9 @@ var specs = []Spec{
 		return value == "" || value == "text/markdown" || value == "text/x-markdown" || value == "text/plain"
 	}},
 	{Name: "txt", MIME: "text/plain", Extensions: []string{".txt"}, Accepts: textPrefix},
+	// B7a: single images go straight to vision OCR (no text layer).
+	{Name: "image-png", MIME: "image/png", Extensions: []string{".png"}, Accepts: exact("image/png")},
+	{Name: "image-jpeg", MIME: "image/jpeg", Extensions: []string{".jpg", ".jpeg"}, Accepts: exact("image/jpeg")},
 }
 
 // Default returns the built-in registry. Callers that need a deployment- or

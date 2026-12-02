@@ -94,6 +94,18 @@ func main() {
 	if application.Tablehouse != nil {
 		pipeline.SetTableMaterializer(application.Tablehouse)
 	}
+	if modelName := strings.TrimSpace(cfg.Chat.OCRVisionModel); modelName != "" && application.Chatter != nil {
+		pipeline.SetOCR(
+			ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
+				DB:          application.MaintenanceDB,
+				Chatter:     application.Chatter,
+				Model:       modelName,
+				PageTimeout: time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
+			}),
+			time.Duration(cfg.Chat.OCRDocumentTimeoutSec)*time.Second,
+		)
+		logger.Info("ocr_transcriber_ready", "model", modelName)
+	}
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()

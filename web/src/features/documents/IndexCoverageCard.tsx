@@ -25,6 +25,13 @@ type SheetRow = {
   byteSize: number;
 };
 
+type PageRow = {
+  page: number;
+  source: string;
+  reason?: string;
+  model?: string;
+};
+
 function formatBytes(value: number): string {
   if (!value || value <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -48,7 +55,8 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
   const ready = Boolean(status.data?.contentReady);
   const estimate = useDocumentIndexEstimate(documentId, ready);
   const data = estimate.data;
-  if (!data || data.tableCount === 0) return null;
+  const pageCoverage = (data?.pageCoverage ?? []) as PageRow[];
+  if (!data || (data.tableCount === 0 && pageCoverage.length === 0)) return null;
 
   const fullStorage = !data.storageMode || data.storageMode === "full";
   const coverageKnown = data.coverageKnown !== false;
@@ -171,6 +179,30 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
     },
   ];
 
+  const pageColumns = [
+    {
+      title: t("indexCoverage.pageColumn"),
+      dataIndex: "page",
+      key: "page",
+      render: (value: number) => `#${value}`,
+    },
+    {
+      title: t("indexCoverage.pageSource"),
+      dataIndex: "source",
+      key: "source",
+      render: (value: string) => (
+        <Tag color={value === "ocr" ? "blue" : value === "text" ? "green" : value === "chart" ? "cyan" : "orange"}>
+          {t(`indexCoverage.pageSource_${value}`)}
+        </Tag>
+      ),
+    },
+    {
+      title: t("indexCoverage.pageDetail"),
+      key: "detail",
+      render: (_: unknown, row: PageRow) => row.reason || row.model || "-",
+    },
+  ];
+
   return (
     <Card
       className="detail-card"
@@ -229,6 +261,15 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
         <Descriptions.Item label={t("indexCoverage.keywordRows")}>{data.keywordRows}</Descriptions.Item>
         <Descriptions.Item label={t("indexCoverage.vectorTokens")}>{data.currentVectorTokens}</Descriptions.Item>
         <Descriptions.Item label={t("indexCoverage.tables")}>{data.tableCount}</Descriptions.Item>
+        {pageCoverage.length > 0 && (
+          <Descriptions.Item label={t("indexCoverage.pageCoverage")}>
+            {t("indexCoverage.pageCoverageValue", {
+              ocr: data.ocrPages ?? 0,
+              skipped: data.skippedPages ?? 0,
+              total: pageCoverage.length,
+            })}
+          </Descriptions.Item>
+        )}
         {skippedMedia > 0 && (
           <Descriptions.Item label={t("indexCoverage.skippedMedia")}>
             {t("indexCoverage.skippedMediaValue", {
@@ -295,6 +336,27 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
           showIcon
           message={t("indexCoverage.materializeMissingTitle")}
           description={t("indexCoverage.materializeMissingBody")}
+        />
+      )}
+      {pageCoverage.length > 0 && (
+        <Collapse
+          style={{ marginTop: 12 }}
+          size="small"
+          items={[
+            {
+              key: "pages",
+              label: t("indexCoverage.pageDetails", { count: pageCoverage.length }),
+              children: (
+                <Table
+                  size="small"
+                  rowKey={(row) => String(row.page)}
+                  pagination={pageCoverage.length > 20 ? { pageSize: 20 } : false}
+                  columns={pageColumns}
+                  dataSource={pageCoverage}
+                />
+              ),
+            },
+          ]}
         />
       )}
       {data.sheets.length > 0 && (

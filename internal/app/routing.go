@@ -61,6 +61,25 @@ func (c *routingChatter) SupportsToolCalls(ctx context.Context, name string) boo
 	return route.SupportsTools
 }
 
+// SupportsVisionModel resolves image capability for the named model. Unknown
+// tenant models keep the fallback capability so OCR records vision_unavailable
+// instead of guessing.
+func (c *routingChatter) SupportsVisionModel(ctx context.Context, name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" || name == c.fallback.Name() {
+		return model.ChatterSupportsVision(c.fallback)
+	}
+	tenantID, ok := tenantdb.TenantFrom(ctx)
+	if !ok {
+		return model.ChatterSupportsVision(c.fallback)
+	}
+	route, err := c.routes.ProviderForModel(ctx, tenantID, name)
+	if err != nil {
+		return model.ChatterSupportsVision(c.fallback)
+	}
+	return route.SupportsVision
+}
+
 func (c *routingChatter) Complete(ctx context.Context, request model.ChatRequest) (model.ChatResponse, error) {
 	name := strings.TrimSpace(request.Model)
 	if name == "" || name == c.fallback.Name() {
@@ -98,9 +117,11 @@ func (c *routingChatter) adapter(route modelregistry.ProviderRoute) (*llm.Remote
 	}
 	c.mu.Unlock()
 	supportsTools := route.SupportsTools
+	supportsVision := route.SupportsVision
 	options := llm.RemoteChatterOptions{
 		BaseURL: route.BaseURL, APIKey: route.APIKey, Model: route.Model,
-		Timeout: 60 * time.Second, HealthURL: route.HealthURL, SupportsTools: &supportsTools,
+		Timeout: 60 * time.Second, HealthURL: route.HealthURL,
+		SupportsTools: &supportsTools, SupportsVision: &supportsVision,
 	}
 	if options.HealthURL == "" && route.Kind == modelregistry.ProviderKindOllama {
 		options.HealthURL = strings.TrimSuffix(route.BaseURL, "/v1") + "/api/tags"

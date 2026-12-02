@@ -106,6 +106,17 @@ type ChatRequest struct {
 	// Model overrides the adapter's configured model for this call. It is set
 	// from the knowledge-base binding; empty keeps the deployment default.
 	Model string
+	// Images attach to the current user turn. Only vision-capable models accept
+	// them; other adapters return ErrVisionUnsupported. Vision OCR sends one
+	// rendered page per request.
+	Images []ImagePart
+}
+
+// ImagePart is one image attached to the user turn. Adapters base64-encode it
+// into the provider's image field.
+type ImagePart struct {
+	MimeType string
+	Content  []byte
 }
 
 // ChatResponse is the model output plus the provenance recorded on the message.

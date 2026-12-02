@@ -423,6 +423,7 @@ export type ModelCatalogEntry = {
   source: string;
   enabled: boolean;
   supportsTools: boolean;
+  supportsVision?: boolean;
 };
 
 export type ModelCatalog = { items: ModelCatalogEntry[] };
@@ -457,6 +458,7 @@ export type ModelProviderUpsertRequest = {
     dimension?: number;
     enabled?: boolean;
     supports_tools?: boolean;
+    supports_vision?: boolean;
   }>;
 };
 

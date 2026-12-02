@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -140,8 +141,9 @@ func TestRemoteChatterSendsHistoryBeforeCurrentQuestion(t *testing.T) {
 			t.Fatalf("message %d role = %q, want %q", index, received.Messages[index].Role, role)
 		}
 	}
-	if !strings.Contains(received.Messages[3].Content, "and then?") {
-		t.Fatalf("current message must carry the question: %q", received.Messages[3].Content)
+	current, _ := received.Messages[3].Content.(string)
+	if !strings.Contains(current, "and then?") {
+		t.Fatalf("current message must carry the question: %q", current)
 	}
 }
 
@@ -195,6 +197,68 @@ func TestRemoteChatterSendsToolsAndParsesCalls(t *testing.T) {
 	}
 }
 
+func TestRemoteChatterSendsImagePartsAndRejectsUnsupported(t *testing.T) {
+	var received chatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if err := json.NewDecoder(request.Body).Decode(&received); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"model":"vision","choices":[{"message":{"role":"assistant","content":"page text"}}]}`))
+	}))
+	defer server.Close()
+
+	vision := true
+	chatter, err := NewRemoteChatter(RemoteChatterOptions{
+		BaseURL: server.URL, Model: "vision", Timeout: time.Second, SupportsVision: &vision,
+	})
+	if err != nil {
+		t.Fatalf("construct adapter: %v", err)
+	}
+	response, err := chatter.Complete(context.Background(), model.ChatRequest{
+		ContextTemplate: "{{query}}",
+		Query:           "transcribe this page",
+		Images:          []model.ImagePart{{MimeType: "image/jpeg", Content: []byte("page-bytes")}},
+	})
+	if err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if response.Text != "page text" {
+		t.Fatalf("response text = %q", response.Text)
+	}
+	if len(received.Messages) != 2 || received.Messages[1].Role != "user" {
+		t.Fatalf("messages = %+v, want system + one user turn", received.Messages)
+	}
+	parts, ok := received.Messages[1].Content.([]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("content parts = %#v, want text + image", received.Messages[1].Content)
+	}
+	textPart, _ := parts[0].(map[string]any)
+	if textPart["type"] != "text" || textPart["text"] != "transcribe this page" {
+		t.Fatalf("text part = %#v", textPart)
+	}
+	imagePart, _ := parts[1].(map[string]any)
+	imageURL, _ := imagePart["image_url"].(map[string]any)
+	url, _ := imageURL["url"].(string)
+	if imagePart["type"] != "image_url" || !strings.HasPrefix(url, "data:image/jpeg;base64,") {
+		t.Fatalf("image part = %#v", imagePart)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(url, "data:image/jpeg;base64,"))
+	if err != nil || string(decoded) != "page-bytes" {
+		t.Fatalf("image payload = %q, %v", decoded, err)
+	}
+
+	plain, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "plain", Timeout: time.Second})
+	if err != nil {
+		t.Fatalf("construct plain adapter: %v", err)
+	}
+	if _, err := plain.Complete(context.Background(), model.ChatRequest{
+		Query: "x", Images: []model.ImagePart{{MimeType: "image/jpeg", Content: []byte("p")}},
+	}); !errors.Is(err, model.ErrVisionUnsupported) {
+		t.Fatalf("plain adapter error = %v, want ErrVisionUnsupported", err)
+	}
+}
+
 func TestRemoteChatterFeedsToolHistory(t *testing.T) {
 	var received chatRequest
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -226,7 +290,8 @@ func TestRemoteChatterFeedsToolHistory(t *testing.T) {
 	if received.Messages[1].Role != "assistant" || len(received.Messages[1].ToolCalls) != 1 {
 		t.Fatalf("assistant tool call not replayed: %+v", received.Messages[1])
 	}
-	if received.Messages[2].Role != "tool" || received.Messages[2].ToolCallID != "call_1" || received.Messages[2].Content != `{"value":300}` {
+	toolContent, _ := received.Messages[2].Content.(string)
+	if received.Messages[2].Role != "tool" || received.Messages[2].ToolCallID != "call_1" || toolContent != `{"value":300}` {
 		t.Fatalf("tool result not replayed: %+v", received.Messages[2])
 	}
 }

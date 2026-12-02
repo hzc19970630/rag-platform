@@ -64,14 +64,15 @@ type Provider struct {
 // CatalogEntry is one routable model. Capability and dimension are validated
 // against what the deployment can actually do.
 type CatalogEntry struct {
-	ID            string           `json:"id"`
-	Model         string           `json:"model"`
-	DisplayName   string           `json:"displayName"`
-	Capability    model.Capability `json:"capability"`
-	Version       string           `json:"version"`
-	Dimension     int              `json:"dimension"`
-	Enabled       bool             `json:"enabled"`
-	SupportsTools bool             `json:"supportsTools"`
+	ID             string           `json:"id"`
+	Model          string           `json:"model"`
+	DisplayName    string           `json:"displayName"`
+	Capability     model.Capability `json:"capability"`
+	Version        string           `json:"version"`
+	Dimension      int              `json:"dimension"`
+	Enabled        bool             `json:"enabled"`
+	SupportsTools  bool             `json:"supportsTools"`
+	SupportsVision bool             `json:"supportsVision"`
 }
 
 // ProviderRoute is the resolved connection for one model. APIKey is decrypted
@@ -88,7 +89,9 @@ type ProviderRoute struct {
 	Capability model.Capability
 	// SupportsTools is true only for chat entries that accept function schemas.
 	SupportsTools bool
-	UpdatedAt     time.Time
+	// SupportsVision is true only for chat entries that accept image parts.
+	SupportsVision bool
+	UpdatedAt      time.Time
 }
 
 // ProviderInput is the whole-provider write shape. Models replace the entry
@@ -104,13 +107,14 @@ type ProviderInput struct {
 }
 
 type CatalogEntryInput struct {
-	Model         string
-	DisplayName   string
-	Capability    string
-	Version       string
-	Dimension     int
-	Enabled       *bool
-	SupportsTools *bool
+	Model          string
+	DisplayName    string
+	Capability     string
+	Version        string
+	Dimension      int
+	Enabled        *bool
+	SupportsTools  *bool
+	SupportsVision *bool
 }
 
 type ProviderTestResult struct {
@@ -131,17 +135,18 @@ func newProviderID(prefix string) (string, error) {
 // Source distinguishes a deployment adapter from an administrator entry without
 // exposing credentials.
 type CatalogModel struct {
-	ID            string           `json:"id"`
-	ProviderID    string           `json:"providerId"`
-	Provider      string           `json:"provider"`
-	Model         string           `json:"model"`
-	DisplayName   string           `json:"displayName"`
-	Capability    model.Capability `json:"capability"`
-	Version       string           `json:"version"`
-	Dimension     int              `json:"dimension"`
-	Source        string           `json:"source"`
-	Enabled       bool             `json:"enabled"`
-	SupportsTools bool             `json:"supportsTools"`
+	ID             string           `json:"id"`
+	ProviderID     string           `json:"providerId"`
+	Provider       string           `json:"provider"`
+	Model          string           `json:"model"`
+	DisplayName    string           `json:"displayName"`
+	Capability     model.Capability `json:"capability"`
+	Version        string           `json:"version"`
+	Dimension      int              `json:"dimension"`
+	Source         string           `json:"source"`
+	Enabled        bool             `json:"enabled"`
+	SupportsTools  bool             `json:"supportsTools"`
+	SupportsVision bool             `json:"supportsVision"`
 }
 
 // ListCatalog merges the deployment catalog with the tenant providers so a
@@ -160,7 +165,8 @@ func (r *Registry) ListCatalog(ctx context.Context, tenantID string) ([]CatalogM
 			result = append(result, CatalogModel{
 				Provider: entry.Provider, Model: entry.Name, DisplayName: entry.Name,
 				Capability: capability, Version: entry.Version, Dimension: entry.Dimension, Source: "deployment", Enabled: true,
-				SupportsTools: capability == model.CapabilityChat,
+				SupportsTools:  capability == model.CapabilityChat,
+				SupportsVision: false,
 			})
 		}
 	}
@@ -183,7 +189,7 @@ func (r *Registry) ListCatalog(ctx context.Context, tenantID string) ([]CatalogM
 			ID: entry.ID, ProviderID: entry.ProviderID, Provider: name, Model: entry.Model,
 			DisplayName: entry.DisplayName, Capability: model.Capability(entry.Capability),
 			Version: entry.Version, Dimension: entry.Dimension, Source: "provider", Enabled: entry.Enabled,
-			SupportsTools: entry.SupportsTools,
+			SupportsTools: entry.SupportsTools, SupportsVision: entry.SupportsVision,
 		})
 	}
 	return result, nil
@@ -572,9 +578,14 @@ func (r *Registry) buildEntries(ctx context.Context, tenantID, providerID string
 		if input.SupportsTools != nil {
 			supportsTools = *input.SupportsTools && capability == model.CapabilityChat
 		}
+		supportsVision := false
+		if input.SupportsVision != nil {
+			supportsVision = *input.SupportsVision && capability == model.CapabilityChat
+		}
 		entries = append(entries, models.ModelCatalogEntry{
 			Model: name, DisplayName: displayName, Capability: string(capability),
-			Version: version, Dimension: dimension, Enabled: enabled, SupportsTools: supportsTools,
+			Version: version, Dimension: dimension, Enabled: enabled,
+			SupportsTools: supportsTools, SupportsVision: supportsVision,
 		})
 	}
 	return entries, nil
@@ -605,7 +616,8 @@ func catalogEntryView(row models.ModelCatalogEntry) CatalogEntry {
 	return CatalogEntry{
 		ID: row.ID, Model: row.Model, DisplayName: row.DisplayName,
 		Capability: model.Capability(row.Capability), Version: row.Version,
-		Dimension: row.Dimension, Enabled: row.Enabled, SupportsTools: row.SupportsTools,
+		Dimension: row.Dimension, Enabled: row.Enabled,
+		SupportsTools: row.SupportsTools, SupportsVision: row.SupportsVision,
 	}
 }
 

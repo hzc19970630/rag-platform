@@ -35,9 +35,18 @@ func (c *LocalChatter) SupportsTools() bool { return false }
 
 func (c *LocalChatter) SupportsToolCalls(context.Context, string) bool { return false }
 
+// SupportsVision is false: the extractive adapter cannot read images, so OCR
+// pages are recorded as skipped in local/offline stacks.
+func (c *LocalChatter) SupportsVision() bool { return false }
+
+func (c *LocalChatter) SupportsVisionModel(context.Context, string) bool { return false }
+
 func (c *LocalChatter) Complete(ctx context.Context, request model.ChatRequest) (model.ChatResponse, error) {
 	if len(request.Tools) > 0 {
 		return model.ChatResponse{}, fmt.Errorf("%w: local-extractive", model.ErrToolsUnsupported)
+	}
+	if len(request.Images) > 0 {
+		return model.ChatResponse{}, fmt.Errorf("%w: local-extractive", model.ErrVisionUnsupported)
 	}
 	terms := queryTerms(request.Query)
 	if len(terms) == 0 || len(request.Evidence) == 0 {

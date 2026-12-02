@@ -255,32 +255,34 @@ func (DocumentTag) TableName() string { return "document_tags" }
 // not serialized, so API responses describe versions without handing out object
 // addresses or credentials.
 type DocumentVersion struct {
-	ID              string    `gorm:"primaryKey;size:64" json:"id"`
-	DocumentID      string    `gorm:"size:64;not null;index" json:"documentId"`
-	TenantID        string    `gorm:"size:64;not null;index" json:"tenantId"`
-	KnowledgeBaseID string    `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
-	Version         int       `gorm:"not null" json:"version"`
-	ContentHash     string    `gorm:"size:64;not null" json:"contentHash"`
-	SizeBytes       int64     `gorm:"not null" json:"sizeBytes"`
-	SourceObjectKey string    `gorm:"size:1024;not null" json:"-"`
-	NormalizedKey   string    `gorm:"size:1024" json:"-"`
-	Status          string    `gorm:"size:32;not null" json:"status"`
-	ACLVersion      int64     `gorm:"not null" json:"aclVersion"`
-	IndexMode       string    `gorm:"size:16;not null;default:''" json:"indexMode"`
-	StorageMode     string    `gorm:"size:16;not null;default:'full'" json:"storageMode"`
-	ParseStatus     string    `gorm:"size:16;not null;default:''" json:"parseStatus"`
-	ParseTruncated  bool      `gorm:"not null;default:false" json:"parseTruncated"`
-	ParsedSheets    int       `gorm:"not null;default:0" json:"parsedSheets"`
-	ParsedRows      int64     `gorm:"not null;default:0" json:"parsedRows"`
-	KeywordRows     int64     `gorm:"not null;default:0" json:"keywordRows"`
-	CoverageKnown   bool      `gorm:"not null;default:false" json:"coverageKnown"`
-	VectorRows      int64     `gorm:"not null;default:0" json:"vectorRows"`
-	TotalRows       int64     `gorm:"not null;default:0" json:"totalRows"`
-	VectorSheets    int       `gorm:"not null;default:0" json:"vectorSheets"`
-	TotalSheets     int       `gorm:"not null;default:0" json:"totalSheets"`
-	SkippedImages   int       `gorm:"not null;default:0" json:"skippedImages"`
-	SkippedCharts   int       `gorm:"not null;default:0" json:"skippedCharts"`
-	SkippedNotes    int       `gorm:"not null;default:0" json:"skippedNotes"`
+	ID              string `gorm:"primaryKey;size:64" json:"id"`
+	DocumentID      string `gorm:"size:64;not null;index" json:"documentId"`
+	TenantID        string `gorm:"size:64;not null;index" json:"tenantId"`
+	KnowledgeBaseID string `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
+	Version         int    `gorm:"not null" json:"version"`
+	ContentHash     string `gorm:"size:64;not null" json:"contentHash"`
+	SizeBytes       int64  `gorm:"not null" json:"sizeBytes"`
+	SourceObjectKey string `gorm:"size:1024;not null" json:"-"`
+	NormalizedKey   string `gorm:"size:1024" json:"-"`
+	Status          string `gorm:"size:32;not null" json:"status"`
+	ACLVersion      int64  `gorm:"not null" json:"aclVersion"`
+	IndexMode       string `gorm:"size:16;not null;default:''" json:"indexMode"`
+	StorageMode     string `gorm:"size:16;not null;default:'full'" json:"storageMode"`
+	ParseStatus     string `gorm:"size:16;not null;default:''" json:"parseStatus"`
+	ParseTruncated  bool   `gorm:"not null;default:false" json:"parseTruncated"`
+	ParsedSheets    int    `gorm:"not null;default:0" json:"parsedSheets"`
+	ParsedRows      int64  `gorm:"not null;default:0" json:"parsedRows"`
+	KeywordRows     int64  `gorm:"not null;default:0" json:"keywordRows"`
+	CoverageKnown   bool   `gorm:"not null;default:false" json:"coverageKnown"`
+	VectorRows      int64  `gorm:"not null;default:0" json:"vectorRows"`
+	TotalRows       int64  `gorm:"not null;default:0" json:"totalRows"`
+	VectorSheets    int    `gorm:"not null;default:0" json:"vectorSheets"`
+	TotalSheets     int    `gorm:"not null;default:0" json:"totalSheets"`
+	SkippedImages   int    `gorm:"not null;default:0" json:"skippedImages"`
+	SkippedCharts   int    `gorm:"not null;default:0" json:"skippedCharts"`
+	SkippedNotes    int    `gorm:"not null;default:0" json:"skippedNotes"`
+	// PageCoverage is the B7a per-page manifest (text/chart/ocr/media_skipped).
+	PageCoverage    string    `gorm:"column:page_coverage;type:jsonb;not null;default:'[]'" json:"pageCoverage"`
 	VectorTokens    int64     `gorm:"not null;default:0" json:"vectorTokens"`
 	EstimatedTokens int64     `gorm:"not null;default:0" json:"estimatedTokens"`
 	ErrorCode       string    `gorm:"size:128" json:"errorCode"`
@@ -721,9 +723,12 @@ type ModelCatalogEntry struct {
 	Enabled     bool   `gorm:"not null;default:true" json:"enabled"`
 	// SupportsTools is meaningful only for chat entries. It is ignored for
 	// embedding and rerank models.
-	SupportsTools bool      `gorm:"column:supports_tools;not null;default:true" json:"supportsTools"`
-	CreatedAt     time.Time `gorm:"not null" json:"createdAt"`
-	UpdatedAt     time.Time `gorm:"not null" json:"updatedAt"`
+	SupportsTools bool `gorm:"column:supports_tools;not null;default:true" json:"supportsTools"`
+	// SupportsVision declares the chat model accepts image parts. Vision OCR
+	// only calls entries that opt in.
+	SupportsVision bool      `gorm:"column:supports_vision;not null;default:false" json:"supportsVision"`
+	CreatedAt      time.Time `gorm:"not null" json:"createdAt"`
+	UpdatedAt      time.Time `gorm:"not null" json:"updatedAt"`
 }
 
 func (ModelCatalogEntry) TableName() string { return "model_catalog_entries" }

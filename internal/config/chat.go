@@ -43,6 +43,13 @@ type ChatConfig struct {
 	ToolMaxCalls  int
 	// ToolTimeoutSec bounds one tool invocation.
 	ToolTimeoutSec int
+	// OCRVisionModel names the catalog chat model used to transcribe rendered
+	// pages. Empty disables OCR; scanned pages are then recorded as skipped.
+	OCRVisionModel string
+	// OCRPageTimeoutSec bounds one page transcription.
+	OCRPageTimeoutSec int
+	// OCRDocumentTimeoutSec bounds all transcriptions of one document.
+	OCRDocumentTimeoutSec int
 }
 
 // AnswerConfig controls the async answer path: the API enqueues a job and tails
@@ -89,6 +96,15 @@ func (c ChatConfig) Validate(appEnv string) error {
 	}
 	if c.QueryRewriteTimeoutSec < 0 {
 		return fmt.Errorf("CHAT_QUERY_REWRITE_TIMEOUT_SECONDS must be zero or positive")
+	}
+	if c.OCRPageTimeoutSec < 0 {
+		return fmt.Errorf("OCR_PAGE_TIMEOUT_SECONDS must be zero or positive")
+	}
+	if c.OCRDocumentTimeoutSec < 0 {
+		return fmt.Errorf("OCR_DOCUMENT_TIMEOUT_SECONDS must be zero or positive")
+	}
+	if strings.TrimSpace(c.OCRVisionModel) != "" && c.Source == "local" {
+		return fmt.Errorf("OCR_VISION_MODEL requires CHAT_SOURCE=remote")
 	}
 	switch c.Source {
 	case "local":

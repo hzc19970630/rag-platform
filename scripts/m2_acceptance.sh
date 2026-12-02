@@ -231,14 +231,19 @@ request POST /api/v1/knowledge-bases/kb-dev/documents 202 "$tmp_dir/scanned-uplo
   -H 'X-Dev-User-ID: dev-user' -H 'X-Dev-Tenant-ID: dev-tenant' \
   -H "Idempotency-Key: $scan_key" -F "file=@$tmp_dir/scanned.pdf;type=application/pdf"
 scan_document_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["document"]["id"])' "$tmp_dir/scanned-upload.json")"
+# B7a: a page without a text layer is no longer "unsupported". With a vision
+# model configured it is transcribed (EVIDENCE_READY); a blank page either ends
+# empty_document/ocr_unavailable or is transcribed. Assert the terminal state is
+# one of those new outcomes instead of the retired unsupported_scanned_pdf.
 for _ in $(seq 1 30); do
   request GET "/api/v1/documents/$scan_document_id" 200 "$tmp_dir/scanned-status.json" \
     -H 'X-Dev-User-ID: dev-user' -H 'X-Dev-Tenant-ID: dev-tenant'
   scan_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pipeline"]["status"])' "$tmp_dir/scanned-status.json")"
-  [[ "$scan_status" == "FAILED" ]] && break
+  [[ "$scan_status" == "FAILED" || "$scan_status" == "EVIDENCE_READY" ]] && break
   sleep 1
 done
-[[ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pipeline"]["errorCode"])' "$tmp_dir/scanned-status.json")" == "unsupported_scanned_pdf" ]]
+scan_code="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pipeline"]["errorCode"])' "$tmp_dir/scanned-status.json")"
+[[ "$scan_status" == "EVIDENCE_READY" || "$scan_code" == "empty_document" || "$scan_code" == "ocr_unavailable" ]]
 curl -fsS "$base_url/readyz" | grep -q '"status":"ok"'
 
 # xlsx and html format coverage runs in a throwaway knowledge base, then deletes
@@ -327,10 +332,11 @@ printf 'legacy office' > "$tmp_dir/legacy.ppt"
 request POST "/api/v1/knowledge-bases/$formats_kb/documents" 400 "$tmp_dir/legacy-ppt.json" \
   -H 'X-Dev-User-ID: dev-user' -H 'X-Dev-Tenant-ID: dev-tenant' \
   -H "Idempotency-Key: m2-ppt-$(date +%s)" -F "file=@$tmp_dir/legacy.ppt;type=application/vnd.ms-powerpoint"
-printf '\x89PNG\r\n\x1a\n' > "$tmp_dir/scan.png"
-request POST "/api/v1/knowledge-bases/$formats_kb/documents" 400 "$tmp_dir/png.json" \
+# B7a accepts png/jpeg uploads; gif stays unsupported (formats policy).
+printf 'GIF89a' > "$tmp_dir/scan.gif"
+request POST "/api/v1/knowledge-bases/$formats_kb/documents" 400 "$tmp_dir/gif.json" \
   -H 'X-Dev-User-ID: dev-user' -H 'X-Dev-Tenant-ID: dev-tenant' \
-  -H "Idempotency-Key: m2-png-$(date +%s)" -F "file=@$tmp_dir/scan.png;type=image/png"
+  -H "Idempotency-Key: m2-gif-$(date +%s)" -F "file=@$tmp_dir/scan.gif;type=image/gif"
 
 request DELETE "/api/v1/knowledge-bases/$formats_kb" 204 "$tmp_dir/formats-kb-delete.json" \
   -H 'X-Dev-User-ID: dev-user' -H 'X-Dev-Tenant-ID: dev-tenant'

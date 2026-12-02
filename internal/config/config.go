@@ -14,7 +14,7 @@ import (
 )
 
 // DefaultParserVersion must stay in sync with services/docreader/main.py.
-const DefaultParserVersion = "docreader-b40-v1"
+const DefaultParserVersion = "docreader-b7a-v1"
 
 type Config struct {
 	APIAddr string
@@ -326,6 +326,9 @@ func LoadFrom(lookup Lookup) Config {
 			ToolMaxRounds:          int(reader.positive("CHAT_TOOL_MAX_ROUNDS", 3)),
 			ToolMaxCalls:           int(reader.positive("CHAT_TOOL_MAX_CALLS", 8)),
 			ToolTimeoutSec:         int(reader.positive("CHAT_TOOL_TIMEOUT_SECONDS", 20)),
+			OCRVisionModel:         strings.TrimSpace(value(lookup, "OCR_VISION_MODEL", "")),
+			OCRPageTimeoutSec:      int(reader.positive("OCR_PAGE_TIMEOUT_SECONDS", 30)),
+			OCRDocumentTimeoutSec:  int(reader.positive("OCR_DOCUMENT_TIMEOUT_SECONDS", 90)),
 		},
 		Answer: AnswerConfig{
 			AsyncEnabled:   reader.boolean("ANSWER_ASYNC_ENABLED", profileBoolDefault(profile, "ANSWER_ASYNC_ENABLED", true)),

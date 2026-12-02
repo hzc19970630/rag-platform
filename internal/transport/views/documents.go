@@ -57,6 +57,7 @@ func DocumentVersion(row models.DocumentVersion) httpapi.DocumentVersion {
 		SkippedImages:   row.SkippedImages,
 		SkippedCharts:   row.SkippedCharts,
 		SkippedNotes:    row.SkippedNotes,
+		PageCoverage:    row.PageCoverage,
 		VectorTokens:    row.VectorTokens,
 		EstimatedTokens: row.EstimatedTokens,
 		ErrorCode:       row.ErrorCode,
@@ -199,6 +200,12 @@ func DocumentIndexEstimate(view ingestion.IndexEstimate) httpapi.DocumentIndexEs
 			MaterializedRows: sheet.MaterializedRows, ByteSize: sheet.ByteSize, MaterializedAt: sheet.MaterializedAt,
 		})
 	}
+	pages := make([]httpapi.PageCoverageEntry, 0, len(view.PageCoverage))
+	for _, entry := range view.PageCoverage {
+		pages = append(pages, httpapi.PageCoverageEntry{
+			Page: entry.Page, Source: entry.Source, Reason: entry.Reason, Model: entry.Model,
+		})
+	}
 	return httpapi.DocumentIndexEstimate{
 		DocumentID: view.DocumentID, DocumentVersionID: view.DocumentVersionID, IndexMode: view.IndexMode,
 		StorageMode: view.StorageMode, ParseStatus: view.ParseStatus, ParseTruncated: view.ParseTruncated,
@@ -213,7 +220,9 @@ func DocumentIndexEstimate(view ingestion.IndexEstimate) httpapi.DocumentIndexEs
 		MaterializeReadySheets: view.MaterializeReadySheets, MaterializePartialSheets: view.MaterializePartialSheets,
 		MaterializeFailedSheets: view.MaterializeFailedSheets, MaterializeMissingSheets: view.MaterializeMissingSheets,
 		MaterializeRows: view.MaterializeRows, MaterializeBytes: view.MaterializeBytes,
-		Sheets: sheets,
+		Sheets:   sheets,
+		OCRPages: view.OCRPages, SkippedPages: view.SkippedPages, ChartPages: view.ChartPages,
+		PageCoverage: pages,
 	}
 }
 

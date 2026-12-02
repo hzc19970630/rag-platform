@@ -69,6 +69,14 @@ type RowStreamingDocumentReader interface {
 	ParseBlocksStreamRows(ctx context.Context, source SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(TableRowBatch) error) (ParseResult, error)
 }
 
+// OCRStreamingDocumentReader is the B7a variant: pages without a text layer are
+// rendered and handed to onOCR while blocks and rows stream as before. A nil
+// onOCR keeps the reader from rendering any page. onOCR runs inline; returning
+// an error aborts parsing.
+type OCRStreamingDocumentReader interface {
+	ParseBlocksStreamOCR(ctx context.Context, source SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(TableRowBatch) error, onOCR func(OCRPage) error) (ParseResult, error)
+}
+
 // TableMaterializer writes full table rows to the columnar copy (tablehouse).
 // WriteBatch returns the sheet result once the batch closes a sheet.
 type TableMaterializer interface {

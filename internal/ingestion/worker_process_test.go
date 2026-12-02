@@ -663,8 +663,14 @@ func TestWorkerParseFailurePaths(t *testing.T) {
 
 	t.Run("terminal parser code", func(t *testing.T) {
 		worker, db, _, _, reader := newWorkerFixture(t)
+		reader.result = ParseResult{ErrorCode: "document_too_complex", ErrorMessage: "too complex"}
+		expectTerminalStageFailure(t, worker, db, StageParse, "document_too_complex")
+	})
+
+	t.Run("scanned pdf without a vision model", func(t *testing.T) {
+		worker, db, _, _, reader := newWorkerFixture(t)
 		reader.result = ParseResult{ErrorCode: "unsupported_scanned_pdf", ErrorMessage: "scanned"}
-		expectTerminalStageFailure(t, worker, db, StageParse, "unsupported_scanned_pdf")
+		expectTerminalStageFailure(t, worker, db, StageParse, "ocr_unavailable")
 	})
 
 	t.Run("empty document", func(t *testing.T) {

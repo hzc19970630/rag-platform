@@ -38,7 +38,9 @@ func TestSupportedMime(t *testing.T) {
 		{"text", "a.txt", "text/plain", "text/plain", true},
 		{"legacy xls rejected", "a.xls", "application/vnd.ms-excel", "", false},
 		{"legacy ppt rejected", "a.ppt", "application/vnd.ms-powerpoint", "", false},
-		{"image rejected", "a.png", "image/png", "", false},
+		{"image accepted", "a.png", "image/png", "image/png", true},
+		{"jpeg accepted", "a.jpeg", "image/jpeg", "image/jpeg", true},
+		{"gif rejected", "a.gif", "image/gif", "", false},
 		{"extensionless rejected", "a", "", "", false},
 	}
 	for _, tc := range cases {

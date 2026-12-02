@@ -508,6 +508,15 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - MCP：`list_tables`、`table_schema`、`table_query` 与对话共用 schema，执行仍走 REST（API key 授权）；MCP 侧需显式传 `knowledgeBaseId`。
 - 解析前置（T0）：docx `w:tbl` 与 pptx `a:tbl` 转为表资产；图片/图表/脚注批注/备注页计入 `skipped_images/skipped_charts/skipped_notes` 并在文档覆盖卡片与回答 coverage 警告中展示，不作为检索证据。
 
+### 10.7 扫描件视觉 OCR（B7a）
+
+- 开关与模型：`OCR_VISION_MODEL` 指定一个目录内声明「图片输入」（`supports_vision`）的 chat 模型；留空即关闭 OCR。关闭或模型不支持时，无文本层页面逐页记为 `vision_unavailable`，不再整篇失败；只有全部页面都不可用才以 `ocr_unavailable` 失败。
+- 解析协议：docreader 逐页判定，有文本层走 pypdf；无文本页用 pypdfium2 渲染 JPEG 经 `OcrPage` 事件流式发给 worker（请求帧 `want_ocr` 决定是否渲染）。渲染预算：`OCR_MAX_PAGES`（默认 10）、`OCR_RENDER_DPI`（默认 170，长边 1600px 封顶）、`OCR_PAGE_MAX_BYTES`（默认 1.5MB）；超预算页记为 `ocr_budget_exhausted`，过大页 `page_too_large`，渲染失败 `render_failed`。
+- 转录：worker 在 parse 阶段逐页调用视觉模型（固定转录 prompt，`OCR_PAGE_TIMEOUT_SECONDS` 默认 30s，文档级 `OCR_DOCUMENT_TIMEOUT_SECONDS` 默认 90s），文本作为 `page:N` 段落块进入切块与索引。失败分类：`ocr_timeout`、`ocr_error`、`vision_unavailable`、`ocr_budget_exhausted`。
+- 成本与缓存：`ocr_cache` 以 `(tenant_id, content_hash, page, model, prompt_version)` 为键缓存转录文本与 tokens；重建/重传命中缓存不再计费，缓存同时是 OCR 配额统计来源。prompt 变更需同步升级 `OCRPromptVersion`。
+- 覆盖展示：`document_versions.page_coverage` 保存逐页清单（`page/source=text|chart|ocr|media_skipped/reason/model`）；`GET /documents/:id/index-estimate` 返回 `ocrPages/skippedPages/chartPages/pageCoverage`，文档页覆盖卡片展示逐页清单与跳过原因；重试沿用现有重建入口。
+- 升级注意：0047 迁移只加列/表（`supports_vision`、`page_coverage`、`ocr_cache`）；`PARSER_VERSION=docreader-b7a-v1`。旧文档保持原解析结果，需要 OCR 的扫描件通过重新上传或重建触发。`docreader` 镜像新增 `pypdfium2` 与 `pillow` 依赖；未配置视觉模型时（本地/离线栈）扫描件逐页跳过。
+
 ## 11. 数据库连接池
 
 - API、worker、embedctl 共用同一组连接池参数：`DATABASE_MAX_OPEN_CONNS`（默认 20）、`DATABASE_MAX_IDLE_CONNS`（默认 10）、`DATABASE_CONN_MAX_LIFETIME_SECONDS`（默认 1800）。`0` 空闲连接合法，其余非法值会让配置校验失败。

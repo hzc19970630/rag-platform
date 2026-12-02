@@ -121,6 +121,11 @@ func resultFromResponse(response *docreaderv1.ParseDocumentResponse) ports.Parse
 	for _, item := range response.Blocks {
 		result.Blocks = append(result.Blocks, blockFromProto(item))
 	}
+	for _, item := range response.SkippedOcrPages {
+		result.SkippedOCRPages = append(result.SkippedOCRPages, ports.OCRPageSkip{
+			PageNumber: int(item.PageNumber), Reason: item.Reason,
+		})
+	}
 	for _, item := range response.Sheets {
 		result.Sheets = append(result.Sheets, ports.SheetMeta{
 			Name: item.Name, Header: item.Header, DeclaredRows: item.DeclaredRows,
@@ -228,6 +233,16 @@ func (c *Client) ParseBlocksStream(ctx context.Context, source ports.SourceObjec
 // ParseBlocksStreamRows forwards full-row batches to onRows as they arrive.
 // The block events and summary are handled exactly like ParseBlocksStream.
 func (c *Client) ParseBlocksStreamRows(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(ports.TableRowBatch) error) (ports.ParseResult, error) {
+	return c.parseBlocksStream(ctx, source, content, sizeBytes, chunkBytes, onRows, nil)
+}
+
+// ParseBlocksStreamOCR additionally forwards rendered pages without a text
+// layer. A nil onOCR asks the reader not to render any page.
+func (c *Client) ParseBlocksStreamOCR(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(ports.TableRowBatch) error, onOCR func(ports.OCRPage) error) (ports.ParseResult, error) {
+	return c.parseBlocksStream(ctx, source, content, sizeBytes, chunkBytes, onRows, onOCR)
+}
+
+func (c *Client) parseBlocksStream(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(ports.TableRowBatch) error, onOCR func(ports.OCRPage) error) (ports.ParseResult, error) {
 	if chunkBytes <= 0 {
 		chunkBytes = 2 << 20
 	}
@@ -240,6 +255,7 @@ func (c *Client) ParseBlocksStreamRows(ctx context.Context, source ports.SourceO
 		DocumentVersionId: source.DocumentVersionID,
 		Filename:          source.Filename,
 		MimeType:          source.MimeType,
+		WantOcr:           onOCR != nil,
 	}); err != nil {
 		return ports.ParseResult{}, fmt.Errorf("docreader block stream metadata: %w", err)
 	}
@@ -288,6 +304,14 @@ func (c *Client) ParseBlocksStreamRows(ctx context.Context, source ports.SourceO
 				return ports.ParseResult{}, err
 			}
 		}
+		for _, item := range event.OcrPages {
+			if onOCR == nil {
+				continue
+			}
+			if err := onOCR(ocrPageFromProto(item)); err != nil {
+				return ports.ParseResult{}, err
+			}
+		}
 		for _, item := range event.Blocks {
 			blocks = append(blocks, blockFromProto(item))
 		}
@@ -301,6 +325,13 @@ func (c *Client) ParseBlocksStreamRows(ctx context.Context, source ports.SourceO
 	result := resultFromResponse(summary)
 	result.Blocks = append(blocks, result.Blocks...)
 	return result, nil
+}
+
+func ocrPageFromProto(item *docreaderv1.OcrPage) ports.OCRPage {
+	return ports.OCRPage{
+		PageNumber: int(item.PageNumber), MimeType: item.MimeType, Content: item.Content,
+		Width: int(item.Width), Height: int(item.Height), Reason: item.Reason,
+	}
 }
 
 func rowBatchFromProto(item *docreaderv1.TableRowBatch) ports.TableRowBatch {

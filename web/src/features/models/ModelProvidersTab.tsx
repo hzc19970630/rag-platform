@@ -16,6 +16,7 @@ export type DraftModel = {
   dimension: number;
   enabled: boolean;
   supportsTools: boolean;
+  supportsVision: boolean;
 };
 
 export type Draft = {
@@ -32,7 +33,7 @@ export type Draft = {
 function emptyDraft(): Draft {
   return {
     name: "", kind: "openai_compatible", baseUrl: "", apiKey: "", apiKeySet: false,
-    healthUrl: "", enabled: true, models: [{ model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true }],
+    healthUrl: "", enabled: true, models: [{ model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false }],
   };
 }
 
@@ -46,6 +47,7 @@ function draftFrom(provider: ModelProvider): Draft {
       capability: (entry.capability as DraftModel["capability"]) ?? "chat",
       version: entry.version, dimension: entry.dimension, enabled: entry.enabled,
       supportsTools: entry.supportsTools ?? entry.capability === "chat",
+      supportsVision: entry.supportsVision ?? false,
     })),
   };
 }
@@ -67,6 +69,7 @@ export function buildProviderRequest(draft: Draft): ModelProviderUpsertRequest {
         capability: entry.capability, version: entry.version.trim(),
         dimension: entry.capability === "embedding" ? entry.dimension : 0, enabled: entry.enabled,
         supports_tools: entry.capability === "chat" ? entry.supportsTools : false,
+        supports_vision: entry.capability === "chat" ? entry.supportsVision : false,
       })),
   };
 }
@@ -373,6 +376,15 @@ export function ModelProvidersTab() {
                   onChange={(checked) => patchModel(index, { supportsTools: checked })}
                 />
               </label>
+              <label className="model-field model-field-vision">
+                <Typography.Text type="secondary">{t("admin.modelProviders.supportsVision")}</Typography.Text>
+                <Switch
+                  size="small"
+                  checked={entry.capability === "chat" && entry.supportsVision}
+                  disabled={entry.capability !== "chat"}
+                  onChange={(checked) => patchModel(index, { supportsVision: checked })}
+                />
+              </label>
               <Button
                 danger
                 disabled={draft.models.length <= 1}
@@ -382,11 +394,12 @@ export function ModelProvidersTab() {
               </Button>
             </Flex>
           ))}
-          <Button onClick={() => patchDraft({ models: [...draft.models, { model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true }] })}>
+          <Button onClick={() => patchDraft({ models: [...draft.models, { model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false }] })}>
             {t("admin.modelProviders.addModel")}
           </Button>
           <Typography.Text type="secondary">{t("admin.modelProviders.embeddingHint")}</Typography.Text>
           <Typography.Text type="secondary">{t("admin.modelProviders.supportsToolsHint")}</Typography.Text>
+          <Typography.Text type="secondary">{t("admin.modelProviders.supportsVisionHint")}</Typography.Text>
           {error ? <Alert type="error" showIcon message={error} /> : null}
         </Flex>
       </Drawer>

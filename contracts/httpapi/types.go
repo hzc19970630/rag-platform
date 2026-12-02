@@ -545,30 +545,32 @@ type Document struct {
 }
 
 type DocumentVersion struct {
-	ID              string    `json:"id"`
-	DocumentID      string    `json:"documentId"`
-	TenantID        string    `json:"tenantId"`
-	KnowledgeBaseID string    `json:"knowledgeBaseId"`
-	Version         int       `json:"version"`
-	ContentHash     string    `json:"contentHash"`
-	SizeBytes       int64     `json:"sizeBytes"`
-	Status          string    `json:"status"`
-	ACLVersion      int64     `json:"aclVersion"`
-	IndexMode       string    `json:"indexMode"`
-	StorageMode     string    `json:"storageMode"`
-	ParseStatus     string    `json:"parseStatus"`
-	ParseTruncated  bool      `json:"parseTruncated"`
-	ParsedSheets    int       `json:"parsedSheets"`
-	ParsedRows      int64     `json:"parsedRows"`
-	KeywordRows     int64     `json:"keywordRows"`
-	CoverageKnown   bool      `json:"coverageKnown"`
-	VectorRows      int64     `json:"vectorRows"`
-	TotalRows       int64     `json:"totalRows"`
-	VectorSheets    int       `json:"vectorSheets"`
-	TotalSheets     int       `json:"totalSheets"`
-	SkippedImages   int       `json:"skippedImages"`
-	SkippedCharts   int       `json:"skippedCharts"`
-	SkippedNotes    int       `json:"skippedNotes"`
+	ID              string `json:"id"`
+	DocumentID      string `json:"documentId"`
+	TenantID        string `json:"tenantId"`
+	KnowledgeBaseID string `json:"knowledgeBaseId"`
+	Version         int    `json:"version"`
+	ContentHash     string `json:"contentHash"`
+	SizeBytes       int64  `json:"sizeBytes"`
+	Status          string `json:"status"`
+	ACLVersion      int64  `json:"aclVersion"`
+	IndexMode       string `json:"indexMode"`
+	StorageMode     string `json:"storageMode"`
+	ParseStatus     string `json:"parseStatus"`
+	ParseTruncated  bool   `json:"parseTruncated"`
+	ParsedSheets    int    `json:"parsedSheets"`
+	ParsedRows      int64  `json:"parsedRows"`
+	KeywordRows     int64  `json:"keywordRows"`
+	CoverageKnown   bool   `json:"coverageKnown"`
+	VectorRows      int64  `json:"vectorRows"`
+	TotalRows       int64  `json:"totalRows"`
+	VectorSheets    int    `json:"vectorSheets"`
+	TotalSheets     int    `json:"totalSheets"`
+	SkippedImages   int    `json:"skippedImages"`
+	SkippedCharts   int    `json:"skippedCharts"`
+	SkippedNotes    int    `json:"skippedNotes"`
+	// PageCoverage is the raw B7a per-page manifest JSON.
+	PageCoverage    string    `json:"pageCoverage"`
 	VectorTokens    int64     `json:"vectorTokens"`
 	EstimatedTokens int64     `json:"estimatedTokens"`
 	ErrorCode       string    `json:"errorCode"`
@@ -743,36 +745,49 @@ type SheetCoverage struct {
 	MaterializedAt    *time.Time `json:"materializedAt,omitempty"`
 }
 
+// PageCoverageEntry is one row of the B7a per-page manifest. source is
+// text|chart|ocr|media_skipped; reason is set for skipped pages.
+type PageCoverageEntry struct {
+	Page   int    `json:"page"`
+	Source string `json:"source"`
+	Reason string `json:"reason,omitempty"`
+	Model  string `json:"model,omitempty"`
+}
+
 type DocumentIndexEstimate struct {
-	DocumentID               string          `json:"documentId"`
-	DocumentVersionID        string          `json:"documentVersionId"`
-	IndexMode                string          `json:"indexMode"`
-	StorageMode              string          `json:"storageMode"`
-	ParseStatus              string          `json:"parseStatus"`
-	ParseTruncated           bool            `json:"parseTruncated"`
-	CoverageKnown            bool            `json:"coverageKnown"`
-	TableCount               int64           `json:"tableCount"`
-	TotalRows                int64           `json:"totalRows"`
-	ParsedRows               int64           `json:"parsedRows"`
-	KeywordRows              int64           `json:"keywordRows"`
-	VectorRows               int64           `json:"vectorRows"`
-	TotalSheets              int             `json:"totalSheets"`
-	ParsedSheets             int             `json:"parsedSheets"`
-	VectorSheets             int             `json:"vectorSheets"`
-	SkippedImages            int             `json:"skippedImages"`
-	SkippedCharts            int             `json:"skippedCharts"`
-	SkippedNotes             int             `json:"skippedNotes"`
-	CurrentVectorTokens      int64           `json:"currentVectorTokens"`
-	DeepEstimatedTokens      int64           `json:"deepEstimatedTokens"`
-	DeepEstimatedMinutes     float64         `json:"deepEstimatedMinutes"`
-	TPMBudget                int64           `json:"tpmBudget"`
-	MaterializeReadySheets   int             `json:"materializeReadySheets"`
-	MaterializePartialSheets int             `json:"materializePartialSheets"`
-	MaterializeFailedSheets  int             `json:"materializeFailedSheets"`
-	MaterializeMissingSheets int             `json:"materializeMissingSheets"`
-	MaterializeRows          int64           `json:"materializeRows"`
-	MaterializeBytes         int64           `json:"materializeBytes"`
-	Sheets                   []SheetCoverage `json:"sheets"`
+	DocumentID               string              `json:"documentId"`
+	DocumentVersionID        string              `json:"documentVersionId"`
+	IndexMode                string              `json:"indexMode"`
+	StorageMode              string              `json:"storageMode"`
+	ParseStatus              string              `json:"parseStatus"`
+	ParseTruncated           bool                `json:"parseTruncated"`
+	CoverageKnown            bool                `json:"coverageKnown"`
+	TableCount               int64               `json:"tableCount"`
+	TotalRows                int64               `json:"totalRows"`
+	ParsedRows               int64               `json:"parsedRows"`
+	KeywordRows              int64               `json:"keywordRows"`
+	VectorRows               int64               `json:"vectorRows"`
+	TotalSheets              int                 `json:"totalSheets"`
+	ParsedSheets             int                 `json:"parsedSheets"`
+	VectorSheets             int                 `json:"vectorSheets"`
+	SkippedImages            int                 `json:"skippedImages"`
+	SkippedCharts            int                 `json:"skippedCharts"`
+	SkippedNotes             int                 `json:"skippedNotes"`
+	CurrentVectorTokens      int64               `json:"currentVectorTokens"`
+	DeepEstimatedTokens      int64               `json:"deepEstimatedTokens"`
+	DeepEstimatedMinutes     float64             `json:"deepEstimatedMinutes"`
+	TPMBudget                int64               `json:"tpmBudget"`
+	MaterializeReadySheets   int                 `json:"materializeReadySheets"`
+	MaterializePartialSheets int                 `json:"materializePartialSheets"`
+	MaterializeFailedSheets  int                 `json:"materializeFailedSheets"`
+	MaterializeMissingSheets int                 `json:"materializeMissingSheets"`
+	MaterializeRows          int64               `json:"materializeRows"`
+	MaterializeBytes         int64               `json:"materializeBytes"`
+	Sheets                   []SheetCoverage     `json:"sheets"`
+	OCRPages                 int                 `json:"ocrPages"`
+	SkippedPages             int                 `json:"skippedPages"`
+	ChartPages               int                 `json:"chartPages"`
+	PageCoverage             []PageCoverageEntry `json:"pageCoverage"`
 }
 
 type DocumentIndexModeRequest struct {
@@ -1698,17 +1713,18 @@ type OpsMetrics map[string]any
 // B13 tenant model catalog. The admin surface manages providers; the catalog
 // endpoint is the read-only merged view used by knowledge-base settings.
 type ModelCatalogEntry struct {
-	ID            string `json:"id"`
-	ProviderID    string `json:"providerId"`
-	Provider      string `json:"provider"`
-	Model         string `json:"model"`
-	DisplayName   string `json:"displayName"`
-	Capability    string `json:"capability"`
-	Version       string `json:"version"`
-	Dimension     int    `json:"dimension"`
-	Source        string `json:"source"`
-	Enabled       bool   `json:"enabled"`
-	SupportsTools bool   `json:"supportsTools"`
+	ID             string `json:"id"`
+	ProviderID     string `json:"providerId"`
+	Provider       string `json:"provider"`
+	Model          string `json:"model"`
+	DisplayName    string `json:"displayName"`
+	Capability     string `json:"capability"`
+	Version        string `json:"version"`
+	Dimension      int    `json:"dimension"`
+	Source         string `json:"source"`
+	Enabled        bool   `json:"enabled"`
+	SupportsTools  bool   `json:"supportsTools"`
+	SupportsVision bool   `json:"supportsVision"`
 }
 
 type ModelCatalog struct {
@@ -1733,13 +1749,14 @@ type ModelProviderList struct {
 }
 
 type ModelCatalogEntryRequest struct {
-	Model         string `json:"model" binding:"required"`
-	DisplayName   string `json:"display_name"`
-	Capability    string `json:"capability" binding:"required"`
-	Version       string `json:"version"`
-	Dimension     int    `json:"dimension"`
-	Enabled       *bool  `json:"enabled"`
-	SupportsTools *bool  `json:"supports_tools"`
+	Model          string `json:"model" binding:"required"`
+	DisplayName    string `json:"display_name"`
+	Capability     string `json:"capability" binding:"required"`
+	Version        string `json:"version"`
+	Dimension      int    `json:"dimension"`
+	Enabled        *bool  `json:"enabled"`
+	SupportsTools  *bool  `json:"supports_tools"`
+	SupportsVision *bool  `json:"supports_vision"`
 }
 
 // ModelProviderUpsertRequest is a whole-provider write: Models replaces the

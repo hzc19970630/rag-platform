@@ -195,4 +195,24 @@ type ParseResult struct {
 	SkippedImages     int
 	SkippedCharts     int
 	SkippedNotes      int
+	// SkippedOCRPages names pages the reader could not hand to the worker
+	// (budget, renderer, unrequested OCR), with the reason per page.
+	SkippedOCRPages []OCRPageSkip
+}
+
+// OCRPage is one rendered page without a text layer. The worker transcribes it
+// with the configured vision model; bytes never enter the block stream.
+type OCRPage struct {
+	PageNumber int
+	MimeType   string
+	Content    []byte
+	Width      int
+	Height     int
+	Reason     string
+}
+
+// OCRPageSkip is one page the reader refused to render for OCR.
+type OCRPageSkip struct {
+	PageNumber int
+	Reason     string
 }
