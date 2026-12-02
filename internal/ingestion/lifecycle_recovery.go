@@ -115,14 +115,14 @@ func (s *Service) restartDeletionCancelledPipeline(ctx context.Context, principa
 		byStage[stage.Stage] = stage
 	}
 	target := restartTargetStage(stages)
-	if target == "" {
-		return false, nil
-	}
 	now := time.Now()
 	// The evidence package survived the delete, so the document is already
 	// searchable. The pipeline can still show CANCELLED when the delete landed
 	// between the index transaction and its stage completion; settle the records
-	// instead of re-running work that already happened.
+	// instead of re-running work that already happened. This must run before the
+	// empty-target return: a pipeline cancelled after its last stage succeeded
+	// has no restart target but still needs its terminal row settled, or the
+	// document view keeps reporting CANCELLED forever.
 	if ready {
 		err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 			for _, stage := range stageOrder {
@@ -154,6 +154,11 @@ func (s *Service) restartDeletionCancelledPipeline(ctx context.Context, principa
 			return false, fmt.Errorf("finish restored pipeline: %w", err)
 		}
 		return true, nil
+	}
+	if target == "" {
+		// Every stage succeeded but no evidence survived, so there is nothing to
+		// resume and nothing searchable to settle.
+		return false, nil
 	}
 	predecessor := StatusBeforeStage(target)
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
