@@ -100,6 +100,7 @@ func TestBuildPageCoverageMergesSources(t *testing.T) {
 		Blocks: []DocumentBlock{
 			{PageNumber: 1, Kind: "paragraph", Text: "native", SourcePath: "page:1"},
 			{PageNumber: 2, Kind: "paragraph", Text: "ocr", SourcePath: "ocr:page:2"},
+			{PageNumber: 5, Kind: "paragraph", Text: "Revenue: Q1=120", SourcePath: "chart:ppt/charts/chart1.xml"},
 		},
 		SkippedOCRPages: []OCRPageSkip{
 			{PageNumber: 3, Reason: OCRSkipBudgetExhausted},
@@ -109,8 +110,11 @@ func TestBuildPageCoverageMergesSources(t *testing.T) {
 	coverage := buildPageCoverage(result, map[int]OCRTranscript{
 		2: {Text: "ocr", Model: "qwen4-max"},
 	}, true)
-	if len(coverage) != 4 {
+	if len(coverage) != 5 {
 		t.Fatalf("coverage = %+v", coverage)
+	}
+	if coverage[4].Page != 5 || coverage[4].Source != CoverageSourceChart {
+		t.Fatalf("page 5 = %+v", coverage[4])
 	}
 	if coverage[0].Page != 1 || coverage[0].Source != CoverageSourceText {
 		t.Fatalf("page 1 = %+v", coverage[0])
@@ -123,5 +127,24 @@ func TestBuildPageCoverageMergesSources(t *testing.T) {
 	}
 	if coverage[3].Page != 4 || coverage[3].Reason != OCRSkipVisionUnavailable {
 		t.Fatalf("page 4 = %+v", coverage[3])
+	}
+}
+
+func TestBuildPageCoverageKeepsChartBesideText(t *testing.T) {
+	result := ParseResult{
+		Blocks: []DocumentBlock{
+			{PageNumber: 1, Kind: "paragraph", Text: "slide", SourcePath: "page:1"},
+			{PageNumber: 1, Kind: "paragraph", Text: "Revenue: Q1=120", SourcePath: "chart:ppt/charts/chart1.xml"},
+		},
+	}
+	coverage := buildPageCoverage(result, nil, false)
+	if len(coverage) != 2 {
+		t.Fatalf("coverage = %+v", coverage)
+	}
+	if coverage[0].Page != 1 || coverage[0].Source != CoverageSourceText {
+		t.Fatalf("text entry = %+v", coverage[0])
+	}
+	if coverage[1].Page != 1 || coverage[1].Source != CoverageSourceChart {
+		t.Fatalf("chart entry = %+v", coverage[1])
 	}
 }

@@ -75,11 +75,19 @@ def coverage_of(document):
 
 
 def main():
+    word_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    sheet_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    slide_mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     fixtures = {}
     for name, mime in (
         ("scanned.pdf", "application/pdf"),
         ("mixed.pdf", "application/pdf"),
         ("scanned.jpg", "image/jpeg"),
+        ("textbox.docx", word_mime),
+        ("media.xlsx", sheet_mime),
+        ("chart.pptx", slide_mime),
+        ("smartart.pptx", slide_mime),
+        ("image_slide.pptx", slide_mime),
     ):
         path = os.path.join(FIXTURES, name)
         if not os.path.exists(path):
@@ -105,6 +113,11 @@ def main():
             "scanned.pdf": ["ocr"],
             "mixed.pdf": ["text", "ocr"],
             "scanned.jpg": ["ocr"],
+            "image_slide.pptx": ["ocr"],
+            "chart.pptx": ["text", "chart"],
+            "textbox.docx": [],
+            "media.xlsx": [],
+            "smartart.pptx": ["text"],
         }
         for name, sources in expectations.items():
             coverage, estimate = coverage_of(documents[name])
@@ -114,17 +127,23 @@ def main():
                 assert estimate.get("ocrPages") == 1, f"{name} ocrPages = {estimate.get('ocrPages')}"
                 ocr = [entry for entry in coverage if entry["source"] == "ocr"][0]
                 assert ocr.get("model"), f"{name} OCR page has no model: {ocr}"
+            if "chart" in sources:
+                assert estimate.get("chartPages") == 1, f"{name} chartPages = {estimate.get('chartPages')}"
             print(f"coverage: {name} -> {got}")
 
-        search = json_request("POST", "/search", {
-            "query": "What is the demo invoice total amount?",
-            "knowledgeBaseId": kb,
-        })
-        items = search.get("items") or []
-        assert items, search
-        contents = [item.get("content") or "" for item in items]
-        assert any("300" in text for text in contents), contents
-        print(f"search: {len(items)} hits, invoice total found")
+        searches = [
+            ("What is the demo invoice total amount?", ["300"]),
+            ("Which approval code is boxed on the invoice?", ["ZX-77"]),
+            ("What is the quarterly revenue for Q1?", ["Q1=120"]),
+            ("Who signs off in the approval flow?", ["Finance sign-off"]),
+        ]
+        for query, needles in searches:
+            search = json_request("POST", "/search", {"query": query, "knowledgeBaseId": kb})
+            items = search.get("items") or []
+            assert items, search
+            contents = [item.get("content") or "" for item in items]
+            assert any(all(needle in text for needle in needles) for text in contents), (query, contents)
+            print(f"search: {len(items)} hits for {needles[0]}")
         print("B7a acceptance: ok")
     finally:
         request("DELETE", f"/knowledge-bases/{kb}", expected=204)

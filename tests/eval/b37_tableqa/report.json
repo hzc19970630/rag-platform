@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-25T17:20:06.083707+00:00",
+  "generatedAt": "2026-12-03T06:18:14.953466+00:00",
   "baseUrl": "http://localhost:8082",
   "tenant": "dev-tenant",
   "fixture": {
@@ -30,7 +30,7 @@
             "operation": "count",
             "column": null,
             "confidence": 1,
-            "latencyMs": 79.9,
+            "latencyMs": 54.7,
             "error": null,
             "notes": [],
             "values": [
@@ -62,7 +62,7 @@
             "operation": "sum",
             "column": "数量",
             "confidence": 1,
-            "latencyMs": 108.4,
+            "latencyMs": 40.2,
             "error": null,
             "notes": [],
             "values": [
@@ -94,7 +94,7 @@
             "operation": "avg",
             "column": "金额",
             "confidence": 1,
-            "latencyMs": 107.9,
+            "latencyMs": 36.8,
             "error": null,
             "notes": [],
             "values": [
@@ -126,7 +126,7 @@
             "operation": "max",
             "column": "金额",
             "confidence": 1,
-            "latencyMs": 82.0,
+            "latencyMs": 34.5,
             "error": null,
             "notes": [],
             "values": [
@@ -158,7 +158,7 @@
             "operation": "top",
             "column": "金额",
             "confidence": 1,
-            "latencyMs": 78.0,
+            "latencyMs": 24.9,
             "error": null,
             "notes": [
               "ordered by 金额 descending"
@@ -187,7 +187,7 @@
             "operation": "top",
             "column": "库存量",
             "confidence": 1,
-            "latencyMs": 72.9,
+            "latencyMs": 24.2,
             "error": null,
             "notes": [
               "ordered by 库存量 ascending"
@@ -216,7 +216,7 @@
             "operation": "rows",
             "column": null,
             "confidence": 0.75,
-            "latencyMs": 94.6,
+            "latencyMs": 32.3,
             "error": null,
             "notes": [],
             "values": [],
@@ -237,7 +237,7 @@
             "operation": "rows",
             "column": null,
             "confidence": 0.75,
-            "latencyMs": 62.3,
+            "latencyMs": 27.9,
             "error": null,
             "notes": [],
             "values": [],
@@ -277,7 +277,7 @@
             "operation": "",
             "column": null,
             "confidence": 0.97,
-            "latencyMs": 26.6,
+            "latencyMs": 8.3,
             "error": null,
             "notes": [],
             "values": [
@@ -302,7 +302,7 @@
             "operation": "",
             "column": null,
             "confidence": 0.85,
-            "latencyMs": 4.8,
+            "latencyMs": 2.2,
             "error": null,
             "notes": [],
             "values": [
@@ -324,8 +324,8 @@
         "traceabilityRate": 1.0,
         "lookupHitRate": 1.0,
         "citationRowAccuracy": 1.0,
-        "latencyP50Ms": 78.0,
-        "latencyP95Ms": 108.4,
+        "latencyP50Ms": 27.9,
+        "latencyP95Ms": 54.7,
         "feedback": "not_collected"
       },
       "search": {
@@ -335,39 +335,39 @@
             "question": "A-0100 金额",
             "key": "A-0100",
             "hitAtK": true,
-            "hitRank": 1,
+            "hitRank": 2,
             "evidenceKinds": [
               ""
             ],
-            "tokenEstimate": 1616,
-            "recallLatencyMs": 123,
-            "latencyMs": 126.6
+            "tokenEstimate": 1640,
+            "recallLatencyMs": 238,
+            "latencyMs": 240.6
           },
           {
             "id": "search-inventory-row",
             "question": "商品-0150 仓库",
             "key": "商品-0150",
             "hitAtK": true,
-            "hitRank": 1,
+            "hitRank": 2,
             "evidenceKinds": [
               ""
             ],
-            "tokenEstimate": 1456,
-            "recallLatencyMs": 177,
-            "latencyMs": 202.0
+            "tokenEstimate": 1590,
+            "recallLatencyMs": 178,
+            "latencyMs": 181.3
           },
           {
             "id": "search-order-last",
             "question": "A-0300 金额",
             "key": "A-0300",
             "hitAtK": true,
-            "hitRank": 1,
+            "hitRank": 2,
             "evidenceKinds": [
               ""
             ],
-            "tokenEstimate": 1750,
-            "recallLatencyMs": 117,
-            "latencyMs": 120.7
+            "tokenEstimate": 1611,
+            "recallLatencyMs": 345,
+            "latencyMs": 348.6
           },
           {
             "id": "search-customer",
@@ -378,15 +378,15 @@
             "evidenceKinds": [
               ""
             ],
-            "tokenEstimate": 2145,
-            "recallLatencyMs": 132,
-            "latencyMs": 145.6
+            "tokenEstimate": 1278,
+            "recallLatencyMs": 131,
+            "latencyMs": 136.4
           }
         ],
         "hitAtK": 1.0,
-        "tokenEstimateAvg": 1741.75,
-        "latencyP50Ms": 126.6,
-        "latencyP95Ms": 202.0
+        "tokenEstimateAvg": 1529.75,
+        "latencyP50Ms": 181.3,
+        "latencyP95Ms": 348.6
       }
     },
     "deep": {
@@ -404,7 +404,7 @@
             "operation": "count",
             "column": null,
             "confidence": 1,
-            "latencyMs": 51.6,
+            "latencyMs": 69.0,
             "error": null,
             "notes": [],
             "values": [
@@ -436,7 +436,7 @@
             "operation": "sum",
             "column": "数量",
             "confidence": 1,
-            "latencyMs": 84.6,
+            "latencyMs": 39.9,
             "error": null,
             "notes": [],
             "values": [
@@ -468,7 +468,7 @@
             "operation": "avg",
             "column": "金额",
             "confidence": 1,
-            "latencyMs": 73.3,
+            "latencyMs": 45.6,
             "error": null,
             "notes": [],
             "values": [
@@ -500,7 +500,7 @@
             "operation": "max",
             "column": "金额",
             "confidence": 1,
-            "latencyMs": 73.4,
+            "latencyMs": 37.7,
             "error": null,
             "notes": [],
             "values": [
@@ -532,7 +532,7 @@
             "operation": "top",
             "column": "金额",
             "confidence": 1,
-            "latencyMs": 51.1,
+            "latencyMs": 26.7,
             "error": null,
             "notes": [
               "ordered by 金额 descending"
@@ -561,7 +561,7 @@
             "operation": "top",
             "column": "库存量",
             "confidence": 1,
-            "latencyMs": 71.3,
+            "latencyMs": 26.9,
             "error": null,
             "notes": [
               "ordered by 库存量 ascending"
@@ -590,7 +590,7 @@
             "operation": "rows",
             "column": null,
             "confidence": 0.75,
-            "latencyMs": 66.1,
+            "latencyMs": 36.0,
             "error": null,
             "notes": [],
             "values": [],
@@ -611,7 +611,7 @@
             "operation": "rows",
             "column": null,
             "confidence": 0.75,
-            "latencyMs": 59.0,
+            "latencyMs": 29.3,
             "error": null,
             "notes": [],
             "values": [],
@@ -651,7 +651,7 @@
             "operation": "",
             "column": null,
             "confidence": 0.97,
-            "latencyMs": 16.9,
+            "latencyMs": 2.2,
             "error": null,
             "notes": [],
             "values": [
@@ -676,7 +676,7 @@
             "operation": "",
             "column": null,
             "confidence": 0.85,
-            "latencyMs": 6.3,
+            "latencyMs": 2.1,
             "error": null,
             "notes": [],
             "values": [
@@ -698,8 +698,8 @@
         "traceabilityRate": 1.0,
         "lookupHitRate": 1.0,
         "citationRowAccuracy": 1.0,
-        "latencyP50Ms": 59.0,
-        "latencyP95Ms": 84.6,
+        "latencyP50Ms": 29.3,
+        "latencyP95Ms": 69.0,
         "feedback": "not_collected"
       },
       "search": {
@@ -713,9 +713,9 @@
             "evidenceKinds": [
               ""
             ],
-            "tokenEstimate": 2011,
-            "recallLatencyMs": 105,
-            "latencyMs": 129.6
+            "tokenEstimate": 2038,
+            "recallLatencyMs": 155,
+            "latencyMs": 157.5
           },
           {
             "id": "search-inventory-row",
@@ -727,21 +727,21 @@
               ""
             ],
             "tokenEstimate": 1813,
-            "recallLatencyMs": 163,
-            "latencyMs": 183.3
+            "recallLatencyMs": 124,
+            "latencyMs": 127.4
           },
           {
             "id": "search-order-last",
             "question": "A-0300 金额",
             "key": "A-0300",
             "hitAtK": true,
-            "hitRank": 1,
+            "hitRank": 3,
             "evidenceKinds": [
               ""
             ],
             "tokenEstimate": 2145,
-            "recallLatencyMs": 104,
-            "latencyMs": 108.4
+            "recallLatencyMs": 121,
+            "latencyMs": 123.8
           },
           {
             "id": "search-customer",
@@ -753,18 +753,18 @@
               ""
             ],
             "tokenEstimate": 2145,
-            "recallLatencyMs": 126,
-            "latencyMs": 129.1
+            "recallLatencyMs": 133,
+            "latencyMs": 135.0
           }
         ],
         "hitAtK": 1.0,
-        "tokenEstimateAvg": 2028.5,
-        "latencyP50Ms": 129.1,
-        "latencyP95Ms": 183.3
+        "tokenEstimateAvg": 2035.25,
+        "latencyP50Ms": 127.4,
+        "latencyP95Ms": 157.5
       }
     }
   },
-  "documentId": "doc-c131cc221a3f79453d099e8b",
+  "documentId": "doc-f0673eb33d165e8ce4d42ba2",
   "assets": [
     {
       "sheet": "库存",
@@ -782,14 +782,14 @@
     "ask.answerAccuracy": 0.0,
     "ask.lookupHitRate": 0.0,
     "ask.traceabilityRate": 0.0,
-    "ask.latencyP95Ms": -23.8,
+    "ask.latencyP95Ms": 14.3,
     "search.hitAtK": 0.0,
-    "search.tokenEstimateAvg": 286.75,
-    "search.latencyP95Ms": -18.7
+    "search.tokenEstimateAvg": 505.5,
+    "search.latencyP95Ms": -191.1
   },
   "observations": [
     "routing/answer/lookup rates are index-mode independent because /tables/ask executes over the B39 columnar copy",
-    "search hit@10 delta 0.000, average evidence tokens delta 286.75, search p95 delta -18.7ms"
+    "search hit@10 delta 0.000, average evidence tokens delta 505.5, search p95 delta -191.1ms"
   ],
   "gate": {
     "routingAccuracy": 1.0,

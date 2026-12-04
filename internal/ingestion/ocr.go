@@ -185,14 +185,27 @@ func mergeOCRBlocks(blocks, extra []DocumentBlock) []DocumentBlock {
 // per-page manifest. Pages without an entry are not padded.
 func buildPageCoverage(result ParseResult, transcripts map[int]OCRTranscript, ocrDisabled bool) []PageCoverageEntry {
 	entries := map[int]PageCoverageEntry{}
+	chartPages := map[int]bool{}
 	for _, block := range result.Blocks {
 		if block.PageNumber <= 0 || strings.HasPrefix(block.SourcePath, "ocr:page:") {
 			continue
 		}
-		if _, exists := entries[block.PageNumber]; exists {
+		isChart := strings.HasPrefix(block.SourcePath, "chart:")
+		if isChart {
+			chartPages[block.PageNumber] = true
+		}
+		existing, exists := entries[block.PageNumber]
+		if exists {
+			if !isChart && existing.Source == CoverageSourceChart {
+				entries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: CoverageSourceText}
+			}
 			continue
 		}
-		entries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: CoverageSourceText}
+		source := CoverageSourceText
+		if isChart {
+			source = CoverageSourceChart
+		}
+		entries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: source}
 	}
 	add := func(entry PageCoverageEntry) {
 		if existing, ok := entries[entry.Page]; ok && existing.Source == CoverageSourceText {
@@ -214,14 +227,27 @@ func buildPageCoverage(result ParseResult, transcripts map[int]OCRTranscript, oc
 		}
 		add(PageCoverageEntry{Page: page, Source: CoverageSourceOCR, Model: transcript.Model})
 	}
-	pages := make([]int, 0, len(entries))
+	pageSet := map[int]bool{}
 	for page := range entries {
+		pageSet[page] = true
+	}
+	for page := range chartPages {
+		pageSet[page] = true
+	}
+	pages := make([]int, 0, len(pageSet))
+	for page := range pageSet {
 		pages = append(pages, page)
 	}
 	sort.Ints(pages)
 	coverage := make([]PageCoverageEntry, 0, len(pages))
 	for _, page := range pages {
-		coverage = append(coverage, entries[page])
+		entry, ok := entries[page]
+		if ok {
+			coverage = append(coverage, entry)
+		}
+		if chartPages[page] && (!ok || entry.Source != CoverageSourceChart) {
+			coverage = append(coverage, PageCoverageEntry{Page: page, Source: CoverageSourceChart})
+		}
 	}
 	return coverage
 }

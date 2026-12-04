@@ -88,7 +88,26 @@ def main():
     with open(os.path.join(out_dir, "mixed.pdf"), "wb") as handle:
         writer.write(handle)
 
-    print(f"fixtures written to {out_dir}: text.pdf scanned.pdf mixed.pdf scanned.jpg")
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import b7a_office_fixtures as office
+
+    with open(os.path.join(out_dir, "scanned.jpg"), "rb") as handle:
+        slide_image = handle.read()
+    office_docs = {
+        "textbox.docx": office.textbox_docx(),
+        "media.xlsx": office.media_xlsx(),
+        "chart.pptx": office.chart_pptx(),
+        "smartart.pptx": office.smartart_pptx(),
+        "image_slide.pptx": office.image_slide_pptx(slide_image),
+    }
+    for name, payload in office_docs.items():
+        with open(os.path.join(out_dir, name), "wb") as handle:
+            handle.write(payload)
+
+    print(
+        "fixtures written to %s: text.pdf scanned.pdf mixed.pdf scanned.jpg %s"
+        % (out_dir, " ".join(sorted(office_docs)))
+    )
 
 
 if __name__ == "__main__":

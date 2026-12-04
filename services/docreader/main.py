@@ -1,3 +1,4 @@
+import copy
 import csv
 import hashlib
 import html.parser
@@ -43,7 +44,7 @@ def _env_int(name, default):
         return default
 
 
-PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b7a-v1")
+PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b7a2-v1")
 SCHEMA_VERSION = "NormalizedDocumentV1"
 
 WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -55,6 +56,8 @@ NS_SML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 NS_PML = "http://schemas.openxmlformats.org/presentationml/2006/main"
 NS_DML = "http://schemas.openxmlformats.org/drawingml/2006/main"
 NS_C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+NS_XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+NS_DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 NS_OFFICE_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
 
@@ -123,6 +126,9 @@ OCR_RENDER_DPI = _env_int("OCR_RENDER_DPI", 170)
 OCR_PAGE_MAX_BYTES = _env_int("OCR_PAGE_MAX_BYTES", 1536 * 1024)
 OCR_RENDER_MAX_EDGE = _env_int("OCR_RENDER_MAX_EDGE", 1600)
 OCR_JPEG_QUALITIES = (80, 65, 50)
+# B7a-2 chart textization bounds: one line per series, bounded points.
+CHART_MAX_SERIES = _env_int("CHART_MAX_SERIES", 4)
+CHART_MAX_POINTS = _env_int("CHART_MAX_POINTS", 12)
 IMAGE_PNG_MIME = "image/png"
 IMAGE_JPEG_MIME = "image/jpeg"
 _SPOOL_LOCK = threading.Lock()
@@ -341,6 +347,9 @@ def _docx_media_counts(archive, body):
     for drawing in body.iter(f"{{{NS_W}}}drawing"):
         if drawing.find(f".//{{{NS_C}}}chart") is not None:
             charts += 1
+        elif drawing.find(f".//{{{NS_W}}}txbxContent") is not None:
+            # The box text becomes a textbox block; the drawing carries no media.
+            continue
         else:
             images += 1
     for tag in ("pict", "object"):
@@ -370,6 +379,36 @@ def _docx_media_counts(archive, body):
     return images, charts, notes
 
 
+def _strip_textboxes(node):
+    """Remove text-box content before host paragraph text is read, so the box
+    text is not glued onto the containing paragraph twice."""
+    for parent in list(node.iter()):
+        for child in list(parent):
+            if child.tag == f"{{{NS_W}}}txbxContent":
+                parent.remove(child)
+    return node
+
+
+def _docx_textbox_blocks(body, heading, stem):
+    blocks = []
+    seen = set()
+    index = 0
+    for textbox in body.iter(f"{{{NS_W}}}txbxContent"):
+        paragraphs = []
+        for paragraph in textbox.iter(f"{{{NS_W}}}p"):
+            text = _collapse("".join(item.text or "" for item in paragraph.iter(f"{{{NS_W}}}t")))
+            if text:
+                paragraphs.append(text)
+        joined = "\n".join(paragraphs).strip()
+        # mc:Choice/mc:Fallback carry the same box twice; dedupe by text.
+        if not joined or joined in seen:
+            continue
+        seen.add(joined)
+        index += 1
+        blocks.append(block(f"textbox-{index}", "paragraph", joined, heading or stem, 0, f"textbox:{index}"))
+    return blocks
+
+
 def parse_docx(source, filename="", row_sink=None):
     stem = os.path.splitext(os.path.basename(filename))[0] or "document"
     with _OoxmlArchive(source) as archive:
@@ -377,7 +416,15 @@ def parse_docx(source, filename="", row_sink=None):
         root = ElementTree.fromstring(xml)
         body = root.find(f"{{{NS_W}}}body")
         images, charts, notes = _docx_media_counts(archive, body)
-    _stats_add_skipped(images=images, charts=charts, notes=notes)
+        chart_texts = []
+        for name in sorted(archive.names):
+            if not (name.startswith("word/charts/") and name.endswith(".xml")):
+                continue
+            chart = _chart_text(archive, name)
+            if chart:
+                chart_texts.append((name, chart))
+    charts -= len(chart_texts)
+    _stats_add_skipped(images=images, charts=max(charts, 0), notes=notes)
     blocks = []
     title = ""
     last_heading = ""
@@ -388,7 +435,8 @@ def parse_docx(source, filename="", row_sink=None):
     for node in nodes:
         if node.tag == f"{{{NS_W}}}p":
             paragraph_index += 1
-            text = "".join(item.text or "" for item in node.iter(f"{{{NS_W}}}t")).strip()
+            stripped = _strip_textboxes(copy.deepcopy(node))
+            text = "".join(item.text or "" for item in stripped.iter(f"{{{NS_W}}}t")).strip()
             if not text:
                 continue
             style = node.find(f"{{{NS_W}}}pPr/{{{NS_W}}}pStyle")
@@ -428,6 +476,12 @@ def parse_docx(source, filename="", row_sink=None):
         blocks.extend(table_blocks)
         if len(blocks) >= MAX_TOTAL_BLOCKS:
             break
+    for index, (name, chart) in enumerate(chart_texts):
+        if len(blocks) >= MAX_TOTAL_BLOCKS:
+            break
+        blocks.append(block(f"chart-{index + 1}", "paragraph", chart[:MAX_BLOCK_CHARS], last_heading or stem, 0, f"chart:{name}"))
+    if len(blocks) < MAX_TOTAL_BLOCKS:
+        blocks.extend(_docx_textbox_blocks(body, last_heading, stem)[: MAX_TOTAL_BLOCKS - len(blocks)])
     return blocks, title
 
 
@@ -1211,6 +1265,31 @@ def _sheet_blocks(archive, heading_root, sheet_name, target, prefix, block_budge
     return blocks, meta
 
 
+def _xlsx_media_counts(archive, sheet_targets):
+    """Count spreadsheet images (xdr:pic) and charts referenced by drawings.
+    Charts and pictures never become text here; the counts keep coverage
+    honest without entering the block/vector budget."""
+    images = 0
+    charts = 0
+    seen_drawings = set()
+    for _, target in sheet_targets:
+        relationships = _relationships(archive, target, posixpath.dirname(target))
+        for rel_type, rel_target in relationships.values():
+            if not rel_type.endswith("/drawing") or rel_target in seen_drawings:
+                continue
+            seen_drawings.add(rel_target)
+            if not archive.has(rel_target):
+                continue
+            try:
+                root = archive.read_xml(rel_target)
+            except ValueError:
+                continue
+            images += sum(1 for _ in root.iter(f"{{{NS_XDR}}}pic"))
+            drawing_rels = _relationships(archive, rel_target, posixpath.dirname(rel_target))
+            charts += sum(1 for rel_type, _ in drawing_rels.values() if rel_type.endswith("/chart"))
+    return images, charts
+
+
 def parse_xlsx(source, filename, row_sink=None):
     stem = os.path.splitext(os.path.basename(filename))[0] or "workbook"
     row_budget = [MAX_TABLE_ROWS]
@@ -1226,6 +1305,8 @@ def parse_xlsx(source, filename, row_sink=None):
             if not name or not target:
                 raise ValueError("unsupported_corrupt_document")
             sheets.append((name, target[1]))
+
+        images, charts = _xlsx_media_counts(archive, sheets)
 
         # Classify before parsing. A single huge sheet must not consume the
         # document budget or force every other sheet into keyword-only mode.
@@ -1279,6 +1360,16 @@ def parse_xlsx(source, filename, row_sink=None):
             _STATS.truncated = True
         if len(sheets) > MAX_XLSX_SHEETS:
             _STATS.truncated = True
+        chart_index = 0
+        for name in sorted(archive.names):
+            if not (name.startswith("xl/charts/") and name.endswith(".xml")):
+                continue
+            chart = _chart_text(archive, name)
+            if not chart:
+                continue
+            chart_index += 1
+            blocks.append(block(f"chart-{chart_index}", "paragraph", chart[:MAX_BLOCK_CHARS], stem, 0, f"chart:{name}"))
+        _stats_add_skipped(images=images, charts=max(charts - chart_index, 0))
     return blocks, ""
 
 
@@ -1382,6 +1473,97 @@ def parse_csv(source, filename, row_sink=None):
     finally:
         if text is not None:
             text.close()
+
+
+def _chart_text(archive, part):
+    """One line per series: `Series: cat=value, ...`. Empty means no data."""
+    if not archive.has(part):
+        return ""
+    try:
+        root = archive.read_xml(part)
+    except ValueError:
+        return ""
+    lines = []
+    for series in root.iter(f"{{{NS_C}}}ser"):
+        name = ""
+        tx = series.find(f"{{{NS_C}}}tx")
+        if tx is not None:
+            name = _collapse("".join(node.text or "" for node in tx.iter(f"{{{NS_C}}}v")))
+        categories = []
+        cat = series.find(f"{{{NS_C}}}cat")
+        if cat is not None:
+            categories = [_collapse(node.text or "") for node in cat.iter(f"{{{NS_C}}}v")]
+        values = []
+        val = series.find(f"{{{NS_C}}}val")
+        if val is not None:
+            values = [_collapse(node.text or "") for node in val.iter(f"{{{NS_C}}}v")]
+        pairs = []
+        for index, value in enumerate(values[:CHART_MAX_POINTS]):
+            if value == "":
+                continue
+            category = categories[index] if index < len(categories) else str(index + 1)
+            pairs.append(f"{category}={value}")
+        if not pairs:
+            continue
+        lines.append(f"{name or f'series{len(lines) + 1}'}: " + ", ".join(pairs))
+        if len(lines) >= CHART_MAX_SERIES:
+            break
+    if not lines:
+        return ""
+    title = ""
+    title_node = root.find(f"{{{NS_C}}}chart/{{{NS_C}}}title")
+    if title_node is not None:
+        title = _collapse("".join(node.text or "" for node in title_node.iter(f"{{{NS_DML}}}t")))
+    return (title + "\n" if title else "") + "\n".join(lines)
+
+
+def _smartart_text(archive, part):
+    if not archive.has(part):
+        return ""
+    try:
+        root = archive.read_xml(part)
+    except ValueError:
+        return ""
+    texts, seen = [], set()
+    for node in root.iter(f"{{{NS_DML}}}t"):
+        value = _collapse(node.text or "")
+        if value and value not in seen:
+            seen.add(value)
+            texts.append(value)
+        if len(texts) >= 64:
+            break
+    return " / ".join(texts)
+
+
+def _pptx_media_blocks(archive, part, page, heading, stem, state):
+    """Chart/SmartArt text for one slide plus skipped-chart accounting."""
+    blocks = []
+    relationships = _relationships(archive, part, posixpath.dirname(part))
+    for rel_type, target in relationships.values():
+        if rel_type.endswith("/chart"):
+            if target in state["seen"]:
+                continue
+            state["seen"].add(target)
+            chart = _chart_text(archive, target)
+            if chart:
+                state["extracted_charts"] += 1
+                blocks.append(block(
+                    f"slide-{page}-chart-{len(blocks)}", "paragraph", chart[:MAX_BLOCK_CHARS],
+                    heading or stem, page, f"chart:{target}",
+                ))
+        elif rel_type.endswith("/diagramData"):
+            if target in state["seen"]:
+                continue
+            state["seen"].add(target)
+            smart = _smartart_text(archive, target)
+            if smart:
+                blocks.append(block(
+                    f"slide-{page}-smartart-{len(blocks)}", "paragraph", smart[:MAX_BLOCK_CHARS],
+                    heading or stem, page, f"smartart:{target}",
+                ))
+            else:
+                state["skipped_smartart"] += 1
+    return blocks
 
 
 def _slide_paragraphs(tx_body):
@@ -1530,11 +1712,95 @@ def _pptx_media_counts(archive, parts):
     return images, charts, notes
 
 
-def parse_pptx(source, filename, row_sink=None):
+def _pptx_slide_size(presentation):
+    size = presentation.find(f"{{{NS_PML}}}sldSz")
+    try:
+        return int(size.attrib.get("cx", "12192000")), int(size.attrib.get("cy", "6858000"))
+    except (AttributeError, ValueError):
+        return 12192000, 6858000
+
+
+def _pptx_full_page_image(archive, part, slide_size):
+    """Largest picture that covers at least half the slide, or None."""
+    try:
+        root = archive.read_xml(part)
+    except ValueError:
+        return None
+    relationships = _relationships(archive, part, posixpath.dirname(part))
+    slide_area = max(slide_size[0] * slide_size[1], 1)
+    best = None
+    for pic in root.iter(f"{{{NS_PML}}}pic"):
+        blip = pic.find(f".//{{{NS_DML}}}blip")
+        if blip is None:
+            continue
+        relation = relationships.get(blip.attrib.get(f"{{{NS_OFFICE_REL}}}embed", ""))
+        if relation is None or not relation[0].endswith("/image") or not archive.has(relation[1]):
+            continue
+        extent = pic.find(f"{{{NS_PML}}}spPr/{{{NS_DML}}}xfrm/{{{NS_DML}}}ext")
+        if extent is None:
+            continue
+        try:
+            width = int(extent.attrib.get("cx", "0"))
+            height = int(extent.attrib.get("cy", "0"))
+        except ValueError:
+            continue
+        if width * height * 2 < slide_area:
+            continue
+        if best is None or width * height > best[0]:
+            best = (width * height, relation[1])
+    if best is None:
+        return None
+    target = best[1]
+    payload = archive.read(target)
+    try:
+        mime_type = _image_mime(payload)
+    except ValueError:
+        return None
+    width, height = _image_size(payload, mime_type)
+    return target, payload, mime_type, width, height
+
+
+def _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, budget):
+    """Emit one OcrPage for a text-less slide covered by one image."""
+    if ocr_sink is None:
+        return 0, 0
+    try:
+        root = archive.read_xml(part)
+    except ValueError:
+        return 0, 0
+    tree = root.find(f"{{{NS_PML}}}cSld/{{{NS_PML}}}spTree")
+    if tree is not None and any(
+        (node.text or "").strip() for node in tree.iter(f"{{{NS_DML}}}t")
+    ):
+        return 0, 0
+    image = _pptx_full_page_image(archive, part, slide_size)
+    if image is None:
+        return 0, 0
+    target, payload, mime_type, width, height = image
+    if budget["rendered"] >= OCR_MAX_PAGES:
+        budget["skipped"].append({"page_number": page, "reason": "ocr_budget_exhausted"})
+        return 0, 0
+    if len(payload) > OCR_PAGE_MAX_BYTES:
+        budget["skipped"].append({"page_number": page, "reason": "page_too_large"})
+        return 0, 0
+    key = target
+    if key in budget["seen"]:
+        return 0, 0
+    budget["seen"].add(key)
+    ocr_sink({
+        "page_number": page, "mime_type": mime_type, "content": payload,
+        "width": width, "height": height, "reason": "image_slide",
+    })
+    budget["rendered"] += 1
+    return 1, 0
+
+
+def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
     stem = os.path.splitext(os.path.basename(filename))[0] or "presentation"
     row_budget = [MAX_TABLE_ROWS]
     with _OoxmlArchive(source) as archive:
         presentation = archive.read_xml("ppt/presentation.xml")
+        slide_size = _pptx_slide_size(presentation)
         relationships = _relationships(archive, "ppt/presentation.xml", "ppt")
         parts = []
         for node in presentation.findall(f"{{{NS_PML}}}sldIdLst/{{{NS_PML}}}sldId"):
@@ -1543,11 +1809,13 @@ def parse_pptx(source, filename, row_sink=None):
                 raise ValueError("unsupported_corrupt_document")
             parts.append(target[1])
         images, charts, notes = _pptx_media_counts(archive, parts[:MAX_PPTX_SLIDES])
-        records = [(page, _slide_record(archive, part)) for page, part in enumerate(parts[:MAX_PPTX_SLIDES], 1)]
-        deck_title = next((title for _, (title, _) in records if title), "")
+        records = [(page, part, _slide_record(archive, part)) for page, part in enumerate(parts[:MAX_PPTX_SLIDES], 1)]
+        deck_title = next((title for _, _, (title, _) in records if title), "")
         heading_root = deck_title or stem
         blocks = []
-        for page, (title, items) in records:
+        media_state = {"seen": set(), "extracted_charts": 0, "skipped_smartart": 0}
+        ocr_budget = {"rendered": 0, "seen": set(), "skipped": []}
+        for page, part, (title, items) in records:
             if len(blocks) >= MAX_TOTAL_BLOCKS:
                 break
             heading_path = heading_root if not title or title == heading_root else f"{heading_root} / {title}"
@@ -1567,8 +1835,15 @@ def parse_pptx(source, filename, row_sink=None):
                     blocks.extend(table_blocks)
                     continue
                 blocks.append(block(f"slide-{page}-{len(blocks)}", kind, payload, heading_path, page, f"slide:{page}"))
+            if len(blocks) < MAX_TOTAL_BLOCKS:
+                blocks.extend(_pptx_media_blocks(archive, part, page, heading_path, stem, media_state))
+            if not items:
+                _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, ocr_budget)
+        charts = max(charts - media_state["extracted_charts"], 0) + media_state["skipped_smartart"]
         if len(parts) > len(records) or len(blocks) >= MAX_TOTAL_BLOCKS:
             blocks.append(block("slide-truncated", "paragraph", f"[truncated: {max(len(parts) - len(records), 1)} more slides]", heading_root, 0, "slide:truncated"))
+    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
+    _STATS.skipped_ocr_pages = getattr(_STATS, "skipped_ocr_pages", []) + ocr_budget["skipped"]
     _stats_add_skipped(images=images, charts=charts, notes=notes)
     return blocks, deck_title
 
@@ -1795,7 +2070,7 @@ def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
     if lowered.endswith(".csv") or mime_type in ("text/csv", "application/csv"):
         return parse_csv(source, filename, row_sink=row_sink)
     if lowered.endswith(".pptx") or mime_type == SLIDE_MIME:
-        return parse_pptx(source, filename, row_sink=row_sink)
+        return parse_pptx(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
     if lowered.endswith(".html") or lowered.endswith(".htm") or mime_type in ("text/html", "application/xhtml+xml"):
         return parse_html(source, filename)
     if lowered.endswith(".pdf") or mime_type == "application/pdf":

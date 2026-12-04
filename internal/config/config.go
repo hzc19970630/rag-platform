@@ -14,7 +14,7 @@ import (
 )
 
 // DefaultParserVersion must stay in sync with services/docreader/main.py.
-const DefaultParserVersion = "docreader-b7a-v1"
+const DefaultParserVersion = "docreader-b7a2-v1"
 
 type Config struct {
 	APIAddr string

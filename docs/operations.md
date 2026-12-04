@@ -515,7 +515,13 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - 转录：worker 在 parse 阶段逐页调用视觉模型（固定转录 prompt，`OCR_PAGE_TIMEOUT_SECONDS` 默认 30s，文档级 `OCR_DOCUMENT_TIMEOUT_SECONDS` 默认 90s），文本作为 `page:N` 段落块进入切块与索引。失败分类：`ocr_timeout`、`ocr_error`、`vision_unavailable`、`ocr_budget_exhausted`。
 - 成本与缓存：`ocr_cache` 以 `(tenant_id, content_hash, page, model, prompt_version)` 为键缓存转录文本与 tokens；重建/重传命中缓存不再计费，缓存同时是 OCR 配额统计来源。prompt 变更需同步升级 `OCRPromptVersion`。
 - 覆盖展示：`document_versions.page_coverage` 保存逐页清单（`page/source=text|chart|ocr|media_skipped/reason/model`）；`GET /documents/:id/index-estimate` 返回 `ocrPages/skippedPages/chartPages/pageCoverage`，文档页覆盖卡片展示逐页清单与跳过原因；重试沿用现有重建入口。
-- 升级注意：0047 迁移只加列/表（`supports_vision`、`page_coverage`、`ocr_cache`）；`PARSER_VERSION=docreader-b7a-v1`。旧文档保持原解析结果，需要 OCR 的扫描件通过重新上传或重建触发。`docreader` 镜像新增 `pypdfium2` 与 `pillow` 依赖；未配置视觉模型时（本地/离线栈）扫描件逐页跳过。
+- 升级注意：0047 迁移只加列/表（`supports_vision`、`page_coverage`、`ocr_cache`）；`PARSER_VERSION=docreader-b7a2-v1`。旧文档保持原解析结果，需要 OCR 的扫描件通过重新上传或重建触发。`docreader` 镜像新增 `pypdfium2` 与 `pillow` 依赖；未配置视觉模型时（本地/离线栈）扫描件逐页跳过。
+
+**B7a-2 Office 媒体**：
+- xlsx：`xl/drawings/*.xml` 的 `xdr:pic` 与 drawing 关系引用的 chart 计入 `skipped_images/skipped_charts`；chart 部件解析为文本块后不再计入跳过。
+- docx：`w:txbxContent` 文本框抽取为独立块（`source_path=textbox:<n>`，`mc:Choice`/`mc:Fallback` 去重，不再粘进宿主段落）；文本型 drawing 不计为图片；`word/charts/chart*.xml` 解析为 chart 文本块（`source_path=chart:<part>`）。
+- pptx：chart XML 按“每系列一行”生成文本块并写 `page_coverage` 的 `source=chart`（页=slide）；SmartArt `diagrams/data*.xml` 的 `a:t` 文本抽取为块（`source_path=smartart:<n>`）；无文本且整页一张图的 slide 直接把图片字节作为 `OcrPage`（`reason=image_slide`，默认开启，受 `OCR_MAX_PAGES`/`OCR_PAGE_MAX_BYTES` 约束）。
+- chart/SmartArt 解析上限：`CHART_MAX_SERIES`（默认 4）、`CHART_MAX_POINTS`（默认 12）；媒体 part 不占文本 block 预算。docx/xlsx 无页锚点，只产出块、不写 page 0 覆盖条目。
 
 ## 11. 数据库连接池
 
