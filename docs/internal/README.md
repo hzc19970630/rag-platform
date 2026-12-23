@@ -6,6 +6,7 @@ documentation. They are not included in the documentation site navigation and ar
 not guaranteed to be current.
 
 - [Release pre-flight checklist](release-preflight.md): executable gate sequence before tagging a release.
+- [Milestones archive](milestones-archive.md): historical acceptance logs and detailed milestone status records moved out of `MILESTONES.md`.
 
 If a note is still valuable to users, rewrite it as a public document under `docs/`
 and remove internal-only details before linking it from the README.
