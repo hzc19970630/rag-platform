@@ -167,8 +167,8 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 			writeError(c, err)
 			return
 		}
-		// The body streams for as long as the client reads it; release the
-		// request transaction before the first response byte.
+		// The body streams for as long as the client reads it; release any
+		// active request transaction before the first response byte.
 		if err := tenantdb.CommitRequestTx(c.Request.Context()); err != nil {
 			if source.Body != nil {
 				_ = source.Body.Close()

@@ -2,8 +2,11 @@ package models
 
 import "time"
 
-// TableRow is one raw row of a table asset. Cells are keyed by column name so
-// deterministic filters and TopN queries do not parse chunk text.
+// TableRow is one raw row of a table asset.
+//
+// Deprecated: Tabular ingestion now writes Parquet via tablehouse; retained
+// solely as a GORM schema stub for zero-row regression guards and B36/B39 RLS
+// schema checks.
 type TableRow struct {
 	ID                string    `gorm:"primaryKey;size:64"`
 	TenantID          string    `gorm:"size:64;not null;index"`

@@ -944,3 +944,43 @@ func TestAnswerConfigDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("valid async settings rejected: %v", err)
 	}
 }
+
+func TestRateLimitBackendConfig(t *testing.T) {
+	defaults := LoadFrom(lookupFrom(map[string]string{}))
+	if defaults.Limits.RateLimitBackend != "memory" {
+		t.Fatalf("default RATE_LIMIT_BACKEND = %q, want memory", defaults.Limits.RateLimitBackend)
+	}
+	if err := defaults.Limits.Validate(); err != nil {
+		t.Fatalf("default limits rejected: %v", err)
+	}
+
+	redisCfg := LoadFrom(lookupFrom(map[string]string{
+		"RATE_LIMIT_BACKEND":    "REDIS",
+		"RATE_LIMIT_PER_MINUTE": "100",
+		"REDIS_ADDR":            "valkey:6379",
+		"DATABASE_URL":          "postgres://u:p@localhost:5432/db?sslmode=disable",
+		"S3_ENDPOINT":           "http://localhost:9000",
+		"S3_ACCESS_KEY":         "k",
+		"S3_SECRET_KEY":         "s",
+		"AUTH_SECRET":           "secret",
+		"DOCREADER_ADDR":        "localhost:50051",
+		"PROMPT_TEMPLATE_DIR":   "/tmp",
+	}))
+	if redisCfg.Limits.RateLimitBackend != "redis" {
+		t.Fatalf("normalized RATE_LIMIT_BACKEND = %q, want redis", redisCfg.Limits.RateLimitBackend)
+	}
+	if err := redisCfg.Limits.Validate(); err != nil {
+		t.Fatalf("redis rate limit backend rejected: %v", err)
+	}
+
+	badBackend := LoadFrom(lookupFrom(map[string]string{"RATE_LIMIT_BACKEND": "etcd"}))
+	if err := badBackend.Limits.Validate(); err == nil {
+		t.Fatalf("unsupported RATE_LIMIT_BACKEND must fail validation")
+	}
+
+	noRedis := redisCfg
+	noRedis.RedisAddr = ""
+	if err := noRedis.Validate("api"); err == nil {
+		t.Fatalf("RATE_LIMIT_BACKEND=redis without REDIS_ADDR must fail API validation")
+	}
+}

@@ -533,7 +533,7 @@ func (s *Service) checkActiveUploadSessions(tx *gorm.DB, tenantID, knowledgeBase
 		return fmt.Errorf("%w: too many active upload sessions", apperror.ErrRateLimited)
 	}
 	if err := tx.Model(&models.UploadSession{}).
-		Where("knowledge_base_id = ? AND status IN ?", knowledgeBaseID, activeUploadStatuses()).
+		Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?", tenantID, knowledgeBaseID, activeUploadStatuses()).
 		Count(&knowledgeBaseCount).Error; err != nil {
 		return fmt.Errorf("count knowledge base upload sessions: %w", err)
 	}

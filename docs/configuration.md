@@ -183,6 +183,8 @@ dimension with `EMBEDDING_DIMENSION`.
 
 | Variable | Purpose |
 | --- | --- |
+| `RATE_LIMIT_PER_MINUTE` | per-tenant API request budget per minute (`0` disables limiting; default `600`) |
+| `RATE_LIMIT_BACKEND` | rate-limit storage backend: `memory` (single-instance, default) or `redis` (shared Redis/Valkey counter across API replicas with local fallback on transient outages) |
 | `BACKUP_DIR` | directory the backup scripts write to; empty makes the backup check `unknown` |
 | `BACKUP_MAX_AGE_HOURS` | staleness threshold for the newest backup (default 24) |
 | `LICENSE_EXPIRES_AT` | RFC3339 or `YYYY-MM-DD`; no license issuer exists yet, so empty reports `unknown` |

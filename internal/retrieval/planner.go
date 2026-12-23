@@ -1,6 +1,9 @@
 package retrieval
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // EvidencePlanner is the default single-plan implementation: every resolved
 // query becomes an evidence-only plan. History is recorded for diagnostics but
@@ -34,4 +37,114 @@ func (EvidencePlanner) Plan(_ context.Context, input PlanInput) (QueryPlan, erro
 		Params:                    input.Params,
 		HistoryTurns:              len(input.History),
 	}, nil
+}
+
+// AdaptivePlanner extends EvidencePlanner across the Knowledge Index and
+// Relation Store planes when a knowledge base enables those projections and
+// the query asks for high-level synthesis or multi-hop relationships. Factual
+// lookups and knowledge bases without derived projections keep the exact
+// EvidencePlanner channel set so M3/M7 baselines do not regress.
+type AdaptivePlanner struct {
+	Join KnowledgeJoin
+}
+
+func (p AdaptivePlanner) Plan(ctx context.Context, input PlanInput) (QueryPlan, error) {
+	plan, err := (EvidencePlanner{}).Plan(ctx, input)
+	if err != nil {
+		return QueryPlan{}, err
+	}
+	if !input.Strategy.WikiEnabled && !input.Strategy.GraphEnabled {
+		return plan, nil
+	}
+	intent := classifyQueryIntent(input.Query.Query)
+	if intent == IntentFact {
+		return plan, nil
+	}
+
+	wikiReady := input.Strategy.WikiEnabled
+	relationReady := input.Strategy.GraphEnabled
+	if p.Join != nil && len(input.TargetKnowledgeBaseIDs) > 0 {
+		wikiReady, relationReady = p.readyProjections(ctx, input.Scope.TenantID, input.TargetKnowledgeBaseIDs, input.Strategy)
+	}
+
+	switch intent {
+	case IntentSummary:
+		if wikiReady {
+			plan.Channels = appendUniqueChannel(plan.Channels, ChannelWiki)
+			plan.Intent = IntentSummary
+			plan.Mode = ModeHybrid
+		}
+	case IntentRelation:
+		added := false
+		if relationReady {
+			plan.Channels = appendUniqueChannel(plan.Channels, ChannelRelation)
+			added = true
+		}
+		if wikiReady {
+			plan.Channels = appendUniqueChannel(plan.Channels, ChannelWiki)
+			added = true
+		}
+		if added {
+			plan.Intent = IntentRelation
+			plan.Mode = ModeHybrid
+		}
+	}
+	return plan, nil
+}
+
+func (p AdaptivePlanner) readyProjections(ctx context.Context, tenantID string, kbIDs []string, strategy IndexingStrategy) (wikiReady, relationReady bool) {
+	for _, kbID := range kbIDs {
+		status, err := p.Join.CapabilityStatus(ctx, tenantID, kbID)
+		if err != nil {
+			continue
+		}
+		if strategy.WikiEnabled && status.WikiReady {
+			wikiReady = true
+		}
+		if strategy.GraphEnabled && status.RelationReady {
+			relationReady = true
+		}
+		if (!strategy.WikiEnabled || wikiReady) && (!strategy.GraphEnabled || relationReady) {
+			break
+		}
+	}
+	return wikiReady, relationReady
+}
+
+var (
+	relationIntentCues = []string{
+		"关系", "联系", "关联", "影响", "依赖", "归属", "上下游",
+		"relationship", "relation", "between", "connect", "connection", "depend", "impact", "affect",
+	}
+	summaryIntentCues = []string{
+		"总结", "概览", "汇总", "全貌", "主题", "梳理", "综述",
+		"overview", "summarize", "summary", "architecture", "roadmap",
+	}
+)
+
+func classifyQueryIntent(query string) string {
+	lowered := strings.ToLower(strings.TrimSpace(query))
+	if lowered == "" {
+		return IntentFact
+	}
+	for _, cue := range relationIntentCues {
+		if strings.Contains(lowered, cue) {
+			return IntentRelation
+		}
+	}
+	for _, cue := range summaryIntentCues {
+		if strings.Contains(lowered, cue) {
+			return IntentSummary
+		}
+	}
+	return IntentFact
+}
+
+func appendUniqueChannel(channels []string, channel string) []string {
+	for _, existing := range channels {
+		if existing == channel {
+			return channels
+		}
+	}
+	return append(channels, channel)
 }

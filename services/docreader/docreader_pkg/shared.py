@@ -1,0 +1,627 @@
+import copy
+import csv
+import hashlib
+import html.parser
+import http.server
+import io
+import json
+import os
+import posixpath
+import queue
+import re
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from concurrent import futures
+from datetime import date, timedelta
+from xml.etree import ElementTree
+
+import grpc
+from pypdf import PdfReader
+
+try:
+    # OCR rendering is optional at import time so host-side fixture tests run
+    # without native wheels; the docreader image installs both packages.
+    import pypdfium2  # type: ignore
+    from PIL import Image  # type: ignore
+
+    RENDER_AVAILABLE = True
+except Exception:  # noqa: BLE001 - degrade to text-only parsing
+    pypdfium2 = None
+    Image = None
+    RENDER_AVAILABLE = False
+
+sys.path.insert(0, "/app/generated")
+import docreader_pb2  # type: ignore
+import docreader_pb2_grpc  # type: ignore
+
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b7a2-v1")
+SCHEMA_VERSION = "NormalizedDocumentV1"
+
+WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+SHEET_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+SLIDE_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+NS_SML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_PML = "http://schemas.openxmlformats.org/presentationml/2006/main"
+NS_DML = "http://schemas.openxmlformats.org/drawingml/2006/main"
+NS_C = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+NS_XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+NS_DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+NS_OFFICE_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+MIB = 1024 * 1024
+MAX_FILE_BYTES = _env_int("DOCREADER_MAX_FILE_MB", 150) * MIB
+MAX_ARCHIVE_ENTRIES = _env_int("DOCREADER_MAX_ARCHIVE_ENTRIES", 2048)
+MAX_PART_BYTES = _env_int("DOCREADER_MAX_PART_BYTES", 64 * MIB)
+MAX_ARCHIVE_BYTES = _env_int("DOCREADER_MAX_ARCHIVE_BYTES", 2048 * MIB)
+MAX_READ_BYTES = _env_int("DOCREADER_MAX_READ_BYTES", 2048 * MIB)
+MAX_COMPRESSION_RATIO = _env_int("DOCREADER_MAX_COMPRESSION_RATIO", 1000)
+MAX_XML_DEPTH = 64
+MAX_TOTAL_BLOCKS = _env_int("DOCREADER_MAX_TABLE_BLOCKS", 20000)
+MAX_SHEET_BLOCKS = _env_int("DOCREADER_MAX_SHEET_BLOCKS", 2000)
+MAX_BLOCK_CHARS = 8000
+MAX_XLSX_SHEETS = _env_int("DOCREADER_MAX_TABLE_SHEETS", 256)
+MAX_XLSX_ROWS = _env_int("DOCREADER_MAX_TABLE_ROWS_PER_SHEET", 50000)
+MAX_TABLE_ROWS = _env_int("DOCREADER_MAX_TABLE_ROWS", 2000000)
+TABLE_ROW_BATCH_ROWS = max(1, _env_int("DOCREADER_TABLE_ROW_BATCH_ROWS", 5000))
+TABLE_ROW_BATCH_CHARS = 4 * MIB
+MAX_TABLE_WINDOW_ROWS = max(10, min(_env_int("DOCREADER_TABLE_WINDOW_ROWS", 50), 50))
+TABLE_SAMPLE_ROWS = max(1, min(_env_int("DOCREADER_TABLE_SAMPLE_ROWS", 50), 50))
+STORAGE_FULL_MAX_ROWS = _env_int("DOCREADER_TABLE_STORAGE_FULL_MAX_ROWS", 200000)
+STORAGE_METADATA_MIN_ROWS = _env_int("DOCREADER_TABLE_STORAGE_METADATA_MIN_ROWS", 5000000)
+MAX_XLSX_COLUMNS = 128
+MAX_CELL_CHARS = 4096
+MAX_PPTX_SLIDES = 500
+MAX_SLIDE_SHAPES = 200
+MAX_SHAPE_PARAGRAPHS = 200
+MAX_HTML_BYTES = 16 * MIB
+
+def _spool_writable(path):
+    if not os.path.isdir(path):
+        return False
+    try:
+        fd, probe = tempfile.mkstemp(prefix="spool-probe-", dir=path)
+        os.close(fd)
+        os.unlink(probe)
+        return True
+    except OSError:
+        return False
+
+
+def _select_spool_dir():
+    candidates = []
+    configured = os.getenv("DOCREADER_SPOOL_DIR", "/spool")
+    if configured:
+        candidates.append(configured)
+    candidates.append(tempfile.gettempdir())
+    for candidate in candidates:
+        if _spool_writable(candidate):
+            return candidate, True
+    return tempfile.gettempdir(), False
+
+
+SPOOL_DIR, SPOOL_READY = _select_spool_dir()
+SPOOL_MAX_BYTES = _env_int("DOCREADER_SPOOL_MB", 384) * MIB
+SPOOL_CONCURRENCY = _env_int("DOCREADER_SPOOL_CONCURRENCY", 2)
+SPOOL_SEMAPHORE = threading.BoundedSemaphore(SPOOL_CONCURRENCY)
+SPOOL_WAIT_SECONDS = _env_int("DOCREADER_SPOOL_WAIT_SECONDS", 60)
+DOCREADER_BLOCK_BATCH = _env_int("DOCREADER_BLOCK_BATCH", 200)
+# B7a: pages without a text layer are rendered to JPEG for the worker's vision
+# model. Budgets are enforced per document so a 200-page scan cannot pin the
+# parser; the unrendered pages are reported with a reason, never dropped.
+OCR_MAX_PAGES = _env_int("OCR_MAX_PAGES", 10)
+OCR_RENDER_DPI = _env_int("OCR_RENDER_DPI", 170)
+OCR_PAGE_MAX_BYTES = _env_int("OCR_PAGE_MAX_BYTES", 1536 * 1024)
+OCR_RENDER_MAX_EDGE = _env_int("OCR_RENDER_MAX_EDGE", 1600)
+OCR_JPEG_QUALITIES = (80, 65, 50)
+# B7a-2 chart textization bounds: one line per series, bounded points.
+CHART_MAX_SERIES = _env_int("CHART_MAX_SERIES", 4)
+CHART_MAX_POINTS = _env_int("CHART_MAX_POINTS", 12)
+IMAGE_PNG_MIME = "image/png"
+IMAGE_JPEG_MIME = "image/jpeg"
+_SPOOL_LOCK = threading.Lock()
+_SPOOL_USED = 0
+_STATS = threading.local()
+
+
+def _spool_capacity_bytes():
+    try:
+        info = os.statvfs(SPOOL_DIR)
+        return info.f_blocks * info.f_frsize
+    except OSError:
+        return SPOOL_MAX_BYTES
+
+
+def _validate_spool_budget():
+    required = MAX_FILE_BYTES * SPOOL_CONCURRENCY
+    capacity = min(SPOOL_MAX_BYTES, _spool_capacity_bytes())
+    if capacity < required:
+        raise SystemExit(
+            "docreader spool budget too small: %d MiB available, %d MiB required "
+            "(DOCREADER_MAX_FILE_MB=%d x DOCREADER_SPOOL_CONCURRENCY=%d); "
+            "raise DOCREADER_SPOOL_MB or lower DOCREADER_MAX_FILE_MB"
+            % (capacity // MIB, required // MIB, MAX_FILE_BYTES // MIB, SPOOL_CONCURRENCY)
+        )
+
+
+def _stats_reset():
+    _STATS.truncated = False
+    _STATS.total_rows = 0
+    _STATS.indexed_rows = 0
+    _STATS.total_sheets = 0
+    _STATS.indexed_sheets = 0
+    _STATS.sheets = []
+    _STATS.storage_mode = "full"
+    _STATS.skipped_images = 0
+    _STATS.skipped_charts = 0
+    _STATS.skipped_notes = 0
+    _STATS.ocr_pages = 0
+    _STATS.skipped_ocr_pages = []
+
+
+def _stats_add_skipped(images=0, charts=0, notes=0):
+    _STATS.skipped_images = getattr(_STATS, "skipped_images", 0) + max(0, int(images))
+    _STATS.skipped_charts = getattr(_STATS, "skipped_charts", 0) + max(0, int(charts))
+    _STATS.skipped_notes = getattr(_STATS, "skipped_notes", 0) + max(0, int(notes))
+
+
+def _stats_add(total_rows=0, indexed_rows=0, total_sheets=0, indexed_sheets=0, truncated=False):
+    _STATS.total_rows = getattr(_STATS, "total_rows", 0) + total_rows
+    _STATS.indexed_rows = getattr(_STATS, "indexed_rows", 0) + indexed_rows
+    _STATS.total_sheets = getattr(_STATS, "total_sheets", 0) + total_sheets
+    _STATS.indexed_sheets = getattr(_STATS, "indexed_sheets", 0) + indexed_sheets
+    _STATS.truncated = getattr(_STATS, "truncated", False) or truncated
+
+
+def _ensure_sheet_stats():
+    if not hasattr(_STATS, "sheets"):
+        _stats_reset()
+
+
+def _stats_add_sheet(sheet):
+    _ensure_sheet_stats()
+    _STATS.sheets.append(sheet)
+    _STATS.total_rows = getattr(_STATS, "total_rows", 0) + int(sheet.total_rows)
+    _STATS.indexed_rows = getattr(_STATS, "indexed_rows", 0) + int(sheet.parsed_rows)
+    _STATS.total_sheets = getattr(_STATS, "total_sheets", 0) + 1
+    if sheet.parse_status in ("parsed", "truncated", "sampled", "metadata"):
+        _STATS.indexed_sheets = getattr(_STATS, "indexed_sheets", 0) + 1
+    _STATS.truncated = getattr(_STATS, "truncated", False) or bool(sheet.truncated)
+    _STATS.storage_mode = _merge_storage_mode(getattr(_STATS, "storage_mode", "full"), _sheet_storage_mode(sheet))
+
+
+def _stats_snapshot():
+    return {
+        "truncated": getattr(_STATS, "truncated", False),
+        "total_rows": getattr(_STATS, "total_rows", 0),
+        "indexed_rows": getattr(_STATS, "indexed_rows", 0),
+        "total_sheets": getattr(_STATS, "total_sheets", 0),
+        "indexed_sheets": getattr(_STATS, "indexed_sheets", 0),
+        "sheets": list(getattr(_STATS, "sheets", [])),
+        "storage_mode": getattr(_STATS, "storage_mode", "full"),
+        "skipped_images": getattr(_STATS, "skipped_images", 0),
+        "skipped_charts": getattr(_STATS, "skipped_charts", 0),
+        "skipped_notes": getattr(_STATS, "skipped_notes", 0),
+        "ocr_pages": getattr(_STATS, "ocr_pages", 0),
+        "skipped_ocr_pages": list(getattr(_STATS, "skipped_ocr_pages", [])),
+    }
+
+
+def _merge_storage_mode(current, candidate):
+    rank = {"full": 0, "sampled": 1, "metadata": 2}
+    return candidate if rank.get(candidate, 0) > rank.get(current, 0) else current
+
+
+def _sheet_storage_mode(sheet):
+    if sheet.parse_status == "metadata":
+        return "metadata"
+    if sheet.parse_status == "sampled" or sheet.truncated:
+        return "sampled"
+    return "full"
+
+CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+WHITESPACE = re.compile(r"\s+")
+CELL_REF = re.compile(r"^([A-Z]+)([0-9]+)$")
+META_CHARSET = re.compile(rb"""<meta[^>]+charset=["']?([A-Za-z0-9_.:-]+)""", re.IGNORECASE)
+
+BUILTIN_DATE_FORMATS = {14, 15, 16, 17, 22}
+DATE_TOKENS = re.compile(r"[yYmMdDhHsS]")
+QUOTED_LITERAL = re.compile(r'"[^"]*"')
+BRACKET_SECTION = re.compile(r"\[[^\]]*\]")
+EXCEL_EPOCH = date(1899, 12, 30)
+
+HTML_SKIP_TAGS = {
+    "script", "style", "noscript", "template", "svg", "canvas", "iframe",
+    "object", "embed", "form", "select", "textarea", "button",
+}
+HTML_HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+HTML_BLOCK_TAGS = {
+    "p", "li", "div", "section", "article", "header", "footer", "blockquote",
+    "dd", "dt", "figcaption", "nav", "aside", "main", "ul", "ol", "dl", "table",
+}
+
+
+def block(block_id, kind, text, heading_path="", page_number=0, source_path="", start=0, end=0, table=None):
+    return docreader_pb2.DocumentBlock(
+        block_id=block_id, kind=kind, text=text, heading_path=heading_path,
+        page_number=page_number, source_path=source_path,
+        start_offset=start, end_offset=end, table=table,
+    )
+
+
+def _source_bytes(source):
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return bytes(source)
+    with open(source, "rb") as handle:
+        return handle.read()
+
+
+def _image_mime(payload):
+    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return IMAGE_PNG_MIME
+    if payload.startswith(b"\xff\xd8\xff"):
+        return IMAGE_JPEG_MIME
+    raise ValueError("unsupported_mime_type")
+
+
+def _image_size(payload, mime_type):
+    try:
+        if mime_type == IMAGE_PNG_MIME and len(payload) >= 24:
+            return int.from_bytes(payload[16:20], "big"), int.from_bytes(payload[20:24], "big")
+        if mime_type == IMAGE_JPEG_MIME:
+            index = 2
+            while index + 9 < len(payload):
+                if payload[index] != 0xFF:
+                    index += 1
+                    continue
+                marker = payload[index + 1]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    height = int.from_bytes(payload[index + 5:index + 7], "big")
+                    width = int.from_bytes(payload[index + 7:index + 9], "big")
+                    return width, height
+                length = int.from_bytes(payload[index + 2:index + 4], "big")
+                index += 2 + max(2, length)
+    except Exception:  # noqa: BLE001 - dimensions are advisory only
+        pass
+    return 0, 0
+
+
+def _clean(value):
+    return CONTROL_CHARS.sub("", value or "")
+
+
+def _collapse(value):
+    return WHITESPACE.sub(" ", _clean(value)).strip()
+
+
+class _OoxmlArchive:
+    def __init__(self, source):
+        try:
+            if isinstance(source, (bytes, bytearray, memoryview)):
+                self._zip = zipfile.ZipFile(io.BytesIO(source))
+            else:
+                self._zip = zipfile.ZipFile(source)
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError, EOFError, ValueError) as error:
+            raise ValueError("unsupported_corrupt_document") from error
+        infos = self._zip.infolist()
+        if len(infos) > MAX_ARCHIVE_ENTRIES:
+            raise ValueError("document_too_complex")
+        declared = 0
+        for info in infos:
+            if info.file_size > MAX_PART_BYTES:
+                raise ValueError("document_too_complex")
+            if info.file_size > 0 and info.file_size > max(info.compress_size, 1) * MAX_COMPRESSION_RATIO:
+                raise ValueError("document_too_complex")
+            declared += info.file_size
+        if declared > MAX_ARCHIVE_BYTES:
+            raise ValueError("document_too_complex")
+        self.names = {info.filename for info in infos}
+        self._read_total = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._zip.close()
+        return False
+
+    def has(self, name):
+        return name in self.names
+
+    def open_stream(self, name, count=True):
+        if name not in self.names:
+            raise ValueError("unsupported_corrupt_document")
+        info = self._zip.getinfo(name)
+        if count:
+            self._read_total += info.file_size
+            if self._read_total > MAX_READ_BYTES:
+                raise ValueError("document_too_complex")
+        return self._zip.open(name)
+
+    def read(self, name):
+        if name not in self.names:
+            raise ValueError("unsupported_corrupt_document")
+        info = self._zip.getinfo(name)
+        self._read_total += info.file_size
+        if self._read_total > MAX_ARCHIVE_BYTES:
+            raise ValueError("document_too_complex")
+        try:
+            return self._zip.read(name)
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError, EOFError, ValueError) as error:
+            raise ValueError("unsupported_corrupt_document") from error
+
+    def read_xml(self, name):
+        return _xml(self.read(name))
+
+
+def _xml(blob):
+    head = blob[:8192].lower()
+    if b"<!doctype" in head or b"<!entity" in head:
+        raise ValueError("document_too_complex")
+    if blob.startswith(b"\xef\xbb\xbf"):
+        blob = blob[3:]
+    try:
+        root = ElementTree.fromstring(blob)
+    except ElementTree.ParseError as error:
+        raise ValueError("unsupported_corrupt_document") from error
+    stack = [(root, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_XML_DEPTH:
+            raise ValueError("document_too_complex")
+        for child in node:
+            stack.append((child, depth + 1))
+    return root
+
+
+def _resolve_target(base_dir, target):
+    if target.startswith("/"):
+        return posixpath.normpath(target.lstrip("/"))
+    return posixpath.normpath(posixpath.join(base_dir, target))
+
+
+def _relationships(archive, part_name, base_dir):
+    directory, name = posixpath.split(part_name)
+    rels_name = posixpath.join(directory, "_rels", name + ".rels")
+    if not archive.has(rels_name):
+        return {}
+    root = archive.read_xml(rels_name)
+    mapping = {}
+    for rel in root.findall(f"{{{NS_PKG_REL}}}Relationship"):
+        rel_id = rel.attrib.get("Id", "")
+        target = rel.attrib.get("Target", "")
+        if not rel_id or not target or rel.attrib.get("TargetMode") == "External":
+            continue
+        mapping[rel_id] = (rel.attrib.get("Type", ""), _resolve_target(base_dir, target))
+    return mapping
+
+
+def _rich_text(node):
+    parts = []
+    for child in node:
+        if child.tag == f"{{{NS_SML}}}t":
+            parts.append(child.text or "")
+        elif child.tag == f"{{{NS_SML}}}r":
+            parts.extend(part.text or "" for part in child.iter(f"{{{NS_SML}}}t"))
+    return _clean("".join(parts))
+
+
+def _shared_strings(archive):
+    if not archive.has("xl/sharedStrings.xml"):
+        return []
+    root = archive.read_xml("xl/sharedStrings.xml")
+    return [_rich_text(node) for node in root.findall(f"{{{NS_SML}}}si")]
+
+
+def _style_date_flags(archive):
+    if not archive.has("xl/styles.xml"):
+        return []
+    root = archive.read_xml("xl/styles.xml")
+    custom = {}
+    for fmt in root.findall(f"{{{NS_SML}}}numFmts/{{{NS_SML}}}numFmt"):
+        try:
+            fmt_id = int(fmt.attrib.get("numFmtId", ""))
+        except ValueError:
+            continue
+        code = BRACKET_SECTION.sub("", fmt.attrib.get("formatCode", ""))
+        custom[fmt_id] = bool(DATE_TOKENS.search(QUOTED_LITERAL.sub("", code)))
+    flags = []
+    for xf in root.findall(f"{{{NS_SML}}}cellXfs/{{{NS_SML}}}xf"):
+        try:
+            fmt_id = int(xf.attrib.get("numFmtId", "0"))
+        except ValueError:
+            fmt_id = 0
+        flags.append(fmt_id in BUILTIN_DATE_FORMATS or custom.get(fmt_id, False))
+    return flags
+
+
+def _format_serial(serial):
+    try:
+        value = float(serial)
+    except (TypeError, ValueError):
+        return None
+    if value < 0 or value >= 2958466:
+        return None
+    days = int(value)
+    minutes = int(round((value - days) * 1440))
+    if minutes >= 1440:
+        days += 1
+        minutes -= 1440
+    try:
+        day = EXCEL_EPOCH + timedelta(days=days)
+    except OverflowError:
+        return None
+    if days == 0:
+        return f"{minutes // 60:02d}:{minutes % 60:02d}" if minutes else None
+    if minutes:
+        return f"{day.isoformat()} {minutes // 60:02d}:{minutes % 60:02d}"
+    return day.isoformat()
+
+
+def _column_letter(index):
+    letters = ""
+    index += 1
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def _column_index(letters):
+    value = 0
+    for char in letters:
+        value = value * 26 + (ord(char) - 64)
+    return value - 1
+
+
+def _cell_text(cell, shared, style_dates):
+    cell_type = cell.attrib.get("t", "n")
+    value_node = cell.find(f"{{{NS_SML}}}v")
+    raw = value_node.text if value_node is not None else None
+    if cell_type == "s":
+        try:
+            index = int(raw)
+        except (TypeError, ValueError):
+            raise ValueError("unsupported_corrupt_document")
+        if index < 0 or index >= len(shared):
+            raise ValueError("unsupported_corrupt_document")
+        return shared[index]
+    if cell_type == "inlineStr":
+        node = cell.find(f"{{{NS_SML}}}is")
+        return _rich_text(node) if node is not None else ""
+    if cell_type in ("str", "e", "d"):
+        return _clean(raw or "").strip()
+    if cell_type == "b":
+        return "TRUE" if (raw or "").strip() == "1" else "FALSE"
+    if raw is None:
+        formula = cell.find(f"{{{NS_SML}}}f")
+        if formula is not None and formula.text:
+            return "=" + formula.text.strip()
+        return ""
+    text = _clean(raw).strip()
+    try:
+        style_index = int(cell.attrib.get("s", "0"))
+    except ValueError:
+        style_index = 0
+    if 0 <= style_index < len(style_dates) and style_dates[style_index]:
+        converted = _format_serial(text)
+        if converted is not None:
+            return converted
+    return text
+
+
+def _table_cell(value):
+    text = _collapse(value or "").replace("|", "\\|")
+    return text[:MAX_CELL_CHARS]
+
+
+def _normalize_table_headers(values):
+    headers = []
+    seen = {}
+    for index, value in enumerate(values):
+        name = _table_cell(value) or _column_letter(index)
+        count = seen.get(name, 0) + 1
+        seen[name] = count
+        headers.append(name if count == 1 else f"{name}_{count}")
+    return headers
+
+
+_ROW_INT = re.compile(r"^[+-]?\d+$")
+_ROW_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?$")
+
+
+def _row_float(value):
+    try:
+        float(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _infer_column_type(values):
+    """Infer a logical type from the first row batch of one sheet.
+
+    Rows are stored as text so displayed values stay byte-identical; the type
+    only drives numeric/date comparison and manifest metadata.
+    """
+    non_empty = [value for value in values if value]
+    if not non_empty:
+        return "string"
+    if all(_ROW_INT.match(value) for value in non_empty):
+        return "int"
+    if all(_row_float(value) for value in non_empty):
+        return "float"
+    if all(_ROW_DATE.match(value) for value in non_empty):
+        return "date"
+    if all(value.upper() in ("TRUE", "FALSE") for value in non_empty):
+        return "bool"
+    return "string"
+
+
+def _chart_text(archive, part):
+    """One line per series: `Series: cat=value, ...`. Empty means no data."""
+    if not archive.has(part):
+        return ""
+    try:
+        root = archive.read_xml(part)
+    except ValueError:
+        return ""
+    lines = []
+    for series in root.iter(f"{{{NS_C}}}ser"):
+        name = ""
+        tx = series.find(f"{{{NS_C}}}tx")
+        if tx is not None:
+            name = _collapse("".join(node.text or "" for node in tx.iter(f"{{{NS_C}}}v")))
+        categories = []
+        cat = series.find(f"{{{NS_C}}}cat")
+        if cat is not None:
+            categories = [_collapse(node.text or "") for node in cat.iter(f"{{{NS_C}}}v")]
+        values = []
+        val = series.find(f"{{{NS_C}}}val")
+        if val is not None:
+            values = [_collapse(node.text or "") for node in val.iter(f"{{{NS_C}}}v")]
+        pairs = []
+        for index, value in enumerate(values[:CHART_MAX_POINTS]):
+            if value == "":
+                continue
+            category = categories[index] if index < len(categories) else str(index + 1)
+            pairs.append(f"{category}={value}")
+        if not pairs:
+            continue
+        lines.append(f"{name or f'series{len(lines) + 1}'}: " + ", ".join(pairs))
+        if len(lines) >= CHART_MAX_SERIES:
+            break
+    if not lines:
+        return ""
+    title = ""
+    title_node = root.find(f"{{{NS_C}}}chart/{{{NS_C}}}title")
+    if title_node is not None:
+        title = _collapse("".join(node.text or "" for node in title_node.iter(f"{{{NS_DML}}}t")))
+    return (title + "\n" if title else "") + "\n".join(lines)
+
+
+def _spool_reserve(size):
+    global _SPOOL_USED
+    with _SPOOL_LOCK:
+        if _SPOOL_USED + size > SPOOL_MAX_BYTES:
+            return False
+        _SPOOL_USED += size
+        return True
+
+
+def _spool_release(size):
+    global _SPOOL_USED
+    with _SPOOL_LOCK:
+        _SPOOL_USED = max(0, _SPOOL_USED - size)

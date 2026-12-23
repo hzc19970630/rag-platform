@@ -25,7 +25,9 @@ func (s *PostgresMembershipStore) List(ctx context.Context, tenantID string) ([]
 		DisplayName string
 		Role        string
 	}
-	if err := s.db.WithContext(ctx).Table("memberships m").Select("m.user_id, u.email, u.display_name, m.role").Joins("JOIN users u ON u.id = m.user_id").Where("m.tenant_id = ?", tenantID).Order("m.created_at").Scan(&rows).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Table("memberships m").Select("m.user_id, u.email, u.display_name, m.role").Joins("JOIN users u ON u.id = m.user_id").Where("m.tenant_id = ?", tenantID).Order("m.created_at").Scan(&rows).Error
+	}); err != nil {
 		return nil, fmt.Errorf("list tenant members: %w", err)
 	}
 	views := make([]TenantMemberView, 0, len(rows))

@@ -1,8 +1,14 @@
 package search
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // Raw user input must never be able to change the BM25 query structure: the
@@ -85,5 +91,40 @@ func TestRecallSQLPushesScopeFiltersWithExpandablePlaceholders(t *testing.T) {
 	}
 	if !strings.Contains(neighbourChunksQuery, "c.tenant_id = ?") {
 		t.Fatalf("neighbour expansion must reapply the scope filters")
+	}
+}
+
+func TestBM25SearcherEarlyReturnAndDBError(t *testing.T) {
+	searcher := NewBM25Searcher(nil)
+	if hits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID:         "t1",
+		KnowledgeBaseIDs: []string{"kb1"},
+		Query:            "the of and",
+		TopK:             5,
+	}); err != nil || len(hits) != 0 {
+		t.Fatalf("empty sanitized query should short-circuit, got %+v, %v", hits, err)
+	}
+	if hits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID:         "t1",
+		KnowledgeBaseIDs: nil,
+		Query:            "alpha",
+		TopK:             5,
+	}); err != nil || len(hits) != 0 {
+		t.Fatalf("empty KB slice should short-circuit, got %+v, %v", hits, err)
+	}
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	_, err = NewBM25Searcher(db).SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID:         "t1",
+		KnowledgeBaseIDs: []string{"kb1"},
+		TagIDs:           []string{"tag-1"},
+		Query:            "alpha",
+		TopK:             5,
+	})
+	if err == nil || !strings.Contains(err.Error(), "bm25 recall:") {
+		t.Fatalf("expected wrapped bm25 recall DB error, got %v", err)
 	}
 }

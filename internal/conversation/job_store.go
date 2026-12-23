@@ -42,6 +42,7 @@ func NewPostgresAnswerJobStore(db *gorm.DB) *PostgresAnswerJobStore {
 }
 
 func (s *PostgresAnswerJobStore) CreateOrLoad(ctx context.Context, job models.AnswerJob) (models.AnswerJob, bool, error) {
+	ctx = tenantdb.WithTenant(ctx, job.TenantID)
 	result := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&job)
 	if result.Error != nil {
 		return models.AnswerJob{}, false, fmt.Errorf("create answer job: %w", result.Error)
@@ -61,18 +62,19 @@ func (s *PostgresAnswerJobStore) CreateOrLoad(ctx context.Context, job models.An
 
 func (s *PostgresAnswerJobStore) Claim(ctx context.Context, jobID, tenantID string, leaseUntil, now time.Time) (models.AnswerJob, bool, error) {
 	var job models.AnswerJob
-	err := s.db.WithContext(ctx).Raw(`
-		UPDATE answer_jobs
-		SET status = ?, attempts = attempts + 1, lease_owner = ?, lease_until = ?, updated_at = ?
-		WHERE id = ? AND tenant_id = ?
-		  AND (status = ? OR (status = ? AND (lease_until IS NULL OR lease_until < ?)))
-		RETURNING id, tenant_id, user_id, conversation_id, request_id, status, attempts,
-		          lease_owner, lease_until, next_sequence, scope_json, error_code, created_at, updated_at`,
-		AnswerJobRunning, jobID, leaseUntil, now,
-		jobID, tenantID,
-		AnswerJobQueued, AnswerJobRunning, now,
-	).Scan(&job).Error
-	if err != nil {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Raw(`
+			UPDATE answer_jobs
+			SET status = ?, attempts = attempts + 1, lease_owner = ?, lease_until = ?, updated_at = ?
+			WHERE id = ? AND tenant_id = ?
+			  AND (status = ? OR (status = ? AND (lease_until IS NULL OR lease_until < ?)))
+			RETURNING id, tenant_id, user_id, conversation_id, request_id, status, attempts,
+			          lease_owner, lease_until, next_sequence, scope_json, error_code, created_at, updated_at`,
+			AnswerJobRunning, jobID, leaseUntil, now,
+			jobID, tenantID,
+			AnswerJobQueued, AnswerJobRunning, now,
+		).Scan(&job).Error
+	}); err != nil {
 		return models.AnswerJob{}, false, fmt.Errorf("claim answer job: %w", err)
 	}
 	if job.ID == "" {
@@ -83,10 +85,12 @@ func (s *PostgresAnswerJobStore) Claim(ctx context.Context, jobID, tenantID stri
 
 func (s *PostgresAnswerJobStore) Exists(ctx context.Context, jobID, tenantID string) (bool, error) {
 	var exists bool
-	if err := s.db.WithContext(ctx).Raw(
-		"SELECT EXISTS (SELECT 1 FROM answer_jobs WHERE id = ? AND tenant_id = ?)",
-		jobID, tenantID,
-	).Scan(&exists).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Raw(
+			"SELECT EXISTS (SELECT 1 FROM answer_jobs WHERE id = ? AND tenant_id = ?)",
+			jobID, tenantID,
+		).Scan(&exists).Error
+	}); err != nil {
 		return false, fmt.Errorf("probe answer job: %w", err)
 	}
 	return exists, nil
@@ -101,8 +105,8 @@ func (s *PostgresAnswerJobStore) Load(ctx context.Context, jobID string) (models
 }
 
 func (s *PostgresAnswerJobStore) Update(ctx context.Context, jobID, tenantID string, values map[string]any) error {
-	if err := s.db.WithContext(ctx).Model(&models.AnswerJob{}).
-		Where("id = ? AND tenant_id = ?", jobID, tenantID).Updates(values).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
+		Where("id = ?", jobID).Updates(values).Error; err != nil {
 		return fmt.Errorf("update answer job %s: %w", jobID, err)
 	}
 	return nil
@@ -130,11 +134,16 @@ func (s *PostgresAnswerJobStore) SweepStale(ctx context.Context, now time.Time, 
 
 func (s *PostgresAnswerJobStore) NextSequence(ctx context.Context, jobID, tenantID string) (int, error) {
 	var sequence int
-	if err := s.db.WithContext(ctx).Raw(
-		`UPDATE answer_jobs SET next_sequence = next_sequence + 1, updated_at = ? WHERE id = ? AND tenant_id = ? RETURNING next_sequence`,
-		time.Now(), jobID, tenantID,
-	).Scan(&sequence).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Raw(
+			`UPDATE answer_jobs SET next_sequence = next_sequence + 1, updated_at = ? WHERE id = ? AND tenant_id = ? RETURNING next_sequence`,
+			time.Now(), jobID, tenantID,
+		).Scan(&sequence).Error
+	}); err != nil {
 		return 0, fmt.Errorf("allocate answer event sequence: %w", err)
+	}
+	if sequence <= 0 {
+		return 0, fmt.Errorf("allocate answer event sequence: missing answer job %s", jobID)
 	}
 	return sequence, nil
 }

@@ -24,7 +24,7 @@ distribution. This table is an inventory, not a legal conclusion.
 | --- | --- | --- |
 | ParadeDB (PostgreSQL image) | AGPL-3.0 | `paradedb/paradedb:v0.22.6-pg17` (PG 17.9), digest pinned; review AGPL obligations for your distribution model |
 | MinIO | AGPL-3.0 | Actual image is the `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` third-party build of upstream MinIO; review AGPL obligations and image provenance |
-| Redis | RSALv2/SSPLv1 for the pinned 7.4.12 image (`redis:7-alpine`) | Confirmed runtime 7.4.12 on 2026-11-12; 7.2.x or Valkey are BSD alternatives |
+| Valkey | BSD-3-Clause | `valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1` (Valkey 8.1.13, drop-in Redis replacement; `scripts/check_image_pins.sh` rejects RSALv2/SSPLv1 `redis:` images) |
 | Keycloak | Apache-2.0 | Optional local OIDC fixture |
 | pgvector | PostgreSQL License | Bundled with the PostgreSQL image |
 | Go and npm dependencies | Mostly MIT, BSD, Apache-2.0 | See lockfiles and SBOM |

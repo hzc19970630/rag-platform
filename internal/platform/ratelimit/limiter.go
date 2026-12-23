@@ -1,7 +1,5 @@
-// Package ratelimit is a per-key fixed-window limiter. It is deliberately
-// in-process: the API is expected to run behind a shared gateway for
-// cross-instance limits, and the M4 guarantee is that one tenant cannot consume
-// unbounded request throughput on a single instance.
+// Package ratelimit implements fixed-window per-key rate limiting with
+// either an in-process memory backend or a shared Redis backend.
 package ratelimit
 
 import (
@@ -9,7 +7,14 @@ import (
 	"time"
 )
 
-type Limiter struct {
+// Limiter enforces per-key request budgets across middleware callers.
+type Limiter interface {
+	Allow(key string) bool
+	RetryAfter() time.Duration
+}
+
+// MemoryLimiter is an in-process fixed-window limiter.
+type MemoryLimiter struct {
 	mu     sync.Mutex
 	limit  int
 	window time.Duration
@@ -25,13 +30,15 @@ type windowState struct {
 	count int
 }
 
-func New(limit int) *Limiter {
-	return &Limiter{limit: limit, window: time.Minute, now: time.Now, states: map[string]*windowState{}}
+// New constructs an in-process fixed-window limiter. A non-positive limit
+// disables limiting.
+func New(limit int) *MemoryLimiter {
+	return &MemoryLimiter{limit: limit, window: time.Minute, now: time.Now, states: map[string]*windowState{}}
 }
 
 // Allow reports whether the key may make another request in the current window.
 // A non-positive limit disables limiting.
-func (l *Limiter) Allow(key string) bool {
+func (l *MemoryLimiter) Allow(key string) bool {
 	if l == nil || l.limit <= 0 {
 		return true
 	}
@@ -55,7 +62,7 @@ func (l *Limiter) Allow(key string) bool {
 }
 
 // RetryAfter reports how long the caller should wait before the window resets.
-func (l *Limiter) RetryAfter() time.Duration {
+func (l *MemoryLimiter) RetryAfter() time.Duration {
 	if l == nil {
 		return 0
 	}
@@ -65,7 +72,7 @@ func (l *Limiter) RetryAfter() time.Duration {
 // sweepLocked drops expired windows so a long-lived process does not retain one
 // entry per tenant forever. Allow calls it at most once per window, so the cost
 // is amortized and the limiter needs no background goroutine to stop.
-func (l *Limiter) sweepLocked(now time.Time) {
+func (l *MemoryLimiter) sweepLocked(now time.Time) {
 	for key, state := range l.states {
 		if now.Sub(state.start) >= l.window {
 			delete(l.states, key)

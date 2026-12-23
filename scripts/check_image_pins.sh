@@ -16,6 +16,16 @@ require_digest() {
   fi
 }
 
+reject_restricted_redis() {
+  local source="$1" reference="$2"
+  case "$reference" in
+    redis:*|docker.io/library/redis:*|docker.io/redis:*)
+      printf 'license policy violation in %s: %s (use BSD-3-Clause valkey/valkey instead of RSALv2/SSPLv1 redis)\n' "$source" "$reference" >&2
+      failures=1
+      ;;
+  esac
+}
+
 shopt -s nullglob
 for compose_file in deploy/docker-compose/*.yml; do
   # The release overlay intentionally references repo-built images by version
@@ -27,6 +37,7 @@ for compose_file in deploy/docker-compose/*.yml; do
   while IFS= read -r reference; do
     [[ -n "$reference" ]] || continue
     require_digest "$compose_file" "$reference"
+    reject_restricted_redis "$compose_file" "$reference"
   done < <(sed -nE 's/^[[:space:]]+image:[[:space:]]*([^[:space:]#]+).*/\1/p' "$compose_file")
 done
 

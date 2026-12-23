@@ -10,6 +10,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/cjk"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 )
@@ -64,30 +65,36 @@ func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRe
 		args = append(args, request.TenantID, request.TagIDs, len(request.TagIDs))
 	}
 	args = append(args, request.TopK)
-	rows, err := s.db.WithContext(ctx).Raw(query, args...).Rows()
-	if err != nil {
-		return nil, fmt.Errorf("bm25 recall: %w", err)
-	}
-	defer rows.Close()
-
 	var hits []ports.Hit
-	rank := 0
-	for rows.Next() {
-		var hit ports.Hit
-		if err := rows.Scan(&hit.ChunkID, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath, &hit.Score); err != nil {
-			return nil, fmt.Errorf("scan bm25 hit: %w", err)
+	err := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
+		rows, err := tx.Raw(query, args...).Rows()
+		if err != nil {
+			return fmt.Errorf("bm25 recall: %w", err)
 		}
-		// The keyword threshold is compared against the raw BM25 score, which is
-		// unbounded, so only a positive floor is meaningful.
-		if request.Threshold > 0 && hit.Score < request.Threshold {
-			continue
+		defer rows.Close()
+
+		rank := 0
+		for rows.Next() {
+			var hit ports.Hit
+			if err := rows.Scan(&hit.ChunkID, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath, &hit.Score); err != nil {
+				return fmt.Errorf("scan bm25 hit: %w", err)
+			}
+			// The keyword threshold is compared against the raw BM25 score, which is
+			// unbounded, so only a positive floor is meaningful.
+			if request.Threshold > 0 && hit.Score < request.Threshold {
+				continue
+			}
+			rank++
+			hit.Rank = rank
+			hit.Channel = ports.ChannelKeyword
+			hits = append(hits, hit)
 		}
-		rank++
-		hit.Rank = rank
-		hit.Channel = ports.ChannelKeyword
-		hits = append(hits, hit)
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return hits, rows.Err()
+	return hits, nil
 }
 
 // bm25TokenPattern keeps only characters that are safe inside a ParadeDB query

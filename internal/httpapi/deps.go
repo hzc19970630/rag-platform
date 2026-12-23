@@ -91,9 +91,9 @@ type OperationsDeps struct {
 type MiddlewareDeps struct {
 	Identity      *identity.Service
 	Authorization *authz.Service
-	Limiter       *ratelimit.Limiter
-	// DB is the runtime handle used to open the per-request tenant transaction.
-	// Nil keeps the middleware single-statement behavior (tests, SQLite).
+	Limiter       ratelimit.Limiter
+	// DB is kept on MiddlewareDeps for compatibility; tenant RLS is enforced per
+	// database operation rather than pinning a request-wide transaction.
 	DB *gorm.DB
 }
 
@@ -102,7 +102,7 @@ type MiddlewareDeps struct {
 type RouteDeps struct {
 	Identity      *identity.Service
 	Authorization *authz.Service
-	Limiter       *ratelimit.Limiter
+	Limiter       ratelimit.Limiter
 	DB            *gorm.DB
 	KnowledgeBase *knowledgebase.Service
 	Ingestion     *ingestion.Service

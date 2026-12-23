@@ -35,7 +35,7 @@ func TestNonPositiveLimitDisablesLimiting(t *testing.T) {
 			}
 		}
 	}
-	var nilLimiter *Limiter
+	var nilLimiter *MemoryLimiter
 	if !nilLimiter.Allow("tenant") {
 		t.Fatal("a nil limiter must allow requests")
 	}

@@ -156,7 +156,7 @@ func (s *Service) TenantRetrievalOverride(ctx context.Context, tenantID string) 
 		return "", nil
 	}
 	var row models.Tenant
-	if err := tenantdb.FromContext(ctx, s.db).Where("id = ?", tenantID).Take(&row).Error; err != nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), s.db).Where("id = ?", tenantID).Take(&row).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return "", nil
 		}
@@ -174,7 +174,7 @@ func (s *Service) ChunkingForTenant(ctx context.Context, tenantID string) (Chunk
 		return resolved, nil
 	}
 	var row models.Tenant
-	if err := tenantdb.FromContext(ctx, s.db).Where("id = ?", tenantID).Take(&row).Error; err != nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), s.db).Where("id = ?", tenantID).Take(&row).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return resolved, nil
 		}
@@ -266,7 +266,7 @@ func tenantRerankEnabled(row models.Tenant) bool {
 
 func (s *Service) loadTenant(ctx context.Context, tenantID string) (models.Tenant, error) {
 	var row models.Tenant
-	if err := tenantdb.FromContext(ctx, s.db).Where("id = ?", tenantID).Take(&row).Error; err != nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), s.db).Where("id = ?", tenantID).Take(&row).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return models.Tenant{}, apperror.ErrNotFound
 		}

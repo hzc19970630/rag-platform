@@ -421,7 +421,9 @@ func requireTenantOperator(ctx context.Context, db *gorm.DB, principal authz.Pri
 		return apperror.ErrForbidden
 	}
 	var role string
-	if err := db.WithContext(ctx).Table("memberships").Select("role").Where("tenant_id = ? AND user_id = ?", principal.TenantID, principal.SubjectID).Scan(&role).Error; err != nil {
+	if err := tenantdb.InTx(ctx, db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).Table("memberships").Select("role").Where("user_id = ?", principal.SubjectID).Scan(&role).Error
+	}); err != nil {
 		return fmt.Errorf("load operator membership: %w", err)
 	}
 	if role != "owner" && role != "admin" {

@@ -199,10 +199,12 @@ func (s *Service) ensureProjectionState(ctx context.Context, knowledgeBase model
 // the expensive package load happens only when the state is actually stale.
 func (s *Service) evidenceChangedSince(ctx context.Context, knowledgeBase models.KnowledgeBase, at time.Time) (bool, error) {
 	var row struct{ UpdatedAt time.Time }
-	if err := s.db.WithContext(ctx).Table("evidence_packages").
-		Select("updated_at").
-		Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", knowledgeBase.TenantID, knowledgeBase.ID, status.EvidenceReady).
-		Order("updated_at DESC").Limit(1).Scan(&row).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, knowledgeBase.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, knowledgeBase.TenantID).Table("evidence_packages").
+			Select("updated_at").
+			Where("knowledge_base_id = ? AND status = ?", knowledgeBase.ID, status.EvidenceReady).
+			Order("updated_at DESC").Limit(1).Scan(&row).Error
+	}); err != nil {
 		return false, err
 	}
 	if row.UpdatedAt.IsZero() {

@@ -2,8 +2,10 @@ package tenantdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 
 	"gorm.io/gorm"
@@ -113,10 +115,11 @@ func requestTxFor(db *gorm.DB) *gorm.DB {
 	return TxFrom(db.Statement.Context)
 }
 
-// InstallRequestTxCallbacks routes statements issued on pooled handles through
-// the request transaction from their context. The callbacks are registered
-// before the default-transaction hooks so GORM does not open a second
-// transaction per statement.
+// InstallRequestTxCallbacks installs both request-transaction redirection (for
+// callers that explicitly open BeginRequestTx) and operation-level tenant
+// transaction enforcement (when no request transaction is active in enforce
+// mode on PostgreSQL, preventing slow HTTP requests from pinning pooled DB
+// connections while allowing concurrent recall channels).
 func InstallRequestTxCallbacks(db *gorm.DB) {
 	if db == nil {
 		return
@@ -134,6 +137,116 @@ func InstallRequestTxCallbacks(db *gorm.DB) {
 	db.Callback().Query().Before("gorm:query").Register("tenant:request_tx", redirect)
 	db.Callback().Row().Before("gorm:row").Register("tenant:request_tx", redirect)
 	db.Callback().Raw().Before("gorm:raw").Register("tenant:request_tx", redirect)
+
+	// GORM's After() appends after already-sorted callbacks (past commit), so
+	// anchor write setup with Before(gorm:before_*) after gorm:begin_transaction.
+	db.Callback().Create().Before("gorm:before_create").Register("tenant:op_tx_write", beginWriteOperationTx)
+	db.Callback().Update().Before("gorm:before_update").Register("tenant:op_tx_write", beginWriteOperationTx)
+	db.Callback().Delete().Before("gorm:before_delete").Register("tenant:op_tx_write", beginWriteOperationTx)
+	db.Callback().Create().Before("gorm:commit_or_rollback_transaction").Register("tenant:op_tx_end", endOperationTx)
+	db.Callback().Update().Before("gorm:commit_or_rollback_transaction").Register("tenant:op_tx_end", endOperationTx)
+	db.Callback().Delete().Before("gorm:commit_or_rollback_transaction").Register("tenant:op_tx_end", endOperationTx)
+
+	// Query and Raw callbacks bracket standalone reads in short transactions;
+	// streaming Row/Rows cursors use explicit InTx so the transaction remains
+	// open until scanning completes.
+	db.Callback().Query().Before("gorm:query").Register("tenant:op_tx_begin", beginOperationTx)
+	db.Callback().Query().After("gorm:after_query").Register("tenant:op_tx_end", endOperationTx)
+	db.Callback().Raw().Before("gorm:raw").Register("tenant:op_tx_begin", beginOperationTx)
+	db.Callback().Raw().After("gorm:raw").Register("tenant:op_tx_end", endOperationTx)
+}
+
+// InstallOperationTxCallbacks installs operation-level tenant transaction
+// callbacks on db. It shares implementation with InstallRequestTxCallbacks.
+func InstallOperationTxCallbacks(db *gorm.DB) {
+	InstallRequestTxCallbacks(db)
+}
+
+func beginWriteOperationTx(tx *gorm.DB) {
+	if tx == nil || tx.Error != nil || tx.DryRun || tx.Statement == nil {
+		return
+	}
+	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(tx) {
+		return
+	}
+	tenantID, ok := TenantFrom(tx.Statement.Context)
+	if !ok || strings.TrimSpace(tenantID) == "" {
+		return
+	}
+	if inTransaction(tx) {
+		// If GORM's own BeginTransaction started a transaction or a caller opened
+		// db.Transaction directly without InTx/BeginRequestTx, ensure app.tenant_id
+		// is bound on the active connection before SQL runs.
+		if _, gormStarted := tx.InstanceGet("gorm:started_transaction"); gormStarted || TxTenantFrom(tx.Statement.Context) != tenantID {
+			if err := execTenantContext(tx.Statement.Context, tx.Statement.ConnPool, tenantID); err != nil {
+				_ = tx.AddError(err)
+			}
+		}
+		return
+	}
+	startOperationTx(tx, tenantID)
+}
+
+func beginOperationTx(tx *gorm.DB) {
+	if tx == nil || tx.Error != nil || tx.DryRun || tx.Statement == nil {
+		return
+	}
+	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(tx) {
+		return
+	}
+	if inTransaction(tx) || requestTxFor(tx) != nil {
+		return
+	}
+	tenantID, ok := TenantFrom(tx.Statement.Context)
+	if !ok || strings.TrimSpace(tenantID) == "" {
+		return
+	}
+	startOperationTx(tx, tenantID)
+}
+
+func startOperationTx(tx *gorm.DB, tenantID string) {
+	sub := tx.Begin()
+	if sub.Error != nil {
+		_ = tx.AddError(fmt.Errorf("begin tenant operation transaction: %w", sub.Error))
+		return
+	}
+	if err := execTenantContext(tx.Statement.Context, sub.Statement.ConnPool, tenantID); err != nil {
+		_ = sub.Rollback().Error
+		_ = tx.AddError(err)
+		return
+	}
+	tx.InstanceSet("tenant:op_tx", sub)
+	tx.InstanceSet("tenant:op_tx_pool", tx.Statement.ConnPool)
+	tx.Statement.ConnPool = sub.Statement.ConnPool
+}
+
+func endOperationTx(tx *gorm.DB) {
+	if tx == nil || tx.Statement == nil {
+		return
+	}
+	raw, ok := tx.InstanceGet("tenant:op_tx")
+	if !ok {
+		return
+	}
+	tx.InstanceSet("tenant:op_tx", nil)
+	if pool, hasPool := tx.InstanceGet("tenant:op_tx_pool"); hasPool {
+		if cp, ok := pool.(gorm.ConnPool); ok && cp != nil {
+			tx.Statement.ConnPool = cp
+		}
+	} else {
+		tx.Statement.ConnPool = tx.ConnPool
+	}
+	sub, _ := raw.(*gorm.DB)
+	if sub == nil {
+		return
+	}
+	if tx.Error != nil && !errors.Is(tx.Error, gorm.ErrRecordNotFound) {
+		_ = sub.Rollback().Error
+		return
+	}
+	if err := sub.Commit().Error; err != nil {
+		_ = tx.AddError(fmt.Errorf("commit tenant operation transaction: %w", err))
+	}
 }
 
 // BeginRequestTx opens the tenant transaction that spans one API request. It
@@ -156,7 +269,7 @@ func BeginRequestTx(ctx context.Context, db *gorm.DB, tenantID string) (context.
 		_ = tx.Rollback().Error
 		return ctx, nil, err
 	}
-	ctx = WithTx(ctx, tx)
+	ctx = WithTxTenant(WithTx(ctx, tx), tenantID)
 	state := txStateFrom(ctx)
 	finish := func(cause error) {
 		if !state.done.CompareAndSwap(false, true) {
@@ -196,16 +309,29 @@ func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB
 	if err := Require(tenantID); err != nil {
 		return err
 	}
+	alreadyScoped := inTransaction(db) && TxTenantFrom(ctx) == tenantID
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := setTenantContext(tx, tenantID); err != nil {
-			return err
+		if !alreadyScoped {
+			if err := setTenantContext(tx, tenantID); err != nil {
+				return err
+			}
 		}
-		return fn(tx)
+		return fn(tx.WithContext(WithTxTenant(WithTenant(ctx, tenantID), tenantID)))
 	})
 }
 
 func setTenantContext(tx *gorm.DB, tenantID string) error {
 	if err := tx.Exec("SELECT set_config('app.tenant_id', ?, true)", tenantID).Error; err != nil {
+		return fmt.Errorf("set tenant rls context: %w", err)
+	}
+	return nil
+}
+
+func execTenantContext(ctx context.Context, pool gorm.ConnPool, tenantID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := pool.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
 		return fmt.Errorf("set tenant rls context: %w", err)
 	}
 	return nil

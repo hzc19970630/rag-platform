@@ -6,18 +6,16 @@ import os
 import re
 import threading
 import time
-import uuid
 from datetime import date, datetime, time as clock_time, timezone
 from decimal import Decimal
 
 import duckdb
 import pyarrow as pa
-import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pyarrow.fs import FileSelector, S3FileSystem
+from pyarrow.fs import FileSelector, LocalFileSystem, S3FileSystem
 from starlette.concurrency import run_in_threadpool
 
 
@@ -69,8 +67,6 @@ FILESYSTEM = S3FileSystem(
 )
 
 QUERY_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENCY)
-STATE_LOCK = threading.RLock()
-SHEET_STATE = {}
 
 app = FastAPI(title="tablehouse", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -116,64 +112,93 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _arrow_table(rows, width):
+def _arrow_table(rows, width, row_numbers, header, column_types):
     columns = []
     for index in range(width):
         columns.append(pa.array([row[index] if index < len(row) else "" for row in rows], type=pa.string()))
-    return columns
-
-
-def _write_part(state):
-    if not state["rows"]:
-        return
-    columns = _arrow_table(state["rows"], state["width"])
     arrays = {f"c{index}": column for index, column in enumerate(columns)}
-    arrays[ROW_NUMBER_FIELD] = pa.array(state["row_numbers"], type=pa.int64())
+    arrays[ROW_NUMBER_FIELD] = pa.array(row_numbers, type=pa.int64())
     table = pa.table(arrays)
-    name = f"part-{state['seq']:06d}-{uuid.uuid4().hex[:8]}.parquet"
-    path = _object_path(f"{state['path']}/{name}")
-    pq.write_table(table, path, filesystem=FILESYSTEM, compression="zstd", row_group_size=ROW_GROUP_ROWS)
+    metadata = {
+        b"tablehouse.header": json.dumps(header, ensure_ascii=False).encode("utf-8"),
+        b"tablehouse.column_types": json.dumps(column_types, ensure_ascii=False).encode("utf-8"),
+    }
+    return table.replace_schema_metadata(metadata)
+
+
+def _list_parts(sheet_path):
+    selector = _object_path(sheet_path)
+    try:
+        listing = FILESYSTEM.get_file_info(FileSelector(selector, recursive=False))
+    except (FileNotFoundError, OSError):
+        return []
+    if not isinstance(listing, list):
+        return []
+    parts = []
+    for item in sorted(listing, key=lambda entry: entry.base_name):
+        if item.type.name != "File":
+            continue
+        name = item.base_name
+        if not (name.startswith("part-") and name.endswith(".parquet")):
+            continue
+        meta = pq.read_metadata(item.path, filesystem=FILESYSTEM)
+        parts.append({"name": name, "path": item.path, "rows": int(meta.num_rows), "bytes": int(item.size or 0)})
+    return parts
+
+
+def _read_part_header(parts):
+    if not parts:
+        return [], []
+    schema = pq.read_schema(parts[0]["path"], filesystem=FILESYSTEM)
+    meta = schema.metadata or {}
+    header = json.loads(meta[b"tablehouse.header"].decode("utf-8")) if b"tablehouse.header" in meta else []
+    column_types = json.loads(meta[b"tablehouse.column_types"].decode("utf-8")) if b"tablehouse.column_types" in meta else []
+    return header, column_types
+
+
+def _ensure_dir(sheet_path):
+    if isinstance(FILESYSTEM, LocalFileSystem):
+        FILESYSTEM.create_dir(_object_path(sheet_path), recursive=True)
+
+
+def _write_batch_part(sheet_path, start, rows, header, column_types):
+    normalized = [[str(cell) for cell in row] for row in rows]
+    row_numbers = [start + offset for offset in range(len(normalized))]
+    digest = hashlib.sha256(
+        json.dumps({"row_start": start, "rows": normalized}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12]
+    name = f"part-{max(0, start):010d}-{digest}.parquet"
+    path = _object_path(f"{sheet_path}/{name}")
+    _ensure_dir(sheet_path)
+    table = _arrow_table(normalized, len(header), row_numbers, header, column_types)
+    pq.write_table(table, path, filesystem=FILESYSTEM, compression="zstd", row_group_size=min(max(1, len(normalized)), ROW_GROUP_ROWS))
     info = FILESYSTEM.get_file_info(path)
-    state["files"].append({"name": name, "rows": len(state["rows"]), "bytes": info.size or 0})
-    state["bytes"] += info.size or 0
-    state["rows"] = []
-    state["row_numbers"] = []
-    state["seq"] += 1
+    return {"name": name, "path": path, "rows": len(normalized), "bytes": int(info.size or 0)}
 
 
-def _state_for(prefix, sheet, header, column_types):
-    path = _sheet_prefix(prefix, sheet)
-    with STATE_LOCK:
-        state = SHEET_STATE.get(path)
-        if state is None:
-            state = {
-                "path": path, "header": list(header), "column_types": list(column_types),
-                "width": len(header), "rows": [], "row_numbers": [], "seq": 0,
-                "rows_total": 0, "bytes": 0, "files": [], "truncated": False,
-            }
-            SHEET_STATE[path] = state
-        return state
-
-
-def _finish_sheet(state, body):
-    _write_part(state)
+def _finish_sheet(sheet_path, header, column_types, body, parts=None):
+    if parts is None:
+        parts = _list_parts(sheet_path)
+    total_rows = sum(part["rows"] for part in parts)
+    total_bytes = sum(part["bytes"] for part in parts)
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "sheet": body.get("sheet", ""),
-        "header": state["header"],
-        "column_types": state["column_types"],
-        "rows": state["rows_total"],
-        "parts": state["files"],
-        "bytes": state["bytes"],
+        "header": list(header),
+        "column_types": list(column_types),
+        "rows": total_rows,
+        "parts": [{"name": part["name"], "rows": part["rows"], "bytes": part["bytes"]} for part in parts],
+        "bytes": total_bytes,
         "content_hash": body.get("content_hash", ""),
-        "truncated": bool(body.get("truncated")) or state["truncated"],
+        "truncated": bool(body.get("truncated")),
         "created_at": _now(),
     }
     payload = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
-    path = _object_path(f"{state['path']}/_manifest.json")
+    _ensure_dir(sheet_path)
+    path = _object_path(f"{sheet_path}/_manifest.json")
     with FILESYSTEM.open_output_stream(path) as stream:
         stream.write(payload)
-    return len(payload)
+    return total_rows, total_bytes, len(payload)
 
 
 def _read_manifest(prefix, sheet):
@@ -185,31 +210,26 @@ def _read_manifest(prefix, sheet):
         return None
 
 
-def _filter_expression(field, op, value, column_type):
+def _escape_like(value):
+    return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def _sql_filter(col_ref, op, value, column_type):
     op = (op or "").strip().lower()
     value = (value or "").strip()
     if op == "eq":
-        return field == value
+        return f"COALESCE({col_ref}, '') = ?", value
     if op == "ne":
-        return field != value
+        return f"COALESCE({col_ref}, '') <> ?", value
     if op == "contains":
-        return pc.match_substring(field, value, ignore_case=True)
-    if op not in ("gt", "gte", "lt", "lte"):
+        return f"LOWER(COALESCE({col_ref}, '')) LIKE ? ESCAPE '!'", f"%{_escape_like(value.lower())}%"
+    operators = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+    if op not in operators:
         raise RequestError(400, f"unsupported filter op: {op}")
-    numeric = column_type in ("int", "float") and _is_number(value)
-    if numeric:
-        left = pc.cast(field, pa.float64(), safe=False)
-        right = float(value)
-    else:
-        left = pc.utf8_lower(field)
-        right = value.lower()
-    if op == "gt":
-        return left > right
-    if op == "gte":
-        return left >= right
-    if op == "lt":
-        return left < right
-    return left <= right
+    sql_op = operators[op]
+    if column_type in ("int", "float") and _is_number(value):
+        return f"TRY_CAST({col_ref} AS DOUBLE) {sql_op} ?", float(value)
+    return f"LOWER(COALESCE({col_ref}, '')) {sql_op} ?", value.lower()
 
 
 def _is_number(value):
@@ -240,48 +260,58 @@ def _query(body):
         filesystem=FILESYSTEM, format="parquet", exclude_invalid_files=True,
     )
     filters = body.get("filters") or []
-    expression = None
+    where_clauses = []
+    where_params = []
     for item in filters:
         column = item.get("column", "")
         if column not in index_by_name:
             raise RequestError(400, f"unknown filter column: {column}")
         index = index_by_name[column]
-        condition = _filter_expression(ds.field(f"c{index}"), item.get("op"), str(item.get("value", "")), column_types[index])
-        expression = condition if expression is None else expression & condition
+        clause, param = _sql_filter(_quote(f"c{index}"), item.get("op"), str(item.get("value", "")), column_types[index])
+        where_clauses.append(clause)
+        where_params.append(param)
+    where_sql = (" WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+
     limit = body.get("limit") or 50
     try:
         limit = int(limit)
     except (TypeError, ValueError):
         limit = 50
     limit = max(1, min(limit, 500))
-    matched = dataset.count_rows(filter=expression)
-    if matched == 0:
-        return {"header": header, "totalRows": manifest.get("rows", 0), "matchedRows": 0, "rows": []}
+
     order_by = (body.get("order_by") or "").strip()
-    columns = [f"c{index}" for index in range(len(header))] + [ROW_NUMBER_FIELD]
-    if not order_by:
-        table = dataset.scanner(columns=columns, filter=expression).head(limit)
-        return _rows_response(header, manifest, matched, table)
-    if order_by not in index_by_name:
-        raise RequestError(400, f"unknown order column: {order_by}")
-    order_index = index_by_name[order_by]
-    table = dataset.scanner(columns=columns, filter=expression).to_table()
-    direction = "DESC" if body.get("desc") else "ASC"
-    if column_types[order_index] in ("int", "float"):
-        order = f"TRY_CAST({_quote(f'c{order_index}')} AS DOUBLE) {direction} NULLS LAST"
-    else:
-        order = f"lower({_quote(f'c{order_index}')}) {direction} NULLS LAST"
+    order_sql = ""
+    if order_by:
+        if order_by not in index_by_name:
+            raise RequestError(400, f"unknown order column: {order_by}")
+        order_index = index_by_name[order_by]
+        direction = "DESC" if body.get("desc") else "ASC"
+        if column_types[order_index] in ("int", "float"):
+            order_sql = f" ORDER BY TRY_CAST({_quote(f'c{order_index}')} AS DOUBLE) {direction} NULLS LAST"
+        else:
+            order_sql = f" ORDER BY lower({_quote(f'c{order_index}')}) {direction} NULLS LAST"
+
+    columns = [_quote(f"c{index}") for index in range(len(header))] + [_quote(ROW_NUMBER_FIELD)]
+    select_cols = ", ".join(columns)
+
     connection = duckdb.connect()
     try:
         connection.execute(f"SET memory_limit='{MEMORY_MB}MB'")
         connection.execute("SET threads=2")
         connection.execute("SET temp_directory='/tmp'")
+        connection.execute("SET autoinstall_known_extensions=false")
+        connection.execute("SET autoload_known_extensions=false")
+        connection.execute("SET enable_external_access=false")
+        connection.register("__sheet", dataset)
         timer = threading.Timer(QUERY_TIMEOUT_SECONDS, connection.interrupt)
         timer.start()
         try:
-            connection.register("rows", table)
-            sorted_table = connection.execute(
-                f"SELECT * FROM rows ORDER BY {order} LIMIT {limit}"
+            matched = int(connection.execute(f"SELECT count(*) FROM __sheet{where_sql}", where_params).fetchone()[0] or 0)
+            if matched == 0:
+                return {"header": header, "totalRows": manifest.get("rows", 0), "matchedRows": 0, "rows": []}
+            result_table = connection.execute(
+                f"SELECT {select_cols} FROM __sheet{where_sql}{order_sql} LIMIT {limit}",
+                where_params,
             ).arrow()
         finally:
             timer.cancel()
@@ -289,7 +319,7 @@ def _query(body):
         raise RequestError(504, "query timeout") from error
     finally:
         connection.close()
-    return _rows_response(header, manifest, matched, sorted_table)
+    return _rows_response(header, manifest, matched, result_table)
 
 
 def _rows_response(header, manifest, matched, table):
@@ -451,6 +481,7 @@ def readyz():
 def _materialize_batch(body):
     prefix = _prefix(body)
     sheet = body.get("sheet") or "default"
+    sheet_path = _sheet_prefix(prefix, sheet)
     header = [str(item) for item in body.get("header") or []]
     column_types = [str(item) for item in body.get("column_types") or []]
     rows = body.get("rows") or []
@@ -460,40 +491,54 @@ def _materialize_batch(body):
     if len(column_types) != len(header):
         column_types = ["string"] * len(header)
     start = int(body.get("row_start") or 0)
-    with STATE_LOCK:
-        state = _state_for(prefix, sheet, header, column_types)
-        if state["rows_total"] + len(rows) > MAX_SHEET_ROWS:
-            state["truncated"] = True
-            raise RequestError(413, "sheet row limit exceeded")
-        for offset, row in enumerate(rows):
-            state["rows"].append([str(cell) for cell in row])
-            state["row_numbers"].append(start + offset)
-        state["rows_total"] += len(rows)
-        if len(state["rows"]) >= ROW_GROUP_ROWS:
-            _write_part(state)
-        if not done:
-            return {"status": "accepted", "rows": state["rows_total"], "path": state["path"]}
-        SHEET_STATE.pop(state["path"], None)
-    size = _finish_sheet(state, body)
-    return {"status": "done", "rows": state["rows_total"], "bytes": state["bytes"], "path": state["path"], "manifestBytes": size}
+    parsed_rows = int(body.get("parsed_rows") or 0)
+    if parsed_rows > MAX_SHEET_ROWS or len(rows) > MAX_SHEET_ROWS:
+        raise RequestError(413, "sheet row limit exceeded")
+
+    written = None
+    if rows:
+        written = _write_batch_part(sheet_path, start, rows, header, column_types)
+    if not done:
+        total_rows = parsed_rows if parsed_rows > 0 else len(rows)
+        total_bytes = written["bytes"] if written else 0
+        return {"status": "accepted", "rows": total_rows, "bytes": total_bytes, "path": sheet_path}
+
+    parts = _list_parts(sheet_path)
+    total_rows = sum(part["rows"] for part in parts)
+    if total_rows > MAX_SHEET_ROWS:
+        if written:
+            try:
+                FILESYSTEM.delete_file(written["path"])
+            except OSError:
+                pass
+        raise RequestError(413, "sheet row limit exceeded")
+    total_rows, total_bytes, manifest_size = _finish_sheet(sheet_path, header, column_types, body, parts=parts)
+    return {"status": "done", "rows": total_rows, "bytes": total_bytes, "path": sheet_path, "manifestBytes": manifest_size}
 
 
 def _finish_existing(body):
     prefix = _prefix(body)
     sheet = body.get("sheet") or "default"
-    with STATE_LOCK:
-        state = SHEET_STATE.pop(_sheet_prefix(prefix, sheet), None)
-    if state is None:
+    sheet_path = _sheet_prefix(prefix, sheet)
+    parts = _list_parts(sheet_path)
+    header = [str(item) for item in body.get("header") or []]
+    column_types = [str(item) for item in body.get("column_types") or []]
+    if not parts and not header:
         raise RequestError(404, "no open sheet")
-    size = _finish_sheet(state, body)
-    return {"status": "done", "rows": state["rows_total"], "bytes": state["bytes"], "path": state["path"], "manifestBytes": size}
+    if not header:
+        header, inferred_types = _read_part_header(parts)
+        if not column_types:
+            column_types = inferred_types
+    if not header:
+        raise RequestError(404, "no open sheet")
+    if len(column_types) != len(header):
+        column_types = ["string"] * len(header)
+    total_rows, total_bytes, manifest_size = _finish_sheet(sheet_path, header, column_types, body, parts=parts)
+    return {"status": "done", "rows": total_rows, "bytes": total_bytes, "path": sheet_path, "manifestBytes": manifest_size}
 
 
 def _clear_version(body):
     prefix = _prefix(body)
-    with STATE_LOCK:
-        for key in [key for key in SHEET_STATE if key.startswith(prefix + "/")]:
-            SHEET_STATE.pop(key, None)
     selector = _object_path(prefix) + "/"
     try:
         listing = FILESYSTEM.get_file_info(FileSelector(selector, recursive=True))
@@ -581,7 +626,10 @@ def store_stats(tenant: str, knowledge_base: str, document: str, version: str):
         prefix = _prefix({"tenant": tenant, "knowledge_base": knowledge_base, "document": document, "version": version})
     except RequestError as error:
         return JSONResponse(status_code=error.status, content={"error": error.message})
-    listing = FILESYSTEM.get_file_info(FileSelector(_object_path(prefix), recursive=True))
+    try:
+        listing = FILESYSTEM.get_file_info(FileSelector(_object_path(prefix), recursive=True))
+    except (FileNotFoundError, OSError):
+        listing = []
     files = [{"path": item.path, "bytes": item.size} for item in listing if item.type.name == "File"]
     return {"prefix": prefix, "files": len(files), "bytes": sum(item["bytes"] for item in files)}
 

@@ -2,12 +2,11 @@ package views
 
 import (
 	"encoding/json"
-	"fmt"
-	"strings"
 
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/tableqa"
 )
 
 func Document(row models.Document) httpapi.Document {
@@ -83,7 +82,7 @@ func TableAsset(row models.TableAsset) httpapi.TableAsset {
 	}
 	return httpapi.TableAsset{
 		ID: row.ID, DocumentID: row.DocumentID, DocumentVersionID: row.DocumentVersionID,
-		Sheet: row.Sheet, Header: header, SQLColumns: sqlColumnNames(header), ColumnTypes: columnTypes,
+		Sheet: row.Sheet, Header: header, SQLColumns: tableqa.SQLColumnNames(header), ColumnTypes: columnTypes,
 		RowStart: row.RowStart, RowEnd: row.RowEnd,
 		RowCount: row.RowCount, ColumnCount: row.ColumnCount, IndexMode: row.IndexMode,
 		StorageMode: row.StorageMode, ParseStatus: row.ParseStatus, Truncated: row.Truncated,
@@ -91,26 +90,6 @@ func TableAsset(row models.TableAsset) httpapi.TableAsset {
 		MaterializeStatus: row.MaterializeStatus, MaterializeError: row.MaterializeError,
 		MaterializedRows: row.MaterializedRows, ByteSize: row.ByteSize, MaterializedAt: row.MaterializedAt,
 	}
-}
-
-// sqlColumnNames is the Go twin of tablehouse's _sql_columns. Both sides must
-// agree so a generated statement binds to the same Parquet columns.
-func sqlColumnNames(header []string) []string {
-	names := make([]string, len(header))
-	seen := make(map[string]bool, len(header))
-	for index, raw := range header {
-		name := strings.TrimSpace(raw)
-		if name == "" {
-			name = fmt.Sprintf("column_%d", index+1)
-		}
-		candidate := name
-		for suffix := 2; seen[strings.ToLower(candidate)] || strings.EqualFold(candidate, "__row_number"); suffix++ {
-			candidate = fmt.Sprintf("%s_%d", name, suffix)
-		}
-		seen[strings.ToLower(candidate)] = true
-		names[index] = candidate
-	}
-	return names
 }
 
 func TableAssets(rows []models.TableAsset) []httpapi.TableAsset {

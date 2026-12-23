@@ -81,13 +81,19 @@ func Scoped(db *gorm.DB, tenantID string) (*gorm.DB, error) {
 	if err := Require(tenantID); err != nil {
 		return nil, err
 	}
+	ctx := WithTenant(db.Statement.Context, tenantID)
 	if requestTx := requestTxFor(db); requestTx != nil {
-		db = requestTx.WithContext(db.Statement.Context)
+		db = requestTx.WithContext(ctx)
+	} else {
+		db = db.WithContext(ctx)
 	}
-	if CurrentRLSMode() != RLSModeOff && isPostgres(db) {
-		// Transaction-local: outside a transaction PostgreSQL scopes this to
-		// the single implicit transaction, so nothing leaks across pooled
-		// connections. Callers that need it for a whole request use InTx.
+	// In enforce mode outside an active transaction, InstallRequestTxCallbacks
+	// opens a short operation transaction and applies app.tenant_id before the
+	// statement runs. When an outer InTx already set app.tenant_id for this
+	// tenant, skip a redundant set_config round-trip.
+	if CurrentRLSMode() != RLSModeOff && isPostgres(db) &&
+		(inTransaction(db) || CurrentRLSMode() == RLSModeShadow) &&
+		TxTenantFrom(ctx) != tenantID {
 		if err := setTenantContext(db, tenantID); err != nil {
 			return nil, err
 		}

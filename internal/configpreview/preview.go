@@ -142,7 +142,7 @@ func (s *Service) Preview(ctx context.Context, principal authz.Principal, input 
 		return Preview{}, err
 	}
 	var currentTenant models.Tenant
-	if err := tenantdb.FromContext(ctx, s.db).Where("id = ?", principal.TenantID).Take(&currentTenant).Error; err != nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, principal.TenantID), s.db).Where("id = ?", principal.TenantID).Take(&currentTenant).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return Preview{}, apperror.ErrNotFound
 		}
@@ -483,7 +483,7 @@ func (s *Service) counts(ctx context.Context, tenantID string, knowledgeBaseIDs 
 	if len(knowledgeBaseIDs) == 0 {
 		return 0, 0, nil
 	}
-	db := tenantdb.FromContext(ctx, s.db)
+	db := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), s.db)
 	var documents int64
 	if err := db.Table("documents").
 		Where("tenant_id = ? AND deleted_at IS NULL AND knowledge_base_id IN ?", tenantID, knowledgeBaseIDs).

@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/gorm"
 )
 
 // IndexEstimate is the pre-flight view for switching a document's table index
@@ -128,9 +129,11 @@ func (s *Service) IndexEstimate(ctx context.Context, principal authz.Principal, 
 		})
 	}
 	var chars int64
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.Chunk{}).
-		Select("COALESCE(SUM(LENGTH(content)), 0)").
-		Where("document_version_id = ? AND parent_id IS NOT NULL", version.ID).Scan(&chars).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Chunk{}).
+			Select("COALESCE(SUM(LENGTH(content)), 0)").
+			Where("document_version_id = ? AND parent_id IS NOT NULL", version.ID).Scan(&chars).Error
+	}); err != nil {
 		return IndexEstimate{}, err
 	}
 	charsPerToken := s.charsPerToken

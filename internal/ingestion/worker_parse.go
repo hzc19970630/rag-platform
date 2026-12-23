@@ -1,0 +1,268 @@
+package ingestion
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+)
+
+func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
+	var version models.DocumentVersion
+	if err := w.db.WithContext(ctx).First(&version, "id = ?", task.DocumentVersionID).Error; err != nil {
+		return fmt.Errorf("load version: %w", err)
+	}
+	if version.Status == StatusCancelled {
+		return apperror.ErrVersionSuperseded
+	}
+	streaming, streamingOK := w.reader.(StreamingDocumentReader)
+	var err error
+	var content []byte
+	if !streamingOK || w.streamChunkBytes <= 0 {
+		content, err = w.objects.Get(ctx, version.SourceObjectKey)
+		if err != nil {
+			return fmt.Errorf("load source object: %w", err)
+		}
+	}
+	source := SourceObject{SchemaVersion: SchemaSourceObject, Envelope: Envelope{SchemaVersion: SchemaSourceObject, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID, DocumentID: version.DocumentID, DocumentVersionID: version.ID, ContentHash: version.ContentHash}, ObjectKey: version.SourceObjectKey, Filename: filenameFromKey(version.SourceObjectKey), MimeType: w.mimeForFilename(version.SourceObjectKey), SizeBytes: version.SizeBytes}
+	parseCtx := ctx
+	if w.parseTimeout > 0 {
+		var cancel context.CancelFunc
+		parseCtx, cancel = context.WithTimeout(ctx, w.parseTimeout)
+		defer cancel()
+	}
+	parseStarted := time.Now()
+	var result ParseResult
+	materialized := map[string]TableMaterializeResult{}
+	blockStreaming, blockStreamOK := w.reader.(BlockStreamingDocumentReader)
+	rowStreaming, rowStreamOK := w.reader.(RowStreamingDocumentReader)
+	ocrStreaming, ocrStreamOK := w.reader.(OCRStreamingDocumentReader)
+	target := TableMaterializeTarget{
+		TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID,
+		DocumentID: version.DocumentID, VersionID: version.ID,
+	}
+	ocrEntries := map[int]OCRTranscript{}
+	if w.ocr != nil && ocrStreamOK && w.streamChunkBytes > 0 {
+		if w.materializer != nil && rowStreamOK {
+			if err := w.materializer.ClearVersion(parseCtx, target); err != nil {
+				return fmt.Errorf("tablehouse clear: %w", err)
+			}
+		}
+		body, openErr := w.objects.Open(parseCtx, version.SourceObjectKey)
+		if openErr != nil {
+			return openErr
+		}
+		defer body.Close()
+		ocrCtx := parseCtx
+		if w.ocrBudget > 0 {
+			var cancel context.CancelFunc
+			ocrCtx, cancel = context.WithTimeout(parseCtx, w.ocrBudget)
+			defer cancel()
+		}
+		onRows := func(TableRowBatch) error { return nil }
+		if w.materializer != nil && rowStreamOK {
+			onRows = w.rowForwarder(parseCtx, target, materialized)
+		}
+		ocrBlocks := make([]DocumentBlock, 0, 8)
+		onOCR := func(page OCRPage) error {
+			entry := w.ocr.Transcribe(ocrCtx, version.TenantID, version.ContentHash, page)
+			if entry.SkipReason == OCRSkipTimeout && ocrCtx.Err() != nil {
+				entry.SkipReason = OCRSkipBudgetExhausted
+			}
+			ocrEntries[page.PageNumber] = entry
+			text := strings.TrimSpace(entry.Text)
+			if entry.SkipReason != "" || text == "" {
+				return nil
+			}
+			ocrBlocks = append(ocrBlocks, DocumentBlock{
+				BlockID: fmt.Sprintf("ocr-page-%d", page.PageNumber), Kind: "paragraph", Text: text,
+				PageNumber: page.PageNumber, SourcePath: fmt.Sprintf("ocr:page:%d", page.PageNumber),
+			})
+			return nil
+		}
+		result, err = ocrStreaming.ParseBlocksStreamOCR(parseCtx, source, body, version.SizeBytes, w.streamChunkBytes, onRows, onOCR)
+		if err == nil {
+			result.Blocks = mergeOCRBlocks(result.Blocks, ocrBlocks)
+		}
+	} else if w.materializer != nil && rowStreamOK && w.streamChunkBytes > 0 {
+		if err := w.materializer.ClearVersion(parseCtx, target); err != nil {
+			return fmt.Errorf("tablehouse clear: %w", err)
+		}
+		body, openErr := w.objects.Open(parseCtx, version.SourceObjectKey)
+		if openErr != nil {
+			return openErr
+		}
+		defer body.Close()
+		result, err = rowStreaming.ParseBlocksStreamRows(parseCtx, source, body, version.SizeBytes, w.streamChunkBytes,
+			w.rowForwarder(parseCtx, target, materialized))
+	} else if blockStreamOK && w.streamChunkBytes > 0 {
+		body, openErr := w.objects.Open(parseCtx, version.SourceObjectKey)
+		if openErr != nil {
+			return openErr
+		}
+		defer body.Close()
+		result, err = blockStreaming.ParseBlocksStream(parseCtx, source, body, version.SizeBytes, w.streamChunkBytes)
+	} else if streamingOK && w.streamChunkBytes > 0 {
+		body, openErr := w.objects.Open(parseCtx, version.SourceObjectKey)
+		if openErr != nil {
+			return openErr
+		}
+		defer body.Close()
+		result, err = streaming.ParseStream(parseCtx, source, body, version.SizeBytes, w.streamChunkBytes)
+	} else {
+		result, err = w.reader.Parse(parseCtx, source, content)
+	}
+	w.recordParseMetrics(source, result, err, time.Since(parseStarted))
+	if err != nil {
+		return fmt.Errorf("parser_error: %w", err)
+	}
+	slog.Info("document_parsed", "document_version_id", version.ID, "parser_version", result.ParserVersion,
+		"blocks", len(result.Blocks), "truncated", result.Truncated, "total_rows", result.TotalRows,
+		"indexed_rows", result.IndexedRows, "total_sheets", result.TotalSheets, "indexed_sheets", result.IndexedSheets,
+		"skipped_images", result.SkippedImages, "skipped_charts", result.SkippedCharts, "skipped_notes", result.SkippedNotes)
+	if result.ErrorCode != "" {
+		if result.ErrorCode == "unsupported_scanned_pdf" && w.ocr == nil {
+			return apperror.Terminalf("ocr_unavailable", "document has no text layer and OCR_VISION_MODEL is not configured")
+		}
+		if terminalParserCode(result.ErrorCode) {
+			return apperror.Terminalf(result.ErrorCode, "%s", result.ErrorMessage)
+		}
+		return fmt.Errorf("%s: %s", result.ErrorCode, result.ErrorMessage)
+	}
+	if len(result.Blocks) == 0 {
+		if w.ocr == nil && len(result.SkippedOCRPages) > 0 {
+			return apperror.Terminalf("ocr_unavailable", "scanned pages need OCR_VISION_MODEL; no page was transcribed")
+		}
+		return apperror.Terminalf("empty_document", "parser returned no text blocks")
+	}
+	normalized := NormalizedDocument{SchemaVersion: SchemaNormalizedDocument, Envelope: Envelope{SchemaVersion: SchemaNormalizedDocument, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID, DocumentID: version.DocumentID, DocumentVersionID: version.ID, PipelineRunID: task.PipelineRunID, StageRunID: task.StageRunID, TraceID: task.TraceID, RequestID: task.RequestID, ActorID: task.ActorID, IdempotencyKey: task.IdempotencyKey, ContentHash: version.ContentHash, CreatedAt: time.Now().UTC()}, Title: result.Title, Language: result.Language, ParserVersion: result.ParserVersion, Blocks: result.Blocks, Truncated: result.Truncated, TotalRows: result.TotalRows, IndexedRows: result.IndexedRows, TotalSheets: result.TotalSheets, IndexedSheets: result.IndexedSheets, Sheets: result.Sheets, StorageMode: result.StorageMode, SkippedImages: result.SkippedImages, SkippedCharts: result.SkippedCharts, SkippedNotes: result.SkippedNotes}
+	if len(materialized) > 0 {
+		normalized.Materialize = materialized
+	}
+	data, err := json.Marshal(normalized)
+	if err != nil {
+		return fmt.Errorf("marshal normalized document: %w", err)
+	}
+	key := strings.TrimSuffix(version.SourceObjectKey, "/source/"+filenameFromKey(version.SourceObjectKey)) + "/normalized.json"
+	if err := w.objects.Put(ctx, key, data, "application/json"); err != nil {
+		return fmt.Errorf("store normalized document: %w", err)
+	}
+	coverageJSON := "[]"
+	if coverage := buildPageCoverage(result, ocrEntries, w.ocr == nil); len(coverage) > 0 {
+		encoded, marshalErr := json.Marshal(coverage)
+		if marshalErr != nil {
+			return fmt.Errorf("marshal page coverage: %w", marshalErr)
+		}
+		coverageJSON = string(encoded)
+	}
+	updated := w.db.WithContext(ctx).Model(&models.DocumentVersion{}).
+		Where("id = ? AND status <> ?", version.ID, StatusCancelled).
+		Updates(statusFields(StatusParsed, map[string]any{"normalized_key": key, "page_coverage": coverageJSON, "updated_at": time.Now()}))
+	if updated.Error != nil {
+		return updated.Error
+	}
+	if updated.RowsAffected == 0 {
+		return apperror.ErrVersionSuperseded
+	}
+	return nil
+}
+
+// rowForwarder sends parser row batches to the columnar store. A rejected
+// sheet is recorded and skipped without failing the document; a transport
+// failure returns an error so the parse stage retries and clears the copy.
+func (w *PipelineWorker) rowForwarder(ctx context.Context, target TableMaterializeTarget, results map[string]TableMaterializeResult) func(TableRowBatch) error {
+	failed := map[string]bool{}
+	return func(batch TableRowBatch) error {
+		sheet := batch.Sheet
+		if sheet == "" {
+			sheet = "default"
+		}
+		if failed[sheet] {
+			return nil
+		}
+		started := time.Now()
+		result, err := w.materializer.WriteBatch(ctx, target, batch)
+		status := "ok"
+		if err != nil {
+			status = "error"
+		}
+		if w.metrics != nil {
+			w.metrics.Inc("ingestion_table_materialize_total", metrics.Labels("status", status))
+			w.metrics.Observe("ingestion_table_materialize_duration", time.Since(started), nil)
+		}
+		if err != nil {
+			var sheetErr *TableSheetError
+			if errors.As(err, &sheetErr) {
+				failed[sheet] = true
+				results[sheet] = TableMaterializeResult{Status: MaterializeStatusFailed, Error: sheetErr.Message}
+				slog.Warn("table_materialize_sheet_failed", "document_version_id", target.VersionID, "sheet", sheet, "error", sheetErr.Message)
+				return nil
+			}
+			return err
+		}
+		if result.Status != "" {
+			results[sheet] = result
+		} else if previous, ok := results[sheet]; !ok {
+			results[sheet] = result
+		} else {
+			previous.Rows = result.Rows
+			previous.URI = result.URI
+			results[sheet] = previous
+		}
+		return nil
+	}
+}
+
+func (w *PipelineWorker) normalize(ctx context.Context, task Task) error {
+	var version models.DocumentVersion
+	if err := w.db.WithContext(ctx).First(&version, "id = ?", task.DocumentVersionID).Error; err != nil {
+		return fmt.Errorf("load version: %w", err)
+	}
+	if version.Status == StatusCancelled {
+		return apperror.ErrVersionSuperseded
+	}
+	normalized, err := readNormalizedDocument(ctx, w.objects, version.NormalizedKey)
+	if err != nil {
+		return err
+	}
+	blocks := normalized.Blocks[:0]
+	for _, block := range normalized.Blocks {
+		if block.Kind == "table" {
+			block.Text = cleanTableText(block.Text)
+		} else {
+			block.Text = cleanText(block.Text)
+		}
+		block.HeadingPath = cleanText(block.HeadingPath)
+		if block.Text != "" {
+			blocks = append(blocks, block)
+		}
+	}
+	if len(blocks) == 0 {
+		return apperror.Terminalf("empty_document", "normalized document has no text")
+	}
+	normalized.Blocks = blocks
+	data, err := json.Marshal(normalized)
+	if err != nil {
+		return fmt.Errorf("marshal cleaned document: %w", err)
+	}
+	if err := w.objects.Put(ctx, version.NormalizedKey, data, "application/json"); err != nil {
+		return fmt.Errorf("store cleaned document: %w", err)
+	}
+	result := w.db.WithContext(ctx).Model(&models.DocumentVersion{}).
+		Where("id = ? AND status <> ?", version.ID, StatusCancelled).
+		Updates(statusFields(StatusNormalized, map[string]any{"updated_at": time.Now()}))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return apperror.ErrVersionSuperseded
+	}
+	return nil
+}

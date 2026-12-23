@@ -133,7 +133,7 @@ func (r *Resolver) Defaults() Limits {
 
 func (r *Resolver) Overrides(ctx context.Context, tenantID string) (Overrides, error) {
 	var tenant models.Tenant
-	if err := tenantdb.FromContext(ctx, r.db).Select("id", "quota").First(&tenant, "id = ?", tenantID).Error; err != nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), r.db).Select("id", "quota").First(&tenant, "id = ?", tenantID).Error; err != nil {
 		return Overrides{}, fmt.Errorf("load tenant quota: %w", err)
 	}
 	return Parse(tenant.Quota)

@@ -1,16 +1,82 @@
 package archtest
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"sort"
+	"strings"
 	"testing"
 )
 
 func TestTenantTableCatalog(t *testing.T) {
-	if len(TenantTables) != 44 {
-		t.Fatalf("expected 44 tenant tables, got %d; update the RLS migration and this test together", len(TenantTables))
+	if len(TenantTables) != 51 {
+		t.Fatalf("expected 51 tenant tables, got %d; update the RLS migration and this test together", len(TenantTables))
 	}
 	if len(tenantChildTables) != 4 {
 		t.Fatalf("expected 4 child tables, got %d", len(tenantChildTables))
+	}
+}
+
+func TestRLSMigrationsMatchTenantCatalog(t *testing.T) {
+	files, err := filepath.Glob("../../migrations/postgres/*.sql")
+	if err != nil {
+		t.Fatalf("glob migrations: %v", err)
+	}
+	enablePattern := regexp.MustCompile(`ALTER\s+TABLE\s+([a-z0-9_]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY`)
+	arrayPattern := regexp.MustCompile(`tenant_tables\s+TEXT\[\]\s*:=\s*ARRAY\[(.*?)\]`)
+	quotedPattern := regexp.MustCompile(`'([a-z0-9_]+)'`)
+
+	migrated := map[string]bool{}
+	for _, file := range files {
+		if strings.HasSuffix(file, ".down.sql") {
+			continue
+		}
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+		text := string(raw)
+		for _, match := range enablePattern.FindAllStringSubmatch(text, -1) {
+			migrated[match[1]] = true
+		}
+		if strings.HasSuffix(file, "0023_tenant_rls_shadow.sql") {
+			if arr := arrayPattern.FindStringSubmatch(strings.ReplaceAll(text, "\n", " ")); len(arr) > 1 {
+				for _, q := range quotedPattern.FindAllStringSubmatch(arr[1], -1) {
+					migrated[q[1]] = true
+				}
+			}
+			for _, child := range []string{"stage_runs", "projection_stage_runs", "knowledge_base_members"} {
+				migrated[child] = true
+			}
+		}
+	}
+
+	catalog := map[string]bool{}
+	for _, table := range TenantTables {
+		catalog[table] = true
+	}
+	for child := range tenantChildTables {
+		catalog[child] = true
+	}
+
+	var missing []string
+	for table := range migrated {
+		if !catalog[table] {
+			missing = append(missing, table)
+		}
+	}
+	var extra []string
+	for table := range catalog {
+		if !migrated[table] {
+			extra = append(extra, table)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(extra)
+	if len(missing) > 0 || len(extra) > 0 {
+		t.Fatalf("RLS migration tables drifted from tenantdb/tenancy catalog: missing=%v extra=%v", missing, extra)
 	}
 }
 

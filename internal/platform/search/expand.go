@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 )
@@ -97,7 +98,7 @@ func (e *ChunkExpander) appendParents(ctx context.Context, request ports.RecallR
 	if len(parentIDs) == 0 {
 		return nil
 	}
-	hits, err := e.load(ctx, parentChunksQuery, request.TenantID, request.KnowledgeBaseIDs, status.Parent, status.EvidenceReady, parentIDs)
+	hits, err := e.load(ctx, request.TenantID, parentChunksQuery, request.TenantID, request.KnowledgeBaseIDs, status.Parent, status.EvidenceReady, parentIDs)
 	if err != nil {
 		return err
 	}
@@ -131,7 +132,7 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 	for _, versionID := range versionIDs {
 		ordinals := ordinalsByVersion[versionID]
 		low, high := neighbourWindow(ordinals, options.PerSide)
-		hits, err := e.load(ctx, neighbourChunksQuery, request.TenantID, versionID, status.EvidenceReady, low, high)
+		hits, err := e.load(ctx, request.TenantID, neighbourChunksQuery, request.TenantID, versionID, status.EvidenceReady, low, high)
 		if err != nil {
 			return err
 		}
@@ -166,21 +167,27 @@ func neighbourWindow(ordinals []int, perSide int) (int, int) {
 	return low - perSide, high + perSide
 }
 
-func (e *ChunkExpander) load(ctx context.Context, query string, values ...any) ([]ports.Hit, error) {
-	rows, err := e.db.WithContext(ctx).Raw(query, values...).Rows()
-	if err != nil {
-		return nil, fmt.Errorf("load expansion chunks: %w", err)
-	}
-	defer rows.Close()
+func (e *ChunkExpander) load(ctx context.Context, tenantID, query string, values ...any) ([]ports.Hit, error) {
 	var hits []ports.Hit
-	for rows.Next() {
-		var hit ports.Hit
-		if err := rows.Scan(&hit.ChunkID, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath); err != nil {
-			return nil, fmt.Errorf("scan expansion chunk: %w", err)
+	err := tenantdb.InTx(ctx, e.db, tenantID, func(tx *gorm.DB) error {
+		rows, err := tx.Raw(query, values...).Rows()
+		if err != nil {
+			return fmt.Errorf("load expansion chunks: %w", err)
 		}
-		hits = append(hits, hit)
+		defer rows.Close()
+		for rows.Next() {
+			var hit ports.Hit
+			if err := rows.Scan(&hit.ChunkID, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath); err != nil {
+				return fmt.Errorf("scan expansion chunk: %w", err)
+			}
+			hits = append(hits, hit)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return hits, rows.Err()
+	return hits, nil
 }
 
 func appendExpanded(result *[]ports.Candidate, seen map[string]bool, hit ports.Hit, channel string, anchor float64, scoreFactor float64) {

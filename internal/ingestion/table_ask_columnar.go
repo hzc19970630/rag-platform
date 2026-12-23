@@ -13,26 +13,6 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/tableqa"
 )
 
-// sqlColumnNames mirrors tablehouse._sql_columns so generated statements bind
-// to the same Parquet columns the catalog exposes.
-func sqlColumnNames(header []string) []string {
-	names := make([]string, len(header))
-	seen := make(map[string]bool, len(header))
-	for index, raw := range header {
-		name := strings.TrimSpace(raw)
-		if name == "" {
-			name = fmt.Sprintf("column_%d", index+1)
-		}
-		candidate := name
-		for suffix := 2; seen[strings.ToLower(candidate)] || strings.EqualFold(candidate, "__row_number"); suffix++ {
-			candidate = fmt.Sprintf("%s_%d", name, suffix)
-		}
-		seen[strings.ToLower(candidate)] = true
-		names[index] = candidate
-	}
-	return names
-}
-
 func quoteSQL(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
@@ -47,7 +27,7 @@ func escapeLikeValue(value string) string {
 }
 
 func columnarWhere(header []string, filters []TableFilter) (string, []any, error) {
-	columns := sqlColumnNames(header)
+	columns := tableqa.SQLColumnNames(header)
 	index := make(map[string]int, len(header))
 	for position, column := range header {
 		index[strings.ToLower(strings.TrimSpace(column))] = position
@@ -94,7 +74,7 @@ func columnarKeywordClause(header []string, question string) (string, []any, str
 	if len(tokens) == 0 {
 		return "", nil, "", nil
 	}
-	columns := sqlColumnNames(header)
+	columns := tableqa.SQLColumnNames(header)
 	quoted := make([]string, 0, len(columns))
 	for _, column := range columns {
 		quoted = append(quoted, quoteSQL(column))
@@ -149,7 +129,7 @@ func (s *Service) executeColumnarSQL(ctx context.Context, principal authz.Princi
 }
 
 func columnarRows(header []string, result TableSQLResult) []TableRowView {
-	names := sqlColumnNames(header)
+	names := tableqa.SQLColumnNames(header)
 	positions := make(map[string]int, len(result.Columns))
 	for index, column := range result.Columns {
 		positions[strings.ToLower(column.Name)] = index
@@ -376,7 +356,7 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 		return compiledColumnarPlan{}, err
 	}
 	where := combineWhere(whereFilters)
-	columns := sqlColumnNames(header)
+	columns := tableqa.SQLColumnNames(header)
 	column := ""
 	for _, name := range columns {
 		if strings.EqualFold(name, plan.Column) {

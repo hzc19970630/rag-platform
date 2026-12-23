@@ -38,7 +38,9 @@ func (s *PostgresScopeStore) Subject(ctx context.Context, tenantID, userID strin
 		}
 	} else {
 		var rows []struct{ KnowledgeBaseID string }
-		if err := s.db.WithContext(ctx).Table("knowledge_base_members kb_member").Select("kb_member.knowledge_base_id").Joins("JOIN knowledge_bases kb ON kb.id = kb_member.knowledge_base_id").Where("kb.tenant_id = ? AND kb_member.user_id = ?", tenantID, userID).Scan(&rows).Error; err != nil {
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return tx.Table("knowledge_base_members kb_member").Select("kb_member.knowledge_base_id").Joins("JOIN knowledge_bases kb ON kb.id = kb_member.knowledge_base_id").Where("kb.tenant_id = ? AND kb_member.user_id = ?", tenantID, userID).Scan(&rows).Error
+		}); err != nil {
 			return ScopeSubject{}, false, fmt.Errorf("list member knowledge bases: %w", err)
 		}
 		for _, row := range rows {

@@ -215,7 +215,9 @@ func (s *Service) checkQuota(ctx context.Context, db *gorm.DB, tenantID string, 
 	query := `SELECT
 	    (SELECT COUNT(*) FROM documents d WHERE d.tenant_id = ? AND d.deleted_at IS NULL) AS documents,
 	    (SELECT COALESCE(SUM(v.size_bytes), 0) FROM document_versions v JOIN documents d ON d.id = v.document_id WHERE d.tenant_id = ? AND d.deleted_at IS NULL) AS bytes`
-	if err := db.WithContext(ctx).Raw(query, tenantID, tenantID).Scan(&stats).Error; err != nil {
+	if err := tenantdb.InTx(ctx, db, tenantID, func(tx *gorm.DB) error {
+		return tx.Raw(query, tenantID, tenantID).Scan(&stats).Error
+	}); err != nil {
 		return fmt.Errorf("check tenant quota: %w", err)
 	}
 	if limits.MaxDocuments > 0 && stats.Documents >= limits.MaxDocuments {

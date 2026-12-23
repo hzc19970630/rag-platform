@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -38,7 +37,7 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 				return
 			}
 			principal = withRequestMetadata(c, principal, requestID)
-			if !deps.Limiter.Allow(principal.TenantID) {
+			if deps.Limiter != nil && !deps.Limiter.Allow(principal.TenantID) {
 				writeError(c, apperror.ErrRateLimited)
 				return
 			}
@@ -65,7 +64,7 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 		}
 		principal.CredentialType = "dev"
 		principal = withRequestMetadata(c, principal, requestID)
-		if !deps.Limiter.Allow(principal.TenantID) {
+		if deps.Limiter != nil && !deps.Limiter.Allow(principal.TenantID) {
 			writeError(c, apperror.ErrRateLimited)
 			return
 		}
@@ -74,34 +73,13 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 	}
 }
 
-// runWithTenantTx continues the chain inside the request-scoped tenant
-// transaction when RLS is enforced. Outside enforce mode BeginRequestTx is a
-// no-op, so shadow deployments and tests keep the pooled behavior.
-func runWithTenantTx(c *gin.Context, db *gorm.DB, tenantID string) {
+// runWithTenantTx binds the authenticated tenant ID onto the request context.
+// PostgreSQL tenant RLS is enforced per database operation via short operation
+// transactions and explicit tenantdb.InTx blocks so requests never pin a pooled
+// DB connection across handler work or slow clients.
+func runWithTenantTx(c *gin.Context, _ *gorm.DB, tenantID string) {
 	ctx := tenantdb.WithTenant(c.Request.Context(), tenantID)
 	c.Request = c.Request.WithContext(ctx)
-	if db == nil {
-		c.Next()
-		return
-	}
-	ctx, finish, err := tenantdb.BeginRequestTx(ctx, db, tenantID)
-	if err != nil {
-		writeError(c, err)
-		return
-	}
-	c.Request = c.Request.WithContext(ctx)
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			finish(fmt.Errorf("handler panic: %v", recovered))
-			panic(recovered)
-		}
-		// A failed request must not leave half a tenant's writes committed.
-		var cause error
-		if status := c.Writer.Status(); status >= http.StatusInternalServerError {
-			cause = fmt.Errorf("request finished with status %d", status)
-		}
-		finish(cause)
-	}()
 	c.Next()
 }
 

@@ -255,10 +255,12 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 		ID      string
 		Content string
 	}
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), job.TenantID).Table("chunks").
-		Select("id, content").
-		Where("knowledge_base_id = ? AND parent_id IS NOT NULL AND status IN ? AND id > ?", job.KnowledgeBaseID, chunkStatuses, job.CursorChunkID).
-		Order("id").Limit(s.batchSize).Scan(&chunks).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, job.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, job.TenantID).Table("chunks").
+			Select("id, content").
+			Where("knowledge_base_id = ? AND parent_id IS NOT NULL AND status IN ? AND id > ?", job.KnowledgeBaseID, chunkStatuses, job.CursorChunkID).
+			Order("id").Limit(s.batchSize).Scan(&chunks).Error
+	}); err != nil {
 		return false, fmt.Errorf("load migration batch: %w", err)
 	}
 	if len(chunks) == 0 {
@@ -296,7 +298,7 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 		return false, err
 	}
 	last := chunks[len(chunks)-1].ID
-	if err := s.db.WithContext(ctx).Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).
+	if err := s.db.WithContext(ctx).Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, job.TenantID).
 		Updates(map[string]any{
 			"cursor_chunk_id": last,
 			"done_chunks":     gorm.Expr("done_chunks + ?", len(chunks)),

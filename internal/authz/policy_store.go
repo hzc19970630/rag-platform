@@ -19,6 +19,7 @@ func NewPostgresPolicyStore(db *gorm.DB) *PostgresPolicyStore {
 }
 
 func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID string) (TenantPolicyData, error) {
+	ctx = tenantdb.WithTenant(ctx, tenantID)
 	var memberships []models.Membership
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Find(&memberships).Error; err != nil {
 		return TenantPolicyData{}, fmt.Errorf("load tenant memberships: %w", err)
@@ -41,11 +42,12 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 }
 
 func (s *PostgresPolicyStore) CurrentRevision(ctx context.Context, tenantID string) (int64, error) {
+	ctx = tenantdb.WithTenant(ctx, tenantID)
 	var row models.AuthorizationRevision
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).First(&row).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			row = models.AuthorizationRevision{TenantID: tenantID, Revision: 1}
-			if createErr := s.db.WithContext(ctx).Create(&row).Error; createErr != nil {
+			if createErr := s.db.WithContext(tenantdb.WithTenant(ctx, tenantID)).Create(&row).Error; createErr != nil {
 				var existing models.AuthorizationRevision
 				if lookupErr := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).First(&existing).Error; lookupErr == nil {
 					return existing.Revision, nil

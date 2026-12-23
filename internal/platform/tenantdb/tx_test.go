@@ -152,3 +152,33 @@ func TestInTxFallsBackOutsideEnforce(t *testing.T) {
 		t.Fatalf("shadow fallback should keep transaction semantics, got %d rows", count)
 	}
 }
+
+func TestWriteOperationTxRunsBeforeSQL(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "order.db")), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	InstallTenantScopeCallbacks(db)
+	InstallOperationTxCallbacks(db)
+
+	if err := db.AutoMigrate(&scopedRow{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	// Verify callback order directly: gorm:begin_transaction -> tenant:op_tx_write -> gorm:create -> tenant:op_tx_end -> gorm:commit_or_rollback_transaction
+	prevMode := CurrentRLSMode()
+	_ = ConfigureRLSMode(string(RLSModeEnforce))
+	defer func() { _ = ConfigureRLSMode(string(prevMode)) }()
+
+	seenHook := false
+	_ = db.Callback().Create().Before("gorm:create").Register("test:probe_op_tx_write", func(tx *gorm.DB) {
+		seenHook = inTransaction(tx)
+	})
+	ctx := WithTenant(context.Background(), "tenant-order")
+	if err := db.WithContext(ctx).Create(&scopedRow{ID: "r1", TenantID: "tenant-order"}).Error; err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if !seenHook {
+		t.Fatal("expected active transaction before gorm:create")
+	}
+}

@@ -34,6 +34,22 @@ func (s *Service) QueryGraph(ctx context.Context, principal authz.Principal, opt
 	if strings.TrimSpace(options.KnowledgeBaseID) == "" {
 		return GraphQueryResult{}, apperror.Invalidf("knowledge base id is required")
 	}
+	scope, err := s.authorize(ctx, principal, options.KnowledgeBaseID, "read")
+	if err != nil {
+		return GraphQueryResult{}, err
+	}
+	options.Query = query
+	return s.queryGraphScope(ctx, scope, options)
+}
+
+func (s *Service) queryGraphScope(ctx context.Context, scope authz.AuthorizationScope, options GraphQueryOptions) (GraphQueryResult, error) {
+	query := normalizeSearchQuery(options.Query)
+	if query == "" {
+		return GraphQueryResult{}, apperror.Invalidf("query is required")
+	}
+	if strings.TrimSpace(options.KnowledgeBaseID) == "" {
+		return GraphQueryResult{}, apperror.Invalidf("knowledge base id is required")
+	}
 	depth := options.Depth
 	if depth <= 0 {
 		depth = defaultGraphDepth
@@ -48,11 +64,7 @@ func (s *Service) QueryGraph(ctx context.Context, principal authz.Principal, opt
 	if limit > maxGraphLimit {
 		limit = maxGraphLimit
 	}
-	scope, err := s.authorize(ctx, principal, options.KnowledgeBaseID, "read")
-	if err != nil {
-		return GraphQueryResult{}, err
-	}
-	knowledgeBase, err := s.loadKnowledgeBase(ctx, principal.TenantID, options.KnowledgeBaseID)
+	knowledgeBase, err := s.loadKnowledgeBase(ctx, scope.TenantID, options.KnowledgeBaseID)
 	if err != nil {
 		return GraphQueryResult{}, apperror.ErrNotFound
 	}
@@ -61,10 +73,10 @@ func (s *Service) QueryGraph(ctx context.Context, principal authz.Principal, opt
 		return GraphQueryResult{}, err
 	}
 	result := GraphQueryResult{Query: query, Depth: depth, Nodes: []GraphNode{}, Edges: []GraphRelationView{}, Paths: []GraphPath{}}
-	if !strategy.GraphEnabled {
+	if !strategy.GraphEnabled || s.store == nil {
 		return result, nil
 	}
-	snapshot, err := s.activeSnapshot(ctx, principal.TenantID, knowledgeBase.ID, knowledgeBase.ACLVersion)
+	snapshot, err := s.activeSnapshot(ctx, scope.TenantID, knowledgeBase.ID, knowledgeBase.ACLVersion)
 	if err != nil {
 		return GraphQueryResult{}, err
 	}

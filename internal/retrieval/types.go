@@ -12,15 +12,21 @@ const (
 	SchemaQueryPlan   = "QueryPlanV1"
 	SchemaEvidenceSet = "EvidenceSetV1"
 
-	// IntentFact is the only intent M3 implements. The design deliberately keeps
-	// an LLM intent agent out of the MVP: fact questions query the evidence index.
-	IntentFact = "fact"
+	// IntentFact is the default factual retrieval intent targeting the Evidence Index.
+	// IntentSummary and IntentRelation opt into the Knowledge Index (Wiki) and
+	// Relation Store channels when those projections are enabled and ready.
+	IntentFact     = "fact"
+	IntentSummary  = "summary"
+	IntentRelation = "relation"
 
 	ModeEvidence = "evidence"
+	ModeHybrid   = "hybrid"
 
 	// Channel labels recorded on candidates for diagnostics and evaluation.
 	ChannelVector   = "vector"
 	ChannelKeyword  = "keyword"
+	ChannelWiki     = "wiki"
+	ChannelRelation = "relation"
 	ChannelBoth     = "both"
 	ChannelParent   = "parent"
 	ChannelNeighbor = "neighbor"

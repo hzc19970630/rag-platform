@@ -225,6 +225,7 @@ func LoadFrom(lookup Lookup) Config {
 			// Zero disables the in-process limiter, so this is non-negative
 			// rather than positive.
 			RateLimitPerMinute:           int(reader.nonNegative("RATE_LIMIT_PER_MINUTE", 600)),
+			RateLimitBackend:             strings.ToLower(strings.TrimSpace(value(lookup, "RATE_LIMIT_BACKEND", "memory"))),
 			TenantMaxDocuments:           int(reader.nonNegative("TENANT_MAX_DOCUMENTS", 0)),
 			TenantMaxStorageBytes:        reader.nonNegative("TENANT_MAX_STORAGE_MB", 0) * 1024 * 1024,
 			TenantChatRequestsPerDay:     int(reader.nonNegative("TENANT_CHAT_REQUESTS_PER_DAY", 0)),
@@ -585,6 +586,9 @@ func (c Config) Validate(component string) error {
 		if err := c.Limits.Validate(); err != nil {
 			return err
 		}
+		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && c.Limits.RateLimitPerMinute > 0 && strings.TrimSpace(c.RedisAddr) == "" {
+			return fmt.Errorf("REDIS_ADDR is required when RATE_LIMIT_BACKEND=redis")
+		}
 		if err := c.Connector.Validate(c.AppEnv); err != nil {
 			return err
 		}
@@ -604,6 +608,9 @@ func (c Config) Validate(component string) error {
 		}
 		if err := c.Limits.Validate(); err != nil {
 			return err
+		}
+		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && c.Limits.RateLimitPerMinute > 0 && strings.TrimSpace(c.RedisAddr) == "" {
+			return fmt.Errorf("REDIS_ADDR is required when RATE_LIMIT_BACKEND=redis")
 		}
 		if err := c.Connector.Validate(c.AppEnv); err != nil {
 			return err

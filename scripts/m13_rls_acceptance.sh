@@ -30,14 +30,11 @@ step "migration 0023 recorded"
 applied="$(psql_value "SELECT count(*) FROM schema_migrations WHERE version = '0023_tenant_rls_shadow'")"
 [[ "$applied" == "1" ]] || fail "migration 0023 is not applied (count=$applied)"
 
-tables=(answer_jobs api_keys audit_logs auth_sessions authorization_revisions chunks connector_items connectors conversations
-  document_tags document_versions documents evidence_packages folders graph_entities graph_entity_aliases graph_relation_sources
-  graph_relations graph_snapshots knowledge_bases knowledge_index_records knowledge_projection_states memberships
-  message_citations messages model_catalog_entries model_providers outbox_events pipeline_runs projection_changes
-  projection_generation_cache
-  projection_runs stream_events
-  sync_runs table_assets table_rows tags task_dead_letters task_inbox wiki_generation_pages wiki_generations wiki_page_sources wiki_page_versions wiki_pages
-  stage_runs projection_stage_runs projection_units knowledge_base_members chunk_embeddings embedding_migrations retrieval_feedback retrieval_eval_runs tenant_presets upload_sessions)
+tables=()
+while IFS= read -r tbl; do
+  [[ -n "$tbl" ]] && tables+=("$tbl")
+done < <(python3 "$repo_root/scripts/rls_tables.py" --include-children)
+[[ "${#tables[@]}" -gt 0 ]] || fail "failed to load canonical RLS table list"
 
 step "RLS enabled and forced on ${#tables[@]} tables"
 for table in "${tables[@]}"; do

@@ -29,9 +29,9 @@ const (
 )
 
 // errAnswerJobNotVisible is returned when a worker consumes the Asynq task
-// before the API request transaction commits the answer_jobs row. Enforce mode
-// wraps the whole request in one transaction, so the publish happens first;
-// returning an error lets Asynq retry instead of silently acking the task.
+// before the API transaction that wrote the answer_jobs row has committed
+// (for example when an explicit request transaction is still open). Returning
+// this error lets Asynq retry instead of silently acking the task.
 var errAnswerJobNotVisible = errors.New("answer job is not visible yet")
 
 // PreparedAnswer is the API-side result of accepting one question. Existing is

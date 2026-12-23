@@ -563,7 +563,7 @@ func (s *Service) storedDriftCheck(ctx context.Context, tenantID string, now tim
 	}
 	problems := make([]string, 0)
 	var tenant models.Tenant
-	if err := tenantdb.FromContext(ctx, s.db).Where("id = ?", tenantID).Take(&tenant).Error; err == nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), s.db).Where("id = ?", tenantID).Take(&tenant).Error; err == nil {
 		problems = append(problems, validateStored("tenant.retrieval", configschema.DomainRetrieval, tenant.RetrievalConfig)...)
 		problems = append(problems, validateStored("tenant.chunking", configschema.DomainChunking, tenant.ChunkingConfig)...)
 	}

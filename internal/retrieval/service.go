@@ -198,7 +198,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		return EvidenceSet{}, err
 	}
 
-	recall := RecallRequest{TenantID: scope.TenantID, KnowledgeBaseIDs: targetIDs, Query: retrievalQuery, TagIDs: normalizeTagIDs(input.TagIDs)}
+	recall := RecallRequest{TenantID: scope.TenantID, KnowledgeBaseIDs: targetIDs, Scope: scope, Query: retrievalQuery, TagIDs: normalizeTagIDs(input.TagIDs)}
 	if len(recall.TagIDs) > maxRecallTagFilters {
 		return EvidenceSet{}, apperror.Invalidf("too many tag filters")
 	}

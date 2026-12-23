@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -88,7 +90,7 @@ type Application struct {
 	Objects       *storage.S3Store
 	Queue         *queue.Publisher
 	Docreader     *docreader.Client
-	Limiter       *ratelimit.Limiter
+	Limiter       ratelimit.Limiter
 	// Chatter is the deployment chat adapter with tenant-provider routing. The
 	// worker uses it for vision OCR of rendered pages.
 	Chatter model.Chatter
@@ -174,9 +176,9 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 				closeAll()
 				return nil, err
 			}
-			// Redirect pooled API statements onto the per-request tenant
-			// transaction. Enablement is still runtime-checked per request, so
-			// the callbacks are inert until BeginRequestTx succeeds.
+			// Enforce tenant RLS per database operation (via short operation
+			// transactions or explicit InTx blocks) so requests never pin pooled
+			// connections and recall channels run concurrently.
 			tenantdb.InstallRequestTxCallbacks(database)
 		} else if err := tenantdb.VerifyMaintenanceRole(context.Background(), database); err != nil {
 			closeAll()
@@ -428,8 +430,9 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	retrievalService := retrieval.NewService(retrieval.Options{
 		DB: database, Keyword: search.NewBM25Searcher(database), Vector: vector.NewSearcherWithMetrics(database, recorder),
 		Embedder: embedder, EmbeddingResolver: embeddingResolver, Expander: search.NewChunkExpander(database), Reranker: routedReranker,
-		Authz: authorization, Defaults: retrievalDefaults(cfg.Retrieval), Join: projectionService, Rewriter: queryRewriter, Metrics: recorder,
-		RerankModels: modelCatalog, TenantParams: tenantConfigService,
+		Authz: authorization, Defaults: retrievalDefaults(cfg.Retrieval), Join: projectionService, Planner: retrieval.AdaptivePlanner{Join: projectionService},
+		Channels: []retrieval.RecallChannel{projectionService.WikiChannel(), projectionService.RelationChannel()},
+		Rewriter: queryRewriter, Metrics: recorder, RerankModels: modelCatalog, TenantParams: tenantConfigService,
 	})
 	qualityService := quality.NewService(database)
 	qualityService.SetMetrics(recorder)
@@ -457,7 +460,21 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		ToolMaxCalls:       cfg.Chat.ToolMaxCalls,
 		ToolTimeout:        time.Duration(cfg.Chat.ToolTimeoutSec) * time.Second,
 	})
-	return &Application{DB: database, MaintenanceDB: maintenance, Identity: identityService, Authorization: authorization, KnowledgeBase: knowledgeBaseService, Ingestion: ingestionService, Index: indexWriter, Tablehouse: tables, DataSources: dataSourceService, Projection: projectionService, Secrets: credentialCipher, Tasks: ingestion.NewTaskInspector(database, publisher), Retrieval: retrievalService, Conversation: conversationService, Models: modelCatalog, Tools: toolRuntime, Embedding: embeddingResolver, Embeddings: embeddingMigrations, Quality: qualityService, Presets: presetResolver, Prompts: registry, Ops: ops.NewService(ops.NewPostgresStore(database)), Tenant: tenant.NewService(database, authorization, quotaResolver), TenantConfig: tenantConfigService, ConfigHealth: configHealthService, ConfigPreview: configPreviewService, Objects: objects, Queue: publisher, Docreader: reader, Limiter: ratelimit.New(cfg.Limits.RateLimitPerMinute), Chatter: routedChatter}, nil
+	var limiter ratelimit.Limiter = ratelimit.New(cfg.Limits.RateLimitPerMinute)
+	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.Limits.RateLimitPerMinute > 0 {
+		redisLimiter, err := ratelimit.NewRedisFromAddr(context.Background(), cfg.RedisAddr, cfg.RedisPassword, cfg.Limits.RateLimitPerMinute, slog.Default())
+		if err != nil {
+			if reader != nil {
+				_ = reader.Close()
+			}
+			_ = publisher.Close()
+			_ = authorization.Close()
+			closeAll()
+			return nil, err
+		}
+		limiter = redisLimiter
+	}
+	return &Application{DB: database, MaintenanceDB: maintenance, Identity: identityService, Authorization: authorization, KnowledgeBase: knowledgeBaseService, Ingestion: ingestionService, Index: indexWriter, Tablehouse: tables, DataSources: dataSourceService, Projection: projectionService, Secrets: credentialCipher, Tasks: ingestion.NewTaskInspector(database, publisher), Retrieval: retrievalService, Conversation: conversationService, Models: modelCatalog, Tools: toolRuntime, Embedding: embeddingResolver, Embeddings: embeddingMigrations, Quality: qualityService, Presets: presetResolver, Prompts: registry, Ops: ops.NewService(ops.NewPostgresStore(database)), Tenant: tenant.NewService(database, authorization, quotaResolver), TenantConfig: tenantConfigService, ConfigHealth: configHealthService, ConfigPreview: configPreviewService, Objects: objects, Queue: publisher, Docreader: reader, Limiter: limiter, Chatter: routedChatter}, nil
 }
 
 func closeDatabase(database *gorm.DB) {
@@ -482,6 +499,9 @@ func (a *Application) Close() error {
 	}
 	if a.Queue != nil {
 		_ = a.Queue.Close()
+	}
+	if closer, ok := a.Limiter.(io.Closer); ok && a.Limiter != nil {
+		_ = closer.Close()
 	}
 	if a.MaintenanceDB != nil && a.MaintenanceDB != a.DB {
 		closeDatabase(a.MaintenanceDB)

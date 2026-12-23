@@ -13,6 +13,7 @@ import (
 type RecallRequest struct {
 	TenantID         string
 	KnowledgeBaseIDs []string
+	Scope            authz.AuthorizationScope
 	Query            string
 	// TagIDs restricts recall to documents carrying every listed tag.
 	TagIDs []string

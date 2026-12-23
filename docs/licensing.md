@@ -4,7 +4,7 @@
 
 盘点范围：随交付物分发的容器镜像、编译产物、Python 服务与前端静态资源。版本以仓库当前锁定值为准；升级镜像或依赖后必须重新盘点。
 
-**盘点日期：2026-11-12。** 运行版本已在阿里云 ECS（Alibaba Cloud Linux 3，8G/40G）核对：PostgreSQL 17.9、Redis 7.4.12、MinIO `RELEASE.2026-08-04T00-00-00Z`；Keycloak 以镜像 tag `26.0` 为准。
+**盘点日期：2026-12-23。** 运行版本已核对：PostgreSQL 17.9（ParadeDB `v0.22.6-pg17`）、Valkey 8.1.13（`valkey/valkey:8.1-alpine`，已从 RSALv2/SSPLv1 的 Redis 7.4 迁移至 BSD-3-Clause 的 Valkey）、MinIO `RELEASE.2026-08-04T00-00-00Z`；Keycloak 以镜像 tag `26.0` 为准。
 
 ## 1. 高关注组件
 
@@ -12,7 +12,7 @@
 | --- | --- | --- | --- | --- |
 | ParadeDB | `paradedb/paradedb:v0.22.6-pg17@sha256:58bf87d2a6f1e72f56590b0f0ae1467e82c3f99ca203dde646672c8ac13148b2`（镜像内 PostgreSQL 17.9） | AGPL-3.0 | 作为数据库镜像随私有化交付；AGPL 的网络使用与源码提供义务需法务判断，修改镜像或扩展时更明显 | ① 向 ParadeDB 购买商业许可；② 内部自用并完成 AGPL 合规评审；③ 改用原生 PostgreSQL + 独立 BM25（属于存储迁移，不在本次范围） |
 | MinIO | `pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372`（上游 MinIO 的第三方构建） | AGPL-3.0（以镜像内 LICENSE/上游为准） | 对象存储随交付物部署，AGPL 义务同样需判断；第三方构建还需核对镜像 SBOM/来源 | ① 商业许可；② 合规评审；③ 替换为 Apache-2.0/BSD 的 S3 兼容实现（如 SeaweedFS/Ceph，需适配与迁移验证）；④ 改用阿里云 OSS 等托管对象存储（按云厂商商业条款） |
-| Redis | `redis:7-alpine@sha256:c5d34a98396a4775e223c74e929162c35c5a2182901ba26b50ade939941ce14b`；运行版本 **7.4.12** | Redis 7.4+ 为 RSALv2/SSPLv1；更早 7.x 为 BSD-3-Clause | 当前 7.4.12 属于 RSALv2/SSPLv1；若对外提供托管服务，SSPL 有额外义务 | ① 固定到 BSD 许可的 7.2.x；② 改用 Valkey（BSD-3-Clause，协议兼容）；③ 商业许可 |
+| Valkey | `valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1`；镜像内版本 **8.1.13** | BSD-3-Clause | 低（已替代 RSALv2/SSPLv1 的 Redis 7.4，CI 由 `scripts/check_image_pins.sh` 禁止回退 `redis:` 镜像） | 保留（协议与 `redis-cli`/`go-redis`/Asynq 完全兼容） |
 | Keycloak | `keycloak/keycloak:26.0@sha256:09a381c715ab0b111835b70f2905955274843a219c6f27efb348e4d9f4086858` | Apache-2.0 | 低 | 保留 |
 | PostgreSQL | ParadeDB 镜像内置 PostgreSQL 17.9 | PostgreSQL License（宽松） | 低 | 保留 |
 | pgvector | 镜像内置 | PostgreSQL License | 低 | 保留 |

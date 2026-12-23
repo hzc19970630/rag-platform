@@ -9,6 +9,7 @@ import (
 // retention, retry budget and worker isolation. Zero disables a numeric limit.
 type LimitsConfig struct {
 	RateLimitPerMinute       int
+	RateLimitBackend         string
 	TenantMaxDocuments       int
 	TenantMaxStorageBytes    int64
 	TenantChatRequestsPerDay int
@@ -123,6 +124,11 @@ func (l LimitsConfig) Validate() error {
 	}
 	if l.ShutdownTimeoutSeconds == 0 {
 		return fmt.Errorf("SHUTDOWN_TIMEOUT_SECONDS must be positive")
+	}
+	switch strings.ToLower(strings.TrimSpace(l.RateLimitBackend)) {
+	case "", "memory", "redis":
+	default:
+		return fmt.Errorf("RATE_LIMIT_BACKEND must be memory or redis, got %q", l.RateLimitBackend)
 	}
 	return nil
 }

@@ -22,28 +22,16 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 compose=(docker compose --env-file .env -f deploy/docker-compose/docker-compose.yml)
 
-"${compose[@]}" exec -T postgres psql -U "${POSTGRES_USER:-rag_platform}" -d "${POSTGRES_DB:-rag_platform}" -v ON_ERROR_STOP=1 -v mode="$mode" <<'SQL'
+tenant_sql_array="$(python3 "$repo_root/scripts/rls_tables.py" --include-children --format sql-array)"
+[[ -n "$tenant_sql_array" ]] || { echo "failed to load canonical RLS table list" >&2; exit 1; }
+
+"${compose[@]}" exec -T postgres psql -U "${POSTGRES_USER:-rag_platform}" -d "${POSTGRES_DB:-rag_platform}" -v ON_ERROR_STOP=1 -v mode="$mode" <<SQL
 SELECT set_config('app.rls_mode', :'mode', false);
-DO $$
+DO \$\$
 DECLARE
     tbl TEXT;
     target_mode TEXT := current_setting('app.rls_mode');
-    tenant_tables TEXT[] := ARRAY[
-        'answer_jobs',
-        'api_keys', 'audit_logs', 'auth_sessions', 'authorization_revisions',
-        'chunks', 'connector_items', 'connectors', 'conversations',
-        'document_tags', 'document_versions', 'documents', 'evidence_packages',
-        'folders', 'graph_entities',
-        'graph_entity_aliases', 'graph_relation_sources', 'graph_relations',
-        'graph_snapshots', 'knowledge_bases', 'knowledge_index_records',
-        'knowledge_projection_states', 'memberships', 'message_citations',
-        'messages', 'outbox_events', 'pipeline_runs', 'projection_generation_cache',
-        'projection_runs', 'stream_events', 'sync_runs', 'task_dead_letters',
-        'task_inbox', 'wiki_page_sources', 'wiki_page_versions', 'wiki_pages',
-        'stage_runs', 'projection_stage_runs', 'projection_units', 'knowledge_base_members',
-        'chunk_embeddings', 'embedding_migrations', 'retrieval_feedback',
-        'retrieval_eval_runs', 'tags', 'tenant_presets', 'upload_sessions'
-    ];
+    tenant_tables TEXT[] := ARRAY[${tenant_sql_array}];
 BEGIN
     FOREACH tbl IN ARRAY tenant_tables LOOP
         EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', tbl);
@@ -58,7 +46,7 @@ BEGIN
         END IF;
     END LOOP;
 END
-$$;
+\$\$;
 
 SELECT 'rls_mode=' || current_setting('app.rls_mode');
 SQL

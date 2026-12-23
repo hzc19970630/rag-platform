@@ -291,9 +291,16 @@ func (s *Service) Summary(ctx context.Context, tenantID, knowledgeBaseID string,
 		result.HelpfulRate = float64(result.Helpful) / float64(rated)
 	}
 	var top []ChunkCount
-	if err := query().Select("chunk_id, count(*) AS count").
-		Where("kind = ? AND chunk_id <> ''", KindUnhelpful).
-		Group("chunk_id").Order("count DESC").Limit(5).Scan(&top).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		q := tenantdb.MustScoped(tx, tenantID).Model(&models.RetrievalFeedback{}).
+			Where("tenant_id = ? AND created_at >= ?", tenantID, since)
+		if knowledgeBaseID != "" {
+			q = q.Where("knowledge_base_id = ?", knowledgeBaseID)
+		}
+		return q.Select("chunk_id, count(*) AS count").
+			Where("kind = ? AND chunk_id <> ''", KindUnhelpful).
+			Group("chunk_id").Order("count DESC").Limit(5).Scan(&top).Error
+	}); err != nil {
 		return Summary{}, fmt.Errorf("load unhelpful chunks: %w", err)
 	}
 	result.TopUnhelpful = top

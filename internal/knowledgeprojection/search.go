@@ -14,6 +14,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/vecutil"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/status"
+	"gorm.io/gorm"
 )
 
 // SearchOptions bounds one Knowledge Index query. The limit is applied after
@@ -88,7 +89,23 @@ func (s *Service) Search(ctx context.Context, principal authz.Principal, options
 	if err != nil {
 		return SearchResult{}, err
 	}
-	knowledgeBase, err := s.loadKnowledgeBase(ctx, principal.TenantID, knowledgeBaseID)
+	options.Query = query
+	return s.searchScope(ctx, scope, options)
+}
+
+func (s *Service) searchScope(ctx context.Context, scope authz.AuthorizationScope, options SearchOptions) (SearchResult, error) {
+	if s.db == nil || s.authz == nil {
+		return SearchResult{Query: options.Query, Items: []KnowledgeHit{}}, nil
+	}
+	query := normalizeSearchQuery(options.Query)
+	if query == "" {
+		return SearchResult{}, apperror.Invalidf("query is required")
+	}
+	knowledgeBaseID := options.KnowledgeBaseID
+	if knowledgeBaseID == "" {
+		return SearchResult{}, apperror.Invalidf("knowledge base id is required")
+	}
+	knowledgeBase, err := s.loadKnowledgeBase(ctx, scope.TenantID, knowledgeBaseID)
 	if err != nil {
 		return SearchResult{}, apperror.ErrNotFound
 	}
@@ -107,8 +124,8 @@ func (s *Service) Search(ctx context.Context, principal authz.Principal, options
 		limit = 50
 	}
 
-	keywordHits, keywordErr := s.searchKnowledgeKeyword(ctx, principal.TenantID, knowledgeBaseID, query, limit)
-	vectorHits, vectorErr := s.searchKnowledgeVector(ctx, principal.TenantID, knowledgeBaseID, query, limit)
+	keywordHits, keywordErr := s.searchKnowledgeKeyword(ctx, scope.TenantID, knowledgeBaseID, query, limit)
+	vectorHits, vectorErr := s.searchKnowledgeVector(ctx, scope.TenantID, knowledgeBaseID, query, limit)
 	if keywordErr != nil && vectorErr != nil {
 		return SearchResult{}, fmt.Errorf("knowledge recall failed: keyword: %v; vector: %v", keywordErr, vectorErr)
 	}
@@ -128,7 +145,7 @@ func (s *Service) Search(ctx context.Context, principal authz.Principal, options
 		versionIDs = append(versionIDs, candidate.hit.VersionID)
 	}
 	var rows []models.WikiPageSource
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("wiki_page_version_id IN ?", versionIDs).Order("wiki_page_version_id, chunk_id").Find(&rows).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).Where("wiki_page_version_id IN ?", versionIDs).Order("wiki_page_version_id, chunk_id").Find(&rows).Error; err != nil {
 		return SearchResult{}, err
 	}
 	sourcesByVersion := map[string][]models.WikiPageSource{}
@@ -140,7 +157,7 @@ func (s *Service) Search(ctx context.Context, principal authz.Principal, options
 	for _, candidate := range candidates {
 		sources := sourcesByVersion[candidate.hit.VersionID]
 		if len(sources) == 0 {
-			s.invalidatePage(ctx, principal.TenantID, candidate.hit.PageID)
+			s.invalidatePage(ctx, scope.TenantID, candidate.hit.PageID)
 			continue
 		}
 		valid, err := s.validSourceChunks(ctx, sources)
@@ -148,7 +165,7 @@ func (s *Service) Search(ctx context.Context, principal authz.Principal, options
 			return SearchResult{}, err
 		}
 		if len(valid) != len(sources) {
-			s.invalidatePage(ctx, principal.TenantID, candidate.hit.PageID)
+			s.invalidatePage(ctx, scope.TenantID, candidate.hit.PageID)
 			continue
 		}
 		refs := make([]authz.ResourceRef, 0, len(sources))
@@ -185,20 +202,26 @@ func (s *Service) searchKnowledgeKeyword(ctx context.Context, tenantID, knowledg
 	if expression == "" {
 		return nil, nil
 	}
-	rows, err := s.db.WithContext(ctx).Raw(knowledgeBM25Query, tenantID, knowledgeBaseID, expression, limit).Rows()
-	if err != nil {
-		return nil, fmt.Errorf("knowledge bm25 recall: %w", err)
-	}
-	defer rows.Close()
 	var hits []KnowledgeHit
-	for rows.Next() {
-		var hit KnowledgeHit
-		if err := rows.Scan(&hit.PageID, &hit.VersionID, &hit.KnowledgeBaseID, &hit.Title, &hit.Content, &hit.Score); err != nil {
-			return nil, fmt.Errorf("scan knowledge bm25 hit: %w", err)
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		rows, err := tx.Raw(knowledgeBM25Query, tenantID, knowledgeBaseID, expression, limit).Rows()
+		if err != nil {
+			return fmt.Errorf("knowledge bm25 recall: %w", err)
 		}
-		hits = append(hits, hit)
+		defer rows.Close()
+		for rows.Next() {
+			var hit KnowledgeHit
+			if err := rows.Scan(&hit.PageID, &hit.VersionID, &hit.KnowledgeBaseID, &hit.Title, &hit.Content, &hit.Score); err != nil {
+				return fmt.Errorf("scan knowledge bm25 hit: %w", err)
+			}
+			hits = append(hits, hit)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return hits, rows.Err()
+	return hits, nil
 }
 
 func (s *Service) searchKnowledgeVector(ctx context.Context, tenantID, knowledgeBaseID, query string, limit int) ([]KnowledgeHit, error) {
@@ -216,20 +239,26 @@ func (s *Service) searchKnowledgeVector(ctx context.Context, tenantID, knowledge
 	dimension := binding.Dimension
 	statement := fmt.Sprintf(knowledgeVectorTemplate, dimension, dimension, status.Active, status.Published, dimension, dimension, dimension)
 	literal := vecutil.Literal(vectors[0])
-	rows, err := s.db.WithContext(ctx).Raw(statement, literal, tenantID, knowledgeBaseID, binding.Model, literal, limit).Rows()
-	if err != nil {
-		return nil, fmt.Errorf("knowledge vector recall: %w", err)
-	}
-	defer rows.Close()
 	var hits []KnowledgeHit
-	for rows.Next() {
-		var hit KnowledgeHit
-		if err := rows.Scan(&hit.PageID, &hit.VersionID, &hit.KnowledgeBaseID, &hit.Title, &hit.Content, &hit.Score); err != nil {
-			return nil, fmt.Errorf("scan knowledge vector hit: %w", err)
+	err = tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		rows, err := tx.Raw(statement, literal, tenantID, knowledgeBaseID, binding.Model, literal, limit).Rows()
+		if err != nil {
+			return fmt.Errorf("knowledge vector recall: %w", err)
 		}
-		hits = append(hits, hit)
+		defer rows.Close()
+		for rows.Next() {
+			var hit KnowledgeHit
+			if err := rows.Scan(&hit.PageID, &hit.VersionID, &hit.KnowledgeBaseID, &hit.Title, &hit.Content, &hit.Score); err != nil {
+				return fmt.Errorf("scan knowledge vector hit: %w", err)
+			}
+			hits = append(hits, hit)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return hits, rows.Err()
+	return hits, nil
 }
 
 func fuseKnowledge(keywordHits, vectorHits []KnowledgeHit, rrfK int) []knowledgeCandidate {

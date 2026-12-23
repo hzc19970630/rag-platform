@@ -57,7 +57,7 @@ func (s *Service) Overview(ctx context.Context, principal authz.Principal) (Over
 		return Overview{}, err
 	}
 	var row models.Tenant
-	if err := tenantdb.FromContext(ctx, s.db).First(&row, "id = ?", principal.TenantID).Error; err != nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, principal.TenantID), s.db).First(&row, "id = ?", principal.TenantID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return Overview{}, apperror.ErrNotFound
 		}
@@ -79,7 +79,9 @@ func (s *Service) Overview(ctx context.Context, principal authz.Principal) (Over
 	usageQuery := `SELECT
 	    (SELECT COUNT(*) FROM documents d WHERE d.tenant_id = ? AND d.deleted_at IS NULL) AS documents,
 	    (SELECT COALESCE(SUM(v.size_bytes), 0) FROM document_versions v JOIN documents d ON d.id = v.document_id WHERE d.tenant_id = ? AND d.deleted_at IS NULL) AS bytes`
-	if err := tenantdb.FromContext(ctx, s.db).Raw(usageQuery, principal.TenantID, principal.TenantID).Scan(&usage).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tx.Raw(usageQuery, principal.TenantID, principal.TenantID).Scan(&usage).Error
+	}); err != nil {
 		return Overview{}, fmt.Errorf("load tenant usage: %w", err)
 	}
 	start := time.Now().UTC().Truncate(24 * time.Hour)
