@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 升级 `github.com/klauspost/compress` 至 `v1.20.2`、升级 `services/docreader` 依赖 `pypdf` 至 `7.2.0` 与 `services/tablehouse` 依赖 `fastapi` 至 `0.168.4`（显式固定 `starlette==1.11.2`），更新 `Dockerfile`/`Dockerfile.mcp` 运行时层使 `busybox`/`busybox-binsh`/`ssl_client` 满足 `>=1.37.0-r24`（并将 `zlib`/`libcrypto3`/`libssl3` 改为 `>=` 下限固定），同时将 `services/docreader/Dockerfile` 与 `services/tablehouse/Dockerfile` 基础镜像升级至 `python:3.12-slim` Debian 13.8 digest（`sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14`），修复 `Trivy` 检出的 `CVE-2026-116591`、`CVE-2026-150312`、`CVE-2026-124747`、`CVE-2026-140044`、`CVE-2026-38754`、`CVE-2025-62727`、`CVE-2026-48818`、`CVE-2026-54283` 及 Debian 13.7 系统包漏洞。
 - 升级前端 `vite` 至 `8.4.5` 并更新 `parse5`（清理已修复的 `picomatch` 白名单项），修复 `npm audit` 检出的 `GHSA-p4f5-76q4-ffq7`（critical）与 `GHSA-wp8c-jm64-5g84`（high），门禁清零（0 漏洞）。
 - 升级 Go 构建工具链至 `1.26.12` 并更新 `golang.org/x/net` 至 `v0.64.0`，同步更新 `Dockerfile`/`Dockerfile.mcp`/`Makefile` 镜像 digest，修复 `govulncheck` 检出的 `GO-2026-7037`、`GO-2026-7039`、`GO-2026-7049`、`GO-2026-7051`、`GO-2026-7052`。
 - 终态投影 run 的 `PROCESSING` 单元不收尾：`knowledgeprojection.Reconcile` 新增 `reconcileUnits`，把已处于 `CANCELLED`/`SUPERSEDED`/`WIKI_READY`/`RELATION_READY`/`FAILED_*` run 下仍为 `PROCESSING` 的 `projection_units` 标记为 `CANCELLED`（`error_code=run_terminal`，补 `completed_at`），带单测；2026-11-22 事故遗留的 4 行孤儿会在下一次 reconcile 自动收尾。

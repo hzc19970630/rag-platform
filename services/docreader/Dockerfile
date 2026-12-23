@@ -1,4 +1,4 @@
-FROM python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
+FROM python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
@@ -7,12 +7,6 @@ LABEL org.opencontainers.image.title="rag-platform-docreader" \
       org.opencontainers.image.revision="${COMMIT}" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.source="https://github.com/hzc19970630/rag-platform"
-
-# The pinned slim image still ships zlib1g before the current Debian security
-# update; pull the fixed package so the Trivy HIGH/CRITICAL gate stays honest.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends zlib1g \
-    && rm -rf /var/lib/apt/lists/*
 
 RUN useradd --create-home --uid 10001 docreader
 WORKDIR /app

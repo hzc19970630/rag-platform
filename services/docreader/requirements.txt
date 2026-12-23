@@ -1,7 +1,7 @@
 # M0 health-only service. Parsing dependencies are introduced in M2.
 grpcio==1.84.0
 grpcio-tools==1.84.0
-pypdf==6.21.4
+pypdf==7.2.0
 # B7a page rendering for vision-model OCR (Apache-2.0/BSD, no AGPL deps).
 pypdfium2==5.15.2
 pillow==13.0.0

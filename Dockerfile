@@ -32,7 +32,17 @@ LABEL org.opencontainers.image.title="rag-platform" \
 # Alpine v3.22 repository publishes the fixed 1.4-r0.
 # CVE-2026-124709: the same base ships openssl 3.5.9-r0; v3.22 publishes the
 # patched 3.5 line (3.5.10-r0 as of the current repository).
-RUN apk add --no-cache zlib=1.4-r0 libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
+# CVE-2026-124747, CVE-2026-140044, CVE-2026-38754: the base image ships busybox
+# / busybox-binsh / ssl_client 1.37.0-r20; require >=1.37.0-r24 (use >= floor
+# pins so subsequent Alpine point bumps in v3.22 do not break builds when old
+# revisions rotate off the CDN).
+RUN apk add --no-cache \
+    'zlib>=1.4-r0' \
+    'libcrypto3>=3.5.10-r0' \
+    'libssl3>=3.5.10-r0' \
+    'busybox>=1.37.0-r24' \
+    'busybox-binsh>=1.37.0-r24' \
+    'ssl_client>=1.37.0-r24'
 WORKDIR /app
 RUN adduser -D -u 10001 app
 COPY --from=build /out/api /usr/local/bin/api
