@@ -30,6 +30,7 @@ func TestStreamRecordedAnswerSynthesizesTerminalEvents(t *testing.T) {
 		EvidenceSet: retrieval.EvidenceSet{Items: []retrieval.Candidate{{ChunkID: "chunk-1"}}},
 	}
 	streamRecordedAnswer(stream, result, 3)
+	stream.finish()
 	body := recorder.Body.String()
 	if !strings.Contains(body, "event: answer") || !strings.Contains(body, "event: complete") {
 		t.Fatalf("terminal events missing: %q", body)

@@ -49,14 +49,11 @@ func (r *lockedRecorder) String() string {
 }
 
 func TestSSEStreamSendsHeartbeatUntilFinish(t *testing.T) {
-	previous := ssePingInterval
-	ssePingInterval = 5 * time.Millisecond
-	defer func() { ssePingInterval = previous }()
-
 	gin.SetMode(gin.TestMode)
 	recorder := newLockedRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	stream := newSSEStream(context)
+	stream.pingInterval = 5 * time.Millisecond
 	if err := stream.emit(conversation.Event{Type: "delta", RequestID: "req-1", Sequence: 1}); err != nil {
 		t.Fatalf("emit event: %v", err)
 	}

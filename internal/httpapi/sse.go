@@ -14,24 +14,30 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
 
-// ssePingInterval is the idle-heartbeat cadence. Comment frames keep proxies
+// defaultSSEPingInterval is the idle-heartbeat cadence. Comment frames keep proxies
 // from dropping an event stream that is still waiting for the model.
-var ssePingInterval = 15 * time.Second
+const defaultSSEPingInterval = 15 * time.Second
 
 // sseStream lazily starts a text/event-stream response on the first event, so a
 // pre-flight failure can still be returned as normal JSON.
 type sseStream struct {
-	c           *gin.Context
-	mu          sync.Mutex
-	startedFlag bool
-	flusher     http.Flusher
-	done        chan struct{}
-	stopOnce    sync.Once
+	c            *gin.Context
+	mu           sync.Mutex
+	startedFlag  bool
+	flusher      http.Flusher
+	pingInterval time.Duration
+	done         chan struct{}
+	stopOnce     sync.Once
+	wg           sync.WaitGroup
 }
 
 func newSSEStream(c *gin.Context) *sseStream {
 	flusher, _ := c.Writer.(http.Flusher)
-	return &sseStream{c: c, flusher: flusher}
+	return &sseStream{
+		c:            c,
+		flusher:      flusher,
+		pingInterval: defaultSSEPingInterval,
+	}
 }
 
 func (s *sseStream) started() bool {
@@ -52,15 +58,21 @@ func (s *sseStream) startLocked() {
 	s.c.Status(http.StatusOK)
 	s.done = make(chan struct{})
 	if s.flusher != nil {
-		go s.heartbeat()
+		interval := s.pingInterval
+		if interval <= 0 {
+			interval = defaultSSEPingInterval
+		}
+		s.wg.Add(1)
+		go s.heartbeat(interval)
 	}
 }
 
 // heartbeat writes a comment frame that EventSource and the web parser ignore.
 // It exits when the handler finishes so an idle stream never outlives its
 // request goroutine.
-func (s *sseStream) heartbeat() {
-	ticker := time.NewTicker(ssePingInterval)
+func (s *sseStream) heartbeat(interval time.Duration) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -108,7 +120,6 @@ func (s *sseStream) emit(event conversation.Event) error {
 
 func (s *sseStream) finish() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.startLocked()
 	s.stopOnce.Do(func() {
 		close(s.done)
@@ -116,6 +127,8 @@ func (s *sseStream) finish() {
 	if s.flusher != nil {
 		s.flusher.Flush()
 	}
+	s.mu.Unlock()
+	s.wg.Wait()
 }
 
 // sequenceFromEventID parses the "<request>:<sequence>" event id format.
