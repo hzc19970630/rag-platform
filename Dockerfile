@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
 # The module proxy must be selectable at build time: the default proxy is not
 # reachable from every network, and a failed download otherwise stalls the
 # whole image build.

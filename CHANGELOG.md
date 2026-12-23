@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 升级 Go 构建工具链至 `1.26.12` 并更新 `golang.org/x/net` 至 `v0.64.0`，同步更新 `Dockerfile`/`Dockerfile.mcp`/`Makefile` 镜像 digest，修复 `govulncheck` 检出的 `GO-2026-7037`、`GO-2026-7039`、`GO-2026-7049`、`GO-2026-7051`、`GO-2026-7052`。
 - 终态投影 run 的 `PROCESSING` 单元不收尾：`knowledgeprojection.Reconcile` 新增 `reconcileUnits`，把已处于 `CANCELLED`/`SUPERSEDED`/`WIKI_READY`/`RELATION_READY`/`FAILED_*` run 下仍为 `PROCESSING` 的 `projection_units` 标记为 `CANCELLED`（`error_code=run_terminal`，补 `completed_at`），带单测；2026-11-22 事故遗留的 4 行孤儿会在下一次 reconcile 自动收尾。
 - 运行时镜像安全钉版更新：Alpine v3.22 仓库已将 openssl 升级到 3.5.10-r0，旧的 3.5.9-r2 精确钉版被下架导致 `apk add` 构建失败；`Dockerfile` 与 `Dockerfile.mcp` 更新为 `libcrypto3=3.5.10-r0`/`libssl3=3.5.10-r0`（zlib 1.4-r0 不变），修复内容随补丁版本保留。
 - 运行时镜像升级 openssl 到 3.5.9-r2，修复 `CVE-2026-124709`（api 与 mcp 镜像）；Trivy 漏洞库更新后 `security` 的镜像扫描转红。
