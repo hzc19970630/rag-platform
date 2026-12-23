@@ -53,10 +53,11 @@ export const AUDIT_ACTION_VALUES = [
   "wiki_retry", "graph_retry", "wiki_cancel", "graph_cancel",
   "embedding_migration_started", "embedding_migration_cutover",
   "embedding_migration_rolled_back", "embedding_migration_cancelled", "embedding_migration_finalized",
+  "chunk_edited",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [
-  "api_key", "connector", "dead_letter", "document", "folder", "graph_run", "graph_snapshot",
+  "api_key", "chunk", "connector", "dead_letter", "document", "folder", "graph_run", "graph_snapshot",
   "indexing_strategy", "path", "retrieval_config", "session", "tag", "tenant", "tenant_config", "wiki_page",
   "embedding_migration", "membership", "model_binding", "model_provider", "pipeline", "upload_session", "table_asset",
 ] as const;

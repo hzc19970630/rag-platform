@@ -111,6 +111,11 @@ func (s *Service) persistCitations(ctx context.Context, messageID string, princi
 			if citation.ChunkID != "" {
 				chunkID := citation.ChunkID
 				row.ChunkID = &chunkID
+				rev := citation.ChunkRevision
+				if rev <= 0 {
+					rev = 1
+				}
+				row.ChunkRevision = &rev
 			}
 			if citation.DocumentVersionID != "" {
 				versionID := citation.DocumentVersionID
@@ -130,14 +135,18 @@ func (s *Service) loadCitations(ctx context.Context, tenantID, messageID string)
 	views := make([]CitationView, 0, len(rows))
 	for _, row := range rows {
 		chunkID, versionID := "", ""
+		chunkRevision := 0
 		if row.ChunkID != nil {
 			chunkID = *row.ChunkID
 		}
 		if row.DocumentVersionID != nil {
 			versionID = *row.DocumentVersionID
 		}
+		if row.ChunkRevision != nil {
+			chunkRevision = *row.ChunkRevision
+		}
 		views = append(views, CitationView{
-			Index: row.CitationIndex, ChunkID: chunkID, DocumentID: row.DocumentID,
+			Index: row.CitationIndex, ChunkID: chunkID, ChunkRevision: chunkRevision, DocumentID: row.DocumentID,
 			DocumentVersionID: versionID, KnowledgeBaseID: row.KnowledgeBaseID,
 			Quote: row.Quote, Rank: row.Rank, Score: row.Score,
 			TableAssetID: row.TableAssetID, Sheet: row.Sheet,

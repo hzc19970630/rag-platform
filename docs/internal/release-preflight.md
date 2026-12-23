@@ -310,6 +310,7 @@ curl -fsS http://localhost:8082/readyz | grep -q '"status":"ok"'
 | B15-a | `make b15a-acceptance` | 会改 dev/other 租户配置，退出时恢复 |
 | B15-c | `make b15c-acceptance` | 只读变更预检，不落库 |
 | B23 | `make b23-acceptance` | 预置包 CRUD、内置包只读、跨租户隔离 |
+| B24 | `make b24-acceptance` | 分块编辑、不可变修订、单分块重嵌、标脏重构与审计 |
 | D3 | `make d3-acceptance` | 需要 18090 stub 端口；build → verify → rollback → cutover → finalize |
 | B16 | 用 `./scripts/b16_acceptance.sh`（没有 Makefile 目标） | 已在第 5 节 quickstart 栈上跑过 |
 | B3 LDAP | `./scripts/b3_ldap_acceptance.sh` | 仅在本次涉及身份/LDAP 时执行；需 ldap overlay 与 0028 迁移 |

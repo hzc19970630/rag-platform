@@ -1204,8 +1204,8 @@ RECEIVED
 | `folders` | `knowledge_base_id`, `parent_id`, `path` | 文档目录树 |
 | `documents` | `knowledge_base_id`, `source_type`, `status` | 文档主记录 |
 | `document_versions` | `document_id`, `content_hash`, `version` | 版本和可回滚内容 |
-| `chunks` | `document_version_id`, `parent_id`, `content`, `metadata` | 检索片段 |
-| `chunk_revisions` | `chunk_id`, `content`, `editor_id` | 人工编辑历史 |
+| `chunks` | `document_version_id`, `parent_id`, `content`, `current_revision`, `metadata` | 检索片段与当前生效修订 |
+| `chunk_revisions` | `chunk_id`, `revision`, `content`, `content_hash`, `editor`, `reason` | 不可变人工编辑历史 |
 | `embedding_records` | `chunk_id`, `model`, `dimension`, `vector_ref` | 向量索引映射 |
 | `evidence_packages` | `document_version_id`, `content_hash`, `acl_version`, `status` | 第二层发布的证据包 |
 | `wiki_pages` | `tenant_id`, `knowledge_base_id`, `status`, `acl_version` | Wiki 逻辑页面 |

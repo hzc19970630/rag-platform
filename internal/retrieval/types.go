@@ -99,6 +99,7 @@ type Params struct {
 // Hit is a single recall result as returned by a search adapter.
 type Hit struct {
 	ChunkID           string
+	ChunkRevision     int
 	DocumentID        string
 	DocumentVersionID string
 	KnowledgeBaseID   string
@@ -117,6 +118,7 @@ type Hit struct {
 // Candidate is a fused evidence candidate with per-channel provenance.
 type Candidate struct {
 	ChunkID           string   `json:"chunkId"`
+	ChunkRevision     int      `json:"chunkRevision,omitempty"`
 	DocumentID        string   `json:"documentId"`
 	DocumentVersionID string   `json:"documentVersionId"`
 	KnowledgeBaseID   string   `json:"knowledgeBaseId"`

@@ -239,6 +239,256 @@ describe("page smoke tests", () => {
     expect(await screen.findByText("hello content")).toBeInTheDocument();
   });
 
+  it("shows historical citation hint when cited chunk revision differs from current revision", async () => {
+    const urls: string[] = [];
+    stubFetch((url) => {
+      urls.push(url);
+      if (url.includes("/chunks/chunk-1")) {
+        return {
+          body: {
+            chunkId: "chunk-1",
+            content: "historical cited passage",
+            contentHash: "h1",
+            documentId: "doc-1",
+            documentVersionId: "ver-1",
+            endOffset: 24,
+            headingPath: "Section 1",
+            knowledgeBaseId: "kb-1",
+            ordinal: 0,
+            pageNumber: 1,
+            parentId: "p-1",
+            sourcePath: "doc.md",
+            startOffset: 0,
+            status: "EVIDENCE_READY",
+            currentRevision: 2,
+            chunkRevision: 1,
+            editable: true,
+          },
+        };
+      }
+      return { body: pageData(url) };
+    });
+
+    renderPage(<DocumentPage />, "/documents/doc-1?chunk=chunk-1&revision=1");
+    expect(await screen.findByText("historical cited passage")).toBeInTheDocument();
+    expect(await screen.findByText(i18n.t("document.historicalRevisionHint", { shown: 1, current: 2 }))).toBeInTheDocument();
+    expect(urls.some((url) => url.endsWith("/chunks/chunk-1?revision=1"))).toBe(true);
+  });
+
+  it("edits an editable chunk and opens the read-only revision history drawer", async () => {
+    const revisionBodies: string[] = [];
+    stubFetch((url, init) => {
+      if (url.endsWith("/chunks/chunk-1/revisions") && init?.method === "POST") {
+        revisionBodies.push(String(init?.body ?? ""));
+        return {
+          body: {
+            chunkId: "chunk-1",
+            content: "after edit",
+            contentHash: "h2",
+            documentId: "doc-1",
+            documentVersionId: "ver-1",
+            endOffset: 10,
+            headingPath: "Section 1",
+            knowledgeBaseId: "kb-1",
+            ordinal: 0,
+            pageNumber: 1,
+            parentId: "p-1",
+            sourcePath: "doc.md",
+            startOffset: 0,
+            status: "EVIDENCE_READY",
+            currentRevision: 2,
+            chunkRevision: 2,
+            editable: true,
+          },
+        };
+      }
+      if (url.endsWith("/chunks/chunk-1/revisions")) {
+        return {
+          body: {
+            chunkId: "chunk-1",
+            currentRevision: 2,
+            items: [
+              {
+                id: "rev-2",
+                chunkId: "chunk-1",
+                revision: 2,
+                content: "after edit",
+                contentHash: "h2",
+                editor: "dev-user",
+                reason: "fix typo",
+                current: true,
+                createdAt: "2026-12-23T00:00:00Z",
+              },
+              {
+                id: "rev-1",
+                chunkId: "chunk-1",
+                revision: 1,
+                content: "before edit",
+                contentHash: "h1",
+                editor: "",
+                reason: "",
+                current: false,
+                createdAt: "2026-12-22T00:00:00Z",
+              },
+            ],
+          },
+        };
+      }
+      if (url.includes("/documents/doc-1/chunks")) {
+        return {
+          body: {
+            documentId: "doc-1",
+            documentVersionId: "ver-1",
+            items: [
+              {
+                chunkId: "chunk-1",
+                content: "before edit",
+                contentHash: "h1",
+                documentId: "doc-1",
+                documentVersionId: "ver-1",
+                endOffset: 11,
+                headingPath: "Section 1",
+                knowledgeBaseId: "kb-1",
+                ordinal: 0,
+                pageNumber: 1,
+                parentId: "p-1",
+                sourcePath: "doc.md",
+                startOffset: 0,
+                status: "EVIDENCE_READY",
+                currentRevision: 1,
+                chunkRevision: 1,
+                editable: true,
+              },
+              {
+                chunkId: "chunk-2",
+                content: "table row",
+                contentHash: "ht",
+                documentId: "doc-1",
+                documentVersionId: "ver-1",
+                endOffset: 9,
+                headingPath: "Table",
+                knowledgeBaseId: "kb-1",
+                ordinal: 1,
+                pageNumber: 1,
+                parentId: "p-1",
+                sourcePath: "doc.md",
+                startOffset: 12,
+                status: "EVIDENCE_READY",
+                currentRevision: 1,
+                chunkRevision: 1,
+                editable: false,
+              },
+            ],
+            hasMore: false,
+          },
+        };
+      }
+      return { body: pageData(url) };
+    });
+
+    renderPage(<DocumentPage />, "/documents/doc-1");
+    fireEvent.click(await screen.findByRole("button", { name: "加载内容预览" }));
+    expect(await screen.findByText("before edit")).toBeInTheDocument();
+    const editButtons = await screen.findAllByRole("button", { name: /编辑片段/ });
+    expect(editButtons).toHaveLength(1);
+
+    fireEvent.click(editButtons[0]);
+    const contentInput = await screen.findByLabelText(i18n.t("document.chunkContent"));
+    const reasonInput = await screen.findByLabelText(i18n.t("document.editReason"));
+    fireEvent.change(contentInput, { target: { value: "after edit" } });
+    fireEvent.change(reasonInput, { target: { value: "fix typo" } });
+    fireEvent.click(await screen.findByRole("button", { name: /保存修订/ }));
+
+    await waitFor(() => expect(revisionBodies).toHaveLength(1));
+    expect(JSON.parse(revisionBodies[0])).toEqual({
+      content: "after edit",
+      reason: "fix typo",
+      expectedRevision: 1,
+    });
+
+    const historyButtons = await screen.findAllByRole("button", { name: /修订记录/ });
+    fireEvent.click(historyButtons[0]);
+    expect(await screen.findByText("fix typo")).toBeInTheDocument();
+    expect(await screen.findByText(/dev-user/)).toBeInTheDocument();
+    expect(await screen.findByText(i18n.t("document.currentRevisionTag", { revision: 2 }))).toBeInTheDocument();
+  });
+
+  it("hides chunk revision controls on parent chunks and read-only viewers, and refreshes on 409 conflict", async () => {
+    let chunkReads = 0;
+    stubFetch((url, init) => {
+      if (url.endsWith("/chunks/chunk-1/revisions") && init?.method === "POST") {
+        return { status: 409, body: { error: "conflict", message: "expected chunk revision 1, current is 2" } };
+      }
+      if (url.includes("/documents/doc-1/chunks")) {
+        chunkReads += 1;
+        return {
+          body: {
+            documentId: "doc-1",
+            documentVersionId: "ver-1",
+            items: [
+              {
+                chunkId: "parent-1",
+                content: "parent body",
+                contentHash: "hp",
+                documentId: "doc-1",
+                documentVersionId: "ver-1",
+                endOffset: 11,
+                headingPath: "Parent",
+                knowledgeBaseId: "kb-1",
+                ordinal: 0,
+                pageNumber: 1,
+                parentId: "",
+                sourcePath: "doc.md",
+                startOffset: 0,
+                status: "PARENT",
+                currentRevision: 1,
+                chunkRevision: 1,
+                editable: false,
+              },
+              {
+                chunkId: "chunk-1",
+                content: chunkReads > 1 ? "server r2" : "local r1",
+                contentHash: "h1",
+                documentId: "doc-1",
+                documentVersionId: "ver-1",
+                endOffset: 8,
+                headingPath: "Child",
+                knowledgeBaseId: "kb-1",
+                ordinal: 1,
+                pageNumber: 1,
+                parentId: "parent-1",
+                sourcePath: "doc.md",
+                startOffset: 12,
+                status: "EVIDENCE_READY",
+                currentRevision: chunkReads > 1 ? 2 : 1,
+                chunkRevision: chunkReads > 1 ? 2 : 1,
+                editable: true,
+              },
+            ],
+            hasMore: false,
+          },
+        };
+      }
+      return { body: pageData(url) };
+    });
+
+    // Read-only viewer sees revision history for child chunk only (not parent), and no edit button.
+    renderPage(<DocumentPage />, "/documents/doc-1", ["knowledge_base:read"]);
+    fireEvent.click(await screen.findByRole("button", { name: "加载内容预览" }));
+    expect(await screen.findByText("local r1")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /编辑片段/ })).toBeNull();
+    expect(screen.getAllByRole("button", { name: /修订记录/ })).toHaveLength(1);
+
+    // Writer hits 409 conflict on save -> chunks automatically refetch latest server revision.
+    renderPage(<DocumentPage />, "/documents/doc-1");
+    const previews = await screen.findAllByRole("button", { name: "加载内容预览" });
+    fireEvent.click(previews[previews.length - 1]);
+    fireEvent.click(await screen.findByRole("button", { name: /编辑片段/ }));
+    fireEvent.change(await screen.findByLabelText(i18n.t("document.chunkContent")), { target: { value: "stale attempt" } });
+    fireEvent.click(await screen.findByRole("button", { name: /保存修订/ }));
+    expect(await screen.findByText("server r2")).toBeInTheDocument();
+  });
+
   it("renders the operations page for administrators", async () => {
     stubFetch();
     const page = renderPage(<OpsPage />, "/ops");

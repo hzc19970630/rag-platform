@@ -43,6 +43,12 @@ export type AuditEvent = DeepRequired<Schemas["AuditEvent"]>;
 export type ChunkView = DeepRequired<Schemas["Chunk"]>;
 
 export type ChunkPage = DeepRequired<Schemas["ChunkPage"]>;
+
+export type ChunkEditRequest = Schemas["ChunkEditRequest"];
+
+export type ChunkRevisionView = DeepRequired<Schemas["ChunkRevision"]>;
+
+export type ChunkRevisionPage = DeepRequired<Schemas["ChunkRevisionPage"]>;
 export type TableAssetItem = Schemas["TableAsset"];
 
 export type TableRowView = Schemas["TableRow"];
@@ -194,17 +200,21 @@ export type DocumentPreview = WithOptional<
   blocks: PreviewBlock[];
 };
 
-export type Citation = Pick<
-  DeepRequired<Schemas["Citation"]>,
-  | "index"
-  | "chunkId"
-  | "documentId"
-  | "documentVersionId"
-  | "headingPath"
-  | "pageNumber"
-  | "quote"
-  | "rank"
-  | "score"
+export type Citation = WithOptional<
+  Pick<
+    DeepRequired<Schemas["Citation"]>,
+    | "index"
+    | "chunkId"
+    | "chunkRevision"
+    | "documentId"
+    | "documentVersionId"
+    | "headingPath"
+    | "pageNumber"
+    | "quote"
+    | "rank"
+    | "score"
+  >,
+  "chunkRevision"
 >;
 
 export type MessageView = {

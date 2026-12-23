@@ -147,7 +147,7 @@ loaded with this repository's corpus, or benchmarked here.
 
 ## Where this project is weaker
 
-- **Parsing & chunk editing depth**: OCR depends on a configured vision model (`OCR_VISION_MODEL`) without a bundled offline local OCR engine, DeepDoc-level complex layout reconstruction, a standalone OCR review workbench, or immutable chunk editing yet (`B24` planned, not yet implemented). RAGFlow and WeKnora lead in offline parsing breadth, while FastGPT leads in inline chunk editing.
+- **Parsing & inline workflows**: OCR depends on a configured vision model (`OCR_VISION_MODEL`) without a bundled offline local OCR engine, DeepDoc-level complex layout reconstruction, or a standalone OCR review workbench (while immutable chunk editing, history inspection, and revision rollback are now supported in `B24`). RAGFlow and WeKnora lead in offline parsing breadth.
 - **Connectors and channels**: one connector (`http_manifest`) and KB-level ACLs only (`B6-c`/`B7b`/`D4` pending); no IM channels. Onyx leads in 50+ SaaS connectors with native ACL sync, and WeKnora documents 10 sources and 10 IM channels.
 - **Application breadth**: no general agent builder, skills sandbox, or workflow canvas (intentionally delegated to callers over MCP/SDK). Dify, WeKnora, and RAGFlow cover these directly.
 - **Zero-configuration breadth**: the setup wizard, config preview, and a generic

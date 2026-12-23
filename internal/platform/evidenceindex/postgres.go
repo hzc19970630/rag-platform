@@ -26,6 +26,25 @@ func New(db *gorm.DB) *Writer { return &Writer{db: db} }
 var _ ports.EvidenceIndexWriter = (*Writer)(nil)
 
 func (w *Writer) WriteEmbeddings(ctx context.Context, versionID, model string, records []ports.EmbeddingRecord) error {
+	if err := validateEmbeddingRecords(records); err != nil {
+		return err
+	}
+	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return writeChunkVectorsTx(tx, versionID, model, records, time.Now())
+	})
+}
+
+// WriteChunkEmbeddingsTx updates vectors for a single-chunk or partial rewrite
+// inside an existing database transaction so callers holding row locks never
+// contend across separate connections.
+func (w *Writer) WriteChunkEmbeddingsTx(tx *gorm.DB, model string, records []ports.EmbeddingRecord) error {
+	if err := validateEmbeddingRecords(records); err != nil {
+		return err
+	}
+	return writeChunkVectorsTx(tx, "", model, records, time.Now())
+}
+
+func validateEmbeddingRecords(records []ports.EmbeddingRecord) error {
 	if len(records) == 0 {
 		return fmt.Errorf("embedding writer received no records")
 	}
@@ -34,75 +53,76 @@ func (w *Writer) WriteEmbeddings(ctx context.Context, versionID, model string, r
 			return fmt.Errorf("chunk %s has an empty embedding", record.ChunkID)
 		}
 	}
-	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		now := time.Now()
+	return nil
+}
+
+func writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.EmbeddingRecord, now time.Time) error {
+	if versionID != "" {
+		// Fence the write: a replacement may have cancelled the version
+		// after the worker read it. Locking the row keeps a concurrent
+		// supersede from committing until this transaction does.
+		query := tx
+		if tx.Dialector.Name() == "postgres" {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var status string
+		if err := query.Model(&models.DocumentVersion{}).Select("status").Where("id = ?", versionID).Scan(&status).Error; err != nil {
+			return err
+		}
+		if status == "" || status == ports.StatusCancelled {
+			return apperror.ErrVersionSuperseded
+		}
+	}
+	for _, record := range records {
+		query := "UPDATE chunks SET embedding = ?::halfvec, embedding_dimension = ?, embedding_model = ?, updated_at = ?"
+		args := []any{vecutil.Literal(record.Vector), len(record.Vector), model, now}
 		if versionID != "" {
-			// Fence the write: a replacement may have cancelled the version
-			// after the worker read it. Locking the row keeps a concurrent
-			// supersede from committing until this transaction does.
-			query := tx
-			if tx.Dialector.Name() == "postgres" {
-				query = query.Clauses(clause.Locking{Strength: "UPDATE"})
-			}
-			var status string
-			if err := query.Model(&models.DocumentVersion{}).Select("status").Where("id = ?", versionID).Scan(&status).Error; err != nil {
-				return err
-			}
-			if status == "" || status == ports.StatusCancelled {
-				return apperror.ErrVersionSuperseded
-			}
+			query += ", status = ?"
+			args = append(args, ports.StatusEmbedded)
 		}
-		for _, record := range records {
-			query := "UPDATE chunks SET embedding = ?::halfvec, embedding_dimension = ?, embedding_model = ?, updated_at = ?"
-			args := []any{vecutil.Literal(record.Vector), len(record.Vector), model, now}
-			if versionID != "" {
-				query += ", status = ?"
-				args = append(args, ports.StatusEmbedded)
-			}
-			query += " WHERE id = ?"
-			args = append(args, record.ChunkID)
-			if versionID != "" {
-				query += " AND document_version_id = ?"
-				args = append(args, versionID)
-			}
-			result := tx.Exec(query, args...)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected == 0 {
-				return fmt.Errorf("chunk %s is not part of version %s", record.ChunkID, versionID)
-			}
-			// Dual-write the variant row during the transition. Search reads the
-			// variant table; the legacy column keeps a rolling deployment and
-			// the migration rollback path readable.
-			if err := tx.Exec(
-				`INSERT INTO chunk_embeddings (chunk_id, tenant_id, knowledge_base_id, model, dimension, embedding, created_at, updated_at)
-				 SELECT id, tenant_id, knowledge_base_id, ?, ?, ?::halfvec, ?, ? FROM chunks WHERE id = ?
-				 ON CONFLICT (chunk_id, model) DO UPDATE SET
-				   tenant_id = EXCLUDED.tenant_id,
-				   knowledge_base_id = EXCLUDED.knowledge_base_id,
-				   dimension = EXCLUDED.dimension,
-				   embedding = EXCLUDED.embedding,
-				   updated_at = EXCLUDED.updated_at`,
-				model, len(record.Vector), vecutil.Literal(record.Vector), now, now, record.ChunkID,
-			).Error; err != nil {
-				return fmt.Errorf("store embedding variant for chunk %s: %w", record.ChunkID, err)
-			}
+		query += " WHERE id = ?"
+		args = append(args, record.ChunkID)
+		if versionID != "" {
+			query += " AND document_version_id = ?"
+			args = append(args, versionID)
 		}
-		if versionID == "" {
-			return nil
-		}
-		result := tx.Model(&models.DocumentVersion{}).Where("id = ? AND status <> ?", versionID, ports.StatusCancelled).Updates(map[string]any{
-			"status": ports.StatusEmbedded, "error_code": "", "error_message": "", "updated_at": now,
-		})
+		result := tx.Exec(query, args...)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected == 0 {
-			return apperror.ErrVersionSuperseded
+			return fmt.Errorf("chunk %s is not part of version %s", record.ChunkID, versionID)
 		}
+		// Dual-write the variant row during the transition. Search reads the
+		// variant table; the legacy column keeps a rolling deployment and
+		// the migration rollback path readable.
+		if err := tx.Exec(
+			`INSERT INTO chunk_embeddings (chunk_id, tenant_id, knowledge_base_id, model, dimension, embedding, created_at, updated_at)
+			 SELECT id, tenant_id, knowledge_base_id, ?, ?, ?::halfvec, ?, ? FROM chunks WHERE id = ?
+			 ON CONFLICT (chunk_id, model) DO UPDATE SET
+			   tenant_id = EXCLUDED.tenant_id,
+			   knowledge_base_id = EXCLUDED.knowledge_base_id,
+			   dimension = EXCLUDED.dimension,
+			   embedding = EXCLUDED.embedding,
+			   updated_at = EXCLUDED.updated_at`,
+			model, len(record.Vector), vecutil.Literal(record.Vector), now, now, record.ChunkID,
+		).Error; err != nil {
+			return fmt.Errorf("store embedding variant for chunk %s: %w", record.ChunkID, err)
+		}
+	}
+	if versionID == "" {
 		return nil
+	}
+	result := tx.Model(&models.DocumentVersion{}).Where("id = ? AND status <> ?", versionID, ports.StatusCancelled).Updates(map[string]any{
+		"status": ports.StatusEmbedded, "error_code": "", "error_message": "", "updated_at": now,
 	})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return apperror.ErrVersionSuperseded
+	}
+	return nil
 }
 
 func (w *Writer) IndexVersion(ctx context.Context, versionID string) error {

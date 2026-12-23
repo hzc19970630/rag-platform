@@ -51,6 +51,7 @@ func Citation(view conversation.CitationView) httpapi.Citation {
 	return httpapi.Citation{
 		Index:             view.Index,
 		ChunkID:           view.ChunkID,
+		ChunkRevision:     view.ChunkRevision,
 		DocumentID:        view.DocumentID,
 		DocumentVersionID: view.DocumentVersionID,
 		KnowledgeBaseID:   view.KnowledgeBaseID,

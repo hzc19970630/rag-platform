@@ -10,6 +10,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type chunkRow struct {
@@ -71,6 +72,33 @@ func insertChunks(tx *gorm.DB, version models.DocumentVersion, rows []chunkRow, 
 		if err := tx.Exec(query, args...).Error; err != nil {
 			return fmt.Errorf("insert chunk batch: %w", err)
 		}
+	}
+	if !tx.Migrator().HasTable(&models.ChunkRevision{}) {
+		return nil
+	}
+	revisions := make([]models.ChunkRevision, 0, len(rows))
+	for _, item := range rows {
+		if item.ParentID == "" {
+			continue
+		}
+		revisions = append(revisions, models.ChunkRevision{
+			ID:              item.ID + ":r1",
+			TenantID:        version.TenantID,
+			KnowledgeBaseID: version.KnowledgeBaseID,
+			ChunkID:         item.ID,
+			Revision:        1,
+			Content:         item.Content,
+			ContentHash:     item.ContentHash,
+			Editor:          "system",
+			Reason:          "initial",
+			CreatedAt:       now,
+		})
+	}
+	if len(revisions) == 0 {
+		return nil
+	}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&revisions, chunkInsertBatchSize).Error; err != nil {
+		return fmt.Errorf("insert chunk revision batch: %w", err)
 	}
 	return nil
 }

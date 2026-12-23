@@ -5,6 +5,7 @@ import type {
   AuditEvent,
   AuthConfig,
   ChunkPage,
+  ChunkRevisionPage,
   ChunkView,
   Connector,
   ConnectorRun,
@@ -57,7 +58,10 @@ export const queryKeys = {
   documentVersions: (id: string) => ["documents", id, "versions"] as const,
   documentContent: (id: string) => ["documents", id, "content"] as const,
   chunks: (id: string) => ["documents", id, "chunks"] as const,
-  chunk: (id: string) => ["chunks", id] as const,
+  chunk: (id: string, revision?: number) => (revision && revision > 0
+    ? ["chunks", id, "rev", revision] as const
+    : ["chunks", id] as const),
+  chunkRevisions: (id: string) => ["chunks", id, "revisions"] as const,
   conversations: ["conversations"] as const,
   messages: (id: string) => ["conversations", id, "messages"] as const,
   apiKeys: ["api-keys"] as const,
@@ -256,11 +260,20 @@ export function useChunks(documentId: string | undefined, enabled: boolean) {
   });
 }
 
-export function useChunk(chunkId: string | undefined) {
+export function useChunk(chunkId: string | undefined, revision?: number) {
+  const rev = revision && revision > 0 ? revision : undefined;
   return useQuery({
-    queryKey: queryKeys.chunk(chunkId ?? ""),
-    queryFn: () => api<ChunkView>(`/chunks/${chunkId}`),
+    queryKey: queryKeys.chunk(chunkId ?? "", rev),
+    queryFn: () => api<ChunkView>(`/chunks/${chunkId}${rev ? `?revision=${rev}` : ""}`),
     enabled: Boolean(chunkId),
+  });
+}
+
+export function useChunkRevisions(chunkId: string | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.chunkRevisions(chunkId ?? ""),
+    queryFn: () => api<ChunkRevisionPage>(`/chunks/${chunkId}/revisions`),
+    enabled: Boolean(chunkId) && enabled,
   });
 }
 

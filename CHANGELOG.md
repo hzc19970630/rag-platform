@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 分块编辑与不可变修订（B24）：
+  - 迁移 `0048_b24_chunk_revisions`：新增 `chunk_revisions` 不可变修订表（并补齐 RLS、`tenant_isolation`/`rls_shadow_write` 触发器，租户表目录同步为 52 张租户表 + 4 张子表）、`chunks.current_revision`（默认 1 并回填 `r1`）与 `message_citations.chunk_revision`。
+  - 修订领域能力（`ingestion`）：新增 `EditChunk`、`ListChunkRevisions`、`ChunkDetailRevision` 与 API 侧回滚 `ActivateChunkRevision`；限定会话主体 + KB `write` 权限且当前 `EVIDENCE_READY` 版本子块（拒绝 `api_key`、父块、表行块、软删/非就绪/流水线中/向量迁移中与 `expectedRevision` 409 冲突）。非 `keyword` 分块仅在事务外重嵌入被编辑子块并同事务更新向量与 `evidence_packages.package_json`/摘要、追加 `projection_changes(update)`、`MarkDocumentStale`（Wiki 页置 `STALE`、删文档 `knowledge_index_records`、图快照标脏且不取消运行）并记 `chunk_edited` 审计；不新增环境变量，`PARSER_VERSION` 保持不变。
+  - 检索与历史引用：BM25/向量召回、`httpapi.Chunk`/`Citation` 与 `message_citations.chunk_revision` 记录并回查生成回答当时的修订，确保历史引用始终展示原貌。
+  - HTTP 与前端：`POST/GET /api/v1/chunks/{chunkID}/revisions`、`GET /api/v1/chunks/{chunkID}?revision=N`、`POST /api/v1/chunks/{chunkID}/revisions/{revision}/activate`；同步 OpenAPI 与 `web`/`sdk/typescript` 类型生成；`DocumentPage` 增加单块编辑弹窗、只读修订抽屉与 `?revision=N` 历史引用版本差异横幅（UI 不含回滚按钮）。新增 `scripts/b24_acceptance.sh` 与 `make b24-acceptance`。
 - 架构收敛与多平面增强（2026-12-23）：
   - 统一 RLS 租户表目录（[tables.go](internal/platform/tenantdb/tables.go) 51 张租户表 + 4 张子表，配合 `scripts/rls_tables.py` 与 `archtest.TestRLSMigrationsMatchTenantCatalog` 在 CI 校验迁移无漂移）。
   - 分布式限流后端：`internal/platform/ratelimit/redis.go` 新增基于 Lua 固定窗口的跨副本限流器（`RATE_LIMIT_BACKEND=memory|redis`），Valkey/Redis 异常时自动降级本地有界 `MemoryLimiter`。

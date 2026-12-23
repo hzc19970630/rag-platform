@@ -287,6 +287,13 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 	}
 	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		if len(versionIDs) > 0 {
+			if tx.Migrator().HasTable(&models.ChunkRevision{}) {
+				if err := tenantdb.MustScoped(tx, tenantID).Where("chunk_id IN (?)",
+					tenantdb.MustScoped(tx, tenantID).Table("chunks").Select("id").Where("document_version_id IN ?", versionIDs),
+				).Delete(&models.ChunkRevision{}).Error; err != nil {
+					return err
+				}
+			}
 			if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.Chunk{}).Error; err != nil {
 				return err
 			}

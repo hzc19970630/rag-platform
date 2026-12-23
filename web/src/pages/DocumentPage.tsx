@@ -1,19 +1,20 @@
-import { ArrowLeftOutlined, FileSearchOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
-import { Alert, App, Button, Card, Collapse, Flex, List, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
+import { ArrowLeftOutlined, EditOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
+import { Alert, App, Button, Card, Collapse, Drawer, Flex, Input, List, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { startTransition, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, openDocumentPreview } from "../api/client";
+import { ApiError, api, jsonInit, openDocumentPreview } from "../api/client";
 import {
   queryKeys,
   useChunk,
+  useChunkRevisions,
   useChunks,
   useDocumentContent,
   useDocumentStatus,
   useDocumentVersions,
 } from "../api/hooks";
-import type { DocumentVersionView } from "../api/types";
+import type { ChunkView, DocumentVersionView } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { IndexCoverageCard } from "../features/documents/IndexCoverageCard";
 import { LoadingBlock, QueryFallback } from "../components/QueryFallback";
@@ -28,6 +29,8 @@ export function DocumentPage() {
   const [searchParams] = useSearchParams();
   const from = searchParams.get("from") ?? "";
   const chunkId = searchParams.get("chunk") ?? "";
+  const rawRevision = Number(searchParams.get("revision") ?? "");
+  const revisionParam = Number.isInteger(rawRevision) && rawRevision > 0 ? rawRevision : undefined;
   const { t } = useTranslation();
   const { message } = App.useApp();
   const navigate = useNavigate();
@@ -45,7 +48,69 @@ export function DocumentPage() {
   }, [documentId]);
   const content = useDocumentContent(documentId, contentReady && contentOpen);
   const chunks = useChunks(documentId, contentReady);
-  const focused = useChunk(chunkId || undefined);
+  const focused = useChunk(chunkId || undefined, revisionParam);
+  const [editingChunk, setEditingChunk] = useState<ChunkView | null>(null);
+  const [editContent, setEditContent] = useState("");
+  const [editReason, setEditReason] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [historyChunk, setHistoryChunk] = useState<ChunkView | null>(null);
+  const chunkRevisions = useChunkRevisions(historyChunk?.chunkId, Boolean(historyChunk));
+
+  useEffect(() => {
+    setEditingChunk(null);
+    setEditContent("");
+    setEditReason("");
+    setHistoryChunk(null);
+  }, [documentId]);
+
+  function openEditModal(chunk: ChunkView) {
+    setEditingChunk(chunk);
+    setEditContent(chunk.content);
+    setEditReason("");
+  }
+
+  function closeEditModal() {
+    if (savingEdit) return;
+    setEditingChunk(null);
+    setEditContent("");
+    setEditReason("");
+  }
+
+  async function saveChunkEdit() {
+    if (!editingChunk || savingEdit) return;
+    const trimmed = editContent.trim();
+    if (!trimmed || editContent === editingChunk.content) return;
+    setSavingEdit(true);
+    try {
+      const updated = await api<ChunkView>(
+        `/chunks/${editingChunk.chunkId}/revisions`,
+        jsonInit({
+          content: editContent,
+          reason: editReason.trim() || undefined,
+          expectedRevision: editingChunk.currentRevision || 1,
+        }),
+      );
+      message.success(t("document.revisionSaved", { revision: updated.currentRevision || updated.chunkRevision || 1 }));
+      setEditingChunk(null);
+      setEditContent("");
+      setEditReason("");
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
+        queryClient.invalidateQueries({ queryKey: ["chunks", editingChunk.chunkId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.documentStatus(documentId) }),
+      ]);
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409) {
+        void Promise.all([
+          queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
+          queryClient.invalidateQueries({ queryKey: ["chunks", editingChunk.chunkId] }),
+        ]);
+      }
+      message.error(cause instanceof Error ? cause.message : t("document.revisionSaveFailed"));
+    } finally {
+      setSavingEdit(false);
+    }
+  }
   const [restoring, setRestoring] = useState("");
   const [reparsing, setReparsing] = useState(false);
 
@@ -186,7 +251,22 @@ export function DocumentPage() {
       </Card>
 
       {focused.data && (
-        <Card className="detail-card highlight" title={t("document.citation")}>
+        <Card
+          className="detail-card highlight"
+          title={t("document.citation")}
+          extra={<Tag>{t("document.revisionTag", { revision: focused.data.chunkRevision || focused.data.currentRevision || 1 })}</Tag>}
+        >
+          {focused.data.chunkRevision > 0 && focused.data.currentRevision > 0 && focused.data.chunkRevision !== focused.data.currentRevision && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              title={t("document.historicalRevisionHint", {
+                shown: focused.data.chunkRevision,
+                current: focused.data.currentRevision,
+              })}
+            />
+          )}
           <Typography.Text type="secondary">
             {focused.data.headingPath || t("document.noHeading")} · {t("document.position", { page: focused.data.pageNumber })} · {focused.data.sourcePath || t("document.noSource")}
           </Typography.Text>
@@ -292,13 +372,28 @@ export function DocumentPage() {
               className="chunk-list"
               dataSource={chunkItems}
               renderItem={(chunk) => (
-                <List.Item className={chunk.chunkId === chunkId ? "chunk focused" : "chunk"}>
-                  <div className="chunk-body">
-                    <Space size={8} wrap>
-                      <Typography.Text type="secondary">
-                        #{chunk.ordinal} · {t("document.position", { page: chunk.pageNumber })} · {chunk.headingPath || t("document.noHeading")}
-                      </Typography.Text>
-                    </Space>
+                <List.Item key={chunk.chunkId} className={chunk.chunkId === chunkId ? "chunk focused" : "chunk"}>
+                  <div className="chunk-body" style={{ width: "100%" }}>
+                    <Flex justify="space-between" align="center" gap={8} wrap="wrap">
+                      <Space size={8} wrap>
+                        <Typography.Text type="secondary">
+                          #{chunk.ordinal} · {t("document.position", { page: chunk.pageNumber })} · {chunk.headingPath || t("document.noHeading")}
+                        </Typography.Text>
+                        <Tag>{t("document.revisionTag", { revision: chunk.currentRevision || chunk.chunkRevision || 1 })}</Tag>
+                      </Space>
+                      <Space size={4}>
+                        {chunk.parentId !== "" && (
+                          <Button size="small" icon={<HistoryOutlined />} onClick={() => setHistoryChunk(chunk)}>
+                            {t("document.revisionHistory")}
+                          </Button>
+                        )}
+                        {canWrite && chunk.editable && (
+                          <Button size="small" icon={<EditOutlined />} onClick={() => openEditModal(chunk)}>
+                            {t("document.editChunk")}
+                          </Button>
+                        )}
+                      </Space>
+                    </Flex>
                     <Typography.Paragraph className="chunk-text">{chunk.content}</Typography.Paragraph>
                   </div>
                 </List.Item>
@@ -310,6 +405,78 @@ export function DocumentPage() {
               </Flex>
             )}
           </Card>
+          <Modal
+            open={Boolean(editingChunk)}
+            title={editingChunk ? t("document.editChunkTitle", { ordinal: editingChunk.ordinal }) : undefined}
+            cancelText={t("common.cancel")}
+            onCancel={closeEditModal}
+            onOk={() => void saveChunkEdit()}
+            okText={t("document.saveRevision")}
+            confirmLoading={savingEdit}
+            okButtonProps={{
+              disabled: !editingChunk || !editContent.trim() || editContent === editingChunk.content,
+            }}
+          >
+            <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+              <div>
+                <Typography.Text strong>{t("document.chunkContent")}</Typography.Text>
+                <Input.TextArea
+                  aria-label={t("document.chunkContent")}
+                  rows={6}
+                  value={editContent}
+                  onChange={(event) => setEditContent(event.target.value)}
+                />
+              </div>
+              <div>
+                <Typography.Text strong>{t("document.editReason")}</Typography.Text>
+                <Input
+                  aria-label={t("document.editReason")}
+                  placeholder={t("document.editReasonPlaceholder")}
+                  value={editReason}
+                  onChange={(event) => setEditReason(event.target.value)}
+                />
+              </div>
+            </Space>
+          </Modal>
+          <Drawer
+            open={Boolean(historyChunk)}
+            placement="right"
+            size={520}
+            title={historyChunk ? `${t("document.revisionHistory")} · #${historyChunk.ordinal}` : t("document.revisionHistory")}
+            onClose={() => setHistoryChunk(null)}
+          >
+            {chunkRevisions.isLoading && <LoadingBlock />}
+            {chunkRevisions.error && <QueryFallback error={chunkRevisions.error} retry={() => void chunkRevisions.refetch()} />}
+            {!chunkRevisions.isLoading && !chunkRevisions.error && (chunkRevisions.data?.items?.length ?? 0) === 0 && (
+              <Alert type="info" showIcon title={t("document.noRevisions")} />
+            )}
+            <List
+              dataSource={chunkRevisions.data?.items ?? []}
+              renderItem={(item) => (
+                <List.Item key={item.id}>
+                  <Space orientation="vertical" size={4} style={{ width: "100%" }}>
+                    <Space size={8} wrap>
+                      <Tag color={item.current ? "blue" : undefined}>
+                        {item.current
+                          ? t("document.currentRevisionTag", { revision: item.revision })
+                          : t("document.revisionTag", { revision: item.revision })}
+                      </Tag>
+                      {item.editor && (
+                        <Typography.Text type="secondary">
+                          {t("document.editorLabel")}: {item.editor}
+                        </Typography.Text>
+                      )}
+                      <Typography.Text type="secondary">{formatTime(item.createdAt)}</Typography.Text>
+                    </Space>
+                    {item.reason && <Typography.Text type="secondary">{item.reason}</Typography.Text>}
+                    <Typography.Paragraph className="chunk-text" style={{ marginBottom: 0 }}>
+                      {item.content}
+                    </Typography.Paragraph>
+                  </Space>
+                </List.Item>
+              )}
+            />
+          </Drawer>
         </>
       )}
       {!data.contentReady && data.version.status !== "FAILED" && (

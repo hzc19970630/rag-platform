@@ -98,6 +98,9 @@ type ChunkView struct {
 	StartOffset       int    `json:"startOffset"`
 	EndOffset         int    `json:"endOffset"`
 	Status            string `json:"status"`
+	CurrentRevision   int    `json:"currentRevision"`
+	ChunkRevision     int    `json:"chunkRevision"`
+	Editable          bool   `json:"editable"`
 }
 
 // DocumentVersionSummary is the version projection DocumentPageV1 exposes. Unlike
@@ -409,42 +412,7 @@ func decodeDocumentCursor(raw string) (documentCursor, error) {
 // enough: the owning document, version and knowledge base are reloaded and the
 // knowledge base read permission is re-checked.
 func (s *Service) ChunkDetail(ctx context.Context, principal authz.Principal, chunkID string) (ChunkView, error) {
-	if strings.TrimSpace(chunkID) == "" {
-		return ChunkView{}, apperror.ErrNotFound
-	}
-	var chunk models.Chunk
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", principal.TenantID, chunkID).First(&chunk).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ChunkView{}, apperror.ErrNotFound
-		}
-		return ChunkView{}, fmt.Errorf("load chunk: %w", err)
-	}
-	var version models.DocumentVersion
-	if err := s.db.WithContext(ctx).First(&version, "id = ?", chunk.DocumentVersionID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ChunkView{}, apperror.ErrNotFound
-		}
-		return ChunkView{}, fmt.Errorf("load chunk version: %w", err)
-	}
-	var document models.Document
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id = ? AND deleted_at IS NULL", principal.TenantID, version.DocumentID).First(&document).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ChunkView{}, apperror.ErrNotFound
-		}
-		return ChunkView{}, fmt.Errorf("load chunk document: %w", err)
-	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "read"); err != nil {
-		return ChunkView{}, err
-	}
-	// A chunk from a superseded, deleted or cancelled version must not be
-	// reachable, even with a valid id.
-	if document.LatestVersionID != version.ID || version.Status != StatusEvidenceReady {
-		return ChunkView{}, apperror.ErrNotReady
-	}
-	if chunk.Status != StatusParent && chunk.Status != StatusEvidenceReady {
-		return ChunkView{}, apperror.ErrNotReady
-	}
-	return chunkView(chunk, document.ID), nil
+	return s.ChunkDetailRevision(ctx, principal, chunkID, 0)
 }
 
 // SourceDocument streams the original file through the API. The caller must be
@@ -525,11 +493,13 @@ func (s *Service) authorizedCurrentVersion(ctx context.Context, principal authz.
 }
 
 func chunkView(chunk models.Chunk, documentID string) ChunkView {
+	rev := effectiveChunkRevision(chunk.CurrentRevision)
 	return ChunkView{
 		ChunkID: chunk.ID, DocumentID: documentID, DocumentVersionID: chunk.DocumentVersionID,
 		KnowledgeBaseID: chunk.KnowledgeBaseID, ParentID: chunk.ParentID, Ordinal: chunk.Ordinal,
 		Content: chunk.Content, ContentHash: chunk.ContentHash, HeadingPath: chunk.HeadingPath,
 		PageNumber: chunk.PageNumber, SourcePath: chunk.SourcePath, StartOffset: chunk.StartOffset,
 		EndOffset: chunk.EndOffset, Status: chunk.Status,
+		CurrentRevision: rev, ChunkRevision: rev, Editable: chunkEditable(chunk),
 	}
 }

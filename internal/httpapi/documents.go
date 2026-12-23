@@ -4,6 +4,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -224,7 +225,54 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 	})
 
 	protected.GET("/chunks/:chunkID", func(c *gin.Context) {
-		chunk, err := deps.Ingestion.ChunkDetail(c.Request.Context(), accessContext(c).Principal, c.Param("chunkID"))
+		revision := 0
+		if rawRevision := strings.TrimSpace(c.Query("revision")); rawRevision != "" {
+			parsed, err := strconv.Atoi(rawRevision)
+			if err != nil || parsed <= 0 {
+				writeError(c, apperror.Invalidf("revision must be a positive integer"))
+				return
+			}
+			revision = parsed
+		}
+		chunk, err := deps.Ingestion.ChunkDetailRevision(c.Request.Context(), accessContext(c).Principal, c.Param("chunkID"), revision)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.Chunk(chunk))
+	})
+	protected.GET("/chunks/:chunkID/revisions", func(c *gin.Context) {
+		page, err := deps.Ingestion.ListChunkRevisions(c.Request.Context(), accessContext(c).Principal, c.Param("chunkID"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.ChunkRevisionPage(page))
+	})
+	protected.POST("/chunks/:chunkID/revisions", func(c *gin.Context) {
+		var input httpapi.ChunkEditRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		chunk, err := deps.Ingestion.EditChunk(c.Request.Context(), accessContext(c).Principal, c.Param("chunkID"), ingestion.EditChunkInput{
+			Content:          input.Content,
+			Reason:           input.Reason,
+			ExpectedRevision: input.ExpectedRevision,
+		})
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.Chunk(chunk))
+	})
+	protected.POST("/chunks/:chunkID/revisions/:revision/activate", func(c *gin.Context) {
+		revision, err := strconv.Atoi(strings.TrimSpace(c.Param("revision")))
+		if err != nil || revision <= 0 {
+			writeError(c, apperror.Invalidf("revision must be a positive integer"))
+			return
+		}
+		chunk, err := deps.Ingestion.ActivateChunkRevision(c.Request.Context(), accessContext(c).Principal, c.Param("chunkID"), revision)
 		if err != nil {
 			writeError(c, err)
 			return

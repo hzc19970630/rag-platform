@@ -209,6 +209,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/chunks/{chunkID}/revisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/chunks/{chunkID}/revisions */
+        get: operations["get_chunks_chunkID_revisions"];
+        put?: never;
+        /** POST /api/v1/chunks/{chunkID}/revisions */
+        post: operations["post_chunks_chunkID_revisions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/chunks/{chunkID}/revisions/{revision}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/chunks/{chunkID}/revisions/{revision}/activate */
+        post: operations["post_chunks_chunkID_revisions_revision_activate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/config/preview": {
         parameters: {
             query?: never;
@@ -2087,10 +2122,13 @@ export interface components {
         };
         Chunk: {
             chunkId?: string;
+            chunkRevision?: number;
             content?: string;
             contentHash?: string;
+            currentRevision?: number;
             documentId?: string;
             documentVersionId?: string;
+            editable?: boolean;
             endOffset?: number;
             headingPath?: string;
             knowledgeBaseId?: string;
@@ -2101,6 +2139,11 @@ export interface components {
             startOffset?: number;
             status?: string;
         };
+        ChunkEditRequest: {
+            content: string;
+            expectedRevision?: number;
+            reason?: string;
+        };
         ChunkPage: {
             documentId?: string;
             hasMore?: boolean;
@@ -2110,8 +2153,27 @@ export interface components {
             status?: string;
             versionId?: string;
         };
+        ChunkRevision: {
+            chunkId?: string;
+            content?: string;
+            contentHash?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            current?: boolean;
+            editor?: string;
+            id?: string;
+            reason?: string;
+            revision?: number;
+        };
+        ChunkRevisionPage: {
+            chunkId?: string;
+            currentRevision?: number;
+            items?: components["schemas"]["ChunkRevision"][];
+            schemaVersion?: string;
+        };
         Citation: {
             chunkId?: string;
+            chunkRevision?: number;
             documentId?: string;
             documentVersionId?: string;
             headingPath?: string;
@@ -2604,6 +2666,7 @@ export interface components {
         EvidenceCandidate: {
             channels?: string[];
             chunkId?: string;
+            chunkRevision?: number;
             content?: string;
             contentHash?: string;
             documentId?: string;
@@ -4193,6 +4256,89 @@ export interface operations {
             header?: never;
             path: {
                 chunkID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Chunk"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_chunks_chunkID_revisions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                chunkID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChunkRevisionPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_chunks_chunkID_revisions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                chunkID: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChunkEditRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Chunk"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_chunks_chunkID_revisions_revision_activate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                chunkID: string;
+                revision: string;
             };
             cookie?: never;
         };

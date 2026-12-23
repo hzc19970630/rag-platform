@@ -8,6 +8,7 @@ import {
   useAuditEvents,
   useAuthConfig,
   useChunk,
+  useChunkRevisions,
   useChunks,
   useConfigHealth,
   useConfiguration,
@@ -112,7 +113,8 @@ describe("document queries", () => {
       if (url.includes("/documents/doc-1/versions")) return { items: [{ id: "ver-1" }] };
       if (url.includes("/documents/doc-1/content")) return { documentId: "doc-1", versionId: "ver-1", filename: "doc.md", status: "READY", title: "Doc", language: "en", blocks: [] };
       if (url.includes("/documents/doc-1/chunks")) return { items: [{ id: "chunk-1" }], hasMore: false };
-      if (url.includes("/chunks/chunk-1")) return { chunkId: "chunk-1", content: "chunk", contentHash: "h", documentId: "doc-1", documentVersionId: "ver-1", endOffset: 1, headingPath: "", knowledgeBaseId: "kb-1", ordinal: 0, pageNumber: 1, parentId: "p", sourcePath: "a.md", startOffset: 0, status: "EVIDENCE_READY" };
+      if (url.includes("/chunks/chunk-1/revisions")) return { schemaVersion: "ChunkRevisionPageV1", chunkId: "chunk-1", currentRevision: 2, items: [] };
+      if (url.includes("/chunks/chunk-1")) return { chunkId: "chunk-1", content: "chunk", contentHash: "h", documentId: "doc-1", documentVersionId: "ver-1", endOffset: 1, headingPath: "", knowledgeBaseId: "kb-1", ordinal: 0, pageNumber: 1, parentId: "p", sourcePath: "a.md", startOffset: 0, status: "EVIDENCE_READY", currentRevision: 1, chunkRevision: 1, editable: true };
       if (url.includes("/documents?limit=50")) return { items: [], hasMore: false };
       return {};
     });
@@ -240,5 +242,60 @@ describe("remaining tenant and ops queries", () => {
     const defaultCall = fetchMock.mock.calls.map(([input]) => String(input)).filter((url) => url.includes("/audit?")).at(-1) ?? "";
     expect(defaultCall).toContain("limit=20");
     expect(defaultCall).toContain("offset=0");
+  });
+
+  it("loads a specific chunk revision and chunk revision history", async () => {
+    const fetchMock = stubFetch((url) => {
+      if (url.endsWith("/chunks/chunk-1/revisions")) {
+        return {
+          chunkId: "chunk-1",
+          currentRevision: 2,
+          items: [{
+            id: "rev-2",
+            chunkId: "chunk-1",
+            revision: 2,
+            content: "rev 2",
+            contentHash: "h2",
+            editor: "u1",
+            reason: "typo",
+            current: true,
+            createdAt: "2026-12-23T00:00:00Z",
+          }],
+        };
+      }
+      if (url.includes("/chunks/chunk-1")) {
+        return {
+          chunkId: "chunk-1",
+          content: "rev 1",
+          contentHash: "h1",
+          documentId: "doc-1",
+          documentVersionId: "ver-1",
+          endOffset: 5,
+          headingPath: "",
+          knowledgeBaseId: "kb-1",
+          ordinal: 0,
+          pageNumber: 1,
+          parentId: "p",
+          sourcePath: "a.md",
+          startOffset: 0,
+          status: "EVIDENCE_READY",
+          currentRevision: 2,
+          chunkRevision: 1,
+          editable: true,
+        };
+      }
+      return {};
+    });
+
+    const disabled = renderHook(() => useChunkRevisions("chunk-1", false), { wrapper });
+    const focused = renderHook(() => useChunk("chunk-1", 1), { wrapper });
+    const history = renderHook(() => useChunkRevisions("chunk-1", true), { wrapper });
+
+    await waitFor(() => expect(focused.result.current.data?.chunkRevision).toBe(1));
+    await waitFor(() => expect(history.result.current.data?.items).toHaveLength(1));
+    expect(disabled.result.current.fetchStatus).toBe("idle");
+    const calls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(calls.some((url) => url.endsWith("/chunks/chunk-1?revision=1"))).toBe(true);
+    expect(calls.filter((url) => url.endsWith("/chunks/chunk-1/revisions"))).toHaveLength(1);
   });
 });

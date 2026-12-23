@@ -15,6 +15,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/contracts/formats"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
@@ -36,6 +37,8 @@ type Service struct {
 	retention     time.Duration
 	quota         Quota
 	quotas        QuotaResolver
+	embedder      Embedder
+	embeddings    EmbeddingResolver
 	index         EvidenceIndexWriter
 	formats       formats.Registry
 	uploads       UploadSupport
@@ -54,6 +57,7 @@ type Service struct {
 // the port narrow so it never imports the projection domain.
 type ProjectionInvalidator interface {
 	InvalidateDocument(ctx context.Context, tenantID, knowledgeBaseID, documentID, documentVersionID, reason string) error
+	MarkDocumentStale(ctx context.Context, tenantID, knowledgeBaseID, documentID, documentVersionID, reason string) error
 }
 
 // QuotaResolver reads the tenant's current limits. The service keeps the
@@ -112,6 +116,22 @@ func (s *Service) SetFormatRegistry(registry formats.Registry) {
 
 func (s *Service) SetIndexWriter(writer EvidenceIndexWriter) {
 	s.index = writer
+}
+
+// SetEmbedder wires the default deployment embedder used by chunk edits and
+// revision activation when a knowledge base has no dedicated resolver binding.
+func (s *Service) SetEmbedder(embedder Embedder) {
+	s.embedder = embedder
+}
+
+// SetEmbeddingResolver wires per-knowledge-base embedding space resolution for
+// incremental chunk re-embedding.
+func (s *Service) SetEmbeddingResolver(resolver EmbeddingResolver) {
+	s.embeddings = resolver
+}
+
+func (s *Service) embeddingFor(ctx context.Context, tenantID, knowledgeBaseID string) (embedding.Binding, Embedder, error) {
+	return resolveEmbeddingBinding(ctx, s.embeddings, s.embedder, tenantID, knowledgeBaseID)
 }
 
 // Quota is the tenant-level ceiling for durable content. Zero disables a limit.

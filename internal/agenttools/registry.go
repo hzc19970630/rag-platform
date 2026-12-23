@@ -48,6 +48,7 @@ type Result struct {
 type Evidence struct {
 	Text              string
 	ChunkID           string
+	ChunkRevision     int
 	DocumentID        string
 	DocumentVersionID string
 	KnowledgeBaseID   string

@@ -25,6 +25,7 @@ func NewChunkExpander(db *gorm.DB) *ChunkExpander {
 
 const chunkColumnList = `
        c.id AS chunk_id,
+       COALESCE(c.current_revision, 1) AS chunk_revision,
        dv.document_id AS document_id,
        c.document_version_id AS document_version_id,
        c.knowledge_base_id AS knowledge_base_id,
@@ -177,7 +178,7 @@ func (e *ChunkExpander) load(ctx context.Context, tenantID, query string, values
 		defer rows.Close()
 		for rows.Next() {
 			var hit ports.Hit
-			if err := rows.Scan(&hit.ChunkID, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath); err != nil {
+			if err := rows.Scan(&hit.ChunkID, &hit.ChunkRevision, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath); err != nil {
 				return fmt.Errorf("scan expansion chunk: %w", err)
 			}
 			hits = append(hits, hit)
@@ -194,6 +195,7 @@ func appendExpanded(result *[]ports.Candidate, seen map[string]bool, hit ports.H
 	seen[hit.ChunkID] = true
 	*result = append(*result, ports.Candidate{
 		ChunkID:           hit.ChunkID,
+		ChunkRevision:     hit.ChunkRevision,
 		DocumentID:        hit.DocumentID,
 		DocumentVersionID: hit.DocumentVersionID,
 		KnowledgeBaseID:   hit.KnowledgeBaseID,

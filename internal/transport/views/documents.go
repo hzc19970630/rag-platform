@@ -379,6 +379,36 @@ func Chunk(view ingestion.ChunkView) httpapi.Chunk {
 		StartOffset:       view.StartOffset,
 		EndOffset:         view.EndOffset,
 		Status:            view.Status,
+		CurrentRevision:   view.CurrentRevision,
+		ChunkRevision:     view.ChunkRevision,
+		Editable:          view.Editable,
+	}
+}
+
+func ChunkRevision(view ingestion.ChunkRevisionView) httpapi.ChunkRevision {
+	return httpapi.ChunkRevision{
+		ID:          view.ID,
+		ChunkID:     view.ChunkID,
+		Revision:    view.Revision,
+		Content:     view.Content,
+		ContentHash: view.ContentHash,
+		Editor:      view.Editor,
+		Reason:      view.Reason,
+		Current:     view.Current,
+		CreatedAt:   view.CreatedAt,
+	}
+}
+
+func ChunkRevisionPage(view ingestion.ChunkRevisionPage) httpapi.ChunkRevisionPage {
+	items := make([]httpapi.ChunkRevision, 0, len(view.Items))
+	for _, item := range view.Items {
+		items = append(items, ChunkRevision(item))
+	}
+	return httpapi.ChunkRevisionPage{
+		SchemaVersion:   view.SchemaVersion,
+		ChunkID:         view.ChunkID,
+		CurrentRevision: view.CurrentRevision,
+		Items:           items,
 	}
 }
 

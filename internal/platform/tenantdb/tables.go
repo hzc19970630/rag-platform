@@ -13,6 +13,7 @@ var tenantTables = []string{
 	"auth_sessions",
 	"authorization_revisions",
 	"chunk_embeddings",
+	"chunk_revisions",
 	"chunks",
 	"connector_items",
 	"connectors",

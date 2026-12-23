@@ -160,6 +160,7 @@ func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int)
 		if !exists {
 			candidate = &Candidate{
 				ChunkID:           hit.ChunkID,
+				ChunkRevision:     hit.ChunkRevision,
 				DocumentID:        hit.DocumentID,
 				DocumentVersionID: hit.DocumentVersionID,
 				KnowledgeBaseID:   hit.KnowledgeBaseID,

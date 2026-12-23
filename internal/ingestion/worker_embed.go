@@ -16,13 +16,17 @@ import (
 )
 
 func (w *PipelineWorker) embeddingFor(ctx context.Context, tenantID, knowledgeBaseID string) (embedding.Binding, Embedder, error) {
-	if w.embeddingResolver != nil {
-		return w.embeddingResolver.ResolveEmbedding(ctx, tenantID, knowledgeBaseID)
+	return resolveEmbeddingBinding(ctx, w.embeddingResolver, w.embedder, tenantID, knowledgeBaseID)
+}
+
+func resolveEmbeddingBinding(ctx context.Context, resolver EmbeddingResolver, fallback Embedder, tenantID, knowledgeBaseID string) (embedding.Binding, Embedder, error) {
+	if resolver != nil {
+		return resolver.ResolveEmbedding(ctx, tenantID, knowledgeBaseID)
 	}
-	if w.embedder == nil {
+	if fallback == nil {
 		return embedding.Binding{}, nil, fmt.Errorf("embedding adapter is not configured")
 	}
-	return embedding.Binding{Model: w.embedder.Name(), Dimension: w.embedder.Dimension()}, w.embedder, nil
+	return embedding.Binding{Model: fallback.Name(), Dimension: fallback.Dimension()}, fallback, nil
 }
 
 func (w *PipelineWorker) embed(ctx context.Context, task Task) error {

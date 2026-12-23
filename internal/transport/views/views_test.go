@@ -53,6 +53,7 @@ func TestResponseViewsPreserveWireShape(t *testing.T) {
 		{"document page", ingestion.DocumentPage{}, DocumentPage(ingestion.DocumentPage{})},
 		{"chunk", ingestion.ChunkView{}, Chunk(ingestion.ChunkView{})},
 		{"chunk page", ingestion.ChunkPage{}, ChunkPage(ingestion.ChunkPage{})},
+		{"chunk revision page", ingestion.ChunkRevisionPage{}, ChunkRevisionPage(ingestion.ChunkRevisionPage{})},
 		{"document preview", ingestion.DocumentPreview{}, DocumentPreview(ingestion.DocumentPreview{})},
 		{"document status", ingestion.DocumentStatusView{}, DocumentStatus(ingestion.DocumentStatusView{})},
 		{"document version view", ingestion.DocumentVersionView{}, DocumentVersionView(ingestion.DocumentVersionView{})},

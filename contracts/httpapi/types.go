@@ -943,6 +943,34 @@ type Chunk struct {
 	StartOffset       int    `json:"startOffset"`
 	EndOffset         int    `json:"endOffset"`
 	Status            string `json:"status"`
+	CurrentRevision   int    `json:"currentRevision"`
+	ChunkRevision     int    `json:"chunkRevision"`
+	Editable          bool   `json:"editable"`
+}
+
+type ChunkEditRequest struct {
+	Content          string `json:"content" binding:"required"`
+	Reason           string `json:"reason,omitempty"`
+	ExpectedRevision *int   `json:"expectedRevision,omitempty"`
+}
+
+type ChunkRevision struct {
+	ID          string    `json:"id"`
+	ChunkID     string    `json:"chunkId"`
+	Revision    int       `json:"revision"`
+	Content     string    `json:"content"`
+	ContentHash string    `json:"contentHash"`
+	Editor      string    `json:"editor"`
+	Reason      string    `json:"reason"`
+	Current     bool      `json:"current"`
+	CreatedAt   time.Time `json:"createdAt"`
+}
+
+type ChunkRevisionPage struct {
+	SchemaVersion   string          `json:"schemaVersion"`
+	ChunkID         string          `json:"chunkId"`
+	CurrentRevision int             `json:"currentRevision"`
+	Items           []ChunkRevision `json:"items"`
 }
 
 type ChunkPage struct {
@@ -1109,6 +1137,7 @@ type QueryPlan struct {
 
 type EvidenceCandidate struct {
 	ChunkID           string   `json:"chunkId"`
+	ChunkRevision     int      `json:"chunkRevision,omitempty"`
 	DocumentID        string   `json:"documentId"`
 	DocumentVersionID string   `json:"documentVersionId"`
 	KnowledgeBaseID   string   `json:"knowledgeBaseId"`
@@ -1195,6 +1224,7 @@ type Message struct {
 type Citation struct {
 	Index             int     `json:"index"`
 	ChunkID           string  `json:"chunkId"`
+	ChunkRevision     int     `json:"chunkRevision,omitempty"`
 	DocumentID        string  `json:"documentId"`
 	DocumentVersionID string  `json:"documentVersionId"`
 	KnowledgeBaseID   string  `json:"knowledgeBaseId"`

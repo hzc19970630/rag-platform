@@ -58,7 +58,7 @@ func searchKnowledgeTool(retriever *retrieval.Service) func(context.Context, age
 				break
 			}
 			evidence = append(evidence, agenttools.Evidence{
-				Text: candidate.Content, ChunkID: candidate.ChunkID,
+				Text: candidate.Content, ChunkID: candidate.ChunkID, ChunkRevision: candidate.ChunkRevision,
 				DocumentID: candidate.DocumentID, DocumentVersionID: candidate.DocumentVersionID,
 				KnowledgeBaseID: candidate.KnowledgeBaseID, HeadingPath: candidate.HeadingPath,
 				PageNumber: candidate.PageNumber, SourcePath: candidate.SourcePath,

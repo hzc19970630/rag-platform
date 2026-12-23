@@ -259,6 +259,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		ChatRequestsPerDay: int64(cfg.Limits.TenantChatRequestsPerDay),
 	})
 	ingestionService := ingestion.NewService(database, authorization, objects, publisher, cfg.MaxFileBytes, cfg.Limits.DocumentRetentionDays, ingestion.Quota{MaxDocuments: int64(cfg.Limits.TenantMaxDocuments), MaxStorageBytes: cfg.Limits.TenantMaxStorageBytes})
+	ingestionService.SetEmbedder(embedder)
 	ingestionService.SetIndexWriter(indexWriter)
 	ingestionService.SetIndexingBudget(cfg.Embedding.TPMBudget, cfg.Embedding.CharsPerToken)
 	ingestionService.SetMetrics(recorder)
@@ -331,6 +332,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		return nil, err
 	}
 	embeddingResolver := newEmbeddingRouter(embedder, modelCatalog, cfg)
+	ingestionService.SetEmbeddingResolver(embeddingResolver)
 	indexManager := vector.NewManager(database)
 	embeddingMigrations, err := embeddingmigration.NewService(embeddingmigration.Options{
 		DB: database, Authz: authorization, Models: modelCatalog, EmbedderFactory: embeddingResolver,

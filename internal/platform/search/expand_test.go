@@ -48,7 +48,7 @@ func TestChunkExpanderSQLiteIntegration(t *testing.T) {
 	ddl := []string{
 		`CREATE TABLE documents (id TEXT PRIMARY KEY, latest_version_id TEXT, deleted_at TEXT)`,
 		`CREATE TABLE document_versions (id TEXT PRIMARY KEY, document_id TEXT)`,
-		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT, knowledge_base_id TEXT, document_version_id TEXT, parent_id TEXT, ordinal INTEGER, content TEXT, content_hash TEXT, heading_path TEXT, page_number INTEGER, source_path TEXT, status TEXT)`,
+		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT, knowledge_base_id TEXT, document_version_id TEXT, parent_id TEXT, ordinal INTEGER, content TEXT, content_hash TEXT, heading_path TEXT, page_number INTEGER, source_path TEXT, status TEXT, current_revision INTEGER NOT NULL DEFAULT 1)`,
 	}
 	for _, stmt := range ddl {
 		if err := db.Exec(stmt).Error; err != nil {
@@ -67,7 +67,7 @@ func TestChunkExpanderSQLiteIntegration(t *testing.T) {
 	seeds := []string{
 		`INSERT INTO documents VALUES ('d1', 'dv1', NULL), ('d2', 'dv2', NULL), ('d_del', 'dv_del', '2026-01-01')`,
 		`INSERT INTO document_versions VALUES ('dv1', 'd1'), ('dv1_old', 'd1'), ('dv2', 'd2'), ('dv_del', 'd_del')`,
-		`INSERT INTO chunks VALUES
+		`INSERT INTO chunks (id, tenant_id, knowledge_base_id, document_version_id, parent_id, ordinal, content, content_hash, heading_path, page_number, source_path, status) VALUES
 			('p1', 't1', 'kb1', 'dv1', NULL, 0, 'parent section', 'h-p1', 'H1', 1, 'doc.md', '` + status.Parent + `'),
 			('c1', 't1', 'kb1', 'dv1', 'p1', 1, 'before anchor', 'h-c1', 'H1', 1, 'doc.md', '` + status.EvidenceReady + `'),
 			('c2', 't1', 'kb1', 'dv1', 'p1', 2, 'anchor chunk', 'h-c2', 'H1', 1, 'doc.md', '` + status.EvidenceReady + `'),

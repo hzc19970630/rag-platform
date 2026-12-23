@@ -96,6 +96,7 @@ type AskInput struct {
 type CitationView struct {
 	Index             int     `json:"index"`
 	ChunkID           string  `json:"chunkId"`
+	ChunkRevision     int     `json:"chunkRevision,omitempty"`
 	DocumentID        string  `json:"documentId"`
 	DocumentVersionID string  `json:"documentVersionId"`
 	KnowledgeBaseID   string  `json:"knowledgeBaseId"`

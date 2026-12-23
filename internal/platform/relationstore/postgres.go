@@ -421,25 +421,29 @@ func (s *Store) MarkStale(ctx context.Context, snapshotIDs []string, now time.Ti
 }
 
 func (s *Store) MarkStaleByKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID string, now time.Time) error {
-	return s.db.WithContext(ctx).Model(&models.GraphSnapshot{}).
-		Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?", tenantID, knowledgeBaseID,
-			[]string{models.GraphSnapshotBuilding, models.GraphSnapshotPending, models.GraphSnapshotActive}).
-		Updates(map[string]any{"status": models.GraphSnapshotStale, "updated_at": now}).Error
+	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).
+			Where("knowledge_base_id = ? AND status IN ?", knowledgeBaseID,
+				[]string{models.GraphSnapshotBuilding, models.GraphSnapshotPending, models.GraphSnapshotActive}).
+			Updates(map[string]any{"status": models.GraphSnapshotStale, "updated_at": now}).Error
+	})
 }
 
 func (s *Store) MarkStaleByDocument(ctx context.Context, tenantID, knowledgeBaseID, documentID string, now time.Time) error {
 	if strings.TrimSpace(documentID) == "" {
 		return nil
 	}
-	sourceSnapshots := s.db.Table("graph_relations gr").
-		Select("DISTINCT gr.snapshot_id").
-		Joins("JOIN graph_relation_sources rs ON rs.relation_id = gr.id").
-		Where("rs.tenant_id = ? AND rs.knowledge_base_id = ? AND rs.document_id = ?", tenantID, knowledgeBaseID, documentID)
-	return s.db.WithContext(ctx).Model(&models.GraphSnapshot{}).
-		Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?", tenantID, knowledgeBaseID,
-			[]string{models.GraphSnapshotBuilding, models.GraphSnapshotPending, models.GraphSnapshotActive}).
-		Where("id IN (?)", sourceSnapshots).
-		Updates(map[string]any{"status": models.GraphSnapshotStale, "updated_at": now}).Error
+	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		sourceSnapshots := tx.Table("graph_relations gr").
+			Select("DISTINCT gr.snapshot_id").
+			Joins("JOIN graph_relation_sources rs ON rs.relation_id = gr.id").
+			Where("rs.tenant_id = ? AND gr.tenant_id = ? AND rs.knowledge_base_id = ? AND rs.document_id = ?", tenantID, tenantID, knowledgeBaseID, documentID)
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).
+			Where("knowledge_base_id = ? AND status IN ?", knowledgeBaseID,
+				[]string{models.GraphSnapshotBuilding, models.GraphSnapshotPending, models.GraphSnapshotActive}).
+			Where("id IN (?)", sourceSnapshots).
+			Updates(map[string]any{"status": models.GraphSnapshotStale, "updated_at": now}).Error
+	})
 }
 
 func (s *Store) StaleSnapshotIDs(ctx context.Context) ([]string, error) {

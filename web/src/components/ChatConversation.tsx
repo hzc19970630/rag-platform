@@ -169,8 +169,9 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   }
 
   function openCitation(citation: Citation) {
+    const rev = citation.chunkRevision && citation.chunkRevision > 0 ? `&revision=${encodeURIComponent(String(citation.chunkRevision))}` : "";
     const from = conversation.knowledgeBaseId ? `&from=${encodeURIComponent(conversation.knowledgeBaseId)}` : "";
-    navigate(`/documents/${citation.documentId}?chunk=${encodeURIComponent(citation.chunkId)}${from}`);
+    navigate(`/documents/${citation.documentId}?chunk=${encodeURIComponent(citation.chunkId)}${rev}${from}`);
   }
 
   const history = messages.data ?? noMessages;
@@ -338,10 +339,13 @@ function MessageBubble(props: { item: MessageView; conversationId: string; onOpe
   }
 
   function openCitation(citation: Citation) {
-    void api(`/sessions/${conversationId}/messages/${item.message.id}/feedback`, jsonInit({
-      kind: "citation_click",
-      chunkId: citation.chunkId,
-    })).catch(() => undefined);
+    void api(`/sessions/${conversationId}/messages/${item.message.id}/feedback`, {
+      ...jsonInit({
+        kind: "citation_click",
+        chunkId: citation.chunkId,
+      }),
+      keepalive: true,
+    }).catch(() => undefined);
     onOpenCitation(citation);
   }
   return (

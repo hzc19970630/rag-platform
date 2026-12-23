@@ -91,13 +91,13 @@ func newProjectionHTTPRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	if err := db.AutoMigrate(
 		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Membership{},
 		&models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.TableAsset{}, &models.TableRow{},
+		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.ChunkRevision{}, &models.TableAsset{}, &models.TableRow{},
 		&models.Folder{}, &models.Tag{}, &models.DocumentTag{},
 		&models.WikiPage{}, &models.WikiPageVersion{}, &models.WikiPageSource{},
 		&models.KnowledgeIndexRecord{}, &models.ProjectionRun{}, &models.ProjectionStageRun{},
 		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
 		&models.WikiGeneration{}, &models.WikiGenerationPage{}, &models.EvidencePackage{}, &models.TaskInbox{}, &models.TaskDeadLetter{},
-		&models.PipelineRun{}, &models.StageRun{}, &models.OutboxEvent{}, &models.SyncRun{}, &models.AnswerJob{}, &models.Message{}, &models.Tenant{}, &models.Connector{}, &models.ConnectorItem{}, &models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.TenantPreset{},
+		&models.PipelineRun{}, &models.StageRun{}, &models.EmbeddingMigration{}, &models.OutboxEvent{}, &models.SyncRun{}, &models.AnswerJob{}, &models.Message{}, &models.Tenant{}, &models.Connector{}, &models.ConnectorItem{}, &models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.TenantPreset{},
 	); err != nil {
 		t.Fatalf("migrate http projection tables: %v", err)
 	}

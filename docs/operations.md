@@ -523,6 +523,15 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - pptx：chart XML 按“每系列一行”生成文本块并写 `page_coverage` 的 `source=chart`（页=slide）；SmartArt `diagrams/data*.xml` 的 `a:t` 文本抽取为块（`source_path=smartart:<n>`）；无文本且整页一张图的 slide 直接把图片字节作为 `OcrPage`（`reason=image_slide`，默认开启，受 `OCR_MAX_PAGES`/`OCR_PAGE_MAX_BYTES` 约束）。
 - chart/SmartArt 解析上限：`CHART_MAX_SERIES`（默认 4）、`CHART_MAX_POINTS`（默认 12）；媒体 part 不占文本 block 预算。docx/xlsx 无页锚点，只产出块、不写 page 0 覆盖条目。
 
+### 10.8 分块编辑与不可变修订（B24）
+
+- 迁移 `0048_b24_chunk_revisions` 新增 `chunk_revisions` 不可变修订表（并为其启用/强制 RLS 与 `rls_shadow_write` 触发器，租户表目录同步扩至 52 张租户表 + 4 张子表）、为 `chunks` 增加 `current_revision`（默认 1）并为既有子块回填 `r1`、为 `message_citations` 增加 `chunk_revision`（迁移前既有 chunk 引用回填 1）。`PARSER_VERSION` 与环境变量均无新增变化。
+- 端点与回滚：
+  - `POST /api/v1/chunks/{chunkID}/revisions`（`content`、`reason?`、`expectedRevision?`）：仅允许会话主体 + `write` 权限编辑当前最新且 `EVIDENCE_READY` 版本的子块；拒绝 `api_key`、查看者/跨租户、父块、表行块（`table_asset_id` 非空）、软删/非就绪/处理中/正在执行向量迁移的知识库、空或未变化内容，并发 `expectedRevision` 不一致或行锁竞争返回 `409 conflict`。
+  - `GET /api/v1/chunks/{chunkID}?revision=N`（查看历史修订原文，仍限定于当前最新且 `EVIDENCE_READY` 文档）与 `GET /api/v1/chunks/{chunkID}/revisions`（倒序只读修订历史）。
+  - `POST /api/v1/chunks/{chunkID}/revisions/{revision}/activate`：仅 API 侧回滚入口（UI 不开放回滚按钮）；不复制历史行，仅切换 `chunks.current_revision` 指针并重嵌该历史文本，下次编辑继续递增 `max(revision)+1`。
+- 局部重嵌与投影一致性：非 `keyword` 子块编辑或激活回滚前在事务外只对该分块调用知识库绑定向量模型重嵌，失败则零落库；同一锁定事务内写回 `chunks`/`chunk_embeddings`、同源刷新当前版本 `evidence_packages.package_json` 与 `content_hash`（保留 package id）、追加 `projection_changes(kind=update)` 变更意图，并记录 `chunk_edited`（`resource_type=chunk`）审计。提交后调用 `MarkDocumentStale` 将引用该文档的 Wiki 页面、知识索引与图谱快照标脏而不取消现有运行，随后由既有 Wiki/图重建按更新后的摘要重算。
+
 ## 11. 数据库连接池
 
 - API、worker、embedctl 共用同一组连接池参数：`DATABASE_MAX_OPEN_CONNS`（默认 20）、`DATABASE_MAX_IDLE_CONNS`（默认 10）、`DATABASE_CONN_MAX_LIFETIME_SECONDS`（默认 1800）。`0` 空闲连接合法，其余非法值会让配置校验失败。

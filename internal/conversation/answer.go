@@ -487,7 +487,7 @@ func jsonField(value string) *string {
 
 func citationView(index int, candidate retrieval.Candidate) CitationView {
 	return CitationView{
-		Index: index, ChunkID: candidate.ChunkID, DocumentID: candidate.DocumentID,
+		Index: index, ChunkID: candidate.ChunkID, ChunkRevision: candidate.ChunkRevision, DocumentID: candidate.DocumentID,
 		DocumentVersionID: candidate.DocumentVersionID, KnowledgeBaseID: candidate.KnowledgeBaseID,
 		HeadingPath: candidate.HeadingPath, PageNumber: candidate.PageNumber, SourcePath: candidate.SourcePath,
 		Quote: truncateRunes(candidate.Content, citationQuoteMaxRunes), Score: candidate.Score,

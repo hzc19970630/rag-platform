@@ -221,7 +221,7 @@ func toolCandidate(principal authz.Principal, knowledgeBaseID, callID string, it
 		kbID = knowledgeBaseID
 	}
 	return retrieval.Candidate{
-		ChunkID: chunkID, DocumentID: item.DocumentID, DocumentVersionID: item.DocumentVersionID,
+		ChunkID: chunkID, ChunkRevision: item.ChunkRevision, DocumentID: item.DocumentID, DocumentVersionID: item.DocumentVersionID,
 		KnowledgeBaseID: kbID, Content: item.Text, HeadingPath: item.HeadingPath,
 		PageNumber: item.PageNumber, SourcePath: item.SourcePath, Channels: []string{"tool"},
 		EvidenceKind: retrieval.EvidenceKindRow, TableAssetID: item.TableAssetID,

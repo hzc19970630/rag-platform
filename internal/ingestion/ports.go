@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
+	"gorm.io/gorm"
 )
 
 type ObjectStore interface {
@@ -130,6 +131,13 @@ type EvidenceIndexWriter interface {
 	// DeleteVersion removes a version from the index. PostgreSQL is a no-op
 	// because chunks live in the same table; external adapters must implement it.
 	DeleteVersion(ctx context.Context, versionID string) error
+}
+
+// TxEmbeddingWriter is an optional extension of EvidenceIndexWriter for
+// adapters backed by the primary SQL database so chunk revisions can update
+// vectors inside the caller's locking transaction without cross-connection locks.
+type TxEmbeddingWriter interface {
+	WriteChunkEmbeddingsTx(tx *gorm.DB, model string, records []EmbeddingRecord) error
 }
 
 type TaskPublisher interface {

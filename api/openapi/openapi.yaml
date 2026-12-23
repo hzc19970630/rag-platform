@@ -204,14 +204,20 @@ components:
       properties:
         chunkId:
           type: string
+        chunkRevision:
+          type: integer
         content:
           type: string
         contentHash:
           type: string
+        currentRevision:
+          type: integer
         documentId:
           type: string
         documentVersionId:
           type: string
+        editable:
+          type: boolean
         endOffset:
           type: integer
         headingPath:
@@ -230,6 +236,17 @@ components:
           type: integer
         status:
           type: string
+      type: object
+    ChunkEditRequest:
+      properties:
+        content:
+          type: string
+        expectedRevision:
+          type: integer
+        reason:
+          type: string
+      required:
+        - content
       type: object
     ChunkPage:
       properties:
@@ -250,10 +267,47 @@ components:
         versionId:
           type: string
       type: object
+    ChunkRevision:
+      properties:
+        chunkId:
+          type: string
+        content:
+          type: string
+        contentHash:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        current:
+          type: boolean
+        editor:
+          type: string
+        id:
+          type: string
+        reason:
+          type: string
+        revision:
+          type: integer
+      type: object
+    ChunkRevisionPage:
+      properties:
+        chunkId:
+          type: string
+        currentRevision:
+          type: integer
+        items:
+          items:
+            $ref: '#/components/schemas/ChunkRevision'
+          type: array
+        schemaVersion:
+          type: string
+      type: object
     Citation:
       properties:
         chunkId:
           type: string
+        chunkRevision:
+          type: integer
         documentId:
           type: string
         documentVersionId:
@@ -1196,6 +1250,8 @@ components:
           type: array
         chunkId:
           type: string
+        chunkRevision:
+          type: integer
         content:
           type: string
         contentHash:
@@ -3940,6 +3996,97 @@ paths:
         "500":
           $ref: '#/components/responses/InternalError'
       summary: GET /api/v1/chunks/{chunkID}
+      tags:
+        - documents
+  /api/v1/chunks/{chunkID}/revisions:
+    get:
+      operationId: get_chunks_chunkID_revisions
+      parameters:
+        - in: path
+          name: chunkID
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChunkRevisionPage'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/chunks/{chunkID}/revisions
+      tags:
+        - documents
+    post:
+      operationId: post_chunks_chunkID_revisions
+      parameters:
+        - in: path
+          name: chunkID
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChunkEditRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chunk'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/chunks/{chunkID}/revisions
+      tags:
+        - documents
+  /api/v1/chunks/{chunkID}/revisions/{revision}/activate:
+    post:
+      operationId: post_chunks_chunkID_revisions_revision_activate
+      parameters:
+        - in: path
+          name: chunkID
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: revision
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Chunk'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/chunks/{chunkID}/revisions/{revision}/activate
       tags:
         - documents
   /api/v1/config/preview:

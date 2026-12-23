@@ -26,6 +26,7 @@ func NewBM25Searcher(db *gorm.DB) *BM25Searcher { return &BM25Searcher{db: db} }
 
 const bm25RecallQuery = `
 SELECT c.id AS chunk_id,
+       COALESCE(c.current_revision, 1) AS chunk_revision,
        dv.document_id AS document_id,
        c.document_version_id AS document_version_id,
        c.knowledge_base_id AS knowledge_base_id,
@@ -76,7 +77,7 @@ func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRe
 		rank := 0
 		for rows.Next() {
 			var hit ports.Hit
-			if err := rows.Scan(&hit.ChunkID, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath, &hit.Score); err != nil {
+			if err := rows.Scan(&hit.ChunkID, &hit.ChunkRevision, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath, &hit.Score); err != nil {
 				return fmt.Errorf("scan bm25 hit: %w", err)
 			}
 			// The keyword threshold is compared against the raw BM25 score, which is

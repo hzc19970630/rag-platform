@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 143
+const businessRouteCount = 146
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -175,6 +175,7 @@ func TestOpenAPIDocumentsMigratedRequestBodies(t *testing.T) {
 	expected := map[string]string{
 		"POST /api/v1/api-keys":                                        "APIKeyCreateRequest",
 		"POST /api/v1/auth/dev-login":                                  "DevLoginRequest",
+		"POST /api/v1/chunks/{chunkID}/revisions":                      "ChunkEditRequest",
 		"PATCH /api/v1/connectors/{id}":                                "ConnectorUpdateRequest",
 		"POST /api/v1/graph/snapshots/{snapshotId}/review":             "GraphReviewRequest",
 		"POST /api/v1/knowledge-bases":                                 "KnowledgeBaseCreateRequest",
@@ -238,6 +239,7 @@ func TestOpenAPIRequestSchemasMatchContractDTOs(t *testing.T) {
 	}{
 		{"POST /api/v1/api-keys", "APIKeyCreateRequest", contract.APIKeyCreateRequest{}},
 		{"POST /api/v1/auth/dev-login", "DevLoginRequest", contract.DevLoginRequest{}},
+		{"POST /api/v1/chunks/{chunkID}/revisions", "ChunkEditRequest", contract.ChunkEditRequest{}},
 		{"PATCH /api/v1/connectors/{id}", "ConnectorUpdateRequest", contract.ConnectorUpdateRequest{}},
 		{"POST /api/v1/graph/snapshots/{snapshotId}/review", "GraphReviewRequest", contract.GraphReviewRequest{}},
 		{"POST /api/v1/knowledge-bases", "KnowledgeBaseCreateRequest", contract.KnowledgeBaseCreateRequest{}},
@@ -281,6 +283,9 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 		{"POST /api/v1/auth/dev-login", "DevLoginResponse", contract.DevLoginResponse{}},
 		{"POST /api/v1/auth/refresh", "RefreshResponse", contract.RefreshResponse{}},
 		{"GET /api/v1/chunks/{chunkID}", "Chunk", contract.Chunk{}},
+		{"GET /api/v1/chunks/{chunkID}/revisions", "ChunkRevisionPage", contract.ChunkRevisionPage{}},
+		{"POST /api/v1/chunks/{chunkID}/revisions", "Chunk", contract.Chunk{}},
+		{"POST /api/v1/chunks/{chunkID}/revisions/{revision}/activate", "Chunk", contract.Chunk{}},
 		{"GET /api/v1/connectors/{id}", "Connector", contract.Connector{}},
 		{"GET /api/v1/connectors/{id}/permissions", "ConnectorPermissions", contract.ConnectorPermissions{}},
 		{"GET /api/v1/connectors/{id}/runs", "ConnectorRunList", contract.ConnectorRunList{}},

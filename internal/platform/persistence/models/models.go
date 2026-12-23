@@ -347,6 +347,7 @@ type Chunk struct {
 	IndexRole          string    `gorm:"size:16;not null;default:'both'" json:"indexRole"`
 	TableAssetID       *string   `gorm:"size:64" json:"tableAssetId,omitempty"`
 	EmbeddingDimension int       `gorm:"not null;default:0" json:"embeddingDimension"`
+	CurrentRevision    int       `gorm:"column:current_revision;not null;default:1" json:"currentRevision"`
 	Status             string    `gorm:"size:32;not null" json:"status"`
 	CreatedAt          time.Time `gorm:"not null" json:"createdAt"`
 	UpdatedAt          time.Time `gorm:"not null" json:"updatedAt"`
@@ -598,6 +599,7 @@ type MessageCitation struct {
 	// carried by the table fields below (migration 0046).
 	DocumentVersionID *string   `gorm:"size:64" json:"documentVersionId"`
 	ChunkID           *string   `gorm:"size:96;index" json:"chunkId"`
+	ChunkRevision     *int      `gorm:"column:chunk_revision" json:"chunkRevision,omitempty"`
 	TableAssetID      string    `gorm:"size:64;index" json:"tableAssetId,omitempty"`
 	Sheet             string    `gorm:"size:255" json:"sheet,omitempty"`
 	RowStart          int       `gorm:"column:row_start;not null;default:0" json:"rowStart,omitempty"`

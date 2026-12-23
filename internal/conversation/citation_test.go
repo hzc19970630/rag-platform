@@ -1,10 +1,17 @@
 package conversation
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func evidence(items ...retrieval.Candidate) retrieval.EvidenceSet {
@@ -135,5 +142,54 @@ func TestStatusForCodeMapsTerminalStates(t *testing.T) {
 		if got := statusForCode(code); got != expected {
 			t.Fatalf("statusForCode(%s) = %s, want %s", code, got, expected)
 		}
+	}
+}
+
+func TestPersistAndLoadCitationsPreservesChunkRevision(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sql db: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}); err != nil {
+		t.Fatalf("migrate conversation tables: %v", err)
+	}
+
+	service := newTestService(db, Options{})
+	principal := authz.Principal{TenantID: "tenant-a", SubjectID: "user-a", CredentialType: "session"}
+	conv := models.Conversation{ID: "conv-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-1", UserID: "user-a"}
+	now := time.Now().UTC()
+	if err := db.Create(&models.Message{
+		ID: "msg-1", ConversationID: conv.ID, TenantID: principal.TenantID, UserID: principal.SubjectID,
+		RequestID: "req-1", Role: MessageRoleAssistant, Content: "ans [1] [2]", Status: MessageStatusCompleted, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed message: %v", err)
+	}
+
+	ctx := context.Background()
+	err = service.persistCitations(ctx, "msg-1", principal, conv, []CitationView{
+		{Index: 1, ChunkID: "chunk-1", ChunkRevision: 3, DocumentID: "doc-1", DocumentVersionID: "ver-1", KnowledgeBaseID: "kb-1", Quote: "q1", Rank: 1, Score: 0.9},
+		{Index: 2, ChunkID: "table:t1:2", DocumentID: "doc-2", KnowledgeBaseID: "kb-1", TableAssetID: "t1", Sheet: "S1", RowStart: 2, RowEnd: 2, Quote: "q2", Rank: 2, Score: 0.8},
+	})
+	if err != nil {
+		t.Fatalf("persist citations: %v", err)
+	}
+
+	reloaded, err := service.loadCitations(ctx, principal.TenantID, "msg-1")
+	if err != nil {
+		t.Fatalf("load citations: %v", err)
+	}
+	if len(reloaded) != 2 {
+		t.Fatalf("reloaded citations = %d, want 2", len(reloaded))
+	}
+	if reloaded[0].ChunkID != "chunk-1" || reloaded[0].ChunkRevision != 3 {
+		t.Fatalf("chunk citation = %+v, want ChunkID=chunk-1 ChunkRevision=3", reloaded[0])
+	}
+	if reloaded[1].TableAssetID != "t1" || reloaded[1].ChunkID != "" || reloaded[1].ChunkRevision != 0 {
+		t.Fatalf("table citation = %+v, want synthetic chunk excluded", reloaded[1])
 	}
 }

@@ -71,6 +71,7 @@ func QueryPlanParams(view retrieval.Params) httpapi.QueryPlanParams {
 func EvidenceCandidate(view retrieval.Candidate) httpapi.EvidenceCandidate {
 	return httpapi.EvidenceCandidate{
 		ChunkID:           view.ChunkID,
+		ChunkRevision:     view.ChunkRevision,
 		DocumentID:        view.DocumentID,
 		DocumentVersionID: view.DocumentVersionID,
 		KnowledgeBaseID:   view.KnowledgeBaseID,
