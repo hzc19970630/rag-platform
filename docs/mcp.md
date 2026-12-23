@@ -2,7 +2,7 @@
 
 B16 提供三个入口，全部复用现有 HTTP API、API Key 鉴权和租户/知识库 scope：
 
-- **MCP Server**（`cmd/mcp`）：stdio 传输，暴露 `list_knowledge_bases`、`list_documents`、`get_document`、`get_document_content`、`search`、`ask`、`get_document_status`、`get_citation`。
+- **MCP Server**（`cmd/mcp`）：stdio 传输，暴露 **11 个受权工具**（`list_knowledge_bases`、`list_documents`、`get_document`、`get_document_content`、`search`、`ask`、`get_document_status`、`get_citation`，以及 B40 表格工具 `list_tables`、`table_schema`、`table_query`）。
 - **TypeScript SDK**（`sdk/typescript`）：从 OpenAPI 生成类型，薄客户端支持 SSE 问答、断流续传和引用回查。
 - **Python SDK**（`sdk/python`）：`httpx` 薄客户端，同样的能力与示例。
 
@@ -10,7 +10,7 @@ MCP Server 不直接连接数据库，也不新增授权路径；它只是带着
 
 ## 1. 创建 API Key
 
-在 Web 工作台的 **MCP 接入** 页（`/mcp`，需要租户 Owner 或 Admin）可以选择知识库并一键生成最小权限密钥（`knowledge_base:read` + `chat`，绑定所选知识库），页面会给出可直接粘贴的 stdio 配置、Qoder/Claude Desktop/Cursor 配置位置、8 个工具说明和构建/分发/自检步骤。
+在 Web 工作台的 **MCP 接入** 页（`/mcp`，需要租户 Owner 或 Admin）可以选择知识库并一键生成最小权限密钥（`knowledge_base:read` + `chat`，绑定所选知识库），页面会给出可直接粘贴的 stdio 配置、Qoder/Claude Desktop/Cursor 配置位置、核心工具说明和构建/分发/自检步骤。
 
 - 知识库支持多选；选择多个时页面会要求确认范围，默认仍是单库，且不提供“全租户”选项。
 - 密钥可选 7/30/90 天或不过期（默认 30 天）。
@@ -83,6 +83,9 @@ MCP 客户端配置示例：
 | `ask` | 生成 | 创建/复用会话，流式读取答案与已校验引用 |
 | `get_document_status` | 只读 | 文档处理状态、版本与阶段 |
 | `get_citation` | 只读 | 按 chunk id 回查来源内容，服务端再次校验文档权限 |
+| `list_tables` | 只读 | 列出知识库内已物化的表格资产（sheet、列名与覆盖状态） |
+| `table_schema` | 只读 | 查看指定表格资产的 Schema、SQL 列名（`sqlColumns`）与样本行 |
+| `table_query` | 只读 | 对已物化的 `tablehouse` Parquet 副本执行白名单过滤或受控只读 `SELECT` SQL |
 
 典型调用顺序：`list_knowledge_bases` → `list_documents` → `get_document` / `get_document_content` → `search` → `ask` → `get_citation`。
 

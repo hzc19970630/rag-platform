@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 架构收敛与多平面增强（2026-12-23）：
+  - 统一 RLS 租户表目录（[tables.go](internal/platform/tenantdb/tables.go) 51 张租户表 + 4 张子表，配合 `scripts/rls_tables.py` 与 `archtest.TestRLSMigrationsMatchTenantCatalog` 在 CI 校验迁移无漂移）。
+  - 分布式限流后端：`internal/platform/ratelimit/redis.go` 新增基于 Lua 固定窗口的跨副本限流器（`RATE_LIMIT_BACKEND=memory|redis`），Valkey/Redis 异常时自动降级本地有界 `MemoryLimiter`。
+  - 三平面自适应检索规划：`AdaptivePlanner` 默认结合 `Evidence`、`WikiChannel` 与 `RelationChannel` 按需并发召回并融合。
 - Office 媒体补齐（B7a-2）：xlsx drawings 的图片/图表计数；docx `w:txbxContent` 文本框抽取为独立块（Choice/Fallback 去重，不再粘进正文，文本型 drawing 不计为图片）；pptx SmartArt（`diagrams/data*.xml`）文本抽取、chart XML 按“每系列一行”文本化并写 `source=chart` 的逐页覆盖（`CHART_MAX_SERIES`/`CHART_MAX_POINTS` 上限）、无文本且整页一图的 slide 直接将图片字节作为 `OcrPage(reason=image_slide)` 交给视觉 OCR（默认开启，受 OCR 预算约束）；docx/xlsx chart 只产出块（无页锚点）。`PARSER_VERSION` 升级为 `docreader-b7a2-v1`；新增 `scripts/b7a_office_fixtures.py`、`scripts/b7a_office_probe.py` 与扩展后的 `make b7a-acceptance`。
 - 扫描件视觉 OCR（B7a-1）：混合 PDF 按页处理——有文本层沿用 pypdf，无文本页由 docreader（pypdfium2）渲染 JPEG 并经新增 `OcrPage` 流式事件交给 worker，用 `OCR_VISION_MODEL` 指定的视觉模型逐页转录，文本以 `page:N` 块进入检索；单页失败/超时/无视觉模型只跳过该页（原因 `ocr_timeout`/`ocr_error`/`vision_unavailable`/`ocr_budget_exhausted`），全部不可用才以 `ocr_unavailable` 失败。新增 `supports_vision` 目录能力与 Provider「图片输入」开关、迁移 0047（`page_coverage` 逐页清单、`ocr_cache` 转录缓存）、`GET /documents/:id/index-estimate` 的 `ocrPages/skippedPages/chartPages/pageCoverage` 与文档页逐页覆盖卡片；上传支持 `image/png`/`image/jpeg` 单图。配置：`OCR_VISION_MODEL`、`OCR_PAGE_TIMEOUT_SECONDS`、`OCR_DOCUMENT_TIMEOUT_SECONDS`、`OCR_MAX_PAGES`、`OCR_RENDER_DPI`、`OCR_PAGE_MAX_BYTES`；`PARSER_VERSION` 升级为 `docreader-b7a-v1`。`ChatRequest` 新增图片输入（OpenAI `image_url` data URI）。
 - 队列停滞告警：`deploy/observability/alerts.yml` 新增 `RagQueueStalled`——任一队列 `pending > 0` 且所有队列 `active == 0` 持续 10 分钟即触发（page），单个卡住的任务不再因未达 `RagQueueBacklog` 的 100 阈值而不可见；附 promtool 用例。`docs/operations.md` 增加“队列停滞（pending 但无消费者）”的判别与处置一节。
@@ -25,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 运行时去状态化、许可证治理与长事务解耦（2026-12-23）：
+  - `services/tablehouse` 移除进程内 `SHEET_STATE` 内存字典，改为基于对象存储 `part-*.parquet` + `_manifest.json` 的无状态幂等物化与 DuckDB `WHERE`/`ORDER BY`/`LIMIT` 下推执行，支持多副本并发物化与查询。
+  - 基础设施缓存与队列由 Redis 7.4（RSALv2/SSPLv1）切换为 Valkey 8.1（BSD-3-Clause），`scripts/check_image_pins.sh` 增加 `redis:` 镜像回归拦截。
+  - 完成 `D9` 请求事务边界重构：`Enforce` 模式不再使用整请求长事务占用连接池，改为 `InstallOperationTxCallbacks` 操作级短事务与显式 `InTx`（配合 `WithTxTenant` 避免嵌套重复 `set_config`），释放并发召回与长连接能力。
+  - 模块拆分与契约去重：拆分 `internal/ingestion/worker.go`、`internal/knowledgeprojection/relation_worker.go` 与 `services/docreader/main.py`（迁入 `docreader_pkg/`）；抽取共享 `internal/tableqa.SQLColumnNames`；前端 `web/src/api/types.ts` 改为派生自 OpenAPI `generated.ts`；标记旧 `models.TableRow` 废弃。
 - 长驻服务默认自愈：dev/quickstart/release 共用的 compose 基础文件为 postgres、redis、minio、docreader、tablehouse、api、worker、web 与 keycloak（oidc profile）声明 `restart: unless-stopped`；`migrate`/`seed` 保持 `run --rm` 一次性任务。worker 退出不再让队列无限 pending。
 
 ### Fixed

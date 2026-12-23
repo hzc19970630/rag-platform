@@ -16,7 +16,7 @@ in [DESIGN.md](https://github.com/hzc19970630/rag-platform/blob/main/DESIGN.md).
 
 ## Non-goals
 
-- OCR, image understanding, or arbitrary agent code execution.
+- Arbitrary agent workflow canvas, sandboxed code execution marketplace, or local offline OCR engine in the current release.
 - A plugin for every storage or model vendor.
 - Kubernetes/Helm delivery in the current release.
 - Treating Wiki or graph projections as required for basic evidence RAG.
@@ -37,13 +37,14 @@ flowchart TB
 
     subgraph Data
         P[(PostgreSQL<br/>pgvector + ParadeDB)]
-        R[(Redis / Asynq)]
+        R[(Valkey / Asynq)]
         S[(S3 / MinIO)]
     end
 
     subgraph Services
-        D[docreader<br/>gRPC]
-        M[Chat / Embedding / Rerank]
+        D[docreader<br/>gRPC + VLM render]
+        T[tablehouse<br/>Parquet / DuckDB]
+        M[Chat / Embedding / Rerank / VLM]
     end
 
     B --> W
@@ -52,23 +53,26 @@ flowchart TB
     A --> R
     A --> S
     A --> D
+    A --> T
     A --> M
     R --> K
     K --> P
     K --> S
     K --> D
+    K --> T
     K --> M
 ```
 
 | Process | Responsibility | Scaling unit |
 | --- | --- | --- |
 | `web` | React SPA: knowledge bases, documents, chat, administration, operations | Static/CDN in production |
-| `api` | Authentication, authorization, knowledge-base APIs, search, chat/SSE, operations | Stateless replicas |
-| `worker` | Parse orchestration, chunking, embedding, indexing, projections, cleanup | Per queue |
-| `docreader` | Restricted document parsing over gRPC | Per parse workload |
+| `api` | Authentication, authorization, knowledge-base APIs, search, chat/SSE, operations, distributed Valkey rate limit | Stateless replicas |
+| `worker` | Parse orchestration, vision OCR calls, chunking, embedding, indexing, projections, cleanup | Per queue |
+| `docreader` | Restricted streaming document parsing over gRPC plus JPEG rendering for image/scanned pages | Stateless, bounded by `/spool` |
+| `tablehouse` | Stateless S3 Parquet (`part-*.parquet` + `_manifest.json`) materialization and isolated DuckDB read-only SQL/filtering | Stateless replicas |
 | PostgreSQL | Metadata, evidence, vectors, BM25, projections, audit, outbox/inbox | Vertical first; replicas/partitioning later |
-| Redis/Asynq | Task queues, rate limiting, cache invalidation | Managed Redis |
-| S3/MinIO | Original files and normalized artifacts | Versioned object storage |
+| Valkey/Asynq | Task queues, distributed rate limiting, authorization cache invalidation | Managed Valkey/Redis-compatible |
+| S3/MinIO | Original files, multipart uploads, tablehouse Parquet partitions | Versioned object storage |
 
 ## Ingestion path
 
@@ -135,7 +139,7 @@ sequenceDiagram
     S-->>C: streamed events
 ```
 
-- BM25 and vector recall run in parallel and are merged with reciprocal rank fusion.
+- `AdaptivePlanner` dispatches Evidence (BM25 + vector) alongside Wiki and Relation recall channels concurrently when enabled and applicable, and merges hits with reciprocal rank fusion; built-in Q&A table tools (`list_tables`, `table_schema`, `table_query`) execute bounded queries against `tablehouse`.
 - Evidence selection collapses identical text one document contributed more than
   once (repeated pages, copied blocks) and caps how many chunks one document may
   contribute (`max_per_document`, default 3, `0` disables). Identical text in
@@ -172,8 +176,8 @@ Defense in depth:
    unscoped GORM paths.
 4. Retrieval re-checks that chunks belong to the current version and the caller's
    authorized evidence set.
-5. `TENANT_RLS_MODE=enforce` adds PostgreSQL row-level security with separate runtime
-   roles for defense in depth. Production startup rejects `shadow`/`off` when
+5. `TENANT_RLS_MODE=enforce` adds PostgreSQL row-level security (51 tenant tables + 4 child tables) with separate runtime
+   roles (`rag_app` / `rag_maintenance`) for defense in depth, bound via operation-level short transactions (`InstallOperationTxCallbacks`) and explicit `InTx` so parallel recall never pins pool connections across whole requests. Production startup rejects `shadow`/`off` when
    `APP_ENV=production`.
 
 ## Reliability primitives
@@ -211,11 +215,10 @@ Upgrade order is migrate → docreader → worker → api. See
 
 ## Capability boundaries
 
-- Digital PDFs only; no OCR for scanned or mixed PDFs.
-- One embedding model/dimension per knowledge base; changing it requires a managed
-  re-index.
-- Rerank is opt-in and off by default.
-- Only the `http_manifest` connector is implemented.
+- Vision OCR (`OCR_VISION_MODEL`) supports scanned/mixed PDFs, PNG/JPEG, and image-slide PPTX with page budgets and `ocr_cache`; no bundled offline local OCR engine or standalone review workbench yet.
+- One active embedding model/dimension per knowledge base at a time; switching uses a managed migration (build → verify → cutover → rollback).
+- Rerank is opt-in and off by default; built-in table tools auto-trigger when table assets exist.
+- Only the `http_manifest` connector is implemented; folder trees/tags exist, while folder-level ACLs await customer trigger.
 - Kafka, OpenSearch, Neo4j, and Kubernetes are not part of the current runtime.
 
 These boundaries are intentional: the platform prefers a small, testable core over

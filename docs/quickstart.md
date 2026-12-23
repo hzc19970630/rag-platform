@@ -24,7 +24,7 @@ cp .env.example .env
 
 The script:
 
-1. Builds and starts PostgreSQL, Redis, MinIO, and the document reader.
+1. Builds and starts PostgreSQL, Valkey (Redis-compatible), MinIO, `docreader`, and `tablehouse`.
 2. Runs database migrations and the idempotent seed.
 3. Starts the API, worker, and web UI.
 4. Builds the vector index.
@@ -79,7 +79,8 @@ docker compose --env-file .env \
 | API | <http://localhost:8082> | `/healthz`, `/readyz`, `/api/v1` |
 | MinIO console | <http://localhost:9001> | Local object storage |
 | PostgreSQL | `localhost:5432` | ParadeDB + pgvector |
-| Redis | `localhost:6379` | Queue and cache |
+| Valkey (Redis) | `localhost:6379` | Queue, rate limit, and cache |
+| Tablehouse | `http://localhost:8088` | Parquet materialization & DuckDB read-only SQL sidecar |
 
 Ports can be changed in `.env` (`API_PORT`, `POSTGRES_PORT`, and so on). If you
 change `API_PORT`, keep `API_PUBLIC_URL` in sync so the browser calls the right API.

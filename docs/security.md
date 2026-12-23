@@ -10,14 +10,14 @@
 
 | 版本 | 支持 |
 | --- | --- |
-| 0.1.x | 是 |
-| < 0.1 | 否 |
+| 0.3.x | 是 |
+| < 0.3 | 否 |
 
 ## 加固清单
 
 - 设置 `APP_ENV=production`，关闭开发身份并配置 OIDC。
 - 替换所有 `change-me-*` / `replace-*` 占位值，使用受管密钥。
-- PostgreSQL、Redis、MinIO 与指标监听器只放在私网。
+- PostgreSQL、Valkey（Redis 兼容）、MinIO、`tablehouse` 与指标监听器只放在私网。
 - 入口启用 TLS，设置 `AUTH_COOKIE_SECURE=true`。
 - 评估 `TENANT_RLS_MODE=enforce`。
 - 启用数据库备份/PITR 与对象存储版本化。

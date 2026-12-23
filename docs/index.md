@@ -1,8 +1,8 @@
 # RAG Platform
 
-面向企业内部知识库的多租户 RAG 平台：把数字文档加工成可治理、可检索、可追溯的证据，并输出带引用的答案。
+面向企业内部知识库的多租户 RAG 平台：把数字文档、扫描页与结构化表格加工成可治理、可检索、可追溯的证据，并输出带引用的答案。
 
-当前版本：[v0.1.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.1.0)
+当前版本：[v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0)（`main` 未发版增量含视觉 OCR、Office 媒体、列式表格 `tablehouse`/工具调用、Valkey 8.1 与操作级并发 RLS）
 
 ## 核心能力
 
@@ -19,14 +19,16 @@ flowchart LR
     U[浏览器] --> W[React 管理台]
     W --> A[Go API]
     A --> P[(PostgreSQL<br/>pgvector + ParadeDB)]
-    A --> R[(Redis / Asynq)]
+    A --> R[(Valkey / Asynq)]
     A --> S[(S3 / MinIO)]
     A --> D[docreader<br/>gRPC 解析器]
-    A --> L[Chat / Embedding / Rerank]
+    A --> T[tablehouse<br/>Parquet / DuckDB]
+    A --> L[Chat / Embedding / Rerank / VLM]
     R --> K[Go Worker]
     K --> P
     K --> S
     K --> D
+    K --> T
     K --> L
 ```
 
@@ -47,11 +49,11 @@ flowchart LR
 
 ## 能力边界
 
-- 仅支持含可提取文本层的 PDF；扫描件、图片和混合扫描 PDF 不做 OCR。
-- 一个知识库绑定一个 Embedding 模型与维度；切换需要受管重建索引。
-- Rerank 默认关闭，需要基于评估集显式开启。
-- 外部连接器目前只有 `http_manifest`。
-- Compose 是当前唯一官方部署方式；Kubernetes/Helm 尚未交付。
+- 扫描件、PNG/JPEG 单图与混合 PDF 通过可配置的多模态视觉模型（`OCR_VISION_MODEL`）按页转录并缓存；未配置时记录跳过，尚无内置离线本地 OCR 引擎与独立人工复核工作台。
+- 一个知识库同一时刻绑定一个生效的 Embedding 模型与维度；支持受管的在线迁移（建变体表 → 回填 → 切换 → 回滚）。
+- Rerank 默认关闭，需要基于评估集显式开启；内置表工具问答按 `table_qa_enabled=auto` 在有表资产的库中触发。
+- 外部连接器目前只有 `http_manifest`；文件夹树与标签已可用，文件夹级 ACL 待后续接入。
+- Compose 是当前唯一官方部署方式；高可用集群与 Kubernetes/Helm 尚未交付。
 
 ## 参与
 

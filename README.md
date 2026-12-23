@@ -25,13 +25,13 @@ cd rag-platform && cp .env.example .env && ./scripts/quickstart.sh
 - **升级可回滚**：知识库级向量空间迁移（变体表 + 回填 + 切换/回滚），有可复现的 v0.1.0 → 当前版本升级演练脚本。
 - **治理可评审**：租户/知识库 RBAC、API Key、审计、配额，可选 PostgreSQL RLS（ENABLE + FORCE）。
 - **零配置但不锁死**：预置包是数据件；建库复制默认值，租户可克隆/编辑自己的包，内置包只读。
-- **可被集成**：stdio MCP（8 个受权工具）与 TypeScript/Python SDK。
+- **可被集成**：提供 `stdio` MCP（11 个受权工具，覆盖知识库/文档/检索/引用与表格查询）以及 TypeScript / Python SDK。
 
 **v0.3.0 新增**：知识库内嵌问答与按库会话、知识空间文件夹树/标签/批量操作、审计枚举与筛选补全；
 写入侧加入文档版本栅栏与知识空间写锁，修复并发替换/删除竞态。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
-> 当前版本 [v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0)。
-> 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持 OCR、HA/K8s 与多连接器。
+> 当前版本 [v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0)（Unreleased 已合入视觉 OCR 主链、Office 媒体、列式表格 SQL、工具调用与 Valkey/Enforce 并发改造，详见 [CHANGELOG](CHANGELOG.md)）。
+> 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎/人工复核台、HA/K8s 与多外部连接器。
 
 [快速开始](docs/quickstart.md) · [在线文档](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [竞品对比](docs/comparison.md)
 
@@ -42,14 +42,16 @@ flowchart LR
     U[浏览器] --> W[React 管理台]
     W --> A[Go API]
     A --> P[(PostgreSQL<br/>pgvector + ParadeDB)]
-    A --> R[(Redis / Asynq)]
+    A --> R[(Valkey / Asynq)]
     A --> S[(S3 / MinIO)]
     A --> D[docreader<br/>gRPC 解析器]
-    A --> L[Chat / Embedding / Rerank]
+    A --> T[tablehouse<br/>Parquet / DuckDB]
+    A --> L[Chat / Embedding / Rerank / VLM]
     R --> K[Go Worker]
     K --> P
     K --> S
     K --> D
+    K --> T
     K --> L
 ```
 
@@ -89,23 +91,24 @@ cp .env.example .env
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| 文档入库 | 可用 | PDF（数字文本层）、DOCX、XLSX、PPTX、Markdown、TXT、HTML |
-| 混合检索 | 可用 | BM25 与向量并行召回，RRF 融合，可配置 Rerank |
-| 检索质量闭环 | 可用 | 回答有帮助/没帮助、引用点击、评估报告导入与回归告警，高风险变更保存前必须回放评估集 |
+| 文档入库 | 可用 | PDF（数字与混合/扫描页）、DOCX（含文本框/表/Chart）、XLSX/CSV、PPTX（含 SmartArt/Chart/图片页）、Markdown、TXT、HTML、PNG/JPEG（10 种注册格式） |
+| 混合检索与自适应规划 | 可用 | `AdaptivePlanner` 协调 Evidence（BM25+向量）与 Wiki/Relation 三平面并发召回，RRF 融合，可配置 Rerank |
+| 大表格列式存储与工具问答 | 可用 | `tablehouse`（S3 Parquet + DuckDB 隔离只读 SQL）、三档容量策略与问答内置只读工具调用（含表行精准引用） |
+| 检索质量闭环 | 可用 | 回答有帮助/没帮助、引用点击、评估报告导入（含工具评估矩阵）与回归告警，高风险变更保存前必须回放评估集 |
 | 零配置预置包 | 可用 | 内置通用企业包；建库选包复制默认值，租户可克隆/导入/编辑自己的包，内置包只读 |
-| 引用与拒答 | 可用 | 引用回查 Chunk、文档版本；越权/未注册引用拒绝输出 |
-| 多租户与 RBAC | 可用 | Owner/Admin/Editor/Viewer、API Key、审计、租户配额 |
-| 文档生命周期 | 可用 | 版本、重新解析、回滚、软删除、保留期清理 |
+| 引用与拒答 | 可用 | 引用回查 Chunk、文档版本与表格行区间；越权/未注册引用拒绝输出 |
+| 多租户与 RBAC | 可用 | Owner/Admin/Editor/Viewer、API Key、OIDC/LDAP、审计、租户配额与多副本分布式限流（Valkey） |
+| 文档生命周期 | 可用 | 断点续传分片/批量上传、版本历史、重新解析、回滚、软删除、保留期清理 |
 | 外部数据源 | 可用（单类型） | `http_manifest` 增量同步、tombstone、SSRF 防护、凭据加密 |
-| Wiki / 关系投影 | 可用（可选） | 按知识库开关；投影失败不阻断 Evidence RAG |
+| Wiki / 关系投影 | 可用（可选） | 按知识库开关、批次 epoch 与工作单元化容错；投影失败不阻断 Evidence RAG |
 | 异步问答 | 可用 | Worker 生成、SSE 续传、租约与终态收敛 |
 | 向量空间迁移 | 可用 | 按知识库切换 Embedding 模型/维度，重建→验证→切换→回滚，旧空间保留到 finalize |
 | 浏览器 E2E | 可用 | Playwright 覆盖主链路、管理台、可访问性，以及 embedding 迁移入口、检索质量反馈、预置包 |
 | 可观测性 | 可用 | Prometheus 指标、OTLP 追踪、告警规则与 Grafana 面板 |
-| MCP / SDK | 可用 | stdio MCP（8 个受权工具）与 TypeScript/Python SDK |
-| OCR / 图片 | 未支持 | 扫描 PDF、混合扫描页返回明确错误；金融扫描件优先排期 |
-| 更多连接器 | 未支持 | 金融来源（ECM/文档管理、OA、邮件归档、信创网盘）与 S3 优先；SharePoint/Confluence/飞书/企微后移 |
-| Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose |
+| MCP / SDK | 可用 | `stdio` MCP（11 个受权工具，含 3 个表工具）与 TypeScript/Python SDK |
+| 视觉 OCR 与媒体 | 部分可用 | 通过视觉模型（`OCR_VISION_MODEL`）支持扫描/混合 PDF、PNG/JPEG 与图片型 Slide 转录并缓存；无视觉模型时跳过，尚无独立离线 OCR 引擎与独立复核台 |
+| 更多连接器与文件夹权限 | 未支持 | 当前仅 `http_manifest`（金融源与 S3 优先规划中）；文件夹树/标签已可用，文件夹级 ACL 待客户触发 |
+| Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose；HA 集群与 Helm Chart 归属后续 GA 交付 |
 
 ## 发布与校验
 
@@ -172,12 +175,12 @@ go run ./cmd/openapi -check
 
 ## 能力边界
 
-- 仅支持含可提取文本层的 PDF；扫描件、图片和混合扫描 PDF 不做 OCR。
+- 扫描件、单图与混合扫描 PDF 依赖多模态视觉模型配置（`OCR_VISION_MODEL`）按页预算转录（默认单文档上限 10 页）；未配置视觉模型时跳过 OCR 页（不会假装覆盖完整），尚无内置离线 OCR 引擎与独立人工复核工作台。
 - 一个知识库同一时刻只有一个生效的 Embedding 模型与维度；切换走“迁移作业 + 回填 + 切换/回滚”，`finalize` 后旧向量被清理，只能靠备份恢复。
-- Rerank 默认关闭，需要基于评估集显式开启。
-- 关系投影使用 PostgreSQL 关系表，不提供独立图数据库或图可视化。
-- 外部连接器目前只有 `http_manifest`。
-- Compose 是当前唯一官方部署方式；高可用、Kubernetes 和多区域尚未交付。
+- Rerank 默认关闭，需要基于评估集显式开启；内置表问答工具默认按 `table_qa_enabled=auto` 在存在表资产的知识库中触发。
+- 关系投影使用 PostgreSQL 关系表，不提供独立图数据库或独立图查询可视化前端。
+- 外部连接器目前只有 `http_manifest`；文件夹已支持目录树与标签批量管理，但暂不支持文件夹/文档级独立 ACL。
+- Compose 是当前唯一官方部署方式；高可用集群（PG 主备/Valkey Sentinel/多副本 S3）、Kubernetes/Helm 和多区域尚未交付。
 
 完整的能力与限制说明见[架构说明](docs/architecture.md)和[路线图](ROADMAP.md)。
 
@@ -187,4 +190,4 @@ go run ./cmd/openapi -check
 
 ## 许可证
 
-本项目使用 [MIT License](LICENSE)。随附的第三方组件保留各自许可证；分发前请阅读[第三方声明](THIRD_PARTY_NOTICES.md)与[许可证盘点](docs/licensing.md)，其中 ParadeDB、MinIO、Redis 的许可证需要单独评审。
+本项目使用 [MIT License](LICENSE)。随附的第三方组件保留各自许可证；分发前请阅读[第三方声明](THIRD_PARTY_NOTICES.md)与[许可证盘点](docs/licensing.md)，其中 ParadeDB 与 MinIO 的 AGPL 许可证需要单独评审（原 Redis 已于 2026-12-23 替换为 BSD-3-Clause 的 Valkey 8.1）。

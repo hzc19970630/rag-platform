@@ -63,14 +63,16 @@ graph LR
     G --> S[SSE Stream Endpoint]
 
     A --> PG[(PostgreSQL + pgvector + BM25)]
-    A --> R[(Redis)]
+    A --> R[(Valkey / Asynq)]
     A --> O[(S3 / MinIO)]
-    A --> L[LLM / Embedding / Rerank Adapters]
+    A --> L[LLM / Embedding / Rerank / VLM Adapters]
     A --> D[gRPC Document Reader]
+    A --> T[tablehouse Parquet / DuckDB]
     A --> E[External Data Source Adapters]
 
     R --> W[Go Worker Pools]
     W --> D
+    W --> T
     W --> PG
     W --> O
     W --> L
@@ -85,7 +87,8 @@ graph LR
 | --- | --- | --- |
 | `api` | REST API、认证、知识库管理、检索接口、聊天入口、SSE | 按请求量水平扩展 |
 | `worker` | 文档解析、切分、Embedding、索引、摘要、同步等后台任务 | 按队列独立扩展 |
-| `docreader` | 文件解析、OCR、页面图片和结构化内容提取 | 按解析耗时和文件量扩展 |
+| `docreader` | 文件解析、视觉 OCR 渲染（JPEG）和结构化/媒体内容提取 | 按解析耗时和文件量扩展 |
+| `tablehouse` | 基于 S3 Parquet 的流式列式物化与隔离 DuckDB 只读 SQL 查询 | 无状态扩展，受并发/内存限额保护 |
 | `frontend` | React SPA 静态资源和反向代理 | CDN/Nginx 扩展 |
 | `scheduler` | 定时同步、清理和补偿任务；当前内置于 worker，由 Postgres advisory lock 保证单实例，无需独立进程 | worker 副本共享锁，持有者崩溃后下一 tick 自动接管 |
 
@@ -106,7 +109,7 @@ graph LR
 | 依赖注入 | 显式构造函数注入；可选 `uber/dig` | 依赖可见、单测易替换；`dig` 只放在组合根 |
 | 主数据库 | PostgreSQL 17 + pgvector + ParadeDB BM25 | 事务、全文检索和向量检索合并，降低首期运维复杂度 |
 | 可选检索引擎 | OpenSearch | 文档量、检索吞吐或日志分析达到容量阈值后接入；首期不并行维护多个检索后端 |
-| 缓存 / 消息 | Redis 7 + Asynq | 任务队列、限流、分布式锁、事件流和缓存 |
+| 缓存 / 消息 | Valkey 8.1（Redis 兼容协议）+ Asynq | 任务队列、多副本分布式限流、分布式锁、事件流和缓存失效 |
 | 对象存储 | S3 兼容存储；开发环境 MinIO | 原始文件、页面图片、导出文件和附件存储 |
 | 文档解析 | Python 3.12 + gRPC | 复用 Python 生态，解析服务与 Go 主进程隔离 |
 | LLM 接入 | 内部统一协议 + OpenAI Compatible Adapter | 统一 Chat、Embedding、Rerank、VLM 接口，支持多供应商 |
@@ -117,7 +120,7 @@ graph LR
 | 部署 | 目标：Docker Compose + Helm/Kubernetes；当前：仅 Docker Compose | 本地开发、私有化和生产集群统一交付方式 |
 | API 契约 | REST 使用 OpenAPI 3，DTO 与路由清单定义在 `contracts/httpapi`，`api/openapi/openapi.yaml` 由 `cmd/openapi` 生成；gRPC 使用 Protobuf；异步任务使用 `contracts/tasks` 的版本化 Go Schema | 前后端、解析服务和异步任务的稳定边界 |
 
-`web/` 已接入 React Router + Ant Design + TanStack Query + Zustand + i18next。`contracts/httpapi` 是 HTTP wire 契约的唯一事实源：请求/响应 DTO 和 97 条业务路由清单都在此定义，`internal/transport/views` 负责把领域投影与 GORM 行映射为契约类型，`internal/httpapi` 生产代码不直接引用 `models`（测试夹具仍用 `models` 建表播种数据）。`api/openapi/openapi.yaml` 由 `go run ./cmd/openapi` 反射生成，`go run ./cmd/openapi -check`（Makefile test/lint 与 CI verify）拦截未重新生成的契约变更；前端继续用 `openapi-typescript` 生成 `web/src/api/generated.ts`，`npm run codegen:check` 再拦截一次客户端漂移。`internal/httpapi` 的契约测试仍校验 Gin 路由与路由清单/OpenAPI 的双向覆盖、schema 与 DTO 字段一致以及引用完整性。
+`web/` 已接入 React Router + Ant Design + TanStack Query + Zustand + i18next。`contracts/httpapi` 是 HTTP wire 契约的唯一事实源：请求/响应 DTO 和完整业务路由清单都在此定义（随演进增长至当前 **143 个 HTTP operation / 116 条 OpenAPI 路径**），`internal/transport/views` 负责把领域投影与 GORM 行映射为契约类型，`internal/httpapi` 生产代码不直接引用 `models`（测试夹具仍用 `models` 建表播种数据）。`api/openapi/openapi.yaml` 由 `go run ./cmd/openapi` 反射生成，`go run ./cmd/openapi -check`（Makefile test/lint 与 CI verify）拦截未重新生成的契约变更；前端继续用 `openapi-typescript` 生成 `web/src/api/generated.ts`，`npm run codegen:check` 再拦截一次客户端漂移。`internal/httpapi` 的契约测试仍校验 Gin 路由与路由清单/OpenAPI 的双向覆盖、schema 与 DTO 字段一致以及引用完整性。
 
 ### 4.2 检索存储策略
 

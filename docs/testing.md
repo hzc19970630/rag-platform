@@ -14,7 +14,7 @@ Vitest + jsdom，覆盖 API 客户端、答案流解析、权限 Hook、聊天�
 
 ## 2. Playwright E2E
 
-E2E 依赖完整 quickstart 栈：PostgreSQL、Redis、MinIO、docreader、API、worker、web。默认使用本地确定性模型和开发身份，不访问外部模型。
+E2E 依赖完整 quickstart 栈：PostgreSQL、Valkey（Redis 兼容）、MinIO、docreader、tablehouse、API、worker、web。默认使用本地确定性模型和开发身份，不访问外部模型。
 
 ```bash
 # 终端 1：启动 quickstart 栈

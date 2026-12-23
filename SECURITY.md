@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
-| < 0.1 | No |
+| 0.3.x | Yes |
+| < 0.3 | No |
 
 Security fixes are applied to the latest release line. Upgrade to the latest patch
 release before reporting an issue that may already be fixed.
@@ -62,7 +62,7 @@ The defaults are designed for local development. Before exposing a deployment:
   credentials in this mode.
 - Set `DEV_AUTH_ENABLED=false` and configure OIDC with your identity provider.
 - Replace every `change-me-*` and `replace-*` value in `.env`; use managed secrets.
-- Put PostgreSQL, Redis, MinIO, and metrics listeners on private networks.
+- Put PostgreSQL, Valkey (Redis-compatible), MinIO, `tablehouse`, and metrics listeners on private networks.
 - Use TLS at the ingress and set `AUTH_COOKIE_SECURE=true`.
 - Evaluate `TENANT_RLS_MODE=enforce` for strong tenant isolation.
 - Enable backups/PITR and object-storage versioning; see

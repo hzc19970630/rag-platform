@@ -57,9 +57,8 @@ preset packs build on.
   provides documents and acceptance criteria: document types and parsing
   policy, terminology, permission template, masking rules, compliance
   checklist, and an evaluation set.
-- Entry capabilities: OCR for scanned and mixed PDFs (finance corpus first);
-  one real finance connector (ECM/document management, OA, mail archive, or a
-  private-cloud disk) before broadening to SharePoint/Confluence/Feishu/WeCom.
+- Immutable chunk editing (`chunk_revisions` + citation revision pinning) before expanding offline OCR review workflows.
+- Entry capabilities: complete OCR quality benchmarks and optional local offline OCR / human review UI (building on the delivered `OCR_VISION_MODEL` page-level transcription and Office media pipeline); one real finance connector (ECM/document management, OA, mail archive, or a private-cloud disk) plus item-level connector ACL mapping before broadening to SharePoint/Confluence/Feishu/WeCom.
 - Identity: OIDC group/role claim mapping for the customer's IdP; SCIM only
   when the customer requires automated provisioning and deprovisioning.
 
@@ -69,9 +68,9 @@ preset packs build on.
   backup in an independent failure domain, and white-label/license/metering
   boundaries—started when a signed customer's deployment form requires them.
   Billing remains out of scope before design-partner validation.
-- Commercial redistribution review: resolve or license the AGPL/SSPL
-  dependencies (ParadeDB, MinIO, Redis) before any commercial distribution or
-  hosted service.
+- Commercial redistribution review: resolve or license the remaining AGPL
+  dependencies (ParadeDB, MinIO; Redis was replaced with BSD-3-Clause Valkey 8.1)
+  before any commercial distribution or hosted service.
 - Remote MCP transport (HTTP/SSE) for partner backends, alongside the existing
   stdio server and SDKs.
 - Healthcare pack: PHI handling, clinical-document OCR, and HIS/EMR integration
@@ -101,7 +100,7 @@ audit, and evidence export rather than forking the engine.
 - A Neo4j or GraphRAG storage kernel, or multiple graph databases. Graph
   capabilities remain an optional projection over evidence; external graph or
   ontology engines are integrated through MCP after evaluation.
-- NL-to-SQL, a semantic/metrics layer, or business-analytics agents.
+- Arbitrary external-DB NL-to-SQL, a BI metrics layer, or general business-analytics agents (uploaded/synced sheets already use isolated read-only DuckDB SQL in `tablehouse`).
 - An OWL/SHACL reasoning engine. The project exports provenance (for example
   W3C PROV-O) rather than implementing a general ontology reasoner.
 - A zoo of vector databases or storage backends without capacity evidence.

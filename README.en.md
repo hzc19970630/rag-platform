@@ -25,13 +25,13 @@ Open <http://localhost:5173>, create a knowledge base, upload `examples/demo/ret
 - **Upgrades you can roll back**: per-knowledge-base vector-space migration (variant table + backfill + cutover/rollback), with a reproducible v0.1.0 → current release upgrade drill.
 - **Reviewable governance**: tenant/KB RBAC, API keys, audit, quotas, and optional PostgreSQL RLS (ENABLE + FORCE).
 - **Zero-config without a fork**: preset packs are data; defaults are copied at creation, tenants can clone/edit their own packs, and built-in packs stay read-only.
-- **Integrable**: stdio MCP with 8 scoped tools plus TypeScript/Python SDKs.
+- **Integrable**: `stdio` MCP with 11 scoped tools (including table inspection and SQL query) plus TypeScript/Python SDKs.
 
 **New in v0.3.0**: inline knowledge-base chat with per-KB sessions, the knowledge-space folder tree with tags and batch operations,
 and completed audit enums and filters; version write fencing and knowledge-space write locks close replacement/deletion races. See [CHANGELOG](CHANGELOG.md) for the full list.
 
-> Current release: [v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0).
-> Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): OCR, HA/Kubernetes, and multiple connectors are not supported yet.
+> Current release: [v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0) (Unreleased on `main` adds vision OCR, Office media extraction, columnar `tablehouse` SQL & Q&A tools, Valkey 8.1 migration, and operation-level RLS concurrency; see [CHANGELOG](CHANGELOG.md)).
+> Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): offline local OCR fallback, HA/Kubernetes, and multiple external connectors are not supported yet.
 
 [Quickstart](docs/quickstart.md) · [Docs](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [Comparison](docs/comparison.md)
 
@@ -42,14 +42,16 @@ flowchart LR
     U[Browser] --> W[React admin]
     W --> A[Go API]
     A --> P[(PostgreSQL<br/>pgvector + ParadeDB)]
-    A --> R[(Redis / Asynq)]
+    A --> R[(Valkey / Asynq)]
     A --> S[(S3 / MinIO)]
     A --> D[docreader<br/>gRPC parser]
-    A --> L[Chat / Embedding / Rerank]
+    A --> T[tablehouse<br/>Parquet / DuckDB]
+    A --> L[Chat / Embedding / Rerank / VLM]
     R --> K[Go Worker]
     K --> P
     K --> S
     K --> D
+    K --> T
     K --> L
 ```
 
@@ -89,23 +91,24 @@ The quickstart uses local deterministic models and the development identity, **f
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| Document ingestion | Available | PDF (digital text layer), DOCX, XLSX, PPTX, Markdown, TXT, HTML |
-| Hybrid retrieval | Available | BM25 and vector recall in parallel, RRF fusion, optional rerank |
-| Retrieval quality loop | Available | Helpful/unhelpful feedback, citation clicks, evaluation import and regression alerts; high-risk changes require a recent evaluation |
+| Document ingestion | Available | PDF (digital and scanned/mixed via VLM), DOCX (with textboxes/charts/tables), XLSX/CSV, PPTX (with SmartArt/charts/image slides), Markdown, TXT, HTML, PNG/JPEG (10 registered formats) |
+| Hybrid retrieval & planner | Available | `AdaptivePlanner` coordinates Evidence (BM25 + vector), Wiki, and Relation recall channels concurrently with RRF fusion and optional rerank |
+| Large tables & Q&A tools | Available | `tablehouse` (S3 Parquet + DuckDB read-only SQL), tiered indexing, and built-in read-only Q&A tools with row-level citations |
+| Retrieval quality loop | Available | Helpful/unhelpful feedback, citation clicks, evaluation import (plus tool-calling matrix) and regression alerts; high-risk changes require a recent evaluation |
 | Zero-config presets | Available | Built-in general enterprise pack; defaults copied at creation; tenants can clone/import/edit their own packs; built-in packs are read-only |
-| Citations and refusal | Available | Citations resolve to chunks and document versions; unauthorized or unregistered citations are rejected |
-| Multi-tenancy and RBAC | Available | Owner/Admin/Editor/Viewer, API keys, audit, tenant quotas |
-| Document lifecycle | Available | Versions, re-parse, rollback, soft delete, retention cleanup |
+| Citations and refusal | Available | Citations resolve to chunks, document versions, and table row spans; unauthorized or unregistered citations are rejected |
+| Multi-tenancy and RBAC | Available | Owner/Admin/Editor/Viewer, API keys, OIDC/LDAP, audit, tenant quotas, and distributed Valkey rate limiting |
+| Document lifecycle | Available | Resumable multipart/batch uploads, versions, re-parse, rollback, soft delete, retention cleanup |
 | External data source | Available (single type) | `http_manifest` incremental sync, tombstones, SSRF protection, encrypted credentials |
-| Wiki / relation projection | Available (optional) | Per-knowledge-base switch; projection failures do not block Evidence RAG |
+| Wiki / relation projection | Available (optional) | Per-KB switch, batch epochs, and work-unit retries; projection failures do not block Evidence RAG |
 | Async answers | Available | Worker generation, SSE resume, leases, terminal-state convergence |
 | Vector-space migration | Available | Per-KB embedding model/dimension switch with rebuild → verify → cutover → rollback; the old space is kept until finalize |
 | Browser E2E | Available | Playwright covers the main chain, admin console, accessibility, embedding migration entry, retrieval quality feedback, and presets |
 | Observability | Available | Prometheus metrics, OTLP tracing, alert rules, Grafana dashboards |
-| MCP / SDK | Available | stdio MCP (8 scoped tools) plus TypeScript/Python SDKs |
-| OCR / images | Not supported | Scanned PDFs and mixed scanned pages return explicit errors; finance scans are prioritized on the roadmap |
-| More connectors | Not supported | Finance sources (ECM/DMS, OA, email archives, domestic storage) and S3 first; SharePoint/Confluence/Feishu/WeCom later |
-| Kubernetes/Helm | Not provided | Docker Compose is the only official deployment today |
+| MCP / SDK | Available | `stdio` MCP (11 scoped tools including table tools) plus TypeScript/Python SDKs |
+| Vision OCR & media | Partial | Page-level vision transcription (`OCR_VISION_MODEL`) for scanned/mixed PDFs, PNG/JPEG, and image-slide PPTX with `ocr_cache`; skipped when unconfigured; no offline local OCR engine or standalone review workbench yet |
+| More connectors & folder ACLs | Not supported | `http_manifest` only (finance sources & S3 prioritized); folder tree/tags available, folder-level ACLs await customer trigger |
+| Kubernetes/Helm | Not provided | Docker Compose is the only official deployment today; HA topology and Helm charts remain on the GA track |
 
 ## Release and verification
 
@@ -174,12 +177,12 @@ go run ./cmd/openapi -check
 
 ## Capability boundaries
 
-- Only PDFs with an extractable text layer are supported; scanned pages, images, and mixed scanned PDFs are not OCRed.
+- Scanned PDFs, images, and mixed scanned PDFs rely on a configured vision-capable chat model (`OCR_VISION_MODEL`, bounded to 10 pages per document by default); when unconfigured, OCR pages are explicitly recorded as skipped rather than failing silently, and no local offline OCR engine or dedicated human review workbench is bundled yet.
 - A knowledge base has exactly one active embedding model and dimension at a time; switching uses migration + backfill + cutover/rollback. After `finalize`, old vectors are removed and only a backup can restore them.
-- Rerank is off by default and must be enabled explicitly based on an evaluation set.
-- Relation projection uses PostgreSQL relation tables; there is no separate graph database or graph visualization.
-- The only external connector is `http_manifest`.
-- Compose is the only official deployment today; HA, Kubernetes, and multi-region are not delivered.
+- Rerank is off by default and must be enabled explicitly based on an evaluation set; built-in table Q&A tools auto-enable (`table_qa_enabled=auto`) on knowledge bases with table assets.
+- Relation projection uses PostgreSQL relation tables; there is no separate graph database or standalone graph visualization UI.
+- The only external connector is `http_manifest`; folder trees and tags are supported, whereas folder-level ACLs are deferred to POC entry.
+- Compose is the only official deployment today; HA clusters, Kubernetes/Helm, and multi-region are not delivered.
 
 See [architecture](docs/architecture.md) and the [roadmap](ROADMAP.md) for the full capability and limitation list.
 
@@ -189,4 +192,4 @@ Do not report vulnerabilities in public issues. Use GitHub's private vulnerabili
 
 ## License
 
-This project is licensed under [MIT](LICENSE). Bundled third-party components keep their own licenses; before distribution, read [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) and the [license inventory](docs/licensing.md). ParadeDB, MinIO, and Redis licenses need separate review.
+This project is licensed under [MIT](LICENSE). Bundled third-party components keep their own licenses; before distribution, read [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) and the [license inventory](docs/licensing.md). ParadeDB and MinIO AGPL obligations need separate review (Redis was replaced by BSD-3-Clause Valkey 8.1).

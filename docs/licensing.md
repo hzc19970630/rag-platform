@@ -40,12 +40,12 @@ python3 -m pip freeze -r services/docreader/requirements.txt
 grep -R "image:" deploy/docker-compose/docker-compose.yml Dockerfile services/docreader/Dockerfile
 ```
 
-## 3. 运行版本与可追溯证据（2026-11-12）
+## 3. 运行版本与可追溯证据
 
-在阿里云 ECS 上核对到的实际版本：
+历史基线（2026-11-12 阿里云 ECS，迁移前记录）曾运行 Redis 7.4.12；当前仓库基线（**2026-12-23**）已升级为：
 
 - PostgreSQL 17.9（`postgres --version`）
-- Redis 7.4.12（`redis-server --version`）
+- Valkey 8.1.13（BSD-3-Clause，替代原 RSALv2/SSPLv1 的 Redis 7.4）
 - MinIO `RELEASE.2026-08-04T00-00-00Z`
 - Keycloak 以镜像 tag `26.0` 为准（未单独读取运行版本）
 
@@ -71,13 +71,13 @@ grep -R "image:" deploy/docker-compose/docker-compose.yml Dockerfile services/do
 正式商业分发/对外 SaaS 前，至少确认：
 
 1. 交付形态：私有化镜像、二进制安装包，还是托管服务？
-2. 是否修改 ParadeDB/MinIO/Redis，或将其作为网络服务提供给第三方？
-3. 是否购买 ParadeDB/MinIO/Redis 商业许可，或采用替代组件？
-4. AGPL 源码提供方式、SSPL 服务条款、镜像/SBOM 与 NOTICE 的随附方式。
+2. 是否修改 ParadeDB/MinIO（AGPL-3.0），或将其作为网络服务提供给第三方？（队列/缓存已由 Valkey BSD-3-Clause 替代 Redis）
+3. 是否购买 ParadeDB/MinIO 商业许可，或采用替代组件？
+4. AGPL 源码提供方式、镜像/SBOM 与 NOTICE 的随附方式。
 5. 是否需要法务出具书面结论并纳入发布门禁。
 
 ## 6. 待决事项
 
-1. 个人自用：由 owner 确认第 4 节豁免记录后，A2 可按“自用豁免”完成。
-2. 商业分发：必须由法务书面确认 ParadeDB/MinIO/Redis 三项；本文件不替代。
-3. 任何镜像/依赖升级都要更新本表并重新盘点；AGPL/SSPL 组件的修改、分发方式和是否对外提供网络服务都要重新判断。
+1. 个人自用：第 4 节自用豁免已确认，A2 已按自用完成（且 Redis 已于 2026-12-23 替换为 BSD-3-Clause Valkey 8.1）。
+2. 商业分发：必须由法务书面确认 ParadeDB 与 MinIO 的 AGPL 合规或替代方案；本文件不替代。
+3. 任何镜像/依赖升级都要更新本表并重新盘点；AGPL 组件的修改、分发方式和是否对外提供网络服务都要重新判断。
