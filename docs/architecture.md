@@ -209,6 +209,8 @@ The supported deployment is Docker Compose:
 - `deploy/docker-compose/release.compose.yml`: pinned release images for api and
   docreader; the web UI is a static bundle.
 
+> **Web UI Design Guideline:** The frontend workbench UI (`web/`) follows Apple HIG spatial aesthetics alongside [`taste-skill`](https://github.com/Leonxlnx/taste-skill) and [`ui-ux-pro-max-skill`](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (minimal neutral surfaces, liquid-glass navigation chrome with reduced-transparency fallback, WCAG 2.1 AA contrast & keyboard navigation, CJK IME composition safety, and token parity across light/dark modes). Future UI style overhauls must **prioritize loading both skills first**; see [DESIGN.md §4.6](https://github.com/hzc19970630/rag-platform/blob/main/DESIGN.md).
+
 Release images are scanned, published with CycloneDX SBOMs, and signed with cosign.
 Upgrade order is migrate → docreader → worker → api. See
 [Releases](releases.md) and [Operations](operations.md).

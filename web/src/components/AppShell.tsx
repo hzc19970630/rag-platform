@@ -1,22 +1,22 @@
 import {
   AppstoreOutlined,
+  CheckOutlined,
   ControlOutlined,
   DesktopOutlined,
   GlobalOutlined,
   LinkOutlined,
   LogoutOutlined,
   MenuFoldOutlined,
-  MenuUnfoldOutlined,
   MenuOutlined,
+  MenuUnfoldOutlined,
   MessageOutlined,
   MoonOutlined,
   SafetyCertificateOutlined,
   SearchOutlined,
   SunOutlined,
-  UserOutlined,
 } from "@ant-design/icons";
 import { useQueryClient } from "@tanstack/react-query";
-import { Avatar, Button, Drawer, Dropdown, Flex, Input, Layout, List, Menu, Modal, Space, Spin, Tooltip, Typography, Grid, type MenuProps } from "antd";
+import { Avatar, Button, Drawer, Dropdown, Flex, Grid, Input, Layout, Menu, Modal, Spin, Tooltip, Typography, type MenuProps } from "antd";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
@@ -40,28 +40,39 @@ export function useNavigation() {
   }, [canChat, canAdmin, t]);
 }
 
-function ThemeMenu({ onSelect }: { onSelect: (mode: ThemeMode) => void }) {
-  return {
-    items: [
-      { key: "light", icon: <SunOutlined />, label: "Light" },
-      { key: "dark", icon: <MoonOutlined />, label: "Dark" },
-      { key: "system", icon: <DesktopOutlined />, label: "System" },
-    ],
-    onClick: ({ key }: { key: string }) => onSelect(key as ThemeMode),
-  };
-}
-
 function SidebarContent({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
-  const { me } = usePermissions();
-  const items = useNavigation();
+  const { me, canChat, canAdmin } = usePermissions();
+  const flatItems = useNavigation();
   const themeMode = usePreferences((state) => state.themeMode);
   const setThemeMode = usePreferences((state) => state.setThemeMode);
   const language = usePreferences((state) => state.language);
   const setLanguage = usePreferences((state) => state.setLanguage);
+
+  const groupedItems = useMemo<MenuProps["items"]>(() => {
+    const workspaceChildren: MenuProps["items"] = [
+      { key: "knowledge-bases", icon: <AppstoreOutlined />, label: t("nav.knowledgeBases") },
+      ...(canChat ? [{ key: "chat", icon: <MessageOutlined />, label: t("nav.chat") }] : []),
+    ];
+    const sections: MenuProps["items"] = [
+      { type: "group", label: t("nav.workspace", { defaultValue: "工作台" }), children: workspaceChildren },
+    ];
+    if (canAdmin) {
+      sections.push({
+        type: "group",
+        label: t("nav.administration", { defaultValue: "系统与接入" }),
+        children: [
+          { key: "admin", icon: <SafetyCertificateOutlined />, label: t("nav.admin") },
+          { key: "ops", icon: <ControlOutlined />, label: t("nav.ops") },
+          { key: "mcp", icon: <LinkOutlined />, label: t("nav.mcp") },
+        ],
+      });
+    }
+    return sections;
+  }, [canChat, canAdmin, t]);
 
   const selected = location.pathname.startsWith("/chat")
     ? "chat"
@@ -84,6 +95,7 @@ function SidebarContent({ collapsed, onNavigate }: { collapsed: boolean; onNavig
   }
 
   const themeIcon = themeMode === "dark" ? <MoonOutlined /> : themeMode === "light" ? <SunOutlined /> : <DesktopOutlined />;
+  const initials = (me.principal.subjectId?.trim()[0] ?? "U").toUpperCase();
 
   return (
     <Flex vertical className="sidebar-inner" justify="space-between">
@@ -95,7 +107,7 @@ function SidebarContent({ collapsed, onNavigate }: { collapsed: boolean; onNavig
         <Menu
           mode="inline"
           selectedKeys={[selected]}
-          items={items}
+          items={collapsed ? flatItems : groupedItems}
           onClick={({ key }) => {
             navigate(`/${key}`);
             onNavigate?.();
@@ -107,41 +119,75 @@ function SidebarContent({ collapsed, onNavigate }: { collapsed: boolean; onNavig
       <div className="sidebar-footer">
         {!collapsed && (
           <div className="sidebar-identity">
-            <Avatar size={28} icon={<UserOutlined />} />
+            <Avatar className="sidebar-avatar" size={30}>{initials}</Avatar>
             <div className="sidebar-identity-text">
-              <Typography.Text ellipsis>{me.principal.subjectId}</Typography.Text>
-              <Typography.Text type="secondary" ellipsis>{me.principal.tenantId}</Typography.Text>
+              <Typography.Text strong ellipsis>{me.principal.subjectId}</Typography.Text>
+              <Typography.Text type="secondary" className="tabular-nums" ellipsis>{me.principal.tenantId}</Typography.Text>
             </div>
           </div>
         )}
-        <Space size={4} className={collapsed ? "sidebar-actions sidebar-actions-collapsed" : "sidebar-actions"}>
-          <Dropdown menu={ThemeMenu({ onSelect: setThemeMode })} trigger={["click"]} placement="topRight">
-            <Tooltip title={`Theme: ${themeMode}`}>
-              <Button type="text" size="small" aria-label="theme" icon={themeIcon} />
-            </Tooltip>
+        <div className={collapsed ? "sidebar-actions sidebar-actions-collapsed" : "sidebar-actions"}>
+          <Dropdown
+            trigger={["click"]}
+            placement={collapsed ? "rightBottom" : "topLeft"}
+            menu={{
+              items: [
+                { key: "light", icon: <SunOutlined />, label: t("theme.light", { defaultValue: "浅色" }), extra: themeMode === "light" ? <CheckOutlined aria-hidden="true" /> : undefined },
+                { key: "dark", icon: <MoonOutlined />, label: t("theme.dark", { defaultValue: "深色" }), extra: themeMode === "dark" ? <CheckOutlined aria-hidden="true" /> : undefined },
+                { key: "system", icon: <DesktopOutlined />, label: t("theme.system", { defaultValue: "跟随系统" }), extra: themeMode === "system" ? <CheckOutlined aria-hidden="true" /> : undefined },
+              ],
+              onClick: ({ key }) => setThemeMode(key as ThemeMode),
+            }}
+          >
+            {collapsed ? (
+              <Tooltip placement="right" title={t("theme.label", { defaultValue: "外观主题" })}>
+                <Button type="text" size="small" aria-label={t("theme.label", { defaultValue: "Theme" })} icon={themeIcon} />
+              </Tooltip>
+            ) : (
+              <Button
+                type="text"
+                size="small"
+                className="sidebar-utility-btn"
+                aria-label={`${t("theme.label", { defaultValue: "Theme" })}: ${t(`theme.${themeMode}`, { defaultValue: themeMode })}`}
+                icon={themeIcon}
+              >
+                {t(`theme.${themeMode}`, { defaultValue: themeMode })}
+              </Button>
+            )}
           </Dropdown>
           <Dropdown
             trigger={["click"]}
-            placement="topRight"
+            placement={collapsed ? "rightBottom" : "topRight"}
             menu={{
               items: [
-                { key: "zh-CN", label: "简体中文" },
-                { key: "en-US", label: "English" },
+                { key: "zh-CN", label: "简体中文", extra: language === "zh-CN" ? <CheckOutlined aria-hidden="true" /> : undefined },
+                { key: "en-US", label: "English", extra: language === "en-US" ? <CheckOutlined aria-hidden="true" /> : undefined },
               ],
               onClick: ({ key }) => setLanguage(key as Language),
             }}
           >
-            <Tooltip title="Language">
-              <Button type="text" size="small" aria-label="language" icon={<GlobalOutlined />} />
-            </Tooltip>
+            {collapsed ? (
+              <Tooltip placement="right" title={t("language.label", { defaultValue: "切换语言" })}>
+                <Button type="text" size="small" aria-label={t("language.label", { defaultValue: "Language" })} icon={<GlobalOutlined />} />
+              </Tooltip>
+            ) : (
+              <Button
+                type="text"
+                size="small"
+                className="sidebar-utility-btn"
+                aria-label={`${t("language.label", { defaultValue: "Language" })}: ${language === "zh-CN" ? "中文" : "EN"}`}
+                icon={<GlobalOutlined />}
+              >
+                {language === "zh-CN" ? "中文" : "EN"}
+              </Button>
+            )}
           </Dropdown>
           {!me.developmentIdentity && (
-            <Tooltip title={t("auth.logout")}>
+            <Tooltip placement={collapsed ? "right" : "top"} title={t("auth.logout")}>
               <Button type="text" size="small" aria-label={t("auth.logout")} icon={<LogoutOutlined />} onClick={() => void logout()} />
             </Tooltip>
           )}
-        </Space>
-        {!collapsed && <span className="sidebar-language">{language === "zh-CN" ? "简体中文" : "English"}</span>}
+        </div>
       </div>
     </Flex>
   );
@@ -196,8 +242,17 @@ export function AppShell() {
     return !needle || kb.name.toLowerCase().includes(needle) || kb.description.toLowerCase().includes(needle);
   });
 
+  function selectKnowledgeBase(kbId: string) {
+    setSearchOpen(false);
+    setSearch("");
+    navigate(`/knowledge-bases/${kbId}`);
+  }
+
   return (
     <Layout className="app-shell">
+      <a className="skip-link" href="#main-content">
+        {t("nav.skipToContent", { defaultValue: "跳转到正文" })}
+      </a>
       {compact ? (
         <Drawer
           open={drawerOpen}
@@ -214,7 +269,7 @@ export function AppShell() {
           className="app-sider"
           theme="light"
           width={width}
-          collapsedWidth={48}
+          collapsedWidth={56}
           collapsed={collapsed}
           trigger={null}
         >
@@ -243,24 +298,32 @@ export function AppShell() {
       )}
       <Layout className="app-main">
         <header className="app-topbar">
-          <Flex align="center" gap={8}>
+          <Flex align="center">
             <Button
               type="text"
               aria-label={compact ? "open navigation" : collapsed ? "expand navigation" : "collapse navigation"}
               icon={compact ? <MenuOutlined /> : collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
               onClick={() => (compact ? setDrawerOpen(true) : setCollapsed(!collapsed))}
             />
-            <Button type="text" className="global-search-trigger" icon={<SearchOutlined />} onClick={() => setSearchOpen(true)}>
-              {t("nav.search")}
-              <kbd>⌘K</kbd>
-            </Button>
           </Flex>
+          <div className="app-topbar-center">
+            <Button type="text" className="global-search-trigger" onClick={() => setSearchOpen(true)}>
+              <span className="global-search-trigger-label">
+                <SearchOutlined aria-hidden="true" />
+                <span>{t("nav.search")}</span>
+              </span>
+              <kbd aria-hidden="true">⌘K</kbd>
+            </Button>
+          </div>
           <Flex align="center" gap={8}>
-            <Typography.Text type="secondary" className="topbar-tenant">{t("auth.verified")}</Typography.Text>
+            <span className="topbar-status-pill">
+              <span className="topbar-status-dot" aria-hidden="true" />
+              <span>{t("auth.verified")}</span>
+            </span>
           </Flex>
         </header>
-        <Content className="app-content">
-          <Suspense fallback={<div className="route-pending"><Spin size="large" /></div>}>
+        <Content id="main-content" tabIndex={-1} className="app-content">
+          <Suspense fallback={<div className="route-pending" role="status"><Spin size="large" /></div>}>
             <Outlet />
           </Suspense>
         </Content>
@@ -269,35 +332,51 @@ export function AppShell() {
       <Modal
         open={searchOpen}
         footer={null}
-        onCancel={() => setSearchOpen(false)}
+        onCancel={() => { setSearchOpen(false); setSearch(""); }}
         title={t("nav.search")}
-        width={560}
+        width={580}
+        className="spotlight-modal"
       >
         <Input
           autoFocus
+          className="spotlight-input"
           prefix={<SearchOutlined />}
           value={search}
           onChange={(event) => setSearch(event.target.value)}
-          placeholder={t("knowledgeBase.searchPlaceholder")}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (filtered.length === 1) {
+              event.preventDefault();
+              selectKnowledgeBase(filtered[0].id);
+            }
+          }}
+          placeholder={t("nav.searchHint", { defaultValue: t("knowledgeBase.searchPlaceholder") })}
           aria-label={t("nav.search")}
         />
-        <List
-          className="search-results"
-          dataSource={filtered}
-          locale={{ emptyText: t("knowledgeBase.empty") }}
-          renderItem={(kb) => (
-            <List.Item
-              className="search-result"
-              onClick={() => {
-                setSearchOpen(false);
-                setSearch("");
-                navigate(`/knowledge-bases/${kb.id}`);
-              }}
-            >
-              <List.Item.Meta title={kb.name} description={kb.description || kb.id} />
-            </List.Item>
-          )}
-        />
+        {filtered.length === 0 ? (
+          <Typography.Paragraph type="secondary" style={{ marginTop: 14, marginBottom: 4 }}>
+            {search ? t("knowledgeBase.noMatch") : t("knowledgeBase.empty")}
+          </Typography.Paragraph>
+        ) : (
+          <ul className="search-results">
+            {filtered.map((kb) => (
+              <li key={kb.id} className="search-result">
+                <button
+                  type="button"
+                  className="search-result-btn"
+                  onClick={() => selectKnowledgeBase(kb.id)}
+                >
+                  <span className="search-result-main">
+                    <span className="search-result-title">{kb.name}</span>
+                    <span className="search-result-desc">{kb.description || kb.id}</span>
+                  </span>
+                  <span className="search-result-enter" aria-hidden="true">↵</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </Modal>
     </Layout>
   );

@@ -468,7 +468,7 @@ Rerank 适配器由 `RERANK_SOURCE` 选择（`none` 直通 / `lexical` 离线词
 
 | 区域 | 内容 | 关键规则 |
 | --- | --- | --- |
-| 知识库工作台 | 搜索、排序、卡片网格、新建/编辑入口 | 卡片显示名称、描述、能力徽标（向量/关键词/知识页/关系图谱）与更新时间；只列当前用户可读的知识库；卡片点击进入详情，更多操作放溢出菜单 |
+| 知识库工作台 | 搜索、排序、卡片/列表视图切换、新建/向导入口 | 页头右上角放置新建与配置向导入口，下方单行工具条整合筛选/排序/总数与视图切换；卡片固定单行标题（带全名 Tooltip）、双行描述高度与水平齐平基线，点击卡片或底栏“打开”进入详情，更多操作放顶部溢出菜单 |
 | 知识库详情 | 文档、成员、知识整理三个页签 + 可收起问答面板 | 文档页签默认：左侧文件夹树以知识库名称为根节点，顶层文件夹挂在根下，支持内联新建（输入框 + ✓/✗）与悬浮新建子文件夹，移动文档/文件夹与上级文件夹下拉复用同一树形层级（根节点为知识库名），文件夹栏与文档列表等高；成员/知识整理页签占满工作区并在卡片内滚动，运行表固定列宽、窄屏横向滚动；页头“问答”打开右侧内嵌聊天框（历史会话 Popover、新建会话留在本页，≤1100px 改为抽屉）；成员页签只对有 `manage_members` 的用户显示，知识整理页签只展示已启用的知识页/关系图谱状态 |
 | 文档详情 | 处理状态、解析内容、Chunk、版本历史、原始预览 | 处理中显示阶段和进度，不显示空白页；版本历史、替换和回滚沿用文档生命周期 API |
 | 问答工作台 | 左侧按知识库分组的会话列表、右侧消息流/输入区/引用抽屉 | 分组行带开合文件夹图标并可折叠，悬浮分组显示新建会话图标，会话行不显示时间；只展示当前用户可读知识库的会话；流式回答显示连接/生成/完成/中断状态；返回回到会话所属知识库；引用点击回到同一文档版本和 Chunk 权限边界 |
@@ -486,24 +486,28 @@ Rerank 适配器由 `RERANK_SOURCE` 选择（`none` 直通 / `lexical` 离线词
 | 数据源 | 连接器与同步运行 | 已有 API 后接入；无 API 的功能不显示空壳 |
 | 危险区 | 删除知识库 | `knowledge_base:delete` 可见 |
 
-#### 4.6.3 视觉规范
+#### 4.6.3 视觉规范与 UI 演进（Skill 优先加载约束）
 
-视觉语言以浅灰工作区、白色卡片和轻边框为参考，落到 Ant Design 主题 token 和 CSS 变量。页面和组件不得写死颜色、圆角或阴影，明暗主题共用同一套变量。
+> **UI 改造优先规范**：当前工作台视觉规范、主题 Token 与交互细节基于 `Leonxlnx/taste-skill`、`nextlevelbuilder/ui-ux-pro-max-skill`（含 `liquid-glass` / Swiss App Shell）与 Apple Human Interface Guidelines（macOS Finder 双栏 / Spotlight / Liquid Glass）协同打造。**后期如果要改造本项目 UI 风格、更换视觉主题、调整排版密度或重构前端交互，必须优先加载以下两个 Skill，按其 Design System 与 Critique 清单生成方案后再改动代码：**
+>
+> - [`taste-skill`](https://github.com/Leonxlnx/taste-skill)：反 AI 同质化审美方向（`proof` / `directory` / `folio` / `inline` / `switchboard`）、90–95% 中性面 + 克制单主色、光学层级、发丝分隔与真实工具文案准则；
+> - [`ui-ux-pro-max-skill`](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill)：企业工作台 `App Shell` 与 `liquid-glass` 设计系统（`--design-system`）、WCAG 2.1 AA 对比度/焦点/跳链规范、CJK IME 组合输入守卫、骨架屏防抖动（CLS）、减透明/减动态降级与明暗主题一致性校验。
+
+视觉语言采用「Apple Human Interface 空间质感（macOS 分组侧栏 + Liquid Glass 顶栏/Copilot 面板 + 嵌入式胶囊控件 + Finder 双栏工作区）+ 矿物雪花膏浅灰/碳黑底 + 克制植物翠绿强调色」，落到 [theme.ts](web/src/theme.ts) 的 Ant Design Token 与 [styles.css](web/src/styles.css) CSS 变量单一数据源。页面和组件不得写死颜色、圆角或阴影，明暗主题共用同一套语义 Token。
 
 | 类别 | 规则 |
 | --- | --- |
-| 品牌色 | 主色 `#07C05F`；hover `#08DD6E`；active `#06B04D`；浅底 `#E9F8EC`；focus ring 为主色 20%；禁用 `#8CE0AF` |
-| 中性色 | 页面 `#F3F3F3`；侧边栏 `#F9F9F9`；容器 `#FFFFFF`；hover `#F3F3F3`；描边 `#DCDCDC`；主文字 90% 黑、次文字 60%、占位 40%、禁用 26% |
-| 功能色 | 成功 `#00A870`；警告 `#ED7B2F`；错误 `#E34D59`；信息使用品牌色或中性色，不新增第五套语义色 |
-| 圆角 | 2 / 3 / 6 / 9 / 12 / 999px；卡片 9px，按钮和输入 3-6px，徽标 999px |
-| 阴影 | 三级阴影，默认卡片只用 1 级；hover 用边框色变化 + 轻阴影，不做位移动画 |
-| 字体 | 系统字体栈（`-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`）；正文 14px，辅助 12px，大正文 16px，页面标题 24-28px；等宽字体用于 ID、配置 JSON 和日志 |
-| 间距 | 4 / 8 / 12 / 16 / 24 / 32px；卡片内边距 12-16px，页面内容边距 24px，设置行上下间距 16px |
-| 布局 | 侧边栏 260px（折叠 48px）；设置面板 1080×780；卡片网格 `repeat(auto-fill, minmax(260px, 1fr))`，间距 10px，卡片最小高度 132px |
-| 动效 | 120ms（hover/focus）/ 200ms（面板）；只动颜色、透明度和阴影；`prefers-reduced-motion` 下关闭非必要动画 |
-| 主题 | 明 / 暗 / 跟随系统；Ant Design `ConfigProvider` + CSS 变量单一主题源；切换写入用户偏好，不刷新页面 |
-| 响应式 | ≥1280px 展开侧边栏；1024-1279px 允许折叠；768-1023px 默认折叠、设置面板 92vw；<768px 侧边栏改抽屉、卡片单列、设置面板全屏、表格改卡片列表 |
-| 可访问性 | 所有操作可键盘到达；focus-visible 2px 品牌色描边；图标按钮有 `aria-label`；正文对比度 ≥4.5:1；状态不只靠颜色区分 |
+| 品牌色 | 浅色主色 `#056D37`（hover `#045C2E`、active `#034B25`、浅底 `rgba(5, 109, 55, 0.10)`、focus ring 20%）；暗色主色 `#34D399`（hover `#6EE7B7`、active `#10B981`、填充按钮文字 `#032215`），均满足 WCAG AA 正文/控件对比度 |
+| 中性色 | 浅色：画布 `#F5F5F7`、半透明侧栏 `rgba(238,239,242,0.82)`、卡片 `#FFFFFF`、嵌入式控件底 `rgba(120,120,128,0.08)`、主文字 `#1D1D1F`、次文字 `#424245`、辅助文字 `#55555A`、发丝分隔 `rgba(0,0,0,0.065)`；暗色：画布 `#0C0D0E`、半透明侧栏 `rgba(20,21,23,0.84)`、容器 `#161719`、浮层 `rgba(30,32,35,0.92)`、发丝分隔 `rgba(255,255,255,0.08)` |
+| 功能色 | 成功 `#047857`（暗 `#4ADE80`）；警告 `#B45309`（暗 `#FBBF24`）；错误 `#B42318`（暗 `#F87171`）；状态必须同时带文字/图标/状态点，不靠颜色单独表达 |
+| 圆角 | Apple Squircle 连续圆角层级：浮层/Spotlight 18px，卡片与工作区双栏面板 16px，子区块/分块卡 12px，按钮与输入框 10px，嵌入式胶囊控件与操作按钮 `999px` |
+| 材质与阴影 | 导航侧栏、顶栏、知识库 Copilot 与登录浮层克制使用 `backdrop-filter: blur(20px-28px) saturate(180%)`，正文内容保持高对比实体底面，并在 `prefers-reduced-transparency: reduce` 下自动回退不透明表面；卡片使用轻接触影 + 光学发丝边 |
+| 字体 | Apple 优先可读字体栈（`"SF Pro Text", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Noto Sans SC", ...`）；页头标题 1.85rem `-0.03em`，等宽代码/序号使用 `"SF Mono" / "JetBrains Mono"`；计数、版本、时间戳、配额、块序号 `#N` 与输入计量统一 `tabular-nums` |
+| 间距与结构 | 主工作区 `28px 36px 48px`（`gap: 20px`），卡片内边距 `22px`；知识库卡片采用单行标题锁定与等高基线排布，提供「卡片视图 / 列表视图」分段切换；详情页为等高 Finder 文件夹栏与文档主面板（`≤356px` 磨砂 Copilot 分屏时固定操作列使用不透明实色防透字） |
+| 动效 | `160ms–200ms cubic-bezier(0.32, 0.72, 0, 1)` 弹簧微交互（卡片悬浮上移 2px、打开箭头右移 2px）；`prefers-reduced-motion: reduce` 下自动关闭非必要动画与过渡 |
+| 主题 | 明 / 暗 / 跟随系统；Ant Design `ConfigProvider` + CSS 变量 + `<meta name="theme-color">`（`#F5F5F7` / `#0C0D0E`）同步切换，登录页与工作台均支持即时切换 |
+| 响应式 | ≥1280px 展开侧边栏；1024–1279px 允许折叠；768–1023px 默认折叠；<768px 侧边栏改抽屉、卡片单列、输入框/主操作保持触控友好高度，375/768/1280px 无横向溢出 |
+| 可访问性 | 顶部隐藏式跳链 `.skip-link`（`#main-content`）；全键盘可达与高对比度 `focus-visible` 2px 描边；全局搜索结果/卡片操作使用语义 `<button>`；输入框显式关联 `<label for>`；对话与内联创建输入具备 CJK IME 组合输入守卫（`isComposing` / `keyCode === 229`）；骨架屏 `LoadingBlock` 避免加载闪烁与 CLS；所有页面通过 WCAG 2.1 AA 自动化扫描 |
 
 #### 4.6.4 核心交互
 

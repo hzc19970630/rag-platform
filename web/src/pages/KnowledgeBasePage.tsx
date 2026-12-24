@@ -136,7 +136,7 @@ export function KnowledgeBasePage() {
     }
   }
 
-  if (knowledgeBase.isLoading) return <LoadingBlock />;
+  if (knowledgeBase.isLoading) return <LoadingBlock variant="detail" />;
   if (knowledgeBase.error) return <QueryFallback error={knowledgeBase.error} retry={() => void knowledgeBase.refetch()} />;
   const kb = knowledgeBase.data;
   if (!kb) return null;
@@ -273,6 +273,7 @@ export function KnowledgeBasePage() {
         ) : (
           <div className="kb-chat-empty">
             <EmptyState
+              compact
               description={t("chat.noConversations")}
               action={creatingSession ? undefined : () => void startSession()}
               actionLabel={t("chat.newConversation")}
@@ -290,10 +291,12 @@ export function KnowledgeBasePage() {
         title={kb.name}
         description={kb.description || t("knowledgeBase.noDescription")}
         extra={(
-          <Space wrap>
-            <Button icon={<ArrowLeftOutlined />} onClick={() => navigate("/knowledge-bases")}>{t("common.back")}</Button>
+          <Space wrap size={8}>
+            <Button shape="round" icon={<ArrowLeftOutlined />} onClick={() => navigate("/knowledge-bases")}>{t("common.back")}</Button>
             {canChat && (
               <Button
+                shape="round"
+                type={chatOpen ? "primary" : "default"}
                 icon={<MessageOutlined />}
                 data-testid="kb-chat-toggle"
                 aria-expanded={chatOpen}
@@ -302,14 +305,19 @@ export function KnowledgeBasePage() {
                 {t("knowledgeBase.chat")}
               </Button>
             )}
-            <Button icon={<SettingOutlined />} onClick={openSettings} disabled={!configuration.data}>{t("knowledgeBase.settings")}</Button>
+            <Button shape="round" icon={<SettingOutlined />} onClick={openSettings} disabled={!configuration.data}>{t("knowledgeBase.settings")}</Button>
           </Space>
         )}
       />
-      <Space size={8} wrap className="kb-summary">
-        <Typography.Text type="secondary">{t("knowledgeBase.updated")} {formatTime(kb.updatedAt)}</Typography.Text>
-      </Space>
-      {configuration.error && <Alert type="error" showIcon message={t("settings.configLoadFailed")} description={configuration.error instanceof Error ? configuration.error.message : undefined} className="settings-alert" />}
+      <div className="kb-summary">
+        {strategy?.vector_enabled && <span className="kb-meta-chip">{t("knowledgeBase.vector")}</span>}
+        {strategy?.keyword_enabled && <span className="kb-meta-chip">{t("knowledgeBase.keyword")}</span>}
+        {strategy?.wiki_enabled && <span className="kb-meta-chip">{t("knowledgeBase.wiki")}</span>}
+        {strategy?.graph_enabled && <span className="kb-meta-chip">{t("knowledgeBase.graph")}</span>}
+        {kb.embeddingModel && <span className="kb-meta-chip mono-small">{kb.embeddingModel}</span>}
+        <Typography.Text type="secondary" className="tabular-nums">{t("knowledgeBase.updated")} {formatTime(kb.updatedAt)}</Typography.Text>
+      </div>
+      {configuration.error && <Alert type="error" showIcon title={t("settings.configLoadFailed")} description={configuration.error instanceof Error ? configuration.error.message : undefined} className="settings-alert" />}
       <div className="kb-detail-body">
         <Tabs activeKey={activeTab} onChange={setTab} items={tabItems} className="kb-tabs" />
         {canChat && wideChat && chatOpen && (
@@ -641,7 +649,6 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
     {
       title: t("document.name"),
       key: "name",
-      width: 280,
       render: (_, item) => (
         <div className="doc-name">
           <span data-testid="document-name" data-document-id={item.document.id}>
@@ -649,15 +656,15 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
               {item.document.filename}
             </Typography.Link>
           </span>
+          <span className="doc-submeta tabular-nums">{`v${item.version.version} · ${formatSize(item.version.sizeBytes)}`}</span>
         </div>
       ),
     },
-    { title: t("document.status"), key: "status", width: 150, render: (_, item) => <DocumentStatusBadge status={item.version.status} /> },
-    { title: t("document.version"), key: "version", width: 120, render: (_, item) => `v${item.version.version} · ${formatSize(item.version.sizeBytes)}` },
+    { title: t("document.status"), key: "status", width: 96, render: (_, item) => <DocumentStatusBadge status={item.version.status} /> },
     {
       title: t("document.tags"),
       key: "tags",
-      width: 200,
+      width: 92,
       render: (_, item) => item.tags.length === 0
         ? <Typography.Text type="secondary">-</Typography.Text>
         : (
@@ -671,16 +678,27 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
           </Space>
         ),
     },
-    { title: t("common.updatedAt"), key: "updated", width: 180, render: (_, item) => formatTime(item.document.updatedAt) },
+    { title: t("common.updatedAt"), key: "updated", width: 142, render: (_, item) => <span className="doc-time tabular-nums">{formatTime(item.document.updatedAt)}</span> },
     {
       title: t("common.actions"),
       key: "actions",
-      width: 230,
+      width: 136,
+      fixed: "right",
       render: (_, item) => (
-        <Space wrap>
-          <Button size="small" onClick={() => navigate(`/documents/${item.document.id}?from=${encodeURIComponent(knowledgeBaseId)}`)}>{t("knowledgeBase.details")}</Button>
-          {canWrite && <Button size="small" loading={replacing === item.document.id} onClick={() => startReplace(item.document.id)}>{t("knowledgeBase.replace")}</Button>}
-          {canDelete && <Button size="small" danger onClick={() => remove(item)}>{t("common.delete")}</Button>}
+        <Space size={2} className="table-actions">
+          <Button className="table-action-btn" type="text" size="small" onClick={() => navigate(`/documents/${item.document.id}?from=${encodeURIComponent(knowledgeBaseId)}`)}>
+            {t("knowledgeBase.details")}
+          </Button>
+          {canWrite && (
+            <Button className="table-action-btn" type="text" size="small" loading={replacing === item.document.id} onClick={() => startReplace(item.document.id)}>
+              {t("knowledgeBase.replace")}
+            </Button>
+          )}
+          {canDelete && (
+            <Button className="table-action-btn" type="text" size="small" danger onClick={() => remove(item)}>
+              {t("common.delete")}
+            </Button>
+          )}
         </Space>
       ),
     },
@@ -705,32 +723,32 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
         />
         <div className="kb-documents-main">
           <Flex justify="space-between" align="center" gap={12} wrap="wrap" className="tab-toolbar">
-            <Space>
-              <Typography.Text strong>{t("knowledgeBase.tabs.documents")}</Typography.Text>
-              <Tag>{items.length}</Tag>
+            <Space size={10}>
+              <Typography.Text strong style={{ fontSize: "0.96rem" }}>{t("knowledgeBase.tabs.documents")}</Typography.Text>
+              <span className="kb-count-pill">{items.length}</span>
               {processing && <Tag color="processing">{t("document.processingTag")}</Tag>}
             </Space>
-            <Space wrap>
+            <Space wrap size={8}>
               <Select
                 mode="multiple"
                 allowClear
                 size="small"
-                className="tag-filter"
+                className="tag-filter recessed-select"
                 placeholder={t("tag.filter")}
                 value={tagFilter}
                 onChange={(values) => { setTagFilter(values); setSelected([]); }}
                 options={tags.map((tag) => ({ value: tag.id, label: tag.name }))}
                 data-testid="tag-filter"
               />
-              <Button size="small" icon={<TagsOutlined />} onClick={() => setTagManagerOpen(true)}>{t("tag.manage")}</Button>
-              <Button size="small" icon={<ReloadOutlined />} onClick={() => void refresh()}>{t("common.refresh")}</Button>
+              <Button size="small" shape="round" icon={<TagsOutlined />} onClick={() => setTagManagerOpen(true)}>{t("tag.manage")}</Button>
+              <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void refresh()}>{t("common.refresh")}</Button>
               {canWrite && (
                 <>
-                  <Button size="small" type="primary" icon={<UploadOutlined />} onClick={() => uploadRef.current?.click()}>
+                  <Button size="small" shape="round" type="primary" icon={<UploadOutlined />} onClick={() => uploadRef.current?.click()}>
                     {t("knowledgeBase.upload")}
                   </Button>
                   {uploadQueue.jobs.length > 0 && (
-                    <Button size="small" onClick={() => uploadQueue.setOpen(true)}>{t("upload.title")}</Button>
+                    <Button size="small" shape="round" onClick={() => uploadQueue.setOpen(true)}>{t("upload.title")}</Button>
                   )}
                   <input ref={uploadRef} data-testid="document-upload-input" type="file" accept={accept} multiple hidden onChange={(event) => void upload(event)} />
                   <input ref={replaceRef} data-testid="document-replace-input" type="file" accept={accept} hidden onChange={(event) => void replace(event)} />
@@ -738,7 +756,7 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
               )}
             </Space>
           </Flex>
-          <Typography.Paragraph type="secondary">{t("knowledgeBase.uploadHint")}</Typography.Paragraph>
+          <Typography.Paragraph type="secondary" className="kb-upload-hint">{t("knowledgeBase.uploadHint")}</Typography.Paragraph>
           {selected.length > 0 && (
             <Flex align="center" gap={8} wrap className="batch-bar">
               <Typography.Text strong>{t("batch.selected", { count: selected.length })}</Typography.Text>
@@ -767,11 +785,17 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
               <Button size="small" type="text" onClick={() => setSelected([])}>{t("common.cancel")}</Button>
             </Flex>
           )}
-          {documents.isLoading && <LoadingBlock />}
+          {documents.isLoading && <LoadingBlock variant="list" />}
           {documents.error && <QueryFallback error={documents.error} retry={() => void refresh()} />}
           {!documents.isLoading && items.length === 0 && (
             filtered
-              ? <EmptyState description={t("knowledgeBase.noMatchDocuments")} />
+              ? (
+                <EmptyState
+                  description={t("knowledgeBase.noMatchDocuments")}
+                  action={() => { setFolderKey(FOLDER_ALL); setTagFilter([]); setSelected([]); }}
+                  actionLabel={t("knowledgeBase.clearFilters", { defaultValue: "清除筛选" })}
+                />
+              )
               : (
                 <EmptyState
                   description={t("knowledgeBase.noDocuments")}
@@ -787,9 +811,10 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
               columns={columns}
               dataSource={items}
               pagination={false}
-              scroll={{ x: 1080 }}
+              scroll={{ x: 640 }}
               tableLayout="fixed"
               rowSelection={(canWrite || canDelete) ? {
+                columnWidth: 36,
                 selectedRowKeys: selected,
                 onChange: (keys) => setSelected(keys.map(String)),
               } : undefined}

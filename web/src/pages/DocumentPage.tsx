@@ -1,5 +1,5 @@
-import { ArrowLeftOutlined, EditOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
-import { Alert, App, Button, Card, Collapse, Drawer, Flex, Input, List, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
+import { ArrowLeftOutlined, CopyOutlined, EditOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
+import { Alert, App, Button, Card, Collapse, Drawer, Flex, Input, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { startTransition, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -76,8 +76,27 @@ export function DocumentPage() {
     setEditReason("");
   }
 
+  const editByteLength = new TextEncoder().encode(editContent).length;
+  const maxEditBytes = 64 * 1024;
+  const editReasonRunes = Array.from(editReason.trim()).length;
+  const maxEditReasonRunes = 500;
+  const overEditLimit = editByteLength > maxEditBytes || editReasonRunes > maxEditReasonRunes;
+
+  async function copyRevisionContent(contentText: string) {
+    if (!navigator.clipboard?.writeText) {
+      message.error(t("document.copyFailed", { defaultValue: "无法写入剪贴板" }));
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(contentText);
+      message.success(t("document.copied", { defaultValue: "已复制片段内容" }));
+    } catch {
+      message.error(t("document.copyFailed", { defaultValue: "无法写入剪贴板" }));
+    }
+  }
+
   async function saveChunkEdit() {
-    if (!editingChunk || savingEdit) return;
+    if (!editingChunk || savingEdit || overEditLimit) return;
     const trimmed = editContent.trim();
     if (!trimmed || editContent === editingChunk.content) return;
     setSavingEdit(true);
@@ -114,7 +133,7 @@ export function DocumentPage() {
   const [restoring, setRestoring] = useState("");
   const [reparsing, setReparsing] = useState(false);
 
-  if (status.isLoading) return <LoadingBlock />;
+  if (status.isLoading) return <LoadingBlock variant="detail" />;
   if (status.error) return <QueryFallback error={status.error} retry={() => void status.refetch()} />;
   const data = status.data;
   if (!data) return null;
@@ -206,10 +225,10 @@ export function DocumentPage() {
         title={data.document.filename}
         description={[currentVersion ? `v${currentVersion.version}` : "", documentStatusLabel(t, data.version.status)].filter(Boolean).join(" · ")}
         extra={(
-          <Space wrap>
-            <Button icon={<ArrowLeftOutlined />} onClick={back}>{t("common.back")}</Button>
-            {canWrite && <Button icon={<ReloadOutlined />} loading={reparsing} onClick={() => void reparse()}>{t("document.reparse")}</Button>}
-            {data.previewable && <Button icon={<FileSearchOutlined />} onClick={() => void preview()}>{t("document.original")}</Button>}
+          <Space wrap size={8}>
+            <Button shape="round" icon={<ArrowLeftOutlined />} onClick={back}>{t("common.back")}</Button>
+            {canWrite && <Button shape="round" icon={<ReloadOutlined />} loading={reparsing} onClick={() => void reparse()}>{t("document.reparse")}</Button>}
+            {data.previewable && <Button shape="round" icon={<FileSearchOutlined />} onClick={() => void preview()}>{t("document.original")}</Button>}
           </Space>
         )}
       />
@@ -226,7 +245,7 @@ export function DocumentPage() {
             className="settings-alert"
             type={data.version.status === "FAILED" ? "error" : "info"}
             showIcon
-            message={data.version.status === "FAILED" ? documentFailureText(t, data.version.errorCode) : t("document.processing")}
+            title={data.version.status === "FAILED" ? documentFailureText(t, data.version.errorCode) : t("document.processing")}
           />
         )}
         <Collapse
@@ -273,7 +292,7 @@ export function DocumentPage() {
           <Typography.Paragraph className="quote">{focused.data.content}</Typography.Paragraph>
         </Card>
       )}
-      {focused.error && <Alert type="warning" showIcon message={t("document.citationLoadFailed")} />}
+      {focused.error && <Alert type="warning" showIcon title={t("document.citationLoadFailed")} />}
 
       <IndexCoverageCard documentId={documentId} knowledgeBaseId={data.document.knowledgeBaseId} canWrite={canWrite} />
 
@@ -319,7 +338,7 @@ export function DocumentPage() {
                       <Alert
                         type="warning"
                         showIcon
-                        message={t("document.truncatedWarning", {
+                        title={t("document.truncatedWarning", {
                           indexedRows: content.data.indexedRows ?? 0,
                           totalRows: content.data.totalRows ?? 0,
                           indexedSheets: content.data.indexedSheets ?? 0,
@@ -364,41 +383,56 @@ export function DocumentPage() {
             )}
           </Card>
 
-          <Card className="detail-card" title={t("document.chunks")} extra={<Tag>{t("document.chunkCount", { count: chunkItems.length })}</Tag>}>
-            {chunks.isLoading && <LoadingBlock />}
+          <Card className="detail-card" title={t("document.chunks")} extra={<Tag className="tabular-nums">{t("document.chunkCount", { count: chunkItems.length })}</Tag>}>
+            {chunks.isLoading && <LoadingBlock variant="list" />}
             {chunks.error && <QueryFallback error={chunks.error} retry={() => void chunks.refetch()} />}
-            {!chunks.isLoading && chunkItems.length === 0 && <Alert type="info" showIcon message={t("document.noChunks")} />}
-            <List
-              className="chunk-list"
-              dataSource={chunkItems}
-              renderItem={(chunk) => (
-                <List.Item key={chunk.chunkId} className={chunk.chunkId === chunkId ? "chunk focused" : "chunk"}>
-                  <div className="chunk-body" style={{ width: "100%" }}>
-                    <Flex justify="space-between" align="center" gap={8} wrap="wrap">
-                      <Space size={8} wrap>
-                        <Typography.Text type="secondary">
-                          #{chunk.ordinal} · {t("document.position", { page: chunk.pageNumber })} · {chunk.headingPath || t("document.noHeading")}
-                        </Typography.Text>
-                        <Tag>{t("document.revisionTag", { revision: chunk.currentRevision || chunk.chunkRevision || 1 })}</Tag>
-                      </Space>
-                      <Space size={4}>
-                        {chunk.parentId !== "" && (
-                          <Button size="small" icon={<HistoryOutlined />} onClick={() => setHistoryChunk(chunk)}>
-                            {t("document.revisionHistory")}
-                          </Button>
-                        )}
-                        {canWrite && chunk.editable && (
-                          <Button size="small" icon={<EditOutlined />} onClick={() => openEditModal(chunk)}>
-                            {t("document.editChunk")}
-                          </Button>
-                        )}
-                      </Space>
-                    </Flex>
-                    <Typography.Paragraph className="chunk-text">{chunk.content}</Typography.Paragraph>
-                  </div>
-                </List.Item>
-              )}
-            />
+            {!chunks.isLoading && chunkItems.length === 0 && <Alert type="info" showIcon title={t("document.noChunks")} />}
+            {chunkItems.length > 0 && (
+              <ul className="chunk-list">
+                {chunkItems.map((chunk) => {
+                  const isParent = chunk.parentId === "";
+                  const rev = chunk.currentRevision || chunk.chunkRevision || 1;
+                  const itemClass = [
+                    "chunk",
+                    isParent ? "chunk-parent" : "chunk-child",
+                    chunk.chunkId === chunkId ? "focused" : "",
+                  ].filter(Boolean).join(" ");
+                  return (
+                    <li key={chunk.chunkId} className={itemClass}>
+                      <div className="chunk-body" style={{ width: "100%" }}>
+                        <Flex justify="space-between" align="center" gap={8} wrap="wrap">
+                          <Space size={8} wrap className="chunk-meta-row">
+                            <span className="chunk-ordinal">#{chunk.ordinal}</span>
+                            <Typography.Text type="secondary">
+                              {t("document.position", { page: chunk.pageNumber })} · {chunk.headingPath || t("document.noHeading")}
+                            </Typography.Text>
+                            <Tag color={isParent ? undefined : rev > 1 ? "blue" : undefined} className="tabular-nums">
+                              {t("document.revisionTag", { revision: rev })}
+                            </Tag>
+                            {isParent && (
+                              <Tag>{t("document.chunkKindParent", { defaultValue: "父结构块" })}</Tag>
+                            )}
+                          </Space>
+                          <Space size={4}>
+                            {!isParent && (
+                              <Button size="small" icon={<HistoryOutlined />} onClick={() => setHistoryChunk(chunk)}>
+                                {t("document.revisionHistory")}
+                              </Button>
+                            )}
+                            {canWrite && chunk.editable && (
+                              <Button size="small" icon={<EditOutlined />} onClick={() => openEditModal(chunk)}>
+                                {t("document.editChunk")}
+                              </Button>
+                            )}
+                          </Space>
+                        </Flex>
+                        <Typography.Paragraph className="chunk-text">{chunk.content}</Typography.Paragraph>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
             {chunks.hasNextPage && (
               <Flex justify="center" className="load-more">
                 <Button loading={chunks.isFetchingNextPage} onClick={() => void chunks.fetchNextPage()}>{t("document.loadMore")}</Button>
@@ -414,13 +448,27 @@ export function DocumentPage() {
             okText={t("document.saveRevision")}
             confirmLoading={savingEdit}
             okButtonProps={{
-              disabled: !editingChunk || !editContent.trim() || editContent === editingChunk.content,
+              disabled: !editingChunk || !editContent.trim() || editContent === editingChunk.content || overEditLimit,
             }}
           >
             <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+              {editingChunk && (
+                <div className="chunk-edit-hint">
+                  {t("document.chunkEditImpactHint", {
+                    defaultValue: "保存将生成不可变修订 r{{next}}，仅对当前片段重新向量化并标记知识页/图谱待更新，不影响其他片段。",
+                    next: (editingChunk.currentRevision || 1) + 1,
+                  })}
+                </div>
+              )}
               <div>
-                <Typography.Text strong>{t("document.chunkContent")}</Typography.Text>
+                <Flex justify="space-between" align="center" gap={8} style={{ marginBottom: 4 }}>
+                  <label htmlFor="chunk-edit-content" className="login-field-label">{t("document.chunkContent")}</label>
+                  <span className={editByteLength > maxEditBytes ? "chunk-edit-meter chunk-edit-meter-over" : "chunk-edit-meter"}>
+                    {`${editByteLength} / 64 KB`}
+                  </span>
+                </Flex>
                 <Input.TextArea
+                  id="chunk-edit-content"
                   aria-label={t("document.chunkContent")}
                   rows={6}
                   value={editContent}
@@ -428,8 +476,14 @@ export function DocumentPage() {
                 />
               </div>
               <div>
-                <Typography.Text strong>{t("document.editReason")}</Typography.Text>
+                <Flex justify="space-between" align="center" gap={8} style={{ marginBottom: 4 }}>
+                  <label htmlFor="chunk-edit-reason" className="login-field-label">{t("document.editReason")}</label>
+                  <span className={editReasonRunes > maxEditReasonRunes ? "chunk-edit-meter chunk-edit-meter-over" : "chunk-edit-meter"}>
+                    {`${editReasonRunes} / 500`}
+                  </span>
+                </Flex>
                 <Input
+                  id="chunk-edit-reason"
                   aria-label={t("document.editReason")}
                   placeholder={t("document.editReasonPlaceholder")}
                   value={editReason}
@@ -445,37 +499,52 @@ export function DocumentPage() {
             title={historyChunk ? `${t("document.revisionHistory")} · #${historyChunk.ordinal}` : t("document.revisionHistory")}
             onClose={() => setHistoryChunk(null)}
           >
-            {chunkRevisions.isLoading && <LoadingBlock />}
+            {chunkRevisions.isLoading && <LoadingBlock variant="list" />}
             {chunkRevisions.error && <QueryFallback error={chunkRevisions.error} retry={() => void chunkRevisions.refetch()} />}
             {!chunkRevisions.isLoading && !chunkRevisions.error && (chunkRevisions.data?.items?.length ?? 0) === 0 && (
               <Alert type="info" showIcon title={t("document.noRevisions")} />
             )}
-            <List
-              dataSource={chunkRevisions.data?.items ?? []}
-              renderItem={(item) => (
-                <List.Item key={item.id}>
-                  <Space orientation="vertical" size={4} style={{ width: "100%" }}>
-                    <Space size={8} wrap>
-                      <Tag color={item.current ? "blue" : undefined}>
-                        {item.current
-                          ? t("document.currentRevisionTag", { revision: item.revision })
-                          : t("document.revisionTag", { revision: item.revision })}
-                      </Tag>
-                      {item.editor && (
-                        <Typography.Text type="secondary">
-                          {t("document.editorLabel")}: {item.editor}
-                        </Typography.Text>
-                      )}
-                      <Typography.Text type="secondary">{formatTime(item.createdAt)}</Typography.Text>
-                    </Space>
-                    {item.reason && <Typography.Text type="secondary">{item.reason}</Typography.Text>}
-                    <Typography.Paragraph className="chunk-text" style={{ marginBottom: 0 }}>
-                      {item.content}
-                    </Typography.Paragraph>
-                  </Space>
-                </List.Item>
-              )}
-            />
+            {(chunkRevisions.data?.items?.length ?? 0) > 0 && (
+              <ul className="revision-list">
+                {(chunkRevisions.data?.items ?? []).map((item) => (
+                  <li key={item.id}>
+                    <div className={item.current ? "revision-entry current" : "revision-entry"}>
+                      <Space orientation="vertical" size={6} style={{ width: "100%" }}>
+                        <Flex justify="space-between" align="flex-start" gap={8} wrap="nowrap">
+                          <Space size={6} wrap style={{ flex: 1, minWidth: 0 }}>
+                            <Tag color={item.current ? "green" : undefined} className="tabular-nums">
+                              {item.current
+                                ? t("document.currentRevisionTag", { revision: item.revision })
+                                : t("document.revisionTag", { revision: item.revision })}
+                            </Tag>
+                            {item.editor && (
+                              <Typography.Text type="secondary">
+                                {t("document.editorLabel")}: {item.editor}
+                              </Typography.Text>
+                            )}
+                            <Typography.Text type="secondary" className="tabular-nums">{formatTime(item.createdAt)}</Typography.Text>
+                          </Space>
+                          <Button
+                            size="small"
+                            type="text"
+                            style={{ flexShrink: 0 }}
+                            icon={<CopyOutlined />}
+                            aria-label={`${t("document.copyContent", { defaultValue: "复制内容" })} r${item.revision}`}
+                            onClick={() => void copyRevisionContent(item.content)}
+                          >
+                            {t("document.copyContent", { defaultValue: "复制内容" })}
+                          </Button>
+                        </Flex>
+                        {item.reason && <div className="revision-reason">{item.reason}</div>}
+                        <Typography.Paragraph className="chunk-text" style={{ marginBottom: 0 }}>
+                          {item.content}
+                        </Typography.Paragraph>
+                      </Space>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
           </Drawer>
         </>
       )}

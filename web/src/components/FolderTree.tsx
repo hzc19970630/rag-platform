@@ -125,12 +125,16 @@ export function FolderTree(props: Props) {
               placeholder={t("folder.name")}
               aria-label={t("folder.create")}
               onChange={(event) => setCreateName(event.target.value)}
-              onPressEnter={() => void submitCreate()}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
                   event.preventDefault();
                   cancelCreate();
+                  return;
                 }
+                if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+                event.preventDefault();
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                void submitCreate();
               }}
             />
             <Tooltip title={t("common.confirm")}>
@@ -164,7 +168,7 @@ export function FolderTree(props: Props) {
           key: folder.id,
           title: (
             <span className="folder-title">
-              <span className="folder-title-name">{folder.name}</span>
+              <span className="folder-title-name" title={folder.name}>{folder.name}</span>
               {canWrite && !editing && (
                 <span className="folder-actions">
                   <Tooltip title={t("folder.createChild")}>
@@ -219,7 +223,7 @@ export function FolderTree(props: Props) {
       key: FOLDER_ROOT,
       title: (
         <span className="folder-title">
-          <span className="folder-title-name">{knowledgeBaseName}</span>
+          <span className="folder-title-name" title={knowledgeBaseName}>{knowledgeBaseName}</span>
           {canWrite && !editing && (
             <span className="folder-actions">
               <Tooltip title={t("folder.createChild")}>
@@ -291,33 +295,36 @@ export function FolderTree(props: Props) {
           </Space>
         </Flex>
       ) : (
-        <div className="folder-panel-head">
-          <Typography.Text strong>{t("folder.title")}</Typography.Text>
-          <Space size={4}>
-            <Input
-              size="small"
-              allowClear
-              className="folder-search"
-              prefix={<SearchOutlined />}
-              placeholder={t("folder.search")}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-            />
-            {canWrite && (
-              <Tooltip title={t("folder.create")}>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<FolderAddOutlined />}
-                  aria-label={t("folder.create")}
-                  onClick={() => startCreate(parentID)}
-                />
+        <div className="folder-panel-header">
+          <div className="folder-panel-head">
+            <Typography.Text strong className="folder-panel-title">{t("folder.title")}</Typography.Text>
+            <Space size={2}>
+              {canWrite && (
+                <Tooltip title={t("folder.create")}>
+                  <Button
+                    type="text"
+                    size="small"
+                    icon={<FolderAddOutlined />}
+                    aria-label={t("folder.create")}
+                    onClick={() => startCreate(parentID)}
+                  />
+                </Tooltip>
+              )}
+              <Tooltip title={t("folder.edit")}>
+                <Button size="small" type="text" icon={<EditOutlined />} aria-label={t("folder.edit")} onClick={() => setEditing(true)} />
               </Tooltip>
-            )}
-            <Tooltip title={t("folder.edit")}>
-              <Button size="small" type="text" icon={<EditOutlined />} aria-label={t("folder.edit")} onClick={() => setEditing(true)} />
-            </Tooltip>
-          </Space>
+            </Space>
+          </div>
+          <Input
+            size="small"
+            allowClear
+            className="folder-search recessed-input"
+            prefix={<SearchOutlined />}
+            placeholder={t("folder.search")}
+            aria-label={t("folder.search")}
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
         </div>
       )}
       {query.trim() !== "" && treeData.length <= 2 && (

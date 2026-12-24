@@ -12,7 +12,6 @@ import {
   Empty,
   Flex,
   Input,
-  List,
   Space,
   Spin,
   Tag,
@@ -253,35 +252,40 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
                 </div>
               );
             case "stream-error":
-              return <Alert type="error" showIcon message={row.message} className="chat-error" />;
+              return <Alert type="error" showIcon title={row.message} className="chat-error" />;
           }
         }}
       />
 
-      <div className="chat-composer" data-testid="chat-composer">
-        <Input.TextArea
-          value={question}
-          onChange={(event) => setQuestion(event.target.value)}
-          onPressEnter={(event) => {
-            if (!event.shiftKey) {
+      <div className="chat-composer-shell">
+        <div className="chat-composer" data-testid="chat-composer">
+          <Input.TextArea
+            value={question}
+            onChange={(event) => setQuestion(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
               event.preventDefault();
-              void send();
-            }
-          }}
-          autoSize={{ minRows: 2, maxRows: 6 }}
-          placeholder={t("chat.placeholder")}
-          aria-label={t("chat.question")}
-          disabled={asking}
-        />
-        <Button
-          type="primary"
-          icon={<SendOutlined />}
-          loading={asking}
-          disabled={!question.trim() || asking}
-          onClick={() => void send()}
-        >
-          {asking ? t("chat.asking") : t("chat.ask")}
-        </Button>
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (!event.repeat) void send();
+            }}
+            autoSize={{ minRows: 2, maxRows: 6 }}
+            placeholder={t("chat.placeholder")}
+            aria-label={t("chat.question")}
+            disabled={asking}
+          />
+          <Button
+            type="primary"
+            icon={<SendOutlined />}
+            loading={asking}
+            disabled={!question.trim() || asking}
+            onClick={() => void send()}
+          >
+            {asking ? t("chat.asking") : t("chat.ask")}
+          </Button>
+        </div>
+        <div className="chat-composer-hint">
+          <span>{t("chat.composerHint", { defaultValue: "Enter 发送 · Shift+Enter 换行" })}</span>
+        </div>
       </div>
 
       <Drawer
@@ -291,11 +295,10 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
         size={480}
       >
         {citationDrawer && citationDrawer.citations.length === 0 && <Empty description={t("chat.noCitations")} />}
-        {citationDrawer && (
-          <List
-            dataSource={citationDrawer.citations}
-            renderItem={(citation) => (
-              <List.Item>
+        {citationDrawer && citationDrawer.citations.length > 0 && (
+          <ul className="citation-list" style={{ borderTop: 0, paddingTop: 0, marginTop: 0 }}>
+            {citationDrawer.citations.map((citation) => (
+              <li key={citation.index}>
                 <Flex vertical gap={6} className="citation-drawer-item">
                   <Space size={8} wrap>
                     <Tag>[{citation.index}]</Tag>
@@ -308,9 +311,9 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
                   </Typography.Text>
                   <Typography.Paragraph className="quote">{citation.quote}</Typography.Paragraph>
                 </Flex>
-              </List.Item>
-            )}
-          />
+              </li>
+            ))}
+          </ul>
         )}
       </Drawer>
     </div>
@@ -364,7 +367,7 @@ function MessageBubble(props: { item: MessageView; conversationId: string; onOpe
           ? <Typography.Paragraph>{item.message.content}</Typography.Paragraph>
           : <AnswerText content={item.message.content} citations={item.citations} onOpen={openCitation} />}
         {item.message.errorCode && (
-          <Alert type="error" showIcon message={answerFailureText(t, item.message.errorCode)} />
+          <Alert type="error" showIcon title={answerFailureText(t, item.message.errorCode)} />
         )}
         {item.citations.length > 0 && (
           <>
@@ -375,8 +378,8 @@ function MessageBubble(props: { item: MessageView; conversationId: string; onOpe
           </>
         )}
         {!isUser && item.message.status !== "FAILED" && (
-          <Space size={4} className="chat-feedback">
-            <Typography.Text type="secondary">{t("chat.feedbackPrompt")}</Typography.Text>
+          <Space size={4} wrap className="chat-feedback">
+            <Typography.Text type="secondary" className="chat-feedback-prompt">{t("chat.feedbackPrompt")}</Typography.Text>
             <Button
               data-testid="message-feedback-helpful"
               size="small"
@@ -426,6 +429,7 @@ export function CitationList(props: { citations: Citation[]; onOpen: (citation: 
 // Answer markers such as [1] become the same navigation target as the
 // citation list, so a citation always opens its chunk in document detail.
 export function AnswerText(props: { content: string; citations: Citation[]; onOpen: (citation: Citation) => void }) {
+  const { t } = useTranslation();
   const byIndex = useMemo(() => {
     const map = new Map<number, Citation>();
     for (const citation of props.citations) map.set(citation.index, citation);
@@ -439,7 +443,13 @@ export function AnswerText(props: { content: string; citations: Citation[]; onOp
         const citation = match ? byIndex.get(Number(match[1])) : undefined;
         if (!citation) return <span key={index}>{part}</span>;
         return (
-          <Button key={index} size="small" className="citation-chip" onClick={() => props.onOpen(citation)}>
+          <Button
+            key={index}
+            size="small"
+            className="citation-chip"
+            title={citation.headingPath || t("chat.citationFallback")}
+            onClick={() => props.onOpen(citation)}
+          >
             {part}
           </Button>
         );

@@ -210,7 +210,7 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
       extra={
         <Space size={4} wrap>
           {knowledgeBaseId && (
-            <Button size="small" onClick={() => setQaOpen(true)}>
+            <Button size="small" shape="round" onClick={() => setQaOpen(true)}>
               {t("tableQa.open")}
             </Button>
           )}

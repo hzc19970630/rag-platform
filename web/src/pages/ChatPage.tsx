@@ -64,7 +64,7 @@ export function ChatPage() {
   if (!canChat) {
     return (
       <div className="page">
-        <Alert type="error" showIcon message={t("common.noPermission")} description={t("chat.readRequired")} />
+        <Alert type="error" showIcon title={t("common.noPermission")} description={t("chat.readRequired")} />
       </div>
     );
   }
@@ -145,7 +145,7 @@ export function ChatPage() {
                 <Typography.Title level={4}>{current.title || t("chat.untitled")}</Typography.Title>
                 <Tag>{currentKnowledgeBaseName}</Tag>
               </Space>
-              <Typography.Text type="secondary">{formatTime(current.updatedAt)}</Typography.Text>
+              <Typography.Text type="secondary" className="tabular-nums">{formatTime(current.updatedAt)}</Typography.Text>
             </header>
             <ChatConversation conversation={current} />
           </>

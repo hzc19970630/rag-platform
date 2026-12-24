@@ -1,15 +1,30 @@
-import { ArrowRightOutlined, SafetyCertificateOutlined } from "@ant-design/icons";
-import { Alert, Button, Card, Divider, Flex, Input, Space, Spin, Typography } from "antd";
+import {
+  ArrowRightOutlined,
+  AuditOutlined,
+  CheckOutlined,
+  DesktopOutlined,
+  FileSearchOutlined,
+  GlobalOutlined,
+  MoonOutlined,
+  SafetyCertificateOutlined,
+  SunOutlined,
+} from "@ant-design/icons";
+import { Alert, Button, Card, Divider, Dropdown, Flex, Input, Space, Spin, Tooltip, Typography } from "antd";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Navigate } from "react-router-dom";
 import { api, apiBase, ApiError, jsonInit } from "../api/client";
 import { useAuthConfig, useMe } from "../api/hooks";
+import { usePreferences, type Language, type ThemeMode } from "../store/preferences";
 
 export function LoginPage() {
   const { t } = useTranslation();
   const authConfig = useAuthConfig();
   const me = useMe();
+  const themeMode = usePreferences((state) => state.themeMode);
+  const setThemeMode = usePreferences((state) => state.setThemeMode);
+  const language = usePreferences((state) => state.language);
+  const setLanguage = usePreferences((state) => state.setLanguage);
   const [ldapUsername, setLdapUsername] = useState("");
   const [ldapPassword, setLdapPassword] = useState("");
   const [ldapBusy, setLdapBusy] = useState(false);
@@ -17,7 +32,7 @@ export function LoginPage() {
 
   async function ldapLogin(event: React.FormEvent) {
     event.preventDefault();
-    if (!ldapUsername.trim() || !ldapPassword) return;
+    if (!ldapUsername.trim() || !ldapPassword || ldapBusy) return;
     setLdapBusy(true);
     setLdapError("");
     try {
@@ -36,24 +51,69 @@ export function LoginPage() {
   if (me.data) return <Navigate to="/knowledge-bases" replace />;
   const meErrorStatus = me.error instanceof ApiError ? me.error.status : 0;
   const showMeError = Boolean(me.error) && meErrorStatus !== 401;
+  const themeIcon = themeMode === "dark" ? <MoonOutlined /> : themeMode === "light" ? <SunOutlined /> : <DesktopOutlined />;
 
   return (
     <main className="login-shell">
+      <div className="login-utility-bar">
+        <Dropdown
+          trigger={["click"]}
+          placement="bottomRight"
+          menu={{
+            items: [
+              { key: "light", icon: <SunOutlined />, label: t("theme.light", { defaultValue: "浅色" }), extra: themeMode === "light" ? <CheckOutlined aria-hidden="true" /> : undefined },
+              { key: "dark", icon: <MoonOutlined />, label: t("theme.dark", { defaultValue: "深色" }), extra: themeMode === "dark" ? <CheckOutlined aria-hidden="true" /> : undefined },
+              { key: "system", icon: <DesktopOutlined />, label: t("theme.system", { defaultValue: "跟随系统" }), extra: themeMode === "system" ? <CheckOutlined aria-hidden="true" /> : undefined },
+            ],
+            onClick: ({ key }) => setThemeMode(key as ThemeMode),
+          }}
+        >
+          <Tooltip title={t("theme.label", { defaultValue: "主题" })}>
+            <Button type="text" size="small" aria-label={t("theme.label", { defaultValue: "Theme" })} icon={themeIcon} />
+          </Tooltip>
+        </Dropdown>
+        <Dropdown
+          trigger={["click"]}
+          placement="bottomRight"
+          menu={{
+            items: [
+              { key: "zh-CN", label: "简体中文", extra: language === "zh-CN" ? <CheckOutlined aria-hidden="true" /> : undefined },
+              { key: "en-US", label: "English", extra: language === "en-US" ? <CheckOutlined aria-hidden="true" /> : undefined },
+            ],
+            onClick: ({ key }) => setLanguage(key as Language),
+          }}
+        >
+          <Tooltip title={t("language.label", { defaultValue: "语言" })}>
+            <Button type="text" size="small" aria-label={t("language.label", { defaultValue: "Language" })} icon={<GlobalOutlined />} />
+          </Tooltip>
+        </Dropdown>
+      </div>
+
       <div className="login-brand">
         <div className="brand-mark large" aria-hidden="true">R</div>
         <Typography.Title>{t("brand")}</Typography.Title>
         <Typography.Paragraph className="login-tagline">{t("login.tagline")}</Typography.Paragraph>
-        <Space direction="vertical" size={12} className="login-points">
-          <span><SafetyCertificateOutlined /> {t("login.pointGoverned")}</span>
-          <span><SafetyCertificateOutlined /> {t("login.pointEvidence")}</span>
-          <span><SafetyCertificateOutlined /> {t("login.pointAudit")}</span>
-        </Space>
+        <div className="login-points">
+          <div className="login-point-card">
+            <span className="login-point-icon" aria-hidden="true"><SafetyCertificateOutlined /></span>
+            <span>{t("login.pointGoverned")}</span>
+          </div>
+          <div className="login-point-card">
+            <span className="login-point-icon" aria-hidden="true"><FileSearchOutlined /></span>
+            <span>{t("login.pointEvidence")}</span>
+          </div>
+          <div className="login-point-card">
+            <span className="login-point-icon" aria-hidden="true"><AuditOutlined /></span>
+            <span>{t("login.pointAudit")}</span>
+          </div>
+        </div>
       </div>
+
       <Card className="login-panel" variant="borderless">
         <Typography.Title level={2}>{t("auth.title")}</Typography.Title>
         <Typography.Paragraph type="secondary">{t("auth.description")}</Typography.Paragraph>
         {showMeError && (
-          <Alert type="error" showIcon message={me.error instanceof Error ? me.error.message : t("common.networkError")} className="settings-alert" />
+          <Alert type="error" showIcon title={me.error instanceof Error ? me.error.message : t("common.networkError")} className="settings-alert" />
         )}
         {authConfig.isLoading && <Flex justify="center" className="login-loading"><Spin /></Flex>}
         {authConfig.data?.oidcEnabled && (
@@ -62,27 +122,35 @@ export function LoginPage() {
           </Button>
         )}
         {authConfig.data && !authConfig.data.oidcEnabled && !authConfig.data.ldapEnabled && (
-          <Alert type="warning" showIcon message={t("auth.oidcDisabled")} />
+          <Alert type="warning" showIcon title={t("auth.oidcDisabled")} />
         )}
         {authConfig.data?.ldapEnabled && (
           <>
             <Divider />
             <Typography.Paragraph type="secondary">{t("auth.ldapHint")}</Typography.Paragraph>
             <form onSubmit={(event) => void ldapLogin(event)}>
-              <Space direction="vertical" size={12} style={{ width: "100%" }}>
-                <Input
-                  value={ldapUsername}
-                  autoComplete="username"
-                  placeholder={t("auth.username")}
-                  onChange={(event) => setLdapUsername(event.target.value)}
-                />
-                <Input.Password
-                  value={ldapPassword}
-                  autoComplete="current-password"
-                  placeholder={t("auth.password")}
-                  onChange={(event) => setLdapPassword(event.target.value)}
-                />
-                {ldapError && <Alert type="error" showIcon message={ldapError} />}
+              <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+                <div className="login-form-group">
+                  <label htmlFor="ldap-username" className="login-field-label">{t("auth.username")}</label>
+                  <Input
+                    id="ldap-username"
+                    value={ldapUsername}
+                    autoComplete="username"
+                    placeholder={t("auth.username")}
+                    onChange={(event) => setLdapUsername(event.target.value)}
+                  />
+                </div>
+                <div className="login-form-group">
+                  <label htmlFor="ldap-password" className="login-field-label">{t("auth.password")}</label>
+                  <Input.Password
+                    id="ldap-password"
+                    value={ldapPassword}
+                    autoComplete="current-password"
+                    placeholder={t("auth.password")}
+                    onChange={(event) => setLdapPassword(event.target.value)}
+                  />
+                </div>
+                {ldapError && <Alert type="error" showIcon title={ldapError} />}
                 <Button
                   type="primary"
                   htmlType="submit"
@@ -105,7 +173,7 @@ export function LoginPage() {
             </Button>
           </>
         )}
-        {authConfig.error && <Alert type="error" showIcon message={authConfig.error instanceof Error ? authConfig.error.message : t("common.networkError")} className="settings-alert" />}
+        {authConfig.error && <Alert type="error" showIcon title={authConfig.error instanceof Error ? authConfig.error.message : t("common.networkError")} className="settings-alert" />}
       </Card>
     </main>
   );

@@ -165,6 +165,8 @@ npm run build
 
 契约优先：HTTP DTO 与路由清单位于 `contracts/httpapi`，`go run ./cmd/openapi` 生成 OpenAPI，前端用 `openapi-typescript` 生成类型。修改契约后必须重新生成并提交产物。
 
+> **UI 风格与交互规范**：当前前端视觉主题与交互打磨遵循 [`taste-skill`](https://github.com/Leonxlnx/taste-skill) 与 [`ui-ux-pro-max-skill`](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill)。**后期如果要改造 UI 风格、更换视觉主题或重构界面交互，请优先加载上述两个 Skill 再行设计实施**（详见 [DESIGN.md §4.6.3](DESIGN.md#463-视觉规范与-ui-演进skill-优先加载约束)）。
+
 依赖方向与租户过滤由静态门禁检查：
 
 ```bash

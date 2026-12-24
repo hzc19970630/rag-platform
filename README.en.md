@@ -167,6 +167,8 @@ npm run build
 
 Contracts come first: HTTP DTOs and route inventories live in `contracts/httpapi`; `go run ./cmd/openapi` generates OpenAPI, and the frontend uses `openapi-typescript`. Regenerate and commit generated artifacts after contract changes.
 
+> **UI style & interaction guideline**: The workbench UI follows [`taste-skill`](https://github.com/Leonxlnx/taste-skill) and [`ui-ux-pro-max-skill`](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill). **For any future UI style overhaul, theme redesign, or interaction refactor, prioritize loading these two skills first** (see [DESIGN.md](DESIGN.md)).
+
 Dependency direction and tenant filtering are enforced by static gates:
 
 ```bash

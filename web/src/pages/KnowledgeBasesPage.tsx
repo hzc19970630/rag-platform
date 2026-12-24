@@ -1,5 +1,16 @@
-import { DeleteOutlined, FileTextOutlined, MessageOutlined, MoreOutlined, PlusOutlined, SearchOutlined, SettingOutlined } from "@ant-design/icons";
-import { Alert, App, Button, Card, Dropdown, Flex, Form, Input, Modal, Select, Space, Tag, Typography } from "antd";
+import {
+  AppstoreOutlined,
+  BarsOutlined,
+  DeleteOutlined,
+  FileTextOutlined,
+  MessageOutlined,
+  MoreOutlined,
+  PlusOutlined,
+  RightOutlined,
+  SearchOutlined,
+  SettingOutlined,
+} from "@ant-design/icons";
+import { Alert, App, Button, Card, Dropdown, Form, Input, Modal, Segmented, Select, Space, Typography } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,6 +26,7 @@ import { usePermissions } from "../session";
 import { formatTime, parseIndexingStrategy } from "../utils/format";
 
 type SortKey = "updated" | "name";
+type ViewMode = "grid" | "list";
 
 export function KnowledgeBasesPage() {
   const { t } = useTranslation();
@@ -27,6 +39,7 @@ export function KnowledgeBasesPage() {
   const { canWrite, canDelete, canChat } = usePermissions();
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<SortKey>("updated");
+  const [viewMode, setViewMode] = useState<ViewMode>("grid");
   const [createOpen, setCreateOpen] = useState(params.get("new") === "1");
   const [wizardOpen, setWizardOpen] = useState(params.get("setup") === "1");
   const [creating, setCreating] = useState(false);
@@ -88,110 +101,201 @@ export function KnowledgeBasesPage() {
     });
   }
 
-  const extra = (
-    <Space wrap>
-      <Input
-        allowClear
-        value={search}
-        onChange={(event) => setSearch(event.target.value)}
-        prefix={<SearchOutlined />}
-        placeholder={t("knowledgeBase.searchPlaceholder")}
-        aria-label={t("knowledgeBase.searchPlaceholder")}
-        style={{ width: 240 }}
-      />
-      <Select<SortKey>
-        value={sort}
-        onChange={setSort}
-        aria-label={t("knowledgeBase.sort")}
-        options={[
-          { value: "updated", label: t("knowledgeBase.sortUpdated") },
-          { value: "name", label: t("knowledgeBase.sortName") },
-        ]}
-        style={{ width: 140 }}
-      />
-      {canWrite && (
-        <Button onClick={() => setWizardOpen(true)}>{t("setup.open")}</Button>
-      )}
-      {canWrite && (
-        <Button data-testid="kb-create-open" type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-          {t("knowledgeBase.new")}
-        </Button>
-      )}
+  function buildKbMenu(kb: KnowledgeBase) {
+    return {
+      items: [
+        { key: "open", label: t("knowledgeBase.details"), icon: <FileTextOutlined /> },
+        { key: "settings", label: t("knowledgeBase.settings"), icon: <SettingOutlined /> },
+        ...(canChat ? [{ key: "chat", label: t("knowledgeBase.chat"), icon: <MessageOutlined /> }] : []),
+        ...(canDelete ? [{ key: "delete", label: t("common.delete"), icon: <DeleteOutlined />, danger: true }] : []),
+      ],
+      onClick: ({ key, domEvent }: { key: string; domEvent: { stopPropagation: () => void } }) => {
+        domEvent.stopPropagation();
+        if (key === "open") navigate(`/knowledge-bases/${kb.id}`);
+        if (key === "settings") navigate(`/knowledge-bases/${kb.id}?settings=1`);
+        if (key === "chat") navigate(`/chat?kb=${encodeURIComponent(kb.id)}`);
+        if (key === "delete") remove(kb);
+      },
+    };
+  }
+
+  function buildKbMeta(kb: KnowledgeBase) {
+    const strategy = parseIndexingStrategy(kb.indexingStrategy);
+    const capabilities = strategy
+      ? ([
+          strategy.vector_enabled && t("knowledgeBase.vector"),
+          strategy.keyword_enabled && t("knowledgeBase.keyword"),
+          strategy.wiki_enabled && t("knowledgeBase.wiki"),
+          strategy.graph_enabled && t("knowledgeBase.graph"),
+        ].filter(Boolean) as string[])
+      : [];
+    const emblem = kb.name.trim()[0]?.toUpperCase() || "K";
+    const openButton = (
+      <Button
+        type="text"
+        className="kb-open-btn"
+        aria-label={`${t("knowledgeBase.open")} · ${kb.name}`}
+        onClick={(event) => {
+          event.stopPropagation();
+          navigate(`/knowledge-bases/${kb.id}`);
+        }}
+      >
+        <span>{t("knowledgeBase.open")}</span>
+        <RightOutlined className="kb-open-arrow" aria-hidden="true" />
+      </Button>
+    );
+    const moreMenu = (
+      <Dropdown menu={buildKbMenu(kb)} trigger={["click"]}>
+        <Button
+          type="text"
+          size="small"
+          className="kb-card-more"
+          icon={<MoreOutlined />}
+          aria-label={`${t("common.more")} · ${kb.name}`}
+          onClick={(event) => event.stopPropagation()}
+        />
+      </Dropdown>
+    );
+    const capabilityPills = capabilities.length > 0
+      ? capabilities.map((label) => <span key={label} className="kb-cap-pill">{label}</span>)
+      : <span className="kb-cap-pill kb-cap-pill-muted">{t("knowledgeBase.noCapability")}</span>;
+    return { emblem, openButton, moreMenu, capabilityPills };
+  }
+
+  const headerActions = canWrite ? (
+    <Space wrap size={10}>
+      <Button shape="round" onClick={() => setWizardOpen(true)}>{t("setup.open")}</Button>
+      <Button data-testid="kb-create-open" type="primary" shape="round" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+        {t("knowledgeBase.new")}
+      </Button>
     </Space>
-  );
+  ) : undefined;
 
   return (
     <div className="page">
-      <PageHeader title={t("knowledgeBase.title")} description={t("knowledgeBase.description")} extra={extra} />
-      {knowledgeBases.isLoading && <LoadingBlock />}
+      <PageHeader title={t("knowledgeBase.title")} description={t("knowledgeBase.description")} extra={headerActions} />
+      <div className="kb-workspace-bar">
+        <div className="kb-workspace-controls">
+          <Input
+            allowClear
+            className="recessed-input kb-search-input"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            prefix={<SearchOutlined />}
+            placeholder={t("knowledgeBase.searchPlaceholder")}
+            aria-label={t("knowledgeBase.searchPlaceholder")}
+          />
+          <Select<SortKey>
+            className="recessed-select kb-sort-select"
+            value={sort}
+            onChange={setSort}
+            aria-label={t("knowledgeBase.sort")}
+            options={[
+              { value: "updated", label: t("knowledgeBase.sortUpdated") },
+              { value: "name", label: t("knowledgeBase.sortName") },
+            ]}
+          />
+          {rows.length > 0 && (
+            <span className="kb-count-pill">
+              {t("knowledgeBase.count", { defaultValue: "共 {{count}} 个知识库", count: rows.length })}
+            </span>
+          )}
+        </div>
+        {rows.length > 0 && (
+          <Segmented<ViewMode>
+            value={viewMode}
+            onChange={setViewMode}
+            options={[
+              {
+                value: "grid",
+                icon: <AppstoreOutlined aria-hidden="true" />,
+                label: t("knowledgeBase.viewGrid", { defaultValue: "卡片视图" }),
+              },
+              {
+                value: "list",
+                icon: <BarsOutlined aria-hidden="true" />,
+                label: t("knowledgeBase.viewList", { defaultValue: "列表视图" }),
+              },
+            ]}
+          />
+        )}
+      </div>
+      {knowledgeBases.isLoading && <LoadingBlock variant="cards" />}
       {knowledgeBases.error && <QueryFallback error={knowledgeBases.error} retry={() => void knowledgeBases.refetch()} />}
       {knowledgeBases.data && rows.length === 0 && (
         <EmptyState
           description={search ? t("knowledgeBase.noMatch") : t("knowledgeBase.empty")}
-          action={canWrite && !search ? () => setCreateOpen(true) : undefined}
-          actionLabel={canWrite && !search ? t("knowledgeBase.emptyAction") : undefined}
+          action={search ? () => setSearch("") : canWrite ? () => setCreateOpen(true) : undefined}
+          actionLabel={search ? t("knowledgeBase.clearFilters", { defaultValue: "清除筛选" }) : canWrite ? t("knowledgeBase.emptyAction") : undefined}
         />
       )}
-      <div className="kb-grid">
-        {rows.map((kb) => {
-          const strategy = parseIndexingStrategy(kb.indexingStrategy);
-          const capabilityTags = strategy ? [
-            strategy.vector_enabled && t("knowledgeBase.vector"),
-            strategy.keyword_enabled && t("knowledgeBase.keyword"),
-            strategy.wiki_enabled && t("knowledgeBase.wiki"),
-            strategy.graph_enabled && t("knowledgeBase.graph"),
-          ].filter(Boolean) as string[] : [];
-          const menu = {
-            items: [
-              { key: "open", label: t("knowledgeBase.details"), icon: <FileTextOutlined /> },
-              { key: "settings", label: t("knowledgeBase.settings"), icon: <SettingOutlined /> },
-              ...(canChat ? [{ key: "chat", label: t("knowledgeBase.chat"), icon: <MessageOutlined /> }] : []),
-              ...(canDelete ? [{ key: "delete", label: t("common.delete"), icon: <DeleteOutlined />, danger: true }] : []),
-            ],
-            onClick: ({ key, domEvent }: { key: string; domEvent: { stopPropagation: () => void } }) => {
-              domEvent.stopPropagation();
-              if (key === "open") navigate(`/knowledge-bases/${kb.id}`);
-              if (key === "settings") navigate(`/knowledge-bases/${kb.id}?settings=1`);
-              if (key === "chat") navigate(`/chat?kb=${encodeURIComponent(kb.id)}`);
-              if (key === "delete") remove(kb);
-            },
-          };
-          return (
-            <Card
-              key={kb.id}
-              className="kb-card"
-              hoverable
-              onClick={() => navigate(`/knowledge-bases/${kb.id}`)}
-              actions={[
-                <Button key="open" type="link" onClick={(event) => { event.stopPropagation(); navigate(`/knowledge-bases/${kb.id}`); }}>
-                  {t("knowledgeBase.open")}
-                </Button>,
-                <Dropdown key="more" menu={menu} trigger={["click"]}>
-                  <Button type="text" icon={<MoreOutlined />} aria-label={t("common.more")} onClick={(event) => event.stopPropagation()} />
-                </Dropdown>,
-              ]}
-            >
-              <div className="kb-card-body">
-                <Flex justify="space-between" align="flex-start" gap={8} className="kb-card-title-row">
-                  <Typography.Title level={4} ellipsis={{ tooltip: kb.name }}>{kb.name}</Typography.Title>
-                  <Tag color="green">{t("knowledgeBase.readable")}</Tag>
-                </Flex>
-                <Typography.Paragraph type="secondary" ellipsis={{ rows: 2 }} className="kb-description">
-                  {kb.description || t("knowledgeBase.noDescription")}
-                </Typography.Paragraph>
-                <Space size={4} wrap className="kb-capabilities">
-                  {capabilityTags.length > 0
-                    ? capabilityTags.map((label) => <Tag key={label}>{label}</Tag>)
-                    : <Tag>{t("knowledgeBase.noCapability")}</Tag>}
-                </Space>
-                <Typography.Text type="secondary" className="kb-meta">
-                  {t("common.updatedAt")} {formatTime(kb.updatedAt)}
-                </Typography.Text>
+
+      {rows.length > 0 && viewMode === "grid" && (
+        <div className="kb-grid">
+          {rows.map((kb) => {
+            const { emblem, openButton, moreMenu, capabilityPills } = buildKbMeta(kb);
+            return (
+              <Card
+                key={kb.id}
+                className="kb-card"
+                onClick={() => navigate(`/knowledge-bases/${kb.id}`)}
+              >
+                <div className="kb-card-body">
+                  <div className="kb-card-head">
+                    <div className="kb-card-title-group">
+                      <span className="kb-card-emblem" aria-hidden="true">{emblem}</span>
+                      <div className="kb-card-heading">
+                        <Typography.Title level={4} ellipsis={{ tooltip: kb.name }}>{kb.name}</Typography.Title>
+                        <span className="kb-access-dot">{t("knowledgeBase.readable")}</span>
+                      </div>
+                    </div>
+                    {moreMenu}
+                  </div>
+                  <Typography.Paragraph ellipsis={{ rows: 2, tooltip: kb.description || undefined }} className="kb-description">
+                    {kb.description || t("knowledgeBase.noDescription")}
+                  </Typography.Paragraph>
+                  <div className="kb-capabilities">{capabilityPills}</div>
+                  <div className="kb-card-foot">
+                    <span className="kb-meta">
+                      {t("common.updatedAt")} {formatTime(kb.updatedAt)}
+                    </span>
+                    {openButton}
+                  </div>
+                </div>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {rows.length > 0 && viewMode === "list" && (
+        <div className="kb-list-shell">
+          {rows.map((kb) => {
+            const { emblem, openButton, moreMenu, capabilityPills } = buildKbMeta(kb);
+            return (
+              <div
+                key={kb.id}
+                className="kb-list-row"
+                onClick={() => navigate(`/knowledge-bases/${kb.id}`)}
+              >
+                <div className="kb-list-identity">
+                  <span className="kb-card-emblem" aria-hidden="true">{emblem}</span>
+                  <div className="kb-list-text">
+                    <span className="kb-list-name" title={kb.name}>{kb.name}</span>
+                    <span className="kb-list-desc" title={kb.description || t("knowledgeBase.noDescription")}>{kb.description || t("knowledgeBase.noDescription")}</span>
+                  </div>
+                </div>
+                <div className="kb-capabilities kb-list-caps">{capabilityPills}</div>
+                <span className="kb-meta kb-list-time">{formatTime(kb.updatedAt)}</span>
+                <div className="kb-list-actions" onClick={(event) => event.stopPropagation()}>
+                  {openButton}
+                  {moreMenu}
+                </div>
               </div>
-            </Card>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       <Modal
         open={createOpen}
@@ -232,7 +336,7 @@ export function KnowledgeBasesPage() {
                 className="preset-info"
                 type="info"
                 showIcon
-                message={presetInfo.description || presetInfo.displayName}
+                title={presetInfo.description || presetInfo.displayName}
                 description={`${t("knowledgeBase.presetFormats")}: ${presetInfo.formats.join(", ")}`}
               />
             ) : null}

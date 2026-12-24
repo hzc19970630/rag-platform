@@ -34,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 工作台 UI 风格、交互与空间规范全面重构（2026-12-24，融合 `Leonxlnx/taste-skill`、`nextlevelbuilder/ui-ux-pro-max-skill` 与 Apple HIG 苹果视觉规范）：
+  - 重建 [theme.ts](web/src/theme.ts) 与 [styles.css](web/src/styles.css) 空间色彩、半透明磨砂材质与苹果连续圆角（Squircle `6/8/10/12/16/18px + pill`）系统：浅色 `#F5F5F7` 雪花膏画布 + `rgba(238,239,242,0.82)` macOS 侧栏，深色 `#0C0D0E` 碳黑画布 + `#34D399`/`#032215` 高对比主操作，支持 `prefers-reduced-transparency` 与 `prefers-reduced-motion` 自动降级；同步更新 `<meta name="theme-color">` 与明/暗 WCAG AA 对比度。
+  - 重构导航与启动页：[AppShell.tsx](web/src/components/AppShell.tsx) 新增分层分组导航（`工作台` / `系统与接入`）、居中毛玻璃 Spotlight 检索栏（`⌘K`）、语义化检索弹窗结果列表与顶部跳链 `.skip-link`（`#main-content`）；[LoginPage.tsx](web/src/pages/LoginPage.tsx) 升级为磨砂登录浮层与图标徽标亮点卡片，补齐登录前主题/语言切换与 `<label htmlFor>`。
+  - 重构知识库工作台与 Finder 式详情空间：[KnowledgeBasesPage.tsx](web/src/pages/KnowledgeBasesPage.tsx) 将主操作并入页头并统一单行工具条，提供「卡片视图 / 列表视图」切换、单行标题+Tooltip 等高基线卡片与悬停微动效按钮；[KnowledgeBasePage.tsx](web/src/pages/KnowledgeBasePage.tsx) 与 [FolderTree.tsx](web/src/components/FolderTree.tsx) 升级为等高 Finder 双栏文档工作区（统一树缩进、悬停全名提示）、自适应 `1280×800` 文档表格（版本/大小收拢至文件名副标题、固定右侧操作列补全明/暗不透明实色防分屏透字）与磨砂 Copilot 面板。
+  - 优化文档检查器、对话与管理面板一致性：[DocumentPage.tsx](web/src/pages/DocumentPage.tsx) 区分父结构块与可编辑子块、弹窗显示 UTF-8 字节与原因实时计数及影响提示、修订抽屉支持一键复制，并消除已弃用的 Antd `<List>`；[ChatConversation.tsx](web/src/components/ChatConversation.tsx) 修复 CJK IME 组合输入误提交（`isComposing` / `keyCode === 229`）、优化窄屏反馈换行并升级居中浮动输入底座；统一 [AdminPage.tsx](web/src/pages/AdminPage.tsx)（5 卡统计栏在 `1280×800` 单行对称铺满）与 [OpsPage.tsx](web/src/pages/OpsPage.tsx) 胶囊操作按钮语法。
+  - 在 `DESIGN.md`、`README.md`、`README.en.md` 与 `docs/architecture.md` 明确标注：**后期如改造 UI 风格须优先加载 `taste-skill` 与 `ui-ux-pro-max-skill`**。
 - 运行时去状态化、许可证治理与长事务解耦（2026-12-23）：
   - `services/tablehouse` 移除进程内 `SHEET_STATE` 内存字典，改为基于对象存储 `part-*.parquet` + `_manifest.json` 的无状态幂等物化与 DuckDB `WHERE`/`ORDER BY`/`LIMIT` 下推执行，支持多副本并发物化与查询。
   - 基础设施缓存与队列由 Redis 7.4（RSALv2/SSPLv1）切换为 Valkey 8.1（BSD-3-Clause），`scripts/check_image_pins.sh` 增加 `redis:` 镜像回归拦截。

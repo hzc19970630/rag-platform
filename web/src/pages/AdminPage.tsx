@@ -532,9 +532,9 @@ export function AdminPage() {
         title={t("admin.quota.title")}
         extra={(
           <Space wrap>
-            <Button size="small" icon={<ReloadOutlined />} onClick={() => void quota.refetch()}>{t("common.refresh")}</Button>
-            <Button size="small" danger onClick={resetQuota}>{t("admin.quota.reset")}</Button>
-            <Button size="small" type="primary" loading={savingQuota} onClick={() => void saveQuota()}>{t("common.save")}</Button>
+            <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void quota.refetch()}>{t("common.refresh")}</Button>
+            <Button size="small" shape="round" danger onClick={resetQuota}>{t("admin.quota.reset")}</Button>
+            <Button size="small" shape="round" type="primary" loading={savingQuota} onClick={() => void saveQuota()}>{t("common.save")}</Button>
           </Space>
         )}
       >
@@ -567,7 +567,7 @@ export function AdminPage() {
   const membersContent = (
     <Card
       title={t("admin.members.title")}
-      extra={<Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => setMemberOpen(true)}>{t("admin.members.add")}</Button>}
+      extra={<Button size="small" shape="round" type="primary" icon={<PlusOutlined />} onClick={() => setMemberOpen(true)}>{t("admin.members.add")}</Button>}
     >
       <Typography.Paragraph type="secondary">{t("admin.members.description")}</Typography.Paragraph>
       {members.isLoading && <LoadingBlock />}
@@ -584,9 +584,10 @@ export function AdminPage() {
       title={t("admin.audit.title")}
       extra={(
         <Space wrap>
-          <Button size="small" icon={<ReloadOutlined />} onClick={() => void audit.refetch()}>{t("common.refresh")}</Button>
+          <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void audit.refetch()}>{t("common.refresh")}</Button>
           <Button
             size="small"
+            shape="round"
             type="primary"
             icon={<DownloadOutlined />}
             disabled={auditTotal === 0}

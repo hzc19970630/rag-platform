@@ -108,4 +108,59 @@ describe("chat citation navigation", () => {
     const dest = await screen.findByTestId("nav-location");
     expect(dest.textContent).toBe("/documents/doc-1?chunk=chunk-1&revision=2&from=kb-1");
   });
+
+  it("ignores Enter during IME composition and submits on confirmed Enter", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-ime/messages") && init?.method === "POST") {
+        return new Response(
+          'event: complete\nid: req-1:1\ndata: {"type":"complete","sequence":1,"data":{"status":"COMPLETED"}}\n\n',
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
+      if (url.includes("/sessions/conv-ime/messages")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-ime",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "IME Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "企业知识库" } });
+
+    const postCalls = () => fetchSpy.mock.calls.filter(([url, init]) => String(url).includes("/sessions/conv-ime/messages") && init?.method === "POST");
+
+    // Simulate active IME composition (Enter confirms candidate text, must not submit).
+    fireEvent.keyDown(textarea, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(textarea, { key: "Enter", keyCode: 229 });
+    expect(postCalls()).toHaveLength(0);
+
+    // Shift+Enter keeps newline and must not submit.
+    fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
+    expect(postCalls()).toHaveLength(0);
+
+    // Confirmed Enter submits once.
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(postCalls()).toHaveLength(1);
+  });
 });

@@ -236,8 +236,8 @@ export function OpsPage() {
         title={t("ops.metrics")}
         extra={(
           <Space wrap>
-            <Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshAll()}>{t("common.refresh")}</Button>
-            <Button size="small" type="primary" icon={<CloudSyncOutlined />} loading={reconciling} onClick={() => void reconcile()}>
+            <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void refreshAll()}>{t("common.refresh")}</Button>
+            <Button size="small" shape="round" type="primary" icon={<CloudSyncOutlined />} loading={reconciling} onClick={() => void reconcile()}>
               {t("ops.reconcile")}
             </Button>
           </Space>
@@ -317,7 +317,7 @@ export function OpsPage() {
   );
 
   const deadLetterContent = (
-    <Card title={t("ops.deadLetters")} extra={<Button size="small" icon={<ReloadOutlined />} onClick={() => void deadLetters.refetch()}>{t("common.refresh")}</Button>}>
+    <Card title={t("ops.deadLetters")} extra={<Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void deadLetters.refetch()}>{t("common.refresh")}</Button>}>
       {deadLetters.isLoading && <LoadingBlock />}
       {deadLetters.error && <QueryFallback error={deadLetters.error} retry={() => void deadLetters.refetch()} />}
       {deadLetters.data && deadLetters.data.length === 0 && <Alert type="success" showIcon message={t("ops.noDeadLetters")} />}
@@ -338,7 +338,7 @@ export function OpsPage() {
   const keysContent = (
     <Card
       title={t("ops.apiKeys")}
-      extra={<Button size="small" type="primary" icon={<PlusOutlined />} onClick={() => setKeyOpen(true)}>{t("ops.createKey")}</Button>}
+      extra={<Button size="small" shape="round" type="primary" icon={<PlusOutlined />} onClick={() => setKeyOpen(true)}>{t("ops.createKey")}</Button>}
     >
       <Alert type="info" showIcon message={t("ops.capabilityNote")} className="settings-alert" />
       {apiKeys.isLoading && <LoadingBlock />}
@@ -365,7 +365,7 @@ function QualityContent() {
     <Card
       data-testid="ops-quality"
       title={t("ops.quality")}
-      extra={<Button size="small" icon={<ReloadOutlined />} onClick={() => void quality.refetch()}>{t("common.refresh")}</Button>}
+      extra={<Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void quality.refetch()}>{t("common.refresh")}</Button>}
     >
       <Flex vertical gap={16}>
         <Space size={8} wrap>
