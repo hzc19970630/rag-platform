@@ -76,6 +76,8 @@ type Options struct {
 	// Defaults maps each routed capability to the model used when a knowledge
 	// base has no binding or its bound provider is degraded.
 	Defaults map[model.Capability]string
+	// DeploymentVisionModel is the optional fallback OCR vision model from env.
+	DeploymentVisionModel string
 	// RequestsPerMinute bounds catalog resolutions per tenant and capability.
 	// Zero disables the limit.
 	RequestsPerMinute int
@@ -91,12 +93,13 @@ type Options struct {
 
 // Registry is safe for concurrent use by the API and worker processes.
 type Registry struct {
-	db                *gorm.DB
-	requestsPerMinute int
-	healthTTL         time.Duration
-	now               func() time.Time
-	cipher            SecretCipher
-	probeProvider     func(context.Context, ProviderRoute) error
+	db                    *gorm.DB
+	deploymentVisionModel string
+	requestsPerMinute     int
+	healthTTL             time.Duration
+	now                   func() time.Time
+	cipher                SecretCipher
+	probeProvider         func(context.Context, ProviderRoute) error
 
 	mu             sync.Mutex
 	models         map[string]Model
@@ -127,17 +130,18 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 		options.Now = time.Now
 	}
 	registry := &Registry{
-		db:                db,
-		requestsPerMinute: options.RequestsPerMinute,
-		healthTTL:         options.HealthTTL,
-		now:               options.Now,
-		cipher:            options.Cipher,
-		probeProvider:     options.ProbeProvider,
-		models:            make(map[string]Model, len(options.Models)),
-		defaults:          make(map[model.Capability]string, len(options.Defaults)),
-		health:            make(map[string]healthEntry),
-		providerHealth:    make(map[string]healthEntry),
-		usage:             make(map[string]usageWindow),
+		db:                    db,
+		deploymentVisionModel: strings.TrimSpace(options.DeploymentVisionModel),
+		requestsPerMinute:     options.RequestsPerMinute,
+		healthTTL:             options.HealthTTL,
+		now:                   options.Now,
+		cipher:                options.Cipher,
+		probeProvider:         options.ProbeProvider,
+		models:                make(map[string]Model, len(options.Models)),
+		defaults:              make(map[model.Capability]string, len(options.Defaults)),
+		health:                make(map[string]healthEntry),
+		providerHealth:        make(map[string]healthEntry),
+		usage:                 make(map[string]usageWindow),
 	}
 	for _, entry := range options.Models {
 		entry.Name = strings.TrimSpace(entry.Name)

@@ -200,15 +200,18 @@ type ParseResult struct {
 	SkippedOCRPages []OCRPageSkip
 }
 
-// OCRPage is one rendered page without a text layer. The worker transcribes it
-// with the configured vision model; bytes never enter the block stream.
+// OCRPage is one rendered page or embedded media image. The worker calls
+// the configured vision model; bytes never enter the block stream.
 type OCRPage struct {
-	PageNumber int
-	MimeType   string
-	Content    []byte
-	Width      int
-	Height     int
-	Reason     string
+	PageNumber  int
+	MimeType    string
+	Content     []byte
+	Width       int
+	Height      int
+	Reason      string
+	VisionMode  string
+	SourcePath  string
+	HeadingPath string
 }
 
 // OCRPageSkip is one page the reader refused to render for OCR.

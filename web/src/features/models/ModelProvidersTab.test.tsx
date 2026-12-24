@@ -1,5 +1,17 @@
-import { describe, expect, it } from "vitest";
-import { buildProviderRequest, deploymentCatalog, type Draft } from "./ModelProvidersTab";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { App as AntdApp } from "antd";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "../../i18n";
+import {
+  buildProviderRequest,
+  deploymentCatalog,
+  ModelProvidersTab,
+  visionModelCandidates,
+  visionSelectionKey,
+  visionUpdatePayloadFromKey,
+  type Draft,
+} from "./ModelProvidersTab";
 import type { ModelCatalogEntry } from "../../api/types";
 
 function catalogEntry(overrides: Partial<ModelCatalogEntry> = {}): ModelCatalogEntry {
@@ -76,5 +88,120 @@ describe("buildProviderRequest", () => {
       models: [{ model: "rerank-a", displayName: "", capability: "rerank", version: "", dimension: 768, enabled: true, supportsTools: true, supportsVision: false }],
     }));
     expect(payload.models[0].dimension).toBe(0);
+  });
+});
+
+describe("vision model helpers", () => {
+  it("filters enabled vision-capable chat entries and deduplicates by model name", () => {
+    const items = [
+      catalogEntry({ model: "qwen-plus", capability: "chat", supportsVision: false, enabled: true }),
+      catalogEntry({ id: "m1", providerId: "p1", provider: "mm", model: "qwen4-max", capability: "chat", supportsVision: true, enabled: true, source: "provider" }),
+      catalogEntry({ id: "m2", providerId: "p2", provider: "mm-dup", model: "qwen4-max", capability: "chat", supportsVision: true, enabled: true, source: "provider" }),
+      catalogEntry({ id: "m3", providerId: "p3", provider: "off", model: "vl-disabled", capability: "chat", supportsVision: true, enabled: false, source: "provider" }),
+      catalogEntry({ id: "m4", providerId: "p4", provider: "emb", model: "embed-vl", capability: "embedding", supportsVision: true, enabled: true, source: "provider" }),
+    ];
+    expect(visionModelCandidates(items).map((entry) => entry.model)).toEqual(["qwen4-max"]);
+  });
+
+  it("maps vision settings to select keys and update payloads cleanly", () => {
+    expect(visionSelectionKey(undefined)).toBe("inherit");
+    expect(visionSelectionKey({ mode: "inherit", model: "" })).toBe("inherit");
+    expect(visionSelectionKey({ mode: "disabled", model: "" })).toBe("disabled");
+    expect(visionSelectionKey({ mode: "model", model: "qwen4-max" })).toBe("model:qwen4-max");
+
+    expect(visionUpdatePayloadFromKey("inherit")).toEqual({ mode: "inherit" });
+    expect(visionUpdatePayloadFromKey("disabled")).toEqual({ mode: "disabled" });
+    expect(visionUpdatePayloadFromKey("model:qwen4-max")).toEqual({ mode: "model", model: "qwen4-max" });
+  });
+});
+
+describe("ModelProvidersTab vision card", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("renders vision selector, allows picking a vision model, and saves via PUT /models/vision", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/models/providers")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/catalog")) {
+        return new Response(JSON.stringify({
+          items: [
+            catalogEntry({ id: "m1", providerId: "p1", provider: "多模态", model: "qwen4-max", displayName: "qwen4-max", capability: "chat", supportsVision: true, source: "provider" }),
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/vision") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({
+          mode: "inherit", model: "", effectiveModel: "", effectiveSource: "none", deploymentModel: "",
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/vision") && init?.method === "PUT") {
+        return new Response(JSON.stringify({
+          mode: "model", model: "qwen4-max", effectiveModel: "qwen4-max", effectiveSource: "tenant", deploymentModel: "",
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <ModelProvidersTab active />
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+
+    const select = await screen.findByLabelText(i18n.t("admin.modelProviders.visionTitle"));
+    expect(await screen.findByText(i18n.t("admin.modelProviders.visionSourceNone"))).toBeInTheDocument();
+
+    const saveBtn = screen.getByRole("button", { name: /保\s*存|Save/ });
+    expect(saveBtn).toBeDisabled();
+
+    fireEvent.mouseDown(select);
+    fireEvent.click(await screen.findByText(/qwen4-max · 多模态/));
+    expect(saveBtn).not.toBeDisabled();
+
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/models/vision"),
+        expect.objectContaining({ method: "PUT" }),
+      );
+    });
+    expect(await screen.findByText(i18n.t("admin.modelProviders.visionSourceTenant", { model: "qwen4-max" }))).toBeInTheDocument();
+  });
+
+  it("shows a warning when the saved tenant vision model is disabled or missing from catalog", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/models/providers")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/catalog")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/vision")) {
+        return new Response(JSON.stringify({
+          mode: "model", model: "removed-vl", effectiveModel: "removed-vl", effectiveSource: "tenant", deploymentModel: "",
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <ModelProvidersTab active />
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(i18n.t("admin.modelProviders.visionUnavailableWarning", { model: "removed-vl" }))).toBeInTheDocument();
   });
 });

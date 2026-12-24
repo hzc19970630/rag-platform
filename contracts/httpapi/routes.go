@@ -388,6 +388,10 @@ var Routes = []Route{
 		Success: noContent(), Errors: deleteErrors},
 	{Method: http.MethodPost, Path: "/api/v1/models/providers/{id}/test", OperationID: "post_models_providers_id_test", Tag: "models",
 		Success: ok((*ModelProviderTestResult)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/models/vision", OperationID: "get_models_vision", Tag: "models",
+		Success: ok((*VisionModelSetting)(nil)), Errors: commonErrors},
+	{Method: http.MethodPut, Path: "/api/v1/models/vision", OperationID: "put_models_vision", Tag: "models",
+		Request: jsonBody((*VisionModelSettingUpdateRequest)(nil)), Success: ok((*VisionModelSetting)(nil)), Errors: commonErrors},
 
 	// embedding migration
 	{Method: http.MethodPost, Path: "/api/v1/knowledge-bases/{id}/embedding-migration", OperationID: "post_knowledge_bases_id_embedding_migration", Tag: "embedding-migration",

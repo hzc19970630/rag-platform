@@ -179,7 +179,7 @@ func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 		planned := make([]plannedChunk, 0, 2)
 		if !isTable {
 			for _, content := range chunker.Split(block.Text) {
-				planned = append(planned, plannedChunk{content: cleanText(content), role: IndexRoleBoth})
+				planned = append(planned, plannedChunk{content: cleanNormalizedBlockText(block, content), role: IndexRoleBoth})
 			}
 		} else if !fullStorage {
 			// Sampled/metadata sheets have one summary representation only. It

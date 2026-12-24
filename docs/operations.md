@@ -406,6 +406,8 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - `TENANT_MODEL_REQUESTS_PER_MINUTE` 限制每租户、每能力（chat/rerank/embedding）每分钟的模型解析次数，超限返回 `quota_exceeded`。它按进程内固定 1 分钟窗口计数，多副本部署时每个副本各自计数；需要全局硬预算时应在上游网关限流。
 - Embedding 绑定不受这套运行时切换影响：知识库有文档后仍不能改模型或维度，需走受管重建。
 - 迁移 `0020_model_registry.sql` 只新增 `chat_model`、`chat_model_version`、`rerank_model`、`rerank_model_version` 四列（`ADD COLUMN IF NOT EXISTS`，可重复执行；回滚删列即可，不触碰 Embedding 列）；`0029_model_provider_catalog.sql` 新增 `model_providers`、`model_catalog_entries` 两张租户表，带 RLS 与 shadow 触发器，`.down.sql` 反序删表。回滚 0029 前先清空知识库上的租户模型绑定，否则绑定会降级到部署默认（不影响问答可用性）。
+- **为什么 `.env` 不展示界面「组织模型服务」的配置**：组织级的模型供应商地址、加密 API Key 与可用模型条目保存在 PostgreSQL（`model_providers` / `model_catalog_entries`），通过 `secretbox` 信封加密存储密钥，不会回写到本地 `.env`；`.env` 仅承载部署级全局默认模型（`LLM_*`）与可选兜底 `OCR_VISION_MODEL`。
+- 迁移 `0049_tenant_vision_model.sql` 为 `tenants` 增加 `ocr_vision_model`（默认空串表示继承部署 `.env` `OCR_VISION_MODEL`；`__disabled__` 表示组织显式关闭），通过 `GET/PUT /api/v1/models/vision` 管理并记录 `update_vision_model` 审计（`resource_type=tenant_config`），Worker 按租户实时读取生效，无需重启容器。
 
 ## 9. 身份与密钥轮换
 
@@ -508,14 +510,25 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - MCP：`list_tables`、`table_schema`、`table_query` 与对话共用 schema，执行仍走 REST（API key 授权）；MCP 侧需显式传 `knowledgeBaseId`。
 - 解析前置（T0）：docx `w:tbl` 与 pptx `a:tbl` 转为表资产；图片/图表/脚注批注/备注页计入 `skipped_images/skipped_charts/skipped_notes` 并在文档覆盖卡片与回答 coverage 警告中展示，不作为检索证据。
 
-### 10.7 扫描件视觉 OCR（B7a）
+### 10.7 扫描件与多模态图文解析（B7a / 增强解析）
 
-- 开关与模型：`OCR_VISION_MODEL` 指定一个目录内声明「图片输入」（`supports_vision`）的 chat 模型；留空即关闭 OCR。关闭或模型不支持时，无文本层页面逐页记为 `vision_unavailable`，不再整篇失败；只有全部页面都不可用才以 `ocr_unavailable` 失败。
-- 解析协议：docreader 逐页判定，有文本层走 pypdf；无文本页用 pypdfium2 渲染 JPEG 经 `OcrPage` 事件流式发给 worker（请求帧 `want_ocr` 决定是否渲染）。渲染预算：`OCR_MAX_PAGES`（默认 10）、`OCR_RENDER_DPI`（默认 170，长边 1600px 封顶）、`OCR_PAGE_MAX_BYTES`（默认 1.5MB）；超预算页记为 `ocr_budget_exhausted`，过大页 `page_too_large`，渲染失败 `render_failed`。
-- 转录：worker 在 parse 阶段逐页调用视觉模型（固定转录 prompt，`OCR_PAGE_TIMEOUT_SECONDS` 默认 30s，文档级 `OCR_DOCUMENT_TIMEOUT_SECONDS` 默认 90s），文本作为 `page:N` 段落块进入切块与索引。失败分类：`ocr_timeout`、`ocr_error`、`vision_unavailable`、`ocr_budget_exhausted`。
-- 成本与缓存：`ocr_cache` 以 `(tenant_id, content_hash, page, model, prompt_version)` 为键缓存转录文本与 tokens；重建/重传命中缓存不再计费，缓存同时是 OCR 配额统计来源。prompt 变更需同步升级 `OCRPromptVersion`。
-- 覆盖展示：`document_versions.page_coverage` 保存逐页清单（`page/source=text|chart|ocr|media_skipped/reason/model`）；`GET /documents/:id/index-estimate` 返回 `ocrPages/skippedPages/chartPages/pageCoverage`，文档页覆盖卡片展示逐页清单与跳过原因；重试沿用现有重建入口。
-- 升级注意：0047 迁移只加列/表（`supports_vision`、`page_coverage`、`ocr_cache`）；`PARSER_VERSION=docreader-b7a2-v1`。旧文档保持原解析结果，需要 OCR 的扫描件通过重新上传或重建触发。`docreader` 镜像新增 `pypdfium2` 与 `pillow` 依赖；未配置视觉模型时（本地/离线栈）扫描件逐页跳过。
+- 开关与模型（优先级：**组织配置 > 部署兜底 > 关闭**）：
+  1. 在管理台「组织管理 -> 模型服务 -> 文档视觉识别模型」（`GET/PUT /api/v1/models/vision`，写入 `tenants.ocr_vision_model`）中选择任意已启用且开启「图片输入」（`supports_vision`）的 chat 模型，或显式切换为「关闭视觉识别」；保存后立即对新上传及重新索引文档生效，无需重启服务。
+  2. 当组织设置为「跟随部署默认」（`mode=inherit`，默认）时，回退读取部署环境变量 `.env` 中的 `OCR_VISION_MODEL`。
+  3. 当两者均未设置或组织显式关闭，或所选模型被停用/取消「图片输入」时，无文本层页面逐页记为 `vision_unavailable`，不再整篇失败；只有全部页面都不可用才以 `ocr_unavailable` 失败。
+- 分流双策略与 Prompt 版本：
+  - 纯扫描页与整页图版 PPT 幻灯片（`scanned_pdf`、`image_slide`，`vision_mode="ocr"`）走严格逐行文字转录，沿用 `OCRPromptVersion`（`b7a-ocr-v1`）。
+  - 独立上传图片与文档内嵌插图/截图（`image_document`、`embedded_image`，`vision_mode="describe"`）使用 `b7b-vision-desc-v1` 先转录全部可读文字与 Markdown 表格，再补充架构图/流程图/图表/UI 截图的视觉结构说明。
+  - 复杂多栏/密排图块或混排退化 PDF 页（`mixed_pdf_layout`，`vision_mode="layout"`）使用 `b7b-vision-layout-v1` 按自然阅读顺序重构标题、正文、Markdown 表格与图示说明；若调用成功则替代该页碎片化原始段落（保留原生表格），失败/未启用时完整保留原文。
+  - Go 归一化与分块阶段对 `ocr:*` 来源块采用 `cleanMultilineText` 保留换行与 Markdown 表格行结构。
+- 解析广度与格式：
+  - PDF：有文本层页面启用 `layout` 模式识别多栏阅读顺序（先左后右）与规范间距/竖线表格（走 `tablehouse` 列式副本与 `TableMeta`），同时从混合页抽取非装饰性内嵌图（`>= 32px` 且 SHA-256 跨页去重，图块碎裂或无法直解时整页渲染兜底）。
+  - Office：`parse_docx` 抽取正文段落/表格内的内嵌光栅图（跳过 `< 32px` 微图标与页眉页脚徽标）；`parse_pptx` 除全图无文本 slide 外，亦抽取图文混排 slide 上的内嵌截图/示意图（继承章节标题层级，跨页图像哈希去重）；已进入视觉解析的媒体不再误计入 `skipped_images`。
+  - Markdown / HTML / 图片：上传白名单支持 `.png`、`.jpg`/`.jpeg`、`.webp`、`.bmp`，`docreader` 经 Pillow 统一归一化（透明通道转白底、超限缩放压缩至 `OCR_PAGE_MAX_BYTES` 以内）；Markdown/HTML 内联 `data:image/...;base64,...` 切片剔除冗余编码串并送视觉识别，外链/相对路径图片仅计入 `skipped_images`（不发起外部网络抓取，保持沙箱无出网隔离）。
+- 渲染与调用预算：统一复用 `OCR_MAX_PAGES`（默认 10）、`OCR_RENDER_DPI`（默认 170，长边 1600px 封顶）、`OCR_PAGE_MAX_BYTES`（默认 1.5MB）、`OCR_PAGE_TIMEOUT_SECONDS`（默认 30s）与 `OCR_DOCUMENT_TIMEOUT_SECONDS`（默认 90s）。
+- 成本与缓存：`ocr_cache` 对整页类识别以 `(tenant_id, doc_content_hash, page, model, prompt_version)` 为键；对内嵌多图（`docx`/`pptx`/`md`/`html`/`pdf:image`）以 `(tenant_id, "img:"+image_sha256, 0, model, prompt_version)` 为键，避免 `page=0` 或同页多图冲突并支持同租户跨文档命中缓存。
+- 覆盖展示：`document_versions.page_coverage` 保存有页码页面的逐页清单（`page/source=text|chart|ocr|media_skipped/reason/model`，混排页可并存 `text` 与 `ocr`）；无页码文档（docx/md/html）产出正文块与 `skipped_images` 计数，不写 `#0` 覆盖行。
+- 升级注意：`PARSER_VERSION` 默认升级为 `docreader-b7b-v1`（沿用 `0047` `supports_vision`、`page_coverage`、`ocr_cache` 结构，无新增迁移）；旧文档保持原解析结果，需要新版解析可通过重新上传或重建触发。
 
 **B7a-2 Office 媒体**：
 - xlsx：`xl/drawings/*.xml` 的 `xdr:pic` 与 drawing 关系引用的 chart 计入 `skipped_images/skipped_charts`；chart 部件解析为文本块后不再计入跳过。

@@ -317,7 +317,7 @@ Wiki 页面和图谱关系都必须记录来源、生成模型、生成时间、
 | 配置类 | 载体 | 示例 | 生效范围 | 装载方式 |
 | --- | --- | --- | --- | --- |
 | 基础设施连接 | 环境变量 | `DATABASE_URL`、`S3_ENDPOINT`、`REDIS_ADDR`、`DOCREADER_GRPC_ADDR` | 进程级 | 组合根 `config.Load()` 启动时读取 |
-| 模型定义 | YAML/JSON 文件 + 环境变量插值 | `EMBEDDING_SOURCE`、`LLM_EMBEDDING_MODEL`、`EMBEDDING_DIMENSION`、`EMBEDDING_BATCH_SIZE`、`RERANK_SOURCE`、`LLM_RERANK_MODEL`、`CHAT_MODELS`、`RERANK_MODELS` | 进程级 | 启动时构造适配器并校验 |
+| 模型定义 | YAML/JSON 文件 + 环境变量插值（全局默认）；PostgreSQL（组织模型服务） | 部署默认：`EMBEDDING_SOURCE`、`LLM_EMBEDDING_MODEL`、`CHAT_MODELS`、`OCR_VISION_MODEL`；组织级：`model_providers`、`model_catalog_entries`、`tenants.ocr_vision_model` | 全局进程级默认 + 组织级 DB 运行时覆盖 | 启动构造默认适配器；组织模型与视觉模型每次解析实时读取，无需重启 |
 | 切分策略 | YAML 或环境变量 | `CHUNK_SIZE`、`CHUNK_OVERLAP`、`CHUNK_SPLIT_MARKERS`、`PARSER_SANDBOX_ENABLED` | 进程级，可按知识库覆盖 | 切分阶段读取 |
 | Prompt 模板 | `config/prompt_templates/*.yaml` | 系统提示、上下文模板、fallback、会话标题、Wiki 生成、关系抽取 | 进程级，可按租户覆盖 | 启动时加载并校验模板 ID 引用 |
 | 检索参数 | YAML + 数据库三级覆盖 | `embedding_top_k`、`vector_threshold`、`keyword_threshold`、`rerank_threshold`、`rerank_top_k`、`rrf_k`、`expansion_score_factor`、`max_per_document` | 全局默认 → 知识库 → 会话 | 检索请求组装时解析 |
@@ -325,9 +325,9 @@ Wiki 页面和图谱关系都必须记录来源、生成模型、生成时间、
 
 三类载体各有明确边界，不互相替代：
 
-- 环境变量只承载基础设施连接和模型接入凭据，不承载业务语义。
-- YAML/JSON 承载模型、切分和检索参数的默认值，随代码发布但可被部署方覆盖。
-- 数据库承载需要运行时变更、租户隔离和审计的配置（索引开关、检索参数覆盖、模型绑定），必须记录变更人和变更时间。
+- 环境变量只承载基础设施连接、全局部署级默认模型接入凭据及可选兜底开关（如 `OCR_VISION_MODEL`），不承载组织动态供应商密钥或业务语义。
+- YAML/JSON 承载模型、切分和检索参数的全局默认值，随代码发布但可被部署方覆盖。
+- 数据库承载需要运行时变更、加密存储凭据、租户隔离和审计的配置（组织级模型供应商 `model_providers` / `model_catalog_entries`、文档视觉识别模型 `tenants.ocr_vision_model`、索引开关、检索参数覆盖、模型绑定），保存后立即生效并记录变更人与变更时间。
 
 #### 4.5.2 Embedding 模型配置化
 
@@ -379,6 +379,7 @@ TENANT_MODEL_REQUESTS_PER_MINUTE  每租户每能力的模型解析预算，0 �
 - 生成的 `model` 通过 `ChatRequest.model` 覆盖适配器配置；空串表示沿用适配器默认，离线适配器忽略该字段。消息记录的 `model` 仍是实际生效模型。
 - Embedding 绑定继续不可热切换：已有文档的知识库不能更换模型/维度，仍由受管重建流程处理。
 - `model_binding` 审计包含版本，供应商就地升级模型版本不会从审计里消失。
+- **组织级模型供应商与文档视觉模型（UI/DB 动态生效）**：在全局部署模型（只读来自 env/YAML）之外，租户管理员可在「组织管理 -> 模型服务」新增或维护组织模型供应商（`model_providers` + `model_catalog_entries`，API Key 以信封加密落库、不在 `.env` 暴露）；勾选「图片输入」（`supports_vision`）的对话模型可直接在页面顶部「文档视觉识别模型」下拉选择并保存至 `tenants.ocr_vision_model`（`GET/PUT /api/v1/models/vision`，写入 `update_vision_model` 审计）。Worker 解析文档时按「租户指定模型 > 部署 `.env` `OCR_VISION_MODEL` 兜底 > 禁用」实时解析，无需重启容器。
 
 #### 4.5.4 切分与 Prompt 配置化
 
@@ -961,7 +962,7 @@ Pipeline A 和 Pipeline B 是知识构建流水线，Pipeline C 是在线查询�
 - 根据 MIME、扩展名和内容特征选择 PDF、Office、HTML、图片、OCR 等解析器。
 - 输出统一的结构化文档，不把供应商解析结果直接暴露给后续层。
 
-这一层只回答“输入源是什么、原始内容是什么”。OCR 属于这一层，但不属于 MVP；后续启用时，OCR 结果仍需经过统一结构化，才能进入第二层。MVP 对纯扫描 PDF 和含扫描页的混合 PDF 明确返回 `unsupported_scanned_pdf`，不得把扫描页静默当空内容跳过。
+这一层只回答“输入源是什么、原始内容是什么”。MVP 阶段对纯扫描 PDF 明确返回 `unsupported_scanned_pdf`；后续随着 B7a/B7b 多模态解析落地（`PARSER_VERSION=docreader-b7b-v1`），已支持按页识别纯扫描页、混合 PDF 版面、Office/Markdown/HTML 内嵌图与单图（解析结果统一经 OCR/视觉转录文本块进入第二层），视觉模型可在「组织管理 -> 模型服务」按租户动态指定或由 `OCR_VISION_MODEL` 兜底，未启用视觉模型时逐页显式记录跳过而不静默丢弃。
 
 MVP 的 Office/HTML 解析约束：docreader 用 Python 标准库实现 DOCX/XLSX/PPTX/HTML 解析（`zipfile` + `ElementTree` + `html.parser`），不引入 openpyxl/python-pptx；不解析图片、形状位置和 OCR，OLE 二进制 `.xls/.ppt` 明确拒绝。解析上限（部件解压大小、条目数、块数）与稳定错误码由解析器契约定义。
 

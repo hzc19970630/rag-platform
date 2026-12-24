@@ -21,15 +21,16 @@ from .shared import (
     NS_OFFICE_REL,
     NS_PKG_REL,
     NS_PML,
+    NS_VML,
     NS_W,
-    OCR_MAX_PAGES,
-    OCR_PAGE_MAX_BYTES,
     _OoxmlArchive,
     _STATS,
     _chart_text,
     _collapse,
+    _emit_media_ocr,
     _image_mime,
     _image_size,
+    _new_ocr_budget,
     _relationships,
     _resolve_target,
     _source_bytes,
@@ -152,13 +153,48 @@ def _docx_textbox_blocks(body, heading, stem):
     return blocks
 
 
-def parse_docx(source, filename="", row_sink=None):
+def _docx_emit_images(archive, node, rels, ocr_sink, ocr_budget, heading):
+    """Emit embedded raster images inside a docx node when ocr_sink is active."""
+    if not rels:
+        return 0
+    targets = []
+    for blip in node.iter(f"{{{NS_DML}}}blip"):
+        rel_id = blip.attrib.get(f"{{{NS_OFFICE_REL}}}embed", "")
+        relation = rels.get(rel_id)
+        if relation and relation[0].endswith("/image") and archive.has(relation[1]):
+            targets.append(relation[1])
+    for imagedata in node.iter(f"{{{NS_VML}}}imagedata"):
+        rel_id = imagedata.attrib.get(f"{{{NS_OFFICE_REL}}}id", "")
+        relation = rels.get(rel_id)
+        if relation and relation[0].endswith("/image") and archive.has(relation[1]):
+            targets.append(relation[1])
+    emitted = 0
+    for target in targets:
+        payload = archive.read(target)
+        if _emit_media_ocr(
+            ocr_sink, ocr_budget, 0, payload,
+            reason="embedded_image", vision_mode="describe",
+            source_path=f"docx:{target}", heading_path=heading,
+        ) == "emitted":
+            emitted += 1
+    return emitted
+
+
+def parse_docx(source, filename="", row_sink=None, ocr_sink=None):
     stem = os.path.splitext(os.path.basename(filename))[0] or "document"
+    ocr_budget = _new_ocr_budget()
+    blocks = []
+    title = ""
+    last_heading = ""
+    paragraph_index = 0
+    table_index = 0
+    row_budget = [MAX_TABLE_ROWS]
     with _OoxmlArchive(source) as archive:
         xml = archive.read("word/document.xml")
         root = ElementTree.fromstring(xml)
         body = root.find(f"{{{NS_W}}}body")
         images, charts, notes = _docx_media_counts(archive, body)
+        word_rels = _relationships(archive, "word/document.xml", "word")
         chart_texts = []
         for name in sorted(archive.names):
             if not (name.startswith("word/charts/") and name.endswith(".xml")):
@@ -166,65 +202,65 @@ def parse_docx(source, filename="", row_sink=None):
             chart = _chart_text(archive, name)
             if chart:
                 chart_texts.append((name, chart))
-    charts -= len(chart_texts)
-    _stats_add_skipped(images=images, charts=max(charts, 0), notes=notes)
-    blocks = []
-    title = ""
-    last_heading = ""
-    paragraph_index = 0
-    table_index = 0
-    row_budget = [MAX_TABLE_ROWS]
-    nodes = _docx_body_nodes(body) if body is not None else []
-    for node in nodes:
-        if node.tag == f"{{{NS_W}}}p":
-            paragraph_index += 1
-            stripped = _strip_textboxes(copy.deepcopy(node))
-            text = "".join(item.text or "" for item in stripped.iter(f"{{{NS_W}}}t")).strip()
-            if not text:
+        charts -= len(chart_texts)
+        nodes = _docx_body_nodes(body) if body is not None else []
+        for node in nodes:
+            if node.tag == f"{{{NS_W}}}p":
+                paragraph_index += 1
+                heading_before = last_heading or stem
+                stripped = _strip_textboxes(copy.deepcopy(node))
+                text = "".join(item.text or "" for item in stripped.iter(f"{{{NS_W}}}t")).strip()
+                if text:
+                    style = node.find(f"{{{NS_W}}}pPr/{{{NS_W}}}pStyle")
+                    style_name = ""
+                    if style is not None:
+                        style_name = style.attrib.get(f"{{{NS_W}}}val") or style.attrib.get("val") or ""
+                    kind = "heading" if style_name.lower().startswith("heading") else "paragraph"
+                    if kind == "heading":
+                        last_heading = text
+                        if not title:
+                            title = text
+                    blocks.append(block(f"block-{paragraph_index}", kind, text, "", 0, f"paragraph:{paragraph_index}"))
+                if ocr_sink is not None:
+                    _docx_emit_images(archive, node, word_rels, ocr_sink, ocr_budget, heading_before)
+                if len(blocks) >= MAX_TOTAL_BLOCKS:
+                    break
                 continue
-            style = node.find(f"{{{NS_W}}}pPr/{{{NS_W}}}pStyle")
-            style_name = ""
-            if style is not None:
-                style_name = style.attrib.get(f"{{{NS_W}}}val") or style.attrib.get("val") or ""
-            kind = "heading" if style_name.lower().startswith("heading") else "paragraph"
-            if kind == "heading":
-                last_heading = text
-                if not title:
-                    title = text
-            blocks.append(block(f"block-{paragraph_index}", kind, text, "", 0, f"paragraph:{paragraph_index}"))
+            if ocr_sink is not None:
+                _docx_emit_images(archive, node, word_rels, ocr_sink, ocr_budget, last_heading or stem)
+            table_index += 1
+            rows = []
+            previous = []
+            truncated = False
+            for row in node.findall(f"{{{NS_W}}}tr"):
+                values = _docx_row_values(row, previous)
+                previous = values
+                if not any(value for value in values):
+                    continue
+                if len(rows) >= MAX_XLSX_ROWS:
+                    truncated = True
+                    break
+                rows.append(values)
+            if not rows:
+                continue
+            sheet = f"表格 {table_index}"
+            table_blocks, _ = _emit_structured_table(
+                row_sink, row_budget, sheet, last_heading or stem, rows[0], rows[1:],
+                f"docx-table-{table_index}", truncated=truncated,
+                block_budget=max(1, MAX_TOTAL_BLOCKS - len(blocks)),
+            )
+            blocks.extend(table_blocks)
             if len(blocks) >= MAX_TOTAL_BLOCKS:
                 break
-            continue
-        table_index += 1
-        rows = []
-        previous = []
-        truncated = False
-        for row in node.findall(f"{{{NS_W}}}tr"):
-            values = _docx_row_values(row, previous)
-            previous = values
-            if not any(value for value in values):
-                continue
-            if len(rows) >= MAX_XLSX_ROWS:
-                truncated = True
+        for index, (name, chart) in enumerate(chart_texts):
+            if len(blocks) >= MAX_TOTAL_BLOCKS:
                 break
-            rows.append(values)
-        if not rows:
-            continue
-        sheet = f"表格 {table_index}"
-        table_blocks, _ = _emit_structured_table(
-            row_sink, row_budget, sheet, last_heading or stem, rows[0], rows[1:],
-            f"docx-table-{table_index}", truncated=truncated,
-            block_budget=max(1, MAX_TOTAL_BLOCKS - len(blocks)),
-        )
-        blocks.extend(table_blocks)
-        if len(blocks) >= MAX_TOTAL_BLOCKS:
-            break
-    for index, (name, chart) in enumerate(chart_texts):
-        if len(blocks) >= MAX_TOTAL_BLOCKS:
-            break
-        blocks.append(block(f"chart-{index + 1}", "paragraph", chart[:MAX_BLOCK_CHARS], last_heading or stem, 0, f"chart:{name}"))
-    if len(blocks) < MAX_TOTAL_BLOCKS:
-        blocks.extend(_docx_textbox_blocks(body, last_heading, stem)[: MAX_TOTAL_BLOCKS - len(blocks)])
+            blocks.append(block(f"chart-{index + 1}", "paragraph", chart[:MAX_BLOCK_CHARS], last_heading or stem, 0, f"chart:{name}"))
+        if len(blocks) < MAX_TOTAL_BLOCKS and body is not None:
+            blocks.extend(_docx_textbox_blocks(body, last_heading, stem)[: MAX_TOTAL_BLOCKS - len(blocks)])
+    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
+    remaining_images = images if ocr_sink is None else ocr_budget["skipped_images"]
+    _stats_add_skipped(images=remaining_images, charts=max(charts, 0), notes=notes)
     return blocks, title
 
 
@@ -471,39 +507,45 @@ def _pptx_full_page_image(archive, part, slide_size):
     return target, payload, mime_type, width, height
 
 
-def _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, budget):
-    """Emit one OcrPage for a text-less slide covered by one image."""
-    if ocr_sink is None:
-        return 0, 0
+def _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, budget, has_text=False, heading_path=""):
+    """Emit OcrPage events for full-page image slides and mixed slide pictures."""
     try:
         root = archive.read_xml(part)
     except ValueError:
         return 0, 0
-    tree = root.find(f"{{{NS_PML}}}cSld/{{{NS_PML}}}spTree")
-    if tree is not None and any(
-        (node.text or "").strip() for node in tree.iter(f"{{{NS_DML}}}t")
-    ):
+    if not has_text:
+        image = _pptx_full_page_image(archive, part, slide_size)
+        if image is not None:
+            target, payload, _, _, _ = image
+            if ocr_sink is None or target in budget["seen"]:
+                return 0, 0
+            budget["seen"].add(target)
+            emitted = 1 if _emit_media_ocr(
+                ocr_sink, budget, page, payload,
+                reason="image_slide", vision_mode="ocr",
+                source_path="", heading_path=heading_path,
+            ) == "emitted" else 0
+            return emitted, 0
+    if ocr_sink is None:
         return 0, 0
-    image = _pptx_full_page_image(archive, part, slide_size)
-    if image is None:
-        return 0, 0
-    target, payload, mime_type, width, height = image
-    if budget["rendered"] >= OCR_MAX_PAGES:
-        budget["skipped"].append({"page_number": page, "reason": "ocr_budget_exhausted"})
-        return 0, 0
-    if len(payload) > OCR_PAGE_MAX_BYTES:
-        budget["skipped"].append({"page_number": page, "reason": "page_too_large"})
-        return 0, 0
-    key = target
-    if key in budget["seen"]:
-        return 0, 0
-    budget["seen"].add(key)
-    ocr_sink({
-        "page_number": page, "mime_type": mime_type, "content": payload,
-        "width": width, "height": height, "reason": "image_slide",
-    })
-    budget["rendered"] += 1
-    return 1, 0
+    relationships = _relationships(archive, part, posixpath.dirname(part))
+    emitted = 0
+    for pic in root.iter(f"{{{NS_PML}}}pic"):
+        blip = pic.find(f".//{{{NS_DML}}}blip")
+        if blip is None:
+            continue
+        relation = relationships.get(blip.attrib.get(f"{{{NS_OFFICE_REL}}}embed", ""))
+        if relation is None or not relation[0].endswith("/image") or not archive.has(relation[1]):
+            continue
+        target = relation[1]
+        payload = archive.read(target)
+        if _emit_media_ocr(
+            ocr_sink, budget, page, payload,
+            reason="embedded_image", vision_mode="describe",
+            source_path=f"pptx:{page}:{target}", heading_path=heading_path,
+        ) == "emitted":
+            emitted += 1
+    return emitted, 0
 
 
 def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
@@ -525,7 +567,7 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
         heading_root = deck_title or stem
         blocks = []
         media_state = {"seen": set(), "extracted_charts": 0, "skipped_smartart": 0}
-        ocr_budget = {"rendered": 0, "seen": set(), "skipped": []}
+        ocr_budget = _new_ocr_budget()
         for page, part, (title, items) in records:
             if len(blocks) >= MAX_TOTAL_BLOCKS:
                 break
@@ -548,12 +590,12 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
                 blocks.append(block(f"slide-{page}-{len(blocks)}", kind, payload, heading_path, page, f"slide:{page}"))
             if len(blocks) < MAX_TOTAL_BLOCKS:
                 blocks.extend(_pptx_media_blocks(archive, part, page, heading_path, stem, media_state))
-            if not items:
-                _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, ocr_budget)
+            _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, ocr_budget, has_text=bool(items), heading_path=heading_path)
         charts = max(charts - media_state["extracted_charts"], 0) + media_state["skipped_smartart"]
         if len(parts) > len(records) or len(blocks) >= MAX_TOTAL_BLOCKS:
             blocks.append(block("slide-truncated", "paragraph", f"[truncated: {max(len(parts) - len(records), 1)} more slides]", heading_root, 0, "slide:truncated"))
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
     _STATS.skipped_ocr_pages = getattr(_STATS, "skipped_ocr_pages", []) + ocr_budget["skipped"]
-    _stats_add_skipped(images=images, charts=charts, notes=notes)
+    remaining_images = images if ocr_sink is None else ocr_budget["skipped_images"]
+    _stats_add_skipped(images=remaining_images, charts=charts, notes=notes)
     return blocks, deck_title

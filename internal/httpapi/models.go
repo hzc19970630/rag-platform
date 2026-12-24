@@ -75,6 +75,30 @@ func RegisterModelRoutes(protected *gin.RouterGroup, deps ModelDeps, mw Middlewa
 		}
 		c.JSON(http.StatusOK, views.ModelProviderTestResult(result))
 	})
+
+	vision := models.Group("/vision")
+	vision.Use(requireOperator(mw))
+	vision.GET("", func(c *gin.Context) {
+		setting, err := deps.Models.GetVisionModelSetting(c.Request.Context(), accessContext(c).Principal.TenantID)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.VisionModelSetting(setting))
+	})
+	vision.PUT("", func(c *gin.Context) {
+		var input httpapi.VisionModelSettingUpdateRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		setting, err := deps.Models.SetVisionModelSetting(c.Request.Context(), accessContext(c).Principal.TenantID, modelActor(c), input.Mode, input.Model)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.VisionModelSetting(setting))
+	})
 }
 
 func modelActor(c *gin.Context) modelregistry.Actor {

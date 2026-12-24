@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 146
+const businessRouteCount = 148
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -183,6 +183,7 @@ func TestOpenAPIDocumentsMigratedRequestBodies(t *testing.T) {
 		"POST /api/v1/knowledge-bases/{id}/connectors":                 "ConnectorCreateRequest",
 		"POST /api/v1/knowledge-bases/{id}/members":                    "KnowledgeBaseMemberCreateRequest",
 		"PUT /api/v1/knowledge-bases/{id}/retrieval-config":            "RetrievalConfigUpdateRequest",
+		"PUT /api/v1/models/vision":                                    "VisionModelSettingUpdateRequest",
 		"POST /api/v1/search":                                          "SearchRequest",
 		"POST /api/v1/sessions":                                        "ConversationCreateRequest",
 		"POST /api/v1/sessions/{id}/messages":                          "MessageCreateRequest",

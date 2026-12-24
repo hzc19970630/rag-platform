@@ -2,32 +2,40 @@ package ingestion
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 type scriptedVisionChatter struct {
-	calls int
-	text  string
-	err   error
-	last  model.ChatRequest
+	calls           int
+	text            string
+	err             error
+	last            model.ChatRequest
+	sawVisionTenant string
+	sawChatTenant   string
 }
 
 func (c *scriptedVisionChatter) Name() string { return "vision-test" }
 
 func (c *scriptedVisionChatter) SupportsVision() bool { return true }
 
-func (c *scriptedVisionChatter) SupportsVisionModel(context.Context, string) bool { return true }
+func (c *scriptedVisionChatter) SupportsVisionModel(ctx context.Context, _ string) bool {
+	c.sawVisionTenant, _ = tenantdb.TenantFrom(ctx)
+	return true
+}
 
-func (c *scriptedVisionChatter) Complete(_ context.Context, request model.ChatRequest) (model.ChatResponse, error) {
+func (c *scriptedVisionChatter) Complete(ctx context.Context, request model.ChatRequest) (model.ChatResponse, error) {
 	c.calls++
 	c.last = request
+	c.sawChatTenant, _ = tenantdb.TenantFrom(ctx)
 	if c.err != nil {
 		return model.ChatResponse{}, c.err
 	}
@@ -107,8 +115,8 @@ func TestBuildPageCoverageMergesSources(t *testing.T) {
 			{PageNumber: 4, Reason: OCRSkipNotRequested},
 		},
 	}
-	coverage := buildPageCoverage(result, map[int]OCRTranscript{
-		2: {Text: "ocr", Model: "qwen4-max"},
+	coverage := buildPageCoverage(result, []OCROutcome{
+		{PageNumber: 2, Reason: "scanned_pdf", Transcript: OCRTranscript{Text: "ocr", Model: "qwen4-max"}},
 	}, true)
 	if len(coverage) != 5 {
 		t.Fatalf("coverage = %+v", coverage)
@@ -146,5 +154,133 @@ func TestBuildPageCoverageKeepsChartBesideText(t *testing.T) {
 	}
 	if coverage[1].Page != 1 || coverage[1].Source != CoverageSourceChart {
 		t.Fatalf("chart entry = %+v", coverage[1])
+	}
+}
+
+func TestVisionOCRTranscriberDualStrategyAndEmbeddedCache(t *testing.T) {
+	db := openOCRTestDB(t)
+	chatter := &scriptedVisionChatter{text: "### 架构说明\n| 服务 | 端口 |\n| --- | --- |\n| api | 8080 |"}
+	transcriber := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		DB: db, Chatter: chatter, Model: "qwen4-max",
+	})
+	ctx := context.Background()
+
+	// Embedded image #1 in a DOCX (page 0) uses describe prompt + image-hash cache key.
+	img1 := OCRPage{
+		PageNumber: 0, MimeType: "image/png", Content: []byte("diagram-one"),
+		Reason: "embedded_image", VisionMode: "describe", SourcePath: "docx:word/media/image1.png",
+	}
+	img2 := OCRPage{
+		PageNumber: 0, MimeType: "image/png", Content: []byte("diagram-two"),
+		Reason: "embedded_image", VisionMode: "describe", SourcePath: "docx:word/media/image2.png",
+	}
+	layoutPage := OCRPage{
+		PageNumber: 3, MimeType: "image/jpeg", Content: []byte("layout-page"),
+		Reason: "mixed_pdf_layout", VisionMode: "layout", SourcePath: "pdf:page:3:layout",
+	}
+
+	res1 := transcriber.Transcribe(ctx, "t1", "doc-hash-1", img1)
+	if res1.SkipReason != "" || !strings.Contains(chatter.last.SystemInstruction, "视觉与图文解析器") {
+		t.Fatalf("img1 = %+v instruction=%q", res1, chatter.last.SystemInstruction)
+	}
+	// Second distinct embedded image on page 0 must NOT collide in ocr_cache.
+	res2 := transcriber.Transcribe(ctx, "t1", "doc-hash-1", img2)
+	if res2.SkipReason != "" || chatter.calls != 2 {
+		t.Fatalf("img2 expected miss on distinct image bytes: %+v calls=%d", res2, chatter.calls)
+	}
+	// Same embedded image in another doc reuses image-hash cache cleanly.
+	res1Cached := transcriber.Transcribe(ctx, "t1", "doc-hash-other", img1)
+	if res1Cached.Text != res1.Text || chatter.calls != 2 {
+		t.Fatalf("expected cache reuse across documents for identical embedded image: calls=%d", chatter.calls)
+	}
+	// Mixed layout mode selects layout prompt and isolates cache from strict ocr mode.
+	_ = transcriber.Transcribe(ctx, "t1", "doc-hash-1", OCRPage{PageNumber: 3, MimeType: "image/jpeg", Content: []byte("scan-3"), Reason: "scanned_pdf"})
+	resLayout := transcriber.Transcribe(ctx, "t1", "doc-hash-1", layoutPage)
+	if resLayout.SkipReason != "" || !strings.Contains(chatter.last.SystemInstruction, "版面与图文还原器") || chatter.calls != 4 {
+		t.Fatalf("layout = %+v calls=%d instruction=%q", resLayout, chatter.calls, chatter.last.SystemInstruction)
+	}
+}
+
+func TestMergeOCRBlocksAndMultilineNormalization(t *testing.T) {
+	blocks := []DocumentBlock{
+		{BlockID: "p1", Kind: "paragraph", Text: "intro", PageNumber: 1, SourcePath: "page:1"},
+		{BlockID: "p2-bad", Kind: "paragraph", Text: "garbled", PageNumber: 2, SourcePath: "page:2"},
+		{BlockID: "p2-tbl", Kind: "table", Text: "A | B\n1 | 2", PageNumber: 2, SourcePath: "sheet:第2页 表格1!A2:B2"},
+	}
+	extra := []DocumentBlock{
+		{BlockID: "ocr-2", Kind: "paragraph", Text: "# 标题\n\n| 列1 | 列2 |\n| --- | --- |\n| x | 10 |", PageNumber: 2, SourcePath: "ocr:pdf:page:2:layout"},
+	}
+	merged := mergeOCRBlocks(blocks, extra, map[int]bool{2: true})
+	if len(merged) != 3 {
+		t.Fatalf("merged = %+v", merged)
+	}
+	for _, b := range merged {
+		if b.BlockID == "p2-bad" {
+			t.Fatalf("replaced raw paragraph on page 2 should be dropped: %+v", merged)
+		}
+	}
+	normalizedOCR := cleanNormalizedBlockText(extra[0], "  #   标题 \n\n  |  列1  |  列2  |  \n  |  x  |  10  | ")
+	if normalizedOCR != "# 标题\n\n| 列1 | 列2 |\n| x | 10 |" {
+		t.Fatalf("unexpected multiline normalized text: %q", normalizedOCR)
+	}
+}
+
+func TestBuildPageCoverageMixedTextAndEmbeddedOCR(t *testing.T) {
+	result := ParseResult{
+		Blocks: []DocumentBlock{
+			{PageNumber: 1, Kind: "paragraph", Text: "caption", SourcePath: "page:1"},
+			{PageNumber: 1, Kind: "paragraph", Text: "diagram summary", SourcePath: "ocr:pdf:page:1:image:1"},
+		},
+	}
+	coverage := buildPageCoverage(result, []OCROutcome{
+		{PageNumber: 1, Reason: "embedded_image", SourcePath: "ocr:pdf:page:1:image:1", Transcript: OCRTranscript{Text: "diagram summary", Model: "qwen4-max"}},
+	}, false)
+	if len(coverage) != 2 || coverage[0].Source != CoverageSourceText || coverage[1].Source != CoverageSourceOCR || coverage[1].Reason != "embedded_image" {
+		t.Fatalf("mixed coverage = %+v", coverage)
+	}
+}
+
+func TestVisionOCRTranscriberResolvesTenantModelDynamically(t *testing.T) {
+	db := openOCRTestDB(t)
+	chatter := &scriptedVisionChatter{text: "dynamic ocr"}
+	activeByTenant := map[string]string{"t-custom": "qwen4-max", "t-off": ""}
+	transcriber := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		DB: db, Chatter: chatter, Model: "fallback-vision",
+		ModelResolver: func(_ context.Context, tenantID string) (string, error) {
+			return activeByTenant[tenantID], nil
+		},
+	})
+	checker := transcriber.(interface {
+		EnabledFor(context.Context, string) bool
+	})
+	ctx := context.Background()
+
+	if !checker.EnabledFor(ctx, "t-custom") {
+		t.Fatal("expected t-custom OCR enabled")
+	}
+	if checker.EnabledFor(ctx, "t-off") {
+		t.Fatal("expected t-off OCR disabled")
+	}
+	got := transcriber.Transcribe(ctx, "t-custom", "h1", OCRPage{PageNumber: 1, MimeType: "image/jpeg", Content: []byte("img")})
+	if got.SkipReason != "" || got.Model != "qwen4-max" || chatter.last.Model != "qwen4-max" {
+		t.Fatalf("custom tenant transcribe = %+v last=%+v", got, chatter.last)
+	}
+	if chatter.sawVisionTenant != "t-custom" || chatter.sawChatTenant != "t-custom" {
+		t.Fatalf("expected tenant scope propagated to chatter, vision=%q chat=%q", chatter.sawVisionTenant, chatter.sawChatTenant)
+	}
+	skipped := transcriber.Transcribe(ctx, "t-off", "h1", OCRPage{PageNumber: 1, MimeType: "image/jpeg", Content: []byte("img")})
+	if skipped.SkipReason != OCRSkipVisionUnavailable {
+		t.Fatalf("expected vision_unavailable for disabled tenant, got %+v", skipped)
+	}
+
+	fallbackTranscriber := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		DB: db, Chatter: chatter, Model: "fallback-vision",
+		ModelResolver: func(context.Context, string) (string, error) {
+			return "", errors.New("db unavailable")
+		},
+	})
+	fallback := fallbackTranscriber.Transcribe(ctx, "t-err", "h2", OCRPage{PageNumber: 1, MimeType: "image/jpeg", Content: []byte("img2")})
+	if fallback.SkipReason != "" || fallback.Model != "fallback-vision" {
+		t.Fatalf("expected fallback on resolver error, got %+v", fallback)
 	}
 }

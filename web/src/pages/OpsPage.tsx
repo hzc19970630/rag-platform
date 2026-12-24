@@ -34,6 +34,7 @@ import type { APIKeyView, DeadLetter } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingBlock, QueryFallback } from "../components/QueryFallback";
 import { StatusBadge } from "../components/StatusBadge";
+import { useRemainingTableHeight } from "../components/useRemainingTableHeight";
 import { apiKeyStatusLabel, capabilityLabel, queueLabel } from "../utils/enums";
 import { usePermissions } from "../session";
 import { formatTime } from "../utils/format";
@@ -64,11 +65,17 @@ export function OpsPage() {
   const [selectedCapabilities, setSelectedCapabilities] = useState<string[]>([]);
   const [creatingKey, setCreatingKey] = useState(false);
   const [issuedToken, setIssuedToken] = useState("");
+  const counterEntries = Object.entries(metrics.data?.counters ?? {});
+  const timingEntries = Object.entries(metrics.data?.timings ?? {});
+  const counterTable = useRemainingTableHeight({ active: canAdmin && tab === "runtime", minHeight: 200, deps: [counterEntries.length, Boolean(reconcileReport)] });
+  const timingTable = useRemainingTableHeight({ active: canAdmin && tab === "runtime", minHeight: 200, deps: [timingEntries.length, Boolean(reconcileReport)] });
+  const deadLettersTable = useRemainingTableHeight({ active: canAdmin && tab === "deadLetters", minHeight: 240, deps: [deadLetters.data?.length] });
+  const apiKeysTable = useRemainingTableHeight({ active: canAdmin && tab === "apiKeys", minHeight: 240, deps: [apiKeys.data?.length] });
 
   if (!canAdmin) {
     return (
       <div className="page">
-        <Alert type="error" showIcon message={t("common.noPermission")} description={t("ops.noPermission")} />
+        <Alert type="error" showIcon title={t("common.noPermission")} description={t("ops.noPermission")} />
       </div>
     );
   }
@@ -230,6 +237,9 @@ export function OpsPage() {
     },
   ];
 
+  const counterRows = counterEntries.map(([name, value]) => ({ name, value }));
+  const timingRows = timingEntries.map(([name, timing]) => ({ name, ...timing }));
+
   const metricsContent = (
     <div className="ops-stack">
       <Card
@@ -257,7 +267,7 @@ export function OpsPage() {
             {metrics.data.queues ? (
               <Row gutter={[12, 12]}>
                 {Object.entries(metrics.data.queues).map(([name, depth]) => (
-                  <Col xs={24} md={12} xl={8} key={name}>
+                  <Col xs={24} sm={12} xl={6} key={name}>
                     <Card size="small" title={queueLabel(t, name)}>
                       <Space size={4} wrap>
                         <Tag>{t("ops.pending")} {depth.pending ?? 0}</Tag>
@@ -269,38 +279,87 @@ export function OpsPage() {
                   </Col>
                 ))}
               </Row>
-            ) : <Alert type="warning" showIcon message={metrics.data.queueError || t("ops.queueUnavailable")} />}
+            ) : <Alert type="warning" showIcon title={metrics.data.queueError || t("ops.queueUnavailable")} />}
 
             <Row gutter={[12, 12]}>
               <Col xs={24} lg={12}>
-                <Typography.Title level={5}>{t("ops.counters")}</Typography.Title>
-                <Table
-                  size="small"
-                  rowKey="name"
-                  pagination={false}
-                  dataSource={Object.entries(metrics.data.counters).map(([name, value]) => ({ name, value }))}
-                  scroll={{ x: 360 }}
-                  columns={[
-                    { title: t("ops.metricName"), dataIndex: "name", key: "name", ellipsis: true },
-                    { title: t("ops.value"), dataIndex: "value", key: "value", width: 120, align: "right" },
-                  ]}
-                />
+                <div className="ops-table-heading">
+                  <Typography.Title level={5}>{t("ops.counters")}</Typography.Title>
+                  <Tag className="tabular-nums">{counterRows.length}</Tag>
+                </div>
+                <div ref={counterTable.ref} className="capped-table capped-table-metrics">
+                  <Table
+                    size="small"
+                    rowKey="name"
+                    pagination={false}
+                    dataSource={counterRows}
+                    scroll={{ x: 360, y: counterTable.maxHeight }}
+                    columns={[
+                      {
+                        title: t("ops.metricName"),
+                        dataIndex: "name",
+                        key: "name",
+                        ellipsis: { showTitle: false },
+                        render: (value: string) => <Typography.Text ellipsis={{ tooltip: value }} className="mono-small">{value}</Typography.Text>,
+                      },
+                      {
+                        title: t("ops.value"),
+                        dataIndex: "value",
+                        key: "value",
+                        width: 100,
+                        align: "right",
+                        render: (value: number) => <span className="ops-metric-value">{value}</span>,
+                      },
+                    ]}
+                  />
+                </div>
               </Col>
               <Col xs={24} lg={12}>
-                <Typography.Title level={5}>{t("ops.timings")}</Typography.Title>
-                <Table
-                  size="small"
-                  rowKey="name"
-                  pagination={false}
-                  dataSource={Object.entries(metrics.data.timings).map(([name, timing]) => ({ name, ...timing }))}
-                  scroll={{ x: 400 }}
-                  columns={[
-                    { title: t("ops.metricName"), dataIndex: "name", key: "name", ellipsis: true },
-                    { title: t("ops.count"), dataIndex: "count", key: "count", width: 70, align: "right" },
-                    { title: t("ops.avg"), key: "avg", width: 75, align: "right", render: (_, row) => `${(row.avgMs ?? 0).toFixed(1)}ms` },
-                    { title: t("ops.max"), dataIndex: "maxMs", key: "maxMs", width: 75, align: "right", render: (value: number) => `${value}ms` },
-                  ]}
-                />
+                <div className="ops-table-heading">
+                  <Typography.Title level={5}>{t("ops.timings")}</Typography.Title>
+                  <Tag className="tabular-nums">{timingRows.length}</Tag>
+                </div>
+                <div ref={timingTable.ref} className="capped-table capped-table-metrics">
+                  <Table
+                    size="small"
+                    rowKey="name"
+                    pagination={false}
+                    dataSource={timingRows}
+                    scroll={{ x: 460, y: timingTable.maxHeight }}
+                    columns={[
+                      {
+                        title: t("ops.metricName"),
+                        dataIndex: "name",
+                        key: "name",
+                        ellipsis: { showTitle: false },
+                        render: (value: string) => <Typography.Text ellipsis={{ tooltip: value }} className="mono-small">{value}</Typography.Text>,
+                      },
+                      {
+                        title: t("ops.count"),
+                        dataIndex: "count",
+                        key: "count",
+                        width: 68,
+                        align: "right",
+                        render: (value: number) => <span className="ops-metric-value">{value}</span>,
+                      },
+                      {
+                        title: t("ops.avg"),
+                        key: "avg",
+                        width: 86,
+                        align: "right",
+                        render: (_, row) => <span className="ops-metric-value">{`${(row.avgMs ?? 0).toFixed(1)}ms`}</span>,
+                      },
+                      {
+                        title: t("ops.max"),
+                        dataIndex: "maxMs",
+                        key: "maxMs",
+                        width: 92,
+                        align: "right",
+                        render: (value: number) => <span className="ops-metric-value">{`${(value ?? 0).toFixed(1)}ms`}</span>,
+                      },
+                    ]}
+                  />
+                </div>
               </Col>
             </Row>
 
@@ -320,17 +379,18 @@ export function OpsPage() {
     <Card title={t("ops.deadLetters")} extra={<Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void deadLetters.refetch()}>{t("common.refresh")}</Button>}>
       {deadLetters.isLoading && <LoadingBlock />}
       {deadLetters.error && <QueryFallback error={deadLetters.error} retry={() => void deadLetters.refetch()} />}
-      {deadLetters.data && deadLetters.data.length === 0 && <Alert type="success" showIcon message={t("ops.noDeadLetters")} />}
+      {deadLetters.data && deadLetters.data.length === 0 && <Alert type="success" showIcon title={t("ops.noDeadLetters")} />}
       {deadLetters.data && deadLetters.data.length > 0 && (
-        <Table<DeadLetter>
-          size="middle"
-          rowKey="id"
-          columns={deadLetterColumns}
-          dataSource={deadLetters.data}
-          pagination={false}
-          scroll={{ x: 1090, y: 360 }}
-          virtual
-        />
+        <div ref={deadLettersTable.ref} className="capped-table capped-table-dead-letters">
+          <Table<DeadLetter>
+            size="middle"
+            rowKey="id"
+            columns={deadLetterColumns}
+            dataSource={deadLetters.data}
+            pagination={false}
+            scroll={{ x: 1090, y: deadLettersTable.maxHeight }}
+          />
+        </div>
       )}
     </Card>
   );
@@ -340,12 +400,21 @@ export function OpsPage() {
       title={t("ops.apiKeys")}
       extra={<Button size="small" shape="round" type="primary" icon={<PlusOutlined />} onClick={() => setKeyOpen(true)}>{t("ops.createKey")}</Button>}
     >
-      <Alert type="info" showIcon message={t("ops.capabilityNote")} className="settings-alert" />
+      <Alert type="info" showIcon title={t("ops.capabilityNote")} className="settings-alert" />
       {apiKeys.isLoading && <LoadingBlock />}
       {apiKeys.error && <QueryFallback error={apiKeys.error} retry={() => void apiKeys.refetch()} />}
-      {apiKeys.data && apiKeys.data.length === 0 && <Alert type="info" showIcon message={t("ops.noKeys")} />}
+      {apiKeys.data && apiKeys.data.length === 0 && <Alert type="info" showIcon title={t("ops.noKeys")} />}
       {apiKeys.data && apiKeys.data.length > 0 && (
-        <Table<APIKeyView> size="middle" rowKey="id" columns={keyColumns} dataSource={apiKeys.data} pagination={false} scroll={{ x: 1180 }} />
+        <div ref={apiKeysTable.ref} className="capped-table capped-table-api-keys">
+          <Table<APIKeyView>
+            size="middle"
+            rowKey="id"
+            columns={keyColumns}
+            dataSource={apiKeys.data}
+            pagination={false}
+            scroll={{ x: 1180, y: apiKeysTable.maxHeight }}
+          />
+        </div>
       )}
     </Card>
   );
@@ -388,7 +457,7 @@ function QualityContent() {
             <Descriptions.Item label={t("ops.qualityEvalStatus")}>{data.latestEval.status}</Descriptions.Item>
           </Descriptions>
         ) : (
-          <Alert type="info" showIcon message={t("ops.qualityNoEvalHint")} />
+          <Alert type="info" showIcon title={t("ops.qualityNoEvalHint")} />
         )}
         {data.topUnhelpful.length > 0 && (
           <div>
@@ -409,6 +478,7 @@ function QualityContent() {
     <div className="page">
       <PageHeader title={t("ops.title")} description={t("ops.description")} />
       <Tabs
+        className="ops-tabs sticky-page-tabs"
         activeKey={tab}
         onChange={setTab}
         items={[
@@ -454,7 +524,7 @@ function QualityContent() {
         okText={t("common.close")}
         cancelButtonProps={{ style: { display: "none" } }}
       >
-        <Alert type="warning" showIcon message={t("ops.tokenOnce")} className="settings-alert" />
+        <Alert type="warning" showIcon title={t("ops.tokenOnce")} className="settings-alert" />
         <Typography.Paragraph className="token-box" copyable={{ text: issuedToken }}>
           <code>{issuedToken}</code>
         </Typography.Paragraph>

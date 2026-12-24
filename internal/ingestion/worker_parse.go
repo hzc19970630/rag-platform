@@ -48,8 +48,14 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID,
 		DocumentID: version.DocumentID, VersionID: version.ID,
 	}
-	ocrEntries := map[int]OCRTranscript{}
-	if w.ocr != nil && ocrStreamOK && w.streamChunkBytes > 0 {
+	ocrEntries := make([]OCROutcome, 0, 8)
+	ocrEnabled := w.ocr != nil && ocrStreamOK && w.streamChunkBytes > 0
+	if checker, ok := w.ocr.(interface {
+		EnabledFor(context.Context, string) bool
+	}); ok {
+		ocrEnabled = ocrEnabled && checker.EnabledFor(parseCtx, version.TenantID)
+	}
+	if ocrEnabled {
 		if w.materializer != nil && rowStreamOK {
 			if err := w.materializer.ClearVersion(parseCtx, target); err != nil {
 				return fmt.Errorf("tablehouse clear: %w", err)
@@ -71,25 +77,47 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 			onRows = w.rowForwarder(parseCtx, target, materialized)
 		}
 		ocrBlocks := make([]DocumentBlock, 0, 8)
+		replacedLayoutPages := map[int]bool{}
 		onOCR := func(page OCRPage) error {
 			entry := w.ocr.Transcribe(ocrCtx, version.TenantID, version.ContentHash, page)
 			if entry.SkipReason == OCRSkipTimeout && ocrCtx.Err() != nil {
 				entry.SkipReason = OCRSkipBudgetExhausted
 			}
-			ocrEntries[page.PageNumber] = entry
+			sourcePath := fmt.Sprintf("ocr:page:%d", page.PageNumber)
+			if page.SourcePath != "" {
+				sourcePath = "ocr:" + page.SourcePath
+			}
+			ocrEntries = append(ocrEntries, OCROutcome{
+				PageNumber: page.PageNumber,
+				Reason:     page.Reason,
+				SourcePath: sourcePath,
+				Transcript: entry,
+			})
 			text := strings.TrimSpace(entry.Text)
 			if entry.SkipReason != "" || text == "" {
 				return nil
 			}
+			if page.Reason == "mixed_pdf_layout" && page.PageNumber > 0 {
+				replacedLayoutPages[page.PageNumber] = true
+			}
+			blockID := fmt.Sprintf("ocr-page-%d-%d", page.PageNumber, len(ocrBlocks)+1)
+			if page.SourcePath == "" && page.PageNumber > 0 {
+				blockID = fmt.Sprintf("ocr-page-%d", page.PageNumber)
+			}
 			ocrBlocks = append(ocrBlocks, DocumentBlock{
-				BlockID: fmt.Sprintf("ocr-page-%d", page.PageNumber), Kind: "paragraph", Text: text,
-				PageNumber: page.PageNumber, SourcePath: fmt.Sprintf("ocr:page:%d", page.PageNumber),
+				BlockID: blockID, Kind: "paragraph", Text: text,
+				HeadingPath: page.HeadingPath, PageNumber: page.PageNumber, SourcePath: sourcePath,
 			})
 			return nil
 		}
 		result, err = ocrStreaming.ParseBlocksStreamOCR(parseCtx, source, body, version.SizeBytes, w.streamChunkBytes, onRows, onOCR)
 		if err == nil {
-			result.Blocks = mergeOCRBlocks(result.Blocks, ocrBlocks)
+			for _, outcome := range ocrEntries {
+				if outcome.PageNumber <= 0 && outcome.Transcript.SkipReason != "" {
+					result.SkippedImages++
+				}
+			}
+			result.Blocks = mergeOCRBlocks(result.Blocks, ocrBlocks, replacedLayoutPages)
 		}
 	} else if w.materializer != nil && rowStreamOK && w.streamChunkBytes > 0 {
 		if err := w.materializer.ClearVersion(parseCtx, target); err != nil {
@@ -128,8 +156,8 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		"indexed_rows", result.IndexedRows, "total_sheets", result.TotalSheets, "indexed_sheets", result.IndexedSheets,
 		"skipped_images", result.SkippedImages, "skipped_charts", result.SkippedCharts, "skipped_notes", result.SkippedNotes)
 	if result.ErrorCode != "" {
-		if result.ErrorCode == "unsupported_scanned_pdf" && w.ocr == nil {
-			return apperror.Terminalf("ocr_unavailable", "document has no text layer and OCR_VISION_MODEL is not configured")
+		if result.ErrorCode == "unsupported_scanned_pdf" && !ocrEnabled {
+			return apperror.Terminalf("ocr_unavailable", "document has no text layer and no vision model is configured")
 		}
 		if terminalParserCode(result.ErrorCode) {
 			return apperror.Terminalf(result.ErrorCode, "%s", result.ErrorMessage)
@@ -137,8 +165,8 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		return fmt.Errorf("%s: %s", result.ErrorCode, result.ErrorMessage)
 	}
 	if len(result.Blocks) == 0 {
-		if w.ocr == nil && len(result.SkippedOCRPages) > 0 {
-			return apperror.Terminalf("ocr_unavailable", "scanned pages need OCR_VISION_MODEL; no page was transcribed")
+		if !ocrEnabled && len(result.SkippedOCRPages) > 0 {
+			return apperror.Terminalf("ocr_unavailable", "scanned pages need a vision model; no page was transcribed")
 		}
 		return apperror.Terminalf("empty_document", "parser returned no text blocks")
 	}
@@ -155,7 +183,7 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		return fmt.Errorf("store normalized document: %w", err)
 	}
 	coverageJSON := "[]"
-	if coverage := buildPageCoverage(result, ocrEntries, w.ocr == nil); len(coverage) > 0 {
+	if coverage := buildPageCoverage(result, ocrEntries, !ocrEnabled); len(coverage) > 0 {
 		encoded, marshalErr := json.Marshal(coverage)
 		if marshalErr != nil {
 			return fmt.Errorf("marshal page coverage: %w", marshalErr)
@@ -234,11 +262,7 @@ func (w *PipelineWorker) normalize(ctx context.Context, task Task) error {
 	}
 	blocks := normalized.Blocks[:0]
 	for _, block := range normalized.Blocks {
-		if block.Kind == "table" {
-			block.Text = cleanTableText(block.Text)
-		} else {
-			block.Text = cleanText(block.Text)
-		}
+		block.Text = cleanNormalizedBlockText(block, block.Text)
 		block.HeadingPath = cleanText(block.HeadingPath)
 		if block.Text != "" {
 			blocks = append(blocks, block)

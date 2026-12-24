@@ -1,5 +1,5 @@
 import { ArrowLeftOutlined, MessageOutlined } from "@ant-design/icons";
-import { Alert, App, Button, Modal, Select, Space, Spin, Tag, Typography } from "antd";
+import { Alert, App, Button, Modal, Select, Spin, Typography } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -134,18 +134,20 @@ export function ChatPage() {
         {current && (
           <>
             <header className="chat-main-header">
-              <Space size={8} wrap>
+              <div className="chat-main-header-leading">
                 <Button
                   type="text"
                   icon={<ArrowLeftOutlined />}
                   onClick={() => navigate(currentKnowledgeBaseId ? `/knowledge-bases/${currentKnowledgeBaseId}` : "/knowledge-bases")}
                   aria-label={t("common.back")}
                 />
-                <MessageOutlined />
-                <Typography.Title level={4}>{current.title || t("chat.untitled")}</Typography.Title>
-                <Tag>{currentKnowledgeBaseName}</Tag>
-              </Space>
-              <Typography.Text type="secondary" className="tabular-nums">{formatTime(current.updatedAt)}</Typography.Text>
+                <MessageOutlined aria-hidden="true" />
+                <Typography.Title level={4} title={current.title || t("chat.untitled")}>
+                  {current.title || t("chat.untitled")}
+                </Typography.Title>
+                <span className="kb-meta-chip">{currentKnowledgeBaseName}</span>
+              </div>
+              <Typography.Text type="secondary" className="chat-main-header-time tabular-nums">{formatTime(current.updatedAt)}</Typography.Text>
             </header>
             <ChatConversation conversation={current} />
           </>

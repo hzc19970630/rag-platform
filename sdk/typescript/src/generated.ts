@@ -1381,6 +1381,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/models/vision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/models/vision */
+        get: operations["get_models_vision"];
+        /** PUT /api/v1/models/vision */
+        put: operations["put_models_vision"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ops/dead-letters": {
         parameters: {
             query?: never;
@@ -3819,6 +3837,17 @@ export interface components {
             id?: string;
             /** Format: date-time */
             updatedAt?: string;
+        };
+        VisionModelSetting: {
+            deploymentModel?: string;
+            effectiveModel?: string;
+            effectiveSource?: string;
+            mode?: string;
+            model?: string;
+        };
+        VisionModelSettingUpdateRequest: {
+            mode: string;
+            model?: string;
         };
         WikiBlock: {
             content?: string;
@@ -6513,6 +6542,58 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ModelProviderTestResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_models_vision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VisionModelSetting"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    put_models_vision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VisionModelSettingUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VisionModelSetting"];
                 };
             };
             400: components["responses"]["BadRequest"];

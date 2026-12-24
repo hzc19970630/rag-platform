@@ -17,7 +17,12 @@ test("tenant administration loads overview, quota, members and audit", async ({ 
   await expect(page.getByRole("button", { name: /导出 CSV/ })).toBeVisible();
 
   await page.locator(".admin-filter-field").filter({ hasText: "动作" }).locator(".ant-select").click();
-  await page.keyboard.type("删除模型供应商");
-  await expect(page.locator(".ant-select-dropdown").getByTitle("删除模型供应商")).toBeVisible();
+  await page.keyboard.type("更新视觉识别模型");
+  await expect(page.locator(".ant-select-dropdown").getByTitle("更新视觉识别模型")).toBeVisible();
   await page.keyboard.press("Escape");
+
+  await page.getByRole("tab", { name: "模型服务" }).click();
+  await expect(page.locator(".deployment-models-card")).toBeVisible();
+  await expect(page.locator(".vision-model-card")).toBeVisible();
+  await expect(page.getByText("文档视觉识别模型", { exact: true })).toBeVisible();
 });

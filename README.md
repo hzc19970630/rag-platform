@@ -106,7 +106,7 @@ cp .env.example .env
 | 浏览器 E2E | 可用 | Playwright 覆盖主链路、管理台、可访问性，以及 embedding 迁移入口、检索质量反馈、预置包 |
 | 可观测性 | 可用 | Prometheus 指标、OTLP 追踪、告警规则与 Grafana 面板 |
 | MCP / SDK | 可用 | `stdio` MCP（11 个受权工具，含 3 个表工具）与 TypeScript/Python SDK |
-| 视觉 OCR 与媒体 | 部分可用 | 通过视觉模型（`OCR_VISION_MODEL`）支持扫描/混合 PDF、PNG/JPEG 与图片型 Slide 转录并缓存；无视觉模型时跳过，尚无独立离线 OCR 引擎与独立复核台 |
+| 视觉 OCR 与媒体 | 部分可用 | 支持在「组织管理 -> 模型服务」选择视觉模型（或由 `.env` `OCR_VISION_MODEL` 兜底）完成扫描/混合 PDF、PNG/JPEG/WEBP/BMP、Docx/PPTX 嵌图、内联图文与图版 Slide 转录并缓存；无视觉模型时跳过，尚无独立离线 OCR 引擎与独立复核台 |
 | 更多连接器与文件夹权限 | 未支持 | 当前仅 `http_manifest`（金融源与 S3 优先规划中）；文件夹树/标签已可用，文件夹级 ACL 待客户触发 |
 | Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose；HA 集群与 Helm Chart 归属后续 GA 交付 |
 
@@ -177,7 +177,7 @@ go run ./cmd/openapi -check
 
 ## 能力边界
 
-- 扫描件、单图与混合扫描 PDF 依赖多模态视觉模型配置（`OCR_VISION_MODEL`）按页预算转录（默认单文档上限 10 页）；未配置视觉模型时跳过 OCR 页（不会假装覆盖完整），尚无内置离线 OCR 引擎与独立人工复核工作台。
+- 扫描件、单图与混合扫描 PDF 依赖多模态视觉模型（在「组织管理 -> 模型服务」选择或由部署 `OCR_VISION_MODEL` 兜底）按页预算转录（默认单文档上限 10 页）；未配置视觉模型时跳过 OCR 页（不会假装覆盖完整），尚无内置离线 OCR 引擎与独立人工复核工作台。
 - 一个知识库同一时刻只有一个生效的 Embedding 模型与维度；切换走“迁移作业 + 回填 + 切换/回滚”，`finalize` 后旧向量被清理，只能靠备份恢复。
 - Rerank 默认关闭，需要基于评估集显式开启；内置表问答工具默认按 `table_qa_enabled=auto` 在存在表资产的知识库中触发。
 - 关系投影使用 PostgreSQL 关系表，不提供独立图数据库或独立图查询可视化前端。

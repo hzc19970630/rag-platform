@@ -388,6 +388,24 @@ export type ModelProviderTestResult = WithOptional<
   "error"
 >;
 
+export type VisionModelMode = "inherit" | "model" | "disabled";
+export type VisionModelSource = "tenant" | "deployment" | "none";
+
+export type VisionModelSetting = Omit<
+  DeepRequired<Schemas["VisionModelSetting"]>,
+  "mode" | "effectiveSource"
+> & {
+  mode: VisionModelMode;
+  effectiveSource: VisionModelSource;
+};
+
+export type VisionModelSettingUpdateRequest = Omit<
+  Schemas["VisionModelSettingUpdateRequest"],
+  "mode"
+> & {
+  mode: VisionModelMode;
+};
+
 type PageCounts = DeepRequired<Schemas["PageCounts"]>;
 
 type GraphCounts = WithOptional<DeepRequired<Schemas["GraphCounts"]>, "activeSnapshot">;

@@ -169,10 +169,53 @@ func (w *PipelineWorker) isCurrent(ctx context.Context, task Task) (bool, error)
 	return count == 1, nil
 }
 
-var whitespaceRun = regexp.MustCompile(`\s+`)
+var (
+	whitespaceRun       = regexp.MustCompile(`\s+`)
+	inlineWhitespaceRun = regexp.MustCompile(`[^\S\n]+`)
+)
 
 func cleanText(value string) string {
 	return strings.TrimSpace(whitespaceRun.ReplaceAllString(value, " "))
+}
+
+// cleanMultilineText normalizes per-line horizontal whitespace while keeping line
+// breaks so Markdown headings and Markdown tables produced by vision models keep
+// their row structure.
+func cleanMultilineText(value string) string {
+	rawLines := strings.Split(strings.ReplaceAll(value, "\r\n", "\n"), "\n")
+	cleaned := make([]string, 0, len(rawLines))
+	blank := false
+	for _, line := range rawLines {
+		trimmed := strings.TrimSpace(inlineWhitespaceRun.ReplaceAllString(line, " "))
+		if trimmed == "" {
+			if len(cleaned) > 0 && !blank {
+				cleaned = append(cleaned, "")
+				blank = true
+			}
+			continue
+		}
+		cleaned = append(cleaned, trimmed)
+		blank = false
+	}
+	for len(cleaned) > 0 && cleaned[len(cleaned)-1] == "" {
+		cleaned = cleaned[:len(cleaned)-1]
+	}
+	return strings.Join(cleaned, "\n")
+}
+
+func cleanNormalizedBlockText(block DocumentBlock, text string) string {
+	if block.Kind == "table" {
+		return cleanTableText(text)
+	}
+	if strings.HasPrefix(block.SourcePath, "ocr:") {
+		return cleanMultilineText(text)
+	}
+	return cleanText(text)
+}
+
+func hashBytes(value []byte) string {
+	digest := sha256.Sum256(value)
+	return hex.EncodeToString(digest[:])
 }
 
 func stableID(prefix string, values ...string) string {

@@ -65,3 +65,11 @@ func ModelProviderInput(input httpapi.ModelProviderUpsertRequest) modelregistry.
 func ModelProviderTestResult(result modelregistry.ProviderTestResult) httpapi.ModelProviderTestResult {
 	return httpapi.ModelProviderTestResult{Healthy: result.Healthy, Error: result.Error, CheckedAt: result.CheckedAt}
 }
+
+func VisionModelSetting(setting modelregistry.VisionModelSetting) httpapi.VisionModelSetting {
+	return httpapi.VisionModelSetting{
+		Mode: setting.Mode, Model: setting.Model,
+		EffectiveModel: setting.EffectiveModel, EffectiveSource: setting.EffectiveSource,
+		DeploymentModel: setting.DeploymentModel,
+	}
+}

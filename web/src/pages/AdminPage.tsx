@@ -55,6 +55,7 @@ import { ModelProvidersTab } from "../features/models/ModelProvidersTab";
 import { PresetTab } from "../features/settings/PresetTab";
 import { TenantConfigurationTab } from "../features/settings/TenantConfigurationTab";
 import { LoadingBlock, QueryFallback } from "../components/QueryFallback";
+import { useRemainingTableHeight } from "../components/useRemainingTableHeight";
 import { usePermissions } from "../session";
 import { AUDIT_ACTION_VALUES, AUDIT_RESOURCE_VALUES, auditActionLabel, auditResourceLabel, roleLabel } from "../utils/enums";
 import { formatSize, formatTime } from "../utils/format";
@@ -181,6 +182,14 @@ export function AdminPage() {
     offset: (auditPage - 1) * auditPageSize,
   }), [auditFilters, auditPage, auditPageSize]);
   const audit = useAuditEvents(appliedAuditFilters, canAdmin);
+  const auditRows = audit.data?.items ?? [];
+  const auditTotal = audit.data?.total ?? 0;
+  const membersTable = useRemainingTableHeight({ active: canAdmin && tab === "members", minHeight: 220, deps: [members.data?.length] });
+  const auditTable = useRemainingTableHeight({
+    active: canAdmin && tab === "audit",
+    minHeight: 200,
+    deps: [auditRows.length, auditPage, auditPageSize],
+  });
 
   useEffect(() => {
     if (quota.data) setDraft(quotaDraftFrom(quota.data));
@@ -193,9 +202,6 @@ export function AdminPage() {
       </div>
     );
   }
-
-  const auditRows = audit.data?.items ?? [];
-  const auditTotal = audit.data?.total ?? 0;
 
   async function refreshOverview() {
     await Promise.all([
@@ -574,7 +580,16 @@ export function AdminPage() {
       {members.error && <QueryFallback error={members.error} retry={() => void members.refetch()} />}
       {members.data && members.data.length === 0 && <Alert type="info" showIcon title={t("admin.members.empty")} />}
       {members.data && members.data.length > 0 && (
-        <Table<TenantMember> size="middle" rowKey="userId" columns={memberColumns} dataSource={members.data} pagination={false} scroll={{ x: 760 }} />
+        <div ref={membersTable.ref} className="capped-table capped-table-members">
+          <Table<TenantMember>
+            size="middle"
+            rowKey="userId"
+            columns={memberColumns}
+            dataSource={members.data}
+            pagination={false}
+            scroll={{ x: 760, y: membersTable.maxHeight }}
+          />
+        </div>
       )}
     </Card>
   );
@@ -652,25 +667,27 @@ export function AdminPage() {
       {audit.error && <QueryFallback error={audit.error} retry={() => void audit.refetch()} />}
       {audit.data && auditTotal === 0 && <Alert type="info" showIcon title={t("admin.audit.empty")} />}
       {auditTotal > 0 && (
-        <Table<AuditEvent>
-          size="middle"
-          rowKey="id"
-          columns={auditColumns}
-          dataSource={auditRows}
-          pagination={{
-            current: auditPage,
-            pageSize: auditPageSize,
-            total: auditTotal,
-            showTotal: (total) => t("admin.audit.total", { total }),
-            showSizeChanger: true,
-            pageSizeOptions: [20, 50, 100],
-            onChange: (page, size) => {
-              setAuditPage(size === auditPageSize ? page : 1);
-              setAuditPageSize(size);
-            },
-          }}
-          scroll={{ x: 1340 }}
-        />
+        <div ref={auditTable.ref} className="capped-table capped-table-audit">
+          <Table<AuditEvent>
+            size="middle"
+            rowKey="id"
+            columns={auditColumns}
+            dataSource={auditRows}
+            pagination={{
+              current: auditPage,
+              pageSize: auditPageSize,
+              total: auditTotal,
+              showTotal: (total) => t("admin.audit.total", { total }),
+              showSizeChanger: true,
+              pageSizeOptions: [20, 50, 100],
+              onChange: (page, size) => {
+                setAuditPage(size === auditPageSize ? page : 1);
+                setAuditPageSize(size);
+              },
+            }}
+            scroll={{ x: 1340, y: auditTable.maxHeight }}
+          />
+        </div>
       )}
     </Card>
   );
@@ -679,7 +696,7 @@ export function AdminPage() {
     <div className="page">
       <PageHeader title={t("admin.title")} description={t("admin.description")} />
       <Tabs
-        className="admin-tabs"
+        className="admin-tabs sticky-page-tabs"
         activeKey={tab}
         onChange={setTab}
         tabBarGutter={screens.md ? 16 : 0}
@@ -687,9 +704,9 @@ export function AdminPage() {
           { key: "overview", label: t("admin.tabs.overview"), icon: <DashboardOutlined />, children: overviewContent },
           { key: "members", label: t("admin.tabs.members"), icon: <TeamOutlined />, children: membersContent },
           { key: "audit", label: t("admin.tabs.audit"), icon: <FileSearchOutlined />, children: auditContent },
-          { key: "models", label: t("admin.tabs.models"), icon: <CloudServerOutlined />, children: <ModelProvidersTab /> },
+          { key: "models", label: t("admin.tabs.models"), icon: <CloudServerOutlined />, children: <ModelProvidersTab active={tab === "models"} /> },
           { key: "configuration", label: t("admin.tabs.configuration"), icon: <SettingOutlined />, children: <TenantConfigurationTab /> },
-          { key: "presets", label: t("admin.tabs.presets"), icon: <CloudServerOutlined />, children: <PresetTab /> },
+          { key: "presets", label: t("admin.tabs.presets"), icon: <CloudServerOutlined />, children: <PresetTab active={tab === "presets"} /> },
         ]}
       />
 

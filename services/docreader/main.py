@@ -17,8 +17,6 @@ if _HERE not in sys.path:
 
 from docreader_pkg.shared import (  # noqa: E402
     DOCREADER_BLOCK_BATCH,
-    IMAGE_JPEG_MIME,
-    IMAGE_PNG_MIME,
     MAX_FILE_BYTES,
     MIB,
     PARSER_VERSION,
@@ -26,6 +24,7 @@ from docreader_pkg.shared import (  # noqa: E402
     SCHEMA_VERSION,
     SHEET_MIME,
     SLIDE_MIME,
+    SUPPORTED_UPLOAD_IMAGE_MIMES,
     SPOOL_CONCURRENCY,
     SPOOL_DIR,
     SPOOL_MAX_BYTES,
@@ -46,6 +45,7 @@ from docreader_pkg.shared import (  # noqa: E402
     docreader_pb2_grpc,
 )
 from docreader_pkg.office_parsers import parse_docx, parse_pptx  # noqa: E402
+from docreader_pkg.pdf_parser import parse_pdf  # noqa: E402
 from docreader_pkg.table_parsers import (  # noqa: E402
     SheetRowSink,
     _ocr_page_message,
@@ -58,7 +58,6 @@ from docreader_pkg.text_parsers import (  # noqa: E402
     parse_html,
     parse_image,
     parse_markdown,
-    parse_pdf,
     parse_text,
 )
 
@@ -67,7 +66,7 @@ def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
     mime_type = (mime_type or "").lower()
     if lowered.endswith(".xls") or lowered.endswith(".ppt"):
         raise ValueError("unsupported_legacy_office")
-    if lowered.endswith((".png", ".jpg", ".jpeg")) or mime_type in (IMAGE_PNG_MIME, IMAGE_JPEG_MIME):
+    if lowered.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")) or mime_type in SUPPORTED_UPLOAD_IMAGE_MIMES or mime_type == "image/x-ms-bmp":
         return parse_image(source, ocr_sink=ocr_sink)
     if lowered.endswith(".xlsx") or mime_type == SHEET_MIME:
         return parse_xlsx(source, filename, row_sink=row_sink)
@@ -76,13 +75,13 @@ def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
     if lowered.endswith(".pptx") or mime_type == SLIDE_MIME:
         return parse_pptx(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
     if lowered.endswith(".html") or lowered.endswith(".htm") or mime_type in ("text/html", "application/xhtml+xml"):
-        return parse_html(source, filename)
+        return parse_html(source, filename, ocr_sink=ocr_sink)
     if lowered.endswith(".pdf") or mime_type == "application/pdf":
-        return parse_pdf(source, ocr_sink=ocr_sink)
+        return parse_pdf(source, ocr_sink=ocr_sink, row_sink=row_sink)
     if lowered.endswith(".docx") or mime_type == WORD_MIME:
-        return parse_docx(source, filename, row_sink=row_sink)
+        return parse_docx(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
     if lowered.endswith(".md") or mime_type in ("text/markdown", "text/x-markdown"):
-        return parse_markdown(source)
+        return parse_markdown(source, ocr_sink=ocr_sink)
     if lowered.endswith(".txt") or mime_type.startswith("text/"):
         return parse_text(source)
     raise ValueError("unsupported_mime_type")

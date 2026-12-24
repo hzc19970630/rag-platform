@@ -13,8 +13,8 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/formats"
 )
 
-// DefaultParserVersion must stay in sync with services/docreader/main.py.
-const DefaultParserVersion = "docreader-b7a2-v1"
+// DefaultParserVersion must stay in sync with services/docreader/docreader_pkg/shared.py.
+const DefaultParserVersion = "docreader-b7b-v1"
 
 type Config struct {
 	APIAddr string

@@ -25,7 +25,7 @@ def load_docreader():
     pb2 = types.ModuleType("docreader_pb2")
     for name in (
         "DocumentBlock", "TableMeta", "SheetMeta", "TableRowBatch", "TableRow",
-        "ParseDocumentResponse", "ParseDocumentEvent",
+        "ParseDocumentResponse", "ParseDocumentEvent", "OcrPage", "OcrPageSkip",
     ):
         setattr(pb2, name, Msg)
     pb2_grpc = types.ModuleType("docreader_pb2_grpc")

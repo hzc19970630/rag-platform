@@ -1,15 +1,13 @@
-import { ApiOutlined, CloudDownloadOutlined, PlusOutlined } from "@ant-design/icons";
+import { ApiOutlined, CloudDownloadOutlined, KeyOutlined, PlusOutlined, SettingOutlined } from "@ant-design/icons";
 import {
   Alert,
   App,
   Button,
   Card,
-  Col,
   Divider,
   Flex,
   Input,
   Modal,
-  Row,
   Select,
   Space,
   Table,
@@ -58,6 +56,7 @@ export type McpTool = (typeof mcpTools)[number];
 
 type SelfCheckKey = "key" | "documents" | "search";
 type SelfCheckStatus = "running" | "ok" | "error" | "skipped";
+type SetupTab = "key" | "config";
 
 type SelfCheckResult = {
   key: SelfCheckKey;
@@ -127,6 +126,7 @@ export function McpPage() {
   const knowledgeBases = useKnowledgeBases();
 
   const [knowledgeBaseIds, setKnowledgeBaseIds] = useState<string[]>([]);
+  const [setupTab, setSetupTab] = useState<SetupTab>("key");
   const [keyName, setKeyName] = useState("");
   const [expiryDays, setExpiryDays] = useState(30);
   const [creating, setCreating] = useState(false);
@@ -146,7 +146,7 @@ export function McpPage() {
   if (!canAdmin) {
     return (
       <div className="page">
-        <Alert type="error" showIcon message={t("common.noPermission")} description={t("mcp.noPermission")} />
+        <Alert type="error" showIcon title={t("common.noPermission")} description={t("mcp.noPermission")} />
       </div>
     );
   }
@@ -338,146 +338,168 @@ export function McpPage() {
     return <Tag>{t("mcp.checkSkipped")}</Tag>;
   };
 
+  function closeTokenModal() {
+    setTokenOpen(false);
+    setSetupTab("config");
+  }
+
   return (
     <div className="page">
       <PageHeader title={t("mcp.title")} description={t("mcp.description")} />
 
       <div className="ops-stack">
-        <Alert type="info" showIcon message={t("mcp.boundary")} />
+        <Alert type="info" showIcon title={t("mcp.boundary")} />
 
-        <Row gutter={[16, 16]}>
-          <Col xs={24} xl={10}>
-            <Card title={t("mcp.keyStepTitle")}>
-              <Flex vertical gap={16}>
-                <div>
-                  <Typography.Text strong>{t("mcp.knowledgeBases")}</Typography.Text>
-                  <Select
-                    className="mcp-field"
-                    mode="multiple"
-                    showSearch
-                    optionFilterProp="label"
-                    loading={knowledgeBases.isLoading}
-                    value={knowledgeBaseIds}
-                    placeholder={t("mcp.knowledgeBasePlaceholder")}
-                    options={knowledgeBaseOptions}
-                    onChange={(values) => setKnowledgeBaseIds(values)}
-                  />
-                </div>
-                <div>
-                  <Typography.Text strong>{t("mcp.keyName")}</Typography.Text>
-                  <Input
-                    className="mcp-field"
-                    value={keyName}
-                    placeholder={mcpDefaultKeyName(selectedKnowledgeBases) || t("mcp.keyNamePlaceholder")}
-                    onChange={(event) => setKeyName(event.target.value)}
-                  />
-                </div>
-                <div>
-                  <Typography.Text strong>{t("mcp.expiry")}</Typography.Text>
-                  <Select
-                    className="mcp-field"
-                    value={expiryDays}
-                    onChange={setExpiryDays}
-                    options={mcpExpiryOptions.map((days) => ({
-                      value: days,
-                      label: days === 0 ? t("mcp.expiryNever") : t("mcp.expiryDays", { days }),
-                    }))}
-                  />
-                </div>
-                {knowledgeBases.error && <QueryFallback error={knowledgeBases.error} retry={() => void knowledgeBases.refetch()} />}
-                {knowledgeBases.data && knowledgeBases.data.length === 0 && (
-                  <Alert type="warning" showIcon message={t("mcp.noKnowledgeBases")} />
-                )}
-                <Button
-                  type="primary"
-                  icon={<PlusOutlined />}
-                  loading={creating}
-                  disabled={knowledgeBaseIds.length === 0}
-                  onClick={requestCreate}
-                >
-                  {t("mcp.createKey")}
-                </Button>
-                <Alert type="info" showIcon message={t("mcp.scopeNote")} />
-              </Flex>
-            </Card>
-          </Col>
-
-          <Col xs={24} xl={14}>
-            <Card title={t("mcp.configStepTitle")}>
-              <Flex vertical gap={16}>
-                <Flex gap={12} wrap>
-                  <div className="mcp-inline-field">
-                    <Typography.Text strong>{t("mcp.apiUrl")}</Typography.Text>
-                    <Input value={apiUrl} onChange={(event) => setApiUrl(event.target.value)} />
-                  </div>
-                  <div className="mcp-inline-field">
-                    <Typography.Text strong>{t("mcp.binaryPath")}</Typography.Text>
-                    <Input value={command} onChange={(event) => setCommand(event.target.value)} />
-                  </div>
-                </Flex>
-                {issued ? (
-                  <Alert
-                    type="success"
-                    showIcon
-                    message={t("mcp.keyIssued", { name: issued.name, scope: issued.knowledgeBaseNames.join(", ") })}
-                    description={issued.expiresAt ? t("mcp.expiresAt", { days: issued.days, date: formatTime(issued.expiresAt) }) : t("mcp.neverExpires")}
-                  />
-                ) : (
-                  <Alert type="warning" showIcon message={t("mcp.keyRequiredForConfig")} />
-                )}
-                <Typography.Paragraph className="token-box" copyable={{ text: clientConfig }}>
-                  <pre className="ops-report">{clientConfig}</pre>
-                </Typography.Paragraph>
-                <Tabs
-                  size="small"
-                  items={mcpClients.map((client) => ({
-                    key: client,
-                    label: t(`mcp.clients.${client}.label`),
-                    children: <Typography.Text type="secondary">{t(`mcp.clients.${client}.location`)}</Typography.Text>,
-                  }))}
-                />
-                <Divider style={{ margin: 0 }} />
-                <div>
-                  <Typography.Title level={5}>{t("mcp.selfCheckTitle")}</Typography.Title>
-                  <Typography.Paragraph type="secondary">{t("mcp.selfCheckHint")}</Typography.Paragraph>
-                  {issued ? (
-                    <Button loading={checking} onClick={() => void runSelfCheck(issued.token, issued.knowledgeBaseIds)}>
-                      {t("mcp.runSelfCheck")}
-                    </Button>
-                  ) : (
-                    <Space.Compact style={{ width: "100%" }}>
-                      <Input.Password
-                        value={pastedKey}
-                        placeholder={t("mcp.pasteKey")}
-                        onChange={(event) => setPastedKey(event.target.value)}
-                      />
+        <Card className="mcp-setup-card">
+          <Tabs
+            className="mcp-setup-tabs"
+            activeKey={setupTab}
+            onChange={(key) => setSetupTab(key as SetupTab)}
+            tabBarExtraContent={issued ? <Tag color="green">{issued.name}</Tag> : undefined}
+            items={[
+              {
+                key: "key",
+                label: t("mcp.keyStepTitle"),
+                icon: <KeyOutlined />,
+                children: (
+                  <Flex vertical gap={16} className="mcp-setup-panel">
+                    <div className="mcp-key-grid">
+                      <div className="mcp-field-full">
+                        <Typography.Text strong className="mcp-field-label">{t("mcp.knowledgeBases")}</Typography.Text>
+                        <Select
+                          className="mcp-field"
+                          mode="multiple"
+                          showSearch
+                          optionFilterProp="label"
+                          loading={knowledgeBases.isLoading}
+                          value={knowledgeBaseIds}
+                          placeholder={t("mcp.knowledgeBasePlaceholder")}
+                          options={knowledgeBaseOptions}
+                          onChange={(values) => setKnowledgeBaseIds(values)}
+                        />
+                      </div>
+                      <div>
+                        <Typography.Text strong className="mcp-field-label">{t("mcp.keyName")}</Typography.Text>
+                        <Input
+                          className="mcp-field"
+                          value={keyName}
+                          placeholder={mcpDefaultKeyName(selectedKnowledgeBases) || t("mcp.keyNamePlaceholder")}
+                          onChange={(event) => setKeyName(event.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <Typography.Text strong className="mcp-field-label">{t("mcp.expiry")}</Typography.Text>
+                        <Select
+                          className="mcp-field"
+                          value={expiryDays}
+                          onChange={setExpiryDays}
+                          options={mcpExpiryOptions.map((days) => ({
+                            value: days,
+                            label: days === 0 ? t("mcp.expiryNever") : t("mcp.expiryDays", { days }),
+                          }))}
+                        />
+                      </div>
+                    </div>
+                    {knowledgeBases.error && <QueryFallback error={knowledgeBases.error} retry={() => void knowledgeBases.refetch()} />}
+                    {knowledgeBases.data && knowledgeBases.data.length === 0 && (
+                      <Alert type="warning" showIcon title={t("mcp.noKnowledgeBases")} />
+                    )}
+                    <div className="mcp-key-actions">
                       <Button
-                        loading={checking}
-                        disabled={!pastedKey.trim() || knowledgeBaseIds.length === 0}
-                        onClick={() => void runSelfCheck(pastedKey, knowledgeBaseIds)}
+                        type="primary"
+                        icon={<PlusOutlined />}
+                        loading={creating}
+                        disabled={knowledgeBaseIds.length === 0}
+                        onClick={requestCreate}
                       >
-                        {t("mcp.runSelfCheck")}
+                        {t("mcp.createKey")}
                       </Button>
-                    </Space.Compact>
-                  )}
-                  {checks.length > 0 && (
-                    <ul className="mcp-check-list">
-                      {checks.map((check) => (
-                        <li key={check.key}>
-                          {checkTag(check.status)} {t(`mcp.checkSteps.${check.key}`)}
-                          {check.detail && <Typography.Text type="secondary"> — {check.detail}</Typography.Text>}
-                          {typeof check.ms === "number" && check.status !== "skipped" && (
-                            <Typography.Text type="secondary"> ({check.ms}ms)</Typography.Text>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              </Flex>
-            </Card>
-          </Col>
-        </Row>
+                    </div>
+                    <Alert type="info" showIcon title={t("mcp.scopeNote")} />
+                  </Flex>
+                ),
+              },
+              {
+                key: "config",
+                label: t("mcp.configStepTitle"),
+                icon: <SettingOutlined />,
+                children: (
+                  <Flex vertical gap={16} className="mcp-setup-panel">
+                    <Flex gap={16} wrap>
+                      <div className="mcp-inline-field">
+                        <Typography.Text strong>{t("mcp.apiUrl")}</Typography.Text>
+                        <Input value={apiUrl} onChange={(event) => setApiUrl(event.target.value)} />
+                      </div>
+                      <div className="mcp-inline-field">
+                        <Typography.Text strong>{t("mcp.binaryPath")}</Typography.Text>
+                        <Input value={command} onChange={(event) => setCommand(event.target.value)} />
+                      </div>
+                    </Flex>
+                    {issued ? (
+                      <Alert
+                        type="success"
+                        showIcon
+                        title={t("mcp.keyIssued", { name: issued.name, scope: issued.knowledgeBaseNames.join(", ") })}
+                        description={issued.expiresAt ? t("mcp.expiresAt", { days: issued.days, date: formatTime(issued.expiresAt) }) : t("mcp.neverExpires")}
+                      />
+                    ) : (
+                      <Alert type="warning" showIcon title={t("mcp.keyRequiredForConfig")} />
+                    )}
+                    <Typography.Paragraph className="token-box" copyable={{ text: clientConfig }}>
+                      <pre className="ops-report">{clientConfig}</pre>
+                    </Typography.Paragraph>
+                    <Tabs
+                      size="small"
+                      items={mcpClients.map((client) => ({
+                        key: client,
+                        label: t(`mcp.clients.${client}.label`),
+                        children: <Typography.Text type="secondary">{t(`mcp.clients.${client}.location`)}</Typography.Text>,
+                      }))}
+                    />
+                    <Divider style={{ margin: 0 }} />
+                    <div>
+                      <Typography.Title level={5}>{t("mcp.selfCheckTitle")}</Typography.Title>
+                      <Typography.Paragraph type="secondary">{t("mcp.selfCheckHint")}</Typography.Paragraph>
+                      {issued ? (
+                        <Button loading={checking} onClick={() => void runSelfCheck(issued.token, issued.knowledgeBaseIds)}>
+                          {t("mcp.runSelfCheck")}
+                        </Button>
+                      ) : (
+                        <Space.Compact className="mcp-self-check-input">
+                          <Input.Password
+                            value={pastedKey}
+                            placeholder={t("mcp.pasteKey")}
+                            onChange={(event) => setPastedKey(event.target.value)}
+                          />
+                          <Button
+                            loading={checking}
+                            disabled={!pastedKey.trim() || knowledgeBaseIds.length === 0}
+                            onClick={() => void runSelfCheck(pastedKey, knowledgeBaseIds)}
+                          >
+                            {t("mcp.runSelfCheck")}
+                          </Button>
+                        </Space.Compact>
+                      )}
+                      {checks.length > 0 && (
+                        <ul className="mcp-check-list">
+                          {checks.map((check) => (
+                            <li key={check.key}>
+                              {checkTag(check.status)} {t(`mcp.checkSteps.${check.key}`)}
+                              {check.detail && <Typography.Text type="secondary"> — {check.detail}</Typography.Text>}
+                              {typeof check.ms === "number" && check.status !== "skipped" && (
+                                <Typography.Text type="secondary"> ({check.ms}ms)</Typography.Text>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </Flex>
+                ),
+              },
+            ]}
+          />
+        </Card>
 
         <Card title={t("mcp.toolsTitle")} extra={<Tag icon={<ApiOutlined />}>{mcpTools.length}</Tag>}>
           <Typography.Paragraph type="secondary">{t("mcp.toolsOrder")}</Typography.Paragraph>
@@ -533,12 +555,12 @@ export function McpPage() {
       <Modal
         open={tokenOpen}
         title={t("mcp.tokenTitle")}
-        onCancel={() => setTokenOpen(false)}
-        onOk={() => setTokenOpen(false)}
+        onCancel={closeTokenModal}
+        onOk={closeTokenModal}
         okText={t("mcp.savedToken")}
         cancelButtonProps={{ style: { display: "none" } }}
       >
-        <Alert type="warning" showIcon message={t("mcp.tokenOnce")} className="settings-alert" />
+        <Alert type="warning" showIcon title={t("mcp.tokenOnce")} className="settings-alert" />
         <Typography.Paragraph className="token-box" copyable={{ text: issued?.token ?? "" }}>
           <code>{issued?.token}</code>
         </Typography.Paragraph>

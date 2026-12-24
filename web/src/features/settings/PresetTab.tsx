@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { api, jsonInit } from "../../api/client";
 import { usePresets } from "../../api/hooks";
 import type { PresetDetail, PresetSummary } from "../../api/types";
+import { useRemainingTableHeight } from "../../components/useRemainingTableHeight";
 
 const emptyManifest = {
   schemaVersion: "EnterprisePresetV1",
@@ -17,7 +18,7 @@ const emptyManifest = {
   formats: ["markdown", "txt"],
 };
 
-export function PresetTab() {
+export function PresetTab({ active = true }: { active?: boolean } = {}) {
   const { t } = useTranslation();
   const { message } = App.useApp();
   const presets = usePresets();
@@ -30,6 +31,7 @@ export function PresetTab() {
   const [cloneVersion, setCloneVersion] = useState("1.0.0");
   const [detail, setDetail] = useState<PresetDetail | null>(null);
   const [busy, setBusy] = useState(false);
+  const presetTable = useRemainingTableHeight({ active, minHeight: 220, deps: [presets.data?.items.length] });
 
   async function reload() {
     await presets.refetch();
@@ -153,16 +155,18 @@ export function PresetTab() {
     >
       <Flex vertical gap={12}>
         <Alert type="info" showIcon message={t("presets.hint")} />
-        <Table
-          data-testid="preset-table"
-          rowKey={(row) => `${row.name}@${row.version}`}
-          columns={columns}
-          dataSource={presets.data?.items ?? []}
-          loading={presets.isLoading || busy}
-          pagination={false}
-          size="small"
-          scroll={{ x: 900 }}
-        />
+        <div ref={presetTable.ref} className="capped-table capped-table-presets">
+          <Table
+            data-testid="preset-table"
+            rowKey={(row) => `${row.name}@${row.version}`}
+            columns={columns}
+            dataSource={presets.data?.items ?? []}
+            loading={presets.isLoading || busy}
+            pagination={false}
+            size="small"
+            scroll={{ x: 900, y: presetTable.maxHeight }}
+          />
+        </div>
       </Flex>
 
       <Modal open={editorOpen} title={editing ? t("presets.editTitle") : t("presets.importTitle")} width={780} confirmLoading={busy} onOk={() => void saveEditor()} onCancel={() => setEditorOpen(false)} okText={t("common.save")}>

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 组织级文档视觉识别模型热配置（UI + DB，无需重启）：
+  - 迁移 `0049_tenant_vision_model`：为 `tenants` 表新增 `ocr_vision_model` 列（空串继承部署 `.env` `OCR_VISION_MODEL`，`__disabled__` 显式关闭，命名模型指向组织或部署目录中已启用且开启 `supports_vision` 的 chat 模型）。
+  - 领域与 Worker 动态解析：`internal/modelregistry` 新增 `GetVisionModelSetting` / `ResolveVisionModel` / `SetVisionModelSetting`（写入 `update_vision_model` 审计，`ListCatalog` 对齐供应商启用状态）；`internal/ingestion/ocr.go` 与 `worker_parse.go` 支持按 `tenantID` 动态解析生效模型，保存后立即对新上传和重索引任务生效，无需重启进程。
+  - HTTP 契约与前端：`contracts/httpapi` 新增 `GET/PUT /api/v1/models/vision` 并同步 OpenAPI 与 `web`/`sdk/typescript` 类型生成；「组织管理 -> 模型服务」新增「文档视觉识别模型」卡片（支持跟随 `.env`、指定视觉模型与显式禁用，展示当前生效来源标签，审计动作新增 `update_vision_model`）。
+- 多模态文件解析与双策略视觉增强（Docreader + Worker）：
+  - Proto 与格式扩展：`contracts/proto/docreader/v1/docreader.proto` 为 `OcrPage` 新增 `vision_mode`、`source_path`、`heading_path`；上传与解析格式新增 `.webp`/`.bmp`（`image/webp`、`image/bmp`，经 Pillow 自动归一压缩至 `OCR_PAGE_MAX_BYTES` 以内并保留透明底安全转换）；`PARSER_VERSION` 升级为 `docreader-b7b-v1`，Compose 透传 `OCR_MAX_PAGES`/`OCR_RENDER_DPI`/`OCR_PAGE_MAX_BYTES` 至 `docreader`。
+  - Word / 混排 PPTX / Markdown / HTML 图文解析：`parse_docx` 抽取正文段落/表格内的嵌图（跳过 `<32px` 微图标与页眉页脚徽标，继承章节标题）；`parse_pptx` 补齐图文混排幻灯片中的截图与示意图抽取（跨页图片 SHA-256 去重）；`parse_markdown` 与 `parse_html` 提取内联 `data:image/...;base64,...` 图像并剔除块文本中的冗余 base64 编码串，外链/相对路径图片计入 `skipped_images`（保持沙箱无外网抓取）。
+  - PDF 版面、多栏、表格与混合页面增强：新增 `services/docreader/docreader_pkg/pdf_parser.py`，启用 `pypdf` 空间布局提取多栏阅读序（先左栏后右栏）与结构化表格（`kind=table` + `tablehouse` 列式副本）；混合 PDF 页自动抽取内嵌图像（碎裂多图块或异常编码页降级整页渲染 `mixed_pdf_layout`），简单纯文本页零视觉开销。
+  - 双策略视觉 Prompt 与无碰撞缓存：Go 入库阶段新增 `ocr`（`b7a-ocr-v1` 严格 OCR 转录）、`describe`（`b7b-vision-desc-v1` 文字转录 + 架构图/流程图/截图结构描述）与 `layout`（`b7b-vision-layout-v1` 版面标题/Markdown 表/图示还原，成功时替换同页碎片段落并保留原生表）；内嵌多图以 `img:<sha256>` 为 `ocr_cache` 缓存键避免 `page=0` 冲突，`cleanMultilineText` 在归一化与分块期保留视觉块换行与 Markdown 表格行结构。
 - 分块编辑与不可变修订（B24）：
   - 迁移 `0048_b24_chunk_revisions`：新增 `chunk_revisions` 不可变修订表（并补齐 RLS、`tenant_isolation`/`rls_shadow_write` 触发器，租户表目录同步为 52 张租户表 + 4 张子表）、`chunks.current_revision`（默认 1 并回填 `r1`）与 `message_citations.chunk_revision`。
   - 修订领域能力（`ingestion`）：新增 `EditChunk`、`ListChunkRevisions`、`ChunkDetailRevision` 与 API 侧回滚 `ActivateChunkRevision`；限定会话主体 + KB `write` 权限且当前 `EVIDENCE_READY` 版本子块（拒绝 `api_key`、父块、表行块、软删/非就绪/流水线中/向量迁移中与 `expectedRevision` 409 冲突）。非 `keyword` 分块仅在事务外重嵌入被编辑子块并同事务更新向量与 `evidence_packages.package_json`/摘要、追加 `projection_changes(update)`、`MarkDocumentStale`（Wiki 页置 `STALE`、删文档 `knowledge_index_records`、图快照标脏且不取消运行）并记 `chunk_edited` 审计；不新增环境变量，`PARSER_VERSION` 保持不变。

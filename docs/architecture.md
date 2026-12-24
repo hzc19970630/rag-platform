@@ -217,7 +217,7 @@ Upgrade order is migrate → docreader → worker → api. See
 
 ## Capability boundaries
 
-- Vision OCR (`OCR_VISION_MODEL`) supports scanned/mixed PDFs, PNG/JPEG, and image-slide PPTX with page budgets and `ocr_cache`; no bundled offline local OCR engine or standalone review workbench yet.
+- Vision OCR (configured in Organization Model Services or via deployment `OCR_VISION_MODEL` fallback) supports scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, embedded media images, and image-slide PPTX with page budgets and `ocr_cache`; no bundled offline local OCR engine or standalone review workbench yet.
 - One active embedding model/dimension per knowledge base at a time; switching uses a managed migration (build → verify → cutover → rollback).
 - Rerank is opt-in and off by default; built-in table tools auto-trigger when table assets exist.
 - Only the `http_manifest` connector is implemented; folder trees/tags exist, while folder-level ACLs await customer trigger.

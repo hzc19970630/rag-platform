@@ -870,9 +870,8 @@ func (x *TableRowBatch) GetContentHash() string {
 	return ""
 }
 
-// OcrPage carries one rendered page whose text layer is empty. The worker
-// transcribes it with the configured vision model; the bytes never enter the
-// block stream, so page budgets and coverage stay explicit.
+// OcrPage carries one rendered page or embedded media image for the worker's
+// vision model; bytes never enter the block stream, so budgets stay explicit.
 type OcrPage struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	PageNumber int32                  `protobuf:"varint,1,opt,name=page_number,json=pageNumber,proto3" json:"page_number,omitempty"`
@@ -880,8 +879,15 @@ type OcrPage struct {
 	Content    []byte                 `protobuf:"bytes,3,opt,name=content,proto3" json:"content,omitempty"`
 	Width      int32                  `protobuf:"varint,4,opt,name=width,proto3" json:"width,omitempty"`
 	Height     int32                  `protobuf:"varint,5,opt,name=height,proto3" json:"height,omitempty"`
-	// scanned_pdf = the page had no text layer; image_document = uploaded image.
-	Reason        string `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
+	// scanned_pdf | image_document | image_slide | embedded_image | mixed_pdf_layout.
+	Reason string `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
+	// ocr = strict transcription; describe = text + visual explanation;
+	// layout = reading-order + Markdown tables + diagrams for mixed PDF pages.
+	VisionMode string `protobuf:"bytes,7,opt,name=vision_mode,json=visionMode,proto3" json:"vision_mode,omitempty"`
+	// Origin identifier for embedded assets (e.g. docx:word/media/image1.png).
+	SourcePath string `protobuf:"bytes,8,opt,name=source_path,json=sourcePath,proto3" json:"source_path,omitempty"`
+	// Section or slide heading hierarchy for the enclosing content.
+	HeadingPath   string `protobuf:"bytes,9,opt,name=heading_path,json=headingPath,proto3" json:"heading_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -954,6 +960,27 @@ func (x *OcrPage) GetHeight() int32 {
 func (x *OcrPage) GetReason() string {
 	if x != nil {
 		return x.Reason
+	}
+	return ""
+}
+
+func (x *OcrPage) GetVisionMode() string {
+	if x != nil {
+		return x.VisionMode
+	}
+	return ""
+}
+
+func (x *OcrPage) GetSourcePath() string {
+	if x != nil {
+		return x.SourcePath
+	}
+	return ""
+}
+
+func (x *OcrPage) GetHeadingPath() string {
+	if x != nil {
+		return x.HeadingPath
 	}
 	return ""
 }
@@ -1175,7 +1202,7 @@ const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
 	"\n" +
 	"sheet_done\x18\a \x01(\bR\tsheetDone\x12\x1c\n" +
 	"\ttruncated\x18\b \x01(\bR\ttruncated\x12!\n" +
-	"\fcontent_hash\x18\t \x01(\tR\vcontentHash\"\xa7\x01\n" +
+	"\fcontent_hash\x18\t \x01(\tR\vcontentHash\"\x8c\x02\n" +
 	"\aOcrPage\x12\x1f\n" +
 	"\vpage_number\x18\x01 \x01(\x05R\n" +
 	"pageNumber\x12\x1b\n" +
@@ -1183,7 +1210,12 @@ const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
 	"\acontent\x18\x03 \x01(\fR\acontent\x12\x14\n" +
 	"\x05width\x18\x04 \x01(\x05R\x05width\x12\x16\n" +
 	"\x06height\x18\x05 \x01(\x05R\x06height\x12\x16\n" +
-	"\x06reason\x18\x06 \x01(\tR\x06reason\"F\n" +
+	"\x06reason\x18\x06 \x01(\tR\x06reason\x12\x1f\n" +
+	"\vvision_mode\x18\a \x01(\tR\n" +
+	"visionMode\x12\x1f\n" +
+	"\vsource_path\x18\b \x01(\tR\n" +
+	"sourcePath\x12!\n" +
+	"\fheading_path\x18\t \x01(\tR\vheadingPath\"F\n" +
 	"\vOcrPageSkip\x12\x1f\n" +
 	"\vpage_number\x18\x01 \x01(\x05R\n" +
 	"pageNumber\x12\x16\n" +

@@ -24,6 +24,7 @@ type Tenant struct {
 	// database rather than env; deployment connection settings stay in config.
 	RetrievalConfig string    `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
 	ChunkingConfig  string    `gorm:"type:jsonb;not null;default:'{}'" json:"-"`
+	OCRVisionModel  string    `gorm:"column:ocr_vision_model;size:128;not null;default:''" json:"-"`
 	CreatedAt       time.Time `gorm:"not null" json:"createdAt"`
 	UpdatedAt       time.Time `gorm:"not null" json:"updatedAt"`
 }

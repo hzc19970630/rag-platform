@@ -4,8 +4,16 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, jsonInit } from "../../api/client";
-import { queryKeys, useModelCatalog, useModelProviders } from "../../api/hooks";
-import type { ModelCatalogEntry, ModelProvider, ModelProviderTestResult, ModelProviderUpsertRequest } from "../../api/types";
+import { queryKeys, useModelCatalog, useModelProviders, useVisionModelSetting } from "../../api/hooks";
+import type {
+  ModelCatalogEntry,
+  ModelProvider,
+  ModelProviderTestResult,
+  ModelProviderUpsertRequest,
+  VisionModelSetting,
+  VisionModelSettingUpdateRequest,
+} from "../../api/types";
+import { useRemainingTableHeight } from "../../components/useRemainingTableHeight";
 import { capabilityLabel, providerKindLabel } from "../../utils/enums";
 
 export type DraftModel = {
@@ -81,12 +89,58 @@ export function deploymentCatalog(items: ModelCatalogEntry[]): ModelCatalogEntry
   return items.filter((entry) => entry.source === "deployment");
 }
 
-export function ModelProvidersTab() {
+// visionModelCandidates lists active chat models that accept image input so the
+// organization vision OCR selector matches backend validation rules.
+export function visionModelCandidates(items: ModelCatalogEntry[]): ModelCatalogEntry[] {
+  const seen = new Set<string>();
+  const candidates: ModelCatalogEntry[] = [];
+  for (const entry of items) {
+    if (entry.capability !== "chat" || !entry.supportsVision || entry.enabled === false) continue;
+    if (seen.has(entry.model)) continue;
+    seen.add(entry.model);
+    candidates.push(entry);
+  }
+  return candidates;
+}
+
+export function visionSelectionKey(setting?: Pick<VisionModelSetting, "mode" | "model">): string {
+  if (setting?.mode === "model" && setting.model) return `model:${setting.model}`;
+  if (setting?.mode === "disabled") return "disabled";
+  return "inherit";
+}
+
+export function visionUpdatePayloadFromKey(key: string): VisionModelSettingUpdateRequest {
+  if (key === "disabled") return { mode: "disabled" };
+  if (key.startsWith("model:")) return { mode: "model", model: key.slice("model:".length) };
+  return { mode: "inherit" };
+}
+
+function visionSourceTagColor(source?: VisionModelSetting["effectiveSource"]): string {
+  if (source === "tenant") return "green";
+  if (source === "deployment") return "blue";
+  return "default";
+}
+
+function visionStatusLabel(
+  t: (key: string, options?: Record<string, string>) => string,
+  setting?: VisionModelSetting,
+): string {
+  if (!setting || !setting.effectiveModel || setting.effectiveSource === "none") {
+    return t("admin.modelProviders.visionSourceNone");
+  }
+  if (setting.effectiveSource === "tenant") {
+    return t("admin.modelProviders.visionSourceTenant", { model: setting.effectiveModel });
+  }
+  return t("admin.modelProviders.visionSourceDeployment", { model: setting.effectiveModel });
+}
+
+export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
   const queryClient = useQueryClient();
   const providers = useModelProviders();
   const catalog = useModelCatalog();
+  const vision = useVisionModelSetting();
   const screens = Grid.useBreakpoint();
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState("");
@@ -94,10 +148,25 @@ export function ModelProvidersTab() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [testingId, setTestingId] = useState("");
+  const [draftVisionKey, setDraftVisionKey] = useState<string | null>(null);
+  const [savingVision, setSavingVision] = useState(false);
+  const [visionError, setVisionError] = useState("");
+  const providersTable = useRemainingTableHeight({
+    active,
+    minHeight: 136,
+    deps: [
+      providers.data?.length,
+      catalog.data?.length,
+      vision.data?.mode,
+      vision.data?.effectiveModel,
+      Boolean(visionError || vision.error),
+    ],
+  });
 
   function refresh() {
     void queryClient.invalidateQueries({ queryKey: queryKeys.modelProviders });
     void queryClient.invalidateQueries({ queryKey: queryKeys.modelCatalog });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.visionModel });
   }
 
   function startCreate() {
@@ -177,17 +246,64 @@ export function ModelProvidersTab() {
   }
 
   const deploymentModels = deploymentCatalog(catalog.data ?? []);
+  const visionCandidates = visionModelCandidates(catalog.data ?? []);
+  const savedVisionKey = visionSelectionKey(vision.data);
+  const currentVisionKey = draftVisionKey ?? savedVisionKey;
+  const visionDirty = Boolean(vision.data) && currentVisionKey !== savedVisionKey;
+  const configuredVisionModel = vision.data?.mode === "model" ? vision.data.model : "";
+  const missingConfiguredVision =
+    Boolean(configuredVisionModel) &&
+    !catalog.isLoading &&
+    !visionCandidates.some((entry) => entry.model === configuredVisionModel);
+
+  const visionOptions = [
+    {
+      value: "inherit",
+      label: vision.data?.deploymentModel
+        ? t("admin.modelProviders.visionInheritWithEnv", { model: vision.data.deploymentModel })
+        : t("admin.modelProviders.visionInheritUnset"),
+    },
+    ...visionCandidates.map((entry) => ({
+      value: `model:${entry.model}`,
+      label: `${entry.displayName && entry.displayName !== entry.model ? `${entry.displayName} (${entry.model})` : entry.model} · ${entry.source === "deployment" ? t("admin.modelProviders.deploymentSource") : entry.provider}`,
+    })),
+    ...(missingConfiguredVision
+      ? [{
+          value: `model:${configuredVisionModel}`,
+          label: t("admin.modelProviders.visionMissingModel", { model: configuredVisionModel }),
+        }]
+      : []),
+    {
+      value: "disabled",
+      label: t("admin.modelProviders.visionDisabled"),
+    },
+  ];
+
+  async function saveVision() {
+    setSavingVision(true);
+    setVisionError("");
+    try {
+      const updated = await api<VisionModelSetting>("/models/vision", jsonInit(visionUpdatePayloadFromKey(currentVisionKey), "PUT"));
+      queryClient.setQueryData(queryKeys.visionModel, updated);
+      setDraftVisionKey(null);
+      message.success(t("admin.modelProviders.visionSaved"));
+    } catch (cause) {
+      setVisionError(cause instanceof Error ? cause.message : t("settings.saveFailed"));
+    } finally {
+      setSavingVision(false);
+    }
+  }
   const deploymentColumns: TableColumnsType<ModelCatalogEntry> = [
     {
       title: t("admin.modelProviders.capability"), dataIndex: "capability", key: "capability", width: 110,
       render: (value: string) => <Tag>{capabilityLabel(t, value)}</Tag>,
     },
     {
-      title: t("admin.modelProviders.model"), key: "model", width: 220,
+      title: t("admin.modelProviders.model"), key: "model", width: 260,
       render: (_, entry) => (
-        <Flex vertical gap={0}>
+        <Flex align="baseline" gap={8} className="deployment-model-cell">
           <Typography.Text strong className="deployment-model-name">{entry.model}</Typography.Text>
-          <Typography.Text type="secondary">{entry.provider}</Typography.Text>
+          <Typography.Text type="secondary" ellipsis>{entry.provider}</Typography.Text>
         </Flex>
       ),
     },
@@ -230,36 +346,31 @@ export function ModelProvidersTab() {
   ];
 
   return (
-    <div className="admin-section">
-      <Flex justify="space-between" align="center" gap={12} wrap className="admin-section-heading">
-        <div className="admin-section-title">
-          <Typography.Title level={4}>{t("admin.modelProviders.title")}</Typography.Title>
-          <Typography.Text type="secondary">{t("admin.modelProviders.hint")}</Typography.Text>
-        </div>
-        <Flex gap={8} wrap>
-          <Button icon={<ReloadOutlined />} onClick={refresh}>{t("admin.modelProviders.refresh")}</Button>
-          <Button type="primary" icon={<PlusOutlined />} onClick={startCreate}>{t("admin.modelProviders.add")}</Button>
-        </Flex>
-      </Flex>
+    <div className="admin-section admin-stack model-services-stack">
       <Card
-        size="small"
         className="deployment-models-card"
-        title={<Space size={8} wrap><Typography.Text strong>{t("admin.modelProviders.deploymentTitle")}</Typography.Text><Tag color="blue">{t("admin.modelProviders.deploymentReadOnly")}</Tag></Space>}
-        style={{ marginBottom: 16 }}
+        title={(
+          <Space size={8} wrap>
+            <span>{t("admin.modelProviders.deploymentTitle")}</span>
+            <Tag color="blue">{t("admin.modelProviders.deploymentReadOnly")}</Tag>
+          </Space>
+        )}
       >
-        <Typography.Paragraph type="secondary">{t("admin.modelProviders.deploymentHint")}</Typography.Paragraph>
-        {catalog.error && <Alert type="error" showIcon message={t("admin.modelProviders.deploymentLoadFailed")} description={catalog.error.message} style={{ marginBottom: 12 }} />}
+        <Typography.Paragraph type="secondary" className="admin-card-description">{t("admin.modelProviders.deploymentHint")}</Typography.Paragraph>
+        {catalog.error && <Alert type="error" showIcon title={t("admin.modelProviders.deploymentLoadFailed")} description={catalog.error.message} style={{ marginBottom: 12 }} />}
         {screens.md ? (
-          <Table
-            rowKey={(entry) => `${entry.model}:${entry.capability}`}
-            size="small"
-            columns={deploymentColumns}
-            dataSource={deploymentModels}
-            loading={catalog.isLoading}
-            pagination={false}
-            scroll={{ x: 700 }}
-            locale={{ emptyText: t("admin.modelProviders.deploymentEmpty") }}
-          />
+          <div className="capped-table">
+            <Table
+              rowKey={(entry) => `${entry.model}:${entry.capability}`}
+              size="middle"
+              columns={deploymentColumns}
+              dataSource={deploymentModels}
+              loading={catalog.isLoading}
+              pagination={false}
+              scroll={{ x: 700 }}
+              locale={{ emptyText: t("admin.modelProviders.deploymentEmpty") }}
+            />
+          </div>
         ) : (
           <List
             size="small"
@@ -286,7 +397,88 @@ export function ModelProvidersTab() {
           />
         )}
       </Card>
-      <Table rowKey="id" size="small" columns={columns} dataSource={providers.data ?? []} loading={providers.isLoading} pagination={false} scroll={{ x: 900 }} />
+
+      <Card className="vision-model-card">
+        <div className="vision-model-row">
+          <div className="vision-model-info">
+            <Flex align="center" gap={8} wrap>
+              <Typography.Text strong className="vision-model-title">{t("admin.modelProviders.visionTitle")}</Typography.Text>
+              <Tag color={visionSourceTagColor(vision.data?.effectiveSource)}>
+                {visionStatusLabel(t, vision.data)}
+              </Tag>
+            </Flex>
+            <Typography.Text type="secondary" className="vision-model-hint">
+              {visionCandidates.length === 0 && !vision.data?.deploymentModel && !catalog.isLoading
+                ? t("admin.modelProviders.visionNoCandidatesHint")
+                : t("admin.modelProviders.visionHint")}
+            </Typography.Text>
+          </div>
+          <div className="vision-model-controls">
+            <Select
+              className="vision-model-select"
+              aria-label={t("admin.modelProviders.visionTitle")}
+              placeholder={t("admin.modelProviders.visionPlaceholder")}
+              loading={vision.isLoading}
+              value={vision.data ? currentVisionKey : undefined}
+              options={visionOptions}
+              onChange={(value) => {
+                setVisionError("");
+                setDraftVisionKey(value);
+              }}
+            />
+            <Button
+              type="primary"
+              loading={savingVision}
+              disabled={!visionDirty || savingVision}
+              onClick={() => void saveVision()}
+            >
+              {t("admin.modelProviders.save")}
+            </Button>
+          </div>
+        </div>
+        {(vision.error || visionError) && (
+          <Alert
+            className="vision-model-alert"
+            type="error"
+            showIcon
+            title={t("admin.modelProviders.visionLoadFailed")}
+            description={visionError || vision.error?.message}
+          />
+        )}
+        {missingConfiguredVision && !visionError && !vision.error && (
+          <Alert
+            className="vision-model-alert"
+            type="warning"
+            showIcon
+            title={t("admin.modelProviders.visionUnavailableWarning", { model: configuredVisionModel })}
+          />
+        )}
+      </Card>
+
+      <Card
+        className="model-providers-card"
+        title={t("admin.modelProviders.title")}
+        extra={(
+          <Space wrap>
+            <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={refresh}>{t("admin.modelProviders.refresh")}</Button>
+            <Button size="small" shape="round" type="primary" icon={<PlusOutlined />} onClick={startCreate}>{t("admin.modelProviders.add")}</Button>
+          </Space>
+        )}
+      >
+        <Typography.Paragraph type="secondary" className="admin-card-description">{t("admin.modelProviders.hint")}</Typography.Paragraph>
+        <div ref={providersTable.ref} className="capped-table capped-table-providers">
+          <Table
+            rowKey="id"
+            size="middle"
+            columns={columns}
+            dataSource={providers.data ?? []}
+            loading={providers.isLoading}
+            pagination={false}
+            scroll={{ x: 900, y: providersTable.maxHeight }}
+            locale={{ emptyText: t("admin.modelProviders.empty") }}
+          />
+        </div>
+      </Card>
 
       <Drawer
         open={open}

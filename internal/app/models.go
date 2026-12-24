@@ -65,9 +65,10 @@ func newModelRegistry(db *gorm.DB, cfg config.Config, chatModel, rerankModel, em
 			model.CapabilityRerank:    rerankModel,
 			model.CapabilityEmbedding: embeddingModel,
 		},
-		RequestsPerMinute: cfg.Limits.TenantModelRequestsPerMinute,
-		Cipher:            cipher,
-		ProbeProvider:     probeProviderRoute,
+		DeploymentVisionModel: strings.TrimSpace(cfg.Chat.OCRVisionModel),
+		RequestsPerMinute:     cfg.Limits.TenantModelRequestsPerMinute,
+		Cipher:                cipher,
+		ProbeProvider:         probeProviderRoute,
 	})
 }
 

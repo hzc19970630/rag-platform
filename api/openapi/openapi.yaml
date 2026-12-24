@@ -3502,6 +3502,28 @@ components:
           format: date-time
           type: string
       type: object
+    VisionModelSetting:
+      properties:
+        deploymentModel:
+          type: string
+        effectiveModel:
+          type: string
+        effectiveSource:
+          type: string
+        mode:
+          type: string
+        model:
+          type: string
+      type: object
+    VisionModelSettingUpdateRequest:
+      properties:
+        mode:
+          type: string
+        model:
+          type: string
+      required:
+        - mode
+      type: object
     WikiBlock:
       properties:
         content:
@@ -6346,6 +6368,53 @@ paths:
         "500":
           $ref: '#/components/responses/InternalError'
       summary: POST /api/v1/models/providers/{id}/test
+      tags:
+        - models
+  /api/v1/models/vision:
+    get:
+      operationId: get_models_vision
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VisionModelSetting'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/models/vision
+      tags:
+        - models
+    put:
+      operationId: put_models_vision
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VisionModelSettingUpdateRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VisionModelSetting'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PUT /api/v1/models/vision
       tags:
         - models
   /api/v1/ops/dead-letters:

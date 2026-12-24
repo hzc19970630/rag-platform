@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -15,11 +16,24 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// OCRPromptVersion invalidates cached transcriptions when the instruction
-// changes. Bump it together with any edit to ocrInstruction.
-const OCRPromptVersion = "b7a-ocr-v1"
+const (
+	// OCRPromptVersion invalidates cached transcriptions when the default strict
+	// OCR instruction changes.
+	OCRPromptVersion    = "b7a-ocr-v1"
+	visionDescVersion   = "b7b-vision-desc-v1"
+	visionLayoutVersion = "b7b-vision-layout-v1"
+	visionModeOCR       = "ocr"
+	visionModeDescribe  = "describe"
+	visionModeLayout    = "layout"
+)
 
-const ocrInstruction = "你是文档转录器。只输出图片中的文字，按自然阅读顺序逐行转录；表格行用 | 分隔列，保留数字与换行。不要解释、不要总结、不要添加任何标记；图片中没有可读文字时输出空字符串。"
+const (
+	ocrInstruction = "你是文档转录器。只输出图片中的文字，按自然阅读顺序逐行转录；表格行用 | 分隔列，保留数字与换行。不要解释、不要总结、不要添加任何标记；图片中没有可读文字时输出空字符串。"
+
+	describeInstruction = "你是文档视觉与图文解析器。请严格基于图片实际内容输出，不要编造未出现的信息：\n1. 先忠实转录图中全部可见文字、数字、字段名与标签；若包含表格请用标准 Markdown 表格（| 分隔列）完整输出。\n2. 若图片包含系统架构图、流程图、拓扑图、统计图表或界面截图，请另起段落简洁说明各模块/步骤、连接流向、核心结论与关键数值关系。\n3. 若图片本身是纯文字扫描件或简单单据，完成第 1 步转录即可，无需冗余解释；图片中无有效可读或视觉信息时输出空字符串。"
+
+	layoutInstruction = "你是文档版面与图文还原器。请严格依据当前页面图像按自然阅读顺序输出清晰 Markdown，不要编造页面不存在的内容：\n1. 按正确阅读顺序（多栏按先左栏后右栏顺序）还原标题层级（# / ##）与正文段落。\n2. 将页面内的表格完整还原为标准 Markdown 表格（| 分隔列），保留全部列名、数字与行列结构。\n3. 若页面内包含流程图、架构图、印章手写批注或示意图，在其对应位置补充描述图示结构、关键文字与核心结论；忽略重复页眉页脚和水印。"
+)
 
 // Skip reasons shared by the reader summary and the transcriber. The worker
 // records them verbatim in the page coverage manifest.
@@ -55,6 +69,14 @@ type OCRTranscriber interface {
 	Transcribe(ctx context.Context, tenantID, contentHash string, page OCRPage) OCRTranscript
 }
 
+// OCROutcome tracks one vision call's target metadata alongside its transcript.
+type OCROutcome struct {
+	PageNumber int
+	Reason     string
+	SourcePath string
+	Transcript OCRTranscript
+}
+
 // PageCoverageEntry is one row of the per-page manifest stored on the version.
 type PageCoverageEntry struct {
 	Page   int    `json:"page"`
@@ -66,8 +88,10 @@ type PageCoverageEntry struct {
 type VisionOCRTranscriberOptions struct {
 	DB      *gorm.DB
 	Chatter model.Chatter
-	// Model is the catalog chat model that declares supportsVision.
+	// Model is the fallback deployment chat model that declares supportsVision.
 	Model string
+	// ModelResolver dynamically resolves the effective vision model for a tenant.
+	ModelResolver func(ctx context.Context, tenantID string) (string, error)
 	// PageTimeout bounds one page transcription; zero disables it.
 	PageTimeout time.Duration
 	// PromptVersion overrides OCRPromptVersion; empty uses the constant.
@@ -78,6 +102,7 @@ type visionOCRTranscriber struct {
 	db            *gorm.DB
 	chatter       model.Chatter
 	model         string
+	modelResolver func(ctx context.Context, tenantID string) (string, error)
 	pageTimeout   time.Duration
 	promptVersion string
 }
@@ -92,20 +117,88 @@ func NewVisionOCRTranscriber(options VisionOCRTranscriberOptions) OCRTranscriber
 	}
 	return &visionOCRTranscriber{
 		db: options.DB, chatter: options.Chatter,
-		model: strings.TrimSpace(options.Model), pageTimeout: options.PageTimeout,
-		promptVersion: version,
+		model: strings.TrimSpace(options.Model), modelResolver: options.ModelResolver,
+		pageTimeout: options.PageTimeout, promptVersion: version,
 	}
 }
 
+func withOCRTenant(ctx context.Context, tenantID string) context.Context {
+	if _, ok := tenantdb.TenantFrom(ctx); ok || strings.TrimSpace(tenantID) == "" {
+		return ctx
+	}
+	return tenantdb.WithTenant(ctx, tenantID)
+}
+
+func (t *visionOCRTranscriber) modelForTenant(ctx context.Context, tenantID string) string {
+	if t.modelResolver != nil {
+		resolved, err := t.modelResolver(ctx, tenantID)
+		if err == nil {
+			return strings.TrimSpace(resolved)
+		}
+		slog.Warn("vision_model_resolve_failed", "tenant_id", tenantID, "error", err)
+	}
+	return t.model
+}
+
+// EnabledFor reports whether vision transcription has a configured model for tenantID.
+func (t *visionOCRTranscriber) EnabledFor(ctx context.Context, tenantID string) bool {
+	ctx = withOCRTenant(ctx, tenantID)
+	return t.chatter != nil && t.modelForTenant(ctx, tenantID) != ""
+}
+
+func (t *visionOCRTranscriber) visionSpec(page OCRPage) (instruction, query, version string) {
+	mode := strings.TrimSpace(page.VisionMode)
+	if mode == "" {
+		switch page.Reason {
+		case "embedded_image", "image_document":
+			mode = visionModeDescribe
+		case "mixed_pdf_layout":
+			mode = visionModeLayout
+		default:
+			mode = visionModeOCR
+		}
+	}
+	switch mode {
+	case visionModeDescribe:
+		version = visionDescVersion
+		if t.promptVersion != OCRPromptVersion {
+			version = t.promptVersion + ":desc"
+		}
+		return describeInstruction, "解析这张图片中的全部文字与视觉结构信息", version
+	case visionModeLayout:
+		version = visionLayoutVersion
+		if t.promptVersion != OCRPromptVersion {
+			version = t.promptVersion + ":layout"
+		}
+		return layoutInstruction, "按自然阅读顺序还原这一页的标题、正文、表格和图示内容", version
+	default:
+		return ocrInstruction, "转录这一页", t.promptVersion
+	}
+}
+
+func visionCacheKey(contentHash string, page OCRPage) (string, int) {
+	if page.SourcePath != "" && page.Reason != "mixed_pdf_layout" {
+		if len(page.Content) > 0 {
+			return "img:" + hashBytes(page.Content), 0
+		}
+		return "img:" + hashString(contentHash+"\x00"+page.SourcePath), 0
+	}
+	return contentHash, page.PageNumber
+}
+
 func (t *visionOCRTranscriber) Transcribe(ctx context.Context, tenantID, contentHash string, page OCRPage) OCRTranscript {
-	if t.chatter == nil || t.model == "" {
+	ctx = withOCRTenant(ctx, tenantID)
+	modelName := t.modelForTenant(ctx, tenantID)
+	if t.chatter == nil || modelName == "" {
 		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}
 	}
-	if !model.ChatterSupportsVisionFor(ctx, t.chatter, t.model) {
+	if !model.ChatterSupportsVisionFor(ctx, t.chatter, modelName) {
 		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}
 	}
-	if text, ok := t.cached(ctx, tenantID, contentHash, page.PageNumber); ok {
-		return OCRTranscript{Text: text, Model: t.model}
+	instruction, query, version := t.visionSpec(page)
+	cacheHash, cachePage := visionCacheKey(contentHash, page)
+	if text, ok := t.cached(ctx, tenantID, cacheHash, cachePage, modelName, version); ok {
+		return OCRTranscript{Text: text, Model: modelName}
 	}
 	if t.pageTimeout > 0 {
 		var cancel context.CancelFunc
@@ -113,10 +206,10 @@ func (t *visionOCRTranscriber) Transcribe(ctx context.Context, tenantID, content
 		defer cancel()
 	}
 	response, err := t.chatter.Complete(ctx, model.ChatRequest{
-		SystemInstruction: ocrInstruction,
+		SystemInstruction: instruction,
 		ContextTemplate:   "{{query}}",
-		Query:             "转录这一页",
-		Model:             t.model,
+		Query:             query,
+		Model:             modelName,
 		MaxTokens:         4096,
 		Images:            []model.ImagePart{{MimeType: page.MimeType, Content: page.Content}},
 	})
@@ -131,18 +224,18 @@ func (t *visionOCRTranscriber) Transcribe(ctx context.Context, tenantID, content
 		}
 	}
 	text := sanitizeOCRText(response.Text)
-	t.store(ctx, tenantID, contentHash, page.PageNumber, text, response.PromptTokens, response.CompletionTokens)
-	return OCRTranscript{Text: text, Model: t.model}
+	t.store(ctx, tenantID, cacheHash, cachePage, modelName, version, text, response.PromptTokens, response.CompletionTokens)
+	return OCRTranscript{Text: text, Model: modelName}
 }
 
-func (t *visionOCRTranscriber) cached(ctx context.Context, tenantID, contentHash string, page int) (string, bool) {
+func (t *visionOCRTranscriber) cached(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion string) (string, bool) {
 	if t.db == nil || strings.TrimSpace(contentHash) == "" {
 		return "", false
 	}
 	var entry models.OcrCache
 	err := tenantdb.MustScoped(t.db.WithContext(ctx), tenantID).
 		Where("content_hash = ? AND page = ? AND model = ? AND prompt_version = ?",
-			contentHash, page, t.model, t.promptVersion).
+			contentHash, page, modelName, promptVersion).
 		Take(&entry).Error
 	if err != nil {
 		return "", false
@@ -150,14 +243,14 @@ func (t *visionOCRTranscriber) cached(ctx context.Context, tenantID, contentHash
 	return entry.Text, true
 }
 
-func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash string, page int, text string, promptTokens, completionTokens int) {
+func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion, text string, promptTokens, completionTokens int) {
 	if t.db == nil || strings.TrimSpace(contentHash) == "" {
 		return
 	}
 	now := time.Now()
 	entry := models.OcrCache{
 		TenantID: tenantID, ContentHash: contentHash, Page: page,
-		Model: t.model, PromptVersion: t.promptVersion, Text: text,
+		Model: modelName, PromptVersion: promptVersion, Text: text,
 		PromptTokens: promptTokens, CompletionTokens: completionTokens,
 		CreatedAt: now, UpdatedAt: now,
 	}
@@ -168,36 +261,43 @@ func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash 
 	}
 }
 
-// mergeOCRBlocks interleaves transcribed pages into the reader's blocks by page
-// number; non-paginated documents keep their original order.
-func mergeOCRBlocks(blocks, extra []DocumentBlock) []DocumentBlock {
-	if len(extra) == 0 {
+// mergeOCRBlocks interleaves transcribed pages and embedded visual blocks into the
+// reader's blocks by page number while dropping replaced raw paragraphs on pages
+// where full-page layout vision reconstruction succeeded.
+func mergeOCRBlocks(blocks, extra []DocumentBlock, replacedLayoutPages map[int]bool) []DocumentBlock {
+	if len(extra) == 0 && len(replacedLayoutPages) == 0 {
 		return blocks
 	}
-	merged := make([]DocumentBlock, 0, len(blocks)+len(extra))
-	merged = append(merged, blocks...)
-	merged = append(merged, extra...)
-	sort.SliceStable(merged, func(i, j int) bool { return merged[i].PageNumber < merged[j].PageNumber })
-	return merged
+	filtered := make([]DocumentBlock, 0, len(blocks)+len(extra))
+	for _, block := range blocks {
+		if block.PageNumber > 0 && replacedLayoutPages[block.PageNumber] && block.Kind != "table" && !strings.HasPrefix(block.SourcePath, "chart:") && !strings.HasPrefix(block.SourcePath, "smartart:") {
+			continue
+		}
+		filtered = append(filtered, block)
+	}
+	filtered = append(filtered, extra...)
+	sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].PageNumber < filtered[j].PageNumber })
+	return filtered
 }
 
 // buildPageCoverage merges text pages, OCR outcomes and reader skips into one
-// per-page manifest. Pages without an entry are not padded.
-func buildPageCoverage(result ParseResult, transcripts map[int]OCRTranscript, ocrDisabled bool) []PageCoverageEntry {
-	entries := map[int]PageCoverageEntry{}
+// per-page manifest. Pages without an entry are not padded; mixed pages keep both
+// native text and vision outcomes when embedded images were enriched via vision.
+func buildPageCoverage(result ParseResult, outcomes []OCROutcome, ocrDisabled bool) []PageCoverageEntry {
+	textEntries := map[int]PageCoverageEntry{}
 	chartPages := map[int]bool{}
 	for _, block := range result.Blocks {
-		if block.PageNumber <= 0 || strings.HasPrefix(block.SourcePath, "ocr:page:") {
+		if block.PageNumber <= 0 || strings.HasPrefix(block.SourcePath, "ocr:") {
 			continue
 		}
 		isChart := strings.HasPrefix(block.SourcePath, "chart:")
 		if isChart {
 			chartPages[block.PageNumber] = true
 		}
-		existing, exists := entries[block.PageNumber]
+		existing, exists := textEntries[block.PageNumber]
 		if exists {
 			if !isChart && existing.Source == CoverageSourceChart {
-				entries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: CoverageSourceText}
+				textEntries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: CoverageSourceText}
 			}
 			continue
 		}
@@ -205,30 +305,38 @@ func buildPageCoverage(result ParseResult, transcripts map[int]OCRTranscript, oc
 		if isChart {
 			source = CoverageSourceChart
 		}
-		entries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: source}
+		textEntries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: source}
 	}
-	add := func(entry PageCoverageEntry) {
-		if existing, ok := entries[entry.Page]; ok && existing.Source == CoverageSourceText {
-			return
-		}
-		entries[entry.Page] = entry
-	}
+
+	ocrByPage := map[int]PageCoverageEntry{}
 	for _, skip := range result.SkippedOCRPages {
+		if skip.PageNumber <= 0 {
+			continue
+		}
 		reason := skip.Reason
 		if reason == OCRSkipNotRequested && ocrDisabled {
 			reason = OCRSkipVisionUnavailable
 		}
-		add(PageCoverageEntry{Page: skip.PageNumber, Source: CoverageSourceMediaSkipped, Reason: reason})
+		ocrByPage[skip.PageNumber] = PageCoverageEntry{Page: skip.PageNumber, Source: CoverageSourceMediaSkipped, Reason: reason}
 	}
-	for page, transcript := range transcripts {
-		if transcript.SkipReason != "" {
-			add(PageCoverageEntry{Page: page, Source: CoverageSourceMediaSkipped, Reason: transcript.SkipReason})
+	for _, outcome := range outcomes {
+		if outcome.PageNumber <= 0 {
 			continue
 		}
-		add(PageCoverageEntry{Page: page, Source: CoverageSourceOCR, Model: transcript.Model})
+		if outcome.Transcript.SkipReason != "" {
+			if _, exists := ocrByPage[outcome.PageNumber]; !exists || ocrByPage[outcome.PageNumber].Source != CoverageSourceOCR {
+				ocrByPage[outcome.PageNumber] = PageCoverageEntry{Page: outcome.PageNumber, Source: CoverageSourceMediaSkipped, Reason: outcome.Transcript.SkipReason}
+			}
+			continue
+		}
+		ocrByPage[outcome.PageNumber] = PageCoverageEntry{Page: outcome.PageNumber, Source: CoverageSourceOCR, Reason: outcome.Reason, Model: outcome.Transcript.Model}
 	}
+
 	pageSet := map[int]bool{}
-	for page := range entries {
+	for page := range textEntries {
+		pageSet[page] = true
+	}
+	for page := range ocrByPage {
 		pageSet[page] = true
 	}
 	for page := range chartPages {
@@ -241,11 +349,14 @@ func buildPageCoverage(result ParseResult, transcripts map[int]OCRTranscript, oc
 	sort.Ints(pages)
 	coverage := make([]PageCoverageEntry, 0, len(pages))
 	for _, page := range pages {
-		entry, ok := entries[page]
-		if ok {
-			coverage = append(coverage, entry)
+		textEntry, hasText := textEntries[page]
+		if hasText {
+			coverage = append(coverage, textEntry)
 		}
-		if chartPages[page] && (!ok || entry.Source != CoverageSourceChart) {
+		if ocrEntry, hasOCR := ocrByPage[page]; hasOCR {
+			coverage = append(coverage, ocrEntry)
+		}
+		if chartPages[page] && (!hasText || textEntry.Source != CoverageSourceChart) {
 			coverage = append(coverage, PageCoverageEntry{Page: page, Source: CoverageSourceChart})
 		}
 	}

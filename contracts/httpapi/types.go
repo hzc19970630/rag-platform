@@ -1807,6 +1807,21 @@ type ModelProviderTestResult struct {
 	CheckedAt time.Time `json:"checkedAt"`
 }
 
+// VisionModelSetting describes how an organization selects the chat model used
+// for document OCR and multimodal image parsing.
+type VisionModelSetting struct {
+	Mode            string `json:"mode"`
+	Model           string `json:"model"`
+	EffectiveModel  string `json:"effectiveModel"`
+	EffectiveSource string `json:"effectiveSource"`
+	DeploymentModel string `json:"deploymentModel"`
+}
+
+type VisionModelSettingUpdateRequest struct {
+	Mode  string `json:"mode" binding:"required"`
+	Model string `json:"model"`
+}
+
 // EmbeddingMigrationStartRequest names the target model. The dimension comes
 // from the model catalog so a caller cannot declare an incompatible space.
 type EmbeddingMigrationStartRequest struct {

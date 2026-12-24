@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App as AntdApp } from "antd";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
@@ -98,7 +98,7 @@ describe("mcp page access", () => {
     expect(await screen.findByText(i18n.t("mcp.noPermission"))).toBeInTheDocument();
   });
 
-  it("renders the key, configuration and self-check steps for tenant operators", async () => {
+  it("renders the unified key and configuration tabs for tenant operators", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ items: [{ id: "kb-1", name: "Demo handbook" }] }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -106,10 +106,46 @@ describe("mcp page access", () => {
 
     renderPage(["knowledge_base:read", "tenant:admin"]);
 
-    expect(await screen.findByText(i18n.t("mcp.keyStepTitle"))).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: new RegExp(i18n.t("mcp.keyStepTitle")) })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) })).toBeInTheDocument();
     expect(await screen.findByPlaceholderText("mcp-Demo handbook")).toBeInTheDocument();
     expect(screen.getByText(i18n.t("mcp.toolsTitle"))).toBeInTheDocument();
-    expect(screen.getByText(i18n.t("mcp.selfCheckTitle"))).toBeInTheDocument();
     expect(screen.getByText(i18n.t("mcp.releaseTitle"))).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) }));
+    expect(await screen.findByText(i18n.t("mcp.selfCheckTitle"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("mcp.clients.qoder.label"))).toBeInTheDocument();
+  });
+
+  it("creates an MCP key and switches to client configuration after saving the token", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/knowledge-bases")) {
+        return new Response(JSON.stringify({ items: [{ id: "kb-1", name: "Demo handbook" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api-keys") && init?.method === "POST") {
+        return new Response(JSON.stringify({ token: "rk_test_secret_123" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPage(["knowledge_base:read", "tenant:admin"]);
+
+    expect(await screen.findByPlaceholderText("mcp-Demo handbook")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: new RegExp(i18n.t("mcp.createKey")) }));
+
+    expect(await screen.findByText("rk_test_secret_123")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("mcp.savedToken") }));
+
+    const configTab = screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) });
+    expect(configTab).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText(/"RAG_API_KEY": "rk_test_secret_123"/)).toBeInTheDocument();
   });
 });

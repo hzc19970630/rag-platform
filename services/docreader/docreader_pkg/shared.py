@@ -1,3 +1,4 @@
+import base64
 import copy
 import csv
 import hashlib
@@ -22,16 +23,24 @@ import grpc
 from pypdf import PdfReader
 
 try:
-    # OCR rendering is optional at import time so host-side fixture tests run
-    # without native wheels; the docreader image installs both packages.
-    import pypdfium2  # type: ignore
+    # Pillow can run independently for image normalization; pypdfium2 handles PDF page rasterization.
     from PIL import Image  # type: ignore
 
-    RENDER_AVAILABLE = True
-except Exception:  # noqa: BLE001 - degrade to text-only parsing
-    pypdfium2 = None
+    Image.MAX_IMAGE_PIXELS = 40_000_000
+    PIL_AVAILABLE = True
+except Exception:  # noqa: BLE001
     Image = None
-    RENDER_AVAILABLE = False
+    PIL_AVAILABLE = False
+
+try:
+    import pypdfium2  # type: ignore
+
+    PDFIUM_AVAILABLE = True
+except Exception:  # noqa: BLE001
+    pypdfium2 = None
+    PDFIUM_AVAILABLE = False
+
+RENDER_AVAILABLE = PIL_AVAILABLE and PDFIUM_AVAILABLE
 
 sys.path.insert(0, "/app/generated")
 import docreader_pb2  # type: ignore
@@ -44,7 +53,7 @@ def _env_int(name, default):
         return default
 
 
-PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b7a2-v1")
+PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b7b-v1")
 SCHEMA_VERSION = "NormalizedDocumentV1"
 
 WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -60,6 +69,7 @@ NS_XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
 NS_DGM = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
 NS_OFFICE_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+NS_VML = "urn:schemas-microsoft-com:vml"
 
 MIB = 1024 * 1024
 MAX_FILE_BYTES = _env_int("DOCREADER_MAX_FILE_MB", 150) * MIB
@@ -131,6 +141,12 @@ CHART_MAX_SERIES = _env_int("CHART_MAX_SERIES", 4)
 CHART_MAX_POINTS = _env_int("CHART_MAX_POINTS", 12)
 IMAGE_PNG_MIME = "image/png"
 IMAGE_JPEG_MIME = "image/jpeg"
+IMAGE_WEBP_MIME = "image/webp"
+IMAGE_BMP_MIME = "image/bmp"
+IMAGE_GIF_MIME = "image/gif"
+IMAGE_TIFF_MIME = "image/tiff"
+SUPPORTED_UPLOAD_IMAGE_MIMES = (IMAGE_PNG_MIME, IMAGE_JPEG_MIME, IMAGE_WEBP_MIME, IMAGE_BMP_MIME)
+OCR_MIN_EMBEDDED_DIM = 32
 _SPOOL_LOCK = threading.Lock()
 _SPOOL_USED = 0
 _STATS = threading.local()
@@ -268,11 +284,25 @@ def _source_bytes(source):
         return handle.read()
 
 
+DATA_URI_IMAGE_RE = re.compile(
+    r"^data:(image/(?:png|jpeg|jpg|webp|bmp|gif|tiff));base64,([A-Za-z0-9+/=\s]+)$",
+    re.IGNORECASE,
+)
+
+
 def _image_mime(payload):
     if payload.startswith(b"\x89PNG\r\n\x1a\n"):
         return IMAGE_PNG_MIME
     if payload.startswith(b"\xff\xd8\xff"):
         return IMAGE_JPEG_MIME
+    if len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return IMAGE_WEBP_MIME
+    if payload.startswith(b"BM"):
+        return IMAGE_BMP_MIME
+    if payload.startswith((b"GIF87a", b"GIF89a")):
+        return IMAGE_GIF_MIME
+    if payload.startswith((b"II*\x00", b"MM\x00*")):
+        return IMAGE_TIFF_MIME
     raise ValueError("unsupported_mime_type")
 
 
@@ -293,9 +323,146 @@ def _image_size(payload, mime_type):
                     return width, height
                 length = int.from_bytes(payload[index + 2:index + 4], "big")
                 index += 2 + max(2, length)
+        if mime_type == IMAGE_BMP_MIME and len(payload) >= 26:
+            return int.from_bytes(payload[18:22], "little", signed=True), abs(int.from_bytes(payload[22:26], "little", signed=True))
+        if mime_type == IMAGE_GIF_MIME and len(payload) >= 10:
+            return int.from_bytes(payload[6:8], "little"), int.from_bytes(payload[8:10], "little")
+        if PIL_AVAILABLE and Image is not None:
+            with Image.open(io.BytesIO(payload)) as opened:
+                return opened.size
     except Exception:  # noqa: BLE001 - dimensions are advisory only
         pass
     return 0, 0
+
+
+def _is_tiny_decorative_image(width, height):
+    return width > 0 and height > 0 and width < OCR_MIN_EMBEDDED_DIM and height < OCR_MIN_EMBEDDED_DIM
+
+
+def _decode_data_uri_image(uri, max_encoded_chars=4 * MIB):
+    match = DATA_URI_IMAGE_RE.match((uri or "").strip())
+    if not match or len(match.group(2)) > max_encoded_chars:
+        return None
+    cleaned = re.sub(r"\s+", "", match.group(2))
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        _image_mime(raw)
+        return raw
+    except ValueError:
+        return None
+
+
+def _prepare_vision_image(payload, max_bytes=OCR_PAGE_MAX_BYTES):
+    mime_type = _image_mime(payload)
+    width, height = _image_size(payload, mime_type)
+    if (
+        mime_type in (IMAGE_PNG_MIME, IMAGE_JPEG_MIME)
+        and len(payload) <= max_bytes
+        and (max(width, height) == 0 or max(width, height) <= OCR_RENDER_MAX_EDGE)
+    ):
+        return payload, mime_type, width, height
+    if not PIL_AVAILABLE or Image is None:
+        if len(payload) > max_bytes:
+            raise ValueError("page_too_large")
+        raise ValueError("unsupported_mime_type")
+    try:
+        with Image.open(io.BytesIO(payload)) as opened:
+            opened.seek(0)
+            if opened.mode in ("RGBA", "LA") or (opened.mode == "P" and "transparency" in opened.info):
+                rgba = opened.convert("RGBA")
+                image = Image.new("RGB", rgba.size, (255, 255, 255))
+                image.paste(rgba, mask=rgba.split()[-1])
+            else:
+                image = opened.convert("RGB")
+    except Exception as error:  # noqa: BLE001
+        raise ValueError("unsupported_corrupt_document") from error
+    if max(image.size) > OCR_RENDER_MAX_EDGE:
+        ratio = OCR_RENDER_MAX_EDGE / float(max(image.size))
+        image = image.resize((max(1, int(image.width * ratio)), max(1, int(image.height * ratio))), Image.LANCZOS)
+    for scale in (1.0, 0.75, 0.55):
+        candidate = image
+        if scale < 1.0:
+            candidate = image.resize((max(1, int(image.width * scale)), max(1, int(image.height * scale))), Image.LANCZOS)
+        for quality in OCR_JPEG_QUALITIES:
+            buf = io.BytesIO()
+            candidate.save(buf, format="JPEG", quality=quality, optimize=True)
+            encoded = buf.getvalue()
+            if len(encoded) <= max_bytes:
+                return encoded, IMAGE_JPEG_MIME, candidate.width, candidate.height
+    raise ValueError("page_too_large")
+
+
+def _new_ocr_budget():
+    return {"rendered": 0, "seen": set(), "seen_hashes": set(), "skipped": [], "skipped_images": 0}
+
+
+def _emit_media_ocr(
+    ocr_sink,
+    budget,
+    page_number,
+    payload,
+    reason,
+    vision_mode,
+    source_path="",
+    heading_path="",
+):
+    """Prepare and emit an embedded/page image to ocr_sink within the OCR budget.
+
+    Returns "emitted", "ignored" (duplicate or tiny icon), or "skipped"
+    (budget exhausted, too large, decode failure, or ocr_sink missing).
+    """
+    if source_path and source_path in budget["seen"]:
+        return "ignored"
+    digest = hashlib.sha256(payload).hexdigest()
+    if digest in budget["seen_hashes"]:
+        if source_path:
+            budget["seen"].add(source_path)
+        return "ignored"
+    if ocr_sink is None:
+        budget["skipped_images"] += 1
+        if page_number > 0:
+            budget["skipped"].append({"page_number": page_number, "reason": "ocr_not_requested"})
+        return "skipped"
+    try:
+        mime = _image_mime(payload)
+        width, height = _image_size(payload, mime)
+    except ValueError:
+        budget["skipped_images"] += 1
+        return "skipped"
+    if reason not in ("image_slide", "image_document", "scanned_pdf", "mixed_pdf_layout") and _is_tiny_decorative_image(width, height):
+        return "ignored"
+    if OCR_MAX_PAGES <= 0 or budget["rendered"] >= OCR_MAX_PAGES:
+        budget["skipped_images"] += 1
+        if page_number > 0:
+            budget["skipped"].append({"page_number": page_number, "reason": "ocr_budget_exhausted"})
+        return "skipped"
+    try:
+        prepared, out_mime, out_w, out_h = _prepare_vision_image(payload)
+    except ValueError as err:
+        budget["skipped_images"] += 1
+        if page_number > 0:
+            code = str(err) if str(err) == "page_too_large" else "render_failed"
+            budget["skipped"].append({"page_number": page_number, "reason": code})
+        return "skipped"
+    if source_path:
+        budget["seen"].add(source_path)
+    budget["seen_hashes"].add(digest)
+    ocr_sink({
+        "page_number": page_number,
+        "mime_type": out_mime,
+        "content": prepared,
+        "width": out_w,
+        "height": out_h,
+        "reason": reason,
+        "vision_mode": vision_mode,
+        "source_path": source_path,
+        "heading_path": heading_path,
+    })
+    budget["rendered"] += 1
+    return "emitted"
 
 
 def _clean(value):

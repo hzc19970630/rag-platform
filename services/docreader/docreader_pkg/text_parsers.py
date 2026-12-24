@@ -1,47 +1,108 @@
 import html.parser
-import io
 import re
-
-from pypdf import PdfReader
 
 from .shared import (
     HTML_BLOCK_TAGS,
     HTML_HEADING_TAGS,
     HTML_SKIP_TAGS,
-    IMAGE_JPEG_MIME,
-    IMAGE_PNG_MIME,
     MAX_BLOCK_CHARS,
     MAX_HTML_BYTES,
     MAX_TOTAL_BLOCKS,
     META_CHARSET,
-    OCR_JPEG_QUALITIES,
     OCR_MAX_PAGES,
-    OCR_PAGE_MAX_BYTES,
-    OCR_RENDER_DPI,
-    OCR_RENDER_MAX_EDGE,
-    RENDER_AVAILABLE,
     _STATS,
     _collapse,
-    _image_mime,
-    _image_size,
+    _decode_data_uri_image,
+    _emit_media_ocr,
+    _new_ocr_budget,
+    _prepare_vision_image,
     _source_bytes,
+    _stats_add_skipped,
     block,
-    pypdfium2,
 )
 
-def parse_markdown(source):
+MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+(?:\s+\"[^\"]*\")?)\)")
+HTML_IMG_RE = re.compile(r"<img\b[^>]*?>", re.IGNORECASE)
+HTML_ATTR_SRC_RE = re.compile(r"""src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+HTML_ATTR_ALT_RE = re.compile(r"""alt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+
+
+def _extract_attr(pattern, raw_tag):
+    match = pattern.search(raw_tag)
+    if not match:
+        return ""
+    return (match.group(1) or match.group(2) or match.group(3) or "").strip()
+
+
+def _process_markdown_images(line, heading_path, ocr_sink, ocr_budget, image_counter):
+    skipped = 0
+
+    def handle_ref(alt, src):
+        nonlocal skipped
+        src_clean = src.strip()
+        if src_clean.startswith("data:image/"):
+            image_counter[0] += 1
+            raw = _decode_data_uri_image(src_clean)
+            if raw is None:
+                skipped += 1
+            else:
+                _emit_media_ocr(
+                    ocr_sink, ocr_budget, 0, raw,
+                    reason="embedded_image", vision_mode="describe",
+                    source_path=f"md:image:{image_counter[0]}", heading_path=heading_path,
+                )
+        elif src_clean:
+            skipped += 1
+        alt_clean = _collapse(alt)
+        return f"[图片: {alt_clean}]" if alt_clean else ""
+
+    def replace_md(match):
+        alt = match.group(1)
+        target = match.group(2).split()[0]
+        return handle_ref(alt, target)
+
+    def replace_html(match):
+        tag = match.group(0)
+        src = _extract_attr(HTML_ATTR_SRC_RE, tag)
+        alt = _extract_attr(HTML_ATTR_ALT_RE, tag)
+        return handle_ref(alt, src)
+
+    cleaned = MD_IMAGE_RE.sub(replace_md, line)
+    cleaned = HTML_IMG_RE.sub(replace_html, cleaned)
+    return cleaned, skipped
+
+
+def parse_markdown(source, ocr_sink=None):
     content = _source_bytes(source)
     blocks, heading, offset = [], [], 0
+    ocr_budget = _new_ocr_budget()
+    image_counter = [0]
+    external_skipped = 0
+    in_fence = False
     for index, raw in enumerate(content.decode("utf-8-sig").splitlines(keepends=True)):
         line = raw.rstrip("\r\n")
-        match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
-        if match:
-            level = len(match.group(1))
-            heading = heading[: level - 1] + [match.group(2)]
-            blocks.append(block(f"block-{index}", "heading", match.group(2), " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
-        elif line.strip():
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
             blocks.append(block(f"block-{index}", "paragraph", line.strip(), " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
+            offset += len(raw)
+            continue
+        heading_path = " / ".join(heading)
+        if not in_fence:
+            match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+            if match:
+                level = len(match.group(1))
+                heading = heading[: level - 1] + [match.group(2)]
+                blocks.append(block(f"block-{index}", "heading", match.group(2), " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
+                offset += len(raw)
+                continue
+            line, img_skipped = _process_markdown_images(line, heading_path, ocr_sink, ocr_budget, image_counter)
+            external_skipped += img_skipped
+        if line.strip():
+            blocks.append(block(f"block-{index}", "paragraph", line.strip(), heading_path, 0, f"line:{index + 1}", offset, offset + len(line)))
         offset += len(raw)
+    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
+    _stats_add_skipped(images=external_skipped + ocr_budget["skipped_images"])
     return blocks, heading[0] if heading else ""
 
 
@@ -56,89 +117,18 @@ def parse_text(source):
     return blocks, ""
 
 
-def _render_ocr_page(document, page_index):
-    page = document.get_page(page_index)
-    bitmap = None
-    try:
-        width_points, height_points = page.get_size()
-        scale = OCR_RENDER_DPI / 72.0
-        longest = max(width_points, height_points) * scale
-        if longest > OCR_RENDER_MAX_EDGE:
-            scale *= OCR_RENDER_MAX_EDGE / longest
-        bitmap = page.render(scale=scale)
-        image = bitmap.to_pil().convert("RGB")
-        width, height = image.size
-        for quality in OCR_JPEG_QUALITIES:
-            buffer = io.BytesIO()
-            image.save(buffer, format="JPEG", quality=quality, optimize=True)
-            payload = buffer.getvalue()
-            if len(payload) <= OCR_PAGE_MAX_BYTES:
-                return payload, width, height
-        raise ValueError("page_too_large")
-    finally:
-        if bitmap is not None:
-            bitmap.close()
-        page.close()
-
-
-def parse_pdf(source, ocr_sink=None):
-    payload = _source_bytes(source)
-    reader = PdfReader(io.BytesIO(payload))
-    blocks = []
-    rendered = 0
-    skipped = []
-    document = pypdfium2.PdfDocument(payload) if RENDER_AVAILABLE else None
-    try:
-        for page_index, page in enumerate(reader.pages):
-            text = (page.extract_text() or "").strip()
-            if text:
-                blocks.append(block(f"page-{page_index + 1}", "paragraph", text, "", page_index + 1, f"page:{page_index + 1}"))
-                continue
-            page_number = page_index + 1
-            if ocr_sink is None:
-                # Unary clients and callers that did not ask for OCR have
-                # nowhere to receive page bytes.
-                skipped.append({"page_number": page_number, "reason": "ocr_not_requested"})
-                continue
-            if rendered >= OCR_MAX_PAGES:
-                skipped.append({"page_number": page_number, "reason": "ocr_budget_exhausted"})
-                continue
-            try:
-                jpeg, width, height = _render_ocr_page(document, page_index)
-            except ValueError:
-                skipped.append({"page_number": page_number, "reason": "page_too_large"})
-                continue
-            except Exception:  # noqa: BLE001 - one broken page must not fail the document
-                skipped.append({"page_number": page_number, "reason": "render_failed"})
-                continue
-            ocr_sink({
-                "page_number": page_number, "mime_type": "image/jpeg", "content": jpeg,
-                "width": width, "height": height, "reason": "scanned_pdf",
-            })
-            rendered += 1
-    finally:
-        if document is not None:
-            document.close()
-    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + rendered
-    _STATS.skipped_ocr_pages = getattr(_STATS, "skipped_ocr_pages", []) + skipped
-    if not blocks and rendered == 0:
-        raise ValueError("unsupported_scanned_pdf")
-    return blocks, ""
-
-
 def parse_image(source, ocr_sink=None):
     payload = _source_bytes(source)
-    mime_type = _image_mime(payload)
     if ocr_sink is None:
+        _prepare_vision_image(payload)
         raise ValueError("ocr_requires_streaming")
     if OCR_MAX_PAGES <= 0:
         raise ValueError("ocr_budget_exhausted")
-    if len(payload) > OCR_PAGE_MAX_BYTES:
-        raise ValueError("page_too_large")
-    width, height = _image_size(payload, mime_type)
+    prepared, mime_type, width, height = _prepare_vision_image(payload)
     ocr_sink({
-        "page_number": 1, "mime_type": mime_type, "content": payload,
+        "page_number": 1, "mime_type": mime_type, "content": prepared,
         "width": width, "height": height, "reason": "image_document",
+        "vision_mode": "describe", "source_path": "", "heading_path": "",
     })
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + 1
     return [], ""
@@ -161,7 +151,7 @@ def _decode_html(content):
 
 
 class _HtmlExtractor(html.parser.HTMLParser):
-    def __init__(self):
+    def __init__(self, ocr_sink=None):
         super().__init__(convert_charrefs=True)
         self.blocks = []
         self.title = ""
@@ -180,6 +170,10 @@ class _HtmlExtractor(html.parser.HTMLParser):
         self._row_cells = None
         self._cell_parts = None
         self._truncated = False
+        self._ocr_sink = ocr_sink
+        self._ocr_budget = _new_ocr_budget()
+        self._image_index = 0
+        self.skipped_images = 0
 
     def _emit(self, kind, text, heading_path, line, pre=False):
         if self._truncated:
@@ -263,6 +257,9 @@ class _HtmlExtractor(html.parser.HTMLParser):
                 self._row_cells = []
             self._cell_parts = []
             return
+        if tag == "img":
+            self._handle_img_tag(attrs)
+            return
         if tag in HTML_BLOCK_TAGS:
             self._flush()
 
@@ -321,6 +318,27 @@ class _HtmlExtractor(html.parser.HTMLParser):
         if tag in HTML_BLOCK_TAGS:
             self._flush()
 
+    def _handle_img_tag(self, attrs):
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        src = attr_map.get("src", "")
+        alt = _collapse(attr_map.get("alt", ""))
+        if src.startswith("data:image/"):
+            self._image_index += 1
+            raw = _decode_data_uri_image(src)
+            if raw is None:
+                self.skipped_images += 1
+            else:
+                _emit_media_ocr(
+                    self._ocr_sink, self._ocr_budget, 0, raw,
+                    reason="embedded_image", vision_mode="describe",
+                    source_path=f"html:image:{self._image_index}",
+                    heading_path=" / ".join(self._heading_stack),
+                )
+        elif src:
+            self.skipped_images += 1
+        if alt:
+            self._append(f"[图片: {alt}]")
+
     def handle_data(self, data):
         self._append(data)
 
@@ -345,10 +363,12 @@ class _HtmlExtractor(html.parser.HTMLParser):
         self._flush()
 
 
-def parse_html(source, filename):
+def parse_html(source, filename, ocr_sink=None):
     content = _source_bytes(source)
-    extractor = _HtmlExtractor()
+    extractor = _HtmlExtractor(ocr_sink=ocr_sink)
     extractor.feed(_decode_html(content))
     extractor.close()
     extractor.finish()
+    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + extractor._ocr_budget["rendered"]
+    _stats_add_skipped(images=extractor.skipped_images + extractor._ocr_budget["skipped_images"])
     return extractor.blocks, extractor.title

@@ -331,6 +331,7 @@ func ocrPageFromProto(item *docreaderv1.OcrPage) ports.OCRPage {
 	return ports.OCRPage{
 		PageNumber: int(item.PageNumber), MimeType: item.MimeType, Content: item.Content,
 		Width: int(item.Width), Height: int(item.Height), Reason: item.Reason,
+		VisionMode: item.VisionMode, SourcePath: item.SourcePath, HeadingPath: item.HeadingPath,
 	}
 }
 

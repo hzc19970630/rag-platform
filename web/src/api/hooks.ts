@@ -26,6 +26,7 @@ import type {
   MessageView,
   ModelCatalog,
   ModelProviderList,
+  VisionModelSetting,
   OpsMetrics,
   PresetSummary,
   ProjectionStatus,
@@ -76,6 +77,7 @@ export const queryKeys = {
   configHealth: ["tenant", "config", "health"] as const,
   modelCatalog: ["models", "catalog"] as const,
   modelProviders: ["models", "providers"] as const,
+  visionModel: ["models", "vision"] as const,
   audit: (filters: AuditFilters) => ["audit", filters] as const,
 };
 
@@ -399,6 +401,14 @@ export function useModelProviders(enabled = true) {
     queryKey: queryKeys.modelProviders,
     queryFn: () => api<ModelProviderList>("/models/providers"),
     select: (data) => data.items,
+    enabled,
+  });
+}
+
+export function useVisionModelSetting(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.visionModel,
+    queryFn: () => api<VisionModelSetting>("/models/vision"),
     enabled,
   });
 }

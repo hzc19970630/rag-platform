@@ -175,6 +175,7 @@ func (r *Registry) ListCatalog(ctx context.Context, tenantID string) ([]CatalogM
 		return nil, fmt.Errorf("list model catalog: %w", err)
 	}
 	providerNames := make(map[string]string, 4)
+	providersEnabled := make(map[string]bool, 4)
 	for _, entry := range entries {
 		name, ok := providerNames[entry.ProviderID]
 		if !ok {
@@ -184,11 +185,13 @@ func (r *Registry) ListCatalog(ctx context.Context, tenantID string) ([]CatalogM
 			}
 			name = provider.Name
 			providerNames[entry.ProviderID] = name
+			providersEnabled[entry.ProviderID] = provider.Enabled
 		}
 		result = append(result, CatalogModel{
 			ID: entry.ID, ProviderID: entry.ProviderID, Provider: name, Model: entry.Model,
 			DisplayName: entry.DisplayName, Capability: model.Capability(entry.Capability),
-			Version: entry.Version, Dimension: entry.Dimension, Source: "provider", Enabled: entry.Enabled,
+			Version: entry.Version, Dimension: entry.Dimension, Source: "provider",
+			Enabled:       entry.Enabled && providersEnabled[entry.ProviderID],
 			SupportsTools: entry.SupportsTools, SupportsVision: entry.SupportsVision,
 		})
 	}

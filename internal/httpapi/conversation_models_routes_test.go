@@ -107,6 +107,9 @@ func TestModelProviderRoutes(t *testing.T) {
 		{http.MethodDelete, "/api/v1/models/providers/missing", "", http.StatusNotFound},
 		{http.MethodPost, "/api/v1/models/providers/mp-1/test", "", http.StatusOK},
 		{http.MethodDelete, "/api/v1/models/providers/mp-1", "", http.StatusNoContent},
+		{http.MethodGet, "/api/v1/models/vision", "", http.StatusOK},
+		{http.MethodPut, "/api/v1/models/vision", `{"mode":"model","model":"missing-vision"}`, http.StatusBadRequest},
+		{http.MethodPut, "/api/v1/models/vision", `{"mode":"disabled"}`, http.StatusOK},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.method+" "+testCase.path, func(t *testing.T) {

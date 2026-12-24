@@ -60,9 +60,13 @@ var specs = []Spec{
 		return value == "" || value == "text/markdown" || value == "text/x-markdown" || value == "text/plain"
 	}},
 	{Name: "txt", MIME: "text/plain", Extensions: []string{".txt"}, Accepts: textPrefix},
-	// B7a: single images go straight to vision OCR (no text layer).
+	// B7a/B7b: single images go straight to vision recognition (no text layer).
 	{Name: "image-png", MIME: "image/png", Extensions: []string{".png"}, Accepts: exact("image/png")},
 	{Name: "image-jpeg", MIME: "image/jpeg", Extensions: []string{".jpg", ".jpeg"}, Accepts: exact("image/jpeg")},
+	{Name: "image-webp", MIME: "image/webp", Extensions: []string{".webp"}, Accepts: exact("image/webp")},
+	{Name: "image-bmp", MIME: "image/bmp", Extensions: []string{".bmp"}, Accepts: func(value string) bool {
+		return value == "" || value == "image/bmp" || value == "image/x-ms-bmp"
+	}},
 }
 
 // Default returns the built-in registry. Callers that need a deployment- or

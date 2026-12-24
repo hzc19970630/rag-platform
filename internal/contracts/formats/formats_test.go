@@ -6,7 +6,7 @@ import (
 )
 
 func TestNamesMatchThePublishedFormatList(t *testing.T) {
-	want := []string{"pdf-text", "docx", "xlsx", "csv", "pptx", "html", "markdown", "txt", "image-png", "image-jpeg"}
+	want := []string{"pdf-text", "docx", "xlsx", "csv", "pptx", "html", "markdown", "txt", "image-png", "image-jpeg", "image-webp", "image-bmp"}
 	if got := Names(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("unexpected format order: %v", got)
 	}
@@ -22,6 +22,8 @@ func TestCanonicalizeKeepsTheUploadPolicy(t *testing.T) {
 	}{
 		{"a.pdf", "", "application/pdf", true},
 		{"a.pdf", "image/png", "", false},
+		{"a.webp", "image/webp", "image/webp", true},
+		{"a.bmp", "image/bmp", "image/bmp", true},
 		{"a.htm", "text/plain", "text/html", true},
 		{"a.md", "text/x-markdown", "text/markdown", true},
 		{"a.xlsx", "application/octet-stream", "", false},

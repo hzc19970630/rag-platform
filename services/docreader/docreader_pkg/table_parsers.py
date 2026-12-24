@@ -62,6 +62,9 @@ def _ocr_page_message(page):
     return docreader_pb2.OcrPage(
         page_number=page["page_number"], mime_type=page["mime_type"], content=page["content"],
         width=page["width"], height=page["height"], reason=page["reason"],
+        vision_mode=page.get("vision_mode", ""),
+        source_path=page.get("source_path", ""),
+        heading_path=page.get("heading_path", ""),
     )
 
 
@@ -139,7 +142,7 @@ class SheetRowSink:
         self.pending_chars = 0
 
 
-def _emit_table_blocks(prefix, heading, sheet, headers, rows, start_row, block_budget):
+def _emit_table_blocks(prefix, heading, sheet, headers, rows, start_row, block_budget, page_number=0):
     blocks = []
     current = []
     header_line = " | ".join(headers)
@@ -158,7 +161,7 @@ def _emit_table_blocks(prefix, heading, sheet, headers, rows, start_row, block_b
             column_count=len(headers),
         )
         blocks.append(block(
-            f"{prefix}-{index}", "table", text[:MAX_BLOCK_CHARS], heading, 0,
+            f"{prefix}-{index}", "table", text[:MAX_BLOCK_CHARS], heading, page_number,
             f"sheet:{sheet}!A{start}:{_column_letter(max(len(headers) - 1, 0))}{end}",
             table=meta,
         ))
@@ -178,7 +181,7 @@ def _emit_table_blocks(prefix, heading, sheet, headers, rows, start_row, block_b
         chars += len(line) + 1
         if block_budget > 0 and len(blocks) >= block_budget:
             flush()
-            blocks.append(block(f"{prefix}-truncated", "table", "[truncated: block limit reached]", heading, 0, f"sheet:{sheet}!truncated"))
+            blocks.append(block(f"{prefix}-truncated", "table", "[truncated: block limit reached]", heading, page_number, f"sheet:{sheet}!truncated"))
             return blocks
     flush()
     return blocks[:block_budget] if block_budget > 0 else blocks
@@ -198,8 +201,8 @@ def _pad_table_rows(header, rows):
     return padded_header, padded_rows
 
 
-def _emit_structured_table(row_sink, row_budget, sheet_name, heading, header_values, rows, prefix, truncated=False, block_budget=None):
-    """Emit one docx/pptx table as blocks, a sheet catalog entry and row batches."""
+def _emit_structured_table(row_sink, row_budget, sheet_name, heading, header_values, rows, prefix, truncated=False, block_budget=None, page_number=0):
+    """Emit one docx/pptx/pdf table as blocks, a sheet catalog entry and row batches."""
     header, data = _pad_table_rows(header_values, rows)
     headers = _normalize_table_headers(header)
     normalized = [[_table_cell(value) for value in row] for row in data]
@@ -216,11 +219,11 @@ def _emit_structured_table(row_sink, row_budget, sheet_name, heading, header_val
         normalized = kept
     if normalized:
         budget = MAX_SHEET_BLOCKS if block_budget is None else max(1, block_budget)
-        blocks = _emit_table_blocks(prefix, heading, sheet_name, headers, normalized, 2, budget)
+        blocks = _emit_table_blocks(prefix, heading, sheet_name, headers, normalized, 2, budget, page_number=page_number)
         if any("!truncated" in item.source_path for item in blocks):
             truncated = True
     else:
-        blocks = [block(f"{prefix}-header", "table", " | ".join(headers), heading, 0, f"table:{sheet_name}!A1")]
+        blocks = [block(f"{prefix}-header", "table", " | ".join(headers), heading, page_number, f"table:{sheet_name}!A1")]
     declared = len(normalized) + 1
     meta = docreader_pb2.SheetMeta(
         name=sheet_name, header=headers, declared_rows=declared, total_rows=declared,
