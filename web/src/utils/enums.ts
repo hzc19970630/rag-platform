@@ -53,7 +53,7 @@ export const AUDIT_ACTION_VALUES = [
   "wiki_retry", "graph_retry", "wiki_cancel", "graph_cancel",
   "embedding_migration_started", "embedding_migration_cutover",
   "embedding_migration_rolled_back", "embedding_migration_cancelled", "embedding_migration_finalized",
-  "chunk_edited", "update_vision_model",
+  "chunk_edited", "ocr_page_retried", "update_vision_model",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [

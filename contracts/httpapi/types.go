@@ -794,6 +794,41 @@ type DocumentIndexModeRequest struct {
 	Mode string `json:"mode" binding:"required"`
 }
 
+// OCRReviewPage combines B7a per-page coverage, cached vision text, and current
+// indexed child chunks for page-by-page inspection.
+type OCRReviewPage struct {
+	Page       int     `json:"page"`
+	Source     string  `json:"source"`
+	Reason     string  `json:"reason,omitempty"`
+	Model      string  `json:"model,omitempty"`
+	Renderable bool    `json:"renderable"`
+	OCRText    string  `json:"ocrText"`
+	OCRModel   string  `json:"ocrModel,omitempty"`
+	Chunks     []Chunk `json:"chunks"`
+}
+
+type DocumentOCRReview struct {
+	DocumentID        string          `json:"documentId"`
+	DocumentVersionID string          `json:"documentVersionId"`
+	Filename          string          `json:"filename"`
+	MimeType          string          `json:"mimeType"`
+	VersionStatus     string          `json:"versionStatus"`
+	Renderable        bool            `json:"renderable"`
+	TotalPages        int             `json:"totalPages"`
+	ActiveVisionModel string          `json:"activeVisionModel,omitempty"`
+	Pages             []OCRReviewPage `json:"pages"`
+}
+
+type OCRPageRetryResult struct {
+	DocumentID        string `json:"documentId"`
+	DocumentVersionID string `json:"documentVersionId"`
+	PipelineID        string `json:"pipelineId"`
+	Page              int    `json:"page"`
+	Model             string `json:"model"`
+	OCRText           string `json:"ocrText"`
+	VersionStatus     string `json:"versionStatus"`
+}
+
 type PipelineRun struct {
 	ID                string    `json:"id"`
 	PipelineType      string    `json:"pipelineType"`

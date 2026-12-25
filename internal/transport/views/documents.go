@@ -506,3 +506,46 @@ func DocumentVersionPage(view ingestion.DocumentVersionPage) httpapi.DocumentVer
 		Items:         items,
 	}
 }
+
+func DocumentOCRReview(view ingestion.DocumentOCRReview) httpapi.DocumentOCRReview {
+	pages := make([]httpapi.OCRReviewPage, 0, len(view.Pages))
+	for _, page := range view.Pages {
+		chunks := make([]httpapi.Chunk, 0, len(page.Chunks))
+		for _, chunk := range page.Chunks {
+			chunks = append(chunks, Chunk(chunk))
+		}
+		pages = append(pages, httpapi.OCRReviewPage{
+			Page:       page.Page,
+			Source:     page.Source,
+			Reason:     page.Reason,
+			Model:      page.Model,
+			Renderable: page.Renderable,
+			OCRText:    page.OCRText,
+			OCRModel:   page.OCRModel,
+			Chunks:     chunks,
+		})
+	}
+	return httpapi.DocumentOCRReview{
+		DocumentID:        view.DocumentID,
+		DocumentVersionID: view.DocumentVersionID,
+		Filename:          view.Filename,
+		MimeType:          view.MimeType,
+		VersionStatus:     view.VersionStatus,
+		Renderable:        view.Renderable,
+		TotalPages:        view.TotalPages,
+		ActiveVisionModel: view.ActiveVisionModel,
+		Pages:             pages,
+	}
+}
+
+func OCRPageRetryResult(view ingestion.OCRPageRetryResult) httpapi.OCRPageRetryResult {
+	return httpapi.OCRPageRetryResult{
+		DocumentID:        view.DocumentID,
+		DocumentVersionID: view.DocumentVersionID,
+		PipelineID:        view.PipelineID,
+		Page:              view.Page,
+		Model:             view.Model,
+		OCRText:           view.OCRText,
+		VersionStatus:     view.VersionStatus,
+	}
+}

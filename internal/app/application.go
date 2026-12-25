@@ -264,6 +264,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	ingestionService.SetIndexingBudget(cfg.Embedding.TPMBudget, cfg.Embedding.CharsPerToken)
 	ingestionService.SetMetrics(recorder)
 	ingestionService.SetQuotaResolver(quotaResolver)
+	ingestionService.SetPageRenderer(reader)
 	var tables *tablehouse.Client
 	if strings.TrimSpace(cfg.TablehouseURL) != "" {
 		tables, err = tablehouse.New(cfg.TablehouseURL, time.Duration(cfg.TablehouseQueryTimeoutSec)*time.Second)
@@ -385,6 +386,17 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	// (projections, titles, the worker) keeps the deployment adapter.
 	routedChatter := newRoutingChatter(chatter, modelCatalog)
 	routedReranker := newRoutingReranker(reranker, modelCatalog)
+	var visionResolver func(context.Context, string) (string, error)
+	if modelCatalog != nil {
+		visionResolver = modelCatalog.ResolveVisionModel
+	}
+	ingestionService.SetOCR(ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
+		DB:            database,
+		Chatter:       routedChatter,
+		Model:         strings.TrimSpace(cfg.Chat.OCRVisionModel),
+		ModelResolver: visionResolver,
+		PageTimeout:   time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
+	}))
 	ingestionService.SetTableAskSQLOptions(ingestion.TableAskSQLOptions{
 		Chat: routedChatter, Models: modelCatalog,
 		RenderPrompt: func(schema, question string) (string, error) {

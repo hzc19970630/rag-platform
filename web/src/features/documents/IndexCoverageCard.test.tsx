@@ -146,12 +146,19 @@ describe("IndexCoverageCard", () => {
         { page: 3, source: "media_skipped", reason: "ocr_budget_exhausted" },
       ],
     }));
-    render(<IndexCoverageCard documentId="doc-a" knowledgeBaseId="kb-a" canWrite />, { wrapper });
+    const onOpenPageReview = vi.fn();
+    render(
+      <IndexCoverageCard documentId="doc-a" knowledgeBaseId="kb-a" canWrite onOpenPageReview={onOpenPageReview} />,
+      { wrapper },
+    );
 
     expect(screen.getAllByText("有 2 页未完成视觉 OCR 识别")).toHaveLength(1);
     expect(screen.getByText(/#2 \(单页识别超时\)/)).toBeInTheDocument();
     expect(screen.getByText(/#3 \(超出页数或时长预算\)/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "深度索引全部" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "逐页复核" }));
+    expect(onOpenPageReview).toHaveBeenCalledWith(2);
 
     fireEvent.click(screen.getByRole("button", { name: "重新识别" }));
     await waitFor(() => {

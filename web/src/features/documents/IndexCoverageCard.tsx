@@ -45,7 +45,17 @@ function formatBytes(value: number): string {
   return `${size.toFixed(digits)} ${units[unit]}`;
 }
 
-export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { documentId: string; knowledgeBaseId: string; canWrite: boolean }) {
+export function IndexCoverageCard({
+  documentId,
+  knowledgeBaseId,
+  canWrite,
+  onOpenPageReview,
+}: {
+  documentId: string;
+  knowledgeBaseId: string;
+  canWrite: boolean;
+  onOpenPageReview?: (page?: number) => void;
+}) {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
   const queryClient = useQueryClient();
@@ -221,6 +231,18 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
         row.source === "media_skipped" ? ocrSkipReasonLabel(t, row.reason) : (row.model || row.reason || "-")
       ),
     },
+    ...(onOpenPageReview
+      ? [{
+          title: t("common.actions"),
+          key: "review",
+          width: 112,
+          render: (_: unknown, row: PageRow) => (
+            <Button size="small" type="link" style={{ paddingInline: 0 }} onClick={() => onOpenPageReview(row.page)}>
+              {t("indexCoverage.reviewPage")}
+            </Button>
+          ),
+        }]
+      : []),
   ];
 
   return (
@@ -329,10 +351,19 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
           showIcon
           message={t("indexCoverage.ocrSkippedTitle", { count: ocrSkippedRows.length })}
           description={t("indexCoverage.ocrSkippedBody", { details: ocrSkippedSummary })}
-          action={canWrite ? (
-            <Button size="small" loading={busy === "reparse"} onClick={() => void retryOcr()}>
-              {t("indexCoverage.retryOcr")}
-            </Button>
+          action={canWrite || onOpenPageReview ? (
+            <Space size={6} wrap>
+              {onOpenPageReview && (
+                <Button size="small" onClick={() => onOpenPageReview(ocrSkippedRows[0]?.page)}>
+                  {t("indexCoverage.openReview")}
+                </Button>
+              )}
+              {canWrite && (
+                <Button size="small" loading={busy === "reparse"} onClick={() => void retryOcr()}>
+                  {t("indexCoverage.retryOcr")}
+                </Button>
+              )}
+            </Space>
           ) : undefined}
         />
       )}

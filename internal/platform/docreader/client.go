@@ -50,20 +50,69 @@ func (c *Client) Parse(ctx context.Context, source ports.SourceObject, content [
 // ParseStream sends the source in bounded frames so neither side has to hold
 // the whole file and a single gRPC message limit no longer caps file size.
 func (c *Client) ParseStream(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64) (ports.ParseResult, error) {
-	if chunkBytes <= 0 {
-		chunkBytes = 2 << 20
-	}
 	stream, err := c.reader.ParseDocumentStream(ctx)
 	if err != nil {
 		return ports.ParseResult{}, fmt.Errorf("docreader stream: %w", err)
 	}
-	if err := stream.Send(&docreaderv1.ParseDocumentChunk{
+	earlyClosed, err := sendSourceChunks(stream, &docreaderv1.ParseDocumentChunk{
 		SchemaVersion:     ports.SchemaSourceObject,
 		DocumentVersionId: source.DocumentVersionID,
 		Filename:          source.Filename,
 		MimeType:          source.MimeType,
-	}); err != nil {
-		return ports.ParseResult{}, fmt.Errorf("docreader stream metadata: %w", err)
+	}, content, sizeBytes, chunkBytes)
+	if err != nil {
+		if earlyClosed {
+			if response, recvErr := stream.CloseAndRecv(); recvErr == nil && response != nil {
+				return resultFromResponse(response), nil
+			}
+		}
+		return ports.ParseResult{}, err
+	}
+	response, err := stream.CloseAndRecv()
+	if err != nil {
+		return ports.ParseResult{}, fmt.Errorf("docreader stream response: %w", err)
+	}
+	return resultFromResponse(response), nil
+}
+
+// RenderPage streams the source object and renders one 1-based page for human
+// inspection ("preview") or single-page OCR retry ("ocr").
+func (c *Client) RenderPage(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64, targetPage int, purpose string) (ports.PageRenderResult, error) {
+	stream, err := c.reader.RenderPage(ctx)
+	if err != nil {
+		return ports.PageRenderResult{}, fmt.Errorf("docreader render page: %w", err)
+	}
+	earlyClosed, err := sendSourceChunks(stream, &docreaderv1.ParseDocumentChunk{
+		SchemaVersion:     ports.SchemaSourceObject,
+		DocumentVersionId: source.DocumentVersionID,
+		Filename:          source.Filename,
+		MimeType:          source.MimeType,
+		TargetPage:        int32(targetPage),
+		RenderPurpose:     purpose,
+	}, content, sizeBytes, chunkBytes)
+	if err != nil {
+		if earlyClosed {
+			if response, recvErr := stream.CloseAndRecv(); recvErr == nil && response != nil {
+				return pageRenderFromResponse(response)
+			}
+		}
+		return ports.PageRenderResult{}, err
+	}
+	response, err := stream.CloseAndRecv()
+	if err != nil {
+		return ports.PageRenderResult{}, fmt.Errorf("docreader render page response: %w", err)
+	}
+	return pageRenderFromResponse(response)
+}
+
+func sendSourceChunks(stream interface {
+	Send(*docreaderv1.ParseDocumentChunk) error
+}, header *docreaderv1.ParseDocumentChunk, content io.Reader, sizeBytes, chunkBytes int64) (bool, error) {
+	if chunkBytes <= 0 {
+		chunkBytes = 2 << 20
+	}
+	if err := stream.Send(header); err != nil {
+		return false, fmt.Errorf("docreader stream metadata: %w", err)
 	}
 	buffer := make([]byte, chunkBytes)
 	var sent int64
@@ -71,15 +120,10 @@ func (c *Client) ParseStream(ctx context.Context, source ports.SourceObject, con
 		read, readErr := content.Read(buffer)
 		if read > 0 {
 			if sizeBytes > 0 && sent+int64(read) > sizeBytes {
-				return ports.ParseResult{}, fmt.Errorf("docreader stream exceeds declared size")
+				return false, fmt.Errorf("docreader stream exceeds declared size")
 			}
 			if err := stream.Send(&docreaderv1.ParseDocumentChunk{Content: buffer[:read]}); err != nil {
-				// A server that rejects the request early (busy, too large)
-				// closes the stream; surface its response instead of a bare EOF.
-				if response, recvErr := stream.CloseAndRecv(); recvErr == nil && response != nil {
-					return resultFromResponse(response), nil
-				}
-				return ports.ParseResult{}, fmt.Errorf("docreader stream content: %w", err)
+				return true, fmt.Errorf("docreader stream content: %w", err)
 			}
 			sent += int64(read)
 		}
@@ -87,14 +131,29 @@ func (c *Client) ParseStream(ctx context.Context, source ports.SourceObject, con
 			break
 		}
 		if readErr != nil {
-			return ports.ParseResult{}, fmt.Errorf("read source for docreader: %w", readErr)
+			return false, fmt.Errorf("read source for docreader: %w", readErr)
 		}
 	}
-	response, err := stream.CloseAndRecv()
-	if err != nil {
-		return ports.ParseResult{}, fmt.Errorf("docreader stream response: %w", err)
+	return false, nil
+}
+
+func pageRenderFromResponse(response *docreaderv1.RenderPageResponse) (ports.PageRenderResult, error) {
+	if response == nil {
+		return ports.PageRenderResult{}, fmt.Errorf("docreader render page returned empty response")
 	}
-	return resultFromResponse(response), nil
+	if response.ErrorCode != "" {
+		return ports.PageRenderResult{}, ports.PageRenderError{
+			Code: response.ErrorCode, Message: response.ErrorMessage,
+		}
+	}
+	out := ports.PageRenderResult{TotalPages: int(response.TotalPages)}
+	for _, item := range response.Pages {
+		out.Pages = append(out.Pages, ocrPageFromProto(item))
+	}
+	if len(out.Pages) == 0 && response.Page != nil {
+		out.Pages = append(out.Pages, ocrPageFromProto(response.Page))
+	}
+	return out, nil
 }
 
 func resultFromResponse(response *docreaderv1.ParseDocumentResponse) ports.ParseResult {

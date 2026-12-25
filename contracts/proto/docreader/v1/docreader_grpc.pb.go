@@ -22,6 +22,7 @@ const (
 	DocumentReader_ParseDocument_FullMethodName       = "/docreader.v1.DocumentReader/ParseDocument"
 	DocumentReader_ParseDocumentStream_FullMethodName = "/docreader.v1.DocumentReader/ParseDocumentStream"
 	DocumentReader_ParseDocumentBlocks_FullMethodName = "/docreader.v1.DocumentReader/ParseDocumentBlocks"
+	DocumentReader_RenderPage_FullMethodName          = "/docreader.v1.DocumentReader/RenderPage"
 )
 
 // DocumentReaderClient is the client API for DocumentReader service.
@@ -35,6 +36,8 @@ type DocumentReaderClient interface {
 	// Block-streaming variant: the response is split into block batches plus one
 	// final summary, so large tables do not hit a single gRPC message cap.
 	ParseDocumentBlocks(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ParseDocumentChunk, ParseDocumentEvent], error)
+	// Single-page rendering: renders page N for human review or single-page OCR retry.
+	RenderPage(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ParseDocumentChunk, RenderPageResponse], error)
 }
 
 type documentReaderClient struct {
@@ -81,6 +84,19 @@ func (c *documentReaderClient) ParseDocumentBlocks(ctx context.Context, opts ...
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DocumentReader_ParseDocumentBlocksClient = grpc.BidiStreamingClient[ParseDocumentChunk, ParseDocumentEvent]
 
+func (c *documentReaderClient) RenderPage(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ParseDocumentChunk, RenderPageResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &DocumentReader_ServiceDesc.Streams[2], DocumentReader_RenderPage_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ParseDocumentChunk, RenderPageResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type DocumentReader_RenderPageClient = grpc.ClientStreamingClient[ParseDocumentChunk, RenderPageResponse]
+
 // DocumentReaderServer is the server API for DocumentReader service.
 // All implementations must embed UnimplementedDocumentReaderServer
 // for forward compatibility.
@@ -92,6 +108,8 @@ type DocumentReaderServer interface {
 	// Block-streaming variant: the response is split into block batches plus one
 	// final summary, so large tables do not hit a single gRPC message cap.
 	ParseDocumentBlocks(grpc.BidiStreamingServer[ParseDocumentChunk, ParseDocumentEvent]) error
+	// Single-page rendering: renders page N for human review or single-page OCR retry.
+	RenderPage(grpc.ClientStreamingServer[ParseDocumentChunk, RenderPageResponse]) error
 	mustEmbedUnimplementedDocumentReaderServer()
 }
 
@@ -110,6 +128,9 @@ func (UnimplementedDocumentReaderServer) ParseDocumentStream(grpc.ClientStreamin
 }
 func (UnimplementedDocumentReaderServer) ParseDocumentBlocks(grpc.BidiStreamingServer[ParseDocumentChunk, ParseDocumentEvent]) error {
 	return status.Errorf(codes.Unimplemented, "method ParseDocumentBlocks not implemented")
+}
+func (UnimplementedDocumentReaderServer) RenderPage(grpc.ClientStreamingServer[ParseDocumentChunk, RenderPageResponse]) error {
+	return status.Errorf(codes.Unimplemented, "method RenderPage not implemented")
 }
 func (UnimplementedDocumentReaderServer) mustEmbedUnimplementedDocumentReaderServer() {}
 func (UnimplementedDocumentReaderServer) testEmbeddedByValue()                        {}
@@ -164,6 +185,13 @@ func _DocumentReader_ParseDocumentBlocks_Handler(srv interface{}, stream grpc.Se
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DocumentReader_ParseDocumentBlocksServer = grpc.BidiStreamingServer[ParseDocumentChunk, ParseDocumentEvent]
 
+func _DocumentReader_RenderPage_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(DocumentReaderServer).RenderPage(&grpc.GenericServerStream[ParseDocumentChunk, RenderPageResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type DocumentReader_RenderPageServer = grpc.ClientStreamingServer[ParseDocumentChunk, RenderPageResponse]
+
 // DocumentReader_ServiceDesc is the grpc.ServiceDesc for DocumentReader service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -186,6 +214,11 @@ var DocumentReader_ServiceDesc = grpc.ServiceDesc{
 			StreamName:    "ParseDocumentBlocks",
 			Handler:       _DocumentReader_ParseDocumentBlocks_Handler,
 			ServerStreams: true,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "RenderPage",
+			Handler:       _DocumentReader_RenderPage_Handler,
 			ClientStreams: true,
 		},
 	},

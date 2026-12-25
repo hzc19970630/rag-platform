@@ -928,6 +928,29 @@ components:
         vectorSheets:
           type: integer
       type: object
+    DocumentOCRReview:
+      properties:
+        activeVisionModel:
+          type: string
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        filename:
+          type: string
+        mimeType:
+          type: string
+        pages:
+          items:
+            $ref: '#/components/schemas/OCRReviewPage'
+          type: array
+        renderable:
+          type: boolean
+        totalPages:
+          type: integer
+        versionStatus:
+          type: string
+      type: object
     DocumentPage:
       properties:
         hasMore:
@@ -2044,6 +2067,44 @@ components:
         - base_url
         - kind
         - name
+      type: object
+    OCRPageRetryResult:
+      properties:
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        model:
+          type: string
+        ocrText:
+          type: string
+        page:
+          type: integer
+        pipelineId:
+          type: string
+        versionStatus:
+          type: string
+      type: object
+    OCRReviewPage:
+      properties:
+        chunks:
+          items:
+            $ref: '#/components/schemas/Chunk'
+          type: array
+        model:
+          type: string
+        ocrModel:
+          type: string
+        ocrText:
+          type: string
+        page:
+          type: integer
+        reason:
+          type: string
+        renderable:
+          type: boolean
+        source:
+          type: string
       type: object
     OpsMetrics:
       additionalProperties: true
@@ -4570,6 +4631,98 @@ paths:
         "500":
           $ref: '#/components/responses/InternalError'
       summary: POST /api/v1/documents/{id}/index-mode
+      tags:
+        - documents
+  /api/v1/documents/{id}/ocr-review:
+    get:
+      operationId: get_documents_id_ocr_review
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentOCRReview'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/documents/{id}/ocr-review
+      tags:
+        - documents
+  /api/v1/documents/{id}/pages/{page}/image:
+    get:
+      operationId: get_documents_id_pages_page_image
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: page
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+          description: Original file bytes with the stored MIME type
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/documents/{id}/pages/{page}/image
+      tags:
+        - documents
+  /api/v1/documents/{id}/pages/{page}/ocr-retry:
+    post:
+      operationId: post_documents_id_pages_page_ocr_retry
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: page
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OCRPageRetryResult'
+          description: Accepted
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/documents/{id}/pages/{page}/ocr-retry
       tags:
         - documents
   /api/v1/documents/{id}/preview:

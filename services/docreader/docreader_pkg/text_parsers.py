@@ -131,6 +131,14 @@ def parse_image(source, ocr_sink=None):
     return [], ""
 
 
+def render_image_page(source, target_page):
+    if target_page != 1:
+        raise ValueError("page_out_of_range")
+    pages = []
+    parse_image(source, ocr_sink=pages.append)
+    return 1, pages
+
+
 def _decode_html(content):
     if len(content) > MAX_HTML_BYTES:
         raise ValueError("document_too_complex")

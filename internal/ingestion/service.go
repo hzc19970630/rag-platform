@@ -50,6 +50,8 @@ type Service struct {
 	tables        ColumnarTableReader
 	tablePrefix   string
 	tableSQL      TableAskSQLOptions
+	pageRenderer  PageRenderer
+	ocr           OCRTranscriber
 }
 
 // ProjectionInvalidator hides derived content immediately after a document
@@ -91,6 +93,17 @@ func (s *Service) SetTablehousePrefix(prefix string) {
 // switches. A nil recorder simply disables those counters.
 func (s *Service) SetMetrics(recorder metrics.Recorder) {
 	s.metrics = recorder
+}
+
+// SetPageRenderer wires docreader single-page rendering for B7a visual review
+// and single-page OCR retries.
+func (s *Service) SetPageRenderer(renderer PageRenderer) {
+	s.pageRenderer = renderer
+}
+
+// SetOCR wires the vision OCR transcriber used by single-page retry actions.
+func (s *Service) SetOCR(transcriber OCRTranscriber) {
+	s.ocr = transcriber
 }
 
 // SetIndexingBudget feeds the table index estimate endpoint. Zero TPM leaves

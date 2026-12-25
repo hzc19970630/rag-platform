@@ -78,6 +78,33 @@ type OCRStreamingDocumentReader interface {
 	ParseBlocksStreamOCR(ctx context.Context, source SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(TableRowBatch) error, onOCR func(OCRPage) error) (ParseResult, error)
 }
 
+// PageRenderResult returns the rendered asset(s) and total page count for a
+// single-page render request (human preview or single-page OCR retry).
+type PageRenderResult struct {
+	TotalPages int
+	Pages      []OCRPage
+}
+
+// PageRenderError surfaces structured docreader failure codes (e.g.
+// page_out_of_range, page_not_renderable) to the ingestion domain.
+type PageRenderError struct {
+	Code    string
+	Message string
+}
+
+func (e PageRenderError) Error() string {
+	if e.Message != "" && e.Message != e.Code {
+		return e.Code + ": " + e.Message
+	}
+	return e.Code
+}
+
+// PageRenderer renders one 1-based page from a streamed source document.
+// purpose is "preview" (human inspection) or "ocr" (vision retry payload).
+type PageRenderer interface {
+	RenderPage(ctx context.Context, source SourceObject, content io.Reader, sizeBytes, chunkBytes int64, targetPage int, purpose string) (PageRenderResult, error)
+}
+
 // TableMaterializer writes full table rows to the columnar copy (tablehouse).
 // WriteBatch returns the sheet result once the batch closes a sheet.
 type TableMaterializer interface {

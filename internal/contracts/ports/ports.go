@@ -31,6 +31,9 @@ type (
 	OCRPage             = ingestion.OCRPage
 	OCRPageSkip         = ingestion.OCRPageSkip
 	OCRStreamingReader  = ingestion.OCRStreamingDocumentReader
+	PageRenderResult    = ingestion.PageRenderResult
+	PageRenderError     = ingestion.PageRenderError
+	PageRenderer        = ingestion.PageRenderer
 	EvidenceIndexWriter = ingestion.EvidenceIndexWriter
 	EmbeddingRecord     = ingestion.EmbeddingRecord
 	ChunkDocument       = ingestion.ChunkDocument

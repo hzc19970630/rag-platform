@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -70,6 +72,19 @@ type OCRTranscript struct {
 // outcome in the coverage manifest.
 type OCRTranscriber interface {
 	Transcribe(ctx context.Context, tenantID, contentHash string, page OCRPage) OCRTranscript
+}
+
+// OCRTranscribeOptions controls cache behavior for page-level transcription.
+type OCRTranscribeOptions struct {
+	BypassCache    bool
+	OverwriteCache bool
+}
+
+// OCRRetryTranscriber supports explicit single-page retry with cache overwrite
+// for the B7a OCR review workbench.
+type OCRRetryTranscriber interface {
+	ResolveVisionModel(ctx context.Context, tenantID string) string
+	RetryPage(ctx context.Context, tenantID, contentHash string, page OCRPage) (OCRTranscript, error)
 }
 
 // OCROutcome tracks one vision call's target metadata alongside its transcript.
@@ -189,19 +204,38 @@ func visionCacheKey(contentHash string, page OCRPage) (string, int) {
 	return contentHash, page.PageNumber
 }
 
+func (t *visionOCRTranscriber) ResolveVisionModel(ctx context.Context, tenantID string) string {
+	ctx = withOCRTenant(ctx, tenantID)
+	return t.modelForTenant(ctx, tenantID)
+}
+
 func (t *visionOCRTranscriber) Transcribe(ctx context.Context, tenantID, contentHash string, page OCRPage) OCRTranscript {
+	transcript, _ := t.transcribe(ctx, tenantID, contentHash, page, OCRTranscribeOptions{})
+	return transcript
+}
+
+func (t *visionOCRTranscriber) RetryPage(ctx context.Context, tenantID, contentHash string, page OCRPage) (OCRTranscript, error) {
+	return t.transcribe(ctx, tenantID, contentHash, page, OCRTranscribeOptions{
+		BypassCache:    true,
+		OverwriteCache: true,
+	})
+}
+
+func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, contentHash string, page OCRPage, opts OCRTranscribeOptions) (OCRTranscript, error) {
 	ctx = withOCRTenant(ctx, tenantID)
 	modelName := t.modelForTenant(ctx, tenantID)
 	if t.chatter == nil || modelName == "" {
-		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}
+		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: no active vision model is configured")
 	}
 	if !model.ChatterSupportsVisionFor(ctx, t.chatter, modelName) {
-		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}
+		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: configured model %s does not support vision", modelName)
 	}
 	instruction, query, version := t.visionSpec(page)
 	cacheHash, cachePage := visionCacheKey(contentHash, page)
-	if text, ok := t.cached(ctx, tenantID, cacheHash, cachePage, modelName, version); ok {
-		return OCRTranscript{Text: text, Model: modelName}
+	if !opts.BypassCache {
+		if text, ok := t.cached(ctx, tenantID, cacheHash, cachePage, modelName, version); ok {
+			return OCRTranscript{Text: text, Model: modelName}, nil
+		}
 	}
 	var (
 		response model.ChatResponse
@@ -209,35 +243,37 @@ func (t *visionOCRTranscriber) Transcribe(ctx context.Context, tenantID, content
 	)
 	for attempt := 0; attempt < ocrMaxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return OCRTranscript{SkipReason: OCRSkipTimeout}
+			return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
 		}
 		response, err = t.completePage(ctx, modelName, instruction, query, page)
 		if err == nil {
 			break
 		}
 		if errors.Is(err, model.ErrVisionUnsupported) {
-			return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}
+			return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: %s", err.Error())
 		}
 		// Never retry once the outer parse/document budget is cancelled or expired.
 		if ctx.Err() != nil {
-			return OCRTranscript{SkipReason: OCRSkipTimeout}
+			return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
 		}
 		if attempt+1 < ocrMaxAttempts {
 			slog.Warn("ocr_page_retrying", "tenant_id", tenantID, "page", page.PageNumber, "attempt", attempt+1, "error", err)
 			if !sleepWithContext(ctx, ocrRetryDelay) {
-				return OCRTranscript{SkipReason: OCRSkipTimeout}
+				return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
 			}
 		}
 	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return OCRTranscript{SkipReason: OCRSkipTimeout}
+			return OCRTranscript{SkipReason: OCRSkipTimeout}, err
 		}
-		return OCRTranscript{SkipReason: OCRSkipError}
+		return OCRTranscript{SkipReason: OCRSkipError}, err
 	}
 	text := sanitizeOCRText(response.Text)
-	t.store(ctx, tenantID, cacheHash, cachePage, modelName, version, text, response.PromptTokens, response.CompletionTokens)
-	return OCRTranscript{Text: text, Model: modelName}
+	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, modelName, version, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil && opts.OverwriteCache {
+		return OCRTranscript{}, fmt.Errorf("store retried ocr cache: %w", storeErr)
+	}
+	return OCRTranscript{Text: text, Model: modelName}, nil
 }
 
 func (t *visionOCRTranscriber) completePage(ctx context.Context, modelName, instruction, query string, page OCRPage) (model.ChatResponse, error) {
@@ -285,9 +321,9 @@ func (t *visionOCRTranscriber) cached(ctx context.Context, tenantID, contentHash
 	return entry.Text, true
 }
 
-func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion, text string, promptTokens, completionTokens int) {
+func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion, text string, promptTokens, completionTokens int, overwrite bool) error {
 	if t.db == nil || strings.TrimSpace(contentHash) == "" {
-		return
+		return nil
 	}
 	now := time.Now()
 	entry := models.OcrCache{
@@ -296,11 +332,24 @@ func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash 
 		PromptTokens: promptTokens, CompletionTokens: completionTokens,
 		CreatedAt: now, UpdatedAt: now,
 	}
-	if err := tenantdb.MustScoped(t.db.WithContext(ctx), tenantID).
-		Clauses(clause.OnConflict{DoNothing: true}).Create(&entry).Error; err != nil {
-		// Cache writes are best effort; a failure must not fail ingestion.
-		return
+	onConflict := clause.OnConflict{DoNothing: true}
+	if overwrite {
+		onConflict = clause.OnConflict{
+			Columns: []clause.Column{
+				{Name: "tenant_id"}, {Name: "content_hash"}, {Name: "page"},
+				{Name: "model"}, {Name: "prompt_version"},
+			},
+			DoUpdates: clause.Assignments(map[string]any{
+				"text":              text,
+				"prompt_tokens":     promptTokens,
+				"completion_tokens": completionTokens,
+				"updated_at":        now,
+			}),
+		}
 	}
+	return tenantdb.InTx(ctx, t.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Clauses(onConflict).Create(&entry).Error
+	})
 }
 
 // mergeOCRBlocks interleaves transcribed pages and embedded visual blocks into the

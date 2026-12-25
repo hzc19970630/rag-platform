@@ -348,6 +348,50 @@ ET"""
                 os.environ["OCR_MAX_PAGES"] = prev_env
             shared.OCR_MAX_PAGES = prev_max
 
+    def test_render_page_preview_and_ocr_retry(self):
+        # Multi-page scanned PDF: page 5 preview and ocr modes both bypass OCR_MAX_PAGES.
+        writer = PdfWriter()
+        for _ in range(5):
+            writer.add_blank_page(width=240, height=180)
+        pdf_buf = io.BytesIO()
+        writer.write(pdf_buf)
+        pdf_bytes = pdf_buf.getvalue()
+
+        prev_max = shared.OCR_MAX_PAGES
+        try:
+            shared.OCR_MAX_PAGES = 1
+            total, pages = docreader_main.render_page_content(
+                "scan.pdf", "application/pdf", pdf_bytes, 5, purpose="preview",
+            )
+            self.assertEqual(total, 5)
+            self.assertEqual(len(pages), 1)
+            self.assertEqual(pages[0]["mime_type"], "image/jpeg")
+            self.assertEqual(pages[0]["page_number"], 5)
+            self.assertEqual(pages[0]["reason"], "preview")
+
+            total_ocr, ocr_pages = docreader_main.render_page_content(
+                "scan.pdf", "application/pdf", pdf_bytes, 5, purpose="ocr",
+            )
+            self.assertEqual(total_ocr, 5)
+            self.assertEqual(ocr_pages[0]["reason"], "scanned_pdf")
+            self.assertEqual(ocr_pages[0]["vision_mode"], "ocr")
+            self.assertEqual(ocr_pages[0]["source_path"], "")
+
+            with self.assertRaises(ValueError) as ctx:
+                docreader_main.render_page_content("scan.pdf", "application/pdf", pdf_bytes, 6, purpose="preview")
+            self.assertEqual(str(ctx.exception), "page_out_of_range")
+
+            # Standalone image supports page 1 and rejects page 2.
+            total_img, img_pages = docreader_main.render_page_content(
+                "shot.png", "image/png", _image_bytes("PNG", (120, 90)), 1, purpose="preview",
+            )
+            self.assertEqual(total_img, 1)
+            self.assertEqual(img_pages[0]["reason"], "image_document")
+            with self.assertRaises(ValueError):
+                docreader_main.render_page_content("shot.png", "image/png", _image_bytes("PNG", (120, 90)), 2, purpose="preview")
+        finally:
+            shared.OCR_MAX_PAGES = prev_max
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

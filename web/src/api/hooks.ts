@@ -15,6 +15,7 @@ import type {
   DocumentPreview,
   DocumentStatus,
   DocumentIndexEstimate,
+  DocumentOCRReview,
   DocumentVersionPage,
   DocumentFilter,
   FolderList,
@@ -58,6 +59,7 @@ export const queryKeys = {
   documentStatus: (id: string) => ["documents", id, "status"] as const,
   documentVersions: (id: string) => ["documents", id, "versions"] as const,
   documentContent: (id: string) => ["documents", id, "content"] as const,
+  documentOCRReview: (id: string) => ["documents", id, "ocr-review"] as const,
   chunks: (id: string) => ["documents", id, "chunks"] as const,
   chunk: (id: string, revision?: number) => (revision && revision > 0
     ? ["chunks", id, "rev", revision] as const
@@ -240,6 +242,14 @@ export function useDocumentIndexEstimate(documentId: string | undefined, enabled
   return useQuery({
     queryKey: ["document-index-estimate", documentId ?? ""],
     queryFn: () => api<DocumentIndexEstimate>(`/documents/${documentId}/index-estimate`),
+    enabled: Boolean(documentId) && enabled,
+  });
+}
+
+export function useDocumentOCRReview(documentId: string | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.documentOCRReview(documentId ?? ""),
+    queryFn: () => api<DocumentOCRReview>(`/documents/${documentId}/ocr-review`),
     enabled: Boolean(documentId) && enabled,
   });
 }

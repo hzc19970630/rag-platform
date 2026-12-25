@@ -1,4 +1,4 @@
-import { ArrowLeftOutlined, CopyOutlined, EditOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
+import { ArrowLeftOutlined, CopyOutlined, EditOutlined, EyeOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
 import { Alert, App, Button, Card, Collapse, Drawer, Flex, Input, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { startTransition, useEffect, useState } from "react";
@@ -17,6 +17,7 @@ import {
 import type { ChunkView, DocumentVersionView } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { IndexCoverageCard } from "../features/documents/IndexCoverageCard";
+import { OcrReviewDrawer } from "../features/documents/OcrReviewDrawer";
 import { LoadingBlock, QueryFallback } from "../components/QueryFallback";
 import { DocumentStatusBadge } from "../components/DocumentStatusBadge";
 import { StatusBadge } from "../components/StatusBadge";
@@ -41,10 +42,14 @@ export function DocumentPage() {
   const contentReady = Boolean(status.data && status.data.document.id === documentId && status.data.contentReady);
   const [contentOpen, setContentOpen] = useState(false);
   const [visibleBlocks, setVisibleBlocks] = useState(40);
+  const [ocrReviewOpen, setOcrReviewOpen] = useState(false);
+  const [ocrReviewPage, setOcrReviewPage] = useState<number | undefined>(undefined);
 
   useEffect(() => {
     setContentOpen(false);
     setVisibleBlocks(40);
+    setOcrReviewOpen(false);
+    setOcrReviewPage(undefined);
   }, [documentId]);
   const content = useDocumentContent(documentId, contentReady && contentOpen);
   const chunks = useChunks(documentId, contentReady);
@@ -117,6 +122,7 @@ export function DocumentPage() {
         queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
         queryClient.invalidateQueries({ queryKey: ["chunks", editingChunk.chunkId] }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentStatus(documentId) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.documentOCRReview(documentId) }),
       ]);
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 409) {
@@ -153,6 +159,7 @@ export function DocumentPage() {
         queryClient.invalidateQueries({ queryKey: queryKeys.documentContent(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
         queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.documentOCRReview(documentId) }),
       ]);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("document.reparseFailed"));
@@ -172,6 +179,7 @@ export function DocumentPage() {
         queryClient.invalidateQueries({ queryKey: queryKeys.documentContent(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
         queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.documentOCRReview(documentId) }),
       ]);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("document.restoreFailed"));
@@ -215,6 +223,12 @@ export function DocumentPage() {
 
   const chunkItems = chunks.data?.pages.flatMap((page) => page.items) ?? [];
   const currentVersion = versions.data?.items.find((version) => version.current);
+  const supportsOcrReview = isVisualPagedDocument(data.document.filename, data.document.mimeType);
+
+  function openOcrReview(page?: number) {
+    setOcrReviewPage(page);
+    setOcrReviewOpen(true);
+  }
 
   return (
     <div className="page">
@@ -230,6 +244,11 @@ export function DocumentPage() {
           <Space wrap size={8}>
             <Button shape="round" icon={<ArrowLeftOutlined />} onClick={back}>{t("common.back")}</Button>
             {canWrite && <Button shape="round" icon={<ReloadOutlined />} loading={reparsing} onClick={() => void reparse()}>{t("document.reparse")}</Button>}
+            {supportsOcrReview && data.version.status !== "CANCELLED" && (
+              <Button shape="round" icon={<EyeOutlined />} onClick={() => openOcrReview()}>
+                {t("ocrReview.button")}
+              </Button>
+            )}
             {data.previewable && <Button shape="round" icon={<FileSearchOutlined />} onClick={() => void preview()}>{t("document.original")}</Button>}
           </Space>
         )}
@@ -301,7 +320,12 @@ export function DocumentPage() {
       )}
       {focused.error && <Alert type="warning" showIcon title={t("document.citationLoadFailed")} />}
 
-      <IndexCoverageCard documentId={documentId} knowledgeBaseId={data.document.knowledgeBaseId} canWrite={canWrite} />
+      <IndexCoverageCard
+        documentId={documentId}
+        knowledgeBaseId={data.document.knowledgeBaseId}
+        canWrite={canWrite}
+        onOpenPageReview={supportsOcrReview ? openOcrReview : undefined}
+      />
 
       <Card className="detail-card" title={t("document.versions")} extra={<Tag>{versions.data?.items.length ?? 0}</Tag>}>
         {versions.isLoading && <LoadingBlock />}
@@ -560,6 +584,32 @@ export function DocumentPage() {
           <Flex align="center" gap={8}><SyncOutlined spin /> <Typography.Text type="secondary">{t("document.processing")}</Typography.Text></Flex>
         </Card>
       )}
+      <OcrReviewDrawer
+        open={ocrReviewOpen}
+        onClose={() => setOcrReviewOpen(false)}
+        documentId={documentId}
+        initialPage={ocrReviewPage}
+        canWrite={canWrite}
+        onEditChunk={(chunk) => openEditModal(chunk)}
+        onShowRevisions={(chunk) => setHistoryChunk(chunk)}
+      />
     </div>
+  );
+}
+
+function isVisualPagedDocument(filename?: string, mimeType?: string): boolean {
+  const name = (filename ?? "").toLowerCase().trim();
+  const mime = (mimeType ?? "").toLowerCase().trim();
+  return (
+    name.endsWith(".pdf")
+    || name.endsWith(".pptx")
+    || name.endsWith(".png")
+    || name.endsWith(".jpg")
+    || name.endsWith(".jpeg")
+    || name.endsWith(".webp")
+    || name.endsWith(".bmp")
+    || mime === "application/pdf"
+    || mime === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    || mime.startsWith("image/")
   );
 }

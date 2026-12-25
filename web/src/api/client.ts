@@ -300,6 +300,14 @@ export function openDocumentPreview(documentId: string): Promise<void> {
   });
 }
 
+export function fetchDocumentPageImage(documentId: string, page: number, signal?: AbortSignal): Promise<Blob> {
+  return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS, signal }, async (timedInit) => {
+    const response = await request(`/documents/${documentId}/pages/${page}/image`, timedInit);
+    if (!response.ok) throw await toApiError(response);
+    return response.blob();
+  });
+}
+
 // downloadDocument saves the original file instead of opening a tab. The preview
 // endpoint already enforces document permissions, so this adds no new surface.
 export function downloadDocument(documentId: string, filename: string): Promise<void> {

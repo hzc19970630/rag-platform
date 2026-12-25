@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 148
+const businessRouteCount = 151
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -298,6 +298,8 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 		{"POST /api/v1/documents/{id}/restore", "DocumentEnvelope", contract.DocumentEnvelope{}},
 		{"GET /api/v1/documents/{id}/status", "DocumentStatus", contract.DocumentStatus{}},
 		{"GET /api/v1/documents/{id}/index-estimate", "DocumentIndexEstimate", contract.DocumentIndexEstimate{}},
+		{"GET /api/v1/documents/{id}/ocr-review", "DocumentOCRReview", contract.DocumentOCRReview{}},
+		{"POST /api/v1/documents/{id}/pages/{page}/ocr-retry", "OCRPageRetryResult", contract.OCRPageRetryResult{}},
 		{"GET /api/v1/knowledge-bases/{id}/tables", "TableAssetList", contract.TableAssetList{}},
 		{"POST /api/v1/knowledge-bases/{id}/tables/query", "TableQueryResult", contract.TableQueryResult{}},
 		{"POST /api/v1/knowledge-bases/{id}/tables/ask", "TableAskResult", contract.TableAskResult{}},
@@ -365,6 +367,7 @@ func TestOpenAPIDeclaresWriteStatuses(t *testing.T) {
 		"POST /api/v1/connectors/{id}/runs/{runId}/retry":                            "202",
 		"POST /api/v1/connectors/{id}/sync":                                          "202",
 		"POST /api/v1/documents/{id}/reparse":                                        "202",
+		"POST /api/v1/documents/{id}/pages/{page}/ocr-retry":                         "202",
 		"POST /api/v1/documents/{id}/index-mode":                                     "202",
 		"POST /api/v1/knowledge-bases":                                               "201",
 		"POST /api/v1/knowledge-bases/{id}/connectors":                               "201",

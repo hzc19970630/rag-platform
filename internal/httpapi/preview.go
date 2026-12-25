@@ -40,6 +40,18 @@ func writeSourcePreview(c *gin.Context, source ingestion.SourceDocument) {
 	}
 }
 
+func writeOCRPageImage(c *gin.Context, image ingestion.OCRPageImage) {
+	mimeType := strings.TrimSpace(image.MimeType)
+	if mimeType == "" {
+		mimeType = "image/jpeg"
+	}
+	c.Header("Content-Disposition", fmt.Sprintf("inline; filename=%q", sanitizeFilename(image.Filename)))
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("Content-Length", strconv.Itoa(len(image.Content)))
+	c.Data(http.StatusOK, mimeType, image.Content)
+}
+
 func sanitizeFilename(name string) string {
 	cleaned := strings.Map(func(r rune) rune {
 		switch {

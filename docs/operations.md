@@ -528,6 +528,10 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - 渲染与调用预算：统一复用 `OCR_MAX_PAGES`（默认留空/`0` 即不限页数，执行全文件 OCR；填正整数 N 则按每文档最多 N 页/张嵌图封顶并把超出页记为 `ocr_budget_exhausted`）、`OCR_RENDER_DPI`（默认 170，长边 1600px 封顶）、`OCR_PAGE_MAX_BYTES`（默认 1.5MB）、`OCR_PAGE_TIMEOUT_SECONDS`（默认 30s）与 `OCR_DOCUMENT_TIMEOUT_SECONDS`（默认留空/`0` 即不限整篇 OCR 总超时，仍受单页超时与 `DOCREADER_PARSE_TIMEOUT_SECONDS`/`DOCREADER_TASK_TIMEOUT_SECONDS` 保护；填正整数秒则限制整篇 OCR 阶段总时长）。
 - 成本与缓存：`ocr_cache` 对整页类识别以 `(tenant_id, doc_content_hash, page, model, prompt_version)` 为键；对内嵌多图（`docx`/`pptx`/`md`/`html`/`pdf:image`）以 `(tenant_id, "img:"+image_sha256, 0, model, prompt_version)` 为键，避免 `page=0` 或同页多图冲突并支持同租户跨文档命中缓存。
 - 覆盖展示：`document_versions.page_coverage` 保存有页码页面的逐页清单（`page/source=text|chart|ocr|media_skipped/reason/model`，混排页可并存 `text` 与 `ocr`）；无页码文档（docx/md/html）产出正文块与 `skipped_images` 计数，不写 `#0` 覆盖行。
+- 逐页复核与单页重跑工作台（B7a）：
+  - `docreader` 新增 `RenderPage` streaming RPC（`target_page` + `render_purpose=preview|ocr`），按单页实时渲染 PDF/图片/图版 PPT 画面；单页重跑不消耗 `OCR_MAX_PAGES` 文档配额，也无需持有 DB 长事务。
+  - 后端接口：`GET /api/v1/documents/{id}/ocr-review`（汇总逐页覆盖、`ocr_cache` 原文、已就绪可编辑子块及当前激活视觉模型；即使文档版本处于 `FAILED` 也可探明总页数并打开复核）、`GET /api/v1/documents/{id}/pages/{page}/image`（先结束请求事务再流式渲染返回 JPEG 画面）以及 `POST /api/v1/documents/{id}/pages/{page}/ocr-retry`（仅允许会话主体 + `write` 权限且非入库/非向量迁移中调用；绕过旧缓存调用活跃视觉模型，成功后仅覆写对应 `(tenant_id, content_hash, page, model, prompt_version)` 的 `ocr_cache` 并记 `ocr_page_retried` 审计，再发起不可变 `Reparse` 让未改动的其余页直接命中 `ocr_cache`）。
+  - 文档详情页与「索引覆盖」卡片新增「OCR 逐页复核」抽屉工作台与逐页跳转按钮：左侧可按全部/OCR/跳过筛选页面，右侧上/双栏对照原始画面、视觉识别文本与本页切片，并直接联动 B24 单块修订与修订历史。
 - 升级注意：`PARSER_VERSION` 默认升级为 `docreader-b7b-v1`（沿用 `0047` `supports_vision`、`page_coverage`、`ocr_cache` 结构，无新增迁移）；旧文档保持原解析结果，需要新版解析可通过重新上传或重建触发。
 
 **B7a-2 Office 媒体**：

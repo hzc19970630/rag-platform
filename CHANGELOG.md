@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- OCR 逐页复核与单页重跑工作台（B7a）：
+  - Docreader 协议与服务：`contracts/proto/docreader/v1/docreader.proto` 新增 `RenderPage` RPC（`target_page`、`render_purpose=preview|ocr`、`RenderPageResponse`），[pdf_parser.py](services/docreader/docreader_pkg/pdf_parser.py)、[text_parsers.py](services/docreader/docreader_pkg/text_parsers.py) 与 [office_parsers.py](services/docreader/docreader_pkg/office_parsers.py) 实现单页按需图像渲染与 OCR 负载提取（单页重跑绕过 `OCR_MAX_PAGES` 预算）；Go 适配器 [client.go](internal/platform/docreader/client.go) 新增 `RenderPage` 与 `PageRenderError`。
+  - 后端复核与精准缓存重跑：[ocr.go](internal/ingestion/ocr.go) 新增 `RetryPage` / `OCRRetryTranscriber`（仅单页重跑并按 `ocr_cache_key_unique` 覆写 `ocr_cache`，失败不污染缓存），[ocr_review.go](internal/ingestion/ocr_review.go) 与 [documents.go](internal/httpapi/documents.go) 新增 `GET /api/v1/documents/{id}/ocr-review`（兼容 `FAILED` 文档探查总页数）、`GET /api/v1/documents/{id}/pages/{page}/image`（释放在途事务后流式输出 JPEG）与 `POST /api/v1/documents/{id}/pages/{page}/ocr-retry`（写 `ocr_page_retried` 审计并触发不可变 `Reparse` 复用其余页缓存）；OpenAPI 契约与 `web`/`sdk/typescript` 生成类型同步。
+  - 前端逐页对比抽屉：[OcrReviewDrawer.tsx](web/src/features/documents/OcrReviewDrawer.tsx)、[IndexCoverageCard.tsx](web/src/features/documents/IndexCoverageCard.tsx) 与 [DocumentPage.tsx](web/src/pages/DocumentPage.tsx) 提供页面筛选、原文档画面（支持自适应/原图比例缩放）、OCR 文本预览、单页重跑触发，以及直接调用 B24 编辑/查看该页切片修订，并补充枚举/组件 Vitest 与 Go 单测。
 - 组织级文档视觉识别模型热配置（UI + DB，无需重启）：
   - 迁移 `0049_tenant_vision_model`：为 `tenants` 表新增 `ocr_vision_model` 列（空串继承部署 `.env` `OCR_VISION_MODEL`，`__disabled__` 显式关闭，命名模型指向组织或部署目录中已启用且开启 `supports_vision` 的 chat 模型）。
   - 领域与 Worker 动态解析：`internal/modelregistry` 新增 `GetVisionModelSetting` / `ResolveVisionModel` / `SetVisionModelSetting`（写入 `update_vision_model` 审计，`ListCatalog` 对齐供应商启用状态）；`internal/ingestion/ocr.go` 与 `worker_parse.go` 支持按 `tenantID` 动态解析生效模型，保存后立即对新上传和重索引任务生效，无需重启进程。

@@ -474,3 +474,19 @@ export type PresetSummary = DeepRequired<Schemas["Preset"]>;
 export type PresetDetail = Omit<DeepRequired<Schemas["PresetDetail"]>, "manifest"> & {
   manifest: Record<string, unknown>;
 };
+
+export type OCRReviewPage = WithOptional<
+  Omit<DeepRequired<Schemas["OCRReviewPage"]>, "chunks">,
+  "reason" | "model" | "ocrModel"
+> & {
+  chunks: ChunkView[];
+};
+
+export type DocumentOCRReview = WithOptional<
+  Omit<DeepRequired<Schemas["DocumentOCRReview"]>, "pages">,
+  "activeVisionModel"
+> & {
+  pages: OCRReviewPage[];
+};
+
+export type OCRPageRetryResult = DeepRequired<Schemas["OCRPageRetryResult"]>;

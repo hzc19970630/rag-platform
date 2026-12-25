@@ -485,6 +485,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/documents/{id}/ocr-review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/documents/{id}/ocr-review */
+        get: operations["get_documents_id_ocr_review"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/documents/{id}/pages/{page}/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/documents/{id}/pages/{page}/image */
+        get: operations["get_documents_id_pages_page_image"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/documents/{id}/pages/{page}/ocr-retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/documents/{id}/pages/{page}/ocr-retry */
+        post: operations["post_documents_id_pages_page_ocr_retry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/documents/{id}/preview": {
         parameters: {
             query?: never;
@@ -2514,6 +2565,17 @@ export interface components {
             vectorRows?: number;
             vectorSheets?: number;
         };
+        DocumentOCRReview: {
+            activeVisionModel?: string;
+            documentId?: string;
+            documentVersionId?: string;
+            filename?: string;
+            mimeType?: string;
+            pages?: components["schemas"]["OCRReviewPage"][];
+            renderable?: boolean;
+            totalPages?: number;
+            versionStatus?: string;
+        };
         DocumentPage: {
             hasMore?: boolean;
             items?: components["schemas"]["DocumentSummary"][];
@@ -3077,6 +3139,25 @@ export interface components {
             kind: string;
             models?: components["schemas"]["ModelCatalogEntryRequest"][];
             name: string;
+        };
+        OCRPageRetryResult: {
+            documentId?: string;
+            documentVersionId?: string;
+            model?: string;
+            ocrText?: string;
+            page?: number;
+            pipelineId?: string;
+            versionStatus?: string;
+        };
+        OCRReviewPage: {
+            chunks?: components["schemas"]["Chunk"][];
+            model?: string;
+            ocrModel?: string;
+            ocrText?: string;
+            page?: number;
+            reason?: string;
+            renderable?: boolean;
+            source?: string;
         };
         OpsMetrics: {
             [key: string]: unknown;
@@ -4823,6 +4904,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StartResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_documents_id_ocr_review: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocumentOCRReview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_documents_id_pages_page_image: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                page: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Original file bytes with the stored MIME type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_documents_id_pages_page_ocr_retry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                page: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OCRPageRetryResult"];
                 };
             };
             400: components["responses"]["BadRequest"];

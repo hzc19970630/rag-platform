@@ -144,7 +144,7 @@ OCR_JPEG_QUALITIES = (80, 65, 50)
 
 def _ocr_budget_remaining(budget):
     """Return True when another OCR page/image may be emitted under OCR_MAX_PAGES."""
-    return OCR_MAX_PAGES <= 0 or budget["rendered"] < OCR_MAX_PAGES
+    return bool(budget.get("unlimited")) or OCR_MAX_PAGES <= 0 or budget["rendered"] < OCR_MAX_PAGES
 # B7a-2 chart textization bounds: one line per series, bounded points.
 CHART_MAX_SERIES = _env_int("CHART_MAX_SERIES", 4)
 CHART_MAX_POINTS = _env_int("CHART_MAX_POINTS", 12)
@@ -404,8 +404,11 @@ def _prepare_vision_image(payload, max_bytes=OCR_PAGE_MAX_BYTES):
     raise ValueError("page_too_large")
 
 
-def _new_ocr_budget():
-    return {"rendered": 0, "seen": set(), "seen_hashes": set(), "skipped": [], "skipped_images": 0}
+def _new_ocr_budget(unlimited=False):
+    return {
+        "rendered": 0, "seen": set(), "seen_hashes": set(),
+        "skipped": [], "skipped_images": 0, "unlimited": unlimited,
+    }
 
 
 def _emit_media_ocr(

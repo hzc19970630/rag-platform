@@ -211,6 +211,42 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 		}
 		c.JSON(http.StatusOK, views.DocumentIndexEstimate(estimate))
 	})
+	documents.GET("/ocr-review", func(c *gin.Context) {
+		review, err := deps.Ingestion.GetOCRReview(c.Request.Context(), accessContext(c).Principal, c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.DocumentOCRReview(review))
+	})
+	documents.GET("/pages/:page/image", func(c *gin.Context) {
+		pageNumber, ok := parsePositivePageParam(c)
+		if !ok {
+			return
+		}
+		image, err := deps.Ingestion.RenderDocumentPage(c.Request.Context(), accessContext(c).Principal, c.Param("id"), pageNumber)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		if err := tenantdb.CommitRequestTx(c.Request.Context()); err != nil {
+			writeError(c, err)
+			return
+		}
+		writeOCRPageImage(c, image)
+	})
+	documents.POST("/pages/:page/ocr-retry", func(c *gin.Context) {
+		pageNumber, ok := parsePositivePageParam(c)
+		if !ok {
+			return
+		}
+		result, err := deps.Ingestion.RetryDocumentPageOCR(c.Request.Context(), accessContext(c).Principal, c.Param("id"), pageNumber)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, views.OCRPageRetryResult(result))
+	})
 	documents.POST("/index-mode", func(c *gin.Context) {
 		var input httpapi.DocumentIndexModeRequest
 		if err := c.ShouldBindJSON(&input); err != nil {
@@ -327,4 +363,13 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 		}
 		c.Status(http.StatusNoContent)
 	})
+}
+
+func parsePositivePageParam(c *gin.Context) (int, bool) {
+	pageNumber, err := strconv.Atoi(strings.TrimSpace(c.Param("page")))
+	if err != nil || pageNumber <= 0 {
+		writeError(c, apperror.Invalidf("page must be a positive integer"))
+		return 0, false
+	}
+	return pageNumber, true
 }

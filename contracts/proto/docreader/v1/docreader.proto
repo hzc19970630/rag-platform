@@ -12,6 +12,8 @@ service DocumentReader {
   // Block-streaming variant: the response is split into block batches plus one
   // final summary, so large tables do not hit a single gRPC message cap.
   rpc ParseDocumentBlocks(stream ParseDocumentChunk) returns (stream ParseDocumentEvent);
+  // Single-page rendering: renders page N for human review or single-page OCR retry.
+  rpc RenderPage(stream ParseDocumentChunk) returns (RenderPageResponse);
 }
 
 message ParseDocumentRequest {
@@ -31,6 +33,18 @@ message ParseDocumentChunk {
   // want_ocr asks the reader to render pages without a text layer. The caller
   // must consume ParseDocumentEvent.ocr_pages or the rendering is wasted.
   bool want_ocr = 6;
+  // Single-page rendering fields for RenderPage: 1-based page number and
+  // purpose ("preview" for human inspection or "ocr" matching parse_content).
+  int32 target_page = 7;
+  string render_purpose = 8;
+}
+
+message RenderPageResponse {
+  string error_code = 1;
+  string error_message = 2;
+  int32 total_pages = 3;
+  OcrPage page = 4;
+  repeated OcrPage pages = 5;
 }
 
 message ParseDocumentResponse {

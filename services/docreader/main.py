@@ -44,8 +44,8 @@ from docreader_pkg.shared import (  # noqa: E402
     docreader_pb2,
     docreader_pb2_grpc,
 )
-from docreader_pkg.office_parsers import parse_docx, parse_pptx  # noqa: E402
-from docreader_pkg.pdf_parser import parse_pdf  # noqa: E402
+from docreader_pkg.office_parsers import parse_docx, parse_pptx, render_pptx_page  # noqa: E402
+from docreader_pkg.pdf_parser import parse_pdf, render_pdf_page  # noqa: E402
 from docreader_pkg.table_parsers import (  # noqa: E402
     SheetRowSink,
     _ocr_page_message,
@@ -59,6 +59,7 @@ from docreader_pkg.text_parsers import (  # noqa: E402
     parse_image,
     parse_markdown,
     parse_text,
+    render_image_page,
 )
 
 def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
@@ -87,6 +88,20 @@ def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
     raise ValueError("unsupported_mime_type")
 
 
+def render_page_content(filename, mime_type, source, target_page, purpose="preview"):
+    lowered = filename.lower()
+    mime_type = (mime_type or "").lower()
+    if lowered.endswith(".xls") or lowered.endswith(".ppt"):
+        raise ValueError("unsupported_legacy_office")
+    if lowered.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")) or mime_type in SUPPORTED_UPLOAD_IMAGE_MIMES or mime_type == "image/x-ms-bmp":
+        return render_image_page(source, target_page)
+    if lowered.endswith(".pdf") or mime_type == "application/pdf":
+        return render_pdf_page(source, target_page, purpose=purpose)
+    if lowered.endswith(".pptx") or mime_type == SLIDE_MIME:
+        return render_pptx_page(source, filename, target_page, purpose=purpose)
+    raise ValueError("page_not_renderable")
+
+
 def _log_parse(filename, started, blocks, stats, error_code=""):
     print(
         '{"level":"%s","msg":"parse_complete","filename":%s,"blocks":%d,"truncated":%s,'
@@ -109,6 +124,8 @@ class _SpoolUpload:
         self.reserved = 0
         self.acquired = False
         self.want_ocr = False
+        self.target_page = 0
+        self.render_purpose = "preview"
 
     def response(self, code, message, version_id="", mime_type=""):
         return docreader_pb2.ParseDocumentResponse(
@@ -153,6 +170,8 @@ def _receive_spool_upload(request_iterator):
                     )
                 state.meta = (frame.document_version_id, frame.filename, frame.mime_type)
                 state.want_ocr = bool(frame.want_ocr)
+                state.target_page = int(getattr(frame, "target_page", 0) or 0)
+                state.render_purpose = (getattr(frame, "render_purpose", "") or "preview").strip().lower()
             if not frame.content:
                 continue
             if not SPOOL_READY:
@@ -330,6 +349,39 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                     batches.get(timeout=0.2)
                 except queue.Empty:
                     continue
+            state.close()
+
+    def RenderPage(self, request_iterator, context):
+        state, error_response = _receive_spool_upload(request_iterator)
+        if error_response is not None:
+            return docreader_pb2.RenderPageResponse(
+                error_code=error_response.error_code, error_message=error_response.error_message,
+            )
+        try:
+            meta = state.meta
+            purpose = state.render_purpose or "preview"
+            if state.target_page < 1 or purpose not in ("preview", "ocr"):
+                return docreader_pb2.RenderPageResponse(
+                    error_code="request_invalid",
+                    error_message="target_page >= 1 and valid render_purpose are required",
+                )
+            _stats_reset()
+            try:
+                total_pages, pages = render_page_content(
+                    meta[1], meta[2], state.spool_path, state.target_page, purpose=purpose,
+                )
+            except ValueError as error:
+                code = str(error)
+                return docreader_pb2.RenderPageResponse(error_code=code, error_message=code)
+            except Exception as error:  # noqa: BLE001
+                return docreader_pb2.RenderPageResponse(error_code="parser_error", error_message=str(error)[:500])
+            messages = [_ocr_page_message(item) for item in pages]
+            return docreader_pb2.RenderPageResponse(
+                total_pages=total_pages,
+                page=messages[0] if messages else None,
+                pages=messages,
+            )
+        finally:
             state.close()
 
 

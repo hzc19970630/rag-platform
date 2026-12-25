@@ -338,22 +338,7 @@ func validateEditableChunkTarget(ctx context.Context, db *gorm.DB, tenantID stri
 	if chunk.Status != StatusEvidenceReady {
 		return apperror.ErrNotReady
 	}
-	if _, active, err := findActivePipeline(db.WithContext(ctx), tenantID, document.ID, version.ID); err != nil {
-		return err
-	} else if active {
-		return fmt.Errorf("%w: document is currently processing", apperror.ErrConflict)
-	}
-	var migrating int64
-	if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).Table("embedding_migrations").
-		Where("knowledge_base_id = ? AND status IN ?", document.KnowledgeBaseID,
-			[]string{"pending", "building_index", "reembedding", "verifying", "ready"}).
-		Count(&migrating).Error; err != nil {
-		return fmt.Errorf("check embedding migration: %w", err)
-	}
-	if migrating > 0 {
-		return fmt.Errorf("%w: embedding migration is active for this knowledge base", apperror.ErrConflict)
-	}
-	return nil
+	return ensureDocumentIdleForMutation(ctx, db, tenantID, document.ID, document.KnowledgeBaseID, version.ID)
 }
 
 func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Principal, target chunkTarget, spec chunkMutationSpec) (ChunkView, error) {

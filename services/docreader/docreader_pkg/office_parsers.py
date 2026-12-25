@@ -599,3 +599,42 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
     remaining_images = images if ocr_sink is None else ocr_budget["skipped_images"]
     _stats_add_skipped(images=remaining_images, charts=charts, notes=notes)
     return blocks, deck_title
+
+
+def render_pptx_page(source, filename, target_page, purpose="preview"):
+    """Render one 1-based PPTX slide's raster image(s) for review or OCR retry."""
+    stem = os.path.splitext(os.path.basename(filename))[0] or "presentation"
+    with _OoxmlArchive(source) as archive:
+        presentation = archive.read_xml("ppt/presentation.xml")
+        slide_size = _pptx_slide_size(presentation)
+        relationships = _relationships(archive, "ppt/presentation.xml", "ppt")
+        parts = []
+        for node in presentation.findall(f"{{{NS_PML}}}sldIdLst/{{{NS_PML}}}sldId"):
+            target = relationships.get(node.attrib.get(f"{{{NS_OFFICE_REL}}}id", ""))
+            if not target:
+                raise ValueError("unsupported_corrupt_document")
+            parts.append(target[1])
+        visible_parts = parts[:MAX_PPTX_SLIDES]
+        total_pages = len(visible_parts)
+        if target_page < 1 or target_page > total_pages:
+            raise ValueError("page_out_of_range")
+        part = visible_parts[target_page - 1]
+        title, items = _slide_record(archive, part)
+        heading_root = title or stem
+        for candidate_part in visible_parts:
+            candidate_title, _ = _slide_record(archive, candidate_part)
+            if candidate_title:
+                heading_root = candidate_title
+                break
+        heading_path = heading_root if not title or title == heading_root else f"{heading_root} / {title}"
+        collected = []
+        budget = _new_ocr_budget(unlimited=True)
+        _pptx_ocr_pages(
+            archive, part, target_page, slide_size, collected.append, budget,
+            has_text=bool(items), heading_path=heading_path,
+        )
+        if not collected and budget["skipped"]:
+            raise ValueError(budget["skipped"][0]["reason"])
+        if purpose == "preview" and not collected:
+            raise ValueError("page_not_renderable")
+        return total_pages, collected
