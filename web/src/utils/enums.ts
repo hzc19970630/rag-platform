@@ -268,11 +268,28 @@ const DOCUMENT_FAILURE_KEYS: Record<string, string> = {
   file_too_large: "document.failures.tooLarge",
   unsupported_mime_type: "document.failures.unsupportedMime",
   empty_document: "document.failures.empty",
+  ocr_unavailable: "document.failures.ocrUnavailable",
   parser_error: "document.failures.parser",
 };
 
 export function documentFailureText(t: TFunction, code?: string): string {
   return t((code && DOCUMENT_FAILURE_KEYS[code]) || "document.failures.generic");
+}
+
+const OCR_SKIP_REASON_KEYS: Record<string, string> = {
+  ocr_timeout: "indexCoverage.ocrSkip_ocr_timeout",
+  ocr_error: "indexCoverage.ocrSkip_ocr_error",
+  ocr_budget_exhausted: "indexCoverage.ocrSkip_ocr_budget_exhausted",
+  vision_unavailable: "indexCoverage.ocrSkip_vision_unavailable",
+  page_too_large: "indexCoverage.ocrSkip_page_too_large",
+  render_failed: "indexCoverage.ocrSkip_render_failed",
+  ocr_not_requested: "indexCoverage.ocrSkip_ocr_not_requested",
+};
+
+export function ocrSkipReasonLabel(t: TFunction, reason?: string): string {
+  if (!reason) return "-";
+  const key = OCR_SKIP_REASON_KEYS[reason];
+  return key ? t(key) : reason;
 }
 
 const ANSWER_FAILURE_KEYS: Record<string, string> = {

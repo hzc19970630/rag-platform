@@ -152,6 +152,7 @@ export function DocumentPage() {
         queryClient.invalidateQueries({ queryKey: queryKeys.documentVersions(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentContent(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
+        queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
       ]);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("document.reparseFailed"));
@@ -170,6 +171,7 @@ export function DocumentPage() {
         queryClient.invalidateQueries({ queryKey: queryKeys.documentVersions(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentContent(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
+        queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
       ]);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("document.restoreFailed"));
@@ -246,6 +248,11 @@ export function DocumentPage() {
             type={data.version.status === "FAILED" ? "error" : "info"}
             showIcon
             title={data.version.status === "FAILED" ? documentFailureText(t, data.version.errorCode) : t("document.processing")}
+            action={canWrite && data.version.status === "FAILED" ? (
+              <Button size="small" loading={reparsing} onClick={() => void reparse()}>
+                {t("document.reparse")}
+              </Button>
+            ) : undefined}
           />
         )}
         <Collapse

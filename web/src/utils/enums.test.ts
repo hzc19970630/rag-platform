@@ -136,19 +136,27 @@ describe("enum label helpers", () => {
   });
 
   it("maps document and answer failure codes to localized copy", async () => {
-    const { answerFailureText, documentFailureText } = await import("./enums");
+    const { answerFailureText, documentFailureText, ocrSkipReasonLabel } = await import("./enums");
     const codes = [
       "insufficient_evidence", "citation_rejected", "ungrounded_answer", "model_error",
       "timeout", "client_disconnected", "cancelled", "worker_lost", "worker_error",
       "queue_unavailable", "job_invalid", "forbidden",
+    ];
+    const ocrReasons = [
+      "ocr_timeout", "ocr_error", "ocr_budget_exhausted", "vision_unavailable",
+      "page_too_large", "render_failed", "ocr_not_requested",
     ];
     for (const language of languages) {
       const t = i18n.getFixedT(language) as TFunction;
       for (const code of codes) {
         expect(answerFailureText(t, code), `${language} ${code}`).not.toBe(code);
       }
+      for (const reason of ocrReasons) {
+        expect(ocrSkipReasonLabel(t, reason), `${language} ${reason}`).not.toBe(reason);
+      }
       expect(answerFailureText(t, "unknown_code")).toBe(t("chat.failures.generic"));
       expect(documentFailureText(t, "unsupported_scanned_pdf")).toBe(t("document.failures.scannedPdf"));
+      expect(documentFailureText(t, "ocr_unavailable")).toBe(t("document.failures.ocrUnavailable"));
       expect(documentFailureText(t, "file_too_large")).toBe(t("document.failures.tooLarge"));
       expect(documentFailureText(t, "unknown_code")).toBe(t("document.failures.generic"));
     }

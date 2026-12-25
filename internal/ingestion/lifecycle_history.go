@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -106,12 +107,12 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	if variant != "" {
 		versionSeed = append(versionSeed, variant)
 	}
-	versionID := stableID("ver", versionSeed...)
-	idempotencyKey := "reparse:" + document.ID + ":" + versionID + ":" + StageParse
-	if existing, found, err := findPipelineByIdempotencyKey(s.db.WithContext(ctx), principal.TenantID, idempotencyKey); err != nil {
+	versionID, idempotencyKey, active, err := resolveReparseTarget(s.db.WithContext(ctx), principal.TenantID, document.ID, versionSeed)
+	if err != nil {
 		return UploadResult{}, err
-	} else if found {
-		return s.loadResult(ctx, principal.TenantID, existing.DocumentID, existing.DocumentVersionID, existing.ID)
+	}
+	if active != nil {
+		return s.loadResult(ctx, principal.TenantID, active.DocumentID, active.DocumentVersionID, active.ID)
 	}
 	if err := s.checkQuota(ctx, s.db, principal.TenantID, int64(len(content))); err != nil {
 		return UploadResult{}, err
@@ -368,6 +369,42 @@ func findPipelineByIdempotencyKey(db *gorm.DB, tenantID, key string) (models.Pip
 		return models.PipelineRun{}, false, fmt.Errorf("load reparse pipeline: %w", err)
 	}
 	return pipeline, true, nil
+}
+
+// resolveReparseTarget picks the deterministic version/key pair for Reparse:
+// active runs are coalesced for double-click/network retries, while completed,
+// failed, or cancelled runs advance to a fresh immutable round so users can
+// reprocess documents after model, timeout, or parser changes.
+func resolveReparseTarget(db *gorm.DB, tenantID, documentID string, baseSeed []string) (string, string, *models.PipelineRun, error) {
+	for round := 0; ; round++ {
+		seed := make([]string, len(baseSeed), len(baseSeed)+1)
+		copy(seed, baseSeed)
+		if round > 0 {
+			seed = append(seed, fmt.Sprintf("reparse:%d", round))
+		}
+		versionID := stableID("ver", seed...)
+		idempotencyKey := "reparse:" + documentID + ":" + versionID + ":" + StageParse
+		existing, found, err := findPipelineByIdempotencyKey(db, tenantID, idempotencyKey)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if found {
+			if !slices.Contains(terminalPipelineStatuses, existing.Status) {
+				return "", "", &existing, nil
+			}
+			continue
+		}
+		var verCount int64
+		if err := db.Model(&models.DocumentVersion{}).
+			Where("tenant_id = ? AND id = ?", tenantID, versionID).
+			Count(&verCount).Error; err != nil {
+			return "", "", nil, fmt.Errorf("check reparse target version: %w", err)
+		}
+		if verCount > 0 {
+			continue
+		}
+		return versionID, idempotencyKey, nil, nil
+	}
 }
 
 // ActivateVersion rolls the document back to an already processed version. A

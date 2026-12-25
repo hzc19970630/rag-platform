@@ -1,8 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App } from "antd";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../../api/client";
 import { IndexCoverageCard } from "./IndexCoverageCard";
 
 const estimate = vi.fn();
@@ -68,7 +69,10 @@ function estimateFixture(overrides: Record<string, unknown> = {}) {
 }
 
 describe("IndexCoverageCard", () => {
-  beforeEach(() => estimate.mockReset());
+  beforeEach(() => {
+    estimate.mockReset();
+    vi.mocked(api).mockReset();
+  });
 
   it("shows parse and vector coverage separately for a full document", () => {
     estimate.mockReturnValue(estimateFixture());
@@ -117,5 +121,41 @@ describe("IndexCoverageCard", () => {
     expect(screen.getByText(/存在未完整索引的内容/)).toBeInTheDocument();
     expect(screen.getByText(/197600\/975065 行/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "深度索引全部" })).toBeDisabled();
+  });
+
+  it("alerts on skipped OCR pages with localized reasons and triggers reparse", async () => {
+    vi.mocked(api).mockResolvedValue({ ok: true });
+    estimate.mockReturnValue(estimateFixture({
+      tableCount: 0,
+      totalRows: 0,
+      parsedRows: 0,
+      keywordRows: 0,
+      vectorRows: 0,
+      totalSheets: 0,
+      parsedSheets: 0,
+      vectorSheets: 0,
+      materializeReadySheets: 0,
+      materializeRows: 0,
+      materializeBytes: 0,
+      sheets: [],
+      ocrPages: 1,
+      skippedPages: 2,
+      pageCoverage: [
+        { page: 1, source: "ocr", model: "qwen4-max" },
+        { page: 2, source: "media_skipped", reason: "ocr_timeout" },
+        { page: 3, source: "media_skipped", reason: "ocr_budget_exhausted" },
+      ],
+    }));
+    render(<IndexCoverageCard documentId="doc-a" knowledgeBaseId="kb-a" canWrite />, { wrapper });
+
+    expect(screen.getAllByText("有 2 页未完成视觉 OCR 识别")).toHaveLength(1);
+    expect(screen.getByText(/#2 \(单页识别超时\)/)).toBeInTheDocument();
+    expect(screen.getByText(/#3 \(超出页数或时长预算\)/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "深度索引全部" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "重新识别" }));
+    await waitFor(() => {
+      expect(vi.mocked(api)).toHaveBeenCalledWith("/documents/doc-a/reparse", { method: "POST" });
+    });
   });
 });

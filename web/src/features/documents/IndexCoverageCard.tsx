@@ -5,7 +5,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { api, jsonInit } from "../../api/client";
 import { queryKeys, useDocumentIndexEstimate, useDocumentStatus } from "../../api/hooks";
 import { TableQaDrawer } from "./TableQaDrawer";
-import { tableMaterializeLabel, tableMaterializeTone, tableParseStatusLabel, tableStorageLabel } from "../../utils/enums";
+import { tableMaterializeLabel, tableMaterializeTone, tableParseStatusLabel, tableStorageLabel, ocrSkipReasonLabel } from "../../utils/enums";
 
 const LABELS: Record<string, string> = {
   standard: "indexCoverage.modeStandard",
@@ -56,7 +56,8 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
   const estimate = useDocumentIndexEstimate(documentId, ready);
   const data = estimate.data;
   const pageCoverage = (data?.pageCoverage ?? []) as PageRow[];
-  if (!data || (data.tableCount === 0 && pageCoverage.length === 0)) return null;
+  const skippedMedia = (data?.skippedImages ?? 0) + (data?.skippedCharts ?? 0) + (data?.skippedNotes ?? 0);
+  if (!data || (data.tableCount === 0 && pageCoverage.length === 0 && skippedMedia === 0)) return null;
 
   const fullStorage = !data.storageMode || data.storageMode === "full";
   const coverageKnown = data.coverageKnown !== false;
@@ -69,7 +70,11 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
   const needsRebuild = failedSheets > 0 || missingSheets > 0 || versionFailed;
   const hasCoverageGap = Boolean(data.parseTruncated) || failedSheets > 0 || missingSheets > 0 || partialSheets > 0;
   const failedSheetDetails = data.sheets.filter((sheet) => sheet.materializeStatus === "failed");
-  const skippedMedia = (data.skippedImages ?? 0) + (data.skippedCharts ?? 0) + (data.skippedNotes ?? 0);
+  const ocrSkippedRows = pageCoverage.filter((row) => row.source === "media_skipped");
+  const ocrSkippedSummary = [
+    ...ocrSkippedRows.slice(0, 5).map((row) => `#${row.page} (${ocrSkipReasonLabel(t, row.reason)})`),
+    ...(ocrSkippedRows.length > 5 ? [`+${ocrSkippedRows.length - 5}`] : []),
+  ].join(", ");
 
   function invalidateCoverage() {
     return Promise.all([
@@ -77,6 +82,19 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
       queryClient.invalidateQueries({ queryKey: queryKeys.documentVersions(documentId) }),
       queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
     ]);
+  }
+
+  async function retryOcr() {
+    setBusy("reparse");
+    try {
+      await api(`/documents/${documentId}/reparse`, { method: "POST" });
+      message.success(t("document.reparseStarted"));
+      await invalidateCoverage();
+    } catch (cause) {
+      message.error(cause instanceof Error ? cause.message : t("document.reparseFailed"));
+    } finally {
+      setBusy("");
+    }
   }
 
   async function apply(mode: string) {
@@ -199,7 +217,9 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
     {
       title: t("indexCoverage.pageDetail"),
       key: "detail",
-      render: (_: unknown, row: PageRow) => row.reason || row.model || "-",
+      render: (_: unknown, row: PageRow) => (
+        row.source === "media_skipped" ? ocrSkipReasonLabel(t, row.reason) : (row.model || row.reason || "-")
+      ),
     },
   ];
 
@@ -302,6 +322,20 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
           message={t("indexCoverage.columnarQueryHint")}
         />
       )}
+      {ocrSkippedRows.length > 0 && (
+        <Alert
+          style={{ marginTop: 12 }}
+          type="warning"
+          showIcon
+          message={t("indexCoverage.ocrSkippedTitle", { count: ocrSkippedRows.length })}
+          description={t("indexCoverage.ocrSkippedBody", { details: ocrSkippedSummary })}
+          action={canWrite ? (
+            <Button size="small" loading={busy === "reparse"} onClick={() => void retryOcr()}>
+              {t("indexCoverage.retryOcr")}
+            </Button>
+          ) : undefined}
+        />
+      )}
       {skippedMedia > 0 && (
         <Alert
           style={{ marginTop: 12 }}
@@ -349,7 +383,7 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
               children: (
                 <Table
                   size="small"
-                  rowKey={(row) => String(row.page)}
+                  rowKey={(row, idx) => `${row.page}-${row.source}-${idx ?? 0}`}
                   pagination={pageCoverage.length > 20 ? { pageSize: 20 } : false}
                   columns={pageColumns}
                   dataSource={pageCoverage}
@@ -380,32 +414,36 @@ export function IndexCoverageCard({ documentId, knowledgeBaseId, canWrite }: { d
           ]}
         />
       )}
-      {canWrite && (
+      {canWrite && (data.tableCount > 0 || needsRebuild) && (
         <Space style={{ marginTop: 12 }} wrap>
-          <Button
-            size="small"
-            loading={busy === "standard"}
-            disabled={!fullStorage || data.indexMode === "standard"}
-            onClick={() => void apply("standard")}
-          >
-            {t("indexCoverage.useStandard")}
-          </Button>
-          <Button
-            size="small"
-            loading={busy === "deep"}
-            disabled={!fullStorage || data.indexMode === "deep"}
-            onClick={confirmDeep}
-          >
-            {t("indexCoverage.useDeep")}
-          </Button>
-          <Button
-            size="small"
-            loading={busy === "lexical"}
-            disabled={!fullStorage || data.indexMode === "lexical"}
-            onClick={() => void apply("lexical")}
-          >
-            {t("indexCoverage.useLexical")}
-          </Button>
+          {data.tableCount > 0 && (
+            <>
+              <Button
+                size="small"
+                loading={busy === "standard"}
+                disabled={!fullStorage || data.indexMode === "standard"}
+                onClick={() => void apply("standard")}
+              >
+                {t("indexCoverage.useStandard")}
+              </Button>
+              <Button
+                size="small"
+                loading={busy === "deep"}
+                disabled={!fullStorage || data.indexMode === "deep"}
+                onClick={confirmDeep}
+              >
+                {t("indexCoverage.useDeep")}
+              </Button>
+              <Button
+                size="small"
+                loading={busy === "lexical"}
+                disabled={!fullStorage || data.indexMode === "lexical"}
+                onClick={() => void apply("lexical")}
+              >
+                {t("indexCoverage.useLexical")}
+              </Button>
+            </>
+          )}
           {needsRebuild && (
             <Button size="small" loading={busy === "rebuild"} onClick={confirmRebuild}>
               {t("indexCoverage.rebuildTables")}

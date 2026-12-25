@@ -25,6 +25,9 @@ const (
 	visionModeOCR       = "ocr"
 	visionModeDescribe  = "describe"
 	visionModeLayout    = "layout"
+
+	ocrMaxAttempts = 2
+	ocrRetryDelay  = 200 * time.Millisecond
 )
 
 const (
@@ -200,12 +203,50 @@ func (t *visionOCRTranscriber) Transcribe(ctx context.Context, tenantID, content
 	if text, ok := t.cached(ctx, tenantID, cacheHash, cachePage, modelName, version); ok {
 		return OCRTranscript{Text: text, Model: modelName}
 	}
+	var (
+		response model.ChatResponse
+		err      error
+	)
+	for attempt := 0; attempt < ocrMaxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return OCRTranscript{SkipReason: OCRSkipTimeout}
+		}
+		response, err = t.completePage(ctx, modelName, instruction, query, page)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, model.ErrVisionUnsupported) {
+			return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}
+		}
+		// Never retry once the outer parse/document budget is cancelled or expired.
+		if ctx.Err() != nil {
+			return OCRTranscript{SkipReason: OCRSkipTimeout}
+		}
+		if attempt+1 < ocrMaxAttempts {
+			slog.Warn("ocr_page_retrying", "tenant_id", tenantID, "page", page.PageNumber, "attempt", attempt+1, "error", err)
+			if !sleepWithContext(ctx, ocrRetryDelay) {
+				return OCRTranscript{SkipReason: OCRSkipTimeout}
+			}
+		}
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return OCRTranscript{SkipReason: OCRSkipTimeout}
+		}
+		return OCRTranscript{SkipReason: OCRSkipError}
+	}
+	text := sanitizeOCRText(response.Text)
+	t.store(ctx, tenantID, cacheHash, cachePage, modelName, version, text, response.PromptTokens, response.CompletionTokens)
+	return OCRTranscript{Text: text, Model: modelName}
+}
+
+func (t *visionOCRTranscriber) completePage(ctx context.Context, modelName, instruction, query string, page OCRPage) (model.ChatResponse, error) {
 	if t.pageTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, t.pageTimeout)
 		defer cancel()
 	}
-	response, err := t.chatter.Complete(ctx, model.ChatRequest{
+	return t.chatter.Complete(ctx, model.ChatRequest{
 		SystemInstruction: instruction,
 		ContextTemplate:   "{{query}}",
 		Query:             query,
@@ -213,19 +254,20 @@ func (t *visionOCRTranscriber) Transcribe(ctx context.Context, tenantID, content
 		MaxTokens:         4096,
 		Images:            []model.ImagePart{{MimeType: page.MimeType, Content: page.Content}},
 	})
-	if err != nil {
-		switch {
-		case errors.Is(err, model.ErrVisionUnsupported):
-			return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}
-		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-			return OCRTranscript{SkipReason: OCRSkipTimeout}
-		default:
-			return OCRTranscript{SkipReason: OCRSkipError}
-		}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
 	}
-	text := sanitizeOCRText(response.Text)
-	t.store(ctx, tenantID, cacheHash, cachePage, modelName, version, text, response.PromptTokens, response.CompletionTokens)
-	return OCRTranscript{Text: text, Model: modelName}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (t *visionOCRTranscriber) cached(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion string) (string, bool) {

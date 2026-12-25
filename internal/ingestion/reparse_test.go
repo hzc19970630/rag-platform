@@ -317,3 +317,79 @@ func TestIndexModeReparseCreatesModeSpecificVersion(t *testing.T) {
 		t.Fatalf("plain reparse must keep the content-only target version")
 	}
 }
+
+func TestReparseRestartsAfterTerminalRunWhileCoalescingActiveRun(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "session"}
+	ctx := context.Background()
+
+	first, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("first reparse: %v", err)
+	}
+	if err := db.Model(&models.PipelineRun{}).Where("id = ?", first.Pipeline.ID).Update("status", StatusEvidenceReady).Error; err != nil {
+		t.Fatalf("complete first pipeline: %v", err)
+	}
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", first.Version.ID).Update("status", StatusEvidenceReady).Error; err != nil {
+		t.Fatalf("complete first version: %v", err)
+	}
+
+	second, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("second reparse: %v", err)
+	}
+	if second.Pipeline.ID == first.Pipeline.ID || second.Version.ID == first.Version.ID {
+		t.Fatalf("completed reparse was reused instead of starting a new version: %+v vs %+v", second, first)
+	}
+	if second.Version.Version != 3 {
+		t.Fatalf("second version number = %d, want 3", second.Version.Version)
+	}
+
+	coalesced, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("coalesced reparse: %v", err)
+	}
+	if coalesced.Pipeline.ID != second.Pipeline.ID || coalesced.Version.ID != second.Version.ID {
+		t.Fatalf("active reparse not coalesced: %+v vs %+v", coalesced, second)
+	}
+
+	if err := db.Model(&models.PipelineRun{}).Where("id = ?", second.Pipeline.ID).Update("status", StatusFailed).Error; err != nil {
+		t.Fatalf("fail second pipeline: %v", err)
+	}
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", second.Version.ID).Update("status", StatusFailed).Error; err != nil {
+		t.Fatalf("fail second version: %v", err)
+	}
+
+	third, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("third reparse after failed: %v", err)
+	}
+	if third.Pipeline.ID == second.Pipeline.ID || third.Version.ID == second.Version.ID || third.Version.Version != 4 {
+		t.Fatalf("third reparse after failure = %+v", third)
+	}
+}
+
+func TestReparseSkipsVersionCreatedByRebuildTables(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "session"}
+	ctx := context.Background()
+
+	rebuilt, err := service.RebuildTables(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("rebuild tables: %v", err)
+	}
+	if err := db.Model(&models.PipelineRun{}).Where("id = ?", rebuilt.Pipeline.ID).Update("status", StatusEvidenceReady).Error; err != nil {
+		t.Fatalf("complete rebuild pipeline: %v", err)
+	}
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", rebuilt.Version.ID).Update("status", StatusEvidenceReady).Error; err != nil {
+		t.Fatalf("complete rebuild version: %v", err)
+	}
+
+	reparsed, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("reparse after rebuild: %v", err)
+	}
+	if reparsed.Version.ID == rebuilt.Version.ID {
+		t.Fatalf("reparse collided with rebuild version %s", rebuilt.Version.ID)
+	}
+}

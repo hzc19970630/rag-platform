@@ -284,3 +284,70 @@ func TestVisionOCRTranscriberResolvesTenantModelDynamically(t *testing.T) {
 		t.Fatalf("expected fallback on resolver error, got %+v", fallback)
 	}
 }
+
+type flakyVisionChatter struct {
+	errs []error
+	text string
+	seen int
+}
+
+func (c *flakyVisionChatter) Name() string { return "flaky-vision" }
+
+func (c *flakyVisionChatter) SupportsVision() bool { return true }
+
+func (c *flakyVisionChatter) Complete(ctx context.Context, _ model.ChatRequest) (model.ChatResponse, error) {
+	c.seen++
+	idx := c.seen - 1
+	if idx < len(c.errs) && c.errs[idx] != nil {
+		return model.ChatResponse{}, c.errs[idx]
+	}
+	return model.ChatResponse{Text: c.text, Model: "flaky-vision", PromptTokens: 10, CompletionTokens: 4}, nil
+}
+
+func TestVisionOCRTranscriberRetriesTransientTimeoutAndRespectsParentCancel(t *testing.T) {
+	db := openOCRTestDB(t)
+	ctx := context.Background()
+
+	// Single-page timeout on attempt 1 recovers on attempt 2 and writes ocr_cache.
+	flakyTimeout := &flakyVisionChatter{
+		errs: []error{context.DeadlineExceeded, nil},
+		text: "recovered text",
+	}
+	transcriber := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{DB: db, Chatter: flakyTimeout, Model: "qwen4-max"})
+	page := OCRPage{PageNumber: 7, MimeType: "image/jpeg", Content: []byte("page-7")}
+	res := transcriber.Transcribe(ctx, "t1", "hash-retry", page)
+	if res.SkipReason != "" || res.Text != "recovered text" || flakyTimeout.seen != 2 {
+		t.Fatalf("retry after timeout = %+v calls=%d", res, flakyTimeout.seen)
+	}
+	cachedRes := transcriber.Transcribe(ctx, "t1", "hash-retry", page)
+	if cachedRes.Text != "recovered text" || flakyTimeout.seen != 2 {
+		t.Fatalf("expected cached hit after recovery = %+v calls=%d", cachedRes, flakyTimeout.seen)
+	}
+
+	// Transient provider error on attempt 1 also recovers on attempt 2.
+	flakyErr := &flakyVisionChatter{
+		errs: []error{errors.New("429 upstream busy"), nil},
+		text: "ok after 429",
+	}
+	errTranscriber := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{DB: db, Chatter: flakyErr, Model: "qwen4-max"})
+	res2 := errTranscriber.Transcribe(ctx, "t1", "hash-retry-2", OCRPage{PageNumber: 8, MimeType: "image/jpeg", Content: []byte("page-8")})
+	if res2.SkipReason != "" || res2.Text != "ok after 429" || flakyErr.seen != 2 {
+		t.Fatalf("retry after transient error = %+v calls=%d", res2, flakyErr.seen)
+	}
+
+	// Permanent ErrVisionUnsupported never retries.
+	unsupported := &flakyVisionChatter{errs: []error{model.ErrVisionUnsupported, nil}, text: "should not reach"}
+	unsupportedT := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{DB: db, Chatter: unsupported, Model: "qwen4-max"})
+	if got := unsupportedT.Transcribe(ctx, "t1", "hash-unsupported", OCRPage{PageNumber: 9}); got.SkipReason != OCRSkipVisionUnavailable || unsupported.seen != 1 {
+		t.Fatalf("ErrVisionUnsupported must not retry: %+v calls=%d", got, unsupported.seen)
+	}
+
+	// Cancelled parent context exits immediately without calling chatter or retrying.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	cancelledChatter := &flakyVisionChatter{text: "should not run"}
+	cancelT := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{DB: db, Chatter: cancelledChatter, Model: "qwen4-max"})
+	if got := cancelT.Transcribe(cancelledCtx, "t1", "hash-cancel", OCRPage{PageNumber: 10}); got.SkipReason != OCRSkipTimeout || cancelledChatter.seen != 0 {
+		t.Fatalf("cancelled parent must exit cleanly: %+v calls=%d", got, cancelledChatter.seen)
+	}
+}
