@@ -454,7 +454,7 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - xlsx 使用 `iterparse` 逐行解析；CSV 支持 UTF-8/GB18030 与分隔符嗅探。表格 block `kind=table` 的文本为“首行表头 + `a | b | c` 行”，单元格内管道与换行会被转义/压平；入库切块时每个 chunk 重复表头并保留 sheet/行范围。
 - B40 起 docx 的 `w:tbl` 与 pptx 的 `a:tbl` 也按 `kind=table`、表资产与行批次入库；合并单元格横向按左上值铺满、纵向延续，嵌套表与批注转为文本。图片、图表、脚注/尾注/批注（docx）与图片、图表、备注页（pptx，排除页码/页脚占位）分别计入 `skipped_images/skipped_charts/skipped_notes`，在文档页覆盖卡片展示并写入回答 coverage 警告，不作为检索证据；PDF 表格/版面与 OCR 仍归 B7a。
 - 多 sheet 覆盖与存储档位（B38/B39）：每个源 sheet 都有目录项，`parse_status` 为 `parsed/truncated/sampled/metadata/skipped/failed`。档位只决定 block/向量预算：A 档（默认 ≤20 万行）全部行进入关键词行组，B 档（20 万–500 万行）只保留 schema/统计/样本块，C 档（>500 万行）仅元数据；原始行一律由 B39 写入 tablehouse Parquet，Postgres 不再写 `table_rows`。文档版本分开记录 `parsed_sheets/total_sheets`、`parsed_rows/total_rows`、`keyword_rows`、`vector_rows/vector_sheets`；B39 起 `parsed_rows` 为实际扫描/落库行数，`/tables/query` 对已 materialize 的 sheet 一律走列式副本，不再返回 `table_rows_not_indexed`。摘要行仍不得当作行证据。旧版本未重解析时 `coverage_known=false`，且查询返回 `table_needs_reparse`。
-- 解析预算独立于入库任务：`DOCREADER_PARSE_TIMEOUT_SECONDS`（默认 300s）。升级 parser 版本后，旧文档需通过 reparse/重建获得表格行为。
+- 解析预算独立于入库任务：`DOCREADER_PARSE_TIMEOUT_SECONDS`（Go 默认 300s，`.env.example` 为适配长扫描件全文件 OCR 默认配为 600s；同级 `DOCREADER_TASK_TIMEOUT_SECONDS` 在 Go 默认 120s、`.env.example` 默认 600s）。升级 parser 版本后，旧文档需通过 reparse/重建获得表格行为。
 - 可观察：docreader 每次成功解析输出 `parse_complete` 日志（blocks、truncated、total/indexed rows/sheets、elapsed_ms），worker 输出 `document_parsed` 日志；解析统计同时通过 `GET /documents/:id/content` 暴露给文档页。
 - blocks 返回：worker 优先使用 bidi `ParseDocumentBlocks`，docreader 每 `DOCREADER_BLOCK_BATCH`（默认 200）块发送一次，最后发送统计摘要；单条 gRPC 消息不再包含整份文档的全部 blocks。
 - CSV 使用逐行增量读取，不再整文件载入内存；spool 不可写时 `/healthz` 返回 `spool_ok:false`，流式请求返回可重试的 `spool_unavailable`。
@@ -525,7 +525,7 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
   - PDF：有文本层页面启用 `layout` 模式识别多栏阅读顺序（先左后右）与规范间距/竖线表格（走 `tablehouse` 列式副本与 `TableMeta`），同时从混合页抽取非装饰性内嵌图（`>= 32px` 且 SHA-256 跨页去重，图块碎裂或无法直解时整页渲染兜底）。
   - Office：`parse_docx` 抽取正文段落/表格内的内嵌光栅图（跳过 `< 32px` 微图标与页眉页脚徽标）；`parse_pptx` 除全图无文本 slide 外，亦抽取图文混排 slide 上的内嵌截图/示意图（继承章节标题层级，跨页图像哈希去重）；已进入视觉解析的媒体不再误计入 `skipped_images`。
   - Markdown / HTML / 图片：上传白名单支持 `.png`、`.jpg`/`.jpeg`、`.webp`、`.bmp`，`docreader` 经 Pillow 统一归一化（透明通道转白底、超限缩放压缩至 `OCR_PAGE_MAX_BYTES` 以内）；Markdown/HTML 内联 `data:image/...;base64,...` 切片剔除冗余编码串并送视觉识别，外链/相对路径图片仅计入 `skipped_images`（不发起外部网络抓取，保持沙箱无出网隔离）。
-- 渲染与调用预算：统一复用 `OCR_MAX_PAGES`（默认 10）、`OCR_RENDER_DPI`（默认 170，长边 1600px 封顶）、`OCR_PAGE_MAX_BYTES`（默认 1.5MB）、`OCR_PAGE_TIMEOUT_SECONDS`（默认 30s）与 `OCR_DOCUMENT_TIMEOUT_SECONDS`（默认 90s）。
+- 渲染与调用预算：统一复用 `OCR_MAX_PAGES`（默认留空/`0` 即不限页数，执行全文件 OCR；填正整数 N 则按每文档最多 N 页/张嵌图封顶并把超出页记为 `ocr_budget_exhausted`）、`OCR_RENDER_DPI`（默认 170，长边 1600px 封顶）、`OCR_PAGE_MAX_BYTES`（默认 1.5MB）、`OCR_PAGE_TIMEOUT_SECONDS`（默认 30s）与 `OCR_DOCUMENT_TIMEOUT_SECONDS`（默认留空/`0` 即不限整篇 OCR 总超时，仍受单页超时与 `DOCREADER_PARSE_TIMEOUT_SECONDS`/`DOCREADER_TASK_TIMEOUT_SECONDS` 保护；填正整数秒则限制整篇 OCR 阶段总时长）。
 - 成本与缓存：`ocr_cache` 对整页类识别以 `(tenant_id, doc_content_hash, page, model, prompt_version)` 为键；对内嵌多图（`docx`/`pptx`/`md`/`html`/`pdf:image`）以 `(tenant_id, "img:"+image_sha256, 0, model, prompt_version)` 为键，避免 `page=0` 或同页多图冲突并支持同租户跨文档命中缓存。
 - 覆盖展示：`document_versions.page_coverage` 保存有页码页面的逐页清单（`page/source=text|chart|ocr|media_skipped/reason/model`，混排页可并存 `text` 与 `ocr`）；无页码文档（docx/md/html）产出正文块与 `skipped_images` 计数，不写 `#0` 覆盖行。
 - 升级注意：`PARSER_VERSION` 默认升级为 `docreader-b7b-v1`（沿用 `0047` `supports_vision`、`page_coverage`、`ocr_cache` 结构，无新增迁移）；旧文档保持原解析结果，需要新版解析可通过重新上传或重建触发。

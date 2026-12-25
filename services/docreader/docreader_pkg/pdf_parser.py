@@ -8,7 +8,6 @@ from .shared import (
     MAX_TABLE_ROWS,
     MAX_TOTAL_BLOCKS,
     OCR_JPEG_QUALITIES,
-    OCR_MAX_PAGES,
     OCR_PAGE_MAX_BYTES,
     OCR_RENDER_DPI,
     OCR_RENDER_MAX_EDGE,
@@ -17,6 +16,7 @@ from .shared import (
     _collapse,
     _emit_media_ocr,
     _new_ocr_budget,
+    _ocr_budget_remaining,
     _source_bytes,
     _stats_add_skipped,
     block,
@@ -212,7 +212,7 @@ def _extract_page_images(page, page_number, document, page_index, ocr_sink, ocr_
     if len(raw_images) > 4:
         # Pages composed of many clipped bitmap fragments render much more
         # reliably as one composite page than as dozens of sliced pieces.
-        if document is not None and ocr_sink is not None and ocr_budget["rendered"] < OCR_MAX_PAGES:
+        if document is not None and ocr_sink is not None and _ocr_budget_remaining(ocr_budget):
             try:
                 jpeg, width, height = _render_ocr_page(document, page_index)
                 if _emit_media_ocr(
@@ -225,7 +225,7 @@ def _extract_page_images(page, page_number, document, page_index, ocr_sink, ocr_
                 ocr_budget["skipped"].append({"page_number": page_number, "reason": "render_failed"})
         elif ocr_sink is None:
             ocr_budget["skipped_images"] += 1
-        elif ocr_budget["rendered"] >= OCR_MAX_PAGES:
+        elif not _ocr_budget_remaining(ocr_budget):
             ocr_budget["skipped"].append({"page_number": page_number, "reason": "ocr_budget_exhausted"})
         return 0, False
 
@@ -241,7 +241,7 @@ def _extract_page_images(page, page_number, document, page_index, ocr_sink, ocr_
         )
         if status == "emitted":
             emitted += 1
-        elif status == "skipped" and ocr_sink is not None and not rendered_page_fallback and document is not None and ocr_budget["rendered"] < OCR_MAX_PAGES:
+        elif status == "skipped" and ocr_sink is not None and not rendered_page_fallback and document is not None and _ocr_budget_remaining(ocr_budget):
             # Rare PDF image filters (e.g. raw masked/JPX bytes) may fail direct sniff;
             # render the page cleanly once so visual content isn't lost.
             try:
@@ -336,7 +336,7 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
                     not did_layout_vision
                     and ocr_sink is not None
                     and document is not None
-                    and ocr_budget["rendered"] < OCR_MAX_PAGES
+                    and _ocr_budget_remaining(ocr_budget)
                     and _looks_like_complex_layout(plain_text, table_count)
                 ):
                     try:
@@ -355,7 +355,7 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
             if ocr_sink is None:
                 ocr_budget["skipped"].append({"page_number": page_number, "reason": "ocr_not_requested"})
                 continue
-            if ocr_budget["rendered"] >= OCR_MAX_PAGES:
+            if not _ocr_budget_remaining(ocr_budget):
                 ocr_budget["skipped"].append({"page_number": page_number, "reason": "ocr_budget_exhausted"})
                 continue
             if document is None:

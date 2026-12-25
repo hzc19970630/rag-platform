@@ -9,7 +9,6 @@ from .shared import (
     MAX_HTML_BYTES,
     MAX_TOTAL_BLOCKS,
     META_CHARSET,
-    OCR_MAX_PAGES,
     _STATS,
     _collapse,
     _decode_data_uri_image,
@@ -122,8 +121,6 @@ def parse_image(source, ocr_sink=None):
     if ocr_sink is None:
         _prepare_vision_image(payload)
         raise ValueError("ocr_requires_streaming")
-    if OCR_MAX_PAGES <= 0:
-        raise ValueError("ocr_budget_exhausted")
     prepared, mime_type, width, height = _prepare_vision_image(payload)
     ocr_sink({
         "page_number": 1, "mime_type": mime_type, "content": prepared,

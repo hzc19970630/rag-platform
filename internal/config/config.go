@@ -328,8 +328,8 @@ func LoadFrom(lookup Lookup) Config {
 			ToolMaxCalls:           int(reader.positive("CHAT_TOOL_MAX_CALLS", 8)),
 			ToolTimeoutSec:         int(reader.positive("CHAT_TOOL_TIMEOUT_SECONDS", 20)),
 			OCRVisionModel:         strings.TrimSpace(value(lookup, "OCR_VISION_MODEL", "")),
-			OCRPageTimeoutSec:      int(reader.positive("OCR_PAGE_TIMEOUT_SECONDS", 30)),
-			OCRDocumentTimeoutSec:  int(reader.positive("OCR_DOCUMENT_TIMEOUT_SECONDS", 90)),
+			OCRPageTimeoutSec:      int(reader.nonNegative("OCR_PAGE_TIMEOUT_SECONDS", 30)),
+			OCRDocumentTimeoutSec:  int(reader.nonNegative("OCR_DOCUMENT_TIMEOUT_SECONDS", 0)),
 		},
 		Answer: AnswerConfig{
 			AsyncEnabled:   reader.boolean("ANSWER_ASYNC_ENABLED", profileBoolDefault(profile, "ANSWER_ASYNC_ENABLED", true)),

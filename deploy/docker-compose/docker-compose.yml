@@ -76,7 +76,7 @@ services:
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
     environment:
       PARSER_VERSION: ${PARSER_VERSION:-docreader-b7b-v1}
-      OCR_MAX_PAGES: ${OCR_MAX_PAGES:-10}
+      OCR_MAX_PAGES: ${OCR_MAX_PAGES:-0}
       OCR_RENDER_DPI: ${OCR_RENDER_DPI:-170}
       OCR_PAGE_MAX_BYTES: ${OCR_PAGE_MAX_BYTES:-1572864}
       DOCREADER_MAX_FILE_MB: ${DOCREADER_MAX_FILE_MB:-150}

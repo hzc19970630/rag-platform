@@ -984,3 +984,40 @@ func TestRateLimitBackendConfig(t *testing.T) {
 		t.Fatalf("RATE_LIMIT_BACKEND=redis without REDIS_ADDR must fail API validation")
 	}
 }
+
+func TestOCRTimeoutDefaultsAllowUnlimitedDocumentBudget(t *testing.T) {
+	defaults := LoadFrom(lookupFrom(map[string]string{}))
+	if defaults.Chat.OCRPageTimeoutSec != 30 {
+		t.Fatalf("default OCR_PAGE_TIMEOUT_SECONDS = %d, want 30", defaults.Chat.OCRPageTimeoutSec)
+	}
+	if defaults.Chat.OCRDocumentTimeoutSec != 0 {
+		t.Fatalf("default OCR_DOCUMENT_TIMEOUT_SECONDS = %d, want 0 (unlimited)", defaults.Chat.OCRDocumentTimeoutSec)
+	}
+
+	emptyAndZero := LoadFrom(lookupFrom(map[string]string{
+		"DATABASE_URL":                 "postgres://u:p@localhost:5432/db?sslmode=disable",
+		"S3_ENDPOINT":                  "http://localhost:9000",
+		"S3_ACCESS_KEY":                "k",
+		"S3_SECRET_KEY":                "s",
+		"AUTH_SECRET":                  "secret",
+		"CONNECTOR_ENCRYPTION_KEY":     "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+		"DOCREADER_ADDR":               "localhost:50051",
+		"PROMPT_TEMPLATE_DIR":          "/tmp",
+		"OCR_PAGE_TIMEOUT_SECONDS":     "0",
+		"OCR_DOCUMENT_TIMEOUT_SECONDS": "",
+	}))
+	if emptyAndZero.Chat.OCRPageTimeoutSec != 0 || emptyAndZero.Chat.OCRDocumentTimeoutSec != 0 {
+		t.Fatalf("zero/empty OCR timeouts = %d/%d, want 0/0", emptyAndZero.Chat.OCRPageTimeoutSec, emptyAndZero.Chat.OCRDocumentTimeoutSec)
+	}
+	if err := emptyAndZero.Validate("worker"); err != nil {
+		t.Fatalf("worker config with empty/zero OCR timeouts rejected: %v", err)
+	}
+
+	positive := LoadFrom(lookupFrom(map[string]string{
+		"OCR_PAGE_TIMEOUT_SECONDS":     "45",
+		"OCR_DOCUMENT_TIMEOUT_SECONDS": "180",
+	}))
+	if positive.Chat.OCRPageTimeoutSec != 45 || positive.Chat.OCRDocumentTimeoutSec != 180 {
+		t.Fatalf("positive OCR timeouts = %d/%d, want 45/180", positive.Chat.OCRPageTimeoutSec, positive.Chat.OCRDocumentTimeoutSec)
+	}
+}

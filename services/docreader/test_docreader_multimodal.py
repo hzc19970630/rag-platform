@@ -284,6 +284,70 @@ ET"""
         self.assertEqual(mixed_pages[0]["reason"], "embedded_image")
         self.assertTrue(any(b.page_number == 1 for b in mixed_blocks))
 
+    def test_ocr_max_pages_unlimited_by_default_and_caps_when_positive(self):
+        writer = PdfWriter()
+        for _ in range(12):
+            writer.add_blank_page(width=200, height=200)
+        pdf_buf = io.BytesIO()
+        writer.write(pdf_buf)
+        pdf_bytes = pdf_buf.getvalue()
+
+        prev_env = os.environ.get("OCR_MAX_PAGES")
+        prev_max = shared.OCR_MAX_PAGES
+        try:
+            os.environ.pop("OCR_MAX_PAGES", None)
+            self.assertEqual(shared._env_int("OCR_MAX_PAGES", 0), 0)
+            os.environ["OCR_MAX_PAGES"] = ""
+            self.assertEqual(shared._env_int("OCR_MAX_PAGES", 0), 0)
+            os.environ["OCR_MAX_PAGES"] = "25"
+            self.assertEqual(shared._env_int("OCR_MAX_PAGES", 0), 25)
+
+            # Unset / 0 means full-document OCR across all pages and standalone images.
+            shared.OCR_MAX_PAGES = 0
+            shared._stats_reset()
+            all_pages = []
+            docreader_main.parse_content(
+                "full_scan.pdf", "application/pdf", pdf_bytes, ocr_sink=all_pages.append
+            )
+            stats = shared._stats_snapshot()
+            self.assertEqual(len(all_pages), 12)
+            self.assertEqual([p["page_number"] for p in all_pages], list(range(1, 13)))
+            self.assertEqual(stats["ocr_pages"], 12)
+            self.assertEqual(stats["skipped_ocr_pages"], [])
+
+            shared._stats_reset()
+            single_pages = []
+            docreader_main.parse_content(
+                "single.png", "image/png", _image_bytes("PNG", (120, 90)), ocr_sink=single_pages.append
+            )
+            self.assertEqual(len(single_pages), 1)
+
+            # Positive cap still bounds emissions and reports skipped pages with reason.
+            shared.OCR_MAX_PAGES = 3
+            shared._stats_reset()
+            capped_pages = []
+            docreader_main.parse_content(
+                "capped_scan.pdf", "application/pdf", pdf_bytes, ocr_sink=capped_pages.append
+            )
+            capped_stats = shared._stats_snapshot()
+            self.assertEqual(len(capped_pages), 3)
+            self.assertEqual([p["page_number"] for p in capped_pages], [1, 2, 3])
+            self.assertEqual(capped_stats["ocr_pages"], 3)
+            self.assertEqual(len(capped_stats["skipped_ocr_pages"]), 9)
+            self.assertEqual(
+                [item["page_number"] for item in capped_stats["skipped_ocr_pages"]],
+                list(range(4, 13)),
+            )
+            self.assertTrue(
+                all(item["reason"] == "ocr_budget_exhausted" for item in capped_stats["skipped_ocr_pages"])
+            )
+        finally:
+            if prev_env is None:
+                os.environ.pop("OCR_MAX_PAGES", None)
+            else:
+                os.environ["OCR_MAX_PAGES"] = prev_env
+            shared.OCR_MAX_PAGES = prev_max
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

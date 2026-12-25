@@ -47,8 +47,11 @@ import docreader_pb2  # type: ignore
 import docreader_pb2_grpc  # type: ignore
 
 def _env_int(name, default):
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
     try:
-        return int(os.getenv(name, str(default)))
+        return int(raw)
     except ValueError:
         return default
 
@@ -128,14 +131,20 @@ SPOOL_CONCURRENCY = _env_int("DOCREADER_SPOOL_CONCURRENCY", 2)
 SPOOL_SEMAPHORE = threading.BoundedSemaphore(SPOOL_CONCURRENCY)
 SPOOL_WAIT_SECONDS = _env_int("DOCREADER_SPOOL_WAIT_SECONDS", 60)
 DOCREADER_BLOCK_BATCH = _env_int("DOCREADER_BLOCK_BATCH", 200)
-# B7a: pages without a text layer are rendered to JPEG for the worker's vision
-# model. Budgets are enforced per document so a 200-page scan cannot pin the
-# parser; the unrendered pages are reported with a reason, never dropped.
-OCR_MAX_PAGES = _env_int("OCR_MAX_PAGES", 10)
+# B7a/B7b: pages without a text layer and non-decorative embedded media are
+# prepared for the worker's vision model. 0 (or unset/empty) disables the
+# per-document page/image cap so full-file OCR runs across every page; a
+# positive integer caps per-document OCR emissions and reports extra pages.
+OCR_MAX_PAGES = max(0, _env_int("OCR_MAX_PAGES", 0))
 OCR_RENDER_DPI = _env_int("OCR_RENDER_DPI", 170)
 OCR_PAGE_MAX_BYTES = _env_int("OCR_PAGE_MAX_BYTES", 1536 * 1024)
 OCR_RENDER_MAX_EDGE = _env_int("OCR_RENDER_MAX_EDGE", 1600)
 OCR_JPEG_QUALITIES = (80, 65, 50)
+
+
+def _ocr_budget_remaining(budget):
+    """Return True when another OCR page/image may be emitted under OCR_MAX_PAGES."""
+    return OCR_MAX_PAGES <= 0 or budget["rendered"] < OCR_MAX_PAGES
 # B7a-2 chart textization bounds: one line per series, bounded points.
 CHART_MAX_SERIES = _env_int("CHART_MAX_SERIES", 4)
 CHART_MAX_POINTS = _env_int("CHART_MAX_POINTS", 12)
@@ -434,7 +443,7 @@ def _emit_media_ocr(
         return "skipped"
     if reason not in ("image_slide", "image_document", "scanned_pdf", "mixed_pdf_layout") and _is_tiny_decorative_image(width, height):
         return "ignored"
-    if OCR_MAX_PAGES <= 0 or budget["rendered"] >= OCR_MAX_PAGES:
+    if not _ocr_budget_remaining(budget):
         budget["skipped_images"] += 1
         if page_number > 0:
             budget["skipped"].append({"page_number": page_number, "reason": "ocr_budget_exhausted"})

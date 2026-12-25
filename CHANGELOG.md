@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- 全文件视觉 OCR 默认不限页数：`OCR_MAX_PAGES` 与 `OCR_DOCUMENT_TIMEOUT_SECONDS` 默认值改为留空/`0`（代表不限制单文档 OCR 页/嵌图数量与整篇 OCR 总超时，仍受单页超时 `OCR_PAGE_TIMEOUT_SECONDS` 与 `DOCREADER_PARSE_TIMEOUT_SECONDS`/`DOCREADER_TASK_TIMEOUT_SECONDS` 保护；填写正整数时继续按预算上限截断并标记 `ocr_budget_exhausted`），Compose 默认回落改为 `${OCR_MAX_PAGES:-0}`，`.env.example` 解析与任务超时默认调高至 600s；同步修正 `text_parsers.parse_image` 在 `OCR_MAX_PAGES=0` 时误报预算耗尽的问题。
+
 ### Added
 
 - 组织级文档视觉识别模型热配置（UI + DB，无需重启）：
