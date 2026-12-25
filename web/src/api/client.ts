@@ -1,7 +1,37 @@
 import { apiErrorDetail, friendlyApiMessage, friendlyStatusMessage, friendlyTimeoutMessage } from "./errorMessages";
 import type { DocumentView, StreamEvent } from "./types";
 
-export const apiBase = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8082/api/v1";
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
+}
+
+// resolveApiBase adapts a loopback Vite API base (localhost:8082) to the
+// current browser hostname when accessed from another LAN device while keeping
+// explicit non-loopback deployment URLs unchanged.
+export function resolveApiBase(
+  configured = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8082/api/v1",
+  loc: Pick<Location, "hostname" | "protocol"> | undefined = typeof window !== "undefined" ? window.location : undefined,
+): string {
+  const trimmed = configured.replace(/\/$/, "");
+  if (!loc?.hostname || isLoopbackHost(loc.hostname)) {
+    return trimmed;
+  }
+  try {
+    const url = new URL(trimmed);
+    if (isLoopbackHost(url.hostname)) {
+      url.hostname = loc.hostname;
+      if (loc.protocol === "http:" || loc.protocol === "https:") {
+        url.protocol = loc.protocol;
+      }
+      return url.toString().replace(/\/$/, "");
+    }
+  } catch {
+    return trimmed;
+  }
+  return trimmed;
+}
+
+export const apiBase = resolveApiBase();
 
 // Plain fetch has no deadline, so a stalled connection can leave action buttons
 // spinning forever. JSON calls get a default budget; slow operations opt into a

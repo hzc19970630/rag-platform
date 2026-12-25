@@ -250,3 +250,41 @@ func TestDevelopmentCORSPreflight(t *testing.T) {
 		t.Fatalf("expected idempotency-key in CORS allow headers, got %q", got)
 	}
 }
+
+func TestDevelopmentCORSAllowsLANAndConfiguredWebPublicURL(t *testing.T) {
+	router := NewRouter(config.Config{AppEnv: "development", WebPublicURL: "http://10.0.0.8:5173"})
+
+	lanSameHost := httptest.NewRequest(http.MethodOptions, "/api/v1/knowledge-bases", nil)
+	lanSameHost.Host = "192.168.6.45:8082"
+	lanSameHost.Header.Set("Origin", "http://192.168.6.45:5173")
+	lanResp := httptest.NewRecorder()
+	router.ServeHTTP(lanResp, lanSameHost)
+	if got := lanResp.Header().Get("Access-Control-Allow-Origin"); got != "http://192.168.6.45:5173" {
+		t.Fatalf("expected same-host LAN CORS origin, got %q", got)
+	}
+
+	configured := httptest.NewRequest(http.MethodOptions, "/api/v1/knowledge-bases", nil)
+	configured.Host = "192.168.6.45:8082"
+	configured.Header.Set("Origin", "http://10.0.0.8:5173")
+	configuredResp := httptest.NewRecorder()
+	router.ServeHTTP(configuredResp, configured)
+	if got := configuredResp.Header().Get("Access-Control-Allow-Origin"); got != "http://10.0.0.8:5173" {
+		t.Fatalf("expected configured WEB_PUBLIC_URL CORS origin, got %q", got)
+	}
+
+	evil := httptest.NewRequest(http.MethodOptions, "/api/v1/knowledge-bases", nil)
+	evil.Host = "192.168.6.45:8082"
+	evil.Header.Set("Origin", "https://evil.example:5173")
+	evilResp := httptest.NewRecorder()
+	router.ServeHTTP(evilResp, evil)
+	if got := evilResp.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("evil origin must not receive CORS allow header, got %q", got)
+	}
+
+	prodRouter := NewRouter(config.Config{AppEnv: "production", WebPublicURL: "http://10.0.0.8:5173"})
+	prodResp := httptest.NewRecorder()
+	prodRouter.ServeHTTP(prodResp, lanSameHost)
+	if got := prodResp.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("production router must not emit dev CORS allow header, got %q", got)
+	}
+}

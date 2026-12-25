@@ -89,8 +89,53 @@ func hostAllowed(originHost, requestHost string, cfg config.Config) bool {
 			return true
 		}
 	}
-	if cfg.AppEnv == "development" || cfg.AppEnv == "test" {
-		return strings.EqualFold(originHost, "localhost:5173") || strings.EqualFold(originHost, "127.0.0.1:5173")
+	return devOriginAllowed(originHost, requestHost, cfg)
+}
+
+func corsOriginAllowed(origin, requestHost string, cfg config.Config) bool {
+	if cfg.AppEnv != "development" && cfg.AppEnv != "test" {
+		return false
 	}
-	return false
+	parsed, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	if web := strings.TrimSpace(cfg.WebPublicURL); web != "" {
+		if webURL, err := url.Parse(web); err == nil && webURL.Scheme != "" && webURL.Host != "" {
+			if strings.EqualFold(parsed.Scheme, webURL.Scheme) && strings.EqualFold(parsed.Host, webURL.Host) {
+				return true
+			}
+		}
+	}
+	return devOriginAllowed(parsed.Host, requestHost, cfg)
+}
+
+func devOriginAllowed(originHost, requestHost string, cfg config.Config) bool {
+	if cfg.AppEnv != "development" && cfg.AppEnv != "test" {
+		return false
+	}
+	if strings.EqualFold(originHost, "localhost:5173") || strings.EqualFold(originHost, "127.0.0.1:5173") {
+		return true
+	}
+	origName, origPort := splitHost(originHost)
+	reqName, _ := splitHost(requestHost)
+	// Allow LAN/dev web access on the same host (e.g. http://192.168.6.45:5173 -> 192.168.6.45:8082)
+	// without opening CORS or CSRF to third-party origins.
+	return origName != "" && reqName != "" && origPort == devWebPort(cfg) && strings.EqualFold(origName, reqName)
+}
+
+func splitHost(hostport string) (host, port string) {
+	if h, p, err := net.SplitHostPort(hostport); err == nil {
+		return h, p
+	}
+	return strings.Trim(hostport, "[]"), ""
+}
+
+func devWebPort(cfg config.Config) string {
+	if web := strings.TrimSpace(cfg.WebPublicURL); web != "" {
+		if parsed, err := url.Parse(web); err == nil && parsed.Port() != "" {
+			return parsed.Port()
+		}
+	}
+	return "5173"
 }

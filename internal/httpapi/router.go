@@ -104,12 +104,10 @@ func NewRouterWithReadiness(cfg config.Config, logger *slog.Logger, registry *ob
 func corsMiddleware(cfg config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
-		if cfg.AppEnv == "development" || cfg.AppEnv == "test" {
-			if origin == "http://localhost:5173" || origin == "http://127.0.0.1:5173" {
-				c.Header("Access-Control-Allow-Origin", origin)
-				c.Header("Access-Control-Allow-Credentials", "true")
-				c.Header("Vary", "Origin")
-			}
+		if origin != "" && corsOriginAllowed(origin, c.Request.Host, cfg) {
+			c.Header("Access-Control-Allow-Origin", origin)
+			c.Header("Access-Control-Allow-Credentials", "true")
+			c.Header("Vary", "Origin")
 		}
 		c.Header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, X-Dev-User-ID, X-Dev-Tenant-ID, X-Request-ID, X-Trace-ID, Authorization")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")

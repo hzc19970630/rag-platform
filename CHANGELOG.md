@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 局域网协同访问支持（dev/test）：[router.go](internal/httpapi/router.go) 与 [security.go](internal/httpapi/security.go) 共用 Origin 校验，允许同主机名下的 `WEB_PUBLIC_URL` 及开发端口（如 `http://<LAN-IP>:5173 -> <LAN-IP>:8082`）跨域访问并保持第三方站点拦截；前端 [resolveApiBase](web/src/api/client.ts) 在浏览器非回环地址访问且配置仍为 `localhost`/`127.0.0.1` 时自动替换为当前主机名。
 - 单页视觉 OCR 重试与可重复「重新处理」：Worker [Transcribe](internal/ingestion/ocr.go) 对单页瞬时超时/上游错误自动重试 1 次（保持父上下文截止时间及 `ErrVisionUnsupported` 快速失败语义，已成功页写入 `ocr_cache`）；`POST /api/v1/documents/{id}/reparse` 仅合并仍在运行中的重解析任务，已完结/失败/取消后可再次新建不可变版本重跑并继续复用 `ocr_cache`；文档页与「索引覆盖」卡片新增 `ocr_unavailable` / 逐页 OCR 跳过原因本地化展示、告警提示与一键「重新识别」入口。
 - 全文件视觉 OCR 默认不限页数：`OCR_MAX_PAGES` 与 `OCR_DOCUMENT_TIMEOUT_SECONDS` 默认值改为留空/`0`（代表不限制单文档 OCR 页/嵌图数量与整篇 OCR 总超时，仍受单页超时 `OCR_PAGE_TIMEOUT_SECONDS` 与 `DOCREADER_PARSE_TIMEOUT_SECONDS`/`DOCREADER_TASK_TIMEOUT_SECONDS` 保护；填写正整数时继续按预算上限截断并标记 `ocr_budget_exhausted`），Compose 默认回落改为 `${OCR_MAX_PAGES:-0}`，`.env.example` 解析与任务超时默认调高至 600s；同步修正 `text_parsers.parse_image` 在 `OCR_MAX_PAGES=0` 时误报预算耗尽的问题。
 

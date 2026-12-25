@@ -108,6 +108,7 @@ func TestCookieSessionRejectsCrossSiteWrite(t *testing.T) {
 		{"opaque origin", true, "null", "", http.StatusForbidden},
 		{"same-origin", true, "https://api.example.com", "", http.StatusNoContent},
 		{"configured web origin", true, "http://localhost:5173", "", http.StatusNoContent},
+		{"same-host lan web port", true, "http://192.168.6.45:5173", "", http.StatusNoContent},
 		{"api client without cookie", false, "https://evil.example", "", http.StatusNoContent},
 		{"non-browser cookie client", true, "", "", http.StatusNoContent},
 	}
@@ -115,6 +116,9 @@ func TestCookieSessionRejectsCrossSiteWrite(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodPost, "http://api.example.com/write", nil)
 			request.Host = "api.example.com"
+			if testCase.name == "same-host lan web port" {
+				request.Host = "192.168.6.45:8082"
+			}
 			if testCase.cookie {
 				request.AddCookie(&http.Cookie{Name: cfg.Auth.CookieName, Value: "session-token"})
 			}

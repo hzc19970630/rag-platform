@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, api, devHeaders } from "./client";
+import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, api, devHeaders, resolveApiBase } from "./client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -26,6 +26,12 @@ describe("api client", () => {
       "X-Dev-User-ID": "dev-user",
       "X-Dev-Tenant-ID": "dev-tenant",
     });
+  });
+
+  it("adapts loopback API base for LAN browser access without overriding explicit hosts", () => {
+    expect(resolveApiBase("http://localhost:8082/api/v1", { hostname: "localhost", protocol: "http:" })).toBe("http://localhost:8082/api/v1");
+    expect(resolveApiBase("http://localhost:8082/api/v1", { hostname: "192.168.6.45", protocol: "http:" })).toBe("http://192.168.6.45:8082/api/v1");
+    expect(resolveApiBase("https://api.corp.internal/api/v1", { hostname: "192.168.6.45", protocol: "http:" })).toBe("https://api.corp.internal/api/v1");
   });
 
   it("refreshes the session once and retries the request", async () => {
