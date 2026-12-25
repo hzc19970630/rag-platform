@@ -140,6 +140,12 @@ describe("OcrReviewDrawer", () => {
     expect(screen.getByText("Page 1 indexed passage content")).toBeInTheDocument();
     await waitFor(() => expect(fetchDocumentPageImage).toHaveBeenCalledWith("doc-1", 1, expect.any(AbortSignal)));
 
+    // Copy OCR transcript falls back cleanly even when navigator.clipboard is absent (plain HTTP LAN).
+    Object.defineProperty(document, "execCommand", { value: vi.fn().mockReturnValue(true), configurable: true });
+    vi.stubGlobal("navigator", { ...navigator, clipboard: undefined });
+    fireEvent.click(screen.getByRole("button", { name: /复制识别文本/ }));
+    expect(await screen.findByText("已复制识别文本")).toBeInTheDocument();
+
     // Triggering chunk edit / history delegates cleanly to parent callbacks.
     fireEvent.click(screen.getByRole("button", { name: /编辑片段/ }));
     expect(onEditChunk).toHaveBeenCalledWith(chunkSample);

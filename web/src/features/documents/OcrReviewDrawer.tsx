@@ -16,6 +16,7 @@ import { api, fetchDocumentPageImage, LONG_REQUEST_TIMEOUT_MS } from "../../api/
 import { queryKeys, useDocumentOCRReview, useDocumentStatus } from "../../api/hooks";
 import type { ChunkView, OCRPageRetryResult, OCRReviewPage } from "../../api/types";
 import { QueryFallback } from "../../components/QueryFallback";
+import { copyTextToClipboard } from "../../utils/clipboard";
 import { ocrSkipReasonLabel } from "../../utils/enums";
 
 type PageFilter = "all" | "ocr" | "skipped";
@@ -180,14 +181,10 @@ export function OcrReviewDrawer({
   }
 
   async function copyText(text: string) {
-    if (!navigator.clipboard?.writeText) {
-      message.error(t("document.copyFailed"));
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       message.success(t("ocrReview.ocrCopied"));
-    } catch {
+    } else {
       message.error(t("document.copyFailed"));
     }
   }

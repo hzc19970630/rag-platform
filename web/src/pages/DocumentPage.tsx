@@ -22,6 +22,7 @@ import { LoadingBlock, QueryFallback } from "../components/QueryFallback";
 import { DocumentStatusBadge } from "../components/DocumentStatusBadge";
 import { StatusBadge } from "../components/StatusBadge";
 import { usePermissions } from "../session";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { documentFailureText, documentStageLabel, documentStatusLabel } from "../utils/enums";
 import { formatSize, formatTime } from "../utils/format";
 
@@ -88,14 +89,10 @@ export function DocumentPage() {
   const overEditLimit = editByteLength > maxEditBytes || editReasonRunes > maxEditReasonRunes;
 
   async function copyRevisionContent(contentText: string) {
-    if (!navigator.clipboard?.writeText) {
-      message.error(t("document.copyFailed", { defaultValue: "无法写入剪贴板" }));
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(contentText);
+    const ok = await copyTextToClipboard(contentText);
+    if (ok) {
       message.success(t("document.copied", { defaultValue: "已复制片段内容" }));
-    } catch {
+    } else {
       message.error(t("document.copyFailed", { defaultValue: "无法写入剪贴板" }));
     }
   }
