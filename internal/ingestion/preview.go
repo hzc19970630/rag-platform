@@ -248,7 +248,8 @@ func (s *Service) Chunks(ctx context.Context, principal authz.Principal, documen
 // documents are excluded: Delete only flips documents.status to CANCELLED and
 // leaves the row (and its versions) in place.
 func (s *Service) ListDocuments(ctx context.Context, principal authz.Principal, knowledgeBaseID string, filter DocumentFilter, cursor string, limit int) (DocumentPage, error) {
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
+	scope, _, err := s.authorizedKnowledgeBaseScope(ctx, principal, knowledgeBaseID, "read")
+	if err != nil {
 		return DocumentPage{}, err
 	}
 	if len(filter.TagIDs) > maxTagFilters || len(filter.TagIDs) > 0 {
@@ -261,14 +262,27 @@ func (s *Service) ListDocuments(ctx context.Context, principal authz.Principal, 
 		principal.TenantID, knowledgeBaseID, StatusCancelled)
 	switch {
 	case filter.FolderID == "root":
+		if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, "", "read"); err != nil {
+			return DocumentPage{}, err
+		}
 		query = query.Where("folder_id IS NULL")
 	case filter.FolderID != "":
 		folder, err := s.loadFolder(ctx, principal.TenantID, knowledgeBaseID, filter.FolderID)
 		if err != nil {
 			return DocumentPage{}, err
 		}
+		if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, folder.ID, "read"); err != nil {
+			return DocumentPage{}, err
+		}
 		query = query.Where("folder_id IN (SELECT id FROM folders WHERE tenant_id = ? AND knowledge_base_id = ? AND path LIKE ?)",
 			principal.TenantID, knowledgeBaseID, folder.Path+"%")
+	default:
+		if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
+			if len(access.FolderIDs) == 0 {
+				return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
+			}
+			query = query.Where("folder_id IN ?", access.FolderIDs)
+		}
 	}
 	for _, tagID := range filter.TagIDs {
 		query = query.Where("EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = documents.id AND dt.tenant_id = ? AND dt.tag_id = ?)",
@@ -476,7 +490,7 @@ func (s *Service) authorizedCurrentVersion(ctx context.Context, principal authz.
 		}
 		return models.Document{}, models.DocumentVersion{}, fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "read"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "read"); err != nil {
 		return models.Document{}, models.DocumentVersion{}, err
 	}
 	if document.LatestVersionID == "" {

@@ -1355,6 +1355,64 @@ components:
           format: date-time
           type: string
       type: object
+    FolderACLEntry:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        folderId:
+          type: string
+        knowledgeBaseId:
+          type: string
+        role:
+          type: string
+        tenantId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+        userId:
+          type: string
+      type: object
+    FolderACLEntryList:
+      properties:
+        folderId:
+          type: string
+        inherited:
+          items:
+            $ref: '#/components/schemas/InheritedFolderACLEntry'
+          type: array
+        items:
+          items:
+            $ref: '#/components/schemas/FolderACLEntry'
+          type: array
+        knowledgeBaseId:
+          type: string
+      type: object
+    FolderACLUpsertRequest:
+      properties:
+        role:
+          enum:
+            - viewer
+            - editor
+          type: string
+        user_id:
+          type: string
+      required:
+        - role
+        - user_id
+      type: object
+    FolderAccessView:
+      properties:
+        folderIds:
+          items:
+            type: string
+          type: array
+        folderPaths:
+          items:
+            type: string
+          type: array
+      type: object
     FolderCreateRequest:
       properties:
         name:
@@ -1652,6 +1710,19 @@ components:
         wiki_enabled:
           type: boolean
       type: object
+    InheritedFolderACLEntry:
+      properties:
+        role:
+          type: string
+        sourceFolderId:
+          type: string
+        sourceFolderName:
+          type: string
+        sourceFolderPath:
+          type: string
+        userId:
+          type: string
+      type: object
     KnowledgeBase:
       properties:
         aclVersion:
@@ -1723,6 +1794,22 @@ components:
           type: string
       required:
         - name
+      type: object
+    KnowledgeBaseFolderACLItem:
+      properties:
+        entry:
+          $ref: '#/components/schemas/FolderACLEntry'
+        folderName:
+          type: string
+        folderPath:
+          type: string
+      type: object
+    KnowledgeBaseFolderACLList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/KnowledgeBaseFolderACLItem'
+          type: array
       type: object
     KnowledgeBaseList:
       properties:
@@ -2783,6 +2870,10 @@ components:
           items:
             type: string
           type: array
+        folderScopes:
+          additionalProperties:
+            $ref: '#/components/schemas/FolderAccessView'
+          type: object
         knowledgeBaseIds:
           items:
             type: string
@@ -2795,6 +2886,12 @@ components:
           type: string
         tenantId:
           type: string
+        writableFolderIds:
+          additionalProperties:
+            items:
+              type: string
+            type: array
+          type: object
       type: object
     SearchRequest:
       properties:
@@ -4998,6 +5095,93 @@ paths:
       summary: PATCH /api/v1/folders/{folderID}
       tags:
         - documents
+  /api/v1/folders/{folderID}/acl:
+    get:
+      operationId: get_folders_folderID_acl
+      parameters:
+        - in: path
+          name: folderID
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FolderACLEntryList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/folders/{folderID}/acl
+      tags:
+        - documents
+    post:
+      operationId: post_folders_folderID_acl
+      parameters:
+        - in: path
+          name: folderID
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FolderACLUpsertRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FolderACLEntry'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/folders/{folderID}/acl
+      tags:
+        - documents
+  /api/v1/folders/{folderID}/acl/{userID}:
+    delete:
+      operationId: delete_folders_folderID_acl_userID
+      parameters:
+        - in: path
+          name: folderID
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: userID
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No content
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: DELETE /api/v1/folders/{folderID}/acl/{userID}
+      tags:
+        - documents
   /api/v1/graph/runs/{runId}:
     get:
       operationId: get_graph_runs_runId
@@ -5628,6 +5812,33 @@ paths:
       summary: POST /api/v1/knowledge-bases/{id}/embedding-migration/{migrationId}/rollback
       tags:
         - embedding-migration
+  /api/v1/knowledge-bases/{id}/folder-acls:
+    get:
+      operationId: get_knowledge_bases_id_folder_acls
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KnowledgeBaseFolderACLList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/knowledge-bases/{id}/folder-acls
+      tags:
+        - knowledge-bases
   /api/v1/knowledge-bases/{id}/folders:
     get:
       operationId: get_knowledge_bases_id_folders

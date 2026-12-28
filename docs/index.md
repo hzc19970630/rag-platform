@@ -2,7 +2,7 @@
 
 面向企业内部知识库的多租户 RAG 平台：把数字文档、扫描页与结构化表格加工成可治理、可检索、可追溯的证据，并输出带引用的答案。
 
-当前版本：[v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0)（`main` 未发版增量含视觉 OCR、Office 媒体、列式表格 `tablehouse`/工具调用、Valkey 8.1 与操作级并发 RLS）
+当前版本：[v0.4.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.0)（包含文件夹级 ACL B6-c、OCR 逐页复核 B7a、分块不可变修订 B24、视觉 OCR 与多模态解析、列式表格 `tablehouse`/工具调用、Valkey 8.1 与操作级并发 RLS）
 
 ## 核心能力
 

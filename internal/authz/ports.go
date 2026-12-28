@@ -13,6 +13,8 @@ type TenantPolicyData struct {
 	Memberships          []models.Membership
 	KnowledgeBases       []models.KnowledgeBase
 	KnowledgeBaseMembers []models.KnowledgeBaseMember
+	Folders              []models.Folder
+	FolderACLEntries     []models.FolderACLEntry
 }
 
 // PolicyStore owns the membership projection and the authorization revision.
@@ -22,16 +24,32 @@ type PolicyStore interface {
 	BumpRevision(ctx context.Context, tenantID string) (int64, error)
 }
 
+// FolderPathLoader is an optional extension of PolicyStore that resolves one
+// folder's materialized path on demand when a folder was just created outside
+// a cached tenant policy snapshot.
+type FolderPathLoader interface {
+	LoadFolderPath(ctx context.Context, tenantID, knowledgeBaseID, folderID string) (string, bool, error)
+}
+
 // ScopeSubject is the persisted half of a scope: the role and the knowledge
-// bases the subject can read. API-key narrowing stays in the service.
+// bases the subject can read (plus optional folder-level narrowing/write sets).
+// API-key narrowing stays in the service.
 type ScopeSubject struct {
-	Role             string
-	KnowledgeBaseIDs []string
+	Role              string
+	KnowledgeBaseIDs  []string
+	FolderScopes      map[string]FolderAccess
+	WritableFolderIDs map[string][]string
 }
 
 // ScopeStore resolves the role-derived scope for one subject.
 type ScopeStore interface {
 	Subject(ctx context.Context, tenantID, userID string) (ScopeSubject, bool, error)
+}
+
+// ResourceFolderResolver resolves chunk or document ids to their owning folder
+// id for FilterReadable when a caller's scope is narrowed by folder ACLs.
+type ResourceFolderResolver interface {
+	ResolveResourceFolders(ctx context.Context, tenantID string, chunkIDs, documentIDs []string) (chunkFolders, documentFolders map[string]string, err error)
 }
 
 // AuditFilter carries the already-authorized filters of one audit query.

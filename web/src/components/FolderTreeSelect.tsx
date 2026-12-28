@@ -9,6 +9,7 @@ type Props = {
   value?: string;
   onChange: (value: string) => void;
   disabledValues?: string[];
+  disableRoot?: boolean;
   placeholder?: string;
   ariaLabel?: string;
   style?: CSSProperties;
@@ -24,7 +25,7 @@ type TreeNode = {
 // Same hierarchy as the knowledge base folder tree: the knowledge base itself
 // is the root node, real folders nest below it.
 export function FolderTreeSelect(props: Props) {
-  const { folders, knowledgeBaseName, value, onChange, disabledValues, placeholder, ariaLabel, style } = props;
+  const { folders, knowledgeBaseName, value, onChange, disabledValues, disableRoot = false, placeholder, ariaLabel, style } = props;
   const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
 
   const allKeys = useMemo(() => [FOLDER_ROOT, ...folders.map((folder) => folder.id)], [folders]);
@@ -35,9 +36,10 @@ export function FolderTreeSelect(props: Props) {
   const disabled = useMemo(() => new Set(disabledValues ?? []), [disabledValues]);
 
   const treeData = useMemo<TreeNode[]>(() => {
+    const knownIDs = new Set(folders.map((folder) => folder.id));
     const children = new Map<string, Folder[]>();
     for (const folder of folders) {
-      const parent = folder.parentId ?? "";
+      const parent = folder.parentId && knownIDs.has(folder.parentId) ? folder.parentId : "";
       const list = children.get(parent) ?? [];
       list.push(folder);
       children.set(parent, list);
@@ -59,9 +61,10 @@ export function FolderTreeSelect(props: Props) {
     return [{
       value: FOLDER_ROOT,
       title: knowledgeBaseName,
+      disabled: disableRoot || disabled.has(FOLDER_ROOT),
       ...(nodes.length > 0 ? { children: nodes } : {}),
     }];
-  }, [folders, knowledgeBaseName, disabled]);
+  }, [folders, knowledgeBaseName, disabled, disableRoot]);
 
   return (
     <TreeSelect

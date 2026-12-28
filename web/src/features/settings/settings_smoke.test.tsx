@@ -8,6 +8,7 @@ import type { KnowledgeBase } from "../../api/types";
 import { SessionProvider } from "../../session";
 import { configurationFixture, meWith, retrievalSchemaFixture } from "../../test/fixtures";
 import i18n from "../../i18n";
+import { roleLabel } from "../../utils/enums";
 import { BasicSettings } from "./BasicSettings";
 import { DangerZone } from "./DangerZone";
 import { DataSourceSettings } from "./DataSourceSettings";
@@ -310,5 +311,163 @@ describe("tenant configuration and preview", () => {
     const page = renderPanel(<ConfigPreviewContent preview={preview} />);
     expect(page.container.textContent).toContain("top_k");
     expect(page.container.textContent).toContain("1");
+  });
+
+  it("renders folder-level ACL list and modal grant workflow", async () => {
+    const { FolderACLModal } = await import("./FolderACLModal");
+    let granted = false;
+    const fetchMock = stubFetch((url, init) => {
+      if (url.endsWith("/members")) return { items: [] };
+      if (url.endsWith("/folder-acls")) {
+        return {
+          items: [{
+            entry: {
+              tenantId: "tenant-1", knowledgeBaseId: "kb-1", folderId: "fld-1",
+              userId: "member-a", role: "editor", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+            },
+            folderName: "Engineering",
+            folderPath: "/Engineering/",
+          }],
+        };
+      }
+      if (url.endsWith("/folders/fld-2/acl") && (!init || init.method === undefined)) {
+        return {
+          folderId: "fld-2",
+          knowledgeBaseId: "kb-1",
+          items: granted ? [{
+            tenantId: "tenant-1", knowledgeBaseId: "kb-1", folderId: "fld-2",
+            userId: "viewer-b", role: "viewer", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+          }] : [],
+          inherited: [{
+            sourceFolderId: "fld-1",
+            sourceFolderName: "Engineering",
+            sourceFolderPath: "/Engineering/",
+            userId: "member-a",
+            role: "editor",
+          }],
+        };
+      }
+      if (url.endsWith("/folders/fld-2/acl") && init?.method === "POST") {
+        granted = true;
+        return { folderId: "fld-2", userId: "viewer-b", role: "viewer" };
+      }
+      return {};
+    });
+
+    const settingsView = renderPanel(<MembersSettings knowledgeBaseId="kb-1" ownerId="user-1" canManage />);
+    await waitFor(() => expect(settingsView.container.textContent).toContain("/Engineering/"));
+    expect(settingsView.container.textContent).toContain("member-a");
+    settingsView.unmount();
+
+    const folder = {
+      id: "fld-2", knowledgeBaseId: "kb-1", parentId: "fld-1", name: "Specs",
+      path: "/Engineering/Specs/", depth: 2, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+    };
+    renderPanel(<FolderACLModal folder={folder} knowledgeBaseId="kb-1" onClose={() => undefined} />, ["knowledge_base:read", "knowledge_base:manage_members"]);
+    expect(await screen.findByText("member-a")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(i18n.t("members.userId")), { target: { value: "viewer-b" } });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("members.add") }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/folders/fld-2/acl"), expect.objectContaining({ method: "POST" })));
+  });
+
+  it("renders readable folder hierarchy paths and warns on redundant space-vs-folder grants", async () => {
+    const { FolderACLModal } = await import("./FolderACLModal");
+    let kbMembers = [
+      { knowledgeBaseId: "kb-1", tenantId: "tenant-1", userId: "user-1", role: "admin", createdAt: "2026-11-01T00:00:00Z" },
+      { knowledgeBaseId: "kb-1", tenantId: "tenant-1", userId: "viewer-a", role: "viewer", createdAt: "2026-11-01T00:00:00Z" },
+    ];
+    const fetchMock = stubFetch((url, init) => {
+      if (url.endsWith("/knowledge-bases/kb-1/folders")) {
+        return {
+          items: [
+            { id: "fld-root", knowledgeBaseId: "kb-1", parentId: "", name: "研发部", path: "/fld-root/", depth: 1, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z" },
+            { id: "fld-child", knowledgeBaseId: "kb-1", parentId: "fld-root", name: "架构规范", path: "/fld-root/fld-child/", depth: 2, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z" },
+          ],
+        };
+      }
+      if (url.endsWith("/members/viewer-a") && init?.method === "DELETE") {
+        kbMembers = kbMembers.filter((m) => m.userId !== "viewer-a");
+        return {};
+      }
+      if (url.endsWith("/members")) return { items: kbMembers };
+      if (url.endsWith("/folder-acls")) {
+        return {
+          items: [
+            {
+              entry: {
+                tenantId: "tenant-1", knowledgeBaseId: "kb-1", folderId: "fld-child",
+                userId: "viewer-a", role: "viewer", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+              },
+              folderName: "架构规范",
+              folderPath: "/fld-root/fld-child/",
+            },
+            {
+              entry: {
+                tenantId: "tenant-1", knowledgeBaseId: "kb-1", folderId: "fld-root",
+                userId: "folder-only-u", role: "viewer", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+              },
+              folderName: "研发部",
+              folderPath: "/fld-root/",
+            },
+          ],
+        };
+      }
+      if (url.endsWith("/folders/fld-child/acl")) {
+        return {
+          folderId: "fld-child",
+          knowledgeBaseId: "kb-1",
+          items: [],
+          inherited: [{
+            sourceFolderId: "fld-root",
+            sourceFolderName: "研发部",
+            sourceFolderPath: "/fld-root/",
+            userId: "viewer-a",
+            role: "viewer",
+          }],
+        };
+      }
+      return {};
+    });
+
+    const settingsView = renderPanel(<MembersSettings knowledgeBaseId="kb-1" ownerId="user-1" canManage />);
+    await waitFor(() => expect(settingsView.container.textContent).toContain("/研发部/架构规范/"));
+    expect(settingsView.container.textContent).not.toContain("/fld-root/");
+    expect(settingsView.container.textContent).toContain(i18n.t("folder.aclCoveredByKbTag"));
+
+    // Typing a folder-only user in "Add member" displays the expansion notice.
+    fireEvent.change(screen.getByLabelText(i18n.t("members.userId")), { target: { value: "folder-only-u" } });
+    expect(await screen.findByText(i18n.t("folder.aclUpgradeToKbInfo", { user: "folder-only-u", count: 1 }))).toBeInTheDocument();
+
+    // Converting an overlapping KB viewer to folder-only removes KB membership and keeps folder grant.
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("folder.aclConvertToFolderOnly") }));
+    fireEvent.click(await screen.findByRole("button", { name: /^(?:确\s*认|Confirm)$/i }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/members/viewer-a"), expect.objectContaining({ method: "DELETE" })));
+    settingsView.unmount();
+
+    // Modal resolves ID paths for header + inherited entry and warns on overlapping viewer grant.
+    const childFolder = {
+      id: "fld-child", knowledgeBaseId: "kb-1", parentId: "fld-root", name: "架构规范",
+      path: "/fld-root/fld-child/", depth: 2, createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+    };
+    kbMembers = [
+      { knowledgeBaseId: "kb-1", tenantId: "tenant-1", userId: "user-1", role: "admin", createdAt: "2026-11-01T00:00:00Z" },
+      { knowledgeBaseId: "kb-1", tenantId: "tenant-1", userId: "viewer-a", role: "viewer", createdAt: "2026-11-01T00:00:00Z" },
+    ];
+    renderPanel(<FolderACLModal folder={childFolder} knowledgeBaseId="kb-1" ownerId="user-1" onClose={() => undefined} />, ["knowledge_base:read", "knowledge_base:manage_members"]);
+    await waitFor(() => expect(document.body.textContent).toContain("/研发部/架构规范/"));
+    expect(document.body.textContent).toContain(i18n.t("folder.aclFromParent", { path: "/研发部/" }));
+    expect(document.body.textContent).toContain(i18n.t("folder.aclCoveredByKbInline", { kbRole: roleLabel(i18n.t, "viewer") }));
+    expect(document.body.textContent).not.toContain("/fld-root/");
+
+    fireEvent.change(screen.getByLabelText(i18n.t("members.userId")), { target: { value: "viewer-a" } });
+    await waitFor(() =>
+      expect(document.body.textContent).toContain(
+        i18n.t("folder.aclMemberOverlapWarning", {
+          user: "viewer-a",
+          kbRole: roleLabel(i18n.t, "viewer"),
+          folderRole: roleLabel(i18n.t, "viewer"),
+        }),
+      ),
+    );
   });
 });

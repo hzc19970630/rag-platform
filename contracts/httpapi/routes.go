@@ -174,6 +174,8 @@ var Routes = []Route{
 		Request: jsonBody((*KnowledgeBaseMemberCreateRequest)(nil)), Success: created((*KnowledgeBaseMember)(nil)), Errors: commonErrors},
 	{Method: http.MethodDelete, Path: "/api/v1/knowledge-bases/{id}/members/{userID}", OperationID: "delete_knowledge_bases_id_members_userID", Tag: "knowledge-bases",
 		Success: noContent(), Errors: deleteErrors},
+	{Method: http.MethodGet, Path: "/api/v1/knowledge-bases/{id}/folder-acls", OperationID: "get_knowledge_bases_id_folder_acls", Tag: "knowledge-bases",
+		Success: ok((*KnowledgeBaseFolderACLList)(nil)), Errors: commonErrors},
 
 	// documents
 	{Method: http.MethodGet, Path: "/api/v1/knowledge-bases/{id}/documents", OperationID: "get_knowledge_bases_id_documents", Tag: "documents",
@@ -245,6 +247,12 @@ var Routes = []Route{
 	{Method: http.MethodPatch, Path: "/api/v1/folders/{folderID}", OperationID: "patch_folders_folderID", Tag: "documents",
 		Request: jsonBody((*FolderUpdateRequest)(nil)), Success: ok((*Folder)(nil)), Errors: commonErrors},
 	{Method: http.MethodDelete, Path: "/api/v1/folders/{folderID}", OperationID: "delete_folders_folderID", Tag: "documents",
+		Success: noContent(), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/folders/{folderID}/acl", OperationID: "get_folders_folderID_acl", Tag: "documents",
+		Success: ok((*FolderACLEntryList)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/folders/{folderID}/acl", OperationID: "post_folders_folderID_acl", Tag: "documents",
+		Request: jsonBody((*FolderACLUpsertRequest)(nil)), Success: ok((*FolderACLEntry)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/folders/{folderID}/acl/{userID}", OperationID: "delete_folders_folderID_acl_userID", Tag: "documents",
 		Success: noContent(), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/knowledge-bases/{id}/tags", OperationID: "get_knowledge_bases_id_tags", Tag: "documents",
 		Success: ok((*TagList)(nil)), Errors: commonErrors},

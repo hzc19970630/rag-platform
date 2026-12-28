@@ -31,25 +31,40 @@ type QueryTarget struct {
 	KnowledgeBaseID string
 }
 
-// ResourceTarget names the object a resource action applies to. Today only the
-// knowledge base is filled in; B6-c adds FolderID (and any future document
-// scope) without changing AuthorizeResource call sites.
+// ResourceTarget names the object a resource action applies to. When
+// FolderID is set, checks target that folder (or a document inside it) via
+// folders.path subtree inheritance. Setting FolderScoped with an empty
+// FolderID targets the root level outside all folders, which requires
+// knowledge-base-level permissions; leaving both zero targets the knowledge
+// base workspace itself.
 type ResourceTarget struct {
 	KnowledgeBaseID string
+	FolderID        string
+	FolderScoped    bool
+}
+
+// FolderAccess describes the folder subtree visible to a non-member of a
+// knowledge base.
+type FolderAccess struct {
+	FolderIDs   []string `json:"folderIds"`
+	FolderPaths []string `json:"folderPaths,omitempty"`
 }
 
 type AuthorizationScope struct {
-	SubjectID        string   `json:"subjectId"`
-	TenantID         string   `json:"tenantId"`
-	KnowledgeBaseIDs []string `json:"knowledgeBaseIds"`
-	ResourceIDs      []string `json:"resourceIds"`
-	Capabilities     []string `json:"capabilities"`
-	ACLVersion       string   `json:"aclVersion"`
+	SubjectID         string                  `json:"subjectId"`
+	TenantID          string                  `json:"tenantId"`
+	KnowledgeBaseIDs  []string                `json:"knowledgeBaseIds"`
+	ResourceIDs       []string                `json:"resourceIds"`
+	Capabilities      []string                `json:"capabilities"`
+	ACLVersion        string                  `json:"aclVersion"`
+	FolderScopes      map[string]FolderAccess `json:"folderScopes,omitempty"`
+	WritableFolderIDs map[string][]string     `json:"writableFolderIds,omitempty"`
 }
 
 type ResourceRef struct {
 	TenantID        string
 	KnowledgeBaseID string
+	FolderID        string
 	ResourceID      string
 	ResourceType    string
 }

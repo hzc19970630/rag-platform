@@ -59,8 +59,16 @@ func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRe
 	if expression == "" || request.TopK <= 0 || len(request.KnowledgeBaseIDs) == 0 {
 		return nil, nil
 	}
+	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	if denyAll {
+		return nil, nil
+	}
 	query := bm25RecallQuery
 	args := []any{request.TenantID, request.KnowledgeBaseIDs, status.EvidenceReady, status.EvidenceReady, expression}
+	if folderClause != "" {
+		query = strings.Replace(query, "ORDER BY score DESC", "  AND "+folderClause+"\nORDER BY score DESC", 1)
+		args = append(args, folderArgs...)
+	}
 	if len(request.TagIDs) > 0 {
 		query = strings.Replace(query, "ORDER BY score DESC", bm25TagFilter+"ORDER BY score DESC", 1)
 		args = append(args, request.TenantID, request.TagIDs, len(request.TagIDs))

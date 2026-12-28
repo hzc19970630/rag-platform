@@ -164,6 +164,10 @@ func tenantRole(role string) string { return "tenant_" + role }
 
 func kbRole(role, id string) string { return "kb_" + role + ":" + id }
 
+func folderACLRole(role, kbID, folderID string) string {
+	return "fld_" + role + ":" + kbID + ":" + folderID
+}
+
 func validTenantRole(role string) bool {
 	switch role {
 	case "owner", "admin", "member", "viewer":

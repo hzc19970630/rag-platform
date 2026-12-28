@@ -12,7 +12,15 @@ type DeepRequired<T> = T extends (infer U)[]
     : T;
 type WithOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 
-export type Scope = DeepRequired<NonNullable<Schemas["MeResponse"]["scope"]>>;
+export type FolderAccess = DeepRequired<Schemas["FolderAccessView"]>;
+
+export type Scope = Omit<
+  DeepRequired<NonNullable<Schemas["MeResponse"]["scope"]>>,
+  "folderScopes" | "writableFolderIds"
+> & {
+  folderScopes?: Record<string, FolderAccess>;
+  writableFolderIds?: Record<string, string[]>;
+};
 
 export type MeResponse = {
   principal: DeepRequired<NonNullable<Schemas["MeResponse"]["principal"]>>;
@@ -100,9 +108,12 @@ export type DocumentStatus = Omit<
   DeepRequired<Schemas["DocumentStatus"]>,
   "document" | "version" | "pipeline" | "stages"
 > & {
-  document: Pick<
-    DeepRequired<Schemas["Document"]>,
-    "id" | "knowledgeBaseId" | "filename" | "mimeType" | "status"
+  document: WithOptional<
+    Pick<
+      DeepRequired<Schemas["Document"]>,
+      "id" | "knowledgeBaseId" | "filename" | "mimeType" | "status" | "folderId"
+    >,
+    "folderId"
   >;
   version: WithOptional<
     Pick<DeepRequired<Schemas["DocumentVersion"]>, "id" | "status" | "errorCode" | "errorMessage">,
@@ -136,6 +147,16 @@ export type DocumentSummary = Omit<
 export type Folder = DeepRequired<Schemas["Folder"]>;
 
 export type FolderList = DeepRequired<Schemas["FolderList"]>;
+
+export type FolderACLEntry = DeepRequired<Schemas["FolderACLEntry"]>;
+
+export type InheritedFolderACLEntry = DeepRequired<Schemas["InheritedFolderACLEntry"]>;
+
+export type FolderACLView = DeepRequired<Schemas["FolderACLEntryList"]>;
+
+export type KnowledgeBaseFolderACLItem = DeepRequired<Schemas["KnowledgeBaseFolderACLItem"]>;
+
+export type KnowledgeBaseFolderACLList = DeepRequired<Schemas["KnowledgeBaseFolderACLList"]>;
 
 export type Tag = DeepRequired<Schemas["Tag"]>;
 

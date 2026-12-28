@@ -62,4 +62,38 @@ describe("usePermissions", () => {
     expect(result.current.canAdmin).toBe(true);
     expect(result.current.canOperate).toBe(true);
   });
+
+  it("evaluates folder-restricted scopes and additive writable folders", () => {
+    const base = meWith(["knowledge_base:read", "knowledge_base:write"]);
+    const folderViewerMe = {
+      ...base,
+      scope: {
+        ...base.scope,
+        folderScopes: { "kb-1": { folderIds: ["fld-pub"], folderPaths: ["/Public/"] } },
+      },
+    };
+    const viewerHook = renderHook(() => usePermissions(), {
+      wrapper: ({ children }: { children: ReactNode }) => <SessionProvider value={folderViewerMe}>{children}</SessionProvider>,
+    });
+    expect(viewerHook.result.current.isFolderRestricted("kb-1")).toBe(true);
+    expect(viewerHook.result.current.hasAnyFolderWrite("kb-1")).toBe(false);
+    expect(viewerHook.result.current.canWriteInFolder("kb-1", "fld-pub")).toBe(false);
+    expect(viewerHook.result.current.canWriteInFolder("kb-1", "")).toBe(false);
+
+    const folderEditorMe = {
+      ...base,
+      scope: {
+        ...base.scope,
+        folderScopes: { "kb-1": { folderIds: ["fld-sub"], folderPaths: ["/Public/Sub/"] } },
+        writableFolderIds: { "kb-1": ["fld-sub"] },
+      },
+    };
+    const editorHook = renderHook(() => usePermissions(), {
+      wrapper: ({ children }: { children: ReactNode }) => <SessionProvider value={folderEditorMe}>{children}</SessionProvider>,
+    });
+    expect(editorHook.result.current.hasAnyFolderWrite("kb-1")).toBe(true);
+    expect(editorHook.result.current.canWriteInFolder("kb-1", "")).toBe(false);
+    expect(editorHook.result.current.canWriteInFolder("kb-1", "fld-pub")).toBe(false);
+    expect(editorHook.result.current.canWriteInFolder("kb-1", "fld-sub")).toBe(true);
+  });
 });

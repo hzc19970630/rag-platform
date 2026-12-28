@@ -44,7 +44,8 @@ API Key 的能力是闭集，不能签发/撤销 Key，也不能访问运维接�
 | 场景 | 接口 |
 | --- | --- |
 | 健康检查 | `GET /healthz`、`GET /readyz` |
-| 知识库 | `GET/POST /api/v1/knowledge-bases`、`GET/PATCH/DELETE /api/v1/knowledge-bases/:id` |
+| 知识库 | `GET/POST /api/v1/knowledge-bases`、`GET/PATCH/DELETE /api/v1/knowledge-bases/:id`、`GET /api/v1/knowledge-bases/:id/folder-acls` |
+| 文件夹与权限 | `GET/POST /api/v1/knowledge-bases/:id/folders`、`PATCH/DELETE /api/v1/folders/:folderID`、`GET/POST /api/v1/folders/:folderID/acl`、`DELETE /api/v1/folders/:folderID/acl/:userID` |
 | 文档 | `POST /api/v1/knowledge-bases/:id/documents`、`GET /api/v1/documents/:id` |
 | 预览与 Chunk | `GET /api/v1/documents/:id/content`、`GET /api/v1/documents/:id/chunks` |
 | 检索 | `POST /api/v1/search` |

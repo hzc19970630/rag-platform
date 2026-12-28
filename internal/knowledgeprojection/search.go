@@ -124,8 +124,16 @@ func (s *Service) searchScope(ctx context.Context, scope authz.AuthorizationScop
 		limit = 50
 	}
 
-	keywordHits, keywordErr := s.searchKnowledgeKeyword(ctx, scope.TenantID, knowledgeBaseID, query, limit)
-	vectorHits, vectorErr := s.searchKnowledgeVector(ctx, scope.TenantID, knowledgeBaseID, query, limit)
+	fetchLimit := limit
+	if _, restricted := scope.FolderScopes[knowledgeBaseID]; restricted && fetchLimit < 50 {
+		fetchLimit *= 4
+		if fetchLimit > 50 {
+			fetchLimit = 50
+		}
+	}
+
+	keywordHits, keywordErr := s.searchKnowledgeKeyword(ctx, scope.TenantID, knowledgeBaseID, query, fetchLimit)
+	vectorHits, vectorErr := s.searchKnowledgeVector(ctx, scope.TenantID, knowledgeBaseID, query, fetchLimit)
 	if keywordErr != nil && vectorErr != nil {
 		return SearchResult{}, fmt.Errorf("knowledge recall failed: keyword: %v; vector: %v", keywordErr, vectorErr)
 	}

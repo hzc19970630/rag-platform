@@ -76,3 +76,8 @@ const (
 func SortCandidates(candidates []Candidate) {
 	retrieval.SortCandidates(candidates)
 }
+
+var (
+	FolderSQLFilter      = retrieval.FolderSQLFilter
+	HasRestrictedFolders = retrieval.HasRestrictedFolders
+)

@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 151
+const businessRouteCount = 155
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -177,6 +177,7 @@ func TestOpenAPIDocumentsMigratedRequestBodies(t *testing.T) {
 		"POST /api/v1/auth/dev-login":                                  "DevLoginRequest",
 		"POST /api/v1/chunks/{chunkID}/revisions":                      "ChunkEditRequest",
 		"PATCH /api/v1/connectors/{id}":                                "ConnectorUpdateRequest",
+		"POST /api/v1/folders/{folderID}/acl":                          "FolderACLUpsertRequest",
 		"POST /api/v1/graph/snapshots/{snapshotId}/review":             "GraphReviewRequest",
 		"POST /api/v1/knowledge-bases":                                 "KnowledgeBaseCreateRequest",
 		"PATCH /api/v1/knowledge-bases/{id}":                           "KnowledgeBaseUpdateRequest",
@@ -242,6 +243,7 @@ func TestOpenAPIRequestSchemasMatchContractDTOs(t *testing.T) {
 		{"POST /api/v1/auth/dev-login", "DevLoginRequest", contract.DevLoginRequest{}},
 		{"POST /api/v1/chunks/{chunkID}/revisions", "ChunkEditRequest", contract.ChunkEditRequest{}},
 		{"PATCH /api/v1/connectors/{id}", "ConnectorUpdateRequest", contract.ConnectorUpdateRequest{}},
+		{"POST /api/v1/folders/{folderID}/acl", "FolderACLUpsertRequest", contract.FolderACLUpsertRequest{}},
 		{"POST /api/v1/graph/snapshots/{snapshotId}/review", "GraphReviewRequest", contract.GraphReviewRequest{}},
 		{"POST /api/v1/knowledge-bases", "KnowledgeBaseCreateRequest", contract.KnowledgeBaseCreateRequest{}},
 		{"PATCH /api/v1/knowledge-bases/{id}", "KnowledgeBaseUpdateRequest", contract.KnowledgeBaseUpdateRequest{}},
@@ -309,6 +311,8 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 		{"POST /api/v1/documents/{id}/tables/rebuild", "DocumentView", contract.DocumentView{}},
 		{"GET /api/v1/documents/{id}/versions", "DocumentVersionPage", contract.DocumentVersionPage{}},
 		{"POST /api/v1/documents/{id}/versions/{versionID}/activate", "DocumentView", contract.DocumentView{}},
+		{"GET /api/v1/folders/{folderID}/acl", "FolderACLEntryList", contract.FolderACLEntryList{}},
+		{"POST /api/v1/folders/{folderID}/acl", "FolderACLEntry", contract.FolderACLEntry{}},
 		{"GET /api/v1/graph/runs/{runId}", "GraphRunDetail", contract.GraphRunDetail{}},
 		{"GET /api/v1/graph/snapshots/{snapshotId}", "GraphSnapshotDetail", contract.GraphSnapshotDetail{}},
 		{"GET /api/v1/knowledge-bases", "KnowledgeBaseList", contract.KnowledgeBaseList{}},
@@ -324,6 +328,7 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 		{"GET /api/v1/knowledge-bases/{id}/knowledge/search", "KnowledgeSearchResult", contract.KnowledgeSearchResult{}},
 		{"GET /api/v1/knowledge-bases/{id}/members", "KnowledgeBaseMemberList", contract.KnowledgeBaseMemberList{}},
 		{"POST /api/v1/knowledge-bases/{id}/members", "KnowledgeBaseMember", contract.KnowledgeBaseMember{}},
+		{"GET /api/v1/knowledge-bases/{id}/folder-acls", "KnowledgeBaseFolderACLList", contract.KnowledgeBaseFolderACLList{}},
 		{"GET /api/v1/knowledge-bases/{id}/projection", "ProjectionState", contract.ProjectionState{}},
 		{"GET /api/v1/knowledge-bases/{id}/wiki/pages", "WikiPageList", contract.WikiPageList{}},
 		{"POST /api/v1/knowledge-bases/{id}/wiki/rebuild", "StartResult", contract.StartResult{}},

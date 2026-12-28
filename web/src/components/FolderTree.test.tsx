@@ -78,4 +78,36 @@ describe("FolderTree", () => {
     fireEvent.change(search, { target: { value: "con" } });
     expect(screen.getByText("Contracts")).toBeInTheDocument();
   });
+
+  it("mounts orphan folders at root, blocks root selection when restricted, and exposes folder ACL trigger", async () => {
+    const orphanChild = {
+      id: "fld-child",
+      knowledgeBaseId: "kb-1",
+      parentId: "missing-parent",
+      name: "Specs",
+      path: "/Contracts/Specs/",
+      depth: 2,
+      createdAt: "2026-11-01T00:00:00Z",
+      updatedAt: "2026-11-01T00:00:00Z",
+    };
+    const onSelect = vi.fn();
+    const onManageACL = vi.fn();
+    renderTree({
+      folders: [orphanChild],
+      folderRestricted: true,
+      canWrite: true,
+      canWriteFolder: () => true,
+      canDeleteFolder: () => false,
+      canManageACL: true,
+      onSelect,
+      onManageACL,
+    });
+    expect(screen.getByText("Specs")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Test KB"));
+    expect(onSelect).not.toHaveBeenCalledWith("root");
+    fireEvent.click(screen.getByRole("button", { name: "文件夹操作" }));
+    expect(screen.queryByText("删除")).toBeNull();
+    fireEvent.click(await screen.findByText("文件夹权限"));
+    expect(onManageACL).toHaveBeenCalledWith(orphanChild);
+  });
 });

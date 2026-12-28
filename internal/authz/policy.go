@@ -28,12 +28,18 @@ m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && regex
 
 const authorizationChangedChannel = "authorization.policy_changed"
 
+type folderPathMeta struct {
+	KnowledgeBaseID string
+	Path            string
+}
+
 // tenantPolicy is an immutable Casbin projection for one tenant. Building it
-// only reads that tenant's memberships and knowledge bases, so a change in one
-// tenant never rebuilds another tenant's policy.
+// only reads that tenant's memberships, knowledge bases and folder ACLs, so a
+// change in one tenant never rebuilds another tenant's policy.
 type tenantPolicy struct {
-	enforcer *casbin.Enforcer
-	revision int64
+	enforcer    *casbin.Enforcer
+	revision    int64
+	folderPaths map[string]folderPathMeta
 }
 
 func newEnforcer() (*casbin.Enforcer, error) {
@@ -121,14 +127,14 @@ func (s *Service) InvalidateTenant(tenantID string) {
 	s.mu.Unlock()
 }
 
-// buildTenantPolicy projects one tenant's memberships and knowledge bases into
-// Casbin policies. The policy is a projection of membership tables, never a
-// second source of truth, so it is built in memory instead of being persisted
-// to casbin_rule.
-func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer, error) {
+// buildTenantPolicy projects one tenant's memberships, knowledge bases and
+// folder ACL entries into Casbin policies. The policy is a projection of
+// database tables, never a second source of truth, so it is built in memory
+// instead of being persisted to casbin_rule.
+func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer, map[string]folderPathMeta, error) {
 	next, err := newEnforcer()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	knowledgeBases := data.KnowledgeBases
@@ -136,21 +142,34 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 	for _, knowledgeBase := range knowledgeBases {
 		kbByID[knowledgeBase.ID] = struct{}{}
 	}
+	folderPaths := make(map[string]folderPathMeta, len(data.Folders))
+	for _, folder := range data.Folders {
+		if _, ok := kbByID[folder.KnowledgeBaseID]; !ok {
+			continue
+		}
+		folderPaths[folder.ID] = folderPathMeta{
+			KnowledgeBaseID: folder.KnowledgeBaseID,
+			Path:            folder.Path,
+		}
+	}
 
 	for _, membership := range data.Memberships {
 		if _, err := next.AddGroupingPolicy(membership.UserID, tenantRole(membership.Role), tenantID); err != nil {
-			return nil, fmt.Errorf("add tenant policy: %w", err)
+			return nil, nil, fmt.Errorf("add tenant policy: %w", err)
 		}
 		if membership.Role == "owner" || membership.Role == "admin" {
 			if _, err := next.AddPolicy(tenantRole(membership.Role), tenantID, "/knowledge-bases", "read|write|delete|manage_members", "allow"); err != nil {
-				return nil, fmt.Errorf("add tenant collection policy: %w", err)
+				return nil, nil, fmt.Errorf("add tenant collection policy: %w", err)
 			}
 		}
 	}
-	for range knowledgeBases {
+	if len(knowledgeBases) > 0 {
 		for _, role := range []string{"owner", "admin"} {
 			if _, err := next.AddPolicy(tenantRole(role), tenantID, "/knowledge-bases/:id", "read|write|delete|manage_members", "allow"); err != nil {
-				return nil, fmt.Errorf("add tenant resource policy: %w", err)
+				return nil, nil, fmt.Errorf("add tenant resource policy: %w", err)
+			}
+			if _, err := next.AddPolicy(tenantRole(role), tenantID, "/knowledge-bases/:id/*", "read|write|delete|manage_members", "allow"); err != nil {
+				return nil, nil, fmt.Errorf("add tenant subtree policy: %w", err)
 			}
 		}
 	}
@@ -160,7 +179,7 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		}
 		role := kbRole(member.Role, member.KnowledgeBaseID)
 		if _, err := next.AddGroupingPolicy(member.UserID, role, tenantID); err != nil {
-			return nil, fmt.Errorf("add knowledge base grouping policy: %w", err)
+			return nil, nil, fmt.Errorf("add knowledge base grouping policy: %w", err)
 		}
 		object := resourcePath(member.KnowledgeBaseID)
 		actions := "read"
@@ -170,30 +189,68 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 			actions = "read|write"
 		}
 		if _, err := next.AddPolicy(role, tenantID, object, actions, "allow"); err != nil {
-			return nil, fmt.Errorf("add knowledge base policy: %w", err)
+			return nil, nil, fmt.Errorf("add knowledge base policy: %w", err)
 		}
 		if member.Role == "owner" || member.Role == "admin" {
-			if _, err := next.AddPolicy(role, tenantID, object+"/members", "read|manage_members", "allow"); err != nil {
-				return nil, fmt.Errorf("add member management policy: %w", err)
+			if _, err := next.AddPolicy(role, tenantID, object+"/*", actions, "allow"); err != nil {
+				return nil, nil, fmt.Errorf("add knowledge base full subtree policy: %w", err)
+			}
+		} else {
+			if _, err := next.AddPolicy(role, tenantID, rootResourcePath(member.KnowledgeBaseID), actions, "allow"); err != nil {
+				return nil, nil, fmt.Errorf("add knowledge base root policy: %w", err)
+			}
+			if _, err := next.AddPolicy(role, tenantID, object+"/folders/*", actions, "allow"); err != nil {
+				return nil, nil, fmt.Errorf("add knowledge base folders policy: %w", err)
 			}
 		}
 	}
-	return next, nil
+	for _, entry := range data.FolderACLEntries {
+		meta, ok := folderPaths[entry.FolderID]
+		if !ok {
+			continue
+		}
+		if entry.Role != "viewer" && entry.Role != "editor" {
+			continue
+		}
+		role := folderACLRole(entry.Role, meta.KnowledgeBaseID, entry.FolderID)
+		if _, err := next.AddGroupingPolicy(entry.UserID, role, tenantID); err != nil {
+			return nil, nil, fmt.Errorf("add folder acl grouping policy: %w", err)
+		}
+		if _, err := next.AddPolicy(role, tenantID, resourcePath(meta.KnowledgeBaseID), "read", "allow"); err != nil {
+			return nil, nil, fmt.Errorf("add folder kb discovery policy: %w", err)
+		}
+		actions := "read"
+		if entry.Role == "editor" {
+			actions = "read|write"
+		}
+		if _, err := next.AddPolicy(role, tenantID, folderSubtreePattern(meta.KnowledgeBaseID, meta.Path), actions, "allow"); err != nil {
+			return nil, nil, fmt.Errorf("add folder acl subtree policy: %w", err)
+		}
+	}
+	return next, folderPaths, nil
 }
 
 // authorizeState returns the current revision and that tenant's policy. The
 // revision is read on every call, so a committed ACL change is visible without
 // waiting for a cache TTL; only the expensive policy build is cached.
 func (s *Service) authorizeState(ctx context.Context, tenantID string) (int64, *casbin.Enforcer, error) {
-	revision, err := s.policyStore.CurrentRevision(ctx, tenantID)
+	policy, revision, err := s.authorizeStatePolicy(ctx, tenantID)
 	if err != nil {
 		return 0, nil, err
+	}
+	return revision, policy.enforcer, nil
+}
+
+func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*tenantPolicy, int64, error) {
+	revision, err := s.policyStore.CurrentRevision(ctx, tenantID)
+	if err != nil {
+		return nil, 0, err
 	}
 	s.mu.RLock()
 	policy := s.tenants[tenantID]
 	s.mu.RUnlock()
 	if policy != nil && policy.revision == revision {
-		return revision, policy.enforcer, nil
+		return policy, revision, nil
 	}
 
 	s.refreshMu.Lock()
@@ -203,21 +260,22 @@ func (s *Service) authorizeState(ctx context.Context, tenantID string) (int64, *
 	policy = s.tenants[tenantID]
 	s.mu.RUnlock()
 	if policy != nil && policy.revision == revision {
-		return revision, policy.enforcer, nil
+		return policy, revision, nil
 	}
 	data, err := s.policyStore.LoadTenantPolicy(ctx, tenantID)
 	if err != nil {
-		return 0, nil, err
+		return nil, 0, err
 	}
-	next, err := buildTenantPolicy(tenantID, data)
+	next, folderPaths, err := buildTenantPolicy(tenantID, data)
 	if err != nil {
-		return 0, nil, err
+		return nil, 0, err
 	}
+	built := &tenantPolicy{enforcer: next, revision: revision, folderPaths: folderPaths}
 	s.mu.Lock()
-	s.tenants[tenantID] = &tenantPolicy{enforcer: next, revision: revision}
+	s.tenants[tenantID] = built
 	s.revisionByTenant[tenantID] = revision
 	s.mu.Unlock()
-	return revision, next, nil
+	return built, revision, nil
 }
 
 // BumpRevision is the single mutation point for authorization changes. It

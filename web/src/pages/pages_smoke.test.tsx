@@ -533,4 +533,49 @@ describe("App routing", () => {
     render(<App />);
     expect(await screen.findByText("Test KB")).toBeInTheDocument();
   });
+
+  it("gates upload until a writable folder is selected under folder ACLs", async () => {
+    stubFetch((url) => {
+      if (url.includes("/knowledge-bases/kb-1/folders")) {
+        return {
+          body: {
+            items: [{
+              id: "fld-sub", knowledgeBaseId: "kb-1", parentId: "fld-hidden",
+              name: "WritableSub", path: "/Public/WritableSub/", depth: 2,
+              createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+            }],
+          },
+        };
+      }
+      return { body: pageData(url) };
+    });
+    const baseMe = meWith(["knowledge_base:read", "knowledge_base:write"]);
+    const scopedMe = {
+      ...baseMe,
+      scope: {
+        ...baseMe.scope,
+        folderScopes: { "kb-1": { folderIds: ["fld-sub"], folderPaths: ["/Public/WritableSub/"] } },
+        writableFolderIds: { "kb-1": ["fld-sub"] },
+      },
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <SessionProvider value={scopedMe}>
+            <MemoryRouter initialEntries={["/knowledge-bases/kb-1"]}>
+              <Routes>
+                <Route path="/knowledge-bases/:knowledgeBaseId" element={<KnowledgeBasePage />} />
+              </Routes>
+            </MemoryRouter>
+          </SessionProvider>
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("WritableSub")).toBeInTheDocument();
+    const uploadBtn = screen.getByRole("button", { name: /上传文档/ });
+    expect(uploadBtn).toBeDisabled();
+    fireEvent.click(screen.getByText("WritableSub"));
+    await waitFor(() => expect(screen.getByRole("button", { name: /上传文档/ })).not.toBeDisabled());
+  });
 });

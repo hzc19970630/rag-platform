@@ -33,12 +33,51 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 		kbIDs = append(kbIDs, knowledgeBase.ID)
 	}
 	var kbMembers []models.KnowledgeBaseMember
+	var folders []models.Folder
+	var folderACLEntries []models.FolderACLEntry
 	if len(kbIDs) > 0 {
 		if err := s.db.WithContext(ctx).Where("knowledge_base_id IN ?", kbIDs).Find(&kbMembers).Error; err != nil {
 			return TenantPolicyData{}, fmt.Errorf("load knowledge base memberships: %w", err)
 		}
+		if s.db.Migrator().HasTable(&models.Folder{}) {
+			if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+				Where("knowledge_base_id IN ?", kbIDs).
+				Order("path").
+				Find(&folders).Error; err != nil {
+				return TenantPolicyData{}, fmt.Errorf("load tenant folders: %w", err)
+			}
+		}
+		if s.db.Migrator().HasTable(&models.FolderACLEntry{}) {
+			if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+				Where("knowledge_base_id IN ?", kbIDs).
+				Find(&folderACLEntries).Error; err != nil {
+				return TenantPolicyData{}, fmt.Errorf("load folder acl entries: %w", err)
+			}
+		}
 	}
-	return TenantPolicyData{Memberships: memberships, KnowledgeBases: knowledgeBases, KnowledgeBaseMembers: kbMembers}, nil
+	return TenantPolicyData{
+		Memberships:          memberships,
+		KnowledgeBases:       knowledgeBases,
+		KnowledgeBaseMembers: kbMembers,
+		Folders:              folders,
+		FolderACLEntries:     folderACLEntries,
+	}, nil
+}
+
+func (s *PostgresPolicyStore) LoadFolderPath(ctx context.Context, tenantID, knowledgeBaseID, folderID string) (string, bool, error) {
+	if !s.db.Migrator().HasTable(&models.Folder{}) {
+		return "", false, nil
+	}
+	var folder models.Folder
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("knowledge_base_id = ? AND id = ?", knowledgeBaseID, folderID).
+		First(&folder).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("load folder path: %w", err)
+	}
+	return folder.Path, true, nil
 }
 
 func (s *PostgresPolicyStore) CurrentRevision(ctx context.Context, tenantID string) (int64, error) {

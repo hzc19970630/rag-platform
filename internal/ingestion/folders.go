@@ -30,24 +30,27 @@ type FolderUpdate struct {
 }
 
 func (s *Service) ListFolders(ctx context.Context, principal authz.Principal, knowledgeBaseID string) ([]models.Folder, error) {
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
+	scope, _, err := s.authorizedKnowledgeBaseScope(ctx, principal, knowledgeBaseID, "read")
+	if err != nil {
 		return nil, err
 	}
+	query := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+		Where("knowledge_base_id = ?", knowledgeBaseID)
+	if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
+		if len(access.FolderIDs) == 0 {
+			return []models.Folder{}, nil
+		}
+		query = query.Where("id IN ?", access.FolderIDs)
+	}
 	var rows []models.Folder
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		Where("knowledge_base_id = ?", knowledgeBaseID).
-		Order("path").Find(&rows).Error; err != nil {
+	if err := query.Order("path").Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list folders: %w", err)
 	}
 	return rows, nil
 }
 
 func (s *Service) CreateFolder(ctx context.Context, principal authz.Principal, knowledgeBaseID, name, parentID string) (models.Folder, error) {
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "write"); err != nil {
-		return models.Folder{}, err
-	}
-	name, err := validFolderName(name)
-	if err != nil {
+	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
 		return models.Folder{}, err
 	}
 	var parent *models.Folder
@@ -57,6 +60,13 @@ func (s *Service) CreateFolder(ctx context.Context, principal authz.Principal, k
 			return models.Folder{}, err
 		}
 		parent = &loaded
+	}
+	if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, parentID, "write"); err != nil {
+		return models.Folder{}, err
+	}
+	name, err := validFolderName(name)
+	if err != nil {
+		return models.Folder{}, err
 	}
 	depth := 1
 	pathPrefix := "/"
@@ -84,6 +94,9 @@ func (s *Service) CreateFolder(ctx context.Context, principal authz.Principal, k
 		}
 		return models.Folder{}, fmt.Errorf("create folder: %w", err)
 	}
+	if err := s.bumpAuthorization(ctx, principal.TenantID); err != nil {
+		return models.Folder{}, err
+	}
 	if err := s.recordWorkspaceAudit(ctx, principal, "create", "folder", folder.ID, name); err != nil {
 		return models.Folder{}, err
 	}
@@ -95,7 +108,7 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 	if err != nil {
 		return models.Folder{}, err
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, folder.KnowledgeBaseID, "write"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, folder.KnowledgeBaseID, folder.ID, "write"); err != nil {
 		return models.Folder{}, err
 	}
 	name := folder.Name
@@ -108,6 +121,17 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 	newParent := deref(folder.ParentID)
 	if input.ParentID != nil {
 		newParent = strings.TrimSpace(*input.ParentID)
+	}
+	movingRequested := newParent != deref(folder.ParentID)
+	if movingRequested {
+		if newParent != "" {
+			if _, err := s.loadFolder(ctx, principal.TenantID, folder.KnowledgeBaseID, newParent); err != nil {
+				return models.Folder{}, err
+			}
+		}
+		if _, err := s.authorizedFolder(ctx, principal, folder.KnowledgeBaseID, newParent, "write"); err != nil {
+			return models.Folder{}, err
+		}
 	}
 	// Every validation below re-runs inside the transaction: the KB lock makes
 	// the cycle/depth checks and the subtree rewrite one serial unit.
@@ -194,6 +218,11 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 	if err != nil {
 		return models.Folder{}, err
 	}
+	if movingRequested {
+		if err := s.bumpAuthorization(ctx, principal.TenantID); err != nil {
+			return models.Folder{}, err
+		}
+	}
 	return s.loadFolderByID(ctx, principal.TenantID, folder.ID)
 }
 
@@ -202,17 +231,19 @@ func (s *Service) DeleteFolder(ctx context.Context, principal authz.Principal, f
 	if err != nil {
 		return err
 	}
-	action := "write"
 	if recursive {
 		// Deleting documents is a delete-level action; a recursive folder delete
 		// must not be reachable with write-only permission.
-		action = "delete"
-	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, folder.KnowledgeBaseID, action); err != nil {
-		return err
-	}
-	if recursive {
+		if _, err := s.authorizedFolder(ctx, principal, folder.KnowledgeBaseID, folder.ID, "delete"); err != nil {
+			return err
+		}
 		return s.deleteFolderTree(ctx, principal, folder)
+	}
+	// Deleting an empty folder modifies its parent level; a folder-only editor
+	// may clean up empty subfolders inside their grant, not remove the granted
+	// root folder itself.
+	if _, err := s.authorizedFolder(ctx, principal, folder.KnowledgeBaseID, deref(folder.ParentID), "write"); err != nil {
+		return err
 	}
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if err := persistence.LockKnowledgeBaseXact(tx, principal.TenantID, folder.KnowledgeBaseID); err != nil {
@@ -242,6 +273,13 @@ func (s *Service) DeleteFolder(ctx context.Context, principal authz.Principal, f
 			Update("folder_id", nil).Error; err != nil {
 			return fmt.Errorf("detach deleted folder documents: %w", err)
 		}
+		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND folder_id = ?", current.KnowledgeBaseID, current.ID).
+				Delete(&models.FolderACLEntry{}).Error; err != nil {
+				return fmt.Errorf("delete folder acl entries: %w", err)
+			}
+		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).
 			Where("id = ? AND knowledge_base_id = ?", current.ID, current.KnowledgeBaseID).
 			Delete(&models.Folder{}).Error; err != nil {
@@ -250,6 +288,9 @@ func (s *Service) DeleteFolder(ctx context.Context, principal authz.Principal, f
 		return nil
 	})
 	if err != nil {
+		return err
+	}
+	if err := s.bumpAuthorization(ctx, principal.TenantID); err != nil {
 		return err
 	}
 	return s.recordWorkspaceAudit(ctx, principal, "delete", "folder", folder.ID, folder.Name)
@@ -299,6 +340,13 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 			Update("folder_id", nil).Error; err != nil {
 			return fmt.Errorf("detach folder documents: %w", err)
 		}
+		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND folder_id IN ?", current.KnowledgeBaseID, folderIDs).
+				Delete(&models.FolderACLEntry{}).Error; err != nil {
+				return fmt.Errorf("delete folder acl entries: %w", err)
+			}
+		}
 		for _, node := range subtree {
 			if err := tenantdb.MustScoped(tx, principal.TenantID).
 				Where("id = ? AND knowledge_base_id = ?", node.ID, current.KnowledgeBaseID).
@@ -315,6 +363,9 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 		if err := s.invalidateDeletedDocument(ctx, document); err != nil {
 			return err
 		}
+	}
+	if err := s.bumpAuthorization(ctx, principal.TenantID); err != nil {
+		return err
 	}
 	return s.recordWorkspaceAudit(ctx, principal, "delete", "folder", folder.ID, folder.Name+" (recursive)")
 }

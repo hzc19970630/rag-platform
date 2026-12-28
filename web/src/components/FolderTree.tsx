@@ -6,6 +6,7 @@ import {
   EditOutlined,
   FolderAddOutlined,
   FolderOutlined,
+  LockOutlined,
   MoreOutlined,
   SearchOutlined,
 } from "@ant-design/icons";
@@ -24,6 +25,11 @@ type Props = {
   selectedKey: string;
   canWrite: boolean;
   canDelete: boolean;
+  folderRestricted?: boolean;
+  canWriteFolder?: (folder: Folder) => boolean;
+  canDeleteFolder?: (folder: Folder) => boolean;
+  canManageACL?: boolean;
+  onManageACL?: (folder: Folder) => void;
   onSelect: (key: string) => void;
   onCreate: (parentID: string, name: string) => Promise<void>;
   onRename: (folder: Folder) => void;
@@ -35,7 +41,25 @@ type Props = {
 
 export function FolderTree(props: Props) {
   const { t } = useTranslation();
-  const { folders, knowledgeBaseName, selectedKey, canWrite, canDelete, onSelect, onCreate, onRename, onMove, onDelete, onDownload, onBatchDelete } = props;
+  const {
+    folders,
+    knowledgeBaseName,
+    selectedKey,
+    canWrite,
+    canDelete,
+    folderRestricted = false,
+    canWriteFolder,
+    canDeleteFolder,
+    canManageACL = false,
+    onManageACL,
+    onSelect,
+    onCreate,
+    onRename,
+    onMove,
+    onDelete,
+    onDownload,
+    onBatchDelete,
+  } = props;
   const [expandedKeys, setExpandedKeys] = useState<string[]>([FOLDER_ROOT]);
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState(false);
@@ -89,6 +113,7 @@ export function FolderTree(props: Props) {
   }, [folders]);
 
   const treeData = useMemo<DataNode[]>(() => {
+    const knownIDs = new Set(folders.map((folder) => folder.id));
     const visible = new Set<string>();
     const needle = query.trim().toLowerCase();
     if (needle) {
@@ -96,17 +121,18 @@ export function FolderTree(props: Props) {
       for (const folder of folders) {
         if (!folder.name.toLowerCase().includes(needle)) continue;
         visible.add(folder.id);
-        let parent = folder.parentId ?? "";
+        let parent = folder.parentId && knownIDs.has(folder.parentId) ? folder.parentId : "";
         while (parent) {
           visible.add(parent);
-          parent = byID.get(parent)?.parentId ?? "";
+          const candidateParent = byID.get(parent)?.parentId ?? "";
+          parent = candidateParent && knownIDs.has(candidateParent) ? candidateParent : "";
         }
       }
     }
     const children = new Map<string, Folder[]>();
     for (const folder of folders) {
       if (needle && !visible.has(folder.id)) continue;
-      const parent = folder.parentId ?? "";
+      const parent = folder.parentId && knownIDs.has(folder.parentId) ? folder.parentId : "";
       const list = children.get(parent) ?? [];
       list.push(folder);
       children.set(parent, list);
@@ -164,52 +190,69 @@ export function FolderTree(props: Props) {
     function build(parentID: string): DataNode[] {
       const nodes: DataNode[] = (children.get(parentID) ?? [])
         .sort((left, right) => left.name.localeCompare(right.name))
-        .map((folder) => ({
-          key: folder.id,
-          title: (
-            <span className="folder-title">
-              <span className="folder-title-name" title={folder.name}>{folder.name}</span>
-              {canWrite && !editing && (
-                <span className="folder-actions">
-                  <Tooltip title={t("folder.createChild")}>
-                    <Button
-                      type="text"
-                      size="small"
-                      icon={<FolderAddOutlined />}
-                      aria-label={t("folder.createChild")}
-                      onClick={(event) => { event.stopPropagation(); startCreate(folder.id); }}
-                    />
-                  </Tooltip>
-                  <Dropdown
-                    trigger={["click"]}
-                    menu={{
-                      items: [
-                        { key: "rename", icon: <EditOutlined />, label: t("folder.rename") },
-                        { key: "move", icon: <FolderOutlined />, label: t("folder.move") },
-                        { key: "delete", icon: <DeleteOutlined />, label: t("folder.delete"), danger: true },
-                      ],
-                      onClick: ({ key, domEvent }) => {
-                        domEvent.stopPropagation();
-                        if (key === "rename") onRename(folder);
-                        if (key === "move") onMove(folder);
-                        if (key === "delete") onDelete(folder);
-                      },
-                    }}
-                  >
-                    <Button
-                      type="text"
-                      size="small"
-                      icon={<MoreOutlined />}
-                      aria-label={t("folder.actions")}
-                      onClick={(event) => event.stopPropagation()}
-                    />
-                  </Dropdown>
-                </span>
-              )}
-            </span>
-          ),
-          children: build(folder.id),
-        }));
+        .map((folder) => {
+          const folderWritable = canWriteFolder ? canWriteFolder(folder) : canWrite;
+          const folderDeletable = canDeleteFolder ? canDeleteFolder(folder) : folderWritable;
+          const menuItems = [
+            ...(folderWritable ? [
+              { key: "rename", icon: <EditOutlined />, label: t("folder.rename") },
+              { key: "move", icon: <FolderOutlined />, label: t("folder.move") },
+            ] : []),
+            ...(canManageACL && onManageACL ? [
+              { key: "acl", icon: <LockOutlined />, label: t("folder.manageAcl") },
+            ] : []),
+            ...(folderDeletable ? [
+              { key: "delete", icon: <DeleteOutlined />, label: t("folder.delete"), danger: true },
+            ] : []),
+          ];
+          return {
+            key: folder.id,
+            title: (
+              <span className="folder-title">
+                <span className="folder-title-name" title={folder.name}>{folder.name}</span>
+                {(folderWritable || menuItems.length > 0) && !editing && (
+                  <span className="folder-actions">
+                    {folderWritable && (
+                      <Tooltip title={t("folder.createChild")}>
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<FolderAddOutlined />}
+                          aria-label={t("folder.createChild")}
+                          onClick={(event) => { event.stopPropagation(); startCreate(folder.id); }}
+                        />
+                      </Tooltip>
+                    )}
+                    {menuItems.length > 0 && (
+                      <Dropdown
+                        trigger={["click"]}
+                        menu={{
+                          items: menuItems,
+                          onClick: ({ key, domEvent }) => {
+                            domEvent.stopPropagation();
+                            if (key === "rename") onRename(folder);
+                            if (key === "move") onMove(folder);
+                            if (key === "acl") onManageACL?.(folder);
+                            if (key === "delete") onDelete(folder);
+                          },
+                        }}
+                      >
+                        <Button
+                          type="text"
+                          size="small"
+                          icon={<MoreOutlined />}
+                          aria-label={t("folder.actions")}
+                          onClick={(event) => event.stopPropagation()}
+                        />
+                      </Dropdown>
+                    )}
+                  </span>
+                )}
+              </span>
+            ),
+            children: build(folder.id),
+          };
+        });
       if (createParent === parentID) nodes.unshift(createRow(parentID));
       return nodes;
     }
@@ -224,7 +267,7 @@ export function FolderTree(props: Props) {
       title: (
         <span className="folder-title">
           <span className="folder-title-name" title={knowledgeBaseName}>{knowledgeBaseName}</span>
-          {canWrite && !editing && (
+          {!folderRestricted && canWrite && !editing && (
             <span className="folder-actions">
               <Tooltip title={t("folder.createChild")}>
                 <Button
@@ -239,14 +282,18 @@ export function FolderTree(props: Props) {
           )}
         </span>
       ),
-      selectable: !editing,
+      selectable: !editing && !folderRestricted,
       disableCheckbox: true,
       children: build(""),
     };
     return [allNode, rootNode];
-  }, [folders, knowledgeBaseName, query, editing, canWrite, createParent, createName, createBusy, props.onCreate, onDelete, onMove, onRename, t]);
+  }, [folders, knowledgeBaseName, query, editing, canWrite, folderRestricted, canWriteFolder, canDeleteFolder, canManageACL, onManageACL, createParent, createName, createBusy, onCreate, onDelete, onMove, onRename, t]);
 
   const parentID = selectedKey === FOLDER_ALL || selectedKey === FOLDER_ROOT ? "" : selectedKey;
+  const selectedFolder = parentID ? folders.find((folder) => folder.id === parentID) : undefined;
+  const canCreateUnderSelection = parentID
+    ? (selectedFolder ? (canWriteFolder ? canWriteFolder(selectedFolder) : canWrite) : false)
+    : (!folderRestricted && canWrite);
   const selectedFolders = folders.filter((folder) => checkedKeys.includes(folder.id));
   const allChecked = folders.length > 0 && selectedFolders.length === folders.length;
   const partiallyChecked = selectedFolders.length > 0 && !allChecked;
@@ -299,7 +346,7 @@ export function FolderTree(props: Props) {
           <div className="folder-panel-head">
             <Typography.Text strong className="folder-panel-title">{t("folder.title")}</Typography.Text>
             <Space size={2}>
-              {canWrite && (
+              {canCreateUnderSelection && (
                 <Tooltip title={t("folder.create")}>
                   <Button
                     type="text"

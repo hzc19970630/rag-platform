@@ -51,10 +51,17 @@ func (r *Runtime) Enabled(ctx context.Context, scope authz.AuthorizationScope, k
 		return true
 	}
 	var assets int64
-	err = tenantdb.MustScoped(r.db.WithContext(ctx), scope.TenantID).
+	query := tenantdb.MustScoped(r.db.WithContext(ctx), scope.TenantID).
 		Model(&models.TableAsset{}).
-		Where("knowledge_base_id = ?", knowledgeBaseID).
-		Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id)").
-		Count(&assets).Error
+		Where("knowledge_base_id = ?", knowledgeBaseID)
+	if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
+		if len(access.FolderIDs) == 0 {
+			return false
+		}
+		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id AND d.folder_id IN ?)", access.FolderIDs)
+	} else {
+		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id)")
+	}
+	err = query.Count(&assets).Error
 	return err == nil && assets > 0
 }

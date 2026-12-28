@@ -11,6 +11,7 @@ const MESSAGE_KEYS: Record<string, string> = {
   "unsupported mime type": "errors.validation.unsupportedMime",
   "expiresAt must be in the future": "errors.validation.expiryFuture",
   "unsupported knowledge base role": "errors.validation.unsupportedRole",
+  "user is not a member of this organization": "errors.validation.memberNotInOrganization",
   "knowledge base scope contains an unsupported knowledge base": "errors.validation.kbScope",
 };
 

@@ -37,7 +37,7 @@ export function DocumentPage() {
   const { message } = App.useApp();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { canWrite } = usePermissions();
+  const { canWriteInFolder } = usePermissions();
   const status = useDocumentStatus(documentId);
   const versions = useDocumentVersions(documentId);
   const contentReady = Boolean(status.data && status.data.document.id === documentId && status.data.contentReady);
@@ -140,6 +140,7 @@ export function DocumentPage() {
   if (status.error) return <QueryFallback error={status.error} retry={() => void status.refetch()} />;
   const data = status.data;
   if (!data) return null;
+  const canWrite = canWriteInFolder(data.document.knowledgeBaseId, data.document.folderId ?? "");
 
   function back() {
     navigate(from ? `/knowledge-bases/${from}` : "/knowledge-bases");

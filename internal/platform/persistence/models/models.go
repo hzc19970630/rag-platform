@@ -193,6 +193,20 @@ type Folder struct {
 
 func (Folder) TableName() string { return "folders" }
 
+// FolderACLEntry grants additive viewer/editor permission on one folder and
+// its subtree (folders.path prefix inheritance) without introducing deny rules.
+type FolderACLEntry struct {
+	TenantID        string    `gorm:"size:64;not null;index" json:"tenantId"`
+	KnowledgeBaseID string    `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
+	FolderID        string    `gorm:"primaryKey;size:64" json:"folderId"`
+	UserID          string    `gorm:"primaryKey;size:64" json:"userId"`
+	Role            string    `gorm:"size:32;not null" json:"role"`
+	CreatedAt       time.Time `gorm:"not null" json:"createdAt"`
+	UpdatedAt       time.Time `gorm:"not null" json:"updatedAt"`
+}
+
+func (FolderACLEntry) TableName() string { return "folder_acl_entries" }
+
 // UploadSession is one resumable upload: bytes live in object storage while
 // this row tracks the multipart upload, quota reservation and completion
 // result. A batch upload is N rows; there is no batch parent row.

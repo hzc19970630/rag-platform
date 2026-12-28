@@ -223,6 +223,60 @@ func ReadOnlySystemConfiguration(view knowledgebase.ReadOnlySystemConfigurationV
 	}
 }
 
+func FolderACLEntry(row models.FolderACLEntry) httpapi.FolderACLEntry {
+	return httpapi.FolderACLEntry{
+		TenantID:        row.TenantID,
+		KnowledgeBaseID: row.KnowledgeBaseID,
+		FolderID:        row.FolderID,
+		UserID:          row.UserID,
+		Role:            row.Role,
+		CreatedAt:       row.CreatedAt,
+		UpdatedAt:       row.UpdatedAt,
+	}
+}
+
+func FolderACLView(view knowledgebase.FolderACLView) httpapi.FolderACLEntryList {
+	items := make([]httpapi.FolderACLEntry, 0, len(view.Items))
+	for _, item := range view.Items {
+		items = append(items, FolderACLEntry(item))
+	}
+	inherited := make([]httpapi.InheritedFolderACLEntry, 0, len(view.Inherited))
+	for _, row := range view.Inherited {
+		inherited = append(inherited, httpapi.InheritedFolderACLEntry{
+			SourceFolderID:   row.SourceFolderID,
+			SourceFolderName: row.SourceFolderName,
+			SourceFolderPath: row.SourceFolderPath,
+			UserID:           row.UserID,
+			Role:             row.Role,
+		})
+	}
+	return httpapi.FolderACLEntryList{
+		FolderID:        view.FolderID,
+		KnowledgeBaseID: view.KnowledgeBaseID,
+		Items:           items,
+		Inherited:       inherited,
+	}
+}
+
+func KnowledgeBaseFolderACLList(rows []knowledgebase.KnowledgeBaseFolderACL) httpapi.KnowledgeBaseFolderACLList {
+	items := make([]httpapi.KnowledgeBaseFolderACLItem, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, httpapi.KnowledgeBaseFolderACLItem{
+			Entry:      FolderACLEntry(row.Entry),
+			FolderName: row.FolderName,
+			FolderPath: row.FolderPath,
+		})
+	}
+	return httpapi.KnowledgeBaseFolderACLList{Items: items}
+}
+
+func SetFolderACLInput(request httpapi.FolderACLUpsertRequest) knowledgebase.FolderACLInput {
+	return knowledgebase.FolderACLInput{
+		UserID: request.UserID,
+		Role:   request.Role,
+	}
+}
+
 func cloneMap(values map[string]string) map[string]string {
 	if values == nil {
 		return nil

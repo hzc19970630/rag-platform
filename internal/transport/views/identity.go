@@ -31,13 +31,32 @@ func Principal(principal authz.Principal) httpapi.PrincipalView {
 }
 
 func Scope(scope authz.AuthorizationScope) httpapi.ScopeView {
+	var folderScopes map[string]httpapi.FolderAccessView
+	if len(scope.FolderScopes) > 0 {
+		folderScopes = make(map[string]httpapi.FolderAccessView, len(scope.FolderScopes))
+		for kbID, access := range scope.FolderScopes {
+			folderScopes[kbID] = httpapi.FolderAccessView{
+				FolderIDs:   cloneStrings(access.FolderIDs),
+				FolderPaths: cloneStrings(access.FolderPaths),
+			}
+		}
+	}
+	var writableFolders map[string][]string
+	if len(scope.WritableFolderIDs) > 0 {
+		writableFolders = make(map[string][]string, len(scope.WritableFolderIDs))
+		for kbID, ids := range scope.WritableFolderIDs {
+			writableFolders[kbID] = cloneStrings(ids)
+		}
+	}
 	return httpapi.ScopeView{
-		SubjectID:        scope.SubjectID,
-		TenantID:         scope.TenantID,
-		KnowledgeBaseIDs: cloneStrings(scope.KnowledgeBaseIDs),
-		ResourceIDs:      cloneStrings(scope.ResourceIDs),
-		Capabilities:     cloneStrings(scope.Capabilities),
-		ACLVersion:       scope.ACLVersion,
+		SubjectID:         scope.SubjectID,
+		TenantID:          scope.TenantID,
+		KnowledgeBaseIDs:  cloneStrings(scope.KnowledgeBaseIDs),
+		ResourceIDs:       cloneStrings(scope.ResourceIDs),
+		Capabilities:      cloneStrings(scope.Capabilities),
+		ACLVersion:        scope.ACLVersion,
+		FolderScopes:      folderScopes,
+		WritableFolderIDs: writableFolders,
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/gorm"
 )
 
 const (
@@ -187,14 +188,27 @@ func (s *Service) queryTable(ctx context.Context, principal authz.Principal, kno
 	}, nil
 }
 
-// loadLiveTableAsset resolves a table asset inside one knowledge base and
-// rejects failed or pre-B39 sheets before any backend call.
+// loadLiveTableAsset resolves a table asset inside one knowledge base,
+// authorizes folder-level read access via its owning document, and rejects
+// failed or pre-B39 sheets before any backend call.
 func (s *Service) loadLiveTableAsset(ctx context.Context, principal authz.Principal, knowledgeBaseID, assetID string) (models.TableAsset, error) {
 	var asset models.TableAsset
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		Where("id = ? AND knowledge_base_id = ?", assetID, knowledgeBaseID).
 		Where(liveTableAsset).First(&asset).Error; err != nil {
 		return models.TableAsset{}, apperror.ErrNotFound
+	}
+	var document models.Document
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+		Where("id = ? AND knowledge_base_id = ? AND deleted_at IS NULL", asset.DocumentID, knowledgeBaseID).
+		First(&document).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.TableAsset{}, apperror.ErrNotFound
+		}
+		return models.TableAsset{}, fmt.Errorf("load table asset document: %w", err)
+	}
+	if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, document.FolderID, "read"); err != nil {
+		return models.TableAsset{}, err
 	}
 	if asset.MaterializeStatus == MaterializeStatusFailed {
 		message := asset.MaterializeError
@@ -317,12 +331,20 @@ func tableSQLAuditReason(preview bool, failure, sql string) string {
 
 // ListTableAssets returns the parsed table schemas for one knowledge base.
 func (s *Service) ListTableAssets(ctx context.Context, principal authz.Principal, knowledgeBaseID string) ([]models.TableAsset, error) {
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
+	scope, _, err := s.authorizedKnowledgeBaseScope(ctx, principal, knowledgeBaseID, "read")
+	if err != nil {
 		return nil, err
 	}
-	var assets []models.TableAsset
-	err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+	query := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		Where("knowledge_base_id = ?", knowledgeBaseID).
-		Where(liveTableAsset).Order("sheet, row_start, id").Find(&assets).Error
+		Where(liveTableAsset)
+	if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
+		if len(access.FolderIDs) == 0 {
+			return []models.TableAsset{}, nil
+		}
+		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.tenant_id = table_assets.tenant_id AND d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.folder_id IN ?)", access.FolderIDs)
+	}
+	var assets []models.TableAsset
+	err = query.Order("sheet, row_start, id").Find(&assets).Error
 	return assets, err
 }

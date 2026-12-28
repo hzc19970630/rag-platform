@@ -52,14 +52,17 @@ func (s *Service) GetGraphSnapshot(ctx context.Context, principal authz.Principa
 		}
 		return GraphSnapshotDetail{}, err
 	}
-	if _, err := s.authorize(ctx, principal, snapshot.KnowledgeBaseID, "read"); err != nil {
+	scope, err := s.authorize(ctx, principal, snapshot.KnowledgeBaseID, "read")
+	if err != nil {
 		return GraphSnapshotDetail{}, err
 	}
-	graph, err := s.loadSnapshotGraph(ctx, authz.AuthorizationScope{TenantID: principal.TenantID}, *snapshot, false)
+	_, filterSources := scope.FolderScopes[snapshot.KnowledgeBaseID]
+	graph, err := s.loadSnapshotGraph(ctx, scope, *snapshot, filterSources)
 	if err != nil {
 		return GraphSnapshotDetail{}, err
 	}
 	detail := GraphSnapshotDetail{Snapshot: snapshotToModel(*snapshot), Entities: []GraphEntityView{}, Relations: []GraphRelationView{}, Aliases: []models.GraphEntityAlias{}}
+	visibleEntities := map[string]bool{}
 	for _, entity := range graph.entities {
 		view := GraphEntityView{ID: entity.ID, Name: entity.Name, Type: entity.Type, Properties: entity.Properties, Aliases: []string{}}
 		for _, alias := range entity.Aliases {
@@ -71,6 +74,10 @@ func (s *Service) GetGraphSnapshot(ctx context.Context, principal authz.Principa
 			}
 		}
 		view.Sources = dedupeGraphSources(view.Sources)
+		if filterSources && len(view.Sources) == 0 {
+			continue
+		}
+		visibleEntities[entity.ID] = true
 		detail.Entities = append(detail.Entities, view)
 	}
 	for _, relation := range graph.relations {
@@ -81,6 +88,9 @@ func (s *Service) GetGraphSnapshot(ctx context.Context, principal authz.Principa
 		})
 	}
 	for _, alias := range graph.aliases {
+		if filterSources && !visibleEntities[alias.EntityID] {
+			continue
+		}
 		detail.Aliases = append(detail.Aliases, models.GraphEntityAlias{
 			TenantID: alias.TenantID, KnowledgeBaseID: alias.KnowledgeBaseID, EntityID: alias.EntityID,
 			Alias: alias.Alias, Normalized: alias.Normalized, Rule: alias.Rule,

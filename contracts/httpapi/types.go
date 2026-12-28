@@ -24,14 +24,22 @@ type PrincipalView struct {
 	CredentialID   string   `json:"credentialId,omitempty"`
 }
 
+// FolderAccessView describes the folder subtree grants inside one knowledge base.
+type FolderAccessView struct {
+	FolderIDs   []string `json:"folderIds"`
+	FolderPaths []string `json:"folderPaths"`
+}
+
 // ScopeView is the authorized resource scope resolved for the current request.
 type ScopeView struct {
-	SubjectID        string   `json:"subjectId"`
-	TenantID         string   `json:"tenantId"`
-	KnowledgeBaseIDs []string `json:"knowledgeBaseIds"`
-	ResourceIDs      []string `json:"resourceIds"`
-	Capabilities     []string `json:"capabilities"`
-	ACLVersion       string   `json:"aclVersion"`
+	SubjectID         string                      `json:"subjectId"`
+	TenantID          string                      `json:"tenantId"`
+	KnowledgeBaseIDs  []string                    `json:"knowledgeBaseIds"`
+	ResourceIDs       []string                    `json:"resourceIds"`
+	Capabilities      []string                    `json:"capabilities"`
+	ACLVersion        string                      `json:"aclVersion"`
+	FolderScopes      map[string]FolderAccessView `json:"folderScopes,omitempty"`
+	WritableFolderIDs map[string][]string         `json:"writableFolderIds,omitempty"`
 }
 
 type MeResponse struct {
@@ -385,6 +393,46 @@ type KnowledgeBaseMemberList struct {
 }
 
 type KnowledgeBaseMemberCreateRequest struct {
+	UserID string `json:"user_id" binding:"required"`
+	Role   string `json:"role" binding:"required" oa:"enum=viewer|editor"`
+}
+
+type FolderACLEntry struct {
+	TenantID        string    `json:"tenantId"`
+	KnowledgeBaseID string    `json:"knowledgeBaseId"`
+	FolderID        string    `json:"folderId"`
+	UserID          string    `json:"userId"`
+	Role            string    `json:"role"`
+	CreatedAt       time.Time `json:"createdAt"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+}
+
+type InheritedFolderACLEntry struct {
+	SourceFolderID   string `json:"sourceFolderId"`
+	SourceFolderName string `json:"sourceFolderName"`
+	SourceFolderPath string `json:"sourceFolderPath"`
+	UserID           string `json:"userId"`
+	Role             string `json:"role"`
+}
+
+type FolderACLEntryList struct {
+	FolderID        string                    `json:"folderId"`
+	KnowledgeBaseID string                    `json:"knowledgeBaseId"`
+	Items           []FolderACLEntry          `json:"items"`
+	Inherited       []InheritedFolderACLEntry `json:"inherited"`
+}
+
+type KnowledgeBaseFolderACLItem struct {
+	Entry      FolderACLEntry `json:"entry"`
+	FolderName string         `json:"folderName"`
+	FolderPath string         `json:"folderPath"`
+}
+
+type KnowledgeBaseFolderACLList struct {
+	Items []KnowledgeBaseFolderACLItem `json:"items"`
+}
+
+type FolderACLUpsertRequest struct {
 	UserID string `json:"user_id" binding:"required"`
 	Role   string `json:"role" binding:"required" oa:"enum=viewer|editor"`
 }

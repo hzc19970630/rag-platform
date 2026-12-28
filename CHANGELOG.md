@@ -7,14 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- 局域网协同访问支持（dev/test）：[router.go](internal/httpapi/router.go) 与 [security.go](internal/httpapi/security.go) 共用 Origin 校验，允许同主机名下的 `WEB_PUBLIC_URL` 及开发端口（如 `http://<LAN-IP>:5173 -> <LAN-IP>:8082`）跨域访问并保持第三方站点拦截；前端 [resolveApiBase](web/src/api/client.ts) 在浏览器非回环地址访问且配置仍为 `localhost`/`127.0.0.1` 时自动替换为当前主机名。
-- 单页视觉 OCR 重试与可重复「重新处理」：Worker [Transcribe](internal/ingestion/ocr.go) 对单页瞬时超时/上游错误自动重试 1 次（保持父上下文截止时间及 `ErrVisionUnsupported` 快速失败语义，已成功页写入 `ocr_cache`）；`POST /api/v1/documents/{id}/reparse` 仅合并仍在运行中的重解析任务，已完结/失败/取消后可再次新建不可变版本重跑并继续复用 `ocr_cache`；文档页与「索引覆盖」卡片新增 `ocr_unavailable` / 逐页 OCR 跳过原因本地化展示、告警提示与一键「重新识别」入口。
-- 全文件视觉 OCR 默认不限页数：`OCR_MAX_PAGES` 与 `OCR_DOCUMENT_TIMEOUT_SECONDS` 默认值改为留空/`0`（代表不限制单文档 OCR 页/嵌图数量与整篇 OCR 总超时，仍受单页超时 `OCR_PAGE_TIMEOUT_SECONDS` 与 `DOCREADER_PARSE_TIMEOUT_SECONDS`/`DOCREADER_TASK_TIMEOUT_SECONDS` 保护；填写正整数时继续按预算上限截断并标记 `ocr_budget_exhausted`），Compose 默认回落改为 `${OCR_MAX_PAGES:-0}`，`.env.example` 解析与任务超时默认调高至 600s；同步修正 `text_parsers.parse_image` 在 `OCR_MAX_PAGES=0` 时误报预算耗尽的问题。
+## [0.4.0] - 2026-12-28
 
 ### Added
 
+- 文件夹级 ACL（B6-c）：
+  - 迁移 `0050_b6c_folder_acl`：新增 `folder_acl_entries` 表（`(folder_id, user_id)` 唯一、`role` ∈ `viewer|editor`、`knowledge_base_id` 级联删除）并接入 RLS 与 shadow 写入触发器（租户表目录扩展为 53 张租户表 + 4 张子表，共 57 张 RLS 表）。
+  - 统一资源授权与 Scope 投影：[internal/authz](internal/authz) 在不修改 `folders` 表结构的前提下按 `folders.path` 前缀编译 Casbin `/knowledge-bases/<kb>/folders<path>*` 子树策略，支持无否定语义的叠加授权（非成员按子树查看/编辑；知识库 `viewer` 可叠加目录级 `editor` 写入范围），[ScopeView](contracts/httpapi/types.go) 在 `/api/v1/me` 返回 `folderScopes` 与 `writableFolderIds`，成员移出租户自动清理文件夹授权。
+  - 全链路数据面强制执行：`knowledgebase` 新增 `SetFolderACL` / `DeleteFolderACL` / `ListFolderACL`（含祖先继承清单）/ `ListKnowledgeBaseFolderACLs`；`ingestion` 对目录树、文档列表/上传/断点续传/替换/移动/编辑/重解析/删档/批量操作（含 `BatchReparse` 前置写权限拦截）、OCR 复核及 `tablehouse` 查询/问答校验目录权限；`retrieval`、`search`、`vector` 通过 `FolderSQLFilter`（受限查询自动提升向量 `oversample >= 4`）与父子块扩展守卫隔离检索；`knowledgeprojection` 实时按可读分块过滤知识页与关系图谱快照；`conversation` 异步任务取新旧目录作用域交集；`toolruntime` 按可读目录判断表格工具启用状态。
+  - 契约、SDK 与前端工作台：OpenAPI 新增 `/api/v1/knowledge-bases/{id}/folder-acls` 及 `/api/v1/folders/{folderID}/acl`（含 OpenAPI 155 条业务路由校验及 `web` / `sdk/typescript` 类型生成）；前端 `FolderTree` / `FolderTreeSelect` 支持缺省父节点自动挂载根节点与目录级写开关，新增 [FolderACLModal.tsx](web/src/features/settings/FolderACLModal.tsx) 与知识库「成员权限」页签内的文件夹细粒度权限管理面板（按目录树解析可读名称路径、提示整库覆盖并支持一键转为仅目录权限），补充 `scripts/b6c_acceptance.sh`（`make b6c-acceptance`）。
 - OCR 逐页复核与单页重跑工作台（B7a）：
   - Docreader 协议与服务：`contracts/proto/docreader/v1/docreader.proto` 新增 `RenderPage` RPC（`target_page`、`render_purpose=preview|ocr`、`RenderPageResponse`），[pdf_parser.py](services/docreader/docreader_pkg/pdf_parser.py)、[text_parsers.py](services/docreader/docreader_pkg/text_parsers.py) 与 [office_parsers.py](services/docreader/docreader_pkg/office_parsers.py) 实现单页按需图像渲染与 OCR 负载提取（单页重跑绕过 `OCR_MAX_PAGES` 预算）；Go 适配器 [client.go](internal/platform/docreader/client.go) 新增 `RenderPage` 与 `PageRenderError`。
   - 后端复核与精准缓存重跑：[ocr.go](internal/ingestion/ocr.go) 新增 `RetryPage` / `OCRRetryTranscriber`（仅单页重跑并按 `ocr_cache_key_unique` 覆写 `ocr_cache`，失败不污染缓存），[ocr_review.go](internal/ingestion/ocr_review.go) 与 [documents.go](internal/httpapi/documents.go) 新增 `GET /api/v1/documents/{id}/ocr-review`（兼容 `FAILED` 文档探查总页数）、`GET /api/v1/documents/{id}/pages/{page}/image`（释放在途事务后流式输出 JPEG）与 `POST /api/v1/documents/{id}/pages/{page}/ocr-retry`（写 `ocr_page_retried` 审计并触发不可变 `Reparse` 复用其余页缓存）；OpenAPI 契约与 `web`/`sdk/typescript` 生成类型同步。
@@ -53,6 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 局域网协同访问支持（dev/test）：[router.go](internal/httpapi/router.go) 与 [security.go](internal/httpapi/security.go) 共用 Origin 校验，允许同主机名下的 `WEB_PUBLIC_URL` 及开发端口（如 `http://<LAN-IP>:5173 -> <LAN-IP>:8082`）跨域访问并保持第三方站点拦截；前端 [resolveApiBase](web/src/api/client.ts) 在浏览器非回环地址访问且配置仍为 `localhost`/`127.0.0.1` 时自动替换为当前主机名。
+- 单页视觉 OCR 重试与可重复「重新处理」：Worker [Transcribe](internal/ingestion/ocr.go) 对单页瞬时超时/上游错误自动重试 1 次（保持父上下文截止时间及 `ErrVisionUnsupported` 快速失败语义，已成功页写入 `ocr_cache`）；`POST /api/v1/documents/{id}/reparse` 仅合并仍在运行中的重解析任务，已完结/失败/取消后可再次新建不可变版本重跑并继续复用 `ocr_cache`；文档页与「索引覆盖」卡片新增 `ocr_unavailable` / 逐页 OCR 跳过原因本地化展示、告警提示与一键「重新识别」入口。
+- 全文件视觉 OCR 默认不限页数：`OCR_MAX_PAGES` 与 `OCR_DOCUMENT_TIMEOUT_SECONDS` 默认值改为留空/`0`（代表不限制单文档 OCR 页/嵌图数量与整篇 OCR 总超时，仍受单页超时 `OCR_PAGE_TIMEOUT_SECONDS` 与 `DOCREADER_PARSE_TIMEOUT_SECONDS`/`DOCREADER_TASK_TIMEOUT_SECONDS` 保护；填写正整数时继续按预算上限截断并标记 `ocr_budget_exhausted`），Compose 默认回落改为 `${OCR_MAX_PAGES:-0}`，`.env.example` 解析与任务超时默认调高至 600s；同步修正 `text_parsers.parse_image` 在 `OCR_MAX_PAGES=0` 时误报预算耗尽的问题。
 - 工作台 UI 风格、交互与空间规范全面重构（2026-12-24，融合 `Leonxlnx/taste-skill`、`nextlevelbuilder/ui-ux-pro-max-skill` 与 Apple HIG 苹果视觉规范）：
   - 重建 [theme.ts](web/src/theme.ts) 与 [styles.css](web/src/styles.css) 空间色彩、半透明磨砂材质与苹果连续圆角（Squircle `6/8/10/12/16/18px + pill`）系统：浅色 `#F5F5F7` 雪花膏画布 + `rgba(238,239,242,0.82)` macOS 侧栏，深色 `#0C0D0E` 碳黑画布 + `#34D399`/`#032215` 高对比主操作，支持 `prefers-reduced-transparency` 与 `prefers-reduced-motion` 自动降级；同步更新 `<meta name="theme-color">` 与明/暗 WCAG AA 对比度。
   - 重构导航与启动页：[AppShell.tsx](web/src/components/AppShell.tsx) 新增分层分组导航（`工作台` / `系统与接入`）、居中毛玻璃 Spotlight 检索栏（`⌘K`）、语义化检索弹窗结果列表与顶部跳链 `.skip-link`（`#main-content`）；[LoginPage.tsx](web/src/pages/LoginPage.tsx) 升级为磨砂登录浮层与图标徽标亮点卡片，补齐登录前主题/语言切换与 `<label htmlFor>`。
@@ -65,6 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 完成 `D9` 请求事务边界重构：`Enforce` 模式不再使用整请求长事务占用连接池，改为 `InstallOperationTxCallbacks` 操作级短事务与显式 `InTx`（配合 `WithTxTenant` 避免嵌套重复 `set_config`），释放并发召回与长连接能力。
   - 模块拆分与契约去重：拆分 `internal/ingestion/worker.go`、`internal/knowledgeprojection/relation_worker.go` 与 `services/docreader/main.py`（迁入 `docreader_pkg/`）；抽取共享 `internal/tableqa.SQLColumnNames`；前端 `web/src/api/types.ts` 改为派生自 OpenAPI `generated.ts`；标记旧 `models.TableRow` 废弃。
 - 长驻服务默认自愈：dev/quickstart/release 共用的 compose 基础文件为 postgres、redis、minio、docreader、tablehouse、api、worker、web 与 keycloak（oidc profile）声明 `restart: unless-stopped`；`migrate`/`seed` 保持 `run --rm` 一次性任务。worker 退出不再让队列无限 pending。
+- 工具问答引用兜底：工具轮结束后若模型答案缺少引用或引用了不存在的序号，且这次回答有工具证据（如 `table_query` 行），追加一次不带工具的强制引用重写（最多一次）；重写仍未引用时按原规则拒答，不再把漏标 `[n]` 的正确表格结果直接判为 `ungrounded_answer`。
+- 表格行存储：`table_rows` 从 B39-P0 起停止写入与读取（表保留用于回滚），行级过滤/TopN 统一走 tablehouse 列式副本；`parsed_rows` 改为实际扫描/落库行数，向量预算与 B38 分档不变（仍按 sheet 一条摘要）。
+- 请求级超时：API handler 现在带 context deadline（`HTTP_REQUEST_TIMEOUT_SECONDS`，默认 60s），依赖卡死时返回 504 `{"error":"timeout"}` 并回滚租户事务；SSE 回答流豁免，上传 5 分钟，预览/下载、审计导出与 `ops/reconcile` 2 分钟。前端 `api()` 同步分组超时（JSON 默认 30s、上传 5 分钟、长操作 2 分钟），超时抛 `request_timeout` 并收起按钮 loading，不再无限等待。
+- 前端构建分包：业务页面按路由懒加载，antd 与 rc-* 依赖按子系统拆分为 vendor chunk；入口 chunk 由 1.69 MB 降至 113 kB，最大 chunk 459 kB，消除 Vite 的 >500 kB chunk 告警。
+- 检索证据去重：同一文档内重复文本（重复页、复制块）在进入证据集前折叠，仅保留排序最高的一条；新增 `max_per_document` 配额（默认 3，0 关闭）限制单个文档占用的证据位。跨文档相同文本仍保留，以维持多来源引用。
+- 关系投影改为工作单元：抽取按证据包批次（`PROJECTION_UNIT_MAX_CHUNKS`，默认 32）拆成持久任务，单元独立计时（`PROJECTION_UNIT_TIMEOUT_SECONDS`，默认 600s）、并发执行、失败只重跑该单元；FINALIZE 合并单元结果不再调用模型。运行记录新增 `unitTotal/unitSucceeded/unitFailed`，图谱面板显示构建进度。单元失败时运行显示 `RETRY_RELATION`，队列重试预算耗尽后才转为 `FAILED_RELATION`，不再在仍有单元运行时提前报“构建失败”。运行操作栏对活跃 run 提供“取消运行”（`POST /graph|wiki/runs/:runId/cancel`），并修复关系图失败 run 不显示“重试”按钮的问题（原判断只匹配 `FAILED`）。关系抽取在生成工作单元前按包内 `content_hash` 去重，并按字符预算组批（`PROJECTION_RELATION_CHARS_PER_CALL`，默认 1500，单次最多 8 个 chunk），避免重复页 PDF 产生数千字符的单次请求而超时；同时修复模型返回证据块序号（`"1"`）时未映射回 chunk ID、导致 `unsourced_relations` 落快照失败的问题。
 
 ### Fixed
 
@@ -85,15 +95,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 图谱快照审核通过时补写 `activated_at`，并在审核响应中返回；此前 ACTIVE 快照的激活时间为空。
 - 图谱快照写库改为分批（实体/别名/关系/来源各 500 行/批），避免大知识库触发 PostgreSQL `extended protocol limited to 65535 parameters`，100 文档 / 10k chunk 的合成库可正常产出快照。
 - 重建知识页/图谱在已有活跃 run 时返回 `started:0` 并提示“已有构建正在进行”，不再伪装成已排入新任务；运维重试改为 `FAILED → RETRY` 条件更新，并发点击只有一个请求生效，避免重复重置与重投单元。
-
-### Changed
-
-- 工具问答引用兜底：工具轮结束后若模型答案缺少引用或引用了不存在的序号，且这次回答有工具证据（如 `table_query` 行），追加一次不带工具的强制引用重写（最多一次）；重写仍未引用时按原规则拒答，不再把漏标 `[n]` 的正确表格结果直接判为 `ungrounded_answer`。
-- 表格行存储：`table_rows` 从 B39-P0 起停止写入与读取（表保留用于回滚），行级过滤/TopN 统一走 tablehouse 列式副本；`parsed_rows` 改为实际扫描/落库行数，向量预算与 B38 分档不变（仍按 sheet 一条摘要）。
-- 请求级超时：API handler 现在带 context deadline（`HTTP_REQUEST_TIMEOUT_SECONDS`，默认 60s），依赖卡死时返回 504 `{"error":"timeout"}` 并回滚租户事务；SSE 回答流豁免，上传 5 分钟，预览/下载、审计导出与 `ops/reconcile` 2 分钟。前端 `api()` 同步分组超时（JSON 默认 30s、上传 5 分钟、长操作 2 分钟），超时抛 `request_timeout` 并收起按钮 loading，不再无限等待。
-- 前端构建分包：业务页面按路由懒加载，antd 与 rc-* 依赖按子系统拆分为 vendor chunk；入口 chunk 由 1.69 MB 降至 113 kB，最大 chunk 459 kB，消除 Vite 的 >500 kB chunk 告警。
-- 检索证据去重：同一文档内重复文本（重复页、复制块）在进入证据集前折叠，仅保留排序最高的一条；新增 `max_per_document` 配额（默认 3，0 关闭）限制单个文档占用的证据位。跨文档相同文本仍保留，以维持多来源引用。
-- 关系投影改为工作单元：抽取按证据包批次（`PROJECTION_UNIT_MAX_CHUNKS`，默认 32）拆成持久任务，单元独立计时（`PROJECTION_UNIT_TIMEOUT_SECONDS`，默认 600s）、并发执行、失败只重跑该单元；FINALIZE 合并单元结果不再调用模型。运行记录新增 `unitTotal/unitSucceeded/unitFailed`，图谱面板显示构建进度。单元失败时运行显示 `RETRY_RELATION`，队列重试预算耗尽后才转为 `FAILED_RELATION`，不再在仍有单元运行时提前报“构建失败”。运行操作栏对活跃 run 提供“取消运行”（`POST /graph|wiki/runs/:runId/cancel`），并修复关系图失败 run 不显示“重试”按钮的问题（原判断只匹配 `FAILED`）。关系抽取在生成工作单元前按包内 `content_hash` 去重，并按字符预算组批（`PROJECTION_RELATION_CHARS_PER_CALL`，默认 1500，单次最多 8 个 chunk），避免重复页 PDF 产生数千字符的单次请求而超时；同时修复模型返回证据块序号（`"1"`）时未映射回 chunk ID、导致 `unsourced_relations` 落快照失败的问题。
 
 ## [0.3.0] - 2026-11-20
 

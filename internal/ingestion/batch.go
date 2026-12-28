@@ -56,16 +56,33 @@ func (s *Service) BatchDocuments(ctx context.Context, principal authz.Principal,
 	if len(documents) > maxBatchDocuments {
 		return nil, apperror.Invalidf("at most %d documents per batch", maxBatchDocuments)
 	}
-	actionName := "write"
-	if action == BatchDelete {
-		actionName = "delete"
-	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, actionName); err != nil {
+	scope, _, err := s.authorizedKnowledgeBaseScope(ctx, principal, knowledgeBaseID, "read")
+	if err != nil {
 		return nil, err
 	}
-	if action == BatchMove && input.FolderID != "" {
-		if _, err := s.loadFolder(ctx, principal.TenantID, knowledgeBaseID, input.FolderID); err != nil {
+	actionName := "write"
+	switch action {
+	case BatchDelete:
+		actionName = "delete"
+		if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "delete"); err != nil {
 			return nil, err
+		}
+	case BatchMove:
+		if input.FolderID != "" {
+			if _, err := s.loadFolder(ctx, principal.TenantID, knowledgeBaseID, input.FolderID); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, input.FolderID, "write"); err != nil {
+			return nil, err
+		}
+	default:
+		kbWritable, err := s.authz.AuthorizeResource(ctx, principal, authz.ResourceTarget{KnowledgeBaseID: knowledgeBaseID}, "write")
+		if err != nil {
+			return nil, err
+		}
+		if !kbWritable && len(scope.WritableFolderIDs[knowledgeBaseID]) == 0 {
+			return nil, apperror.ErrForbidden
 		}
 	}
 	var tagIDs []string
@@ -81,7 +98,7 @@ func (s *Service) BatchDocuments(ctx context.Context, principal authz.Principal,
 	results := make([]BatchResult, 0, len(documents))
 	for _, documentID := range documents {
 		result := BatchResult{DocumentID: documentID}
-		active, err := s.documentInKnowledgeBase(ctx, principal.TenantID, knowledgeBaseID, documentID)
+		document, active, err := s.activeBatchDocument(ctx, principal.TenantID, knowledgeBaseID, documentID)
 		if err != nil {
 			return nil, err
 		}
@@ -89,6 +106,13 @@ func (s *Service) BatchDocuments(ctx context.Context, principal authz.Principal,
 			result.ErrorCode = "not_found"
 			results = append(results, result)
 			continue
+		}
+		if action != BatchDelete {
+			if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, document.FolderID, actionName); err != nil {
+				result.ErrorCode, result.ErrorMessage = batchFailure(err)
+				results = append(results, result)
+				continue
+			}
 		}
 		switch action {
 		case BatchDelete:
@@ -112,14 +136,17 @@ func (s *Service) BatchDocuments(ctx context.Context, principal authz.Principal,
 	return results, nil
 }
 
-func (s *Service) documentInKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID, documentID string) (bool, error) {
-	var count int64
+func (s *Service) activeBatchDocument(ctx context.Context, tenantID, knowledgeBaseID, documentID string) (models.Document, bool, error) {
+	var document models.Document
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.Document{}).
 		Where("id = ? AND knowledge_base_id = ? AND deleted_at IS NULL", documentID, knowledgeBaseID).
-		Count(&count).Error; err != nil {
-		return false, fmt.Errorf("check batch document: %w", err)
+		First(&document).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.Document{}, false, nil
+		}
+		return models.Document{}, false, fmt.Errorf("check batch document: %w", err)
 	}
-	return count > 0, nil
+	return document, true, nil
 }
 
 func (s *Service) moveDocument(ctx context.Context, principal authz.Principal, knowledgeBaseID, documentID, folderID string) error {

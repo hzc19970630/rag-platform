@@ -77,10 +77,38 @@ func (s *Service) Authorize(ctx context.Context, principal Principal, action, ob
 
 // AuthorizeResource is the single entry point for resource-level checks. It
 // resolves the target to one policy object path, so the mapping lives here
-// instead of being duplicated across services. Today it is equivalent to the
-// knowledge-base check; B6-c grows ResourceTarget, not every call site.
+// instead of being duplicated across services.
 func (s *Service) AuthorizeResource(ctx context.Context, principal Principal, target ResourceTarget, action string) (bool, error) {
-	return s.Authorize(ctx, principal, action, resourcePath(target.KnowledgeBaseID))
+	if strings.TrimSpace(principal.SubjectID) == "" || strings.TrimSpace(principal.TenantID) == "" {
+		return false, apperror.ErrUnauthenticated
+	}
+	if principal.CredentialType == "api_key" && len(principal.APIKeyKnowledgeBaseIDs) > 0 && target.KnowledgeBaseID != "" && !contains(principal.APIKeyKnowledgeBaseIDs, target.KnowledgeBaseID) {
+		if auditRequired(action, false) {
+			if auditErr := s.recordAudit(ctx, principal, action, resourcePath(target.KnowledgeBaseID), false, "api_key_kb_scope_denied"); auditErr != nil {
+				return false, auditErr
+			}
+		}
+		return false, nil
+	}
+	object := resourcePath(target.KnowledgeBaseID)
+	if target.FolderID != "" {
+		folderPath, ok, err := s.resolveFolderObjectPath(ctx, principal.TenantID, target.KnowledgeBaseID, target.FolderID)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			if auditRequired(action, false) {
+				if auditErr := s.recordAudit(ctx, principal, action, folderIDPath(target.KnowledgeBaseID, target.FolderID), false, "folder_not_found"); auditErr != nil {
+					return false, auditErr
+				}
+			}
+			return false, nil
+		}
+		object = folderPath
+	} else if target.FolderScoped {
+		object = rootResourcePath(target.KnowledgeBaseID)
+	}
+	return s.Authorize(ctx, principal, action, object)
 }
 
 // AuthorizeKnowledgeBases checks the collection-level action used when
@@ -90,6 +118,40 @@ func (s *Service) AuthorizeKnowledgeBases(ctx context.Context, principal Princip
 }
 
 func resourcePath(id string) string { return "/knowledge-bases/" + id }
+
+func rootResourcePath(kbID string) string { return "/knowledge-bases/" + kbID + "/root" }
+
+func folderIDPath(kbID, folderID string) string {
+	return "/knowledge-bases/" + kbID + "/folders/" + folderID
+}
+
+func folderPathObject(kbID, materializedPath string) string {
+	return "/knowledge-bases/" + kbID + "/folders" + materializedPath
+}
+
+func folderSubtreePattern(kbID, materializedPath string) string {
+	return "/knowledge-bases/" + kbID + "/folders" + materializedPath + "*"
+}
+
+func (s *Service) resolveFolderObjectPath(ctx context.Context, tenantID, knowledgeBaseID, folderID string) (string, bool, error) {
+	policy, _, err := s.authorizeStatePolicy(ctx, tenantID)
+	if err != nil {
+		return "", false, err
+	}
+	if meta, ok := policy.folderPaths[folderID]; ok && meta.KnowledgeBaseID == knowledgeBaseID {
+		return folderPathObject(knowledgeBaseID, meta.Path), true, nil
+	}
+	if loader, ok := s.policyStore.(FolderPathLoader); ok {
+		path, found, err := loader.LoadFolderPath(ctx, tenantID, knowledgeBaseID, folderID)
+		if err != nil {
+			return "", false, err
+		}
+		if found {
+			return folderPathObject(knowledgeBaseID, path), true, nil
+		}
+	}
+	return "", false, nil
+}
 
 func capabilitiesForRole(role string) []string {
 	switch role {

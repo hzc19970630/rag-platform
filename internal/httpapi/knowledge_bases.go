@@ -124,4 +124,43 @@ func RegisterKnowledgeBaseRoutes(protected *gin.RouterGroup, cfg config.Config, 
 		}
 		c.Status(http.StatusNoContent)
 	})
+
+	byID.GET("/folder-acls", func(c *gin.Context) {
+		rows, err := deps.KnowledgeBase.ListKnowledgeBaseFolderACLs(c.Request.Context(), accessContext(c).Principal, c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.KnowledgeBaseFolderACLList(rows))
+	})
+
+	foldersACL := protected.Group("/folders/:folderID/acl")
+	foldersACL.GET("", func(c *gin.Context) {
+		view, err := deps.KnowledgeBase.ListFolderACL(c.Request.Context(), accessContext(c).Principal, c.Param("folderID"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.FolderACLView(view))
+	})
+	foldersACL.POST("", func(c *gin.Context) {
+		var input httpapi.FolderACLUpsertRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		entry, err := deps.KnowledgeBase.SetFolderACL(c.Request.Context(), accessContext(c).Principal, c.Param("folderID"), views.SetFolderACLInput(input))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.FolderACLEntry(entry))
+	})
+	foldersACL.DELETE("/:userID", func(c *gin.Context) {
+		if err := deps.KnowledgeBase.DeleteFolderACL(c.Request.Context(), accessContext(c).Principal, c.Param("folderID"), c.Param("userID")); err != nil {
+			writeError(c, err)
+			return
+		}
+		c.Status(http.StatusNoContent)
+	})
 }

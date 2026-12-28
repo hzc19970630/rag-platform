@@ -282,12 +282,34 @@ func (s *Service) Upload(ctx context.Context, principal authz.Principal, input U
 	if strings.TrimSpace(input.IdempotencyKey) == "" {
 		input.IdempotencyKey = "upload:" + principal.TenantID + ":" + input.KnowledgeBaseID + ":" + contentHash(input.Content)
 	}
-	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, input.KnowledgeBaseID, "write")
+	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, input.KnowledgeBaseID, "read")
 	if err != nil {
 		return UploadResult{}, err
 	}
-	if input.FolderID != "" {
-		if _, err := s.loadFolder(ctx, principal.TenantID, input.KnowledgeBaseID, input.FolderID); err != nil {
+	folderID := strings.TrimSpace(input.FolderID)
+	documentID := strings.TrimSpace(input.DocumentID)
+	if folderID != "" {
+		if _, err := s.loadFolder(ctx, principal.TenantID, input.KnowledgeBaseID, folderID); err != nil {
+			return UploadResult{}, err
+		}
+		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, folderID, "write"); err != nil {
+			return UploadResult{}, err
+		}
+	}
+	if documentID != "" {
+		var existing models.Document
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+			Where("knowledge_base_id = ? AND id = ?", input.KnowledgeBaseID, documentID).First(&existing).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return UploadResult{}, apperror.ErrNotFound
+			}
+			return UploadResult{}, fmt.Errorf("load document: %w", err)
+		}
+		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, existing.FolderID, "write"); err != nil {
+			return UploadResult{}, err
+		}
+	} else if folderID == "" {
+		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, "", "write"); err != nil {
 			return UploadResult{}, err
 		}
 	}
@@ -599,7 +621,7 @@ func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID
 		}
 		return DocumentView{}, fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "read"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "read"); err != nil {
 		return DocumentView{}, err
 	}
 	if document.LatestVersionID == "" {
@@ -621,10 +643,22 @@ func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID
 }
 
 func (s *Service) authorizedKnowledgeBase(ctx context.Context, principal authz.Principal, id, action string) (models.KnowledgeBase, error) {
-	if _, err := s.authz.BuildScope(ctx, principal, authz.QueryTarget{KnowledgeBaseID: id}); err != nil {
+	return s.authorizedTarget(ctx, principal, authz.ResourceTarget{KnowledgeBaseID: id}, action)
+}
+
+func (s *Service) authorizedFolder(ctx context.Context, principal authz.Principal, knowledgeBaseID, folderID, action string) (models.KnowledgeBase, error) {
+	return s.authorizedTarget(ctx, principal, authz.ResourceTarget{
+		KnowledgeBaseID: knowledgeBaseID,
+		FolderID:        folderID,
+		FolderScoped:    true,
+	}, action)
+}
+
+func (s *Service) authorizedTarget(ctx context.Context, principal authz.Principal, target authz.ResourceTarget, action string) (models.KnowledgeBase, error) {
+	if _, err := s.authz.BuildScope(ctx, principal, authz.QueryTarget{KnowledgeBaseID: target.KnowledgeBaseID}); err != nil {
 		return models.KnowledgeBase{}, err
 	}
-	allowed, err := s.authz.AuthorizeResource(ctx, principal, authz.ResourceTarget{KnowledgeBaseID: id}, action)
+	allowed, err := s.authz.AuthorizeResource(ctx, principal, target, action)
 	if err != nil {
 		return models.KnowledgeBase{}, err
 	}
@@ -632,13 +666,42 @@ func (s *Service) authorizedKnowledgeBase(ctx context.Context, principal authz.P
 		return models.KnowledgeBase{}, apperror.ErrForbidden
 	}
 	var knowledgeBase models.KnowledgeBase
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", id).First(&knowledgeBase).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", target.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return models.KnowledgeBase{}, apperror.ErrNotFound
 		}
 		return models.KnowledgeBase{}, fmt.Errorf("load knowledge base: %w", err)
 	}
 	return knowledgeBase, nil
+}
+
+func (s *Service) authorizedKnowledgeBaseScope(ctx context.Context, principal authz.Principal, id, action string) (authz.AuthorizationScope, models.KnowledgeBase, error) {
+	scope, err := s.authz.BuildScope(ctx, principal, authz.QueryTarget{KnowledgeBaseID: id})
+	if err != nil {
+		return authz.AuthorizationScope{}, models.KnowledgeBase{}, err
+	}
+	allowed, err := s.authz.AuthorizeResource(ctx, principal, authz.ResourceTarget{KnowledgeBaseID: id}, action)
+	if err != nil {
+		return authz.AuthorizationScope{}, models.KnowledgeBase{}, err
+	}
+	if !allowed {
+		return authz.AuthorizationScope{}, models.KnowledgeBase{}, apperror.ErrForbidden
+	}
+	var knowledgeBase models.KnowledgeBase
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", id).First(&knowledgeBase).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return authz.AuthorizationScope{}, models.KnowledgeBase{}, apperror.ErrNotFound
+		}
+		return authz.AuthorizationScope{}, models.KnowledgeBase{}, fmt.Errorf("load knowledge base: %w", err)
+	}
+	return scope, knowledgeBase, nil
+}
+
+func (s *Service) bumpAuthorization(ctx context.Context, tenantID string) error {
+	if s.authz == nil {
+		return nil
+	}
+	return s.authz.BumpRevision(ctx, tenantID)
 }
 
 func (s *Service) taskFor(principal authz.Principal, document models.Document, version models.DocumentVersion, pipeline models.PipelineRun, stage models.StageRun, stageName string) Task {

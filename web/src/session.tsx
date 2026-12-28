@@ -27,6 +27,29 @@ export function usePermissions() {
   // capability, not just knowledge-base management rights; canOperate still
   // covers knowledge-base-scoped operator actions such as connector sync.
   const canAdmin = hasCapability(me, "tenant:admin");
+
+  function isFolderRestricted(knowledgeBaseId: string): boolean {
+    return Boolean(me.scope.folderScopes?.[knowledgeBaseId]);
+  }
+
+  function hasAnyFolderWrite(knowledgeBaseId: string): boolean {
+    if (!isFolderRestricted(knowledgeBaseId)) {
+      return canWrite || (me.scope.writableFolderIds?.[knowledgeBaseId]?.length ?? 0) > 0;
+    }
+    return (me.scope.writableFolderIds?.[knowledgeBaseId]?.length ?? 0) > 0;
+  }
+
+  function canWriteInFolder(knowledgeBaseId: string, folderId: string): boolean {
+    const writable = me.scope.writableFolderIds?.[knowledgeBaseId];
+    if (folderId && folderId !== "root" && writable?.includes(folderId)) {
+      return true;
+    }
+    if (isFolderRestricted(knowledgeBaseId)) {
+      return false;
+    }
+    return canWrite;
+  }
+
   return {
     me,
     canRead,
@@ -36,5 +59,8 @@ export function usePermissions() {
     canChat: canRead,
     canAdmin,
     canOperate: canManage || canDelete,
+    isFolderRestricted,
+    hasAnyFolderWrite,
+    canWriteInFolder,
   };
 }

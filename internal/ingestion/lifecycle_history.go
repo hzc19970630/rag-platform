@@ -54,15 +54,6 @@ func (s *Service) ListVersions(ctx context.Context, principal authz.Principal, d
 // target version is derived from the document and the content hash instead of a
 // random id. The pipeline key is "document + target version + stage"; a retry
 // finds that run and returns it instead of superseding the version again.
-
-// Reparse creates a new version from the current version's original bytes. It is
-// not an in-place re-run: processing history, chunks and the evidence package
-// stay tied to their immutable version.
-//
-// Retried requests are idempotent. Reparse always reads the same bytes, so the
-// target version is derived from the document and the content hash instead of a
-// random id. The pipeline key is "document + target version + stage"; a retry
-// finds that run and returns it instead of superseding the version again.
 func (s *Service) Reparse(ctx context.Context, principal authz.Principal, documentID string) (UploadResult, error) {
 	return s.reparseVersion(ctx, principal, documentID, "")
 }
@@ -117,7 +108,7 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	if err := s.checkQuota(ctx, s.db, principal.TenantID, int64(len(content))); err != nil {
 		return UploadResult{}, err
 	}
-	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "write")
+	knowledgeBase, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write")
 	if err != nil {
 		return UploadResult{}, err
 	}
@@ -234,7 +225,7 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 	} else if found {
 		return s.loadResult(ctx, principal.TenantID, active.DocumentID, active.DocumentVersionID, active.ID)
 	}
-	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "write")
+	knowledgeBase, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write")
 	if err != nil {
 		return UploadResult{}, err
 	}

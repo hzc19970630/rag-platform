@@ -27,11 +27,10 @@ cd rag-platform && cp .env.example .env && ./scripts/quickstart.sh
 - **零配置但不锁死**：预置包是数据件；建库复制默认值，租户可克隆/编辑自己的包，内置包只读。
 - **可被集成**：提供 `stdio` MCP（11 个受权工具，覆盖知识库/文档/检索/引用与表格查询）以及 TypeScript / Python SDK。
 
-**v0.3.0 新增**：知识库内嵌问答与按库会话、知识空间文件夹树/标签/批量操作、审计枚举与筛选补全；
-写入侧加入文档版本栅栏与知识空间写锁，修复并发替换/删除竞态。完整变更见 [CHANGELOG](CHANGELOG.md)。
+**v0.4.0 新增**：加性文件夹级 ACL（B6-c，`viewer/editor` 沿目录树继承与全链路隔离）、逐页视觉 OCR 复核与单页重跑工作台（B7a）、分块编辑与不可变历史修订（B24）、多模态解析与组织级视觉模型热配置、列式表格 `tablehouse` SQL/工具调用、Valkey 8.1 限流、操作级 RLS 与工作台 Apple HIG UI 重构。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
-> 当前版本 [v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0)（Unreleased 已合入视觉 OCR 主链、Office 媒体、列式表格 SQL、工具调用与 Valkey/Enforce 并发改造，详见 [CHANGELOG](CHANGELOG.md)）。
-> 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎/人工复核台、HA/K8s 与多外部连接器。
+> 当前版本 [v0.4.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.0)。
+> 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎、HA/K8s 与多外部连接器。
 
 [快速开始](docs/quickstart.md) · [在线文档](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [竞品对比](docs/comparison.md)
 
@@ -106,8 +105,8 @@ cp .env.example .env
 | 浏览器 E2E | 可用 | Playwright 覆盖主链路、管理台、可访问性，以及 embedding 迁移入口、检索质量反馈、预置包 |
 | 可观测性 | 可用 | Prometheus 指标、OTLP 追踪、告警规则与 Grafana 面板 |
 | MCP / SDK | 可用 | `stdio` MCP（11 个受权工具，含 3 个表工具）与 TypeScript/Python SDK |
-| 视觉 OCR 与媒体 | 部分可用 | 支持在「组织管理 -> 模型服务」选择视觉模型（或由 `.env` `OCR_VISION_MODEL` 兜底）完成扫描/混合 PDF、PNG/JPEG/WEBP/BMP、Docx/PPTX 嵌图、内联图文与图版 Slide 转录并缓存；无视觉模型时跳过，尚无独立离线 OCR 引擎与独立复核台 |
-| 更多连接器与文件夹权限 | 未支持 | 当前仅 `http_manifest`（金融源与 S3 优先规划中）；文件夹树/标签已可用，文件夹级 ACL 待客户触发 |
+| 视觉 OCR 与媒体 | 部分可用 | 支持在「组织管理 -> 模型服务」选择视觉模型（或由 `.env` `OCR_VISION_MODEL` 兜底）完成扫描/混合 PDF、PNG/JPEG/WEBP/BMP、Docx/PPTX 嵌图、内联图文与图版 Slide 转录并缓存，并提供逐页视觉 OCR 复核/单页重跑工作台（B7a）；无视觉模型时跳过，尚无独立离线 OCR 引擎 |
+| 更多连接器与文件夹权限 | 部分可用 | 当前仅 `http_manifest`（金融源与 S3 优先规划中）；文件夹树、标签与加性文件夹级 ACL（B6-c，按 `folders.path` 子树继承 `viewer/editor`）已可用，部门树主体（B6-d）待触发 |
 | Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose；HA 集群与 Helm Chart 归属后续 GA 交付 |
 
 ## 发布与校验
@@ -117,7 +116,7 @@ cp .env.example .env
 从 Release 下载并校验产物：
 
 ```bash
-VERSION=v0.3.0
+VERSION=v0.4.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 

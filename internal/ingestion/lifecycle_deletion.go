@@ -30,7 +30,7 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, documen
 		}
 		return fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "delete"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "delete"); err != nil {
 		return err
 	}
 	return s.softDelete(ctx, document, principal.SubjectID)
@@ -133,7 +133,7 @@ func (s *Service) Restore(ctx context.Context, principal authz.Principal, docume
 		}
 		return models.Document{}, fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "write"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write"); err != nil {
 		return models.Document{}, err
 	}
 	if document.DeletedAt == nil {
@@ -198,7 +198,7 @@ func (s *Service) Purge(ctx context.Context, principal authz.Principal, document
 		}
 		return fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "delete"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "delete"); err != nil {
 		return err
 	}
 	if document.DeletedAt == nil {
@@ -366,7 +366,7 @@ func (s *Service) loadActiveDocument(ctx context.Context, principal authz.Princi
 		}
 		return models.Document{}, fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, action); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, action); err != nil {
 		return models.Document{}, err
 	}
 	if document.DeletedAt != nil {

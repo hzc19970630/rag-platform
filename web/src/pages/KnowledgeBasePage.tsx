@@ -57,6 +57,7 @@ import { FolderTreeSelect } from "../components/FolderTreeSelect";
 import { PageHeader } from "../components/PageHeader";
 import { LoadingBlock, QueryFallback } from "../components/QueryFallback";
 import { SettingsDrawer } from "../features/settings/SettingsDrawer";
+import { FolderACLModal } from "../features/settings/FolderACLModal";
 import { MembersSettings } from "../features/settings/MembersSettings";
 import { ProjectionPanel } from "../features/settings/ProjectionPanel";
 import { usePermissions } from "../session";
@@ -170,7 +171,16 @@ export function KnowledgeBasePage() {
     {
       key: "documents",
       label: t("knowledgeBase.tabs.documents"),
-      children: <DocumentsTab knowledgeBaseId={knowledgeBaseId} knowledgeBaseName={kb.name} canWrite={canWrite} canDelete={canDelete} />,
+      children: (
+        <DocumentsTab
+          knowledgeBaseId={knowledgeBaseId}
+          knowledgeBaseName={kb.name}
+          ownerId={kb.ownerId}
+          canWrite={canWrite}
+          canManage={canManage}
+          canDelete={canDelete}
+        />
+      ),
     },
     ...(canManage ? [{
       key: "members",
@@ -356,11 +366,29 @@ export function KnowledgeBasePage() {
   );
 }
 
-function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete }: { knowledgeBaseId: string; knowledgeBaseName: string; canWrite: boolean; canDelete: boolean }) {
+function DocumentsTab({
+  knowledgeBaseId,
+  knowledgeBaseName,
+  ownerId,
+  canWrite,
+  canManage,
+  canDelete,
+}: {
+  knowledgeBaseId: string;
+  knowledgeBaseName: string;
+  ownerId: string;
+  canWrite: boolean;
+  canManage: boolean;
+  canDelete: boolean;
+}) {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { me, isFolderRestricted, hasAnyFolderWrite, canWriteInFolder } = usePermissions();
+  const folderRestricted = isFolderRestricted(knowledgeBaseId);
+  const canWriteAnywhere = hasAnyFolderWrite(knowledgeBaseId);
+  const writableIds = me.scope.writableFolderIds?.[knowledgeBaseId] ?? [];
   const [folderKey, setFolderKey] = useState(FOLDER_ALL);
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -368,6 +396,7 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
   const [folderDialog, setFolderDialog] = useState<{ mode: "rename" | "move"; folder: Folder }>();
   const [folderName, setFolderName] = useState("");
   const [folderParent, setFolderParent] = useState("");
+  const [aclFolder, setAclFolder] = useState<Folder>();
   const [tagManagerOpen, setTagManagerOpen] = useState(false);
   const [tagName, setTagName] = useState("");
   const [tagBusy, setTagBusy] = useState("");
@@ -383,6 +412,8 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
   const folders = useFolders(knowledgeBaseId).data ?? EMPTY_FOLDERS;
   const tags = useTags(knowledgeBaseId).data ?? EMPTY_TAGS;
   const folderId = folderKey === FOLDER_ALL ? "" : folderKey === FOLDER_ROOT ? "root" : folderKey;
+  const activeFolderId = folderId === "root" ? "" : folderId;
+  const canWriteCurrent = canWriteInFolder(knowledgeBaseId, activeFolderId);
   const uploadQueue = useUploadQueue({
     knowledgeBaseId,
     folderId: folderId && folderId !== "root" ? folderId : "",
@@ -397,12 +428,16 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
   const filtered = folderId !== "" || tagFilter.length > 0;
 
   const disabledFolderIds = folderDialog ? folderSubtreeIds(folders, folderDialog.folder.id) : [];
+  const nonWritableFolderIds = folders
+    .filter((folder) => !canWriteInFolder(knowledgeBaseId, folder.id))
+    .map((folder) => folder.id);
 
   function refresh() {
     return Promise.all([
       documents.refetch(),
       queryClient.invalidateQueries({ queryKey: queryKeys.folders(knowledgeBaseId) }),
       queryClient.invalidateQueries({ queryKey: queryKeys.tags(knowledgeBaseId) }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.me }),
     ]);
   }
 
@@ -509,7 +544,10 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
     if (!folderDialog) return;
     try {
       if (folderDialog.mode === "rename") {
-        await api(`/folders/${folderDialog.folder.id}`, jsonInit({ name: folderName, parentId: folderParent }, "PATCH"));
+        const body = folderParent !== (folderDialog.folder.parentId ?? "")
+          ? { name: folderName, parentId: folderParent }
+          : { name: folderName };
+        await api(`/folders/${folderDialog.folder.id}`, jsonInit(body, "PATCH"));
       } else {
         await api(`/folders/${folderDialog.folder.id}`, jsonInit({ parentId: folderParent }, "PATCH"));
       }
@@ -689,7 +727,7 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
           <Button className="table-action-btn" type="text" size="small" onClick={() => navigate(`/documents/${item.document.id}?from=${encodeURIComponent(knowledgeBaseId)}`)}>
             {t("knowledgeBase.details")}
           </Button>
-          {canWrite && (
+          {canWriteInFolder(knowledgeBaseId, item.document.folderId ?? "") && (
             <Button className="table-action-btn" type="text" size="small" loading={replacing === item.document.id} onClick={() => startReplace(item.document.id)}>
               {t("knowledgeBase.replace")}
             </Button>
@@ -713,6 +751,11 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
           selectedKey={folderKey}
           canWrite={canWrite}
           canDelete={canDelete}
+          folderRestricted={folderRestricted}
+          canWriteFolder={(folder) => canWriteInFolder(knowledgeBaseId, folder.id)}
+          canDeleteFolder={(folder) => canWriteInFolder(knowledgeBaseId, folder.parentId ?? "")}
+          canManageACL={canManage}
+          onManageACL={(folder) => setAclFolder(folder)}
           onSelect={(key) => { setFolderKey(key); setSelected([]); }}
           onCreate={createFolder}
           onRename={(folder) => openFolderDialog(folder, "rename")}
@@ -740,13 +783,23 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
                 options={tags.map((tag) => ({ value: tag.id, label: tag.name }))}
                 data-testid="tag-filter"
               />
-              <Button size="small" shape="round" icon={<TagsOutlined />} onClick={() => setTagManagerOpen(true)}>{t("tag.manage")}</Button>
+              {canWrite && !folderRestricted && (
+                <Button size="small" shape="round" icon={<TagsOutlined />} onClick={() => setTagManagerOpen(true)}>{t("tag.manage")}</Button>
+              )}
               <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void refresh()}>{t("common.refresh")}</Button>
-              {canWrite && (
+              {canWriteAnywhere && (
                 <>
-                  <Button size="small" shape="round" type="primary" icon={<UploadOutlined />} onClick={() => uploadRef.current?.click()}>
-                    {t("knowledgeBase.upload")}
-                  </Button>
+                  {canWriteCurrent ? (
+                    <Button size="small" shape="round" type="primary" icon={<UploadOutlined />} onClick={() => uploadRef.current?.click()}>
+                      {t("knowledgeBase.upload")}
+                    </Button>
+                  ) : (
+                    <Tooltip title={t("folder.selectWritableFolderToUpload")}>
+                      <Button size="small" shape="round" type="primary" icon={<UploadOutlined />} disabled>
+                        {t("knowledgeBase.upload")}
+                      </Button>
+                    </Tooltip>
+                  )}
                   {uploadQueue.jobs.length > 0 && (
                     <Button size="small" shape="round" onClick={() => uploadQueue.setOpen(true)}>{t("upload.title")}</Button>
                   )}
@@ -760,10 +813,21 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
           {selected.length > 0 && (
             <Flex align="center" gap={8} wrap className="batch-bar">
               <Typography.Text strong>{t("batch.selected", { count: selected.length })}</Typography.Text>
-              {canWrite && <Button size="small" icon={<FolderOutlined />} onClick={() => { setMoveTarget(FOLDER_ROOT); setMoveOpen(true); }}>{t("batch.move")}</Button>}
-              {canWrite && <Button size="small" icon={<TagsOutlined />} onClick={() => { setTagSelection([]); setTagDialog("tag"); }}>{t("batch.tag")}</Button>}
-              {canWrite && <Button size="small" icon={<TagsOutlined />} onClick={() => { setTagSelection([]); setTagDialog("untag"); }}>{t("batch.untag")}</Button>}
-              {canWrite && <Button size="small" icon={<SyncOutlined />} loading={batchBusy === "reparse"} onClick={() => void runBatch("reparse")}>{t("batch.reparse")}</Button>}
+              {canWriteAnywhere && (
+                <Button
+                  size="small"
+                  icon={<FolderOutlined />}
+                  onClick={() => {
+                    setMoveTarget(folderRestricted ? (writableIds[0] ?? "") : FOLDER_ROOT);
+                    setMoveOpen(true);
+                  }}
+                >
+                  {t("batch.move")}
+                </Button>
+              )}
+              {canWriteAnywhere && <Button size="small" icon={<TagsOutlined />} onClick={() => { setTagSelection([]); setTagDialog("tag"); }}>{t("batch.tag")}</Button>}
+              {canWriteAnywhere && <Button size="small" icon={<TagsOutlined />} onClick={() => { setTagSelection([]); setTagDialog("untag"); }}>{t("batch.untag")}</Button>}
+              {canWriteAnywhere && <Button size="small" icon={<SyncOutlined />} loading={batchBusy === "reparse"} onClick={() => void runBatch("reparse")}>{t("batch.reparse")}</Button>}
               {canDelete && (
                 <Button
                   size="small"
@@ -799,8 +863,8 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
               : (
                 <EmptyState
                   description={t("knowledgeBase.noDocuments")}
-                  action={canWrite ? () => uploadRef.current?.click() : undefined}
-                  actionLabel={canWrite ? t("knowledgeBase.upload") : undefined}
+                  action={canWriteCurrent ? () => uploadRef.current?.click() : undefined}
+                  actionLabel={canWriteCurrent ? t("knowledgeBase.upload") : undefined}
                 />
               )
           )}
@@ -813,7 +877,7 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
               pagination={false}
               scroll={{ x: 640 }}
               tableLayout="fixed"
-              rowSelection={(canWrite || canDelete) ? {
+              rowSelection={(canWriteAnywhere || canDelete) ? {
                 columnWidth: 36,
                 selectedRowKeys: selected,
                 onChange: (keys) => setSelected(keys.map(String)),
@@ -852,7 +916,8 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
             folders={folders}
             knowledgeBaseName={knowledgeBaseName}
             value={folderParent || FOLDER_ROOT}
-            disabledValues={disabledFolderIds}
+            disabledValues={Array.from(new Set([...disabledFolderIds, ...nonWritableFolderIds]))}
+            disableRoot={folderRestricted}
             onChange={(value) => setFolderParent(value === FOLDER_ROOT ? "" : value)}
             placeholder={t("folder.parent")}
             ariaLabel={t("folder.parent")}
@@ -900,12 +965,21 @@ function DocumentsTab({ knowledgeBaseId, knowledgeBaseName, canWrite, canDelete 
           folders={folders}
           knowledgeBaseName={knowledgeBaseName}
           value={moveTarget}
+          disabledValues={nonWritableFolderIds}
+          disableRoot={folderRestricted}
           onChange={setMoveTarget}
           placeholder={t("batch.moveTitle")}
           ariaLabel={t("batch.moveTitle")}
           style={{ width: "100%" }}
         />
       </Modal>
+
+      <FolderACLModal
+        folder={aclFolder}
+        knowledgeBaseId={knowledgeBaseId}
+        ownerId={ownerId}
+        onClose={() => setAclFolder(undefined)}
+      />
 
       <Modal
         open={Boolean(tagDialog)}

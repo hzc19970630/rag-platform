@@ -23,6 +23,7 @@ var tenantTables = []string{
 	"documents",
 	"embedding_migrations",
 	"evidence_packages",
+	"folder_acl_entries",
 	"folders",
 	"graph_entities",
 	"graph_entity_aliases",

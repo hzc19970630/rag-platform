@@ -297,7 +297,7 @@ func (s *Service) authorizeChunkAccess(ctx context.Context, principal authz.Prin
 		}
 		return chunkTarget{}, fmt.Errorf("load chunk document: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, action); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, action); err != nil {
 		return chunkTarget{}, err
 	}
 	// Chunks outside the current EVIDENCE_READY version are unreachable even by

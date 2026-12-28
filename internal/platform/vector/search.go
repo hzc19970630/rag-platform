@@ -113,6 +113,10 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	if oversample <= 0 {
 		oversample = 1
 	}
+	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	if denyAll {
+		return nil, nil
+	}
 	limit := vectorScanLimit(request.TopK, oversample)
 	// dimension is a validated positive integer, so inlining it as a type
 	// modifier is safe; it cannot carry user input.
@@ -123,6 +127,10 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 		request.TenantID, request.KnowledgeBaseIDs, request.EmbeddingModel,
 		literal, limit,
 		status.EvidenceReady, status.EvidenceReady,
+	}
+	if folderClause != "" {
+		query = strings.Replace(query, "ORDER BY ann.score DESC", "\n  AND "+folderClause+"\nORDER BY ann.score DESC", 1)
+		args = append(args, folderArgs...)
 	}
 	// The ANN CTE runs before tag filtering, so a highly selective tag filter
 	// can return fewer than TopK rows; oversample is the escape hatch.

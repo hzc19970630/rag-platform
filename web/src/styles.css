@@ -828,9 +828,9 @@ html[data-theme="light"] .ant-tag.ant-tag-red {
   .kb-documents-layout { height: 100%; min-height: 0; align-items: stretch; }
   .folder-panel { display: flex; flex-direction: column; height: 100%; min-height: 0; }
   .folder-panel-head, .folder-search-empty { flex: none; }
-  .kb-tabs .kb-settings-tab { height: 100%; min-height: 0; overflow: hidden; }
-  .kb-settings-tab .settings-section { height: 100%; max-width: none; min-height: 0; grid-template-rows: minmax(0, 1fr) auto; }
-  .kb-settings-tab .settings-block { min-height: 0; overflow: auto; align-content: start; }
+  .kb-tabs .kb-settings-tab { height: 100%; min-height: 0; overflow: auto; padding-bottom: 16px; }
+  .kb-settings-tab .settings-section { max-width: none; align-content: start; }
+  .kb-settings-tab .settings-block { align-content: start; }
   .kb-documents-main { height: 100%; min-height: 0; overflow: auto; }
   .kb-documents-main .tab-toolbar { position: sticky; top: 0; z-index: 2; background: var(--bg-container); }
 }
@@ -1017,7 +1017,10 @@ html[data-theme="light"] .ant-tag.ant-tag-red {
 .capability-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .read-only-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .member-list { margin: 0 !important; }
-.member-list .ant-list-item { gap: 12px; }
+.member-list .ant-list-item { gap: 12px; flex-wrap: wrap; }
+.member-list .ant-list-item-meta { min-width: 220px; }
+.member-list .ant-list-item-action { margin-inline-start: 8px !important; }
+.folder-acl-overlap-note { font-size: 0.78rem; line-height: 1.45; }
 .connector-card { border-color: var(--hairline) !important; background: var(--bg-surface-tinted) !important; }
 .connector-runs { margin-top: 12px; }
 .connector-run-row { width: 100%; font-size: 0.8rem; }
@@ -1686,6 +1689,9 @@ html[data-theme="light"] .ant-tag.ant-tag-red {
   .vision-model-controls { width: 100%; flex-direction: column; align-items: stretch; }
   .vision-model-select { width: 100%; min-width: 0; }
   .vision-model-controls .ant-btn { width: 100%; }
+  .member-list .ant-list-item { align-items: flex-start; }
+  .member-list .ant-list-item-meta { flex-basis: 100%; min-width: 0; }
+  .member-list .ant-list-item-action { margin-inline-start: 0 !important; }
   .login-shell { padding: 68px 18px 34px; }
   .login-panel .ant-card-body { padding: 24px 20px !important; }
 }

@@ -39,7 +39,8 @@ func (s *Service) pageCounts(ctx context.Context, tenantID, knowledgeBaseID stri
 }
 
 func (s *Service) ListPages(ctx context.Context, principal authz.Principal, knowledgeBaseID string) ([]PageSummary, error) {
-	if _, err := s.authorize(ctx, principal, knowledgeBaseID, "read"); err != nil {
+	scope, err := s.authorize(ctx, principal, knowledgeBaseID, "read")
+	if err != nil {
 		return nil, err
 	}
 	var pages []models.WikiPage
@@ -49,12 +50,16 @@ func (s *Service) ListPages(ctx context.Context, principal authz.Principal, know
 	}
 	versions := map[string]models.WikiPageVersion{}
 	ids := make([]string, 0, len(pages)*2)
+	activeVersionByPage := make(map[string]string, len(pages))
 	for _, page := range pages {
 		if page.CurrentVersionID != nil {
 			ids = append(ids, *page.CurrentVersionID)
 		}
 		if page.PublishedVersionID != nil {
 			ids = append(ids, *page.PublishedVersionID)
+			activeVersionByPage[page.ID] = *page.PublishedVersionID
+		} else if page.CurrentVersionID != nil {
+			activeVersionByPage[page.ID] = *page.CurrentVersionID
 		}
 	}
 	if len(ids) > 0 {
@@ -66,8 +71,26 @@ func (s *Service) ListPages(ctx context.Context, principal authz.Principal, know
 			versions[row.ID] = row
 		}
 	}
+	var versionReadable map[string]bool
+	if _, restricted := scope.FolderScopes[knowledgeBaseID]; restricted && len(pages) > 0 {
+		activeIDs := make([]string, 0, len(activeVersionByPage))
+		for _, versionID := range activeVersionByPage {
+			activeIDs = append(activeIDs, versionID)
+		}
+		var err error
+		versionReadable, err = s.readableWikiVersions(ctx, scope, activeIDs)
+		if err != nil {
+			return nil, err
+		}
+	}
 	result := make([]PageSummary, 0, len(pages))
 	for _, page := range pages {
+		if versionReadable != nil {
+			activeID := activeVersionByPage[page.ID]
+			if activeID == "" || !versionReadable[activeID] {
+				continue
+			}
+		}
 		summary := PageSummary{Page: page}
 		if page.CurrentVersionID != nil {
 			if version, ok := versions[*page.CurrentVersionID]; ok {
@@ -89,7 +112,8 @@ func (s *Service) GetPage(ctx context.Context, principal authz.Principal, pageID
 	if err := s.db.WithContext(ctx).First(&page, "id = ? AND tenant_id = ?", pageID, principal.TenantID).Error; err != nil {
 		return PageDetail{}, apperror.ErrNotFound
 	}
-	if _, err := s.authorize(ctx, principal, page.KnowledgeBaseID, "read"); err != nil {
+	scope, err := s.authorize(ctx, principal, page.KnowledgeBaseID, "read")
+	if err != nil {
 		return PageDetail{}, err
 	}
 	if page.Status == PageStale {
@@ -99,8 +123,12 @@ func (s *Service) GetPage(ctx context.Context, principal authz.Principal, pageID
 	if page.PublishedVersionID != nil {
 		versionID = page.PublishedVersionID
 	}
+	_, restricted := scope.FolderScopes[page.KnowledgeBaseID]
 	detail := PageDetail{Page: page}
 	if versionID == nil {
+		if restricted {
+			return PageDetail{}, apperror.ErrForbidden
+		}
 		return detail, nil
 	}
 	var version models.WikiPageVersion
@@ -114,6 +142,15 @@ func (s *Service) GetPage(ctx context.Context, principal authz.Principal, pageID
 	if err := s.db.WithContext(ctx).Where("wiki_page_version_id = ?", version.ID).Order("id").Find(&detail.Sources).Error; err != nil {
 		return PageDetail{}, err
 	}
+	if restricted {
+		ok, err := s.sourcesReadable(ctx, scope, detail.Sources)
+		if err != nil {
+			return PageDetail{}, err
+		}
+		if !ok {
+			return PageDetail{}, apperror.ErrForbidden
+		}
+	}
 	return detail, nil
 }
 
@@ -122,14 +159,106 @@ func (s *Service) ListVersions(ctx context.Context, principal authz.Principal, p
 	if err := s.db.WithContext(ctx).First(&page, "id = ? AND tenant_id = ?", pageID, principal.TenantID).Error; err != nil {
 		return nil, apperror.ErrNotFound
 	}
-	if _, err := s.authorize(ctx, principal, page.KnowledgeBaseID, "read"); err != nil {
+	scope, err := s.authorize(ctx, principal, page.KnowledgeBaseID, "read")
+	if err != nil {
 		return nil, err
 	}
 	var versions []models.WikiPageVersion
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("wiki_page_id = ?", pageID).Order("version DESC").Find(&versions).Error; err != nil {
 		return nil, err
 	}
+	if _, restricted := scope.FolderScopes[page.KnowledgeBaseID]; restricted && len(versions) > 0 {
+		ids := make([]string, 0, len(versions))
+		for _, version := range versions {
+			ids = append(ids, version.ID)
+		}
+		readable, err := s.readableWikiVersions(ctx, scope, ids)
+		if err != nil {
+			return nil, err
+		}
+		filtered := make([]models.WikiPageVersion, 0, len(versions))
+		for _, version := range versions {
+			if readable[version.ID] {
+				filtered = append(filtered, version)
+			}
+		}
+		if len(filtered) == 0 {
+			return nil, apperror.ErrForbidden
+		}
+		return filtered, nil
+	}
 	return versions, nil
+}
+
+func (s *Service) sourcesReadable(ctx context.Context, scope authz.AuthorizationScope, sources []models.WikiPageSource) (bool, error) {
+	if len(sources) == 0 {
+		return false, nil
+	}
+	refs := make([]authz.ResourceRef, 0, len(sources))
+	for _, source := range sources {
+		refs = append(refs, authz.ResourceRef{
+			TenantID:        scope.TenantID,
+			KnowledgeBaseID: source.KnowledgeBaseID,
+			ResourceID:      source.ChunkID,
+			ResourceType:    "chunk",
+		})
+	}
+	readable, err := s.authz.FilterReadable(ctx, scope, refs)
+	if err != nil {
+		return false, err
+	}
+	return len(readable) == len(refs), nil
+}
+
+func (s *Service) readableWikiVersions(ctx context.Context, scope authz.AuthorizationScope, versionIDs []string) (map[string]bool, error) {
+	result := make(map[string]bool, len(versionIDs))
+	if len(versionIDs) == 0 {
+		return result, nil
+	}
+	var sources []models.WikiPageSource
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
+		Where("wiki_page_version_id IN ?", versionIDs).
+		Order("wiki_page_version_id, chunk_id").
+		Find(&sources).Error; err != nil {
+		return nil, err
+	}
+	if len(sources) == 0 {
+		return result, nil
+	}
+	refs := make([]authz.ResourceRef, 0, len(sources))
+	seenChunk := make(map[string]bool, len(sources))
+	sourcesByVersion := make(map[string][]models.WikiPageSource, len(versionIDs))
+	for _, source := range sources {
+		sourcesByVersion[source.WikiPageVersionID] = append(sourcesByVersion[source.WikiPageVersionID], source)
+		if !seenChunk[source.ChunkID] {
+			seenChunk[source.ChunkID] = true
+			refs = append(refs, authz.ResourceRef{
+				TenantID:        scope.TenantID,
+				KnowledgeBaseID: source.KnowledgeBaseID,
+				ResourceID:      source.ChunkID,
+				ResourceType:    "chunk",
+			})
+		}
+	}
+	allowedRefs, err := s.authz.FilterReadable(ctx, scope, refs)
+	if err != nil {
+		return nil, err
+	}
+	allowedChunks := make(map[string]bool, len(allowedRefs))
+	for _, ref := range allowedRefs {
+		allowedChunks[ref.ResourceID] = true
+	}
+	for versionID, versionSources := range sourcesByVersion {
+		allOK := len(versionSources) > 0
+		for _, source := range versionSources {
+			if !allowedChunks[source.ChunkID] {
+				allOK = false
+				break
+			}
+		}
+		result[versionID] = allOK
+	}
+	return result, nil
 }
 
 func (s *Service) Review(ctx context.Context, principal authz.Principal, pageID, versionID string, input ReviewInput) (models.WikiPageVersion, error) {

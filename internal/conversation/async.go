@@ -373,10 +373,67 @@ func decodeAuthorizationScope(value *string) (authz.AuthorizationScope, error) {
 func intersectAuthorizationScope(fresh, stored authz.AuthorizationScope) authz.AuthorizationScope {
 	knowledgeBases := intersectStrings(fresh.KnowledgeBaseIDs, stored.KnowledgeBaseIDs)
 	capabilities := intersectStrings(fresh.Capabilities, stored.Capabilities)
+	var (
+		folderScopes      map[string]authz.FolderAccess
+		writableFolders   map[string][]string
+		keptKnowledgeBase = make([]string, 0, len(knowledgeBases))
+	)
+	for _, kbID := range knowledgeBases {
+		freshAccess, freshRestricted := fresh.FolderScopes[kbID]
+		storedAccess, storedRestricted := stored.FolderScopes[kbID]
+		switch {
+		case freshRestricted && storedRestricted:
+			ids := intersectStrings(freshAccess.FolderIDs, storedAccess.FolderIDs)
+			if len(ids) == 0 {
+				continue
+			}
+			if folderScopes == nil {
+				folderScopes = make(map[string]authz.FolderAccess)
+			}
+			folderScopes[kbID] = authz.FolderAccess{
+				FolderIDs:   ids,
+				FolderPaths: append([]string(nil), freshAccess.FolderPaths...),
+			}
+		case freshRestricted:
+			if len(freshAccess.FolderIDs) == 0 {
+				continue
+			}
+			if folderScopes == nil {
+				folderScopes = make(map[string]authz.FolderAccess)
+			}
+			folderScopes[kbID] = authz.FolderAccess{
+				FolderIDs:   append([]string(nil), freshAccess.FolderIDs...),
+				FolderPaths: append([]string(nil), freshAccess.FolderPaths...),
+			}
+		case storedRestricted:
+			if len(storedAccess.FolderIDs) == 0 {
+				continue
+			}
+			if folderScopes == nil {
+				folderScopes = make(map[string]authz.FolderAccess)
+			}
+			folderScopes[kbID] = authz.FolderAccess{
+				FolderIDs:   append([]string(nil), storedAccess.FolderIDs...),
+				FolderPaths: append([]string(nil), storedAccess.FolderPaths...),
+			}
+		}
+		keptKnowledgeBase = append(keptKnowledgeBase, kbID)
+		if freshWrite := fresh.WritableFolderIDs[kbID]; len(freshWrite) > 0 {
+			if storedWrite := stored.WritableFolderIDs[kbID]; len(storedWrite) > 0 {
+				if intersected := intersectStrings(freshWrite, storedWrite); len(intersected) > 0 {
+					if writableFolders == nil {
+						writableFolders = make(map[string][]string)
+					}
+					writableFolders[kbID] = intersected
+				}
+			}
+		}
+	}
 	return authz.AuthorizationScope{
 		SubjectID: fresh.SubjectID, TenantID: fresh.TenantID,
-		KnowledgeBaseIDs: knowledgeBases, ResourceIDs: knowledgeBases,
+		KnowledgeBaseIDs: keptKnowledgeBase, ResourceIDs: keptKnowledgeBase,
 		Capabilities: capabilities, ACLVersion: fresh.ACLVersion,
+		FolderScopes: folderScopes, WritableFolderIDs: writableFolders,
 	}
 }
 

@@ -131,13 +131,16 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 	if !ok {
 		return UploadSessionResult{}, apperror.Invalidf("unsupported mime type")
 	}
-	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, input.KnowledgeBaseID, "write")
+	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, input.KnowledgeBaseID, "read")
 	if err != nil {
 		return UploadSessionResult{}, err
 	}
 	folderID := strings.TrimSpace(input.FolderID)
 	if folderID != "" {
 		if _, err := s.loadFolder(ctx, principal.TenantID, input.KnowledgeBaseID, folderID); err != nil {
+			return UploadSessionResult{}, err
+		}
+		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, folderID, "write"); err != nil {
 			return UploadSessionResult{}, err
 		}
 	}
@@ -151,6 +154,13 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 				return UploadSessionResult{}, apperror.ErrNotFound
 			}
 			return UploadSessionResult{}, fmt.Errorf("load document for upload: %w", err)
+		}
+		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, document.FolderID, "write"); err != nil {
+			return UploadSessionResult{}, err
+		}
+	} else if folderID == "" {
+		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, "", "write"); err != nil {
+			return UploadSessionResult{}, err
 		}
 	}
 	partSize := s.uploads.PartSize
@@ -322,7 +332,7 @@ func (s *Service) AbortUploadSession(ctx context.Context, principal authz.Princi
 		}
 		return fmt.Errorf("load upload session: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, session.KnowledgeBaseID, "write"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, session.KnowledgeBaseID, session.FolderID, "write"); err != nil {
 		return err
 	}
 	switch session.Status {
@@ -459,7 +469,7 @@ func (s *Service) loadUploadSession(ctx context.Context, principal authz.Princip
 		}
 		return models.UploadSession{}, fmt.Errorf("load upload session: %w", err)
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, session.KnowledgeBaseID, "write"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, session.KnowledgeBaseID, session.FolderID, "write"); err != nil {
 		return models.UploadSession{}, err
 	}
 	return session, nil
@@ -669,6 +679,10 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 			createDocument = true
 		} else {
 			return UploadResult{}, fmt.Errorf("load document for upload: %w", err)
+		}
+	} else {
+		if _, err := s.authorizedFolder(ctx, principal, session.KnowledgeBaseID, document.FolderID, "write"); err != nil {
+			return UploadResult{}, err
 		}
 	}
 	pipelineID, err := newID("pipe")

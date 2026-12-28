@@ -324,6 +324,9 @@ func (c VectorChannel) recallSpace(ctx context.Context, request RecallRequest, p
 	spaceRequest.Threshold = params.VectorThreshold
 	spaceRequest.EFSearch = params.VectorEFSearch
 	spaceRequest.Oversample = params.VectorOversample
+	if HasRestrictedFolders(group.knowledgeBaseIDs, request.Scope) && spaceRequest.Oversample < 4 {
+		spaceRequest.Oversample = 4
+	}
 	spaceRequest.IterativeScan = params.VectorIterativeScan
 	return c.Searcher.SearchVector(ctx, spaceRequest, vectors[0])
 }

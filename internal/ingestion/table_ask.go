@@ -80,10 +80,11 @@ func (s *Service) askTable(ctx context.Context, principal authz.Principal, knowl
 	if len([]rune(question)) > 1000 {
 		return TableAskResult{}, apperror.Invalidf("table_question_too_long: question must be at most 1000 characters")
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
+	scope, _, err := s.authorizedKnowledgeBaseScope(ctx, principal, knowledgeBaseID, "read")
+	if err != nil {
 		return TableAskResult{}, err
 	}
-	asset, err := s.selectTableAsset(ctx, principal, knowledgeBaseID, question, strings.TrimSpace(input.AssetID))
+	asset, err := s.selectTableAsset(ctx, scope, principal, knowledgeBaseID, question, strings.TrimSpace(input.AssetID))
 	if err != nil {
 		return TableAskResult{}, err
 	}
@@ -114,7 +115,7 @@ func (s *Service) askTable(ctx context.Context, principal authz.Principal, knowl
 	return s.askTableColumnar(ctx, principal, knowledgeBaseID, asset, header, plan, input)
 }
 
-func (s *Service) selectTableAsset(ctx context.Context, principal authz.Principal, knowledgeBaseID, question, assetID string) (models.TableAsset, error) {
+func (s *Service) selectTableAsset(ctx context.Context, scope authz.AuthorizationScope, principal authz.Principal, knowledgeBaseID, question, assetID string) (models.TableAsset, error) {
 	var assets []models.TableAsset
 	query := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("knowledge_base_id = ?", knowledgeBaseID)
 	if assetID != "" {
@@ -123,7 +124,7 @@ func (s *Service) selectTableAsset(ctx context.Context, principal authz.Principa
 	if err := query.Order("sheet, row_start, id").Find(&assets).Error; err != nil {
 		return models.TableAsset{}, err
 	}
-	assets, err := s.currentVersionAssets(ctx, principal.TenantID, knowledgeBaseID, assets)
+	assets, err := s.currentVersionAssets(ctx, scope, principal.TenantID, knowledgeBaseID, assets, assetID != "")
 	if err != nil {
 		return models.TableAsset{}, err
 	}
@@ -160,23 +161,38 @@ func (s *Service) selectTableAsset(ctx context.Context, principal authz.Principa
 	}
 }
 
-// currentVersionAssets drops assets left behind by an earlier document version.
-// A reindex keeps the previous version reachable only through history, so table
-// QA must not see both copies and report an ambiguity.
-func (s *Service) currentVersionAssets(ctx context.Context, tenantID, knowledgeBaseID string, assets []models.TableAsset) ([]models.TableAsset, error) {
+// currentVersionAssets drops assets left behind by an earlier document version,
+// soft-deleted documents, or documents outside the caller's folder ACL scope.
+func (s *Service) currentVersionAssets(ctx context.Context, scope authz.AuthorizationScope, tenantID, knowledgeBaseID string, assets []models.TableAsset, explicitID bool) ([]models.TableAsset, error) {
 	var documents []models.Document
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
-		Where("knowledge_base_id = ?", knowledgeBaseID).Find(&documents).Error; err != nil {
+		Where("knowledge_base_id = ? AND deleted_at IS NULL", knowledgeBaseID).Find(&documents).Error; err != nil {
 		return nil, err
 	}
-	latest := make(map[string]string, len(documents))
+	docsByID := make(map[string]models.Document, len(documents))
 	for _, document := range documents {
-		latest[document.ID] = document.LatestVersionID
+		docsByID[document.ID] = document
+	}
+	access, restricted := scope.FolderScopes[knowledgeBaseID]
+	allowedFolders := make(map[string]bool, len(access.FolderIDs))
+	if restricted {
+		for _, id := range access.FolderIDs {
+			allowedFolders[id] = true
+		}
 	}
 	filtered := make([]models.TableAsset, 0, len(assets))
 	for _, asset := range assets {
-		version, known := latest[asset.DocumentID]
-		if known && version != "" && asset.DocumentVersionID != version {
+		doc, known := docsByID[asset.DocumentID]
+		if !known {
+			continue
+		}
+		if doc.LatestVersionID != "" && asset.DocumentVersionID != doc.LatestVersionID {
+			continue
+		}
+		if restricted && (doc.FolderID == "" || !allowedFolders[doc.FolderID]) {
+			if explicitID {
+				return nil, apperror.ErrForbidden
+			}
 			continue
 		}
 		filtered = append(filtered, asset)

@@ -18,10 +18,12 @@ import type {
   DocumentOCRReview,
   DocumentVersionPage,
   DocumentFilter,
+  FolderACLView,
   FolderList,
   TagList,
   KnowledgeBase,
   KnowledgeBaseConfigurationV1,
+  KnowledgeBaseFolderACLList,
   MeResponse,
   Member,
   MessageView,
@@ -49,6 +51,8 @@ export const queryKeys = {
     ? ["knowledge-bases", id, "documents", filter.folderId, filter.tagIds.join(",")] as const
     : ["knowledge-bases", id, "documents"] as const,
   folders: (id: string) => ["knowledge-bases", id, "folders"] as const,
+  folderACL: (folderId: string) => ["folders", folderId, "acl"] as const,
+  kbFolderACLs: (id: string) => ["knowledge-bases", id, "folder-acls"] as const,
   tags: (id: string) => ["knowledge-bases", id, "tags"] as const,
   tables: (id: string) => ["knowledge-bases", id, "tables"] as const,
   members: (id: string) => ["knowledge-bases", id, "members"] as const,
@@ -122,8 +126,30 @@ export function useMembers(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.members(id),
     queryFn: () => api<{ items: Member[] }>(`/knowledge-bases/${id}/members`),
-    select: (data) => data.items,
+    select: (data) => data.items ?? [],
     enabled,
+  });
+}
+
+export function useKnowledgeBaseFolderACLs(id: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.kbFolderACLs(id),
+    queryFn: () => api<KnowledgeBaseFolderACLList>(`/knowledge-bases/${id}/folder-acls`),
+    select: (data) => data.items ?? [],
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useFolderACL(folderId: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.folderACL(folderId ?? ""),
+    queryFn: () => api<FolderACLView>(`/folders/${folderId}/acl`),
+    select: (data) => ({
+      ...data,
+      items: data.items ?? [],
+      inherited: data.inherited ?? [],
+    }),
+    enabled: Boolean(folderId) && enabled,
   });
 }
 
@@ -199,12 +225,12 @@ export function useDocuments(knowledgeBaseId: string, filter?: DocumentFilter) {
   });
 }
 
-export function useFolders(knowledgeBaseId: string) {
+export function useFolders(knowledgeBaseId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.folders(knowledgeBaseId),
     queryFn: () => api<FolderList>(`/knowledge-bases/${knowledgeBaseId}/folders`),
-    select: (data) => data.items,
-    enabled: Boolean(knowledgeBaseId),
+    select: (data) => data.items ?? [],
+    enabled: Boolean(knowledgeBaseId) && enabled,
   });
 }
 
@@ -373,7 +399,7 @@ export function useTenantMembers(enabled = true) {
   return useQuery({
     queryKey: queryKeys.tenantMembers,
     queryFn: () => api<{ items: TenantMember[] }>("/tenant/members"),
-    select: (data) => data.items,
+    select: (data) => data.items ?? [],
     enabled,
   });
 }

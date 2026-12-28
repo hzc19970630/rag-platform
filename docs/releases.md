@@ -34,7 +34,7 @@
 3. 在 `main` 的最新提交上创建带注释的 tag 并推送（需要发布权限，属于对共享状态的写操作，须经确认）：
 
 ```bash
-VERSION=v0.3.0   # 本次发布版本，须与 CHANGELOG 一致
+VERSION=v0.4.0   # 本次发布版本，须与 CHANGELOG 一致
 git checkout main && git pull --ff-only
 git tag -a "$VERSION" -m "rag-platform $VERSION"
 git push origin "$VERSION"
@@ -58,7 +58,7 @@ gh run watch
 从 Release 下载全部产物：
 
 ```bash
-VERSION=v0.3.0
+VERSION=v0.4.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 ```
@@ -110,7 +110,7 @@ docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/hzc19970630/rag
 4. 只读检查迁移兼容性（不会修改数据库），预期日志含 `migrations_compatible`：
 
 ```bash
-export RAG_VERSION=v0.3.0
+export RAG_VERSION=v0.4.0
 BASE_ARGS=(-f deploy/docker-compose/docker-compose.yml -f deploy/docker-compose/release.compose.yml)
 docker compose --env-file .env "${BASE_ARGS[@]}" run --rm --no-deps migrate -check
 ```
@@ -120,7 +120,7 @@ docker compose --env-file .env "${BASE_ARGS[@]}" run --rm --no-deps migrate -che
 `release.compose.yml` 用发布镜像替换本地构建，支持 tag 或 digest 两种固定方式。覆盖文件使用 Compose 的 `!reset` 语法（Docker Compose 2.24+）；基础文件里的 `web` 服务仍是开发服务器，生产前端按上面的静态包方式部署。
 
 ```bash
-export RAG_VERSION=v0.3.0
+export RAG_VERSION=v0.4.0
 # 或者硬固定 digest：
 # export RAG_API_IMAGE=ghcr.io/hzc19970630/rag-platform/api@sha256:...
 # export RAG_DOCREADER_IMAGE=ghcr.io/hzc19970630/rag-platform/docreader@sha256:...
@@ -165,7 +165,7 @@ docker compose --env-file .env "${BASE_ARGS[@]}" exec api api --version
 先判断迁移是否向后兼容：
 
 - **兼容（推荐路径）**：新版本只做 expand 型变更（加表/加列/加索引），旧二进制仍可运行。直接重新固定上一个镜像 digest，不恢复数据库。
-- **不兼容**：迁移删改列/表或改变语义。必须在维护窗口内停止写入、恢复升级前备份和对象存储，再启动旧版本。**不要**把旧二进制直接指向已迁移的库。`0028`–`0036` 均提供 `*.down.sql`，但 down 只允许在演练环境或空库使用；生产回滚优先“恢复升级前备份 + 向前修复”，因为 embedding 迁移的 `finalize` 会清理旧向量空间，此时只能靠备份恢复。`migrate -down` 不是通用回滚手段。`0036_document_folders_tags` 属于 expand 型：新增 `folders`、`tags`、`document_tags` 与 `documents.folder_id`，旧二进制忽略新表/列；兼容回滚直接切回上一镜像 digest，不需要 down。
+- **不兼容**：迁移删改列/表或改变语义。必须在维护窗口内停止写入、恢复升级前备份和对象存储，再启动旧版本。**不要**把旧二进制直接指向已迁移的库。`0028`–`0050` 均提供 `*.down.sql`，但 down 只允许在演练环境或空库使用；生产回滚优先“恢复升级前备份 + 向前修复”，因为 embedding 迁移的 `finalize` 会清理旧向量空间，此时只能靠备份恢复。`migrate -down` 不是通用回滚手段。`0036`–`0045` 与 `0047`–`0050` 主要为 expand 型加表/加列/RLS（其中 `0046_b40_table_citations` 放宽了 `message_citations.chunk_id`/`document_version_id` 的 `NOT NULL` 约束以兼容表行引用，若期间已产生表行引用，回滚至 `v0.3.0` 需以升级前备份为准；`0043` 切换列式存储后保留了 `table_rows` 表）。兼容回滚直接切回上一镜像 digest，不需要 down。
 
 兼容回滚命令：
 

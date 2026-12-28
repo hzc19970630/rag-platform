@@ -117,10 +117,11 @@ func (s *Service) askTableSQL(ctx context.Context, principal authz.Principal, kn
 	if len([]rune(question)) > 1000 {
 		return TableAskSQLResult{}, apperror.Invalidf("table_question_too_long: question must be at most 1000 characters")
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
+	scope, _, err := s.authorizedKnowledgeBaseScope(ctx, principal, knowledgeBaseID, "read")
+	if err != nil {
 		return TableAskSQLResult{}, err
 	}
-	asset, err := s.selectTableAsset(ctx, principal, knowledgeBaseID, question, strings.TrimSpace(input.AssetID))
+	asset, err := s.selectTableAsset(ctx, scope, principal, knowledgeBaseID, question, strings.TrimSpace(input.AssetID))
 	if err != nil {
 		return TableAskSQLResult{}, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -99,7 +100,17 @@ func (e *ChunkExpander) appendParents(ctx context.Context, request ports.RecallR
 	if len(parentIDs) == 0 {
 		return nil
 	}
-	hits, err := e.load(ctx, request.TenantID, parentChunksQuery, request.TenantID, request.KnowledgeBaseIDs, status.Parent, status.EvidenceReady, parentIDs)
+	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	if denyAll {
+		return nil
+	}
+	query := parentChunksQuery
+	args := []any{request.TenantID, request.KnowledgeBaseIDs, status.Parent, status.EvidenceReady, parentIDs}
+	if folderClause != "" {
+		query += "\n  AND " + folderClause
+		args = append(args, folderArgs...)
+	}
+	hits, err := e.load(ctx, request.TenantID, query, args...)
 	if err != nil {
 		return err
 	}
@@ -130,10 +141,20 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 	sort.Strings(versionIDs)
 
 	added := 0
+	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	if denyAll {
+		return nil
+	}
 	for _, versionID := range versionIDs {
 		ordinals := ordinalsByVersion[versionID]
 		low, high := neighbourWindow(ordinals, options.PerSide)
-		hits, err := e.load(ctx, request.TenantID, neighbourChunksQuery, request.TenantID, versionID, status.EvidenceReady, low, high)
+		query := neighbourChunksQuery
+		args := []any{request.TenantID, versionID, status.EvidenceReady, low, high}
+		if folderClause != "" {
+			query = strings.Replace(query, "ORDER BY c.ordinal", "  AND "+folderClause+"\nORDER BY c.ordinal", 1)
+			args = append(args, folderArgs...)
+		}
+		hits, err := e.load(ctx, request.TenantID, query, args...)
 		if err != nil {
 			return err
 		}

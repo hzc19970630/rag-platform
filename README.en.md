@@ -27,11 +27,10 @@ Open <http://localhost:5173>, create a knowledge base, upload `examples/demo/ret
 - **Zero-config without a fork**: preset packs are data; defaults are copied at creation, tenants can clone/edit their own packs, and built-in packs stay read-only.
 - **Integrable**: `stdio` MCP with 11 scoped tools (including table inspection and SQL query) plus TypeScript/Python SDKs.
 
-**New in v0.3.0**: inline knowledge-base chat with per-KB sessions, the knowledge-space folder tree with tags and batch operations,
-and completed audit enums and filters; version write fencing and knowledge-space write locks close replacement/deletion races. See [CHANGELOG](CHANGELOG.md) for the full list.
+**New in v0.4.0**: additive subtree-inherited folder-level ACLs (`B6-c`), page-by-page vision OCR review and single-page retry workbench (`B7a`), immutable chunk editing and revision history (`B24`), multimodal parsing with tenant-level hot vision model selection, columnar `tablehouse` SQL and Q&A tools, Valkey 8.1 rate limiting, operation-level RLS concurrency, and an Apple HIG UI redesign. See [CHANGELOG](CHANGELOG.md) for the full list.
 
-> Current release: [v0.3.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.3.0) (Unreleased on `main` adds vision OCR, Office media extraction, columnar `tablehouse` SQL & Q&A tools, Valkey 8.1 migration, and operation-level RLS concurrency; see [CHANGELOG](CHANGELOG.md)).
-> Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): offline local OCR fallback, HA/Kubernetes, and multiple external connectors are not supported yet.
+> Current release: [v0.4.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.0).
+> Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): offline local OCR engines, HA/Kubernetes, and multiple external connectors are not supported yet.
 
 [Quickstart](docs/quickstart.md) · [Docs](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [Comparison](docs/comparison.md)
 
@@ -106,8 +105,8 @@ The quickstart uses local deterministic models and the development identity, **f
 | Browser E2E | Available | Playwright covers the main chain, admin console, accessibility, embedding migration entry, retrieval quality feedback, and presets |
 | Observability | Available | Prometheus metrics, OTLP tracing, alert rules, Grafana dashboards |
 | MCP / SDK | Available | `stdio` MCP (11 scoped tools including table tools) plus TypeScript/Python SDKs |
-| Vision OCR & media | Partial | Page-level vision transcription (`OCR_VISION_MODEL`) for scanned/mixed PDFs, PNG/JPEG, and image-slide PPTX with `ocr_cache`; skipped when unconfigured; no offline local OCR engine or standalone review workbench yet |
-| More connectors & folder ACLs | Not supported | `http_manifest` only (finance sources & S3 prioritized); folder tree/tags available, folder-level ACLs await customer trigger |
+| Vision OCR & media | Partial | Vision transcription (`OCR_VISION_MODEL` or Organization Model Services) for scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, embedded Office/Markdown/HTML images, and image slides with `ocr_cache`, plus a page-by-page OCR review and single-page retry workbench (`B7a`); skipped when unconfigured; no offline local OCR engine |
+| More connectors & folder ACLs | Partial | `http_manifest` only (finance sources & S3 prioritized); folder trees, tags, and additive subtree-inherited folder-level ACLs (`B6-c`, `viewer/editor`) are available while org/department principals (`B6-d`) await customer trigger |
 | Kubernetes/Helm | Not provided | Docker Compose is the only official deployment today; HA topology and Helm charts remain on the GA track |
 
 ## Release and verification
@@ -117,7 +116,7 @@ A `v*.*.*` tag triggers the release: full verification, image build and scan, Cy
 Download and verify release artifacts:
 
 ```bash
-VERSION=v0.3.0
+VERSION=v0.4.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 

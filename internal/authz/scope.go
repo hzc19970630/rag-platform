@@ -60,13 +60,38 @@ func (s *Service) BuildScope(ctx context.Context, principal Principal, target Qu
 			}
 		}
 	}
+	var folderScopes map[string]FolderAccess
+	if len(subject.FolderScopes) > 0 {
+		for _, kbID := range ids {
+			if access, ok := subject.FolderScopes[kbID]; ok {
+				if folderScopes == nil {
+					folderScopes = make(map[string]FolderAccess)
+				}
+				folderScopes[kbID] = cloneFolderAccess(access)
+			}
+		}
+	}
+	var writableFolders map[string][]string
+	allowFolderWrite := principal.CredentialType != "api_key" || len(principal.Capabilities) == 0 || contains(principal.Capabilities, "knowledge_base:write")
+	if allowFolderWrite && len(subject.WritableFolderIDs) > 0 {
+		for _, kbID := range ids {
+			if folderIDs := subject.WritableFolderIDs[kbID]; len(folderIDs) > 0 {
+				if writableFolders == nil {
+					writableFolders = make(map[string][]string)
+				}
+				writableFolders[kbID] = append([]string(nil), folderIDs...)
+			}
+		}
+	}
 	scope := AuthorizationScope{
-		SubjectID:        principal.SubjectID,
-		TenantID:         principal.TenantID,
-		KnowledgeBaseIDs: ids,
-		ResourceIDs:      ids,
-		Capabilities:     capabilities,
-		ACLVersion:       fmt.Sprintf("tenant:%s:%d", principal.TenantID, revision),
+		SubjectID:         principal.SubjectID,
+		TenantID:          principal.TenantID,
+		KnowledgeBaseIDs:  ids,
+		ResourceIDs:       ids,
+		Capabilities:      capabilities,
+		ACLVersion:        fmt.Sprintf("tenant:%s:%d", principal.TenantID, revision),
+		FolderScopes:      folderScopes,
+		WritableFolderIDs: writableFolders,
 	}
 	s.storeScope(ctx, principal, target, revision, scope)
 	return scope, nil
@@ -160,34 +185,108 @@ func (s *Service) currentTime() time.Time {
 	return time.Now()
 }
 
+func cloneFolderAccess(access FolderAccess) FolderAccess {
+	return FolderAccess{
+		FolderIDs:   append([]string(nil), access.FolderIDs...),
+		FolderPaths: append([]string(nil), access.FolderPaths...),
+	}
+}
+
 func cloneScope(scope AuthorizationScope) AuthorizationScope {
 	cloned := scope
 	cloned.KnowledgeBaseIDs = append([]string(nil), scope.KnowledgeBaseIDs...)
 	cloned.ResourceIDs = append([]string(nil), scope.ResourceIDs...)
 	cloned.Capabilities = append([]string(nil), scope.Capabilities...)
+	if scope.FolderScopes != nil {
+		cloned.FolderScopes = make(map[string]FolderAccess, len(scope.FolderScopes))
+		for kbID, access := range scope.FolderScopes {
+			cloned.FolderScopes[kbID] = cloneFolderAccess(access)
+		}
+	}
+	if scope.WritableFolderIDs != nil {
+		cloned.WritableFolderIDs = make(map[string][]string, len(scope.WritableFolderIDs))
+		for kbID, ids := range scope.WritableFolderIDs {
+			cloned.WritableFolderIDs[kbID] = append([]string(nil), ids...)
+		}
+	}
 	return cloned
 }
 
 func (s *Service) CanRead(ctx context.Context, scope AuthorizationScope, resource ResourceRef) (bool, error) {
-	if resource.TenantID != scope.TenantID || !contains(scope.KnowledgeBaseIDs, resource.KnowledgeBaseID) {
-		return false, nil
+	readable, err := s.FilterReadable(ctx, scope, []ResourceRef{resource})
+	if err != nil {
+		return false, err
 	}
-	if len(scope.Capabilities) > 0 && !contains(scope.Capabilities, "knowledge_base:read") {
-		return false, nil
-	}
-	return true, nil
+	return len(readable) == 1, nil
 }
 
 func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, refs []ResourceRef) ([]ResourceRef, error) {
+	if len(refs) == 0 {
+		return []ResourceRef{}, nil
+	}
+	if len(scope.Capabilities) > 0 && !contains(scope.Capabilities, "knowledge_base:read") {
+		return []ResourceRef{}, nil
+	}
+	var chunkIDs, documentIDs []string
+	chunkSeen := make(map[string]struct{})
+	docSeen := make(map[string]struct{})
+	for _, ref := range refs {
+		if ref.TenantID != scope.TenantID || !contains(scope.KnowledgeBaseIDs, ref.KnowledgeBaseID) {
+			continue
+		}
+		if _, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; !restricted || ref.FolderID != "" {
+			continue
+		}
+		switch ref.ResourceType {
+		case "chunk":
+			if ref.ResourceID != "" {
+				if _, ok := chunkSeen[ref.ResourceID]; !ok {
+					chunkSeen[ref.ResourceID] = struct{}{}
+					chunkIDs = append(chunkIDs, ref.ResourceID)
+				}
+			}
+		case "document":
+			if ref.ResourceID != "" {
+				if _, ok := docSeen[ref.ResourceID]; !ok {
+					docSeen[ref.ResourceID] = struct{}{}
+					documentIDs = append(documentIDs, ref.ResourceID)
+				}
+			}
+		}
+	}
+	var (
+		chunkFolders    map[string]string
+		documentFolders map[string]string
+	)
+	if len(chunkIDs) > 0 || len(documentIDs) > 0 {
+		if resolver, ok := s.scopeStore.(ResourceFolderResolver); ok && s.scopeStore != nil {
+			var err error
+			chunkFolders, documentFolders, err = resolver.ResolveResourceFolders(ctx, scope.TenantID, chunkIDs, documentIDs)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	result := make([]ResourceRef, 0, len(refs))
 	for _, ref := range refs {
-		allowed, err := s.CanRead(ctx, scope, ref)
-		if err != nil {
-			return nil, err
+		if ref.TenantID != scope.TenantID || !contains(scope.KnowledgeBaseIDs, ref.KnowledgeBaseID) {
+			continue
 		}
-		if allowed {
-			result = append(result, ref)
+		if access, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; restricted {
+			folderID := ref.FolderID
+			if folderID == "" {
+				switch ref.ResourceType {
+				case "chunk":
+					folderID = chunkFolders[ref.ResourceID]
+				case "document":
+					folderID = documentFolders[ref.ResourceID]
+				}
+			}
+			if folderID == "" || !contains(access.FolderIDs, folderID) {
+				continue
+			}
 		}
+		result = append(result, ref)
 	}
 	return result, nil
 }

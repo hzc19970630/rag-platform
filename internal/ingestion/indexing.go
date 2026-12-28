@@ -161,7 +161,7 @@ func (s *Service) SetIndexMode(ctx context.Context, principal authz.Principal, d
 	if err != nil {
 		return UploadResult{}, err
 	}
-	if _, err := s.authorizedKnowledgeBase(ctx, principal, document.KnowledgeBaseID, "write"); err != nil {
+	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write"); err != nil {
 		return UploadResult{}, err
 	}
 	if mode == IndexModeDeep && document.LatestVersionID != "" {
