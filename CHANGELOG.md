@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-28
+
+### Fixed
+
+- 并发文档重解析 TOCTOU 竞态：`resolveReparseTarget` 在检测到 `DocumentVersion` 已存在时二次复核同轮次活跃 `PipelineRun`，并在 [reparseVersion](internal/ingestion/lifecycle_history.go) 的 `InTx` 加锁后再次执行 `resolveReparseTarget` 合并并发活跃运行（若发现较早轮次已活跃，仅保留对应版本的对象并清理多余上传对象），避免高并发重解析跳入下一轮次并取消前序活跃运行。
+- 知识库「成员」页签桌面端网格高度与滚动：恢复 `.kb-tabs .kb-settings-tab` 与 `.settings-section` 在桌面端的 `height: 100%; min-height: 0;` 契约，并在 [styles.css](web/src/styles.css) 为三卡片布局显式定义 `grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr)`（单卡片使用 `:has(> :only-child)`），兼顾 `responsive` E2E 等高断言与权限卡片内部滚动。
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

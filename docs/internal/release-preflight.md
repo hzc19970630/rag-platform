@@ -25,7 +25,7 @@ tag 之后如何发布、升级与回滚；这份清单说明 tag 之前必须�
 6. 证据统一写到仓库外，报告类文件不入库（`tests/eval/*.json` 已在 gitignore 的部分不要提交）。
 
 ```bash
-export RELEASE_VERSION=v0.4.0          # 按 SemVer 决定；0.x 新功能走 minor
+export RELEASE_VERSION=v0.4.1          # 按 SemVer 决定；0.x 新功能走 minor
 export LAST_TAG="$(git describe --tags --abbrev=0)"   # 预期 v0.2.0
 mkdir -p /tmp/release-preflight
 

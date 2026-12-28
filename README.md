@@ -29,7 +29,7 @@ cd rag-platform && cp .env.example .env && ./scripts/quickstart.sh
 
 **v0.4.0 新增**：加性文件夹级 ACL（B6-c，`viewer/editor` 沿目录树继承与全链路隔离）、逐页视觉 OCR 复核与单页重跑工作台（B7a）、分块编辑与不可变历史修订（B24）、多模态解析与组织级视觉模型热配置、列式表格 `tablehouse` SQL/工具调用、Valkey 8.1 限流、操作级 RLS 与工作台 Apple HIG UI 重构。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
-> 当前版本 [v0.4.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.0)。
+> 当前版本 [v0.4.1](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.1)（包含 `v0.4.1` 并发重解析竞态与桌面端权限卡片布局修复）。
 > 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎、HA/K8s 与多外部连接器。
 
 [快速开始](docs/quickstart.md) · [在线文档](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [竞品对比](docs/comparison.md)
@@ -116,7 +116,7 @@ cp .env.example .env
 从 Release 下载并校验产物：
 
 ```bash
-VERSION=v0.4.0
+VERSION=v0.4.1
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 

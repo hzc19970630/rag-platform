@@ -29,7 +29,7 @@ Open <http://localhost:5173>, create a knowledge base, upload `examples/demo/ret
 
 **New in v0.4.0**: additive subtree-inherited folder-level ACLs (`B6-c`), page-by-page vision OCR review and single-page retry workbench (`B7a`), immutable chunk editing and revision history (`B24`), multimodal parsing with tenant-level hot vision model selection, columnar `tablehouse` SQL and Q&A tools, Valkey 8.1 rate limiting, operation-level RLS concurrency, and an Apple HIG UI redesign. See [CHANGELOG](CHANGELOG.md) for the full list.
 
-> Current release: [v0.4.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.0).
+> Current release: [v0.4.1](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.1) (includes `v0.4.1` concurrent reparse race and desktop settings grid fixes).
 > Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): offline local OCR engines, HA/Kubernetes, and multiple external connectors are not supported yet.
 
 [Quickstart](docs/quickstart.md) · [Docs](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [Comparison](docs/comparison.md)
@@ -116,7 +116,7 @@ A `v*.*.*` tag triggers the release: full verification, image build and scan, Cy
 Download and verify release artifacts:
 
 ```bash
-VERSION=v0.4.0
+VERSION=v0.4.1
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 
