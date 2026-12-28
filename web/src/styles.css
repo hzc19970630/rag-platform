@@ -828,9 +828,10 @@ html[data-theme="light"] .ant-tag.ant-tag-red {
   .kb-documents-layout { height: 100%; min-height: 0; align-items: stretch; }
   .folder-panel { display: flex; flex-direction: column; height: 100%; min-height: 0; }
   .folder-panel-head, .folder-search-empty { flex: none; }
-  .kb-tabs .kb-settings-tab { height: 100%; min-height: 0; overflow: auto; padding-bottom: 16px; }
-  .kb-settings-tab .settings-section { max-width: none; align-content: start; }
-  .kb-settings-tab .settings-block { align-content: start; }
+  .kb-tabs .kb-settings-tab { height: 100%; min-height: 0; overflow: hidden; }
+  .kb-settings-tab .settings-section { height: 100%; max-width: none; min-height: 0; grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr); }
+  .kb-settings-tab .settings-section:has(> :only-child) { grid-template-rows: minmax(0, 1fr); }
+  .kb-settings-tab .settings-block { min-height: 0; overflow: auto; align-content: start; }
   .kb-documents-main { height: 100%; min-height: 0; overflow: auto; }
   .kb-documents-main .tab-toolbar { position: sticky; top: 0; z-index: 2; background: var(--bg-container); }
 }

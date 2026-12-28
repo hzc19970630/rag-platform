@@ -130,16 +130,31 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	pipeline := models.PipelineRun{ID: pipelineID, PipelineType: PipelineTypeEvidence, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, DocumentID: document.ID, DocumentVersionID: versionID, RequestID: "reparse:" + versionID, TraceID: "reparse:" + versionID, IdempotencyKey: idempotencyKey, Status: StatusStored}
 	stage := models.StageRun{PipelineRunID: pipelineID, Stage: StageParse, Status: StagePending, IdempotencyKey: stageKey}
 	version := models.DocumentVersion{ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, ContentHash: hash, SizeBytes: int64(len(content)), SourceObjectKey: objectKey, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion}
+	var reused *models.PipelineRun
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockTenantQuota(tx, principal.TenantID); err != nil {
 			return err
 		}
 		// A concurrent retry may have committed while this request waited for
 		// the lock. Reusing its run keeps a single target version and pipeline.
-		if _, found, err := findPipelineByIdempotencyKey(tx, principal.TenantID, idempotencyKey); err != nil {
-			return err
-		} else if found {
+		resolvedVersionID, resolvedKey, activeInTx, resolveErr := resolveReparseTarget(tx, principal.TenantID, document.ID, versionSeed)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		if activeInTx != nil {
+			reused = activeInTx
 			return errReparseReused
+		}
+		if resolvedVersionID != versionID {
+			version.ID = resolvedVersionID
+			pipeline.DocumentVersionID = resolvedVersionID
+			pipeline.RequestID = "reparse:" + resolvedVersionID
+			pipeline.TraceID = "reparse:" + resolvedVersionID
+			pipeline.IdempotencyKey = resolvedKey
+			stage.IdempotencyKey = pipeline.ID + ":" + StageParse
+			versionID = resolvedVersionID
+			idempotencyKey = resolvedKey
+			stageKey = stage.IdempotencyKey
 		}
 		if err := s.checkQuota(ctx, tx, principal.TenantID, int64(len(content))); err != nil {
 			return err
@@ -173,20 +188,15 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 		if marshalErr != nil {
 			return marshalErr
 		}
-		return tx.Create(&models.OutboxEvent{TenantID: principal.TenantID, AggregateType: "document_version", AggregateID: versionID, EventType: "document.parse", IdempotencyKey: stageKey, Payload: string(payload)}).Error
+		return tx.Create(&models.OutboxEvent{TenantID: principal.TenantID, AggregateType: "document_version", AggregateID: version.ID, EventType: "document.parse", IdempotencyKey: stageKey, Payload: string(payload)}).Error
 	})
-	if errors.Is(err, errReparseReused) {
-		// The object key is deterministic per target version, so the committed
-		// run owns the bytes we just wrote; deleting them would break it.
-		cleanupObject = false
-		existing, found, lookupErr := findPipelineByIdempotencyKey(s.db.WithContext(ctx), principal.TenantID, idempotencyKey)
-		if lookupErr != nil {
-			return UploadResult{}, lookupErr
+	if errors.Is(err, errReparseReused) && reused != nil {
+		// The object key is deterministic per target version: keep it only when
+		// the reused run owns the same target version we just uploaded for.
+		if reused.DocumentVersionID == versionID {
+			cleanupObject = false
 		}
-		if found {
-			return s.loadResult(ctx, principal.TenantID, existing.DocumentID, existing.DocumentVersionID, existing.ID)
-		}
-		return UploadResult{}, fmt.Errorf("reparse document: reused run disappeared")
+		return s.loadResult(ctx, principal.TenantID, reused.DocumentID, reused.DocumentVersionID, reused.ID)
 	}
 	if err != nil {
 		if existing, found, lookupErr := findPipelineByIdempotencyKey(s.db.WithContext(ctx), principal.TenantID, idempotencyKey); lookupErr == nil && found {
@@ -392,6 +402,15 @@ func resolveReparseTarget(db *gorm.DB, tenantID, documentID string, baseSeed []s
 			return "", "", nil, fmt.Errorf("check reparse target version: %w", err)
 		}
 		if verCount > 0 {
+			// A concurrent Reparse may have committed both DocumentVersion and
+			// an active PipelineRun between our pipeline lookup and this count.
+			existing, found, lookupErr := findPipelineByIdempotencyKey(db, tenantID, idempotencyKey)
+			if lookupErr != nil {
+				return "", "", nil, lookupErr
+			}
+			if found && !slices.Contains(terminalPipelineStatuses, existing.Status) {
+				return "", "", &existing, nil
+			}
 			continue
 		}
 		return versionID, idempotencyKey, nil, nil
