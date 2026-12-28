@@ -25,11 +25,11 @@ cd rag-platform && cp .env.example .env && ./scripts/quickstart.sh
 - **升级可回滚**：知识库级向量空间迁移（变体表 + 回填 + 切换/回滚），有可复现的 v0.1.0 → 当前版本升级演练脚本。
 - **治理可评审**：租户/知识库 RBAC、API Key、审计、配额，可选 PostgreSQL RLS（ENABLE + FORCE）。
 - **零配置但不锁死**：预置包是数据件；建库复制默认值，租户可克隆/编辑自己的包，内置包只读。
-- **可被集成**：提供 `stdio` MCP（11 个受权工具，覆盖知识库/文档/检索/引用与表格查询）以及 TypeScript / Python SDK。
+- **可被集成**：提供 `stdio` MCP（11 个受权工具、3 类 Resources 与 2 个 YAML 管理 Prompts，支持单库默认、`topK`/`contextTokenLimit`、按 Key 限流与 `npx`/`uvx` 包装）以及 TypeScript / Python SDK。
 
-**v0.4.0 新增**：加性文件夹级 ACL（B6-c，`viewer/editor` 沿目录树继承与全链路隔离）、逐页视觉 OCR 复核与单页重跑工作台（B7a）、分块编辑与不可变历史修订（B24）、多模态解析与组织级视觉模型热配置、列式表格 `tablehouse` SQL/工具调用、Valkey 8.1 限流、操作级 RLS 与工作台 Apple HIG UI 重构。完整变更见 [CHANGELOG](CHANGELOG.md)。
+**v0.5.0 新增**：B22-B MCP 连接增强（MCP Resources 逐次授权读取、YAML 管理 `grounded_answer`/`evidence_review` Prompts、单库/默认知识库省略 `knowledgeBaseId`、`search` 显式 `topK`/`contextTokenLimit`、按 Key 限流 `429 + Retry-After`、RLS 隔离 `mcp_tool_invocations` 审计与 `/ops` MCP 连接监控、以及零依赖 `npx`/`uvx` 启动器）。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
-> 当前版本 [v0.4.1](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.1)（包含 `v0.4.1` 并发重解析竞态与桌面端权限卡片布局修复）。
+> 当前版本 [v0.5.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.5.0)（含文件夹级 ACL B6-c、逐页 OCR 复核 B7a、分块不可变修订 B24 与 MCP 连接增强 B22-B）。
 > 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎、HA/K8s 与多外部连接器。
 
 [快速开始](docs/quickstart.md) · [在线文档](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [竞品对比](docs/comparison.md)
@@ -104,7 +104,7 @@ cp .env.example .env
 | 向量空间迁移 | 可用 | 按知识库切换 Embedding 模型/维度，重建→验证→切换→回滚，旧空间保留到 finalize |
 | 浏览器 E2E | 可用 | Playwright 覆盖主链路、管理台、可访问性，以及 embedding 迁移入口、检索质量反馈、预置包 |
 | 可观测性 | 可用 | Prometheus 指标、OTLP 追踪、告警规则与 Grafana 面板 |
-| MCP / SDK | 可用 | `stdio` MCP（11 个受权工具，含 3 个表工具）与 TypeScript/Python SDK |
+| MCP / SDK | 可用 | `stdio` MCP（11 个受权工具、3 类 Resources、2 个 Prompts、按 Key 限流、`npx`/`uvx` 包装）与 TypeScript/Python SDK |
 | 视觉 OCR 与媒体 | 部分可用 | 支持在「组织管理 -> 模型服务」选择视觉模型（或由 `.env` `OCR_VISION_MODEL` 兜底）完成扫描/混合 PDF、PNG/JPEG/WEBP/BMP、Docx/PPTX 嵌图、内联图文与图版 Slide 转录并缓存，并提供逐页视觉 OCR 复核/单页重跑工作台（B7a）；无视觉模型时跳过，尚无独立离线 OCR 引擎 |
 | 更多连接器与文件夹权限 | 部分可用 | 当前仅 `http_manifest`（金融源与 S3 优先规划中）；文件夹树、标签与加性文件夹级 ACL（B6-c，按 `folders.path` 子树继承 `viewer/editor`）已可用，部门树主体（B6-d）待触发 |
 | Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose；HA 集群与 Helm Chart 归属后续 GA 交付 |
@@ -116,7 +116,7 @@ cp .env.example .env
 从 Release 下载并校验产物：
 
 ```bash
-VERSION=v0.4.1
+VERSION=v0.5.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 

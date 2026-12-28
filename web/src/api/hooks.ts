@@ -20,6 +20,8 @@ import type {
   DocumentFilter,
   FolderACLView,
   FolderList,
+  MCPConnectionsResponse,
+  MCPInvocationPage,
   TagList,
   KnowledgeBase,
   KnowledgeBaseConfigurationV1,
@@ -72,6 +74,8 @@ export const queryKeys = {
   conversations: ["conversations"] as const,
   messages: (id: string) => ["conversations", id, "messages"] as const,
   apiKeys: ["api-keys"] as const,
+  mcpConnections: (days: number) => ["ops", "mcp", "connections", days] as const,
+  mcpInvocations: (filters: MCPInvocationFilters) => ["ops", "mcp", "invocations", filters] as const,
   deadLetters: ["ops", "dead-letters"] as const,
   metrics: ["ops", "metrics"] as const,
   quality: ["ops", "quality"] as const,
@@ -92,6 +96,14 @@ export type AuditFilters = {
   action?: string;
   resourceType?: string;
   allowed?: "true" | "false";
+  limit?: number;
+  offset?: number;
+};
+
+export type MCPInvocationFilters = {
+  apiKeyId?: string;
+  tool?: string;
+  outcome?: string;
   limit?: number;
   offset?: number;
 };
@@ -445,6 +457,30 @@ export function useVisionModelSetting(enabled = true) {
   return useQuery({
     queryKey: queryKeys.visionModel,
     queryFn: () => api<VisionModelSetting>("/models/vision"),
+    enabled,
+  });
+}
+
+export function useMCPConnections(days = 30, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.mcpConnections(days),
+    queryFn: () => api<MCPConnectionsResponse>(`/ops/mcp/connections?days=${days}`),
+    enabled,
+  });
+}
+
+export function useMCPInvocations(filters: MCPInvocationFilters, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.mcpInvocations(filters),
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (filters.apiKeyId) params.set("apiKeyId", filters.apiKeyId);
+      if (filters.tool) params.set("tool", filters.tool);
+      if (filters.outcome) params.set("outcome", filters.outcome);
+      params.set("limit", String(filters.limit ?? 30));
+      params.set("offset", String(filters.offset ?? 0));
+      return api<MCPInvocationPage>(`/ops/mcp/invocations?${params.toString()}`);
+    },
     enabled,
   });
 }

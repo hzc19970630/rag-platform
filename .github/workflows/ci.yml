@@ -86,6 +86,12 @@ jobs:
         run: |
           python -m pip install -r sdk/python/requirements-dev.txt
           cd sdk/python && PYTHONPATH=. pytest -q
+      - name: MCP wrapper tests (npx / uvx)
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o /tmp/rag-mcp-test ./cmd/mcp
+          RAG_MCP_TEST_BINARY=/tmp/rag-mcp-test node --test packages/mcp-npm/test/launcher.test.mjs
+          RAG_MCP_TEST_BINARY=/tmp/rag-mcp-test python -m unittest discover -s packages/mcp-python/tests -p "test_*.py" -v
+          rm -f /tmp/rag-mcp-test
       - name: Compose configuration
         run: docker compose --env-file .env.example -f deploy/docker-compose/docker-compose.yml config --quiet
 

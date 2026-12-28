@@ -50,6 +50,8 @@ components:
           type: string
         name:
           type: string
+        rateLimitPerMinute:
+          type: integer
         revokedAt:
           format: date-time
           type: string
@@ -69,6 +71,8 @@ components:
           type: array
         name:
           type: string
+        rateLimitPerMinute:
+          type: integer
       required:
         - name
       type: object
@@ -1915,6 +1919,192 @@ components:
         - password
         - username
       type: object
+    MCPConnectionSummary:
+      properties:
+        apiKeyId:
+          type: string
+        apiKeyName:
+          type: string
+        avgLatencyMs:
+          type: number
+        capabilities:
+          items:
+            type: string
+          type: array
+        createdAt:
+          format: date-time
+          type: string
+        denied403Count:
+          format: int64
+          type: integer
+        errorCount:
+          format: int64
+          type: integer
+        expiresAt:
+          format: date-time
+          type: string
+        keyPrefix:
+          type: string
+        knowledgeBaseIds:
+          items:
+            type: string
+          type: array
+        lastCallAt:
+          format: date-time
+          type: string
+        lastClient:
+          type: string
+        lastErrorAt:
+          format: date-time
+          type: string
+        lastErrorCode:
+          type: string
+        lastUsedAt:
+          format: date-time
+          type: string
+        p95LatencyMs:
+          type: number
+        rateLimitPerMinute:
+          type: integer
+        rateLimited429Count:
+          format: int64
+          type: integer
+        revokedAt:
+          format: date-time
+          type: string
+        status:
+          type: string
+        successCount:
+          format: int64
+          type: integer
+        successRate:
+          type: number
+        timeoutCount:
+          format: int64
+          type: integer
+        tools:
+          items:
+            $ref: '#/components/schemas/MCPToolSummary'
+          type: array
+        totalCalls:
+          format: int64
+          type: integer
+      type: object
+    MCPConnectionTotals:
+      properties:
+        activeConnections:
+          type: integer
+        avgLatencyMs:
+          type: number
+        denied403Count:
+          format: int64
+          type: integer
+        errorCount:
+          format: int64
+          type: integer
+        expiredConnections:
+          type: integer
+        p95LatencyMs:
+          type: number
+        rateLimited429Count:
+          format: int64
+          type: integer
+        revokedConnections:
+          type: integer
+        successCount:
+          format: int64
+          type: integer
+        successRate:
+          type: number
+        timeoutCount:
+          format: int64
+          type: integer
+        totalCalls:
+          format: int64
+          type: integer
+        totalConnections:
+          type: integer
+      type: object
+    MCPConnectionsResponse:
+      properties:
+        connections:
+          items:
+            $ref: '#/components/schemas/MCPConnectionSummary'
+          type: array
+        totals:
+          $ref: '#/components/schemas/MCPConnectionTotals'
+        windowDays:
+          type: integer
+      required:
+        - connections
+        - totals
+      type: object
+    MCPInvocation:
+      properties:
+        actorId:
+          type: string
+        apiKeyId:
+          type: string
+        clientName:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        durationMs:
+          format: int64
+          type: integer
+        errorCode:
+          type: string
+        id:
+          format: int64
+          type: integer
+        method:
+          type: string
+        outcome:
+          type: string
+        path:
+          type: string
+        requestId:
+          type: string
+        statusCode:
+          type: integer
+        toolName:
+          type: string
+      type: object
+    MCPInvocationPage:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/MCPInvocation'
+          type: array
+        limit:
+          type: integer
+        offset:
+          type: integer
+        total:
+          format: int64
+          type: integer
+      required:
+        - items
+      type: object
+    MCPToolSummary:
+      properties:
+        avgLatencyMs:
+          type: number
+        errorCount:
+          format: int64
+          type: integer
+        p95LatencyMs:
+          type: number
+        successCount:
+          format: int64
+          type: integer
+        toolName:
+          type: string
+        totalCalls:
+          format: int64
+          type: integer
+      type: object
     MeResponse:
       properties:
         developmentIdentity:
@@ -2895,6 +3085,8 @@ components:
       type: object
     SearchRequest:
       properties:
+        contextTokenLimit:
+          type: integer
         knowledgeBaseId:
           type: string
         query:
@@ -2905,6 +3097,8 @@ components:
           items:
             type: string
           type: array
+        topK:
+          type: integer
       type: object
     SheetCoverage:
       properties:
@@ -6846,6 +7040,48 @@ paths:
         "500":
           $ref: '#/components/responses/InternalError'
       summary: POST /api/v1/ops/dead-letters/{id}/retry
+      tags:
+        - operations
+  /api/v1/ops/mcp/connections:
+    get:
+      operationId: get_ops_mcp_connections
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPConnectionsResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/ops/mcp/connections
+      tags:
+        - operations
+  /api/v1/ops/mcp/invocations:
+    get:
+      operationId: get_ops_mcp_invocations
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPInvocationPage'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/ops/mcp/invocations
       tags:
         - operations
   /api/v1/ops/metrics:

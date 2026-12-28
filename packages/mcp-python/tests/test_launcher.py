@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from rag_platform_mcp.cli import ensure_binary, parse_sha256sums, resolve_asset_name
+
+
+class LauncherTests(unittest.TestCase):
+    def test_resolves_asset_names(self) -> None:
+        self.assertEqual(resolve_asset_name("0.5.0", "Linux", "x86_64"), "rag-mcp-v0.5.0-linux-amd64")
+        self.assertEqual(resolve_asset_name("v0.5.0", "Darwin", "arm64"), "rag-mcp-v0.5.0-darwin-arm64")
+        self.assertEqual(resolve_asset_name("0.5.0", "Windows", "AMD64"), "rag-mcp-v0.5.0-windows-amd64.exe")
+        with self.assertRaises(RuntimeError):
+            resolve_asset_name("0.5.0", "FreeBSD", "x86_64")
+        with self.assertRaisesRegex(ValueError, "Invalid rag-mcp version"):
+            resolve_asset_name("../../evil", "Linux", "x86_64")
+
+    def test_downloads_verifies_sha256_and_never_persists_secret(self) -> None:
+        payload = b"#!/bin/sh\necho rag-mcp-ok\n"
+        digest = hashlib.sha256(payload).hexdigest()
+        asset = resolve_asset_name("v0.5.0")
+        state = {"sums": f"{digest}  {asset}\n"}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/SHA256SUMS":
+                    body = state["sums"].encode("utf-8")
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == f"/{asset}":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "RAG_API_KEY": "rk_secret_never_persist",
+                "RAG_MCP_VERSION": "v0.5.0",
+                "RAG_MCP_CACHE_DIR": tmp,
+                "RAG_MCP_DOWNLOAD_BASE_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+            }
+            state["sums"] = f"{'0' * 64}  {asset}\n"
+            with self.assertRaisesRegex(RuntimeError, "Checksum mismatch"):
+                ensure_binary(env=env)
+            self.assertFalse((Path(tmp) / asset).exists())
+
+            state["sums"] = f"{digest}  {asset}\n"
+            bin_path = ensure_binary(env=env)
+            self.assertEqual(bin_path, Path(tmp) / asset)
+            files = list(Path(tmp).iterdir())
+            self.assertEqual([f.name for f in files], [asset])
+            self.assertNotIn(b"rk_secret_never_persist", bin_path.read_bytes())
+
+    def test_live_binary_stdio_tools_list(self) -> None:
+        real_bin = os.environ.get("RAG_MCP_TEST_BINARY", "").strip()
+        if not real_bin:
+            self.skipTest("set RAG_MCP_TEST_BINARY to run live stdio handshake test")
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(SRC),
+            "RAG_MCP_BINARY": real_bin,
+            "RAG_API_URL": "http://127.0.0.1:8082/api/v1",
+            "RAG_API_KEY": "rk_dummy_smoke",
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "rag_platform_mcp.cli"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+
+        def cleanup_proc() -> None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+        self.addCleanup(cleanup_proc)
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "uvx-smoke", "version": "1.0"},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        init_line = json.loads(proc.stdout.readline())
+        self.assertEqual(init_line["id"], 1)
+
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}) + "\n")
+        proc.stdin.flush()
+        tools_line = json.loads(proc.stdout.readline())
+        names = [t["name"] for t in tools_line["result"]["tools"]]
+        self.assertIn("search", names)
+        self.assertIn("ask", names)
+
+
+if __name__ == "__main__":
+    unittest.main()

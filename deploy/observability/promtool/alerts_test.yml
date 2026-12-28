@@ -176,3 +176,40 @@ tests:
             exp_annotations:
               summary: "Document parse failure rate is above 10%"
               description: "At least 10% of parse attempts failed over 10 minutes. Check docreader, unsupported formats and dead letters."
+
+  - interval: 1m
+    input_series:
+      - series: 'mcp_tool_calls_total{tool="search",status="200",outcome="ok"}'
+        values: '0+70x12'
+      - series: 'mcp_tool_calls_total{tool="search",status="403",outcome="denied"}'
+        values: '0+23x12'
+      - series: 'mcp_tool_calls_total{tool="ask",status="504",outcome="timeout"}'
+        values: '0+7x12'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: RagMcpToolErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: rag-mcp
+            exp_annotations:
+              summary: "MCP tool error rate is above 5%"
+              description: "More than 5% of MCP tool requests returned server or timeout errors over 5 minutes. Inspect /ops MCP connections and API health."
+      - eval_time: 10m
+        alertname: RagMcpAuthDenialRate
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              service: rag-mcp
+            exp_annotations:
+              summary: "MCP 401/403 denial ratio is above 20%"
+              description: "Over 20% of MCP tool requests were rejected as unauthenticated or forbidden over 5 minutes; check revoked/expired keys or KB scope configuration."
+      - eval_time: 10m
+        alertname: RagMcpToolTimeoutRate
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: rag-mcp
+            exp_annotations:
+              summary: "MCP tool timeout rate is above 2%"
+              description: "Over 2% of MCP tool requests timed out over 5 minutes; inspect retrieval/chat model latency and RAG_MCP_TIMEOUT_SECONDS."

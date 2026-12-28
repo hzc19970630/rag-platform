@@ -32,11 +32,24 @@ export const mcpCapabilities = ["knowledge_base:read", "chat"] as const;
 
 export const mcpExpiryOptions = [7, 30, 90, 0] as const;
 
+export const mcpRateLimitOptions = [60, 120, 300, 0] as const;
+
 export const mcpReleaseUrl = "https://github.com/hzc19970630/rag-platform/releases/latest";
 
 export const mcpClients = ["qoder", "claude", "cursor", "generic"] as const;
 
 export type McpClient = (typeof mcpClients)[number];
+
+export const mcpResources = [
+  { uri: "rag://knowledge-bases/{kbId}", key: "knowledge_base" },
+  { uri: "rag://knowledge-bases/{kbId}/documents/{docId}", key: "document" },
+  { uri: "rag://documents/{docId}/content", key: "content" },
+] as const;
+
+export const mcpPrompts = [
+  { name: "grounded_answer", args: "question, knowledgeBaseId?" },
+  { name: "evidence_review", args: "question, answer, citations" },
+] as const;
 
 export const mcpTools = [
   { name: "list_knowledge_bases", access: "read" },
@@ -85,25 +98,40 @@ export function mcpDefaultKeyName(knowledgeBases: { name: string }[]): string {
   return `mcp-${knowledgeBases.length}-knowledge-bases`;
 }
 
-export function mcpKeyRequest(name: string, knowledgeBaseIds: string[], expiresAt?: string): APIKeyCreateRequest {
+export function mcpKeyRequest(
+  name: string,
+  knowledgeBaseIds: string[],
+  expiresAt?: string,
+  rateLimitPerMinute?: number,
+): APIKeyCreateRequest {
   return {
     name,
     capabilities: [...mcpCapabilities],
     knowledgeBaseIds,
     ...(expiresAt ? { expiresAt } : {}),
+    ...(typeof rateLimitPerMinute === "number" && rateLimitPerMinute > 0 ? { rateLimitPerMinute } : {}),
   };
 }
 
-export function buildMcpClientConfig(input: { apiUrl: string; apiKey: string; command: string }): string {
+export function buildMcpClientConfig(input: {
+  apiUrl: string;
+  apiKey: string;
+  command: string;
+  defaultKnowledgeBaseId?: string;
+}): string {
+  const env: Record<string, string> = {
+    RAG_API_URL: input.apiUrl,
+    RAG_API_KEY: input.apiKey,
+  };
+  if (input.defaultKnowledgeBaseId?.trim()) {
+    env.RAG_DEFAULT_KNOWLEDGE_BASE_ID = input.defaultKnowledgeBaseId.trim();
+  }
   return JSON.stringify(
     {
       mcpServers: {
         "rag-platform": {
           command: input.command,
-          env: {
-            RAG_API_URL: input.apiUrl,
-            RAG_API_KEY: input.apiKey,
-          },
+          env,
         },
       },
     },
@@ -129,6 +157,8 @@ export function McpPage() {
   const [setupTab, setSetupTab] = useState<SetupTab>("key");
   const [keyName, setKeyName] = useState("");
   const [expiryDays, setExpiryDays] = useState(30);
+  const [rateLimitPerMinute, setRateLimitPerMinute] = useState<number>(60);
+  const [defaultKnowledgeBaseId, setDefaultKnowledgeBaseId] = useState<string>("");
   const [creating, setCreating] = useState(false);
   const [issued, setIssued] = useState<IssuedKey>();
   const [tokenOpen, setTokenOpen] = useState(false);
@@ -155,10 +185,15 @@ export function McpPage() {
   const effectiveName = keyName.trim() || mcpDefaultKeyName(selectedKnowledgeBases);
   const scopeNames = selectedKnowledgeBases.map((kb) => kb.name);
   const scopeLabel = scopeNames.join(", ");
+  const activeScopeIds = issued?.knowledgeBaseIds ?? knowledgeBaseIds;
+  const effectiveDefaultKb = activeScopeIds.length > 1 && activeScopeIds.includes(defaultKnowledgeBaseId)
+    ? defaultKnowledgeBaseId
+    : "";
   const clientConfig = buildMcpClientConfig({
     apiUrl: apiUrl.trim() || apiBase,
     apiKey: issued?.token ?? "${RAG_API_KEY}",
     command: command.trim() || "rag-mcp",
+    defaultKnowledgeBaseId: effectiveDefaultKb,
   });
 
   async function createKey() {
@@ -168,7 +203,7 @@ export function McpPage() {
     try {
       const result = await api<APIKeyCreateResponse>(
         "/api-keys",
-        jsonInit(mcpKeyRequest(effectiveName, knowledgeBaseIds, expiresAt)),
+        jsonInit(mcpKeyRequest(effectiveName, knowledgeBaseIds, expiresAt, rateLimitPerMinute)),
       );
       setIssued({
         token: result.token,
@@ -378,7 +413,7 @@ export function McpPage() {
                           onChange={(values) => setKnowledgeBaseIds(values)}
                         />
                       </div>
-                      <div>
+                      <div className="mcp-field-full">
                         <Typography.Text strong className="mcp-field-label">{t("mcp.keyName")}</Typography.Text>
                         <Input
                           className="mcp-field"
@@ -399,6 +434,18 @@ export function McpPage() {
                           }))}
                         />
                       </div>
+                      <div>
+                        <Typography.Text strong className="mcp-field-label">{t("mcp.rateLimit")}</Typography.Text>
+                        <Select
+                          className="mcp-field"
+                          value={rateLimitPerMinute}
+                          onChange={setRateLimitPerMinute}
+                          options={mcpRateLimitOptions.map((limit) => ({
+                            value: limit,
+                            label: limit === 0 ? t("mcp.rateLimitUnlimited") : t("mcp.rateLimitOption", { limit }),
+                          }))}
+                        />
+                      </div>
                     </div>
                     {knowledgeBases.error && <QueryFallback error={knowledgeBases.error} retry={() => void knowledgeBases.refetch()} />}
                     {knowledgeBases.data && knowledgeBases.data.length === 0 && (
@@ -415,7 +462,14 @@ export function McpPage() {
                         {t("mcp.createKey")}
                       </Button>
                     </div>
-                    <Alert type="info" showIcon title={t("mcp.scopeNote")} />
+                    <Alert
+                      type="info"
+                      showIcon
+                      title={t("mcp.scopeNote")}
+                      description={rateLimitPerMinute > 0
+                        ? t("mcp.rateLimitNote", { limit: rateLimitPerMinute })
+                        : t("mcp.rateLimitUnlimitedNote")}
+                    />
                   </Flex>
                 ),
               },
@@ -435,6 +489,23 @@ export function McpPage() {
                         <Input value={command} onChange={(event) => setCommand(event.target.value)} />
                       </div>
                     </Flex>
+                    {activeScopeIds.length > 1 ? (
+                      <div>
+                        <Typography.Text strong className="mcp-field-label">{t("mcp.defaultKbLabel")}</Typography.Text>
+                        <Select
+                          allowClear
+                          className="mcp-field"
+                          value={effectiveDefaultKb || undefined}
+                          placeholder={t("mcp.defaultKbAuto")}
+                          options={(knowledgeBases.data ?? [])
+                            .filter((kb) => activeScopeIds.includes(kb.id))
+                            .map((kb) => ({ value: kb.id, label: `${kb.name} (${kb.id})` }))}
+                          onChange={(value) => setDefaultKnowledgeBaseId(value ?? "")}
+                        />
+                      </div>
+                    ) : activeScopeIds.length === 1 && (
+                      <Alert type="info" showIcon title={t("mcp.defaultKbSingleHint")} />
+                    )}
                     {issued ? (
                       <Alert
                         type="success"
@@ -501,20 +572,77 @@ export function McpPage() {
           />
         </Card>
 
-        <Card title={t("mcp.toolsTitle")} extra={<Tag icon={<ApiOutlined />}>{mcpTools.length}</Tag>}>
-          <Typography.Paragraph type="secondary">{t("mcp.toolsOrder")}</Typography.Paragraph>
-          <Table<McpTool>
-            size="middle"
-            rowKey="name"
-            columns={toolColumns}
-            dataSource={[...mcpTools]}
-            pagination={false}
-            scroll={{ x: true }}
-          />
+        <Card title={t("mcp.toolsTitle")} extra={<Tag icon={<ApiOutlined />}>{mcpTools.length + mcpResources.length + mcpPrompts.length}</Tag>}>
+          <Flex vertical gap={16}>
+            <div>
+              <Typography.Paragraph type="secondary">{t("mcp.toolsOrder")}</Typography.Paragraph>
+              <Table<McpTool>
+                size="middle"
+                rowKey="name"
+                columns={toolColumns}
+                dataSource={[...mcpTools]}
+                pagination={false}
+                scroll={{ x: true }}
+              />
+            </div>
+            <div>
+              <Typography.Title level={5}>{t("mcp.resourcesTitle")}</Typography.Title>
+              <Table
+                size="small"
+                rowKey="uri"
+                pagination={false}
+                scroll={{ x: true }}
+                dataSource={[...mcpResources]}
+                columns={[
+                  {
+                    title: t("mcp.uriColumn"),
+                    dataIndex: "uri",
+                    key: "uri",
+                    width: 340,
+                    render: (uri: string) => <Typography.Text className="mono-small">{uri}</Typography.Text>,
+                  },
+                  {
+                    title: t("mcp.toolDescriptionColumn"),
+                    key: "desc",
+                    render: (_, row) => t(`mcp.resources.${row.key}`),
+                  },
+                ]}
+              />
+            </div>
+            <div>
+              <Typography.Title level={5}>{t("mcp.promptsTitle")}</Typography.Title>
+              <Table
+                size="small"
+                rowKey="name"
+                pagination={false}
+                scroll={{ x: true }}
+                dataSource={[...mcpPrompts]}
+                columns={[
+                  {
+                    title: t("mcp.promptColumn"),
+                    dataIndex: "name",
+                    key: "name",
+                    width: 220,
+                    render: (name: string) => <Typography.Text className="mono-small">{name}</Typography.Text>,
+                  },
+                  {
+                    title: t("mcp.toolDescriptionColumn"),
+                    key: "desc",
+                    render: (_, row) => t(`mcp.prompts.${row.name}`),
+                  },
+                ]}
+              />
+            </div>
+          </Flex>
         </Card>
 
         <Card title={t("mcp.buildTitle")}>
           <Flex vertical gap={16}>
+            <div>
+              <Typography.Title level={5}>{t("mcp.wrapperTitle")}</Typography.Title>
+              <Typography.Paragraph type="secondary">{t("mcp.wrapperHint")}</Typography.Paragraph>
+              <pre className="ops-report">{`${t("mcp.npxCommand")}\n${t("mcp.uvxCommand")}`}</pre>
+            </div>
             <div>
               <Typography.Title level={5}>{t("mcp.buildBinary")}</Typography.Title>
               <pre className="ops-report">{t("mcp.buildCommand")}</pre>
@@ -546,7 +674,7 @@ export function McpPage() {
             </div>
             <Space wrap>
               <Link to="/ops">{t("mcp.manageKeys")}</Link>
-              <Typography.Text type="secondary">{t("mcp.revokeNote")}</Typography.Text>
+              <Typography.Text type="secondary">· {t("mcp.viewOpsConnections")} · {t("mcp.revokeNote")}</Typography.Text>
             </Space>
           </Flex>
         </Card>

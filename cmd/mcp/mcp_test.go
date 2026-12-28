@@ -14,9 +14,12 @@ import (
 )
 
 type requestLog struct {
-	mu       sync.Mutex
-	requests []string
-	auth     []string
+	mu             sync.Mutex
+	requests       []string
+	auth           []string
+	mcpTools       []string
+	mcpClients     []string
+	lastSearchBody map[string]any
 }
 
 func (l *requestLog) record(r *http.Request) {
@@ -24,6 +27,8 @@ func (l *requestLog) record(r *http.Request) {
 	defer l.mu.Unlock()
 	l.requests = append(l.requests, r.Method+" "+r.URL.Path)
 	l.auth = append(l.auth, r.Header.Get("Authorization"))
+	l.mcpTools = append(l.mcpTools, r.Header.Get("X-MCP-Tool"))
+	l.mcpClients = append(l.mcpClients, r.Header.Get("X-MCP-Client"))
 }
 
 func (l *requestLog) has(entry string) bool {
@@ -37,7 +42,7 @@ func (l *requestLog) has(entry string) bool {
 	return false
 }
 
-func newTestAPI(t *testing.T) (*httptest.Server, *requestLog) {
+func newTestAPIWithKBs(t *testing.T, kbsJSON string) (*httptest.Server, *requestLog) {
 	t.Helper()
 	log := &requestLog{}
 	mux := http.NewServeMux()
@@ -56,18 +61,35 @@ func newTestAPI(t *testing.T) (*httptest.Server, *requestLog) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"items":[{"id":"kb1","name":"KB One"}]}`)
+		fmt.Fprint(w, kbsJSON)
+	})
+	mux.HandleFunc("/api/v1/knowledge-bases/kb1", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"kb1","name":"KB One","description":"Dev KB"}`)
+	})
+	mux.HandleFunc("/api/v1/knowledge-bases/kb-forbidden", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"error":"forbidden","message":"knowledge base is outside the API key scope"}`)
 	})
 	mux.HandleFunc("/api/v1/search", func(w http.ResponseWriter, r *http.Request) {
 		if !auth(w, r) {
 			return
 		}
-		var body struct {
-			KnowledgeBaseID string `json:"knowledgeBaseId"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		var raw map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		log.mu.Lock()
+		log.lastSearchBody = raw
+		log.mu.Unlock()
+		kbID, _ := raw["knowledgeBaseId"].(string)
 		w.Header().Set("Content-Type", "application/json")
-		if body.KnowledgeBaseID == "kb-forbidden" {
+		if kbID == "kb-forbidden" {
 			w.WriteHeader(http.StatusForbidden)
 			fmt.Fprint(w, `{"error":"forbidden","message":"knowledge base is outside the API key scope"}`)
 			return
@@ -146,7 +168,42 @@ func newTestAPI(t *testing.T) (*httptest.Server, *requestLog) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"schemaVersion":"DocumentPreviewV1","documentId":"d1","versionId":"v1","knowledgeBaseId":"kb1","filename":"doc.md","status":"EVIDENCE_READY","blocks":[{"blockId":"b1","kind":"paragraph","text":"hello","headingPath":"H","pageNumber":1,"sourcePath":"doc.md"}]}`)
 	})
+	mux.HandleFunc("/api/v1/documents/d-otherkb", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"document":{"id":"d-otherkb","knowledgeBaseId":"kb2","filename":"other.md","status":"EVIDENCE_READY"}}`)
+	})
+	mux.HandleFunc("/api/v1/documents/d-notready/content", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		fmt.Fprint(w, `{"error":"not_ready","message":"document is still processing"}`)
+	})
+	mux.HandleFunc("/api/v1/documents/d-forbidden/content", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"error":"forbidden","message":"outside API key scope"}`)
+	})
+	mux.HandleFunc("/api/v1/documents/d-missing/content", func(w http.ResponseWriter, r *http.Request) {
+		if !auth(w, r) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"error":"not_found","message":"document deleted"}`)
+	})
 	return httptest.NewServer(mux), log
+}
+
+func newTestAPI(t *testing.T) (*httptest.Server, *requestLog) {
+	return newTestAPIWithKBs(t, `{"items":[{"id":"kb1","name":"KB One","description":"Dev KB"}]}`)
 }
 
 func sse(eventType, id, data string) string {
@@ -157,8 +214,11 @@ func connectTestClient(t *testing.T, api *apiClient) *mcp.ClientSession {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "test"}, nil)
-	registerTools(server, api)
+	registry, err := loadPromptRegistry("")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	server := newMCPServer(api, registry)
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	go func() {
 		_ = server.Run(ctx, serverTransport)
@@ -357,10 +417,178 @@ func TestDocumentToolsRequireIDs(t *testing.T) {
 	server, _ := newTestAPI(t)
 	defer server.Close()
 	session := connectTestClient(t, newAPIClient(server.URL+"/api/v1", "test-key", 10*time.Second))
-	for _, tool := range []string{"list_documents", "get_document", "get_document_content"} {
+	for _, tool := range []string{"get_document", "get_document_content"} {
 		result, _ := callTool(t, session, tool, map[string]any{})
 		if !result.IsError {
 			t.Fatalf("%s with no id must be a tool error", tool)
 		}
+	}
+}
+
+func TestSearchExplicitTopKAndContextTokenLimitAndTelemetry(t *testing.T) {
+	server, log := newTestAPI(t)
+	defer server.Close()
+	session := connectTestClient(t, newAPIClient(server.URL+"/api/v1", "test-key", 10*time.Second))
+
+	result, _ := callTool(t, session, "search", map[string]any{
+		"query":             "hello",
+		"topK":              15,
+		"contextTokenLimit": 2400,
+	})
+	if result.IsError {
+		t.Fatalf("search with topK/contextTokenLimit returned error")
+	}
+	if log.lastSearchBody["knowledgeBaseId"] != "kb1" {
+		t.Fatalf("single-KB search omitted knowledgeBaseId, got %v", log.lastSearchBody["knowledgeBaseId"])
+	}
+	if log.lastSearchBody["topK"] != float64(15) || log.lastSearchBody["contextTokenLimit"] != float64(2400) {
+		t.Fatalf("forwarded search params = %+v", log.lastSearchBody)
+	}
+	foundTool := false
+	foundClient := false
+	for index := range log.mcpTools {
+		if log.mcpTools[index] == "search" {
+			foundTool = true
+		}
+		if log.mcpClients[index] == "test-client/test" {
+			foundClient = true
+		}
+	}
+	if !foundTool || !foundClient {
+		t.Fatalf("missing telemetry headers tools=%v clients=%v", log.mcpTools, log.mcpClients)
+	}
+
+	for _, invalid := range []map[string]any{
+		{"query": "hello", "topK": 0},
+		{"query": "hello", "topK": 51},
+		{"query": "hello", "contextTokenLimit": 499},
+		{"query": "hello", "contextTokenLimit": 8001},
+	} {
+		bad, _ := callTool(t, session, "search", invalid)
+		if !bad.IsError {
+			t.Fatalf("expected invalid bounds %+v to fail", invalid)
+		}
+	}
+}
+
+func TestDefaultKnowledgeBaseSingleAndMultiKB(t *testing.T) {
+	singleSrv, _ := newTestAPI(t)
+	defer singleSrv.Close()
+	single := connectTestClient(t, newAPIClient(singleSrv.URL+"/api/v1", "test-key", 10*time.Second))
+	if res, _ := callTool(t, single, "list_documents", map[string]any{}); res.IsError {
+		t.Fatal("single-KB list_documents without knowledgeBaseId should succeed")
+	}
+	if res, out := callTool(t, single, "ask", map[string]any{"question": "hello", "requestId": "req-1"}); res.IsError || out["sessionId"] != "s1" {
+		t.Fatalf("single-KB ask without knowledgeBaseId failed: res=%v out=%v", res, out)
+	}
+
+	multiSrv, _ := newTestAPIWithKBs(t, `{"items":[{"id":"kb1","name":"KB1"},{"id":"kb2","name":"KB2"}]}`)
+	defer multiSrv.Close()
+	multiNoDefault := connectTestClient(t, newAPIClient(multiSrv.URL+"/api/v1", "test-key", 10*time.Second))
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"list_documents", map[string]any{}},
+		{"search", map[string]any{"query": "hello"}},
+		{"ask", map[string]any{"question": "hello"}},
+	} {
+		res, _ := callTool(t, multiNoDefault, tc.name, tc.args)
+		if !res.IsError {
+			t.Fatalf("multi-KB %s omitting knowledgeBaseId without default must fail", tc.name)
+		}
+	}
+
+	multiWithDefault := connectTestClient(t, newAPIClientWithDefault(multiSrv.URL+"/api/v1", "test-key", "kb1", 10*time.Second))
+	if res, _ := callTool(t, multiWithDefault, "list_documents", map[string]any{}); res.IsError {
+		t.Fatal("multi-KB with RAG_DEFAULT_KNOWLEDGE_BASE_ID must allow omitting knowledgeBaseId")
+	}
+}
+
+func TestMCPResourcesListAndReadAuthorization(t *testing.T) {
+	server, _ := newTestAPI(t)
+	defer server.Close()
+	session := connectTestClient(t, newAPIClient(server.URL+"/api/v1", "test-key", 10*time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	listed, err := session.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListResources: %v", err)
+	}
+	if len(listed.Resources) != 1 || listed.Resources[0].URI != "rag://knowledge-bases/kb1" {
+		t.Fatalf("ListResources = %+v, want only kb1 root", listed.Resources)
+	}
+
+	for _, uri := range []string{
+		"rag://knowledge-bases/kb1",
+		"rag://knowledge-bases/kb1/documents/d1",
+		"rag://documents/d1/content",
+	} {
+		readRes, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		if err != nil || len(readRes.Contents) == 0 || readRes.Contents[0].Text == "" {
+			t.Fatalf("ReadResource(%q) failed: res=%+v err=%v", uri, readRes, err)
+		}
+	}
+
+	for _, blocked := range []string{
+		"rag://knowledge-bases/kb-forbidden",
+		"rag://knowledge-bases/kb1/documents/d-otherkb",
+		"rag://documents/d-notready/content",
+		"rag://documents/d-forbidden/content",
+		"rag://documents/d-missing/content",
+		"rag://knowledge-bases/..",
+		"rag://documents/..%2Fkb-forbidden/content",
+		"rag://documents/d1?query=injected",
+	} {
+		if _, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: blocked}); err == nil {
+			t.Fatalf("expected ReadResource(%q) to fail", blocked)
+		}
+	}
+	if res, _ := callTool(t, session, "get_document", map[string]any{"documentId": "../api-keys"}); !res.IsError {
+		t.Fatal("path traversal documentId must be rejected")
+	}
+}
+
+func TestMCPPromptsListAndGet(t *testing.T) {
+	server, _ := newTestAPI(t)
+	defer server.Close()
+	session := connectTestClient(t, newAPIClient(server.URL+"/api/v1", "test-key", 10*time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	listRes, err := session.ListPrompts(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListPrompts: %v", err)
+	}
+	names := map[string]bool{}
+	for _, p := range listRes.Prompts {
+		names[p.Name] = true
+	}
+	if !names["grounded_answer"] || !names["evidence_review"] {
+		t.Fatalf("ListPrompts missing prompts: %+v", listRes.Prompts)
+	}
+
+	ga, err := session.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "grounded_answer",
+		Arguments: map[string]string{"question": "What is hybrid recall?"},
+	})
+	if err != nil || len(ga.Messages) != 1 {
+		t.Fatalf("GetPrompt(grounded_answer): res=%+v err=%v", ga, err)
+	}
+	text, _ := ga.Messages[0].Content.(*mcp.TextContent)
+	if text == nil || text.Text == "" {
+		t.Fatalf("expected rendered grounded_answer text, got %+v", ga.Messages[0].Content)
+	}
+
+	er, err := session.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "evidence_review",
+		Arguments: map[string]string{"question": "Q", "answer": "A", "citations": "[c1]"},
+	})
+	if err != nil || len(er.Messages) != 1 {
+		t.Fatalf("GetPrompt(evidence_review): res=%+v err=%v", er, err)
+	}
+	if _, err := session.GetPrompt(ctx, &mcp.GetPromptParams{Name: "evidence_review", Arguments: map[string]string{"question": "Q"}}); err == nil {
+		t.Fatal("evidence_review missing required args must fail")
 	}
 }

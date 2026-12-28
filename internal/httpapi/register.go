@@ -11,7 +11,10 @@ import (
 // route ownership is by resource, not by delivery milestone. Each handler gets
 // only the service slice it owns.
 func RegisterRoutes(router *gin.Engine, cfg config.Config, deps RouteDeps, logger *slog.Logger) {
-	mw := MiddlewareDeps{Identity: deps.Identity, Authorization: deps.Authorization, Limiter: deps.Limiter, DB: deps.DB}
+	mw := MiddlewareDeps{
+		Identity: deps.Identity, Authorization: deps.Authorization, Limiter: deps.Limiter,
+		Ops: deps.Ops, Metrics: deps.Metrics, DB: deps.DB,
+	}
 	api := router.Group("/api/v1")
 	protected := api.Group("")
 	protected.Use(authenticationMiddleware(cfg, mw))

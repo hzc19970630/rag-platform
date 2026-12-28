@@ -43,10 +43,12 @@ describe("mcp key request", () => {
     });
   });
 
-  it("adds the expiry only when one is selected", () => {
-    expect(mcpKeyRequest("mcp-demo", ["kb-1"], "2026-12-12T00:00:00.000Z")).toMatchObject({
+  it("adds expiry and per-key rate limit only when configured", () => {
+    expect(mcpKeyRequest("mcp-demo", ["kb-1"], "2026-12-12T00:00:00.000Z", 60)).toMatchObject({
       expiresAt: "2026-12-12T00:00:00.000Z",
+      rateLimitPerMinute: 60,
     });
+    expect(mcpKeyRequest("mcp-demo", ["kb-1"], undefined, 0)).not.toHaveProperty("rateLimitPerMinute");
     expect(mcpKeyRequest("mcp-demo", ["kb-1"])).not.toHaveProperty("expiresAt");
   });
 });
@@ -82,6 +84,13 @@ describe("mcp client configuration", () => {
         RAG_API_KEY: "rk_example",
       },
     });
+    const withDefault = JSON.parse(buildMcpClientConfig({
+      apiUrl: "http://localhost:8082/api/v1",
+      apiKey: "rk_example",
+      command: "rag-mcp",
+      defaultKnowledgeBaseId: "kb-1",
+    }));
+    expect(withDefault.mcpServers["rag-platform"].env.RAG_DEFAULT_KNOWLEDGE_BASE_ID).toBe("kb-1");
   });
 
   it("counts evidence items defensively", () => {
@@ -110,6 +119,9 @@ describe("mcp page access", () => {
     expect(screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) })).toBeInTheDocument();
     expect(await screen.findByPlaceholderText("mcp-Demo handbook")).toBeInTheDocument();
     expect(screen.getByText(i18n.t("mcp.toolsTitle"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("mcp.resourcesTitle"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("mcp.promptsTitle"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("mcp.wrapperTitle"))).toBeInTheDocument();
     expect(screen.getByText(i18n.t("mcp.releaseTitle"))).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) }));

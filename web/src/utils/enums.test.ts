@@ -9,6 +9,7 @@ import {
   AUDIT_RESOURCE_VALUES,
   CONNECTOR_TYPE_VALUES,
   EMBEDDING_MIGRATION_STATUS_VALUES,
+  MCP_OUTCOME_VALUES,
   PROVIDER_KIND_VALUES,
   QUEUE_VALUES,
   SOURCE_VALUES,
@@ -57,6 +58,9 @@ describe("enum registry", () => {
       }
       for (const status of API_KEY_STATUS_VALUES) {
         expect(i18n.exists(enumLabelKey("api_key_status", status), { lng: language }), `${language} api_key_status.${status}`).toBe(true);
+      }
+      for (const outcome of MCP_OUTCOME_VALUES) {
+        expect(i18n.exists(enumLabelKey("mcp_outcome", outcome), { lng: language }), `${language} mcp_outcome.${outcome}`).toBe(true);
       }
       for (const queue of QUEUE_VALUES) {
         expect(i18n.exists(enumLabelKey("queue", queue), { lng: language }), `${language} queue.${queue}`).toBe(true);

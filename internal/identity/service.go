@@ -40,22 +40,24 @@ type SessionResult struct {
 }
 
 type CreateAPIKeyInput struct {
-	Name             string     `json:"name"`
-	Capabilities     []string   `json:"capabilities"`
-	KnowledgeBaseIDs []string   `json:"knowledgeBaseIds"`
-	ExpiresAt        *time.Time `json:"expiresAt"`
+	Name               string     `json:"name"`
+	Capabilities       []string   `json:"capabilities"`
+	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
+	ExpiresAt          *time.Time `json:"expiresAt"`
 }
 
 type APIKeyView struct {
-	ID               string     `json:"id"`
-	Name             string     `json:"name"`
-	KeyPrefix        string     `json:"keyPrefix"`
-	Capabilities     []string   `json:"capabilities"`
-	KnowledgeBaseIDs []string   `json:"knowledgeBaseIds"`
-	ExpiresAt        *time.Time `json:"expiresAt,omitempty"`
-	RevokedAt        *time.Time `json:"revokedAt,omitempty"`
-	LastUsedAt       *time.Time `json:"lastUsedAt,omitempty"`
-	CreatedAt        time.Time  `json:"createdAt"`
+	ID                 string     `json:"id"`
+	Name               string     `json:"name"`
+	KeyPrefix          string     `json:"keyPrefix"`
+	Capabilities       []string   `json:"capabilities"`
+	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
+	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
+	RevokedAt          *time.Time `json:"revokedAt,omitempty"`
+	LastUsedAt         *time.Time `json:"lastUsedAt,omitempty"`
+	CreatedAt          time.Time  `json:"createdAt"`
 }
 
 func NewService(db *gorm.DB, cfg AuthOptions) (*Service, error) {
@@ -330,6 +332,16 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 	if input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now()) {
 		return APIKeyView{}, "", apperror.Invalidf("expiresAt must be in the future")
 	}
+	var rateLimit *int
+	if input.RateLimitPerMinute != nil {
+		if *input.RateLimitPerMinute < 0 || *input.RateLimitPerMinute > 10000 {
+			return APIKeyView{}, "", apperror.Invalidf("rateLimitPerMinute must be between 0 and 10000")
+		}
+		if *input.RateLimitPerMinute > 0 {
+			value := *input.RateLimitPerMinute
+			rateLimit = &value
+		}
+	}
 	if len(input.KnowledgeBaseIDs) > 0 {
 		var count int64
 		if err := s.db.WithContext(ctx).Model(&models.KnowledgeBase{}).Where("tenant_id = ? AND id IN ?", principal.TenantID, input.KnowledgeBaseIDs).Count(&count).Error; err != nil {
@@ -349,11 +361,15 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 	}
 	capabilitiesJSON, _ := json.Marshal(capabilities)
 	knowledgeBasesJSON, _ := json.Marshal(input.KnowledgeBaseIDs)
-	row := models.APIKey{ID: id, TenantID: principal.TenantID, CreatedBy: principal.SubjectID, Name: input.Name, KeyPrefix: prefix, KeyHash: s.hashAPIKey(prefix + "_" + secret), Capabilities: string(capabilitiesJSON), KnowledgeBaseIDs: string(knowledgeBasesJSON), ExpiresAt: input.ExpiresAt}
+	row := models.APIKey{ID: id, TenantID: principal.TenantID, CreatedBy: principal.SubjectID, Name: input.Name, KeyPrefix: prefix, KeyHash: s.hashAPIKey(prefix + "_" + secret), Capabilities: string(capabilitiesJSON), KnowledgeBaseIDs: string(knowledgeBasesJSON), RateLimitPerMinute: rateLimit, ExpiresAt: input.ExpiresAt}
 	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
 		return APIKeyView{}, "", fmt.Errorf("create api key: %w", err)
 	}
-	if err := s.db.WithContext(ctx).Create(&models.AuditLog{TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "create", ResourceType: "api_key", ResourceID: id, Allowed: true, Reason: "capabilities=" + strings.Join(capabilities, ","), RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent}).Error; err != nil {
+	auditReason := "capabilities=" + strings.Join(capabilities, ",")
+	if rateLimit != nil {
+		auditReason += fmt.Sprintf(";rateLimitPerMinute=%d", *rateLimit)
+	}
+	if err := s.db.WithContext(ctx).Create(&models.AuditLog{TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "create", ResourceType: "api_key", ResourceID: id, Allowed: true, Reason: auditReason, RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent}).Error; err != nil {
 		return APIKeyView{}, "", fmt.Errorf("record api key audit: %w", err)
 	}
 	return apiKeyView(row), prefix + "_" + secret, nil
@@ -414,12 +430,17 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 	}
 	now := time.Now()
 	_ = s.db.WithContext(ctx).Model(&row).Updates(map[string]any{"last_used_at": &now, "updated_at": now}).Error
+	rateLimit := 0
+	if row.RateLimitPerMinute != nil && *row.RateLimitPerMinute > 0 {
+		rateLimit = *row.RateLimitPerMinute
+	}
 	return authz.Principal{
 		SubjectID: row.CreatedBy, TenantID: row.TenantID,
-		Capabilities:           decodeStringArray(row.Capabilities),
-		CredentialType:         "api_key",
-		CredentialID:           row.ID,
-		APIKeyKnowledgeBaseIDs: decodeStringArray(row.KnowledgeBaseIDs),
+		Capabilities:             decodeStringArray(row.Capabilities),
+		CredentialType:           "api_key",
+		CredentialID:             row.ID,
+		APIKeyKnowledgeBaseIDs:   decodeStringArray(row.KnowledgeBaseIDs),
+		APIKeyRateLimitPerMinute: rateLimit,
 	}, nil
 }
 
@@ -440,10 +461,16 @@ func (s *Service) hashAPIKey(raw string) string {
 }
 
 func apiKeyView(row models.APIKey) APIKeyView {
+	var rateLimit *int
+	if row.RateLimitPerMinute != nil && *row.RateLimitPerMinute > 0 {
+		value := *row.RateLimitPerMinute
+		rateLimit = &value
+	}
 	return APIKeyView{
 		ID: row.ID, Name: row.Name, KeyPrefix: row.KeyPrefix,
 		Capabilities: decodeStringArray(row.Capabilities), KnowledgeBaseIDs: decodeStringArray(row.KnowledgeBaseIDs),
-		ExpiresAt: row.ExpiresAt, RevokedAt: row.RevokedAt, LastUsedAt: row.LastUsedAt, CreatedAt: row.CreatedAt,
+		RateLimitPerMinute: rateLimit,
+		ExpiresAt:          row.ExpiresAt, RevokedAt: row.RevokedAt, LastUsedAt: row.LastUsedAt, CreatedAt: row.CreatedAt,
 	}
 }
 

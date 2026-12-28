@@ -22,7 +22,7 @@ here. Star counts are a distribution signal, not a quality signal.
 
 | Project | Stars | Latest version (source) | License | Last push | Deployment |
 | --- | ---: | --- | --- | --- | --- |
-| RAG Platform | 1 | v0.4.1 (2026-12-28) | MIT (application); Valkey BSD-3-Clause; ParadeDB/MinIO reviewed separately | 2026-12-28 | Docker Compose |
+| RAG Platform | 1 | v0.5.0 (2026-12-28) | MIT (application); Valkey BSD-3-Clause; ParadeDB/MinIO reviewed separately | 2026-12-28 | Docker Compose |
 | WeKnora | 37,364 | v0.9.0 (2026-10-29) | MIT per README; GitHub API reports `NOASSERTION` | 2026-11-09 | Compose, Helm, Lite single binary, desktop |
 | RAGFlow | 94,112 | 1.0.0 (2026-11-06) | Apache-2.0 | 2026-11-13 | Compose; source build |
 | Dify | 161,081 | Not stated in README | Dify Open Source License (Apache-2.0 with additional conditions) | 2026-11-13 | Compose, cloud |
@@ -51,7 +51,7 @@ corpus or acceptance criteria.
 | Async ingestion reliability | Outbox/inbox, stage state machine, idempotency, leases, dead letters, reconcile | Task queue and worker-pool governance; reliability primitives not documented at this depth | Task pipeline and Syncer service | Workflow/task engine |
 | Parsing / OCR | Vision-model page OCR & multimodal parsing (configurable per organization in Model Services or via `OCR_VISION_MODEL` fallback) for scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, & Office/HTML/MD embedded media (`ocr_cache`); no bundled offline local OCR engine or DeepDoc-level layout parsing yet | Multimodal parsing, OCR preprocessing, image-vector retrieval, EPUB/MHTML | DeepDoc layout analysis, OCR, and table recognition (CPU inference) | Text extraction from common formats; OCR not documented |
 | Connectors | `http_manifest` only | 10 sources: Feishu wiki/Drive, Lark, Confluence, GitLab, Tencent IMA, Notion, Yuque, DingTalk Docs, Seafile, RSS | File sources, sitemap ingestion, BigQuery incremental sync; broader catalog not documented | Tools/MCP and custom APIs; document-connector catalog not documented |
-| Agent / workflow | Built-in read-only Q&A tools (`list_tables`/`table_query`/search) + 11-tool `stdio` MCP; no general workflow builder | ReAct agent, skills, sandboxes, browser, memory, automations | Agent templates, agentic RAG with thinking modes | Strong visual workflow and agent builder |
+| Agent / workflow | Built-in read-only Q&A tools (`list_tables`/`table_query`/search) + `stdio` MCP (11 tools, 3 Resources, 2 Prompts, per-key rate limits, `npx`/`uvx` wrappers); no general workflow builder | ReAct agent, skills, sandboxes, browser, memory, automations | Agent templates, agentic RAG with thinking modes | Strong visual workflow and agent builder |
 | Observability | Prometheus metrics, OTLP tracing, 10 alert rules, Alertmanager routing, Grafana dashboards | Langfuse tracing for agent steps and pipelines | Basic monitoring | Observability integrations |
 | Browser E2E | Playwright coverage of the main chain, admin console, accessibility, embedding migration entry, retrieval quality feedback, and presets | Not documented | Not documented | Not documented |
 | Deployment | Compose (`tablehouse` + `docreader` stateless services, Valkey 8.1); no Helm, no offline bundle | Compose, Helm, Lite single binary, desktop | Compose; no Helm in reviewed README | Compose, cloud |

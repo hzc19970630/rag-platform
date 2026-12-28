@@ -3,6 +3,7 @@ package views
 import (
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/ops"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 )
 
@@ -124,5 +125,97 @@ func ReconcileReport(view ingestion.ReconcileReport) httpapi.ReconcileReport {
 		InboxesExpired:      view.InboxesExpired,
 		InboxesAbandoned:    view.InboxesAbandoned,
 		DeadLettersResolved: view.DeadLettersResolved,
+	}
+}
+
+func MCPConnectionsResponse(report ops.MCPConnectionsReport) httpapi.MCPConnectionsResponse {
+	connections := make([]httpapi.MCPConnectionSummary, 0, len(report.Connections))
+	for _, item := range report.Connections {
+		tools := make([]httpapi.MCPToolSummary, 0, len(item.Tools))
+		for _, tool := range item.Tools {
+			tools = append(tools, httpapi.MCPToolSummary{
+				ToolName:     tool.ToolName,
+				TotalCalls:   tool.TotalCalls,
+				SuccessCount: tool.SuccessCount,
+				ErrorCount:   tool.ErrorCount,
+				AvgLatencyMS: tool.AvgLatencyMS,
+				P95LatencyMS: tool.P95LatencyMS,
+			})
+		}
+		caps := append([]string{}, item.Capabilities...)
+		kbs := append([]string{}, item.KnowledgeBaseIDs...)
+		connections = append(connections, httpapi.MCPConnectionSummary{
+			APIKeyID:            item.APIKeyID,
+			APIKeyName:          item.APIKeyName,
+			KeyPrefix:           item.KeyPrefix,
+			Status:              item.Status,
+			Capabilities:        caps,
+			KnowledgeBaseIDs:    kbs,
+			RateLimitPerMinute:  item.RateLimitPerMinute,
+			ExpiresAt:           item.ExpiresAt,
+			RevokedAt:           item.RevokedAt,
+			LastUsedAt:          item.LastUsedAt,
+			CreatedAt:           item.CreatedAt,
+			TotalCalls:          item.TotalCalls,
+			SuccessCount:        item.SuccessCount,
+			ErrorCount:          item.ErrorCount,
+			Denied403Count:      item.Denied403Count,
+			RateLimited429Count: item.RateLimited429Count,
+			TimeoutCount:        item.TimeoutCount,
+			SuccessRate:         item.SuccessRate,
+			AvgLatencyMS:        item.AvgLatencyMS,
+			P95LatencyMS:        item.P95LatencyMS,
+			LastCallAt:          item.LastCallAt,
+			LastErrorCode:       item.LastErrorCode,
+			LastErrorAt:         item.LastErrorAt,
+			LastClient:          item.LastClient,
+			Tools:               tools,
+		})
+	}
+	return httpapi.MCPConnectionsResponse{
+		WindowDays: report.WindowDays,
+		Totals: httpapi.MCPConnectionTotals{
+			TotalConnections:    report.Totals.TotalConnections,
+			ActiveConnections:   report.Totals.ActiveConnections,
+			RevokedConnections:  report.Totals.RevokedConnections,
+			ExpiredConnections:  report.Totals.ExpiredConnections,
+			TotalCalls:          report.Totals.TotalCalls,
+			SuccessCount:        report.Totals.SuccessCount,
+			ErrorCount:          report.Totals.ErrorCount,
+			Denied403Count:      report.Totals.Denied403Count,
+			RateLimited429Count: report.Totals.RateLimited429Count,
+			TimeoutCount:        report.Totals.TimeoutCount,
+			SuccessRate:         report.Totals.SuccessRate,
+			AvgLatencyMS:        report.Totals.AvgLatencyMS,
+			P95LatencyMS:        report.Totals.P95LatencyMS,
+		},
+		Connections: connections,
+	}
+}
+
+func MCPInvocationPage(page ops.MCPInvocationsPage) httpapi.MCPInvocationPage {
+	items := make([]httpapi.MCPInvocation, 0, len(page.Items))
+	for _, row := range page.Items {
+		items = append(items, httpapi.MCPInvocation{
+			ID:         row.ID,
+			APIKeyID:   row.APIKeyID,
+			ActorID:    row.ActorID,
+			ToolName:   row.ToolName,
+			ClientName: row.ClientName,
+			Method:     row.Method,
+			Path:       row.Path,
+			StatusCode: row.StatusCode,
+			Outcome:    row.Outcome,
+			ErrorCode:  row.ErrorCode,
+			DurationMS: row.DurationMS,
+			RequestID:  row.RequestID,
+			CreatedAt:  row.CreatedAt,
+		})
+	}
+	return httpapi.MCPInvocationPage{
+		Items:  items,
+		Total:  page.Total,
+		Limit:  page.Limit,
+		Offset: page.Offset,
 	}
 }

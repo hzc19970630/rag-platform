@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rag-platform-mcp"
+version = "0.5.0"
+description = "uvx launcher for the rag-mcp stdio Model Context Protocol binary"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+rag-mcp = "rag_platform_mcp.cli:main"
+rag-platform-mcp = "rag_platform_mcp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

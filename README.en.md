@@ -25,11 +25,11 @@ Open <http://localhost:5173>, create a knowledge base, upload `examples/demo/ret
 - **Upgrades you can roll back**: per-knowledge-base vector-space migration (variant table + backfill + cutover/rollback), with a reproducible v0.1.0 → current release upgrade drill.
 - **Reviewable governance**: tenant/KB RBAC, API keys, audit, quotas, and optional PostgreSQL RLS (ENABLE + FORCE).
 - **Zero-config without a fork**: preset packs are data; defaults are copied at creation, tenants can clone/edit their own packs, and built-in packs stay read-only.
-- **Integrable**: `stdio` MCP with 11 scoped tools (including table inspection and SQL query) plus TypeScript/Python SDKs.
+- **Integrable**: `stdio` MCP with 11 scoped tools, 3 authorization-checked Resources, 2 YAML-managed Prompts, per-key rate limiting, and `npx`/`uvx` launchers, plus TypeScript/Python SDKs.
 
-**New in v0.4.0**: additive subtree-inherited folder-level ACLs (`B6-c`), page-by-page vision OCR review and single-page retry workbench (`B7a`), immutable chunk editing and revision history (`B24`), multimodal parsing with tenant-level hot vision model selection, columnar `tablehouse` SQL and Q&A tools, Valkey 8.1 rate limiting, operation-level RLS concurrency, and an Apple HIG UI redesign. See [CHANGELOG](CHANGELOG.md) for the full list.
+**New in v0.5.0**: `B22-B` MCP connection enhancements (scoped MCP Resources, YAML-managed `grounded_answer`/`evidence_review` Prompts, single-KB / `RAG_DEFAULT_KNOWLEDGE_BASE_ID` default resolution, explicit `search` `topK`/`contextTokenLimit`, per-key rate limiting `429 + Retry-After`, RLS-isolated `mcp_tool_invocations` telemetry + `/ops` MCP Connections view, and zero-dependency `npx`/`uvx` wrappers). See [CHANGELOG](CHANGELOG.md) for the full list.
 
-> Current release: [v0.4.1](https://github.com/hzc19970630/rag-platform/releases/tag/v0.4.1) (includes `v0.4.1` concurrent reparse race and desktop settings grid fixes).
+> Current release: [v0.5.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.5.0) (includes folder-level ACLs `B6-c`, OCR workbench `B7a`, chunk revisions `B24`, and MCP enhancements `B22-B`).
 > Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): offline local OCR engines, HA/Kubernetes, and multiple external connectors are not supported yet.
 
 [Quickstart](docs/quickstart.md) · [Docs](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [Comparison](docs/comparison.md)
@@ -104,7 +104,7 @@ The quickstart uses local deterministic models and the development identity, **f
 | Vector-space migration | Available | Per-KB embedding model/dimension switch with rebuild → verify → cutover → rollback; the old space is kept until finalize |
 | Browser E2E | Available | Playwright covers the main chain, admin console, accessibility, embedding migration entry, retrieval quality feedback, and presets |
 | Observability | Available | Prometheus metrics, OTLP tracing, alert rules, Grafana dashboards |
-| MCP / SDK | Available | `stdio` MCP (11 scoped tools including table tools) plus TypeScript/Python SDKs |
+| MCP / SDK | Available | `stdio` MCP (11 scoped tools, 3 Resources, 2 Prompts, per-key rate limits, `npx`/`uvx` wrappers) plus TypeScript/Python SDKs |
 | Vision OCR & media | Partial | Vision transcription (`OCR_VISION_MODEL` or Organization Model Services) for scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, embedded Office/Markdown/HTML images, and image slides with `ocr_cache`, plus a page-by-page OCR review and single-page retry workbench (`B7a`); skipped when unconfigured; no offline local OCR engine |
 | More connectors & folder ACLs | Partial | `http_manifest` only (finance sources & S3 prioritized); folder trees, tags, and additive subtree-inherited folder-level ACLs (`B6-c`, `viewer/editor`) are available while org/department principals (`B6-d`) await customer trigger |
 | Kubernetes/Helm | Not provided | Docker Compose is the only official deployment today; HA topology and Helm charts remain on the GA track |
@@ -116,7 +116,7 @@ A `v*.*.*` tag triggers the release: full verification, image build and scan, Cy
 Download and verify release artifacts:
 
 ```bash
-VERSION=v0.4.1
+VERSION=v0.5.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 

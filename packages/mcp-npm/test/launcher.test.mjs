@@ -1,0 +1,141 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { ensureBinary, parseSha256Sums, resolveAssetName } from "../bin/rag-mcp.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const cliPath = path.resolve(here, "..", "bin", "rag-mcp.mjs");
+
+test("resolves release asset names across supported platforms", () => {
+  assert.equal(resolveAssetName("0.5.0", "linux", "x64"), "rag-mcp-v0.5.0-linux-amd64");
+  assert.equal(resolveAssetName("v0.5.0", "darwin", "arm64"), "rag-mcp-v0.5.0-darwin-arm64");
+  assert.equal(resolveAssetName("0.5.0", "win32", "x64"), "rag-mcp-v0.5.0-windows-amd64.exe");
+  assert.throws(() => resolveAssetName("0.5.0", "freebsd", "x64"));
+  assert.throws(() => resolveAssetName("../../evil", "linux", "x64"), /Invalid rag-mcp version/);
+});
+
+test("parses SHA256SUMS entries cleanly", () => {
+  const hash = "a".repeat(64);
+  const parsed = parseSha256Sums(`${hash}  rag-mcp-v0.5.0-linux-amd64\n`);
+  assert.equal(parsed.get("rag-mcp-v0.5.0-linux-amd64"), hash);
+});
+
+test("downloads binary, verifies SHA-256, rejects tampered sums, and does not persist credentials", async (t) => {
+  const payload = Buffer.from("#!/bin/sh\necho rag-mcp-ok\n");
+  const digest = crypto.createHash("sha256").update(payload).digest("hex");
+  const asset = resolveAssetName("v0.5.0");
+  let sumsBody = `${digest}  ${asset}\n`;
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/SHA256SUMS") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(sumsBody);
+      return;
+    }
+    if (req.url === `/${asset}`) {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.end(payload);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  const cacheDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rag-mcp-npm-test-"));
+  t.after(() => fsp.rm(cacheDir, { recursive: true, force: true }));
+
+  const env = {
+    ...process.env,
+    RAG_API_KEY: "rk_secret_never_persist",
+    RAG_MCP_VERSION: "v0.5.0",
+    RAG_MCP_CACHE_DIR: cacheDir,
+    RAG_MCP_DOWNLOAD_BASE_URL: `http://127.0.0.1:${port}`,
+  };
+
+  // Tampered checksum must fail before writing cache.
+  sumsBody = `${"0".repeat(64)}  ${asset}\n`;
+  await assert.rejects(() => ensureBinary({ env, version: "v0.5.0" }), /Checksum mismatch/);
+  assert.equal(fs.existsSync(path.join(cacheDir, asset)), false);
+
+  // Valid checksum caches and stays free of secrets.
+  sumsBody = `${digest}  ${asset}\n`;
+  const binPath = await ensureBinary({ env, version: "v0.5.0" });
+  assert.equal(binPath, path.join(cacheDir, asset));
+  const files = await fsp.readdir(cacheDir);
+  assert.deepEqual(files, [asset]);
+  for (const name of files) {
+    const content = await fsp.readFile(path.join(cacheDir, name));
+    assert.equal(content.includes("rk_secret_never_persist"), false);
+  }
+});
+
+test("executes real rag-mcp binary via wrapper and completes MCP initialize + tools/list", async (t) => {
+  const realBin = (process.env.RAG_MCP_TEST_BINARY || "").trim();
+  if (!realBin) {
+    t.skip("set RAG_MCP_TEST_BINARY to run live stdio handshake test");
+    return;
+  }
+  const child = spawn(process.execPath, [cliPath], {
+    env: {
+      ...process.env,
+      RAG_MCP_BINARY: realBin,
+      RAG_API_URL: "http://127.0.0.1:8082/api/v1",
+      RAG_API_KEY: "rk_dummy_smoke",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  t.after(() => child.kill("SIGTERM"));
+
+  const lines = [];
+  let buffer = "";
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk.toString("utf8");
+    const parts = buffer.split("\n");
+    buffer = parts.pop() || "";
+    for (const part of parts) {
+      if (part.trim()) lines.push(JSON.parse(part));
+    }
+  });
+
+  child.stdin.write(JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "npm-smoke", version: "1.0" },
+    },
+  }) + "\n");
+
+  await waitFor(() => lines.some((m) => m.id === 1));
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
+
+  await waitFor(() => lines.some((m) => m.id === 2));
+  const listMsg = lines.find((m) => m.id === 2);
+  const toolNames = (listMsg?.result?.tools || []).map((t) => t.name);
+  assert.ok(toolNames.includes("search"));
+  assert.ok(toolNames.includes("ask"));
+});
+
+async function waitFor(predicate, timeoutMs = 5000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeoutMs) {
+      throw new Error("Timed out waiting for MCP response");
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}

@@ -57,6 +57,18 @@ func (httpOpsStore) Snapshot(context.Context, string, time.Time, int) (ops.Snaps
 func (httpOpsStore) PlatformSnapshot(context.Context, time.Time, int) (ops.PlatformSnapshot, error) {
 	return ops.PlatformSnapshot{}, nil
 }
+func (httpOpsStore) RecordMCPInvocation(context.Context, ops.MCPToolInvocationInput) error {
+	return nil
+}
+func (httpOpsStore) MCPConnections(context.Context, string, time.Time, time.Time, int) (ops.MCPConnectionsReport, error) {
+	return ops.MCPConnectionsReport{}, nil
+}
+func (httpOpsStore) ListMCPInvocations(context.Context, string, ops.MCPInvocationsQuery) (ops.MCPInvocationsPage, error) {
+	return ops.MCPInvocationsPage{}, nil
+}
+func (httpOpsStore) PurgeMCPInvocations(context.Context, time.Time, int) (int64, error) {
+	return 0, nil
+}
 
 type httpTableReader struct{}
 

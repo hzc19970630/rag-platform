@@ -1,10 +1,13 @@
 package prompts
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	configassets "github.com/hzc19970630/rag-platform/config"
 )
 
 func writeTemplates(t *testing.T, files map[string]string) string {
@@ -93,5 +96,24 @@ func TestRepositoryTemplatesLoad(t *testing.T) {
 	}
 	if len(registry.IDs()) != len(Required) {
 		t.Fatalf("shipped templates: got %v", registry.IDs())
+	}
+	sub, err := fs.Sub(configassets.PromptTemplates, "prompt_templates")
+	if err != nil {
+		t.Fatalf("sub embedded prompt templates: %v", err)
+	}
+	embedded, err := LoadFS(sub)
+	if err != nil {
+		t.Fatalf("embedded prompt templates must load: %v", err)
+	}
+	if len(embedded.IDs()) != len(Required) {
+		t.Fatalf("embedded templates: got %v", embedded.IDs())
+	}
+	rendered, err := embedded.Render(MCPGroundedAnswer, map[string]string{"knowledgeBaseTarget": "kb-1", "question": "q"})
+	if err != nil || strings.Contains(rendered, "{{") {
+		t.Fatalf("render mcp_grounded_answer: err=%v out=%q", err, rendered)
+	}
+	reviewed, err := embedded.Render(MCPEvidenceReview, map[string]string{"question": "q", "answer": "a", "citations": "[c1]"})
+	if err != nil || strings.Contains(reviewed, "{{") {
+		t.Fatalf("render mcp_evidence_review: err=%v out=%q", err, reviewed)
 	}
 }

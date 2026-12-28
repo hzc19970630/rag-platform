@@ -1,0 +1,17 @@
+id: mcp_evidence_review
+description: MCP prompt reviewing whether an answer is fully supported by its cited evidence.
+template: |
+  Audit whether the candidate answer is strictly supported by authorized evidence.
+
+  Question: {{question}}
+  Candidate answer: {{answer}}
+  Citations / chunk references: {{citations}}
+
+  Review steps:
+  1. Inspect each cited chunk using `get_citation` (and related document content via `rag://documents/{docId}/content` if needed) to read the exact verbatim source text.
+  2. Break the candidate answer into atomic factual claims and check each claim against the retrieved source text.
+  3. Output a structured review covering:
+     - Verdict (`supported` | `partially_supported` | `unsupported` | `contradicted`)
+     - Supported claims with matching chunk IDs
+     - Unsupported, over-extrapolated, or contradicted claims
+     - Missing citations or recommended revision grounded only in verified evidence

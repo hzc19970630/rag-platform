@@ -125,6 +125,45 @@ groups:
         annotations:
           summary: "A retrieval evaluation marked quality regressed"
           description: "An imported eval run dropped a compared metric by more than 0.02. Review /ops quality before saving retrieval changes."
+      - alert: RagMcpToolErrorRate
+        expr: |
+          sum(rate(mcp_tool_calls_total{outcome=~"error|timeout"}[5m]))
+          /
+          clamp_min(sum(rate(mcp_tool_calls_total[5m])), 0.001)
+          > 0.05
+        for: 5m
+        labels:
+          severity: page
+          service: rag-mcp
+        annotations:
+          summary: "MCP tool error rate is above 5%"
+          description: "More than 5% of MCP tool requests returned server or timeout errors over 5 minutes. Inspect /ops MCP connections and API health."
+      - alert: RagMcpAuthDenialRate
+        expr: |
+          sum(rate(mcp_tool_calls_total{status=~"401|403"}[5m]))
+          /
+          clamp_min(sum(rate(mcp_tool_calls_total[5m])), 0.001)
+          > 0.2
+        for: 5m
+        labels:
+          severity: ticket
+          service: rag-mcp
+        annotations:
+          summary: "MCP 401/403 denial ratio is above 20%"
+          description: "Over 20% of MCP tool requests were rejected as unauthenticated or forbidden over 5 minutes; check revoked/expired keys or KB scope configuration."
+      - alert: RagMcpToolTimeoutRate
+        expr: |
+          sum(rate(mcp_tool_calls_total{outcome="timeout"}[5m]))
+          /
+          clamp_min(sum(rate(mcp_tool_calls_total[5m])), 0.001)
+          > 0.02
+        for: 5m
+        labels:
+          severity: page
+          service: rag-mcp
+        annotations:
+          summary: "MCP tool timeout rate is above 2%"
+          description: "Over 2% of MCP tool requests timed out over 5 minutes; inspect retrieval/chat model latency and RAG_MCP_TIMEOUT_SECONDS."
 
   # Capacity triggers. These flip M13 D6/D7/D9 from "someone noticed" to
   # "the system reports it"; they are not availability alerts.

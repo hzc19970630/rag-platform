@@ -33,6 +33,7 @@ var tenantTables = []string{
 	"knowledge_bases",
 	"knowledge_index_records",
 	"knowledge_projection_states",
+	"mcp_tool_invocations",
 	"memberships",
 	"message_citations",
 	"messages",

@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 155
+const businessRouteCount = 157
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -336,6 +336,8 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 		{"GET /api/v1/knowledge-bases/{id}/wiki/runs", "WikiRunList", contract.WikiRunList{}},
 		{"GET /api/v1/me", "MeResponse", contract.MeResponse{}},
 		{"GET /api/v1/ops/dead-letters", "DeadLetterList", contract.DeadLetterList{}},
+		{"GET /api/v1/ops/mcp/connections", "MCPConnectionsResponse", contract.MCPConnectionsResponse{}},
+		{"GET /api/v1/ops/mcp/invocations", "MCPInvocationPage", contract.MCPInvocationPage{}},
 		{"POST /api/v1/ops/reconcile", "ReconcileReport", contract.ReconcileReport{}},
 		{"GET /api/v1/ops/tasks/{key}", "TaskInspection", contract.TaskInspection{}},
 		{"POST /api/v1/search", "EvidenceSet", contract.EvidenceSet{}},

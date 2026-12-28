@@ -244,3 +244,32 @@ func TestRedisLimiterNewRedisFromAddrAndClose(t *testing.T) {
 		t.Fatalf("Close failed: %v", err)
 	}
 }
+
+func TestRedisLimiterAllowWithLimitEnforcesPerKeyLimit(t *testing.T) {
+	srv := startFakeRESPServer(t)
+	client := redis.NewClient(&redis.Options{Addr: srv.addr(), Protocol: 2})
+	defer client.Close()
+
+	now := time.Unix(1220, 0) // 20s into minute bucket 20
+	limiter := NewRedis(client, 0, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	limiter.now = func() time.Time { return now }
+	limiter.fallback.now = func() time.Time { return now }
+
+	if ok, retry := limiter.AllowWithLimit("apikey:k1", 1); !ok || retry != 0 {
+		t.Fatalf("1st per-key request = (%v, %s), want (true, 0)", ok, retry)
+	}
+	if ok, retry := limiter.AllowWithLimit("apikey:k1", 1); ok || retry != 40*time.Second {
+		t.Fatalf("2nd per-key request = (%v, %s), want (false, 40s)", ok, retry)
+	}
+	if ok, _ := limiter.AllowWithLimit("apikey:k2", 2); !ok {
+		t.Fatal("separate key must have independent quota")
+	}
+	// Fallback when Redis fails still respects explicit per-key limit.
+	srv.setError("redis down")
+	if ok, _ := limiter.AllowWithLimit("apikey:k3", 1); !ok {
+		t.Fatal("fallback first request must succeed")
+	}
+	if ok, retry := limiter.AllowWithLimit("apikey:k3", 1); ok || retry <= 0 {
+		t.Fatalf("fallback second request = (%v, %s), want (false, >0)", ok, retry)
+	}
+}

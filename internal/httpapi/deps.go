@@ -92,6 +92,8 @@ type MiddlewareDeps struct {
 	Identity      *identity.Service
 	Authorization *authz.Service
 	Limiter       ratelimit.Limiter
+	Ops           *ops.Service
+	Metrics       *observability.Registry
 	// DB is kept on MiddlewareDeps for compatibility; tenant RLS is enforced per
 	// database operation rather than pinning a request-wide transaction.
 	DB *gorm.DB

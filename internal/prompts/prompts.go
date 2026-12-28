@@ -6,6 +6,7 @@ package prompts
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,6 +35,11 @@ const (
 	// structured plan the server compiles into a read-only SELECT over the
 	// columnar copy. The model never emits SQL directly.
 	TableQueryPlan = "table_query_plan"
+	// MCPGroundedAnswer guides external MCP clients to search, cite and refuse
+	// strictly from retrieved evidence.
+	MCPGroundedAnswer = "mcp_grounded_answer"
+	// MCPEvidenceReview audits whether a candidate answer is supported by its citations.
+	MCPEvidenceReview = "mcp_evidence_review"
 )
 
 // Required lists the template ids that must exist at startup. A missing or
@@ -49,6 +55,8 @@ var Required = []string{
 	WikiGeneration,
 	RelationExtraction,
 	TableQueryPlan,
+	MCPGroundedAnswer,
+	MCPEvidenceReview,
 }
 
 type template struct {
@@ -71,25 +79,58 @@ func Load(dir string) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read prompt template directory %s: %w", dir, err)
 	}
-	registry := &Registry{templates: map[string]string{}}
+	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		names = append(names, entry.Name())
+	}
+	return loadEntries(names, func(name string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(dir, name))
+	})
+}
+
+// LoadFS reads every *.yaml file at the root of fsys, validates that ids are
+// present, unique and complete, and returns the registry.
+func LoadFS(fsys fs.FS) (*Registry, error) {
+	if fsys == nil {
+		return nil, fmt.Errorf("prompt template filesystem is required")
+	}
+	entries, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		return nil, fmt.Errorf("read prompt template filesystem: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	return loadEntries(names, func(name string) ([]byte, error) {
+		return fs.ReadFile(fsys, name)
+	})
+}
+
+func loadEntries(names []string, read func(string) ([]byte, error)) (*Registry, error) {
+	sort.Strings(names)
+	registry := &Registry{templates: map[string]string{}}
+	for _, name := range names {
+		raw, err := read(name)
 		if err != nil {
-			return nil, fmt.Errorf("read prompt template %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("read prompt template %s: %w", name, err)
 		}
 		var parsed template
 		if err := yaml.Unmarshal(raw, &parsed); err != nil {
-			return nil, fmt.Errorf("parse prompt template %s: %w", entry.Name(), err)
+			return nil, fmt.Errorf("parse prompt template %s: %w", name, err)
 		}
 		id := strings.TrimSpace(parsed.ID)
 		if id == "" {
-			return nil, fmt.Errorf("prompt template %s is missing an id", entry.Name())
+			return nil, fmt.Errorf("prompt template %s is missing an id", name)
 		}
 		if strings.TrimSpace(parsed.Template) == "" {
-			return nil, fmt.Errorf("prompt template %s has an empty template", entry.Name())
+			return nil, fmt.Errorf("prompt template %s has an empty template", name)
 		}
 		if _, exists := registry.templates[id]; exists {
 			return nil, fmt.Errorf("duplicate prompt template id %q", id)

@@ -1,15 +1,20 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/identity"
+	"github.com/hzc19970630/rag-platform/internal/ops"
+	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 )
@@ -24,6 +29,18 @@ const (
 func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		requestID := strings.TrimSpace(c.GetHeader("X-Request-ID"))
+		// X-MCP-Tool and X-MCP-Client are strictly telemetry metadata and never
+		// participate in authentication, scope resolution, or rate-limit bypasses.
+		mcpTool := sanitizeHeaderValue(c.GetHeader("X-MCP-Tool"), 64)
+		mcpClient := sanitizeHeaderValue(c.GetHeader("X-MCP-Client"), 128)
+		started := time.Now()
+		var resolvedPrincipal authz.Principal
+		if mcpTool != "" {
+			defer func() {
+				recordMCPTelemetry(c, deps, mcpTool, mcpClient, resolvedPrincipal, requestID, time.Since(started))
+			}()
+		}
+
 		raw := bearerToken(c)
 		if raw == "" {
 			if cookie, err := c.Cookie(cfg.Auth.CookieName); err == nil {
@@ -37,9 +54,16 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 				return
 			}
 			principal = withRequestMetadata(c, principal, requestID)
+			resolvedPrincipal = principal
 			if deps.Limiter != nil && !deps.Limiter.Allow(principal.TenantID) {
-				writeError(c, apperror.ErrRateLimited)
+				writeRateLimited(c, deps.Limiter.RetryAfter())
 				return
+			}
+			if deps.Limiter != nil && principal.CredentialType == "api_key" && principal.APIKeyRateLimitPerMinute > 0 {
+				if allowed, retryAfter := deps.Limiter.AllowWithLimit("apikey:"+principal.CredentialID, principal.APIKeyRateLimitPerMinute); !allowed {
+					writeRateLimited(c, retryAfter)
+					return
+				}
 			}
 			c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
 			runWithTenantTx(c, deps.DB, principal.TenantID)
@@ -64,13 +88,114 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 		}
 		principal.CredentialType = "dev"
 		principal = withRequestMetadata(c, principal, requestID)
+		resolvedPrincipal = principal
 		if deps.Limiter != nil && !deps.Limiter.Allow(principal.TenantID) {
-			writeError(c, apperror.ErrRateLimited)
+			writeRateLimited(c, deps.Limiter.RetryAfter())
 			return
 		}
 		c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID, DevIdentity: true})
 		runWithTenantTx(c, deps.DB, principal.TenantID)
 	}
+}
+
+var knownMCPToolLabels = map[string]bool{
+	"list_knowledge_bases":    true,
+	"list_documents":          true,
+	"get_document":            true,
+	"get_document_content":    true,
+	"search":                  true,
+	"ask":                     true,
+	"get_document_status":     true,
+	"get_citation":            true,
+	"list_tables":             true,
+	"table_schema":            true,
+	"table_query":             true,
+	"resources:list":          true,
+	"resource:knowledge_base": true,
+	"resource:document":       true,
+	"resource:content":        true,
+	"prompt:grounded_answer":  true,
+	"prompt:evidence_review":  true,
+}
+
+func mcpMetricToolLabel(tool string) string {
+	if knownMCPToolLabels[tool] {
+		return tool
+	}
+	return "other"
+}
+
+func mcpOutcome(status int) string {
+	switch {
+	case status >= 200 && status < 300:
+		return "ok"
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return "denied"
+	case status == http.StatusTooManyRequests:
+		return "rate_limited"
+	case status == http.StatusGatewayTimeout || status == http.StatusRequestTimeout:
+		return "timeout"
+	default:
+		return "error"
+	}
+}
+
+func recordMCPTelemetry(c *gin.Context, deps MiddlewareDeps, tool, client string, principal authz.Principal, requestID string, elapsed time.Duration) {
+	status := c.Writer.Status()
+	outcome := mcpOutcome(status)
+	errorCode := c.GetString(errorCodeCtxKey)
+	if deps.Metrics != nil {
+		metricTool := mcpMetricToolLabel(tool)
+		deps.Metrics.Inc("mcp_tool_calls_total", observability.Labels(
+			"tool", metricTool,
+			"status", strconv.Itoa(status),
+			"outcome", outcome,
+		))
+		deps.Metrics.Observe("mcp_tool_duration_ms", elapsed, observability.Labels("tool", metricTool))
+	}
+	// Only record durable per-key invocations after API-key authentication succeeds
+	// so unauthenticated/revoked keys stop counting and cannot forge tenant metrics.
+	if deps.Ops == nil || principal.CredentialType != "api_key" || principal.CredentialID == "" {
+		return
+	}
+	path := c.FullPath()
+	if path == "" {
+		path = c.Request.URL.Path
+	}
+	recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), principal.TenantID), 2*time.Second)
+	defer cancel()
+	_ = deps.Ops.RecordMCPInvocation(recordCtx, ops.MCPToolInvocationInput{
+		TenantID:   principal.TenantID,
+		APIKeyID:   principal.CredentialID,
+		ActorID:    principal.SubjectID,
+		ToolName:   tool,
+		ClientName: client,
+		Method:     c.Request.Method,
+		Path:       path,
+		StatusCode: status,
+		Outcome:    outcome,
+		ErrorCode:  errorCode,
+		DurationMS: elapsed.Milliseconds(),
+		RequestID:  requestID,
+		CreatedAt:  time.Now(),
+	})
+}
+
+func sanitizeHeaderValue(value string, maxRunes int) string {
+	trimmed := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(value))
+	if maxRunes <= 0 {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return trimmed
 }
 
 // runWithTenantTx binds the authenticated tenant ID onto the request context.

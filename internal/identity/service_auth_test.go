@@ -270,15 +270,27 @@ func TestAPIKeyLifecycleAndValidation(t *testing.T) {
 	if _, _, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{Name: "scope", KnowledgeBaseIDs: []string{"ghost-kb"}}); err == nil {
 		t.Fatal("unknown knowledge base scope must be rejected")
 	}
+	badNegative := -5
+	if _, _, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{Name: "bad-limit", RateLimitPerMinute: &badNegative}); err == nil {
+		t.Fatal("negative rateLimitPerMinute must be rejected")
+	}
+	badTooHigh := 20000
+	if _, _, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{Name: "bad-limit-high", RateLimitPerMinute: &badTooHigh}); err == nil {
+		t.Fatal("excessive rateLimitPerMinute must be rejected")
+	}
 
+	limit60 := 60
 	view, token, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{
-		Name: "ci", Capabilities: []string{"chat"}, KnowledgeBaseIDs: []string{"kb-a"},
+		Name: "ci", Capabilities: []string{"chat"}, KnowledgeBaseIDs: []string{"kb-a"}, RateLimitPerMinute: &limit60,
 	})
 	if err != nil {
 		t.Fatalf("CreateAPIKey: %v", err)
 	}
 	if !strings.HasPrefix(token, "rk_") || view.ID == "" || view.Name != "ci" {
 		t.Fatalf("api key = %+v token = %q", view, token)
+	}
+	if view.RateLimitPerMinute == nil || *view.RateLimitPerMinute != 60 {
+		t.Fatalf("view.RateLimitPerMinute = %v, want 60", view.RateLimitPerMinute)
 	}
 
 	principal, err := service.AuthenticateAPIKey(ctx, token)
@@ -290,6 +302,9 @@ func TestAPIKeyLifecycleAndValidation(t *testing.T) {
 	}
 	if len(principal.APIKeyKnowledgeBaseIDs) != 1 || principal.APIKeyKnowledgeBaseIDs[0] != "kb-a" {
 		t.Fatalf("api key scope = %+v", principal.APIKeyKnowledgeBaseIDs)
+	}
+	if principal.APIKeyRateLimitPerMinute != 60 {
+		t.Fatalf("APIKeyRateLimitPerMinute = %d, want 60", principal.APIKeyRateLimitPerMinute)
 	}
 
 	keys, err := service.ListAPIKeys(ctx, owner)

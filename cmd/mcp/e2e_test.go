@@ -196,4 +196,60 @@ func TestQuickstartE2E(t *testing.T) {
 	if !result.IsError {
 		t.Fatalf("out-of-scope list_documents must be a tool error")
 	}
+
+	// B22-B: single-KB search omits knowledgeBaseId and forwards topK/contextTokenLimit.
+	topK := 3
+	ctxTokens := 1200
+	result, output = callToolE2E(t, session, "search", map[string]any{
+		"query":             "hybrid recall",
+		"topK":              topK,
+		"contextTokenLimit": ctxTokens,
+	})
+	if result.IsError {
+		t.Fatalf("single-KB search omitting knowledgeBaseId failed")
+	}
+	evidence, _ = output["evidence"].(map[string]any)
+	items, _ = evidence["items"].([]any)
+	if len(items) == 0 || len(items) > topK {
+		t.Fatalf("search topK=%d returned %d items", topK, len(items))
+	}
+
+	// B22-B: MCP Resources (list + read + out-of-scope denial).
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	listedResources, err := session.ListResources(ctx, nil)
+	if err != nil || len(listedResources.Resources) == 0 {
+		t.Fatalf("ListResources failed: res=%+v err=%v", listedResources, err)
+	}
+	for _, uri := range []string{
+		fmt.Sprintf("rag://knowledge-bases/%s", knowledgeBaseID),
+		fmt.Sprintf("rag://knowledge-bases/%s/documents/%s", knowledgeBaseID, documentID),
+		fmt.Sprintf("rag://documents/%s/content", documentID),
+	} {
+		readRes, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		if err != nil || len(readRes.Contents) == 0 || readRes.Contents[0].Text == "" {
+			t.Fatalf("ReadResource(%q) failed: res=%+v err=%v", uri, readRes, err)
+		}
+	}
+	if _, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: fmt.Sprintf("rag://knowledge-bases/%s", forbiddenKB)}); err == nil {
+		t.Fatalf("out-of-scope ReadResource(%q) must fail", forbiddenKB)
+	}
+
+	// B22-B: MCP Prompts (list + get).
+	listedPrompts, err := session.ListPrompts(ctx, nil)
+	if err != nil || len(listedPrompts.Prompts) < 2 {
+		t.Fatalf("ListPrompts failed: res=%+v err=%v", listedPrompts, err)
+	}
+	if gotPrompt, err := session.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "grounded_answer",
+		Arguments: map[string]string{"question": "What is hybrid recall?"},
+	}); err != nil || len(gotPrompt.Messages) != 1 {
+		t.Fatalf("GetPrompt(grounded_answer) failed: res=%+v err=%v", gotPrompt, err)
+	}
+	if gotPrompt, err := session.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      "evidence_review",
+		Arguments: map[string]string{"question": "What is hybrid recall?", "answer": "Combines keyword and vector search.", "citations": chunkID},
+	}); err != nil || len(gotPrompt.Messages) != 1 {
+		t.Fatalf("GetPrompt(evidence_review) failed: res=%+v err=%v", gotPrompt, err)
+	}
 }

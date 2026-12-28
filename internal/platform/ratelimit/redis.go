@@ -73,30 +73,52 @@ func NewRedisFromAddr(ctx context.Context, addr, password string, limit int, log
 	return limiter, nil
 }
 
-// Allow increments the shared fixed-window bucket in Redis for key. A
-// non-positive limit disables limiting. On Redis errors, it falls back to the
-// process-local MemoryLimiter and logs a warning.
+// Allow increments the shared fixed-window bucket in Redis for key using the
+// limiter's default budget. A non-positive limit disables limiting.
 func (r *RedisLimiter) Allow(key string) bool {
-	if r == nil || r.limit <= 0 {
+	if r == nil {
 		return true
 	}
-	if r.client == nil {
-		return r.fallback.Allow(key)
+	allowed, _ := r.AllowWithLimit(key, r.limit)
+	return allowed
+}
+
+// AllowWithLimit enforces an explicit fixed-window limit for key in Redis,
+// falling back to local memory if Redis is unreachable.
+func (r *RedisLimiter) AllowWithLimit(key string, limit int) (bool, time.Duration) {
+	if r == nil || limit <= 0 {
+		return true, 0
 	}
-	windowSeconds := int64(r.window / time.Second)
+	if r.client == nil {
+		return r.fallback.AllowWithLimit(key, limit)
+	}
+	window := r.window
+	if window <= 0 {
+		window = time.Minute
+	}
+	windowSeconds := int64(window / time.Second)
 	if windowSeconds <= 0 {
 		windowSeconds = 1
 	}
-	bucket := r.now().Unix() / windowSeconds
+	now := r.now()
+	unixNow := now.Unix()
+	bucket := unixNow / windowSeconds
 	redisKey := fmt.Sprintf("%s:%s:%d", r.prefix, key, bucket)
 	ctx, cancel := context.WithTimeout(context.Background(), r.timeout)
 	defer cancel()
-	count, err := fixedWindowScript.Run(ctx, r.client, []string{redisKey}, r.window.Milliseconds()).Int()
+	count, err := fixedWindowScript.Run(ctx, r.client, []string{redisKey}, window.Milliseconds()).Int()
 	if err != nil {
 		r.logger.Warn("redis rate limiter unavailable, falling back to local memory", "key", key, "error", err)
-		return r.fallback.Allow(key)
+		return r.fallback.AllowWithLimit(key, limit)
 	}
-	return count <= r.limit
+	if count <= limit {
+		return true, 0
+	}
+	remainingSeconds := windowSeconds - (unixNow % windowSeconds)
+	if remainingSeconds < 1 {
+		remainingSeconds = 1
+	}
+	return false, time.Duration(remainingSeconds) * time.Second
 }
 
 // RetryAfter reports how long the caller should wait before the window resets.

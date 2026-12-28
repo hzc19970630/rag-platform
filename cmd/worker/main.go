@@ -326,6 +326,13 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 		if auditPurged > 0 {
 			logger.Info("audit_purge_complete", "rows", auditPurged, "retention_days", cfg.Limits.AuditRetentionDays)
 		}
+		mcpPurged, err := purgeInBatches(ctx, cutoff, retentionPurgeBatchSize, application.Ops.PurgeMCPInvocations)
+		if err != nil {
+			logger.Error("mcp_invocation_purge_failed", "error", err)
+		}
+		if mcpPurged > 0 {
+			logger.Info("mcp_invocation_purge_complete", "rows", mcpPurged, "retention_days", cfg.Limits.AuditRetentionDays)
+		}
 	}
 	if cfg.Limits.StreamEventRetentionDays > 0 && time.Since(m.lastStreamEventPurge) >= retentionPurgeInterval {
 		m.lastStreamEventPurge = time.Now()

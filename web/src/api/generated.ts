@@ -1553,6 +1553,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ops/mcp/connections": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/ops/mcp/connections */
+        get: operations["get_ops_mcp_connections"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ops/mcp/invocations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/ops/mcp/invocations */
+        get: operations["get_ops_mcp_invocations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ops/metrics": {
         parameters: {
             query?: never;
@@ -2175,6 +2209,7 @@ export interface components {
             /** Format: date-time */
             lastUsedAt?: string;
             name?: string;
+            rateLimitPerMinute?: number;
             /** Format: date-time */
             revokedAt?: string;
         };
@@ -2184,6 +2219,7 @@ export interface components {
             expiresAt?: string;
             knowledgeBaseIds?: string[];
             name: string;
+            rateLimitPerMinute?: number;
         };
         APIKeyCreateResponse: {
             apiKey: components["schemas"]["APIKey"];
@@ -3112,6 +3148,107 @@ export interface components {
             password: string;
             username: string;
         };
+        MCPConnectionSummary: {
+            apiKeyId?: string;
+            apiKeyName?: string;
+            avgLatencyMs?: number;
+            capabilities?: string[];
+            /** Format: date-time */
+            createdAt?: string;
+            /** Format: int64 */
+            denied403Count?: number;
+            /** Format: int64 */
+            errorCount?: number;
+            /** Format: date-time */
+            expiresAt?: string;
+            keyPrefix?: string;
+            knowledgeBaseIds?: string[];
+            /** Format: date-time */
+            lastCallAt?: string;
+            lastClient?: string;
+            /** Format: date-time */
+            lastErrorAt?: string;
+            lastErrorCode?: string;
+            /** Format: date-time */
+            lastUsedAt?: string;
+            p95LatencyMs?: number;
+            rateLimitPerMinute?: number;
+            /** Format: int64 */
+            rateLimited429Count?: number;
+            /** Format: date-time */
+            revokedAt?: string;
+            status?: string;
+            /** Format: int64 */
+            successCount?: number;
+            successRate?: number;
+            /** Format: int64 */
+            timeoutCount?: number;
+            tools?: components["schemas"]["MCPToolSummary"][];
+            /** Format: int64 */
+            totalCalls?: number;
+        };
+        MCPConnectionTotals: {
+            activeConnections?: number;
+            avgLatencyMs?: number;
+            /** Format: int64 */
+            denied403Count?: number;
+            /** Format: int64 */
+            errorCount?: number;
+            expiredConnections?: number;
+            p95LatencyMs?: number;
+            /** Format: int64 */
+            rateLimited429Count?: number;
+            revokedConnections?: number;
+            /** Format: int64 */
+            successCount?: number;
+            successRate?: number;
+            /** Format: int64 */
+            timeoutCount?: number;
+            /** Format: int64 */
+            totalCalls?: number;
+            totalConnections?: number;
+        };
+        MCPConnectionsResponse: {
+            connections: components["schemas"]["MCPConnectionSummary"][];
+            totals: components["schemas"]["MCPConnectionTotals"];
+            windowDays?: number;
+        };
+        MCPInvocation: {
+            actorId?: string;
+            apiKeyId?: string;
+            clientName?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            /** Format: int64 */
+            durationMs?: number;
+            errorCode?: string;
+            /** Format: int64 */
+            id?: number;
+            method?: string;
+            outcome?: string;
+            path?: string;
+            requestId?: string;
+            statusCode?: number;
+            toolName?: string;
+        };
+        MCPInvocationPage: {
+            items: components["schemas"]["MCPInvocation"][];
+            limit?: number;
+            offset?: number;
+            /** Format: int64 */
+            total?: number;
+        };
+        MCPToolSummary: {
+            avgLatencyMs?: number;
+            /** Format: int64 */
+            errorCount?: number;
+            p95LatencyMs?: number;
+            /** Format: int64 */
+            successCount?: number;
+            toolName?: string;
+            /** Format: int64 */
+            totalCalls?: number;
+        };
         MeResponse: {
             developmentIdentity?: boolean;
             principal?: components["schemas"]["PrincipalView"];
@@ -3625,10 +3762,12 @@ export interface components {
             };
         };
         SearchRequest: {
+            contextTokenLimit?: number;
             knowledgeBaseId?: string;
             query?: string;
             sessionOverride?: string;
             tagIds?: string[];
+            topK?: number;
         };
         SheetCoverage: {
             /** Format: int64 */
@@ -7034,6 +7173,54 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_ops_mcp_connections: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPConnectionsResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_ops_mcp_invocations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPInvocationPage"];
+                };
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];

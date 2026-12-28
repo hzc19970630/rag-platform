@@ -11,8 +11,8 @@ import (
 )
 
 func TestTenantTableCatalog(t *testing.T) {
-	if len(TenantTables) != 53 {
-		t.Fatalf("expected 53 tenant tables, got %d; update the RLS migration and this test together", len(TenantTables))
+	if len(TenantTables) != 54 {
+		t.Fatalf("expected 54 tenant tables, got %d; update the RLS migration and this test together", len(TenantTables))
 	}
 	if len(tenantChildTables) != 4 {
 		t.Fatalf("expected 4 child tables, got %d", len(tenantChildTables))
@@ -204,6 +204,11 @@ func TestTenancyAllowlistIsExplicit(t *testing.T) {
 			File:   "internal/authz/audit_store.go",
 			Tables: []string{"audit_logs"},
 			Reason: "retention sweep: deletes one bounded batch of expired audit rows across all tenants",
+		},
+		{
+			File:   "internal/ops/postgres.go",
+			Tables: []string{"mcp_tool_invocations"},
+			Reason: "retention sweep: deletes one bounded batch of expired MCP telemetry rows across all tenants",
 		},
 		{
 			File:   "internal/conversation/event_store.go",

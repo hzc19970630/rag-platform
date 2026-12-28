@@ -13,15 +13,21 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+type mcpToolCtxKey struct{}
+type mcpClientCtxKey struct{}
 
 // apiClient is a thin HTTP client for the platform API. Every call carries the
 // caller's API key; the server resolves tenant and knowledge-base scope, so the
 // MCP server never bypasses authorization.
 type apiClient struct {
-	baseURL string
-	apiKey  string
-	http    *http.Client
+	baseURL     string
+	apiKey      string
+	defaultKBID string
+	http        *http.Client
 }
 
 type apiError struct {
@@ -38,11 +44,108 @@ func (e *apiError) Error() string {
 }
 
 func newAPIClient(baseURL, apiKey string, timeout time.Duration) *apiClient {
+	return newAPIClientWithDefault(baseURL, apiKey, "", timeout)
+}
+
+func newAPIClientWithDefault(baseURL, apiKey, defaultKBID string, timeout time.Duration) *apiClient {
 	return &apiClient{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		apiKey:  apiKey,
-		http:    &http.Client{Timeout: timeout},
+		baseURL:     strings.TrimRight(baseURL, "/"),
+		apiKey:      apiKey,
+		defaultKBID: strings.TrimSpace(defaultKBID),
+		http:        &http.Client{Timeout: timeout},
 	}
+}
+
+func withMCPTelemetry(ctx context.Context, tool string, clientInfo *mcp.Implementation) context.Context {
+	ctx = withMCPTool(ctx, tool)
+	if client := formatClientInfo(clientInfo); client != "" {
+		ctx = context.WithValue(ctx, mcpClientCtxKey{}, client)
+	}
+	return ctx
+}
+
+func withMCPTool(ctx context.Context, tool string) context.Context {
+	return context.WithValue(ctx, mcpToolCtxKey{}, strings.TrimSpace(tool))
+}
+
+func mcpToolFromContext(ctx context.Context) string {
+	value, _ := ctx.Value(mcpToolCtxKey{}).(string)
+	return value
+}
+
+func mcpClientFromContext(ctx context.Context) string {
+	value, _ := ctx.Value(mcpClientCtxKey{}).(string)
+	return value
+}
+
+func formatClientInfo(impl *mcp.Implementation) string {
+	if impl == nil {
+		return ""
+	}
+	name := strings.TrimSpace(impl.Name)
+	version := strings.TrimSpace(impl.Version)
+	if name == "" {
+		return ""
+	}
+	if version != "" {
+		return name + "/" + version
+	}
+	return name
+}
+
+func (c *apiClient) resolveKnowledgeBaseID(ctx context.Context, explicit string) (string, error) {
+	if id := strings.TrimSpace(explicit); id != "" {
+		clean, ok := cleanPathSegment(id)
+		if !ok {
+			return "", fmt.Errorf("invalid knowledgeBaseId %q", explicit)
+		}
+		return clean, nil
+	}
+	if c.defaultKBID != "" {
+		clean, ok := cleanPathSegment(c.defaultKBID)
+		if !ok {
+			return "", fmt.Errorf("invalid RAG_DEFAULT_KNOWLEDGE_BASE_ID %q", c.defaultKBID)
+		}
+		return clean, nil
+	}
+	var payload struct {
+		Items []struct {
+			ID string `json:"id"`
+		} `json:"items"`
+	}
+	// Do not attach the calling tool's telemetry header onto this lookup so one
+	// tool invocation maps cleanly to one primary metric/audit record.
+	if err := c.doJSON(withMCPTool(ctx, ""), http.MethodGet, "/knowledge-bases", nil, &payload); err != nil {
+		return "", err
+	}
+	switch len(payload.Items) {
+	case 0:
+		return "", fmt.Errorf("no accessible knowledge bases found for this API key")
+	case 1:
+		clean, ok := cleanPathSegment(payload.Items[0].ID)
+		if !ok {
+			return "", fmt.Errorf("api returned invalid knowledge base id %q", payload.Items[0].ID)
+		}
+		return clean, nil
+	default:
+		return "", fmt.Errorf("knowledgeBaseId is required when API key accesses multiple knowledge bases (%d available); pass knowledgeBaseId or configure RAG_DEFAULT_KNOWLEDGE_BASE_ID", len(payload.Items))
+	}
+}
+
+func cleanPathSegment(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "", false
+	}
+	if strings.ContainsAny(trimmed, `/\?#`) {
+		return "", false
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", false
+		}
+	}
+	return trimmed, true
 }
 
 func (c *apiClient) request(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
@@ -63,6 +166,12 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any, 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if tool := mcpToolFromContext(ctx); tool != "" {
+		req.Header.Set("X-MCP-Tool", tool)
+	}
+	if client := mcpClientFromContext(ctx); client != "" {
+		req.Header.Set("X-MCP-Client", client)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -76,7 +185,17 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any, 
 		Message string `json:"message"`
 	}
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&payload)
-	return nil, &apiError{Status: resp.StatusCode, Code: payload.Error, Message: payload.Message}
+	msg := payload.Message
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After")); retryAfter != "" {
+			if msg != "" {
+				msg = fmt.Sprintf("%s (retryAfter=%ss)", msg, retryAfter)
+			} else {
+				msg = fmt.Sprintf("retryAfter=%ss", retryAfter)
+			}
+		}
+	}
+	return nil, &apiError{Status: resp.StatusCode, Code: payload.Error, Message: msg}
 }
 
 func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any) error {
@@ -165,11 +284,22 @@ type askResult struct {
 func (c *apiClient) ask(ctx context.Context, in askInput) (askResult, error) {
 	result := askResult{Citations: []any{}}
 	sessionID := strings.TrimSpace(in.SessionID)
+	if sessionID != "" {
+		clean, ok := cleanPathSegment(sessionID)
+		if !ok {
+			return result, fmt.Errorf("invalid sessionId %q", in.SessionID)
+		}
+		sessionID = clean
+	}
 	if sessionID == "" {
+		kbID, err := c.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
+		if err != nil {
+			return result, err
+		}
 		var conversation struct {
 			ID string `json:"id"`
 		}
-		request := map[string]any{"knowledge_base_id": in.KnowledgeBaseID}
+		request := map[string]any{"knowledge_base_id": kbID}
 		if strings.TrimSpace(in.Title) != "" {
 			request["title"] = in.Title
 		}
@@ -230,6 +360,7 @@ func (c *apiClient) ask(ctx context.Context, in askInput) (askResult, error) {
 	if err := c.streamEvents(ctx, http.MethodPost, path, map[string]any{"query": in.Question, "requestId": requestID}, handle); err != nil {
 		return result, err
 	}
+	pollCtx := withMCPTool(ctx, "")
 	for attempt := 0; attempt < 3 && !complete; attempt++ {
 		if !tailTimeout && lastSequence == 0 {
 			break
@@ -241,7 +372,7 @@ func (c *apiClient) ask(ctx context.Context, in askInput) (askResult, error) {
 		case <-time.After(time.Duration(attempt+1) * 250 * time.Millisecond):
 		}
 		eventsPath := fmt.Sprintf("/requests/%s/events?stream=1&after=%d", url.PathEscape(requestID), lastSequence)
-		if err := c.streamEvents(ctx, http.MethodGet, eventsPath, nil, handle); err != nil {
+		if err := c.streamEvents(pollCtx, http.MethodGet, eventsPath, nil, handle); err != nil {
 			return result, err
 		}
 	}

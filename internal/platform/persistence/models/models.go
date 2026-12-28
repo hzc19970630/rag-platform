@@ -54,22 +54,43 @@ func (AuthSession) TableName() string { return "auth_sessions" }
 // the prefix is a non-secret lookup handle so authentication does not scan every
 // row.
 type APIKey struct {
-	ID               string     `gorm:"primaryKey;size:64" json:"id"`
-	TenantID         string     `gorm:"size:64;not null;index" json:"tenantId"`
-	CreatedBy        string     `gorm:"size:64;not null" json:"createdBy"`
-	Name             string     `gorm:"size:255;not null" json:"name"`
-	KeyPrefix        string     `gorm:"size:32;not null;uniqueIndex" json:"keyPrefix"`
-	KeyHash          string     `gorm:"size:128;not null;uniqueIndex" json:"-"`
-	Capabilities     string     `gorm:"type:jsonb;not null;default:'[]'" json:"capabilities"`
-	KnowledgeBaseIDs string     `gorm:"type:jsonb;not null;default:'[]'" json:"knowledgeBaseIds"`
-	ExpiresAt        *time.Time `json:"expiresAt,omitempty"`
-	RevokedAt        *time.Time `json:"revokedAt,omitempty"`
-	LastUsedAt       *time.Time `json:"lastUsedAt,omitempty"`
-	CreatedAt        time.Time  `gorm:"not null" json:"createdAt"`
-	UpdatedAt        time.Time  `gorm:"not null" json:"updatedAt"`
+	ID                 string     `gorm:"primaryKey;size:64" json:"id"`
+	TenantID           string     `gorm:"size:64;not null;index" json:"tenantId"`
+	CreatedBy          string     `gorm:"size:64;not null" json:"createdBy"`
+	Name               string     `gorm:"size:255;not null" json:"name"`
+	KeyPrefix          string     `gorm:"size:32;not null;uniqueIndex" json:"keyPrefix"`
+	KeyHash            string     `gorm:"size:128;not null;uniqueIndex" json:"-"`
+	Capabilities       string     `gorm:"type:jsonb;not null;default:'[]'" json:"capabilities"`
+	KnowledgeBaseIDs   string     `gorm:"type:jsonb;not null;default:'[]'" json:"knowledgeBaseIds"`
+	RateLimitPerMinute *int       `gorm:"column:rate_limit_per_minute" json:"rateLimitPerMinute,omitempty"`
+	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
+	RevokedAt          *time.Time `json:"revokedAt,omitempty"`
+	LastUsedAt         *time.Time `json:"lastUsedAt,omitempty"`
+	CreatedAt          time.Time  `gorm:"not null" json:"createdAt"`
+	UpdatedAt          time.Time  `gorm:"not null" json:"updatedAt"`
 }
 
 func (APIKey) TableName() string { return "api_keys" }
+
+// MCPToolInvocation records one authenticated API-key request carrying X-MCP-Tool.
+type MCPToolInvocation struct {
+	ID         uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	TenantID   string    `gorm:"size:64;not null;index" json:"tenantId"`
+	APIKeyID   string    `gorm:"column:api_key_id;size:64;not null;index" json:"apiKeyId"`
+	ActorID    string    `gorm:"column:actor_id;size:64;not null" json:"actorId"`
+	ToolName   string    `gorm:"column:tool_name;size:64;not null" json:"toolName"`
+	ClientName string    `gorm:"column:client_name;size:128;not null;default:''" json:"clientName"`
+	Method     string    `gorm:"size:16;not null" json:"method"`
+	Path       string    `gorm:"size:255;not null" json:"path"`
+	StatusCode int       `gorm:"column:status_code;not null" json:"statusCode"`
+	Outcome    string    `gorm:"size:32;not null" json:"outcome"`
+	ErrorCode  string    `gorm:"column:error_code;size:64;not null;default:''" json:"errorCode"`
+	DurationMS int64     `gorm:"column:duration_ms;not null;default:0" json:"durationMs"`
+	RequestID  string    `gorm:"column:request_id;size:128;not null;default:''" json:"requestId"`
+	CreatedAt  time.Time `gorm:"not null" json:"createdAt"`
+}
+
+func (MCPToolInvocation) TableName() string { return "mcp_tool_invocations" }
 
 type AuthorizationRevision struct {
 	TenantID  string    `gorm:"primaryKey;size:64" json:"tenantId"`

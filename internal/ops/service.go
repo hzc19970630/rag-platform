@@ -37,3 +37,29 @@ func (s *Service) Snapshot(ctx context.Context, tenantID string, since time.Time
 func (s *Service) PlatformSnapshot(ctx context.Context, now time.Time, outboxMaxAttempts int) (PlatformSnapshot, error) {
 	return s.store.PlatformSnapshot(ctx, now, outboxMaxAttempts)
 }
+
+func (s *Service) RecordMCPInvocation(ctx context.Context, input MCPToolInvocationInput) error {
+	return s.store.RecordMCPInvocation(ctx, input)
+}
+
+func (s *Service) MCPConnections(ctx context.Context, tenantID string, now time.Time, windowDays int) (MCPConnectionsReport, error) {
+	if windowDays <= 0 {
+		windowDays = 30
+	}
+	if windowDays > 365 {
+		windowDays = 365
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	since := now.Add(-time.Duration(windowDays) * 24 * time.Hour)
+	return s.store.MCPConnections(ctx, tenantID, now, since, windowDays)
+}
+
+func (s *Service) ListMCPInvocations(ctx context.Context, tenantID string, query MCPInvocationsQuery) (MCPInvocationsPage, error) {
+	return s.store.ListMCPInvocations(ctx, tenantID, query)
+}
+
+func (s *Service) PurgeMCPInvocations(ctx context.Context, before time.Time, limit int) (int64, error) {
+	return s.store.PurgeMCPInvocations(ctx, before, limit)
+}

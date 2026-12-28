@@ -1,0 +1,21 @@
+{
+  "name": "@rag-platform/mcp",
+  "version": "0.5.0",
+  "description": "npx launcher for the rag-mcp stdio Model Context Protocol binary",
+  "type": "module",
+  "bin": {
+    "rag-mcp": "bin/rag-mcp.mjs",
+    "rag-platform-mcp": "bin/rag-mcp.mjs"
+  },
+  "files": [
+    "bin/rag-mcp.mjs",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/launcher.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "Apache-2.0"
+}

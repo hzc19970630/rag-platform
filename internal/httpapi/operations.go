@@ -14,6 +14,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
+	"github.com/hzc19970630/rag-platform/internal/ops"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/quality"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
@@ -27,9 +28,9 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		registry = observability.New()
 	}
 
-	ops := protected.Group("/ops")
-	ops.Use(requireOperator(mw))
-	ops.POST("/quality/eval-runs", func(c *gin.Context) {
+	opsGroup := protected.Group("/ops")
+	opsGroup.Use(requireOperator(mw))
+	opsGroup.POST("/quality/eval-runs", func(c *gin.Context) {
 		var input httpapi.RetrievalEvalRunRequest
 		if err := c.ShouldBindJSON(&input); err != nil {
 			writeError(c, err)
@@ -46,7 +47,7 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.JSON(http.StatusCreated, views.RetrievalEvalRun(run))
 	})
-	ops.GET("/quality", func(c *gin.Context) {
+	opsGroup.GET("/quality", func(c *gin.Context) {
 		days := intQuery(c, "days")
 		if days <= 0 {
 			days = 30
@@ -62,7 +63,30 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.JSON(http.StatusOK, views.RetrievalQualitySummary(summary))
 	})
-	ops.GET("/tasks/:key", func(c *gin.Context) {
+	opsGroup.GET("/mcp/connections", func(c *gin.Context) {
+		days := intQuery(c, "days")
+		report, err := deps.Ops.MCPConnections(c.Request.Context(), accessContext(c).Principal.TenantID, time.Now(), days)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.MCPConnectionsResponse(report))
+	})
+	opsGroup.GET("/mcp/invocations", func(c *gin.Context) {
+		page, err := deps.Ops.ListMCPInvocations(c.Request.Context(), accessContext(c).Principal.TenantID, ops.MCPInvocationsQuery{
+			APIKeyID: c.Query("apiKeyId"),
+			ToolName: c.Query("tool"),
+			Outcome:  c.Query("outcome"),
+			Limit:    intQuery(c, "limit"),
+			Offset:   intQuery(c, "offset"),
+		})
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.MCPInvocationPage(page))
+	})
+	opsGroup.GET("/tasks/:key", func(c *gin.Context) {
 		inspection, err := deps.Tasks.Inspect(c.Request.Context(), accessContext(c).Principal, c.Param("key"))
 		if err != nil {
 			writeError(c, err)
@@ -70,7 +94,7 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.JSON(http.StatusOK, views.TaskInspection(inspection))
 	})
-	ops.GET("/dead-letters", func(c *gin.Context) {
+	opsGroup.GET("/dead-letters", func(c *gin.Context) {
 		rows, err := deps.Tasks.ListDeadLetters(c.Request.Context(), accessContext(c).Principal, c.Query("status"), intQuery(c, "limit"))
 		if err != nil {
 			writeError(c, err)
@@ -78,7 +102,7 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.JSON(http.StatusOK, httpapi.DeadLetterList{Items: views.TaskDeadLetters(rows)})
 	})
-	ops.POST("/dead-letters/:id/retry", func(c *gin.Context) {
+	opsGroup.POST("/dead-letters/:id/retry", func(c *gin.Context) {
 		id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 		if err != nil {
 			writeError(c, apperror.ErrNotFound)
@@ -90,7 +114,7 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.Status(http.StatusNoContent)
 	})
-	ops.POST("/dead-letters/:id/discard", func(c *gin.Context) {
+	opsGroup.POST("/dead-letters/:id/discard", func(c *gin.Context) {
 		id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 		if err != nil {
 			writeError(c, apperror.ErrNotFound)
@@ -102,14 +126,14 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.Status(http.StatusNoContent)
 	})
-	ops.POST("/pipelines/:id/cancel", func(c *gin.Context) {
+	opsGroup.POST("/pipelines/:id/cancel", func(c *gin.Context) {
 		if err := deps.Tasks.CancelPipeline(c.Request.Context(), accessContext(c).Principal, c.Param("id")); err != nil {
 			writeError(c, err)
 			return
 		}
 		c.Status(http.StatusNoContent)
 	})
-	ops.POST("/reconcile", func(c *gin.Context) {
+	opsGroup.POST("/reconcile", func(c *gin.Context) {
 		staleAfter := 5 * time.Minute
 		if seconds := intQuery(c, "staleAfterSeconds"); seconds > 0 {
 			staleAfter = time.Duration(seconds) * time.Second
@@ -121,7 +145,7 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.JSON(http.StatusOK, views.ReconcileReport(report))
 	})
-	ops.GET("/metrics", func(c *gin.Context) {
+	opsGroup.GET("/metrics", func(c *gin.Context) {
 		snapshot := registry.Snapshot()
 		if depth, err := deps.Queue.QueueDepth(c.Request.Context()); err != nil {
 			snapshot["queueError"] = err.Error()
@@ -141,7 +165,7 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		}
 		c.JSON(http.StatusOK, snapshot)
 	})
-	ops.GET("/metrics/prometheus", func(c *gin.Context) {
+	opsGroup.GET("/metrics/prometheus", func(c *gin.Context) {
 		c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		if err := registry.WritePrometheus(c.Writer); err != nil {
 			writeError(c, err)

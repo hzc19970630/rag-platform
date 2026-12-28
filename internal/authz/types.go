@@ -13,6 +13,9 @@ type Principal struct {
 	// APIKeyKnowledgeBaseIDs is the key's own scope. Empty means "all knowledge
 	// bases the subject can read"; the role scope is still applied.
 	APIKeyKnowledgeBaseIDs []string `json:"-"`
+	// APIKeyRateLimitPerMinute optionally caps requests per minute for this key
+	// on top of the tenant limiter. Non-positive disables per-key limiting.
+	APIKeyRateLimitPerMinute int `json:"-"`
 	// Request metadata travels with the principal so every audit row carries the
 	// correlation id and client origin without threading a second context type
 	// through each service.

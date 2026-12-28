@@ -4,7 +4,7 @@ import type { TFunction } from "i18next";
 // enum values to i18n keys themselves: adding a backend state or capability is
 // a change to this file plus the two translation blocks, nothing else.
 
-export type EnumGroup = "status" | "role" | "capability" | "source" | "connector_type" | "provider_kind" | "audit_action" | "audit_resource" | "api_key_status" | "queue" | "embedding_migration_status" | "table_storage" | "table_parse_status" | "table_materialize";
+export type EnumGroup = "status" | "role" | "capability" | "source" | "connector_type" | "provider_kind" | "audit_action" | "audit_resource" | "api_key_status" | "mcp_outcome" | "queue" | "embedding_migration_status" | "table_storage" | "table_parse_status" | "table_materialize";
 export type EnumTone = "success" | "warning" | "error" | "default";
 
 export const STATUS_VALUES = [
@@ -42,6 +42,8 @@ export const CONNECTOR_TYPE_VALUES = ["http_manifest"] as const;
 export const PROVIDER_KIND_VALUES = ["openai_compatible", "ollama"] as const;
 
 export const API_KEY_STATUS_VALUES = ["active", "expired", "revoked"] as const;
+
+export const MCP_OUTCOME_VALUES = ["ok", "denied", "rate_limited", "timeout", "error"] as const;
 
 export const QUEUE_VALUES = ["ingestion", "interactive", "projection", "maintenance"] as const;
 
@@ -333,6 +335,25 @@ export function providerKindLabel(t: TFunction, kind: string): string {
 
 export function apiKeyStatusLabel(t: TFunction, status: string): string {
   return enumLabel(t, "api_key_status", status);
+}
+
+export function mcpOutcomeLabel(t: TFunction, outcome: string): string {
+  return enumLabel(t, "mcp_outcome", outcome);
+}
+
+export function mcpOutcomeTone(outcome: string): EnumTone {
+  switch (outcome) {
+    case "ok":
+      return "success";
+    case "rate_limited":
+      return "warning";
+    case "denied":
+    case "timeout":
+    case "error":
+      return "error";
+    default:
+      return "default";
+  }
 }
 
 export function queueLabel(t: TFunction, queue: string): string {

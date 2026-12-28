@@ -13,10 +13,17 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/agenttools/builtin"
 )
 
+const (
+	minSearchTopK              = 1
+	maxSearchTopK              = 50
+	minSearchContextTokenLimit = 500
+	maxSearchContextTokenLimit = 8000
+)
+
 type listKnowledgeBasesInput struct{}
 
 type listDocumentsInput struct {
-	KnowledgeBaseID string `json:"knowledgeBaseId" jsonschema:"the knowledge base whose documents should be listed; must be inside the API key scope"`
+	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty" jsonschema:"the knowledge base whose documents should be listed; may be omitted for single-knowledge-base keys or when RAG_DEFAULT_KNOWLEDGE_BASE_ID is set"`
 	Cursor          string `json:"cursor,omitempty" jsonschema:"opaque cursor returned by a previous list_documents call"`
 	Limit           int    `json:"limit,omitempty" jsonschema:"page size; the server validates the range (default 20)"`
 }
@@ -26,13 +33,15 @@ type documentInput struct {
 }
 
 type searchInput struct {
-	Query           string `json:"query" jsonschema:"the question or keywords to search for"`
-	KnowledgeBaseID string `json:"knowledgeBaseId" jsonschema:"the knowledge base to search; must be inside the API key scope"`
-	SessionOverride string `json:"sessionOverride,omitempty" jsonschema:"optional retrieval parameter override"`
+	Query             string `json:"query" jsonschema:"the question or keywords to search for"`
+	KnowledgeBaseID   string `json:"knowledgeBaseId,omitempty" jsonschema:"the knowledge base to search; may be omitted for single-knowledge-base keys or when RAG_DEFAULT_KNOWLEDGE_BASE_ID is set"`
+	SessionOverride   string `json:"sessionOverride,omitempty" jsonschema:"optional JSON retrieval parameter override"`
+	TopK              *int   `json:"topK,omitempty" jsonschema:"optional number of final evidence chunks (1-50)"`
+	ContextTokenLimit *int   `json:"contextTokenLimit,omitempty" jsonschema:"optional assembled context token budget (500-8000)"`
 }
 
 type askInput struct {
-	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty" jsonschema:"the knowledge base used to create a session when sessionId is absent"`
+	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty" jsonschema:"the knowledge base used to create a session when sessionId is absent; may be omitted for single-knowledge-base keys"`
 	Question        string `json:"question" jsonschema:"the question to answer from the knowledge base"`
 	SessionID       string `json:"sessionId,omitempty" jsonschema:"reuse an existing conversation instead of creating one"`
 	Title           string `json:"title,omitempty" jsonschema:"optional title when a new session is created"`
@@ -48,16 +57,16 @@ type citationInput struct {
 }
 
 type tableListInput struct {
-	KnowledgeBaseID string `json:"knowledgeBaseId" jsonschema:"the knowledge base whose table assets should be listed"`
+	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty" jsonschema:"the knowledge base whose table assets should be listed; may be omitted for single-knowledge-base keys"`
 }
 
 type tableSchemaInput struct {
-	KnowledgeBaseID string `json:"knowledgeBaseId" jsonschema:"the knowledge base that owns the table asset"`
+	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty" jsonschema:"the knowledge base that owns the table asset; may be omitted for single-knowledge-base keys"`
 	AssetID         string `json:"assetId" jsonschema:"asset:// handle or asset id returned by list_tables"`
 }
 
 type tableQueryInput struct {
-	KnowledgeBaseID string `json:"knowledgeBaseId" jsonschema:"the knowledge base that owns the table asset"`
+	KnowledgeBaseID string `json:"knowledgeBaseId,omitempty" jsonschema:"the knowledge base that owns the table asset; may be omitted for single-knowledge-base keys"`
 	Question        string `json:"question" jsonschema:"the table question to answer"`
 	AssetID         string `json:"assetId,omitempty" jsonschema:"optional asset:// handle; omit when the question names the sheet"`
 }
@@ -66,7 +75,8 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_knowledge_bases",
 		Description: "List knowledge bases visible to the configured API key.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listKnowledgeBasesInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ listKnowledgeBasesInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "list_knowledge_bases", req.ClientInfo())
 		var output any
 		if err := api.doJSON(ctx, http.MethodGet, "/knowledge-bases", nil, &output); err != nil {
 			return nil, nil, err
@@ -77,21 +87,23 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_documents",
 		Description: "List documents in one knowledge base with their processing status and current version. Read-only and cursor-paginated.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listDocumentsInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.KnowledgeBaseID) == "" {
-			return nil, nil, fmt.Errorf("knowledgeBaseId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in listDocumentsInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "list_documents", req.ClientInfo())
+		kbID, err := api.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
+		if err != nil {
+			return nil, nil, err
 		}
 		if in.Limit < 0 {
 			return nil, nil, fmt.Errorf("limit must be non-negative")
 		}
 		query := url.Values{}
-		if strings.TrimSpace(in.Cursor) != "" {
-			query.Set("cursor", in.Cursor)
+		if cursor := strings.TrimSpace(in.Cursor); cursor != "" {
+			query.Set("cursor", cursor)
 		}
 		if in.Limit > 0 {
 			query.Set("limit", strconv.Itoa(in.Limit))
 		}
-		path := "/knowledge-bases/" + url.PathEscape(in.KnowledgeBaseID) + "/documents"
+		path := "/knowledge-bases/" + url.PathEscape(kbID) + "/documents"
 		if len(query) > 0 {
 			path += "?" + query.Encode()
 		}
@@ -105,12 +117,17 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_document",
 		Description: "Read one document's metadata, current version and pipeline stages.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.DocumentID) == "" {
-			return nil, nil, fmt.Errorf("documentId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "get_document", req.ClientInfo())
+		docID, ok := cleanPathSegment(in.DocumentID)
+		if !ok {
+			if strings.TrimSpace(in.DocumentID) == "" {
+				return nil, nil, fmt.Errorf("documentId is required")
+			}
+			return nil, nil, fmt.Errorf("invalid documentId %q", in.DocumentID)
 		}
 		var document any
-		path := "/documents/" + url.PathEscape(in.DocumentID)
+		path := "/documents/" + url.PathEscape(docID)
 		if err := api.doJSON(ctx, http.MethodGet, path, nil, &document); err != nil {
 			return nil, nil, err
 		}
@@ -120,12 +137,17 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_document_content",
 		Description: "Read the parsed content preview (normalized blocks) for one document. Only available after the current version reaches EVIDENCE_READY.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.DocumentID) == "" {
-			return nil, nil, fmt.Errorf("documentId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "get_document_content", req.ClientInfo())
+		docID, ok := cleanPathSegment(in.DocumentID)
+		if !ok {
+			if strings.TrimSpace(in.DocumentID) == "" {
+				return nil, nil, fmt.Errorf("documentId is required")
+			}
+			return nil, nil, fmt.Errorf("invalid documentId %q", in.DocumentID)
 		}
 		var content any
-		path := "/documents/" + url.PathEscape(in.DocumentID) + "/content"
+		path := "/documents/" + url.PathEscape(docID) + "/content"
 		if err := api.doJSON(ctx, http.MethodGet, path, nil, &content); err != nil {
 			return nil, nil, err
 		}
@@ -135,17 +157,28 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "search",
 		Description: "Retrieve authorized evidence chunks from one knowledge base. Returns chunk ids, document ids, quotes and source locations.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "search", req.ClientInfo())
 		if strings.TrimSpace(in.Query) == "" {
 			return nil, nil, fmt.Errorf("query is required")
 		}
-		if strings.TrimSpace(in.KnowledgeBaseID) == "" {
-			return nil, nil, fmt.Errorf("knowledgeBaseId is required")
+		if err := validateSearchBounds(in.TopK, in.ContextTokenLimit); err != nil {
+			return nil, nil, err
+		}
+		kbID, err := api.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
+		if err != nil {
+			return nil, nil, err
 		}
 		var evidence any
-		request := map[string]any{"query": in.Query, "knowledgeBaseId": in.KnowledgeBaseID}
-		if strings.TrimSpace(in.SessionOverride) != "" {
-			request["sessionOverride"] = in.SessionOverride
+		request := map[string]any{"query": in.Query, "knowledgeBaseId": kbID}
+		if override := strings.TrimSpace(in.SessionOverride); override != "" {
+			request["sessionOverride"] = override
+		}
+		if in.TopK != nil {
+			request["topK"] = *in.TopK
+		}
+		if in.ContextTokenLimit != nil {
+			request["contextTokenLimit"] = *in.ContextTokenLimit
 		}
 		if err := api.doJSON(ctx, http.MethodPost, "/search", request, &evidence); err != nil {
 			return nil, nil, err
@@ -156,12 +189,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "ask",
 		Description: "Ask a question against a knowledge base and return the final answer with validated citations. Creates a session when sessionId is absent.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in askInput) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in askInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "ask", req.ClientInfo())
 		if strings.TrimSpace(in.Question) == "" {
 			return nil, nil, fmt.Errorf("question is required")
-		}
-		if strings.TrimSpace(in.SessionID) == "" && strings.TrimSpace(in.KnowledgeBaseID) == "" {
-			return nil, nil, fmt.Errorf("knowledgeBaseId is required when sessionId is absent")
 		}
 		result, err := api.ask(ctx, in)
 		if err != nil {
@@ -183,12 +214,17 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_document_status",
 		Description: "Read a document's processing status, current version and pipeline stages.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in documentStatusInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.DocumentID) == "" {
-			return nil, nil, fmt.Errorf("documentId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentStatusInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "get_document_status", req.ClientInfo())
+		docID, ok := cleanPathSegment(in.DocumentID)
+		if !ok {
+			if strings.TrimSpace(in.DocumentID) == "" {
+				return nil, nil, fmt.Errorf("documentId is required")
+			}
+			return nil, nil, fmt.Errorf("invalid documentId %q", in.DocumentID)
 		}
 		var status any
-		path := "/documents/" + url.PathEscape(in.DocumentID) + "/status"
+		path := "/documents/" + url.PathEscape(docID) + "/status"
 		if err := api.doJSON(ctx, http.MethodGet, path, nil, &status); err != nil {
 			return nil, nil, err
 		}
@@ -198,12 +234,17 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_citation",
 		Description: "Read the source chunk behind a search result or answer citation. The server re-checks document authorization.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in citationInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.ChunkID) == "" {
-			return nil, nil, fmt.Errorf("chunkId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in citationInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, "get_citation", req.ClientInfo())
+		chunkID, ok := cleanPathSegment(in.ChunkID)
+		if !ok {
+			if strings.TrimSpace(in.ChunkID) == "" {
+				return nil, nil, fmt.Errorf("chunkId is required")
+			}
+			return nil, nil, fmt.Errorf("invalid chunkId %q", in.ChunkID)
 		}
 		var chunk any
-		path := "/chunks/" + url.PathEscape(in.ChunkID)
+		path := "/chunks/" + url.PathEscape(chunkID)
 		if err := api.doJSON(ctx, http.MethodGet, path, nil, &chunk); err != nil {
 			return nil, nil, err
 		}
@@ -211,6 +252,16 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	registerTableTools(server, api)
+}
+
+func validateSearchBounds(topK, contextTokenLimit *int) error {
+	if topK != nil && (*topK < minSearchTopK || *topK > maxSearchTopK) {
+		return fmt.Errorf("topK must be between %d and %d", minSearchTopK, maxSearchTopK)
+	}
+	if contextTokenLimit != nil && (*contextTokenLimit < minSearchContextTokenLimit || *contextTokenLimit > maxSearchContextTokenLimit) {
+		return fmt.Errorf("contextTokenLimit must be between %d and %d", minSearchContextTokenLimit, maxSearchContextTokenLimit)
+	}
+	return nil
 }
 
 // registerTableTools exposes the same schemas the conversation loop uses. Only
@@ -229,14 +280,16 @@ func registerTableTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: builtin.ListTables, Description: specs[builtin.ListTables].description,
 		InputSchema: specs[builtin.ListTables].schema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in tableListInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.KnowledgeBaseID) == "" {
-			return nil, nil, fmt.Errorf("knowledgeBaseId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in tableListInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, builtin.ListTables, req.ClientInfo())
+		kbID, err := api.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
+		if err != nil {
+			return nil, nil, err
 		}
 		var output struct {
 			Items []any `json:"items"`
 		}
-		path := "/knowledge-bases/" + url.PathEscape(in.KnowledgeBaseID) + "/tables"
+		path := "/knowledge-bases/" + url.PathEscape(kbID) + "/tables"
 		if err := api.doJSON(ctx, http.MethodGet, path, nil, &output); err != nil {
 			return nil, nil, err
 		}
@@ -245,9 +298,11 @@ func registerTableTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: builtin.TableSchema, Description: specs[builtin.TableSchema].description,
 		InputSchema: specs[builtin.TableSchema].schema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in tableSchemaInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.KnowledgeBaseID) == "" {
-			return nil, nil, fmt.Errorf("knowledgeBaseId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in tableSchemaInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, builtin.TableSchema, req.ClientInfo())
+		kbID, err := api.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
+		if err != nil {
+			return nil, nil, err
 		}
 		assetID := strings.TrimPrefix(strings.TrimSpace(in.AssetID), "asset://")
 		if assetID == "" {
@@ -256,7 +311,7 @@ func registerTableTools(server *mcp.Server, api *apiClient) {
 		var output struct {
 			Items []map[string]any `json:"items"`
 		}
-		path := "/knowledge-bases/" + url.PathEscape(in.KnowledgeBaseID) + "/tables"
+		path := "/knowledge-bases/" + url.PathEscape(kbID) + "/tables"
 		if err := api.doJSON(ctx, http.MethodGet, path, nil, &output); err != nil {
 			return nil, nil, err
 		}
@@ -270,9 +325,11 @@ func registerTableTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name: builtin.TableQuery, Description: specs[builtin.TableQuery].description,
 		InputSchema: specs[builtin.TableQuery].schema,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in tableQueryInput) (*mcp.CallToolResult, any, error) {
-		if strings.TrimSpace(in.KnowledgeBaseID) == "" {
-			return nil, nil, fmt.Errorf("knowledgeBaseId is required")
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in tableQueryInput) (*mcp.CallToolResult, any, error) {
+		ctx = withMCPTelemetry(ctx, builtin.TableQuery, req.ClientInfo())
+		kbID, err := api.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
+		if err != nil {
+			return nil, nil, err
 		}
 		if strings.TrimSpace(in.Question) == "" {
 			return nil, nil, fmt.Errorf("question is required")
@@ -282,7 +339,7 @@ func registerTableTools(server *mcp.Server, api *apiClient) {
 			"assetId":  strings.TrimPrefix(strings.TrimSpace(in.AssetID), "asset://"),
 		}
 		var output any
-		path := "/knowledge-bases/" + url.PathEscape(in.KnowledgeBaseID) + "/tables/ask/sql"
+		path := "/knowledge-bases/" + url.PathEscape(kbID) + "/tables/ask/sql"
 		if err := api.doJSON(ctx, http.MethodPost, path, body, &output); err != nil {
 			return nil, nil, err
 		}

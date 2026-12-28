@@ -1,26 +1,31 @@
 // Package main runs a stdio Model Context Protocol server that exposes the
-// platform's authorized retrieval, answer, document-status and citation
-// capabilities. It authenticates with an API key and never opens a second
-// authorization path: every tool call is a normal HTTP call with that key.
+// platform's authorized retrieval, answer, document-status, citation,
+// resource and prompt capabilities. It authenticates with an API key and never
+// opens a second authorization path: every call is a normal HTTP call with that key.
 package main
 
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	configassets "github.com/hzc19970630/rag-platform/config"
 	"github.com/hzc19970630/rag-platform/internal/buildinfo"
+	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type config struct {
-	apiURL  string
-	apiKey  string
-	timeout time.Duration
+	apiURL                 string
+	apiKey                 string
+	defaultKnowledgeBaseID string
+	promptTemplateDir      string
+	timeout                time.Duration
 }
 
 func main() {
@@ -29,13 +34,44 @@ func main() {
 	if err != nil {
 		logger.Fatal(err)
 	}
-	client := newAPIClient(cfg.apiURL, cfg.apiKey, cfg.timeout)
-	server := mcp.NewServer(&mcp.Implementation{Name: "rag-platform", Version: buildinfo.Version}, nil)
-	registerTools(server, client)
+	registry, err := loadPromptRegistry(cfg.promptTemplateDir)
+	if err != nil {
+		logger.Fatal(err)
+	}
+	client := newAPIClientWithDefault(cfg.apiURL, cfg.apiKey, cfg.defaultKnowledgeBaseID, cfg.timeout)
+	server := newMCPServer(client, registry)
 	logger.Printf("starting stdio server api=%s version=%s", cfg.apiURL, buildinfo.Version)
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		logger.Fatalf("mcp server: %v", err)
 	}
+}
+
+func newMCPServer(client *apiClient, registry *prompts.Registry) *mcp.Server {
+	server := mcp.NewServer(
+		&mcp.Implementation{Name: "rag-platform", Version: buildinfo.Version},
+		&mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{
+				Tools:     &mcp.ToolCapabilities{ListChanged: false},
+				Resources: &mcp.ResourceCapabilities{},
+				Prompts:   &mcp.PromptCapabilities{},
+			},
+		},
+	)
+	registerTools(server, client)
+	registerResources(server, client)
+	registerPrompts(server, client, registry)
+	return server
+}
+
+func loadPromptRegistry(dir string) (*prompts.Registry, error) {
+	if strings.TrimSpace(dir) != "" {
+		return prompts.Load(strings.TrimSpace(dir))
+	}
+	sub, err := fs.Sub(configassets.PromptTemplates, "prompt_templates")
+	if err != nil {
+		return nil, err
+	}
+	return prompts.LoadFS(sub)
 }
 
 func loadConfig() (config, error) {
@@ -59,5 +95,11 @@ func loadConfig() (config, error) {
 		}
 		timeout = time.Duration(seconds) * time.Second
 	}
-	return config{apiURL: apiURL, apiKey: apiKey, timeout: timeout}, nil
+	return config{
+		apiURL:                 apiURL,
+		apiKey:                 apiKey,
+		defaultKnowledgeBaseID: strings.TrimSpace(os.Getenv("RAG_DEFAULT_KNOWLEDGE_BASE_ID")),
+		promptTemplateDir:      strings.TrimSpace(os.Getenv("RAG_MCP_PROMPT_DIR")),
+		timeout:                timeout,
+	}, nil
 }

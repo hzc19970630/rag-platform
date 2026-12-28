@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
@@ -13,7 +16,19 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 )
 
-const accessContextKey = "access_context"
+const (
+	accessContextKey = "access_context"
+	errorCodeCtxKey  = "error_code"
+)
+
+func writeRateLimited(c *gin.Context, retryAfter time.Duration) {
+	seconds := int(math.Ceil(retryAfter.Seconds()))
+	if seconds <= 0 {
+		seconds = 60
+	}
+	c.Header("Retry-After", strconv.Itoa(seconds))
+	writeError(c, apperror.ErrRateLimited)
+}
 
 func accessContext(c *gin.Context) authz.AccessContext {
 	value, exists := c.Get(accessContextKey)
@@ -59,7 +74,9 @@ func writeError(c *gin.Context, err error) {
 	case errors.Is(err, apperror.ErrRateLimited):
 		status = http.StatusTooManyRequests
 		code = apperror.CodeRateLimited
-		c.Header("Retry-After", "60")
+		if c.Writer.Header().Get("Retry-After") == "" {
+			c.Header("Retry-After", "60")
+		}
 	case errors.Is(err, apperror.ErrQuotaExceeded):
 		status = http.StatusTooManyRequests
 		code = apperror.CodeQuotaExceeded
@@ -89,5 +106,6 @@ func writeError(c *gin.Context, err error) {
 	case status >= http.StatusBadRequest && status < http.StatusInternalServerError && err != nil:
 		response["message"] = err.Error()
 	}
+	c.Set(errorCodeCtxKey, code)
 	c.AbortWithStatusJSON(status, response)
 }

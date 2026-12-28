@@ -2,9 +2,13 @@ package ops
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -122,4 +126,365 @@ func (s *PostgresStore) PlatformSnapshot(ctx context.Context, now time.Time, out
 		snapshot.ProjectionOldestPendingSeconds = now.Sub(oldest.CreatedAt).Seconds()
 	}
 	return snapshot, nil
+}
+
+const maxMCPSampleRows = 20000
+
+func (s *PostgresStore) RecordMCPInvocation(ctx context.Context, input MCPToolInvocationInput) error {
+	if strings.TrimSpace(input.TenantID) == "" || strings.TrimSpace(input.APIKeyID) == "" || strings.TrimSpace(input.ToolName) == "" {
+		return nil
+	}
+	createdAt := input.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now()
+	}
+	durationMS := input.DurationMS
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	row := models.MCPToolInvocation{
+		TenantID:   sanitizeText(input.TenantID, 64),
+		APIKeyID:   sanitizeText(input.APIKeyID, 64),
+		ActorID:    sanitizeText(input.ActorID, 64),
+		ToolName:   sanitizeText(input.ToolName, 64),
+		ClientName: sanitizeText(input.ClientName, 128),
+		Method:     sanitizeText(strings.ToUpper(input.Method), 16),
+		Path:       sanitizeText(input.Path, 255),
+		StatusCode: input.StatusCode,
+		Outcome:    sanitizeText(input.Outcome, 32),
+		ErrorCode:  sanitizeText(input.ErrorCode, 64),
+		DurationMS: durationMS,
+		RequestID:  sanitizeText(input.RequestID, 128),
+		CreatedAt:  createdAt,
+	}
+	return tenantdb.InTx(ctx, s.db, row.TenantID, func(tx *gorm.DB) error {
+		return tx.Create(&row).Error
+	})
+}
+
+func (s *PostgresStore) MCPConnections(ctx context.Context, tenantID string, now, since time.Time, windowDays int) (MCPConnectionsReport, error) {
+	type toolAggregateRow struct {
+		APIKeyID            string `gorm:"column:api_key_id"`
+		ToolName            string `gorm:"column:tool_name"`
+		TotalCalls          int64  `gorm:"column:total_calls"`
+		SuccessCount        int64  `gorm:"column:success_count"`
+		ErrorCount          int64  `gorm:"column:error_count"`
+		Denied403Count      int64  `gorm:"column:denied_403_count"`
+		RateLimited429Count int64  `gorm:"column:rate_limited_429_count"`
+		TimeoutCount        int64  `gorm:"column:timeout_count"`
+		SumDurationMS       int64  `gorm:"column:sum_duration_ms"`
+	}
+	var keys []models.APIKey
+	var aggs []toolAggregateRow
+	var samples []models.MCPToolInvocation
+
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.APIKey{}).Order("created_at DESC").Find(&keys).Error; err != nil {
+			return fmt.Errorf("list tenant api keys: %w", err)
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Table("mcp_tool_invocations").
+			Select(`api_key_id, tool_name,
+				COUNT(*) AS total_calls,
+				SUM(CASE WHEN outcome = 'ok' THEN 1 ELSE 0 END) AS success_count,
+				SUM(CASE WHEN outcome <> 'ok' THEN 1 ELSE 0 END) AS error_count,
+				SUM(CASE WHEN status_code = 403 THEN 1 ELSE 0 END) AS denied_403_count,
+				SUM(CASE WHEN outcome = 'rate_limited' THEN 1 ELSE 0 END) AS rate_limited_429_count,
+				SUM(CASE WHEN outcome = 'timeout' THEN 1 ELSE 0 END) AS timeout_count,
+				COALESCE(SUM(duration_ms), 0) AS sum_duration_ms`).
+			Where("created_at >= ?", since).
+			Group("api_key_id, tool_name").
+			Scan(&aggs).Error; err != nil {
+			return fmt.Errorf("aggregate mcp tool invocations: %w", err)
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Model(&models.MCPToolInvocation{}).
+			Select("id, api_key_id, tool_name, client_name, outcome, error_code, duration_ms, created_at").
+			Where("created_at >= ?", since).
+			Order("created_at DESC, id DESC").
+			Limit(maxMCPSampleRows).
+			Find(&samples).Error; err != nil {
+			return fmt.Errorf("load recent mcp tool samples: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return MCPConnectionsReport{}, err
+	}
+
+	type keyToolKey struct {
+		keyID    string
+		toolName string
+	}
+	keyDurations := map[string][]int64{}
+	toolDurations := map[keyToolKey][]int64{}
+	allDurations := make([]int64, 0, len(samples))
+
+	type latestKeyState struct {
+		lastCallAt    *time.Time
+		lastClient    string
+		lastErrorAt   *time.Time
+		lastErrorCode string
+	}
+	latestByKey := map[string]*latestKeyState{}
+	for _, sample := range samples {
+		allDurations = append(allDurations, sample.DurationMS)
+		keyDurations[sample.APIKeyID] = append(keyDurations[sample.APIKeyID], sample.DurationMS)
+		tk := keyToolKey{keyID: sample.APIKeyID, toolName: sample.ToolName}
+		toolDurations[tk] = append(toolDurations[tk], sample.DurationMS)
+
+		state := latestByKey[sample.APIKeyID]
+		if state == nil {
+			state = &latestKeyState{}
+			latestByKey[sample.APIKeyID] = state
+		}
+		if state.lastCallAt == nil {
+			ts := sample.CreatedAt
+			state.lastCallAt = &ts
+			state.lastClient = sample.ClientName
+		} else if state.lastClient == "" && sample.ClientName != "" {
+			state.lastClient = sample.ClientName
+		}
+		if sample.Outcome != "ok" && state.lastErrorAt == nil {
+			ts := sample.CreatedAt
+			state.lastErrorAt = &ts
+			if sample.ErrorCode != "" {
+				state.lastErrorCode = sample.ErrorCode
+			} else {
+				state.lastErrorCode = sample.Outcome
+			}
+		}
+	}
+
+	aggsByKey := map[string][]toolAggregateRow{}
+	for _, agg := range aggs {
+		aggsByKey[agg.APIKeyID] = append(aggsByKey[agg.APIKeyID], agg)
+	}
+
+	connections := make([]MCPConnectionSummary, 0, len(keys))
+	totals := MCPConnectionTotals{TotalConnections: len(keys)}
+	var totalDurationSum int64
+
+	for _, key := range keys {
+		status := apiKeyStatus(key, now)
+		switch status {
+		case "revoked":
+			totals.RevokedConnections++
+		case "expired":
+			totals.ExpiredConnections++
+		default:
+			totals.ActiveConnections++
+		}
+
+		var rateLimit *int
+		if key.RateLimitPerMinute != nil && *key.RateLimitPerMinute > 0 {
+			val := *key.RateLimitPerMinute
+			rateLimit = &val
+		}
+
+		summary := MCPConnectionSummary{
+			APIKeyID:           key.ID,
+			APIKeyName:         key.Name,
+			KeyPrefix:          key.KeyPrefix,
+			Status:             status,
+			Capabilities:       decodeJSONStrings(key.Capabilities),
+			KnowledgeBaseIDs:   decodeJSONStrings(key.KnowledgeBaseIDs),
+			RateLimitPerMinute: rateLimit,
+			ExpiresAt:          key.ExpiresAt,
+			RevokedAt:          key.RevokedAt,
+			LastUsedAt:         key.LastUsedAt,
+			CreatedAt:          key.CreatedAt,
+			Tools:              []MCPToolSummary{},
+		}
+
+		var keyDurationSum int64
+		for _, agg := range aggsByKey[key.ID] {
+			summary.TotalCalls += agg.TotalCalls
+			summary.SuccessCount += agg.SuccessCount
+			summary.ErrorCount += agg.ErrorCount
+			summary.Denied403Count += agg.Denied403Count
+			summary.RateLimited429Count += agg.RateLimited429Count
+			summary.TimeoutCount += agg.TimeoutCount
+			keyDurationSum += agg.SumDurationMS
+
+			toolAvg := 0.0
+			if agg.TotalCalls > 0 {
+				toolAvg = roundMS(float64(agg.SumDurationMS) / float64(agg.TotalCalls))
+			}
+			summary.Tools = append(summary.Tools, MCPToolSummary{
+				ToolName:     agg.ToolName,
+				TotalCalls:   agg.TotalCalls,
+				SuccessCount: agg.SuccessCount,
+				ErrorCount:   agg.ErrorCount,
+				AvgLatencyMS: toolAvg,
+				P95LatencyMS: float64(percentile95(toolDurations[keyToolKey{keyID: key.ID, toolName: agg.ToolName}])),
+			})
+		}
+		sort.Slice(summary.Tools, func(i, j int) bool {
+			if summary.Tools[i].TotalCalls != summary.Tools[j].TotalCalls {
+				return summary.Tools[i].TotalCalls > summary.Tools[j].TotalCalls
+			}
+			return summary.Tools[i].ToolName < summary.Tools[j].ToolName
+		})
+
+		if summary.TotalCalls > 0 {
+			summary.SuccessRate = roundRate(float64(summary.SuccessCount) / float64(summary.TotalCalls))
+			summary.AvgLatencyMS = roundMS(float64(keyDurationSum) / float64(summary.TotalCalls))
+			summary.P95LatencyMS = float64(percentile95(keyDurations[key.ID]))
+		}
+		if state := latestByKey[key.ID]; state != nil {
+			summary.LastCallAt = state.lastCallAt
+			summary.LastClient = state.lastClient
+			summary.LastErrorAt = state.lastErrorAt
+			summary.LastErrorCode = state.lastErrorCode
+		}
+
+		totals.TotalCalls += summary.TotalCalls
+		totals.SuccessCount += summary.SuccessCount
+		totals.ErrorCount += summary.ErrorCount
+		totals.Denied403Count += summary.Denied403Count
+		totals.RateLimited429Count += summary.RateLimited429Count
+		totals.TimeoutCount += summary.TimeoutCount
+		totalDurationSum += keyDurationSum
+
+		connections = append(connections, summary)
+	}
+
+	if totals.TotalCalls > 0 {
+		totals.SuccessRate = roundRate(float64(totals.SuccessCount) / float64(totals.TotalCalls))
+		totals.AvgLatencyMS = roundMS(float64(totalDurationSum) / float64(totals.TotalCalls))
+		totals.P95LatencyMS = float64(percentile95(allDurations))
+	}
+
+	sort.SliceStable(connections, func(i, j int) bool {
+		if connections[i].TotalCalls != connections[j].TotalCalls {
+			return connections[i].TotalCalls > connections[j].TotalCalls
+		}
+		return connections[i].CreatedAt.After(connections[j].CreatedAt)
+	})
+
+	return MCPConnectionsReport{
+		WindowDays:  windowDays,
+		Totals:      totals,
+		Connections: connections,
+	}, nil
+}
+
+func (s *PostgresStore) ListMCPInvocations(ctx context.Context, tenantID string, query MCPInvocationsQuery) (MCPInvocationsPage, error) {
+	limit := query.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	offset := query.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	var items []models.MCPToolInvocation
+	var total int64
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		q := tenantdb.MustScoped(tx, tenantID).Model(&models.MCPToolInvocation{})
+		if strings.TrimSpace(query.APIKeyID) != "" {
+			q = q.Where("api_key_id = ?", strings.TrimSpace(query.APIKeyID))
+		}
+		if strings.TrimSpace(query.ToolName) != "" {
+			q = q.Where("tool_name = ?", strings.TrimSpace(query.ToolName))
+		}
+		if strings.TrimSpace(query.Outcome) != "" {
+			q = q.Where("outcome = ?", strings.TrimSpace(query.Outcome))
+		}
+		if err := q.Count(&total).Error; err != nil {
+			return fmt.Errorf("count mcp invocations: %w", err)
+		}
+		if err := q.Order("id DESC").Limit(limit).Offset(offset).Find(&items).Error; err != nil {
+			return fmt.Errorf("list mcp invocations: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return MCPInvocationsPage{}, err
+	}
+	return MCPInvocationsPage{Items: items, Total: total, Limit: limit, Offset: offset}, nil
+}
+
+func (s *PostgresStore) PurgeMCPInvocations(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if before.IsZero() {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	result := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge expired mcp tool invocations across tenants").Exec(`
+		DELETE FROM mcp_tool_invocations
+		WHERE id IN (
+			SELECT id FROM mcp_tool_invocations WHERE created_at < ? ORDER BY created_at, id LIMIT ?
+		)`, before, limit)
+	if result.Error != nil {
+		return 0, fmt.Errorf("purge mcp invocations: %w", result.Error)
+	}
+	return result.RowsAffected, nil
+}
+
+func sanitizeText(value string, maxRunes int) string {
+	trimmed := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(value))
+	if maxRunes <= 0 {
+		return trimmed
+	}
+	runes := []rune(trimmed)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return trimmed
+}
+
+func decodeJSONStrings(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	var values []string
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return []string{}
+	}
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+func apiKeyStatus(key models.APIKey, now time.Time) string {
+	if key.RevokedAt != nil {
+		return "revoked"
+	}
+	if key.ExpiresAt != nil && !key.ExpiresAt.After(now) {
+		return "expired"
+	}
+	return "active"
+}
+
+func percentile95(values []int64) int64 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := append([]int64(nil), values...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	idx := int(math.Ceil(0.95*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+func roundMS(value float64) float64 {
+	return math.Round(value*10) / 10
+}
+
+func roundRate(value float64) float64 {
+	return math.Round(value*10000) / 10000
 }

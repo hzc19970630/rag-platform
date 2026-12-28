@@ -66,3 +66,29 @@ func TestAllowSweepsExpiredWindows(t *testing.T) {
 		t.Fatalf("RetryAfter = %s, want 1m", limiter.RetryAfter())
 	}
 }
+
+func TestAllowWithLimitOverridesBaseLimitAndComputesRetryAfter(t *testing.T) {
+	now := time.Unix(1000, 0)
+	// Base limit 0 disables tenant limiting while explicit per-key budgets remain enforceable.
+	limiter := New(0)
+	limiter.now = func() time.Time { return now }
+
+	if allowed, retry := limiter.AllowWithLimit("apikey:k1", 2); !allowed || retry != 0 {
+		t.Fatalf("1st request = (%v, %s), want (true, 0)", allowed, retry)
+	}
+	now = now.Add(15 * time.Second)
+	if allowed, retry := limiter.AllowWithLimit("apikey:k1", 2); !allowed || retry != 0 {
+		t.Fatalf("2nd request = (%v, %s), want (true, 0)", allowed, retry)
+	}
+	allowed, retry := limiter.AllowWithLimit("apikey:k1", 2)
+	if allowed || retry != 45*time.Second {
+		t.Fatalf("3rd request = (%v, %s), want (false, 45s)", allowed, retry)
+	}
+	// Separate API key keeps independent budget.
+	if ok, _ := limiter.AllowWithLimit("apikey:k2", 1); !ok {
+		t.Fatal("independent key k2 must be allowed")
+	}
+	if ok, _ := limiter.AllowWithLimit("apikey:k2", 0); !ok {
+		t.Fatal("non-positive explicit limit must disable per-key limiting")
+	}
+}

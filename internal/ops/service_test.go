@@ -15,6 +15,10 @@ import (
 type fakeStore struct {
 	snapshot         Snapshot
 	platform         PlatformSnapshot
+	connections      MCPConnectionsReport
+	invocations      MCPInvocationsPage
+	recorded         []MCPToolInvocationInput
+	purgedCount      int64
 	err              error
 	lastTenant       string
 	lastSince        time.Time
@@ -33,6 +37,27 @@ func (f *fakeStore) PlatformSnapshot(_ context.Context, now time.Time, attempts 
 	f.lastPlatformTime = now
 	f.lastAttempts = attempts
 	return f.platform, f.err
+}
+
+func (f *fakeStore) RecordMCPInvocation(_ context.Context, input MCPToolInvocationInput) error {
+	f.recorded = append(f.recorded, input)
+	return f.err
+}
+
+func (f *fakeStore) MCPConnections(_ context.Context, tenantID string, _, _ time.Time, windowDays int) (MCPConnectionsReport, error) {
+	f.lastTenant = tenantID
+	report := f.connections
+	report.WindowDays = windowDays
+	return report, f.err
+}
+
+func (f *fakeStore) ListMCPInvocations(_ context.Context, tenantID string, _ MCPInvocationsQuery) (MCPInvocationsPage, error) {
+	f.lastTenant = tenantID
+	return f.invocations, f.err
+}
+
+func (f *fakeStore) PurgeMCPInvocations(_ context.Context, _ time.Time, _ int) (int64, error) {
+	return f.purgedCount, f.err
 }
 
 func TestServiceDelegatesToStore(t *testing.T) {
@@ -123,9 +148,80 @@ func openOpsDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	if err := db.AutoMigrate(
+		&models.APIKey{}, &models.MCPToolInvocation{},
 		&models.PipelineRun{}, &models.StageRun{}, &models.Message{}, &models.TaskDeadLetter{}, &models.OutboxEvent{},
 	); err != nil {
 		t.Fatalf("migrate ops tables: %v", err)
 	}
 	return db
+}
+
+func TestPostgresMCPConnectionsAggregationTenantIsolationAndPurge(t *testing.T) {
+	db := openOpsDB(t)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	limit60 := 60
+	revokedAt := now.Add(-time.Hour)
+	seed := []any{
+		&models.APIKey{ID: "key-a1", TenantID: "tenant-a", CreatedBy: "owner-a", Name: "mcp-a1", KeyPrefix: "rk_a1", KeyHash: "ha1", Capabilities: `["knowledge_base:read","chat"]`, KnowledgeBaseIDs: `["kb-a"]`, RateLimitPerMinute: &limit60, CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now},
+		&models.APIKey{ID: "key-a2", TenantID: "tenant-a", CreatedBy: "owner-a", Name: "mcp-a2", KeyPrefix: "rk_a2", KeyHash: "ha2", Capabilities: `["chat"]`, KnowledgeBaseIDs: `[]`, RevokedAt: &revokedAt, CreatedAt: now.Add(-3 * time.Hour), UpdatedAt: now},
+		&models.APIKey{ID: "key-b1", TenantID: "tenant-b", CreatedBy: "owner-b", Name: "mcp-b1", KeyPrefix: "rk_b1", KeyHash: "hb1", Capabilities: `["chat"]`, KnowledgeBaseIDs: `["kb-b"]`, CreatedAt: now, UpdatedAt: now},
+	}
+	for _, row := range seed {
+		if err := db.Create(row).Error; err != nil {
+			t.Fatalf("seed %T: %v", row, err)
+		}
+	}
+
+	svc := NewService(NewPostgresStore(db))
+	ctx := context.Background()
+	events := []MCPToolInvocationInput{
+		{TenantID: "tenant-a", APIKeyID: "key-a1", ActorID: "owner-a", ToolName: "search", ClientName: "Cursor/1.0", Method: "POST", Path: "/api/v1/search", StatusCode: 200, Outcome: "ok", DurationMS: 10, CreatedAt: now.Add(-5 * time.Minute)},
+		{TenantID: "tenant-a", APIKeyID: "key-a1", ActorID: "owner-a", ToolName: "search", ClientName: "Cursor/1.0", Method: "POST", Path: "/api/v1/search", StatusCode: 200, Outcome: "ok", DurationMS: 20, CreatedAt: now.Add(-4 * time.Minute)},
+		{TenantID: "tenant-a", APIKeyID: "key-a1", ActorID: "owner-a", ToolName: "ask", ClientName: "Cursor/1.0", Method: "POST", Path: "/api/v1/sessions/s1/messages", StatusCode: 200, Outcome: "ok", DurationMS: 200, CreatedAt: now.Add(-3 * time.Minute)},
+		{TenantID: "tenant-a", APIKeyID: "key-a1", ActorID: "owner-a", ToolName: "search", ClientName: "Cursor/1.0", Method: "POST", Path: "/api/v1/search", StatusCode: 403, Outcome: "denied", ErrorCode: "forbidden", DurationMS: 5, CreatedAt: now.Add(-2 * time.Minute)},
+		{TenantID: "tenant-a", APIKeyID: "key-a1", ActorID: "owner-a", ToolName: "search", ClientName: "Cursor/1.0", Method: "POST", Path: "/api/v1/search", StatusCode: 429, Outcome: "rate_limited", ErrorCode: "rate_limited", DurationMS: 2, CreatedAt: now.Add(-1 * time.Minute)},
+		{TenantID: "tenant-b", APIKeyID: "key-b1", ActorID: "owner-b", ToolName: "search", ClientName: "Qoder/2.0", Method: "POST", Path: "/api/v1/search", StatusCode: 504, Outcome: "timeout", ErrorCode: "timeout", DurationMS: 5000, CreatedAt: now.Add(-1 * time.Minute)},
+		{TenantID: "tenant-a", APIKeyID: "key-a2", ActorID: "owner-a", ToolName: "list_documents", Method: "GET", Path: "/api/v1/knowledge-bases/kb-a/documents", StatusCode: 200, Outcome: "ok", DurationMS: 12, CreatedAt: now.Add(-40 * 24 * time.Hour)},
+	}
+	for _, ev := range events {
+		if err := svc.RecordMCPInvocation(ctx, ev); err != nil {
+			t.Fatalf("RecordMCPInvocation: %v", err)
+		}
+	}
+
+	report, err := svc.MCPConnections(ctx, "tenant-a", now, 30)
+	if err != nil {
+		t.Fatalf("MCPConnections: %v", err)
+	}
+	if report.Totals.TotalConnections != 2 || report.Totals.ActiveConnections != 1 || report.Totals.RevokedConnections != 1 {
+		t.Fatalf("totals connections = %+v", report.Totals)
+	}
+	if report.Totals.TotalCalls != 5 || report.Totals.SuccessCount != 3 || report.Totals.Denied403Count != 1 || report.Totals.RateLimited429Count != 1 {
+		t.Fatalf("totals calls = %+v", report.Totals)
+	}
+	if len(report.Connections) != 2 || report.Connections[0].APIKeyID != "key-a1" {
+		t.Fatalf("connections = %+v", report.Connections)
+	}
+	c1 := report.Connections[0]
+	if c1.RateLimitPerMinute == nil || *c1.RateLimitPerMinute != 60 || c1.LastClient != "Cursor/1.0" || c1.LastErrorCode != "rate_limited" {
+		t.Fatalf("key-a1 summary = %+v", c1)
+	}
+	if c1.P95LatencyMS != 200 || len(c1.Tools) != 2 {
+		t.Fatalf("key-a1 p95/tools = %+v", c1)
+	}
+
+	page, err := svc.ListMCPInvocations(ctx, "tenant-a", MCPInvocationsQuery{APIKeyID: "key-a1", Limit: 10})
+	if err != nil || page.Total != 5 || len(page.Items) != 5 {
+		t.Fatalf("ListMCPInvocations = %+v, err=%v", page, err)
+	}
+	for _, item := range page.Items {
+		if item.TenantID != "tenant-a" {
+			t.Fatalf("cross-tenant leak in invocations: %+v", item)
+		}
+	}
+
+	purged, err := svc.PurgeMCPInvocations(ctx, now.Add(-35*24*time.Hour), 10)
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeMCPInvocations = (%d, %v), want (1, nil)", purged, err)
+	}
 }

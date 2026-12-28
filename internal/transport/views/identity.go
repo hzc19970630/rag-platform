@@ -92,24 +92,26 @@ func User(row models.User) httpapi.User {
 
 func CreateAPIKeyInput(input httpapi.APIKeyCreateRequest) identity.CreateAPIKeyInput {
 	return identity.CreateAPIKeyInput{
-		Name:             input.Name,
-		Capabilities:     cloneStrings(input.Capabilities),
-		KnowledgeBaseIDs: cloneStrings(input.KnowledgeBaseIDs),
-		ExpiresAt:        input.ExpiresAt,
+		Name:               input.Name,
+		Capabilities:       cloneStrings(input.Capabilities),
+		KnowledgeBaseIDs:   cloneStrings(input.KnowledgeBaseIDs),
+		RateLimitPerMinute: input.RateLimitPerMinute,
+		ExpiresAt:          input.ExpiresAt,
 	}
 }
 
 func APIKey(view identity.APIKeyView) httpapi.APIKey {
 	return httpapi.APIKey{
-		ID:               view.ID,
-		Name:             view.Name,
-		KeyPrefix:        view.KeyPrefix,
-		Capabilities:     cloneStrings(view.Capabilities),
-		KnowledgeBaseIDs: cloneStrings(view.KnowledgeBaseIDs),
-		ExpiresAt:        view.ExpiresAt,
-		RevokedAt:        view.RevokedAt,
-		LastUsedAt:       view.LastUsedAt,
-		CreatedAt:        view.CreatedAt,
+		ID:                 view.ID,
+		Name:               view.Name,
+		KeyPrefix:          view.KeyPrefix,
+		Capabilities:       cloneStrings(view.Capabilities),
+		KnowledgeBaseIDs:   cloneStrings(view.KnowledgeBaseIDs),
+		RateLimitPerMinute: view.RateLimitPerMinute,
+		ExpiresAt:          view.ExpiresAt,
+		RevokedAt:          view.RevokedAt,
+		LastUsedAt:         view.LastUsedAt,
+		CreatedAt:          view.CreatedAt,
 	}
 }
 

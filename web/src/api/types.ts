@@ -70,7 +70,7 @@ export type Conversation = DeepRequired<Schemas["Conversation"]>;
 
 export type StreamEvent = Schemas["StreamEvent"];
 
-export type APIKeyView = DeepRequired<Schemas["APIKey"]>;
+export type APIKeyView = WithOptional<DeepRequired<Schemas["APIKey"]>, "rateLimitPerMinute">;
 
 export type APIKeyCreateRequest = Schemas["APIKeyCreateRequest"];
 
@@ -511,3 +511,32 @@ export type DocumentOCRReview = WithOptional<
 };
 
 export type OCRPageRetryResult = DeepRequired<Schemas["OCRPageRetryResult"]>;
+
+export type MCPToolSummary = DeepRequired<Schemas["MCPToolSummary"]>;
+
+export type MCPConnectionTotals = DeepRequired<Schemas["MCPConnectionTotals"]>;
+
+export type MCPConnectionSummary = WithOptional<
+  Omit<DeepRequired<Schemas["MCPConnectionSummary"]>, "tools">,
+  "rateLimitPerMinute" | "expiresAt" | "revokedAt" | "lastUsedAt" | "lastCallAt" | "lastErrorCode" | "lastErrorAt" | "lastClient"
+> & {
+  tools: MCPToolSummary[];
+};
+
+export type MCPConnectionsResponse = {
+  windowDays: number;
+  totals: MCPConnectionTotals;
+  connections: MCPConnectionSummary[];
+};
+
+export type MCPInvocation = WithOptional<
+  DeepRequired<Schemas["MCPInvocation"]>,
+  "clientName" | "errorCode" | "requestId"
+>;
+
+export type MCPInvocationPage = {
+  items: MCPInvocation[];
+  total: number;
+  limit: number;
+  offset: number;
+};

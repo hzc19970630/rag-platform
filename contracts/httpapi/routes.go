@@ -388,6 +388,10 @@ var Routes = []Route{
 		Success: ok((*RetrievalQualitySummary)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/ops/quality/eval-runs", OperationID: "post_ops_quality_eval_runs", Tag: "operations",
 		Request: jsonBody((*RetrievalEvalRunRequest)(nil)), Success: created((*RetrievalEvalRun)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/ops/mcp/connections", OperationID: "get_ops_mcp_connections", Tag: "operations",
+		Success: ok((*MCPConnectionsResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/ops/mcp/invocations", OperationID: "get_ops_mcp_invocations", Tag: "operations",
+		Success: ok((*MCPInvocationPage)(nil)), Errors: commonErrors},
 
 	// model providers
 	{Method: http.MethodGet, Path: "/api/v1/models/catalog", OperationID: "get_models_catalog", Tag: "models",

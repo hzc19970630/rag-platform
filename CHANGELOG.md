@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- **B22-B MCP Connection Enhancements**:
+  - Added 3 authorization-checked MCP `ResourceTemplate` endpoints (`rag://knowledge-bases/{kbId}`, `rag://knowledge-bases/{kbId}/documents/{docId}`, `rag://documents/{docId}/content`) and live scoped `resources/list` discovery in `cmd/mcp`.
+  - Added 2 YAML-managed MCP Prompts (`grounded_answer`, `evidence_review`) backed by embedded `config/prompt_templates/mcp_*.yaml` with `RAG_MCP_PROMPT_DIR` override and API startup validation.
+  - Added single-KB / `RAG_DEFAULT_KNOWLEDGE_BASE_ID` automatic `knowledgeBaseId` omission (with loud error on ambiguous multi-KB keys), plus explicit bounded `search` `topK` (`1–50`) and `contextTokenLimit` (`500–8000`).
+  - Added per-key rate limiting (`rateLimitPerMinute` on `api_keys`, `AllowWithLimit` fixed-window limiter returning HTTP `429` + `Retry-After`) configurable in `/mcp` (default `60/min`) and `/ops`.
+  - Added RLS-isolated `mcp_tool_invocations` audit table (migration `0051_b22b_mcp_enhancement`), `X-MCP-Tool`/`X-MCP-Client` telemetry (strictly excluded from auth decisions), `/api/v1/ops/mcp/connections` & `/invocations` APIs, `/ops` "MCP 连接" tab, Prometheus counters & `alerts.yml` rules (`RagMcpToolErrorRate`, `RagMcpAuthDenialRate`, `RagMcpToolTimeoutRate`), and `AUDIT_RETENTION_DAYS` worker purge.
+  - Added zero-dependency `@rag-platform/mcp` (`npx`) and `rag-platform-mcp` (`uvx`) launchers with SHA-256 checksum verification (`packages/mcp-npm`, `packages/mcp-python`) plus `scripts/b22b_acceptance.sh` (`make b22b-acceptance`).
+
 ## [0.4.1] - 2026-12-28
 
 ### Fixed

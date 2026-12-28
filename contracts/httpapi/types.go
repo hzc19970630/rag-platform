@@ -88,22 +88,24 @@ type RefreshResponse struct {
 }
 
 type APIKeyCreateRequest struct {
-	Name             string     `json:"name" oa:"required"`
-	Capabilities     []string   `json:"capabilities"`
-	KnowledgeBaseIDs []string   `json:"knowledgeBaseIds"`
-	ExpiresAt        *time.Time `json:"expiresAt"`
+	Name               string     `json:"name" oa:"required"`
+	Capabilities       []string   `json:"capabilities"`
+	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
+	ExpiresAt          *time.Time `json:"expiresAt"`
 }
 
 type APIKey struct {
-	ID               string     `json:"id"`
-	Name             string     `json:"name"`
-	KeyPrefix        string     `json:"keyPrefix"`
-	Capabilities     []string   `json:"capabilities"`
-	KnowledgeBaseIDs []string   `json:"knowledgeBaseIds"`
-	ExpiresAt        *time.Time `json:"expiresAt,omitempty"`
-	RevokedAt        *time.Time `json:"revokedAt,omitempty"`
-	LastUsedAt       *time.Time `json:"lastUsedAt,omitempty"`
-	CreatedAt        time.Time  `json:"createdAt"`
+	ID                 string     `json:"id"`
+	Name               string     `json:"name"`
+	KeyPrefix          string     `json:"keyPrefix"`
+	Capabilities       []string   `json:"capabilities"`
+	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
+	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
+	RevokedAt          *time.Time `json:"revokedAt,omitempty"`
+	LastUsedAt         *time.Time `json:"lastUsedAt,omitempty"`
+	CreatedAt          time.Time  `json:"createdAt"`
 }
 
 type APIKeyList struct {
@@ -1254,10 +1256,12 @@ type EvidenceSet struct {
 }
 
 type SearchRequest struct {
-	Query           string   `json:"query"`
-	KnowledgeBaseID string   `json:"knowledgeBaseId"`
-	SessionOverride string   `json:"sessionOverride"`
-	TagIDs          []string `json:"tagIds"`
+	Query             string   `json:"query"`
+	KnowledgeBaseID   string   `json:"knowledgeBaseId"`
+	SessionOverride   string   `json:"sessionOverride"`
+	TagIDs            []string `json:"tagIds"`
+	TopK              *int     `json:"topK,omitempty"`
+	ContextTokenLimit *int     `json:"contextTokenLimit,omitempty"`
 }
 
 type ConversationCreateRequest struct {
@@ -2003,4 +2007,86 @@ type PresetCloneRequest struct {
 
 type PresetList struct {
 	Items []Preset `json:"items"`
+}
+
+type MCPToolSummary struct {
+	ToolName     string  `json:"toolName"`
+	TotalCalls   int64   `json:"totalCalls"`
+	SuccessCount int64   `json:"successCount"`
+	ErrorCount   int64   `json:"errorCount"`
+	AvgLatencyMS float64 `json:"avgLatencyMs"`
+	P95LatencyMS float64 `json:"p95LatencyMs"`
+}
+
+type MCPConnectionSummary struct {
+	APIKeyID            string           `json:"apiKeyId"`
+	APIKeyName          string           `json:"apiKeyName"`
+	KeyPrefix           string           `json:"keyPrefix"`
+	Status              string           `json:"status"`
+	Capabilities        []string         `json:"capabilities"`
+	KnowledgeBaseIDs    []string         `json:"knowledgeBaseIds"`
+	RateLimitPerMinute  *int             `json:"rateLimitPerMinute,omitempty"`
+	ExpiresAt           *time.Time       `json:"expiresAt,omitempty"`
+	RevokedAt           *time.Time       `json:"revokedAt,omitempty"`
+	LastUsedAt          *time.Time       `json:"lastUsedAt,omitempty"`
+	CreatedAt           time.Time        `json:"createdAt"`
+	TotalCalls          int64            `json:"totalCalls"`
+	SuccessCount        int64            `json:"successCount"`
+	ErrorCount          int64            `json:"errorCount"`
+	Denied403Count      int64            `json:"denied403Count"`
+	RateLimited429Count int64            `json:"rateLimited429Count"`
+	TimeoutCount        int64            `json:"timeoutCount"`
+	SuccessRate         float64          `json:"successRate"`
+	AvgLatencyMS        float64          `json:"avgLatencyMs"`
+	P95LatencyMS        float64          `json:"p95LatencyMs"`
+	LastCallAt          *time.Time       `json:"lastCallAt,omitempty"`
+	LastErrorCode       string           `json:"lastErrorCode,omitempty"`
+	LastErrorAt         *time.Time       `json:"lastErrorAt,omitempty"`
+	LastClient          string           `json:"lastClient,omitempty"`
+	Tools               []MCPToolSummary `json:"tools"`
+}
+
+type MCPConnectionTotals struct {
+	TotalConnections    int     `json:"totalConnections"`
+	ActiveConnections   int     `json:"activeConnections"`
+	RevokedConnections  int     `json:"revokedConnections"`
+	ExpiredConnections  int     `json:"expiredConnections"`
+	TotalCalls          int64   `json:"totalCalls"`
+	SuccessCount        int64   `json:"successCount"`
+	ErrorCount          int64   `json:"errorCount"`
+	Denied403Count      int64   `json:"denied403Count"`
+	RateLimited429Count int64   `json:"rateLimited429Count"`
+	TimeoutCount        int64   `json:"timeoutCount"`
+	SuccessRate         float64 `json:"successRate"`
+	AvgLatencyMS        float64 `json:"avgLatencyMs"`
+	P95LatencyMS        float64 `json:"p95LatencyMs"`
+}
+
+type MCPConnectionsResponse struct {
+	WindowDays  int                    `json:"windowDays"`
+	Totals      MCPConnectionTotals    `json:"totals" oa:"required"`
+	Connections []MCPConnectionSummary `json:"connections" oa:"required"`
+}
+
+type MCPInvocation struct {
+	ID         uint64    `json:"id"`
+	APIKeyID   string    `json:"apiKeyId"`
+	ActorID    string    `json:"actorId"`
+	ToolName   string    `json:"toolName"`
+	ClientName string    `json:"clientName,omitempty"`
+	Method     string    `json:"method"`
+	Path       string    `json:"path"`
+	StatusCode int       `json:"statusCode"`
+	Outcome    string    `json:"outcome"`
+	ErrorCode  string    `json:"errorCode,omitempty"`
+	DurationMS int64     `json:"durationMs"`
+	RequestID  string    `json:"requestId,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+type MCPInvocationPage struct {
+	Items  []MCPInvocation `json:"items" oa:"required"`
+	Total  int64           `json:"total"`
+	Limit  int             `json:"limit"`
+	Offset int             `json:"offset"`
 }

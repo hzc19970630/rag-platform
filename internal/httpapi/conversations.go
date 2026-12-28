@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -36,8 +37,13 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 			writeError(c, err)
 			return
 		}
+		sessionOverride, err := mergeSearchSessionOverride(input.SessionOverride, input.TopK, input.ContextTokenLimit)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
 		evidence, err := deps.Retrieval.Retrieve(c.Request.Context(), scope, retrieval.QueryInput{
-			RequestID: requestIDFor(c), Query: input.Query, KnowledgeBaseID: input.KnowledgeBaseID, SessionOverride: input.SessionOverride,
+			RequestID: requestIDFor(c), Query: input.Query, KnowledgeBaseID: input.KnowledgeBaseID, SessionOverride: sessionOverride,
 			TagIDs: input.TagIDs,
 		})
 		if err != nil {
@@ -221,4 +227,24 @@ func handleRequestEvents(c *gin.Context, deps ConversationDeps, cfg config.Confi
 			return
 		}
 	}
+}
+
+func mergeSearchSessionOverride(raw string, topK, contextTokenLimit *int) (string, error) {
+	if topK == nil && contextTokenLimit == nil {
+		return raw, nil
+	}
+	explicit := retrieval.ParamsOverride{TopK: topK, ContextTokenLimit: contextTokenLimit}
+	if err := retrieval.ValidateOverride(explicit); err != nil {
+		return "", err
+	}
+	base, err := retrieval.ParseOverride(raw)
+	if err != nil {
+		return "", err
+	}
+	merged := base.Overlay(explicit)
+	encoded, err := json.Marshal(merged)
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
 }
