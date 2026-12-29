@@ -15,19 +15,44 @@ import (
 const (
 	VisionModeInherit  = "inherit"
 	VisionModeModel    = "model"
+	VisionModeOffline  = "offline"
 	VisionModeDisabled = "disabled"
 
+	OfflineOCRModeOff      = "off"
+	OfflineOCRModeFallback = "fallback"
+	OfflineOCRModeOnly     = "only"
+	OfflineOCRModelPrefix  = "offline:"
+
 	visionModelDisabledSentinel = "__disabled__"
+	visionModelOfflineSentinel  = "__offline__"
 )
 
+// OfflineOCRModelName returns the canonical model identifier stored in
+// ocr_cache, page_coverage, and usage events for the B42 offline CPU OCR engine.
+func OfflineOCRModelName(engine string) string {
+	cleaned := strings.ToLower(strings.TrimSpace(engine))
+	if cleaned == "" {
+		cleaned = "auto"
+	}
+	return OfflineOCRModelPrefix + cleaned
+}
+
+// IsOfflineOCRModel reports whether modelName targets the local offline CPU OCR engine.
+func IsOfflineOCRModel(modelName string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(modelName)), OfflineOCRModelPrefix)
+}
+
 // VisionModelSetting describes how a tenant resolves its document OCR/vision
-// model: explicit database selection, deployment env fallback, or disabled.
+// model: explicit database selection, deployment env fallback, offline CPU OCR,
+// or disabled.
 type VisionModelSetting struct {
 	Mode            string `json:"mode"`
 	Model           string `json:"model"`
 	EffectiveModel  string `json:"effectiveModel"`
 	EffectiveSource string `json:"effectiveSource"`
 	DeploymentModel string `json:"deploymentModel"`
+	OfflineMode     string `json:"offlineMode"`
+	OfflineEngine   string `json:"offlineEngine"`
 }
 
 func (r *Registry) loadTenantVisionRaw(ctx context.Context, tenantID string) (string, error) {
@@ -55,13 +80,27 @@ func (r *Registry) GetVisionModelSetting(ctx context.Context, tenantID string) (
 	if err != nil {
 		return VisionModelSetting{}, err
 	}
+	offlineMode := r.offlineOCRMode
+	if offlineMode == "" {
+		offlineMode = OfflineOCRModeOff
+	}
+	offlineEngine := r.offlineOCREngine
+	if offlineEngine == "" {
+		offlineEngine = "auto"
+	}
 	setting := VisionModelSetting{
 		DeploymentModel: r.deploymentVisionModel,
+		OfflineMode:     offlineMode,
+		OfflineEngine:   offlineEngine,
 	}
 	switch {
 	case stored == visionModelDisabledSentinel:
 		setting.Mode = VisionModeDisabled
 		setting.EffectiveSource = "none"
+	case stored == visionModelOfflineSentinel:
+		setting.Mode = VisionModeOffline
+		setting.EffectiveModel = OfflineOCRModelName(offlineEngine)
+		setting.EffectiveSource = "offline"
 	case stored != "":
 		setting.Mode = VisionModeModel
 		setting.Model = stored
@@ -69,10 +108,17 @@ func (r *Registry) GetVisionModelSetting(ctx context.Context, tenantID string) (
 		setting.EffectiveSource = "tenant"
 	default:
 		setting.Mode = VisionModeInherit
-		if r.deploymentVisionModel != "" {
+		switch {
+		case offlineMode == OfflineOCRModeOnly:
+			setting.EffectiveModel = OfflineOCRModelName(offlineEngine)
+			setting.EffectiveSource = "offline"
+		case r.deploymentVisionModel != "":
 			setting.EffectiveModel = r.deploymentVisionModel
 			setting.EffectiveSource = "deployment"
-		} else {
+		case offlineMode == OfflineOCRModeFallback:
+			setting.EffectiveModel = OfflineOCRModelName(offlineEngine)
+			setting.EffectiveSource = "offline"
+		default:
 			setting.EffectiveSource = "none"
 		}
 	}
@@ -100,6 +146,8 @@ func (r *Registry) SetVisionModelSetting(ctx context.Context, tenantID string, a
 		nextValue = ""
 	case VisionModeDisabled:
 		nextValue = visionModelDisabledSentinel
+	case VisionModeOffline:
+		nextValue = visionModelOfflineSentinel
 	case VisionModeModel:
 		if modelName == "" {
 			return VisionModelSetting{}, apperror.Invalidf("vision model is required when mode is model")
@@ -109,7 +157,7 @@ func (r *Registry) SetVisionModelSetting(ctx context.Context, tenantID string, a
 		}
 		nextValue = modelName
 	default:
-		return VisionModelSetting{}, apperror.Invalidf("vision model mode must be inherit, model, or disabled")
+		return VisionModelSetting{}, apperror.Invalidf("vision model mode must be inherit, model, offline, or disabled")
 	}
 
 	if err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {

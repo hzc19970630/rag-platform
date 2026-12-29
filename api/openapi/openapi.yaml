@@ -4130,6 +4130,10 @@ components:
           type: string
         model:
           type: string
+        offlineEngine:
+          type: string
+        offlineMode:
+          type: string
       type: object
     VisionModelSettingUpdateRequest:
       properties:

@@ -277,6 +277,152 @@ func (x *RenderPageResponse) GetPages() []*OcrPage {
 	return nil
 }
 
+type RecognizePageRequest struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Content  []byte                 `protobuf:"bytes,1,opt,name=content,proto3" json:"content,omitempty"`
+	MimeType string                 `protobuf:"bytes,2,opt,name=mime_type,json=mimeType,proto3" json:"mime_type,omitempty"`
+	// Pluggable offline engine selector: auto | tesseract | rapidocr.
+	Engine string `protobuf:"bytes,3,opt,name=engine,proto3" json:"engine,omitempty"`
+	// Language hint for engines that accept language packs (e.g. chi_sim+eng).
+	Languages     string `protobuf:"bytes,4,opt,name=languages,proto3" json:"languages,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RecognizePageRequest) Reset() {
+	*x = RecognizePageRequest{}
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RecognizePageRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecognizePageRequest) ProtoMessage() {}
+
+func (x *RecognizePageRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecognizePageRequest.ProtoReflect.Descriptor instead.
+func (*RecognizePageRequest) Descriptor() ([]byte, []int) {
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *RecognizePageRequest) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+func (x *RecognizePageRequest) GetMimeType() string {
+	if x != nil {
+		return x.MimeType
+	}
+	return ""
+}
+
+func (x *RecognizePageRequest) GetEngine() string {
+	if x != nil {
+		return x.Engine
+	}
+	return ""
+}
+
+func (x *RecognizePageRequest) GetLanguages() string {
+	if x != nil {
+		return x.Languages
+	}
+	return ""
+}
+
+type RecognizePageResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Text          string                 `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
+	Engine        string                 `protobuf:"bytes,2,opt,name=engine,proto3" json:"engine,omitempty"`
+	ErrorCode     string                 `protobuf:"bytes,3,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	ErrorMessage  string                 `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	ElapsedMs     int32                  `protobuf:"varint,5,opt,name=elapsed_ms,json=elapsedMs,proto3" json:"elapsed_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RecognizePageResponse) Reset() {
+	*x = RecognizePageResponse{}
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RecognizePageResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RecognizePageResponse) ProtoMessage() {}
+
+func (x *RecognizePageResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RecognizePageResponse.ProtoReflect.Descriptor instead.
+func (*RecognizePageResponse) Descriptor() ([]byte, []int) {
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *RecognizePageResponse) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+func (x *RecognizePageResponse) GetEngine() string {
+	if x != nil {
+		return x.Engine
+	}
+	return ""
+}
+
+func (x *RecognizePageResponse) GetErrorCode() string {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return ""
+}
+
+func (x *RecognizePageResponse) GetErrorMessage() string {
+	if x != nil {
+		return x.ErrorMessage
+	}
+	return ""
+}
+
+func (x *RecognizePageResponse) GetElapsedMs() int32 {
+	if x != nil {
+		return x.ElapsedMs
+	}
+	return 0
+}
+
 type ParseDocumentResponse struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	SchemaVersion     string                 `protobuf:"bytes,1,opt,name=schema_version,json=schemaVersion,proto3" json:"schema_version,omitempty"`
@@ -315,7 +461,7 @@ type ParseDocumentResponse struct {
 
 func (x *ParseDocumentResponse) Reset() {
 	*x = ParseDocumentResponse{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[3]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -327,7 +473,7 @@ func (x *ParseDocumentResponse) String() string {
 func (*ParseDocumentResponse) ProtoMessage() {}
 
 func (x *ParseDocumentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[3]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -340,7 +486,7 @@ func (x *ParseDocumentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ParseDocumentResponse.ProtoReflect.Descriptor instead.
 func (*ParseDocumentResponse) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{3}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ParseDocumentResponse) GetSchemaVersion() string {
@@ -510,7 +656,7 @@ type SheetMeta struct {
 
 func (x *SheetMeta) Reset() {
 	*x = SheetMeta{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[4]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -522,7 +668,7 @@ func (x *SheetMeta) String() string {
 func (*SheetMeta) ProtoMessage() {}
 
 func (x *SheetMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[4]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -535,7 +681,7 @@ func (x *SheetMeta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SheetMeta.ProtoReflect.Descriptor instead.
 func (*SheetMeta) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{4}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *SheetMeta) GetName() string {
@@ -635,7 +781,7 @@ type TableMeta struct {
 
 func (x *TableMeta) Reset() {
 	*x = TableMeta{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[5]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -647,7 +793,7 @@ func (x *TableMeta) String() string {
 func (*TableMeta) ProtoMessage() {}
 
 func (x *TableMeta) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[5]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -660,7 +806,7 @@ func (x *TableMeta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableMeta.ProtoReflect.Descriptor instead.
 func (*TableMeta) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{5}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *TableMeta) GetSheet() string {
@@ -715,7 +861,7 @@ type DocumentBlock struct {
 
 func (x *DocumentBlock) Reset() {
 	*x = DocumentBlock{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[6]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -727,7 +873,7 @@ func (x *DocumentBlock) String() string {
 func (*DocumentBlock) ProtoMessage() {}
 
 func (x *DocumentBlock) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[6]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -740,7 +886,7 @@ func (x *DocumentBlock) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DocumentBlock.ProtoReflect.Descriptor instead.
 func (*DocumentBlock) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{6}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *DocumentBlock) GetBlockId() string {
@@ -815,7 +961,7 @@ type TableRow struct {
 
 func (x *TableRow) Reset() {
 	*x = TableRow{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[7]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -827,7 +973,7 @@ func (x *TableRow) String() string {
 func (*TableRow) ProtoMessage() {}
 
 func (x *TableRow) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[7]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -840,7 +986,7 @@ func (x *TableRow) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableRow.ProtoReflect.Descriptor instead.
 func (*TableRow) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{7}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *TableRow) GetCells() []string {
@@ -873,7 +1019,7 @@ type TableRowBatch struct {
 
 func (x *TableRowBatch) Reset() {
 	*x = TableRowBatch{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -885,7 +1031,7 @@ func (x *TableRowBatch) String() string {
 func (*TableRowBatch) ProtoMessage() {}
 
 func (x *TableRowBatch) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[8]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -898,7 +1044,7 @@ func (x *TableRowBatch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TableRowBatch.ProtoReflect.Descriptor instead.
 func (*TableRowBatch) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{8}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *TableRowBatch) GetSheet() string {
@@ -988,7 +1134,7 @@ type OcrPage struct {
 
 func (x *OcrPage) Reset() {
 	*x = OcrPage{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[9]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1000,7 +1146,7 @@ func (x *OcrPage) String() string {
 func (*OcrPage) ProtoMessage() {}
 
 func (x *OcrPage) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[9]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1013,7 +1159,7 @@ func (x *OcrPage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OcrPage.ProtoReflect.Descriptor instead.
 func (*OcrPage) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{9}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *OcrPage) GetPageNumber() int32 {
@@ -1092,7 +1238,7 @@ type OcrPageSkip struct {
 
 func (x *OcrPageSkip) Reset() {
 	*x = OcrPageSkip{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[10]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1104,7 +1250,7 @@ func (x *OcrPageSkip) String() string {
 func (*OcrPageSkip) ProtoMessage() {}
 
 func (x *OcrPageSkip) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[10]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1117,7 +1263,7 @@ func (x *OcrPageSkip) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OcrPageSkip.ProtoReflect.Descriptor instead.
 func (*OcrPageSkip) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{10}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *OcrPageSkip) GetPageNumber() int32 {
@@ -1146,7 +1292,7 @@ type ParseDocumentEvent struct {
 
 func (x *ParseDocumentEvent) Reset() {
 	*x = ParseDocumentEvent{}
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[11]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1158,7 +1304,7 @@ func (x *ParseDocumentEvent) String() string {
 func (*ParseDocumentEvent) ProtoMessage() {}
 
 func (x *ParseDocumentEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[11]
+	mi := &file_contracts_proto_docreader_v1_docreader_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1171,7 +1317,7 @@ func (x *ParseDocumentEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ParseDocumentEvent.ProtoReflect.Descriptor instead.
 func (*ParseDocumentEvent) Descriptor() ([]byte, []int) {
-	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{11}
+	return file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ParseDocumentEvent) GetBlocks() []*DocumentBlock {
@@ -1230,7 +1376,20 @@ const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
 	"\vtotal_pages\x18\x03 \x01(\x05R\n" +
 	"totalPages\x12)\n" +
 	"\x04page\x18\x04 \x01(\v2\x15.docreader.v1.OcrPageR\x04page\x12+\n" +
-	"\x05pages\x18\x05 \x03(\v2\x15.docreader.v1.OcrPageR\x05pages\"\xb8\x06\n" +
+	"\x05pages\x18\x05 \x03(\v2\x15.docreader.v1.OcrPageR\x05pages\"\x83\x01\n" +
+	"\x14RecognizePageRequest\x12\x18\n" +
+	"\acontent\x18\x01 \x01(\fR\acontent\x12\x1b\n" +
+	"\tmime_type\x18\x02 \x01(\tR\bmimeType\x12\x16\n" +
+	"\x06engine\x18\x03 \x01(\tR\x06engine\x12\x1c\n" +
+	"\tlanguages\x18\x04 \x01(\tR\tlanguages\"\xa6\x01\n" +
+	"\x15RecognizePageResponse\x12\x12\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\x12\x16\n" +
+	"\x06engine\x18\x02 \x01(\tR\x06engine\x12\x1d\n" +
+	"\n" +
+	"error_code\x18\x03 \x01(\tR\terrorCode\x12#\n" +
+	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\x12\x1d\n" +
+	"\n" +
+	"elapsed_ms\x18\x05 \x01(\x05R\telapsedMs\"\xb8\x06\n" +
 	"\x15ParseDocumentResponse\x12%\n" +
 	"\x0eschema_version\x18\x01 \x01(\tR\rschemaVersion\x12.\n" +
 	"\x13document_version_id\x18\x02 \x01(\tR\x11documentVersionId\x12!\n" +
@@ -1330,13 +1489,14 @@ const file_contracts_proto_docreader_v1_docreader_proto_rawDesc = "" +
 	"\asummary\x18\x02 \x01(\v2#.docreader.v1.ParseDocumentResponseR\asummary\x12:\n" +
 	"\n" +
 	"table_rows\x18\x03 \x03(\v2\x1b.docreader.v1.TableRowBatchR\ttableRows\x122\n" +
-	"\tocr_pages\x18\x04 \x03(\v2\x15.docreader.v1.OcrPageR\bocrPages2\xfd\x02\n" +
+	"\tocr_pages\x18\x04 \x03(\v2\x15.docreader.v1.OcrPageR\bocrPages2\xd7\x03\n" +
 	"\x0eDocumentReader\x12X\n" +
 	"\rParseDocument\x12\".docreader.v1.ParseDocumentRequest\x1a#.docreader.v1.ParseDocumentResponse\x12^\n" +
 	"\x13ParseDocumentStream\x12 .docreader.v1.ParseDocumentChunk\x1a#.docreader.v1.ParseDocumentResponse(\x01\x12]\n" +
 	"\x13ParseDocumentBlocks\x12 .docreader.v1.ParseDocumentChunk\x1a .docreader.v1.ParseDocumentEvent(\x010\x01\x12R\n" +
 	"\n" +
-	"RenderPage\x12 .docreader.v1.ParseDocumentChunk\x1a .docreader.v1.RenderPageResponse(\x01BNZLgithub.com/hzc19970630/rag-platform/services/docreader/generated;docreaderv1b\x06proto3"
+	"RenderPage\x12 .docreader.v1.ParseDocumentChunk\x1a .docreader.v1.RenderPageResponse(\x01\x12X\n" +
+	"\rRecognizePage\x12\".docreader.v1.RecognizePageRequest\x1a#.docreader.v1.RecognizePageResponseBNZLgithub.com/hzc19970630/rag-platform/services/docreader/generated;docreaderv1b\x06proto3"
 
 var (
 	file_contracts_proto_docreader_v1_docreader_proto_rawDescOnce sync.Once
@@ -1350,43 +1510,47 @@ func file_contracts_proto_docreader_v1_docreader_proto_rawDescGZIP() []byte {
 	return file_contracts_proto_docreader_v1_docreader_proto_rawDescData
 }
 
-var file_contracts_proto_docreader_v1_docreader_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_contracts_proto_docreader_v1_docreader_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_contracts_proto_docreader_v1_docreader_proto_goTypes = []any{
 	(*ParseDocumentRequest)(nil),  // 0: docreader.v1.ParseDocumentRequest
 	(*ParseDocumentChunk)(nil),    // 1: docreader.v1.ParseDocumentChunk
 	(*RenderPageResponse)(nil),    // 2: docreader.v1.RenderPageResponse
-	(*ParseDocumentResponse)(nil), // 3: docreader.v1.ParseDocumentResponse
-	(*SheetMeta)(nil),             // 4: docreader.v1.SheetMeta
-	(*TableMeta)(nil),             // 5: docreader.v1.TableMeta
-	(*DocumentBlock)(nil),         // 6: docreader.v1.DocumentBlock
-	(*TableRow)(nil),              // 7: docreader.v1.TableRow
-	(*TableRowBatch)(nil),         // 8: docreader.v1.TableRowBatch
-	(*OcrPage)(nil),               // 9: docreader.v1.OcrPage
-	(*OcrPageSkip)(nil),           // 10: docreader.v1.OcrPageSkip
-	(*ParseDocumentEvent)(nil),    // 11: docreader.v1.ParseDocumentEvent
+	(*RecognizePageRequest)(nil),  // 3: docreader.v1.RecognizePageRequest
+	(*RecognizePageResponse)(nil), // 4: docreader.v1.RecognizePageResponse
+	(*ParseDocumentResponse)(nil), // 5: docreader.v1.ParseDocumentResponse
+	(*SheetMeta)(nil),             // 6: docreader.v1.SheetMeta
+	(*TableMeta)(nil),             // 7: docreader.v1.TableMeta
+	(*DocumentBlock)(nil),         // 8: docreader.v1.DocumentBlock
+	(*TableRow)(nil),              // 9: docreader.v1.TableRow
+	(*TableRowBatch)(nil),         // 10: docreader.v1.TableRowBatch
+	(*OcrPage)(nil),               // 11: docreader.v1.OcrPage
+	(*OcrPageSkip)(nil),           // 12: docreader.v1.OcrPageSkip
+	(*ParseDocumentEvent)(nil),    // 13: docreader.v1.ParseDocumentEvent
 }
 var file_contracts_proto_docreader_v1_docreader_proto_depIdxs = []int32{
-	9,  // 0: docreader.v1.RenderPageResponse.page:type_name -> docreader.v1.OcrPage
-	9,  // 1: docreader.v1.RenderPageResponse.pages:type_name -> docreader.v1.OcrPage
-	6,  // 2: docreader.v1.ParseDocumentResponse.blocks:type_name -> docreader.v1.DocumentBlock
-	4,  // 3: docreader.v1.ParseDocumentResponse.sheets:type_name -> docreader.v1.SheetMeta
-	10, // 4: docreader.v1.ParseDocumentResponse.skipped_ocr_pages:type_name -> docreader.v1.OcrPageSkip
-	5,  // 5: docreader.v1.DocumentBlock.table:type_name -> docreader.v1.TableMeta
-	7,  // 6: docreader.v1.TableRowBatch.rows:type_name -> docreader.v1.TableRow
-	6,  // 7: docreader.v1.ParseDocumentEvent.blocks:type_name -> docreader.v1.DocumentBlock
-	3,  // 8: docreader.v1.ParseDocumentEvent.summary:type_name -> docreader.v1.ParseDocumentResponse
-	8,  // 9: docreader.v1.ParseDocumentEvent.table_rows:type_name -> docreader.v1.TableRowBatch
-	9,  // 10: docreader.v1.ParseDocumentEvent.ocr_pages:type_name -> docreader.v1.OcrPage
+	11, // 0: docreader.v1.RenderPageResponse.page:type_name -> docreader.v1.OcrPage
+	11, // 1: docreader.v1.RenderPageResponse.pages:type_name -> docreader.v1.OcrPage
+	8,  // 2: docreader.v1.ParseDocumentResponse.blocks:type_name -> docreader.v1.DocumentBlock
+	6,  // 3: docreader.v1.ParseDocumentResponse.sheets:type_name -> docreader.v1.SheetMeta
+	12, // 4: docreader.v1.ParseDocumentResponse.skipped_ocr_pages:type_name -> docreader.v1.OcrPageSkip
+	7,  // 5: docreader.v1.DocumentBlock.table:type_name -> docreader.v1.TableMeta
+	9,  // 6: docreader.v1.TableRowBatch.rows:type_name -> docreader.v1.TableRow
+	8,  // 7: docreader.v1.ParseDocumentEvent.blocks:type_name -> docreader.v1.DocumentBlock
+	5,  // 8: docreader.v1.ParseDocumentEvent.summary:type_name -> docreader.v1.ParseDocumentResponse
+	10, // 9: docreader.v1.ParseDocumentEvent.table_rows:type_name -> docreader.v1.TableRowBatch
+	11, // 10: docreader.v1.ParseDocumentEvent.ocr_pages:type_name -> docreader.v1.OcrPage
 	0,  // 11: docreader.v1.DocumentReader.ParseDocument:input_type -> docreader.v1.ParseDocumentRequest
 	1,  // 12: docreader.v1.DocumentReader.ParseDocumentStream:input_type -> docreader.v1.ParseDocumentChunk
 	1,  // 13: docreader.v1.DocumentReader.ParseDocumentBlocks:input_type -> docreader.v1.ParseDocumentChunk
 	1,  // 14: docreader.v1.DocumentReader.RenderPage:input_type -> docreader.v1.ParseDocumentChunk
-	3,  // 15: docreader.v1.DocumentReader.ParseDocument:output_type -> docreader.v1.ParseDocumentResponse
-	3,  // 16: docreader.v1.DocumentReader.ParseDocumentStream:output_type -> docreader.v1.ParseDocumentResponse
-	11, // 17: docreader.v1.DocumentReader.ParseDocumentBlocks:output_type -> docreader.v1.ParseDocumentEvent
-	2,  // 18: docreader.v1.DocumentReader.RenderPage:output_type -> docreader.v1.RenderPageResponse
-	15, // [15:19] is the sub-list for method output_type
-	11, // [11:15] is the sub-list for method input_type
+	3,  // 15: docreader.v1.DocumentReader.RecognizePage:input_type -> docreader.v1.RecognizePageRequest
+	5,  // 16: docreader.v1.DocumentReader.ParseDocument:output_type -> docreader.v1.ParseDocumentResponse
+	5,  // 17: docreader.v1.DocumentReader.ParseDocumentStream:output_type -> docreader.v1.ParseDocumentResponse
+	13, // 18: docreader.v1.DocumentReader.ParseDocumentBlocks:output_type -> docreader.v1.ParseDocumentEvent
+	2,  // 19: docreader.v1.DocumentReader.RenderPage:output_type -> docreader.v1.RenderPageResponse
+	4,  // 20: docreader.v1.DocumentReader.RecognizePage:output_type -> docreader.v1.RecognizePageResponse
+	16, // [16:21] is the sub-list for method output_type
+	11, // [11:16] is the sub-list for method input_type
 	11, // [11:11] is the sub-list for extension type_name
 	11, // [11:11] is the sub-list for extension extendee
 	0,  // [0:11] is the sub-list for field type_name
@@ -1403,7 +1567,7 @@ func file_contracts_proto_docreader_v1_docreader_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_contracts_proto_docreader_v1_docreader_proto_rawDesc), len(file_contracts_proto_docreader_v1_docreader_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

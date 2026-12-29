@@ -67,6 +67,8 @@ func newModelRegistry(db *gorm.DB, cfg config.Config, chatModel, rerankModel, em
 			model.CapabilityEmbedding: embeddingModel,
 		},
 		DeploymentVisionModel: strings.TrimSpace(cfg.Chat.OCRVisionModel),
+		OfflineOCRMode:        strings.TrimSpace(cfg.Chat.OCROfflineMode),
+		OfflineOCREngine:      strings.TrimSpace(cfg.Chat.OCROfflineEngine),
 		RequestsPerMinute:     cfg.Limits.TenantModelRequestsPerMinute,
 		Cipher:                cipher,
 		ProbeProvider:         probeProviderRoute,

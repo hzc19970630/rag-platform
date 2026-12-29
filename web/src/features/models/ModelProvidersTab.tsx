@@ -111,12 +111,14 @@ export function visionModelCandidates(items: ModelCatalogEntry[]): ModelCatalogE
 
 export function visionSelectionKey(setting?: Pick<VisionModelSetting, "mode" | "model">): string {
   if (setting?.mode === "model" && setting.model) return `model:${setting.model}`;
+  if (setting?.mode === "offline") return "offline";
   if (setting?.mode === "disabled") return "disabled";
   return "inherit";
 }
 
 export function visionUpdatePayloadFromKey(key: string): VisionModelSettingUpdateRequest {
   if (key === "disabled") return { mode: "disabled" };
+  if (key === "offline") return { mode: "offline" };
   if (key.startsWith("model:")) return { mode: "model", model: key.slice("model:".length) };
   return { mode: "inherit" };
 }
@@ -125,6 +127,7 @@ type ProviderCatalogLabels = {
   deploymentSource: string;
   inheritWithEnv: string;
   inheritUnset: string;
+  offline?: string;
   disabled: string;
   missingModel: string;
 };
@@ -178,6 +181,12 @@ export function summarizeProviderCatalog(
       label: labels.missingModel,
     });
   }
+  if (labels.offline) {
+    visionOptions.push({
+      value: "offline",
+      label: labels.offline,
+    });
+  }
   visionOptions.push({
     value: "disabled",
     label: labels.disabled,
@@ -194,6 +203,7 @@ export function summarizeProviderCatalog(
 function visionSourceTagColor(source?: VisionModelSetting["effectiveSource"]): string {
   if (source === "tenant") return "green";
   if (source === "deployment") return "blue";
+  if (source === "offline") return "cyan";
   return "default";
 }
 
@@ -206,6 +216,9 @@ function visionStatusLabel(
   }
   if (setting.effectiveSource === "tenant") {
     return t("admin.modelProviders.visionSourceTenant", { model: setting.effectiveModel });
+  }
+  if (setting.effectiveSource === "offline") {
+    return t("admin.modelProviders.visionSourceOffline", { model: setting.effectiveModel });
   }
   return t("admin.modelProviders.visionSourceDeployment", { model: setting.effectiveModel });
 }
@@ -326,6 +339,7 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
   const deploymentSourceLabel = t("admin.modelProviders.deploymentSource");
   const inheritWithEnvLabel = t("admin.modelProviders.visionInheritWithEnv", { model: deploymentVisionModel });
   const inheritUnsetLabel = t("admin.modelProviders.visionInheritUnset");
+  const offlineLabel = t("admin.modelProviders.visionOffline");
   const disabledLabel = t("admin.modelProviders.visionDisabled");
   const missingModelLabel = t("admin.modelProviders.visionMissingModel", { model: configuredVisionModel });
 
@@ -340,6 +354,7 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
       deploymentSource: deploymentSourceLabel,
       inheritWithEnv: inheritWithEnvLabel,
       inheritUnset: inheritUnsetLabel,
+      offline: offlineLabel,
       disabled: disabledLabel,
       missingModel: missingModelLabel,
     }),
@@ -350,6 +365,7 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
       deploymentSourceLabel,
       inheritWithEnvLabel,
       inheritUnsetLabel,
+      offlineLabel,
       disabledLabel,
       missingModelLabel,
     ],

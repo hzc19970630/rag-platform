@@ -107,9 +107,11 @@ describe("vision model helpers", () => {
     expect(visionSelectionKey(undefined)).toBe("inherit");
     expect(visionSelectionKey({ mode: "inherit", model: "" })).toBe("inherit");
     expect(visionSelectionKey({ mode: "disabled", model: "" })).toBe("disabled");
+    expect(visionSelectionKey({ mode: "offline", model: "" })).toBe("offline");
     expect(visionSelectionKey({ mode: "model", model: "qwen4-max" })).toBe("model:qwen4-max");
 
     expect(visionUpdatePayloadFromKey("inherit")).toEqual({ mode: "inherit" });
+    expect(visionUpdatePayloadFromKey("offline")).toEqual({ mode: "offline" });
     expect(visionUpdatePayloadFromKey("disabled")).toEqual({ mode: "disabled" });
     expect(visionUpdatePayloadFromKey("model:qwen4-max")).toEqual({ mode: "model", model: "qwen4-max" });
   });
@@ -241,7 +243,7 @@ describe("ModelProvidersTab vision card", () => {
 
     fireEvent.mouseDown(select);
     expect(screen.queryByText(i18n.t("admin.modelProviders.visionInheritWithEnv", { model: "qwen4-max" }))).not.toBeInTheDocument();
-    expect(document.querySelectorAll(".ant-select-item-option")).toHaveLength(2);
+    expect(document.querySelectorAll(".ant-select-item-option")).toHaveLength(3);
   });
 
   it("keeps deployment-sourced vision candidate when it matches deploymentModel", async () => {
@@ -254,6 +256,7 @@ describe("ModelProvidersTab vision card", () => {
         deploymentSource: "部署默认",
         inheritWithEnv: "跟随部署默认（.env: qwen4-max）",
         inheritUnset: "跟随部署默认（.env 未配置）",
+        offline: "离线轻量 CPU OCR",
         disabled: "关闭视觉识别",
         missingModel: "missing",
       },
@@ -261,7 +264,37 @@ describe("ModelProvidersTab vision card", () => {
     expect(summary.savedVisionKey).toBe("model:qwen4-max");
     expect(summary.visionOptions).toEqual([
       { value: "model:qwen4-max", label: "qwen4-max · 部署默认" },
+      { value: "offline", label: "离线轻量 CPU OCR" },
       { value: "disabled", label: "关闭视觉识别" },
     ]);
+  });
+
+  it("displays offline CPU OCR source badge when offline mode is active", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/models/providers")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/catalog")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/vision")) {
+        return new Response(JSON.stringify({
+          mode: "offline", model: "", effectiveModel: "offline:tesseract", effectiveSource: "offline", deploymentModel: "", offlineMode: "off", offlineEngine: "tesseract",
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <ModelProvidersTab active />
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText(i18n.t("admin.modelProviders.visionSourceOffline", { model: "offline:tesseract" }))).toBeInTheDocument();
   });
 });

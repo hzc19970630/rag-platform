@@ -457,10 +457,10 @@ func selectBestOCRCacheByPage(rows []models.OcrCache, activeVisionModel string) 
 	best := make(map[int]models.OcrCache)
 	scoreOf := func(row models.OcrCache) int {
 		score := 0
-		if activeVisionModel != "" && row.Model == activeVisionModel {
+		if activeVisionModel != "" && (row.Model == activeVisionModel || offlineEquivalent(row.Model, activeVisionModel)) {
 			score += 2
 		}
-		if row.PromptVersion == OCRPromptVersion || row.PromptVersion == visionLayoutVersion || row.PromptVersion == visionDescVersion {
+		if row.PromptVersion == OCRPromptVersion || row.PromptVersion == visionLayoutVersion || row.PromptVersion == visionDescVersion || row.PromptVersion == offlineOCRPromptVersion {
 			score++
 		}
 		return score
@@ -483,7 +483,8 @@ func ocrReviewFormat(filename, mimeType string) string {
 	switch {
 	case strings.HasSuffix(lowerName, ".pdf") || lowerMime == "application/pdf":
 		return "pdf"
-	case strings.HasSuffix(lowerName, ".pptx") || lowerMime == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+	case strings.HasSuffix(lowerName, ".pptx") || lowerMime == "application/vnd.openxmlformats-officedocument.presentationml.presentation" ||
+		strings.HasSuffix(lowerName, ".dps") || lowerMime == "application/ksdps":
 		return "pptx"
 	case strings.HasSuffix(lowerName, ".png") || strings.HasSuffix(lowerName, ".jpg") || strings.HasSuffix(lowerName, ".jpeg") || strings.HasSuffix(lowerName, ".webp") || strings.HasSuffix(lowerName, ".bmp") ||
 		lowerMime == "image/png" || lowerMime == "image/jpeg" || lowerMime == "image/webp" || lowerMime == "image/bmp" || lowerMime == "image/x-ms-bmp":

@@ -95,7 +95,7 @@ func main() {
 	if application.Tablehouse != nil {
 		pipeline.SetTableMaterializer(application.Tablehouse)
 	}
-	if application.Chatter != nil {
+	if application.Chatter != nil || application.Docreader != nil {
 		var resolver func(context.Context, string) (string, error)
 		var chainResolver func(context.Context, string, string) (modelregistry.VisionRoutePlan, error)
 		if application.Models != nil {
@@ -104,17 +104,24 @@ func main() {
 		}
 		pipeline.SetOCR(
 			ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
-				DB:            application.MaintenanceDB,
-				Chatter:       application.Chatter,
-				Model:         strings.TrimSpace(cfg.Chat.OCRVisionModel),
-				ModelResolver: resolver,
-				ChainResolver: chainResolver,
-				Governance:    application.Models,
-				PageTimeout:   time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
+				DB:                application.MaintenanceDB,
+				Chatter:           application.Chatter,
+				Model:             strings.TrimSpace(cfg.Chat.OCRVisionModel),
+				ModelResolver:     resolver,
+				ChainResolver:     chainResolver,
+				Governance:        application.Models,
+				OfflineRecognizer: application.Docreader,
+				OfflineEngine:     cfg.Chat.OCROfflineEngine,
+				OfflineLanguages:  cfg.Chat.OCROfflineLanguages,
+				PageTimeout:       time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
 			}),
 			time.Duration(cfg.Chat.OCRDocumentTimeoutSec)*time.Second,
 		)
-		logger.Info("ocr_transcriber_ready", "default_model", strings.TrimSpace(cfg.Chat.OCRVisionModel))
+		logger.Info("ocr_transcriber_ready",
+			"default_model", strings.TrimSpace(cfg.Chat.OCRVisionModel),
+			"offline_mode", cfg.Chat.OCROfflineMode,
+			"offline_engine", cfg.Chat.OCROfflineEngine,
+		)
 	}
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

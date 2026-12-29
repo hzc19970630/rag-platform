@@ -17,6 +17,8 @@ if _HERE not in sys.path:
 
 from docreader_pkg.shared import (  # noqa: E402
     DOCREADER_BLOCK_BATCH,
+    DPS_MIME,
+    ET_MIME,
     MAX_FILE_BYTES,
     MIB,
     PARSER_VERSION,
@@ -32,6 +34,7 @@ from docreader_pkg.shared import (  # noqa: E402
     SPOOL_SEMAPHORE,
     SPOOL_WAIT_SECONDS,
     WORD_MIME,
+    WPS_MIME,
     _STATS,
     _spool_capacity_bytes,
     _spool_release,
@@ -43,6 +46,11 @@ from docreader_pkg.shared import (  # noqa: E402
     block,
     docreader_pb2,
     docreader_pb2_grpc,
+)
+from docreader_pkg.offline_ocr import (  # noqa: E402
+    available_engines as offline_ocr_engines,
+    offline_ocr_available,
+    recognize_page_offline,
 )
 from docreader_pkg.office_parsers import parse_docx, parse_pptx, render_pptx_page  # noqa: E402
 from docreader_pkg.pdf_parser import parse_pdf, render_pdf_page  # noqa: E402
@@ -61,6 +69,7 @@ from docreader_pkg.text_parsers import (  # noqa: E402
     parse_text,
     render_image_page,
 )
+from docreader_pkg.wps_parsers import parse_dps, parse_et, parse_wps, render_dps_page  # noqa: E402
 
 def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
     lowered = filename.lower()
@@ -81,6 +90,12 @@ def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
         return parse_pdf(source, ocr_sink=ocr_sink, row_sink=row_sink)
     if lowered.endswith(".docx") or mime_type == WORD_MIME:
         return parse_docx(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
+    if lowered.endswith(".wps") or mime_type in (WPS_MIME, "application/vnd.ms-works", "application/wps-office.wps"):
+        return parse_wps(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
+    if lowered.endswith(".et") or mime_type in (ET_MIME, "application/et", "application/wps-office.et"):
+        return parse_et(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
+    if lowered.endswith(".dps") or mime_type in (DPS_MIME, "application/dps", "application/wps-office.dps"):
+        return parse_dps(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
     if lowered.endswith(".md") or mime_type in ("text/markdown", "text/x-markdown"):
         return parse_markdown(source, ocr_sink=ocr_sink)
     if lowered.endswith(".txt") or mime_type.startswith("text/"):
@@ -99,6 +114,8 @@ def render_page_content(filename, mime_type, source, target_page, purpose="previ
         return render_pdf_page(source, target_page, purpose=purpose)
     if lowered.endswith(".pptx") or mime_type == SLIDE_MIME:
         return render_pptx_page(source, filename, target_page, purpose=purpose)
+    if lowered.endswith(".dps") or mime_type in (DPS_MIME, "application/dps", "application/wps-office.dps"):
+        return render_dps_page(source, filename, target_page, purpose=purpose)
     raise ValueError("page_not_renderable")
 
 
@@ -384,13 +401,48 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
         finally:
             state.close()
 
+    def RecognizePage(self, request, context):
+        try:
+            timeout_sec = None
+            if context is not None:
+                rem = context.time_remaining()
+                if rem is not None and rem > 0:
+                    timeout_sec = min(float(rem), 300.0)
+            text, used_engine, elapsed_ms = recognize_page_offline(
+                request.content,
+                engine=request.engine,
+                languages=request.languages,
+                timeout_sec=timeout_sec,
+            )
+            return docreader_pb2.RecognizePageResponse(
+                text=text, engine=used_engine, elapsed_ms=elapsed_ms,
+            )
+        except TimeoutError as error:
+            return docreader_pb2.RecognizePageResponse(
+                error_code="ocr_timeout", error_message=str(error)[:500],
+            )
+        except ValueError as error:
+            code = str(error).split(":", 1)[0].strip() or "ocr_error"
+            return docreader_pb2.RecognizePageResponse(
+                error_code=code, error_message=str(error)[:500],
+            )
+        except Exception as error:  # noqa: BLE001
+            return docreader_pb2.RecognizePageResponse(
+                error_code="ocr_error", error_message=str(error)[:500],
+            )
+
 
 class HealthHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/healthz", "/readyz"):
-            payload = ('{"status":"ok","mode":"m2-grpc","ocr":%s,"spool_ok":%s,"spool_dir":"%s",'
+            engines_json = json.dumps(offline_ocr_engines())
+            payload = ('{"status":"ok","mode":"m2-grpc","ocr":%s,"offline_ocr":%s,'
+                       '"offline_ocr_engines":%s,"spool_ok":%s,"spool_dir":"%s",'
                        '"max_file_mb":%d,"spool_mb":%d,"spool_concurrency":%d}') % (
-                "true" if RENDER_AVAILABLE else "false", "true" if SPOOL_READY else "false", SPOOL_DIR,
+                "true" if RENDER_AVAILABLE else "false",
+                "true" if offline_ocr_available() else "false",
+                engines_json,
+                "true" if SPOOL_READY else "false", SPOOL_DIR,
                 MAX_FILE_BYTES // MIB, min(SPOOL_MAX_BYTES, _spool_capacity_bytes()) // MIB, SPOOL_CONCURRENCY,
             )
             payload = payload.encode("utf-8")

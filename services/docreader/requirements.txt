@@ -5,3 +5,6 @@ pypdf==7.2.0
 # B7a page rendering for vision-model OCR (Apache-2.0/BSD, no AGPL deps).
 pypdfium2==5.15.2
 pillow==13.0.0
+# B42 domestic WPS legacy OLE2 / BIFF8 parsing (BSD-2-Clause / BSD-3-Clause).
+olefile==0.47
+xlrd==2.0.2

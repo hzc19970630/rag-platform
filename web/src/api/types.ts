@@ -409,11 +409,11 @@ export type ModelProviderTestResult = WithOptional<
   "error"
 >;
 
-export type VisionModelMode = "inherit" | "model" | "disabled";
-export type VisionModelSource = "tenant" | "deployment" | "none";
+export type VisionModelMode = "inherit" | "model" | "offline" | "disabled";
+export type VisionModelSource = "tenant" | "deployment" | "offline" | "none";
 
 export type VisionModelSetting = Omit<
-  DeepRequired<Schemas["VisionModelSetting"]>,
+  WithOptional<DeepRequired<Schemas["VisionModelSetting"]>, "offlineMode" | "offlineEngine">,
   "mode" | "effectiveSource"
 > & {
   mode: VisionModelMode;

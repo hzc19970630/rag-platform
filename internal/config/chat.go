@@ -44,8 +44,17 @@ type ChatConfig struct {
 	// ToolTimeoutSec bounds one tool invocation.
 	ToolTimeoutSec int
 	// OCRVisionModel names the catalog chat model used to transcribe rendered
-	// pages. Empty disables OCR; scanned pages are then recorded as skipped.
+	// pages. Empty disables VLM OCR unless offline CPU OCR is enabled (B42).
 	OCRVisionModel string
+	// OCROfflineMode controls the B42 pluggable pure-intranet CPU OCR engine:
+	// off (default, preserve historical VLM-only semantics), fallback (use
+	// offline CPU OCR when no VLM is configured or VLM fails/hits budget cap),
+	// or only (force offline CPU OCR without calling any external VLM).
+	OCROfflineMode string
+	// OCROfflineEngine selects the offline OCR backend: auto | tesseract | rapidocr.
+	OCROfflineEngine string
+	// OCROfflineLanguages supplies language packs for offline OCR (e.g. chi_sim+eng).
+	OCROfflineLanguages string
 	// OCRPageTimeoutSec bounds one page transcription.
 	OCRPageTimeoutSec int
 	// OCRDocumentTimeoutSec bounds all transcriptions of one document.
@@ -102,6 +111,28 @@ func (c ChatConfig) Validate(appEnv string) error {
 	}
 	if c.OCRDocumentTimeoutSec < 0 {
 		return fmt.Errorf("OCR_DOCUMENT_TIMEOUT_SECONDS must be zero or positive")
+	}
+	offlineMode := strings.ToLower(strings.TrimSpace(c.OCROfflineMode))
+	switch offlineMode {
+	case "", "off", "fallback", "only":
+	default:
+		return fmt.Errorf("OCR_OFFLINE_MODE must be off, fallback, or only, got %q", c.OCROfflineMode)
+	}
+	offlineEngine := strings.ToLower(strings.TrimSpace(c.OCROfflineEngine))
+	switch offlineEngine {
+	case "", "auto", "tesseract", "rapidocr":
+	default:
+		return fmt.Errorf("OCR_OFFLINE_ENGINE must be auto, tesseract, or rapidocr, got %q", c.OCROfflineEngine)
+	}
+	if langs := strings.TrimSpace(c.OCROfflineLanguages); langs != "" {
+		if len(langs) > 64 {
+			return fmt.Errorf("OCR_OFFLINE_LANGUAGES must be at most 64 characters")
+		}
+		for _, r := range langs {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '+') {
+				return fmt.Errorf("OCR_OFFLINE_LANGUAGES contains invalid character %q", r)
+			}
+		}
 	}
 	if strings.TrimSpace(c.OCRVisionModel) != "" && c.Source == "local" {
 		return fmt.Errorf("OCR_VISION_MODEL requires CHAT_SOURCE=remote")

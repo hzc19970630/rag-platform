@@ -79,6 +79,10 @@ type Options struct {
 	Defaults map[model.Capability]string
 	// DeploymentVisionModel is the optional fallback OCR vision model from env.
 	DeploymentVisionModel string
+	// OfflineOCRMode controls B42 pure-intranet CPU OCR ("off" | "fallback" | "only").
+	OfflineOCRMode string
+	// OfflineOCREngine selects the offline OCR backend ("auto" | "tesseract" | "rapidocr").
+	OfflineOCREngine string
 	// RequestsPerMinute bounds catalog resolutions per tenant and capability.
 	// Zero disables the limit.
 	RequestsPerMinute int
@@ -98,6 +102,8 @@ type Options struct {
 type Registry struct {
 	db                    *gorm.DB
 	deploymentVisionModel string
+	offlineOCRMode        string
+	offlineOCREngine      string
 	requestsPerMinute     int
 	healthTTL             time.Duration
 	now                   func() time.Time
@@ -139,9 +145,19 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 	if recorder == nil {
 		recorder = metrics.Nop{}
 	}
+	offlineMode := strings.ToLower(strings.TrimSpace(options.OfflineOCRMode))
+	if offlineMode == "" {
+		offlineMode = OfflineOCRModeOff
+	}
+	offlineEngine := strings.ToLower(strings.TrimSpace(options.OfflineOCREngine))
+	if offlineEngine == "" {
+		offlineEngine = "auto"
+	}
 	registry := &Registry{
 		db:                    db,
 		deploymentVisionModel: strings.TrimSpace(options.DeploymentVisionModel),
+		offlineOCRMode:        offlineMode,
+		offlineOCREngine:      offlineEngine,
 		requestsPerMinute:     options.RequestsPerMinute,
 		healthTTL:             options.HealthTTL,
 		now:                   options.Now,

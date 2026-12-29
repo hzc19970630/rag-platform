@@ -23,6 +23,7 @@ const (
 	DocumentReader_ParseDocumentStream_FullMethodName = "/docreader.v1.DocumentReader/ParseDocumentStream"
 	DocumentReader_ParseDocumentBlocks_FullMethodName = "/docreader.v1.DocumentReader/ParseDocumentBlocks"
 	DocumentReader_RenderPage_FullMethodName          = "/docreader.v1.DocumentReader/RenderPage"
+	DocumentReader_RecognizePage_FullMethodName       = "/docreader.v1.DocumentReader/RecognizePage"
 )
 
 // DocumentReaderClient is the client API for DocumentReader service.
@@ -38,6 +39,9 @@ type DocumentReaderClient interface {
 	ParseDocumentBlocks(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[ParseDocumentChunk, ParseDocumentEvent], error)
 	// Single-page rendering: renders page N for human review or single-page OCR retry.
 	RenderPage(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[ParseDocumentChunk, RenderPageResponse], error)
+	// Offline CPU OCR recognition (B42): runs a pluggable, non-network local OCR
+	// engine inside the hardened docreader sandbox when no external VLM is active.
+	RecognizePage(ctx context.Context, in *RecognizePageRequest, opts ...grpc.CallOption) (*RecognizePageResponse, error)
 }
 
 type documentReaderClient struct {
@@ -97,6 +101,16 @@ func (c *documentReaderClient) RenderPage(ctx context.Context, opts ...grpc.Call
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DocumentReader_RenderPageClient = grpc.ClientStreamingClient[ParseDocumentChunk, RenderPageResponse]
 
+func (c *documentReaderClient) RecognizePage(ctx context.Context, in *RecognizePageRequest, opts ...grpc.CallOption) (*RecognizePageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RecognizePageResponse)
+	err := c.cc.Invoke(ctx, DocumentReader_RecognizePage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // DocumentReaderServer is the server API for DocumentReader service.
 // All implementations must embed UnimplementedDocumentReaderServer
 // for forward compatibility.
@@ -110,6 +124,9 @@ type DocumentReaderServer interface {
 	ParseDocumentBlocks(grpc.BidiStreamingServer[ParseDocumentChunk, ParseDocumentEvent]) error
 	// Single-page rendering: renders page N for human review or single-page OCR retry.
 	RenderPage(grpc.ClientStreamingServer[ParseDocumentChunk, RenderPageResponse]) error
+	// Offline CPU OCR recognition (B42): runs a pluggable, non-network local OCR
+	// engine inside the hardened docreader sandbox when no external VLM is active.
+	RecognizePage(context.Context, *RecognizePageRequest) (*RecognizePageResponse, error)
 	mustEmbedUnimplementedDocumentReaderServer()
 }
 
@@ -131,6 +148,9 @@ func (UnimplementedDocumentReaderServer) ParseDocumentBlocks(grpc.BidiStreamingS
 }
 func (UnimplementedDocumentReaderServer) RenderPage(grpc.ClientStreamingServer[ParseDocumentChunk, RenderPageResponse]) error {
 	return status.Errorf(codes.Unimplemented, "method RenderPage not implemented")
+}
+func (UnimplementedDocumentReaderServer) RecognizePage(context.Context, *RecognizePageRequest) (*RecognizePageResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RecognizePage not implemented")
 }
 func (UnimplementedDocumentReaderServer) mustEmbedUnimplementedDocumentReaderServer() {}
 func (UnimplementedDocumentReaderServer) testEmbeddedByValue()                        {}
@@ -192,6 +212,24 @@ func _DocumentReader_RenderPage_Handler(srv interface{}, stream grpc.ServerStrea
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type DocumentReader_RenderPageServer = grpc.ClientStreamingServer[ParseDocumentChunk, RenderPageResponse]
 
+func _DocumentReader_RecognizePage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecognizePageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(DocumentReaderServer).RecognizePage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: DocumentReader_RecognizePage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(DocumentReaderServer).RecognizePage(ctx, req.(*RecognizePageRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // DocumentReader_ServiceDesc is the grpc.ServiceDesc for DocumentReader service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -202,6 +240,10 @@ var DocumentReader_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ParseDocument",
 			Handler:    _DocumentReader_ParseDocument_Handler,
+		},
+		{
+			MethodName: "RecognizePage",
+			Handler:    _DocumentReader_RecognizePage_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

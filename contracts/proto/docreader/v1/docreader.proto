@@ -14,6 +14,9 @@ service DocumentReader {
   rpc ParseDocumentBlocks(stream ParseDocumentChunk) returns (stream ParseDocumentEvent);
   // Single-page rendering: renders page N for human review or single-page OCR retry.
   rpc RenderPage(stream ParseDocumentChunk) returns (RenderPageResponse);
+  // Offline CPU OCR recognition (B42): runs a pluggable, non-network local OCR
+  // engine inside the hardened docreader sandbox when no external VLM is active.
+  rpc RecognizePage(RecognizePageRequest) returns (RecognizePageResponse);
 }
 
 message ParseDocumentRequest {
@@ -45,6 +48,23 @@ message RenderPageResponse {
   int32 total_pages = 3;
   OcrPage page = 4;
   repeated OcrPage pages = 5;
+}
+
+message RecognizePageRequest {
+  bytes content = 1;
+  string mime_type = 2;
+  // Pluggable offline engine selector: auto | tesseract | rapidocr.
+  string engine = 3;
+  // Language hint for engines that accept language packs (e.g. chi_sim+eng).
+  string languages = 4;
+}
+
+message RecognizePageResponse {
+  string text = 1;
+  string engine = 2;
+  string error_code = 3;
+  string error_message = 4;
+  int32 elapsed_ms = 5;
 }
 
 message ParseDocumentResponse {

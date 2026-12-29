@@ -53,7 +53,7 @@ func TestLoadFromAppliesDefaults(t *testing.T) {
 	if cfg.EmbeddingChunkWarningThreshold != 5000 || cfg.EmbeddingMaxChunksPerDocument != 0 {
 		t.Fatalf("embedding budgets default: %d/%d", cfg.EmbeddingChunkWarningThreshold, cfg.EmbeddingMaxChunksPerDocument)
 	}
-	wantFormats := map[string]bool{"pdf-text": true, "docx": true, "xlsx": true, "csv": true, "pptx": true, "markdown": true, "txt": true, "html": true, "image-png": true, "image-jpeg": true, "image-webp": true, "image-bmp": true}
+	wantFormats := map[string]bool{"pdf-text": true, "docx": true, "xlsx": true, "csv": true, "pptx": true, "wps": true, "et": true, "dps": true, "markdown": true, "txt": true, "html": true, "image-png": true, "image-jpeg": true, "image-webp": true, "image-bmp": true}
 	if len(cfg.SupportedFormats) != len(wantFormats) {
 		t.Fatalf("SupportedFormats default: %v", cfg.SupportedFormats)
 	}
@@ -80,6 +80,28 @@ func TestLoadFromUploadSessionDefaultsAndValidation(t *testing.T) {
 	}
 	if cfg.HTTPReadTimeoutSeconds != 900 {
 		t.Fatalf("HTTPReadTimeoutSeconds default: %d", cfg.HTTPReadTimeoutSeconds)
+	}
+	if cfg.Chat.OCROfflineMode != "off" || cfg.Chat.OCROfflineEngine != "auto" || cfg.Chat.OCROfflineLanguages != "chi_sim+eng" {
+		t.Fatalf("unexpected offline OCR defaults: %+v", cfg.Chat)
+	}
+	for _, bad := range []map[string]string{
+		{"OCR_OFFLINE_MODE": "bogus"},
+		{"OCR_OFFLINE_ENGINE": "paddle"},
+		{"OCR_OFFLINE_LANGUAGES": "chi_sim;rm -rf /"},
+	} {
+		invalid := LoadFrom(lookupFrom(bad))
+		if err := invalid.Chat.Validate("development"); err == nil {
+			t.Fatalf("expected Chat.Validate error for %+v", bad)
+		}
+	}
+	for _, good := range []map[string]string{
+		{"OCR_OFFLINE_MODE": "fallback", "OCR_OFFLINE_ENGINE": "tesseract", "OCR_OFFLINE_LANGUAGES": "chi_sim+eng"},
+		{"OCR_OFFLINE_MODE": "only", "OCR_OFFLINE_ENGINE": "rapidocr"},
+	} {
+		valid := LoadFrom(lookupFrom(good))
+		if err := valid.Chat.Validate("development"); err != nil {
+			t.Fatalf("unexpected Chat.Validate error for %+v: %v", good, err)
+		}
 	}
 
 	overridden := LoadFrom(lookupFrom(map[string]string{

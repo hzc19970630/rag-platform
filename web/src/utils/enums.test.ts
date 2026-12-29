@@ -162,6 +162,8 @@ describe("enum label helpers", () => {
       }
       expect(answerFailureText(t, "unknown_code")).toBe(t("chat.failures.generic"));
       expect(documentFailureText(t, "unsupported_scanned_pdf")).toBe(t("document.failures.scannedPdf"));
+      expect(documentFailureText(t, "encrypted_document")).toBe(t("document.failures.encrypted"));
+      expect(documentFailureText(t, "unsupported_wps_binary")).toBe(t("document.failures.unsupportedWpsBinary"));
       expect(documentFailureText(t, "ocr_unavailable")).toBe(t("document.failures.ocrUnavailable"));
       expect(documentFailureText(t, "file_too_large")).toBe(t("document.failures.tooLarge"));
       expect(documentFailureText(t, "unknown_code")).toBe(t("document.failures.generic"));

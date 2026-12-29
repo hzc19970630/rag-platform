@@ -269,8 +269,15 @@ func (r *Registry) ResolveVisionChain(ctx context.Context, tenantID, knowledgeBa
 	if setting.Mode == VisionModeDisabled {
 		return VisionRoutePlan{}, nil
 	}
-	requested := make([]string, 0, 1+MaxFallbackModels)
-	if strings.TrimSpace(setting.EffectiveModel) != "" {
+	offlineModel := OfflineOCRModelName(setting.OfflineEngine)
+	if setting.Mode == VisionModeOffline || (setting.Mode == VisionModeInherit && setting.OfflineMode == OfflineOCRModeOnly) {
+		return VisionRoutePlan{
+			Primary:    offlineModel,
+			Candidates: []string{offlineModel},
+		}, nil
+	}
+	requested := make([]string, 0, 2+MaxFallbackModels)
+	if strings.TrimSpace(setting.EffectiveModel) != "" && !IsOfflineOCRModel(setting.EffectiveModel) {
 		requested = append(requested, strings.TrimSpace(setting.EffectiveModel))
 	}
 	if r.db != nil && strings.TrimSpace(knowledgeBaseID) != "" && r.hasTable(r.db, &models.KnowledgeBase{}, "knowledge_bases") {
@@ -287,6 +294,9 @@ func (r *Registry) ResolveVisionChain(ctx context.Context, tenantID, knowledgeBa
 	}
 	requested = normalizeUniqueList(requested)
 	if len(requested) == 0 {
+		if setting.OfflineMode == OfflineOCRModeFallback {
+			return VisionRoutePlan{Primary: offlineModel, Candidates: []string{offlineModel}}, nil
+		}
 		return VisionRoutePlan{}, nil
 	}
 
@@ -295,7 +305,7 @@ func (r *Registry) ResolveVisionChain(ctx context.Context, tenantID, knowledgeBa
 		return VisionRoutePlan{}, err
 	}
 
-	candidates := make([]string, 0, len(requested))
+	candidates := make([]string, 0, len(requested)+1)
 	var preFlightReason string
 	primarySkipped := false
 	for idx, name := range requested {
@@ -316,6 +326,9 @@ func (r *Registry) ResolveVisionChain(ctx context.Context, tenantID, knowledgeBa
 			primarySkipped = true
 			preFlightReason = reason
 		}
+	}
+	if setting.OfflineMode == OfflineOCRModeFallback {
+		candidates = append(candidates, offlineModel)
 	}
 	plan := VisionRoutePlan{
 		Primary:    requested[0],

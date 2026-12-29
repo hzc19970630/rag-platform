@@ -56,12 +56,15 @@ def _env_int(name, default):
         return default
 
 
-PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b7b-v1")
+PARSER_VERSION = os.getenv("PARSER_VERSION", "docreader-b42-v1")
 SCHEMA_VERSION = "NormalizedDocumentV1"
 
 WORD_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 SHEET_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SLIDE_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+WPS_MIME = "application/kswps"
+ET_MIME = "application/kset"
+DPS_MIME = "application/ksdps"
 
 NS_W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 NS_SML = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"

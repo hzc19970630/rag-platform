@@ -77,6 +77,7 @@ func VisionModelSetting(setting modelregistry.VisionModelSetting) httpapi.Vision
 		Mode: setting.Mode, Model: setting.Model,
 		EffectiveModel: setting.EffectiveModel, EffectiveSource: setting.EffectiveSource,
 		DeploymentModel: setting.DeploymentModel,
+		OfflineMode:     setting.OfflineMode, OfflineEngine: setting.OfflineEngine,
 	}
 }
 

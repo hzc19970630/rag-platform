@@ -105,6 +105,34 @@ func (c *Client) RenderPage(ctx context.Context, source ports.SourceObject, cont
 	return pageRenderFromResponse(response)
 }
 
+// RecognizePage invokes the sandboxed offline CPU OCR engine inside docreader
+// without touching any external network or LLM provider (B42).
+func (c *Client) RecognizePage(ctx context.Context, page ports.OCRPage, engine, languages string) (ports.OfflineOCRResult, error) {
+	response, err := c.reader.RecognizePage(ctx, &docreaderv1.RecognizePageRequest{
+		Content:   page.Content,
+		MimeType:  page.MimeType,
+		Engine:    engine,
+		Languages: languages,
+	})
+	if err != nil {
+		return ports.OfflineOCRResult{}, fmt.Errorf("docreader offline ocr: %w", err)
+	}
+	if response == nil {
+		return ports.OfflineOCRResult{}, fmt.Errorf("docreader offline ocr returned empty response")
+	}
+	if response.ErrorCode != "" {
+		if response.ErrorCode == "ocr_timeout" {
+			return ports.OfflineOCRResult{}, fmt.Errorf("%w: %s", context.DeadlineExceeded, response.ErrorMessage)
+		}
+		return ports.OfflineOCRResult{}, fmt.Errorf("%s: %s", response.ErrorCode, response.ErrorMessage)
+	}
+	return ports.OfflineOCRResult{
+		Text:      response.Text,
+		Engine:    response.Engine,
+		ElapsedMS: int(response.ElapsedMs),
+	}, nil
+}
+
 func sendSourceChunks(stream interface {
 	Send(*docreaderv1.ParseDocumentChunk) error
 }, header *docreaderv1.ParseDocumentChunk, content io.Reader, sizeBytes, chunkBytes int64) (bool, error) {

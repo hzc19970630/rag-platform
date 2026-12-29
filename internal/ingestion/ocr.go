@@ -23,12 +23,13 @@ import (
 const (
 	// OCRPromptVersion invalidates cached transcriptions when the default strict
 	// OCR instruction changes.
-	OCRPromptVersion    = "b7a-ocr-v1"
-	visionDescVersion   = "b7b-vision-desc-v1"
-	visionLayoutVersion = "b7b-vision-layout-v1"
-	visionModeOCR       = "ocr"
-	visionModeDescribe  = "describe"
-	visionModeLayout    = "layout"
+	OCRPromptVersion        = "b7a-ocr-v1"
+	visionDescVersion       = "b7b-vision-desc-v1"
+	visionLayoutVersion     = "b7b-vision-layout-v1"
+	offlineOCRPromptVersion = "b42-offline-ocr-v1"
+	visionModeOCR           = "ocr"
+	visionModeDescribe      = "describe"
+	visionModeLayout        = "layout"
 
 	ocrMaxAttempts = 2
 	ocrRetryDelay  = 200 * time.Millisecond
@@ -105,6 +106,20 @@ type PageCoverageEntry struct {
 	Model  string `json:"model,omitempty"`
 }
 
+// OfflineOCRResult holds one page's text recognized by a local CPU OCR engine.
+type OfflineOCRResult struct {
+	Text      string
+	Engine    string
+	ElapsedMS int
+}
+
+// OfflineOCRRecognizer runs a pluggable, non-network CPU OCR engine (typically
+// inside the hardened docreader sandbox) as a pure-intranet OCR option or
+// fallback when no external VLM is configured or reachable (B42).
+type OfflineOCRRecognizer interface {
+	RecognizePage(ctx context.Context, page OCRPage, engine, languages string) (OfflineOCRResult, error)
+}
+
 // OCRModelGovernance provides optional B41 budget checks, usage recording, and
 // fallback audit logging for vision OCR calls.
 type OCRModelGovernance interface {
@@ -125,6 +140,12 @@ type VisionOCRTranscriberOptions struct {
 	ChainResolver func(ctx context.Context, tenantID, knowledgeBaseID string) (modelregistry.VisionRoutePlan, error)
 	// Governance enforces model budgets, records token usage, and audits OCR fallbacks.
 	Governance OCRModelGovernance
+	// OfflineRecognizer executes local non-network CPU OCR (B42).
+	OfflineRecognizer OfflineOCRRecognizer
+	// OfflineEngine selects the offline backend: auto | tesseract | rapidocr.
+	OfflineEngine string
+	// OfflineLanguages sets the language packs (e.g. chi_sim+eng).
+	OfflineLanguages string
 	// PageTimeout bounds one page transcription; zero disables it.
 	PageTimeout time.Duration
 	// PromptVersion overrides OCRPromptVersion; empty uses the constant.
@@ -132,14 +153,17 @@ type VisionOCRTranscriberOptions struct {
 }
 
 type visionOCRTranscriber struct {
-	db            *gorm.DB
-	chatter       model.Chatter
-	model         string
-	modelResolver func(ctx context.Context, tenantID string) (string, error)
-	chainResolver func(ctx context.Context, tenantID, knowledgeBaseID string) (modelregistry.VisionRoutePlan, error)
-	governance    OCRModelGovernance
-	pageTimeout   time.Duration
-	promptVersion string
+	db                *gorm.DB
+	chatter           model.Chatter
+	model             string
+	modelResolver     func(ctx context.Context, tenantID string) (string, error)
+	chainResolver     func(ctx context.Context, tenantID, knowledgeBaseID string) (modelregistry.VisionRoutePlan, error)
+	governance        OCRModelGovernance
+	offlineRecognizer OfflineOCRRecognizer
+	offlineEngine     string
+	offlineLanguages  string
+	pageTimeout       time.Duration
+	promptVersion     string
 }
 
 // NewVisionOCRTranscriber builds the vision-model OCR implementation used by
@@ -150,10 +174,20 @@ func NewVisionOCRTranscriber(options VisionOCRTranscriberOptions) OCRTranscriber
 	if version == "" {
 		version = OCRPromptVersion
 	}
+	offlineEngine := strings.ToLower(strings.TrimSpace(options.OfflineEngine))
+	if offlineEngine == "" {
+		offlineEngine = "auto"
+	}
+	offlineLanguages := strings.TrimSpace(options.OfflineLanguages)
+	if offlineLanguages == "" {
+		offlineLanguages = "chi_sim+eng"
+	}
 	return &visionOCRTranscriber{
 		db: options.DB, chatter: options.Chatter,
 		model: strings.TrimSpace(options.Model), modelResolver: options.ModelResolver,
 		chainResolver: options.ChainResolver, governance: options.Governance,
+		offlineRecognizer: options.OfflineRecognizer,
+		offlineEngine:     offlineEngine, offlineLanguages: offlineLanguages,
 		pageTimeout: options.PageTimeout, promptVersion: version,
 	}
 }
@@ -181,15 +215,23 @@ func (t *visionOCRTranscriber) EnabledFor(ctx context.Context, tenantID string) 
 	return t.EnabledForKB(ctx, tenantID, "")
 }
 
-// EnabledForKB reports whether vision transcription has at least one candidate
-// model for (tenantID, knowledgeBaseID), including KB OCR fallback chains.
+// EnabledForKB reports whether vision transcription has at least one runnable
+// candidate model (VLM or offline CPU OCR) for (tenantID, knowledgeBaseID).
 func (t *visionOCRTranscriber) EnabledForKB(ctx context.Context, tenantID, knowledgeBaseID string) bool {
 	ctx = withOCRTenant(ctx, tenantID)
-	if t.chatter == nil {
-		return false
-	}
 	plan := t.chainFor(ctx, tenantID, knowledgeBaseID)
-	return len(plan.Candidates) > 0
+	for _, candidate := range plan.Candidates {
+		if modelregistry.IsOfflineOCRModel(candidate) {
+			if t.offlineRecognizer != nil {
+				return true
+			}
+			continue
+		}
+		if t.chatter != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *visionOCRTranscriber) chainFor(ctx context.Context, tenantID, knowledgeBaseID string) modelregistry.VisionRoutePlan {
@@ -266,7 +308,7 @@ func (t *visionOCRTranscriber) RetryPage(ctx context.Context, tenantID, contentH
 func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, contentHash string, page OCRPage, opts OCRTranscribeOptions) (OCRTranscript, error) {
 	ctx = withOCRTenant(ctx, tenantID)
 	plan := t.chainFor(ctx, tenantID, page.KnowledgeBaseID)
-	if t.chatter == nil || len(plan.Candidates) == 0 {
+	if len(plan.Candidates) == 0 {
 		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: no active vision model is configured")
 	}
 	instruction, query, version := t.visionSpec(page)
@@ -276,31 +318,90 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 			return OCRTranscript{Text: text, Model: cachedModel}, nil
 		}
 	}
-	if t.governance != nil {
-		if _, budgetErr := t.governance.CheckBudget(ctx, tenantID, page.KnowledgeBaseID, "ocr", "", "system"); budgetErr != nil {
-			return OCRTranscript{SkipReason: OCRSkipBudgetExhausted}, budgetErr
+
+	candidates := plan.Candidates
+	hasVLM, hasOffline := false, false
+	firstOfflineIdx := -1
+	for idx, c := range candidates {
+		if modelregistry.IsOfflineOCRModel(c) {
+			hasOffline = true
+			if firstOfflineIdx < 0 {
+				firstOfflineIdx = idx
+			}
+		} else {
+			hasVLM = true
 		}
 	}
-	if plan.PreFlightFrom != "" && t.governance != nil {
-		t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", plan.PreFlightFrom, plan.Candidates[0], plan.PreFlightReason, "", "system")
+	if !hasOffline && t.chatter == nil {
+		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: no active vision model is configured")
+	}
+	if !hasVLM && t.offlineRecognizer == nil {
+		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: offline OCR recognizer is not configured")
 	}
 
 	primaryModel := plan.Primary
 	if primaryModel == "" {
-		primaryModel = plan.Candidates[0]
+		primaryModel = candidates[0]
+	}
+
+	// Offline CPU OCR uses zero external tokens/cost, so budget hard caps only
+	// govern runnable VLM candidates. When a VLM budget cap is hit and an offline
+	// CPU OCR fallback is present in the chain, transparently degrade to offline OCR.
+	budgetFallback := false
+	if hasVLM && t.chatter != nil && t.governance != nil {
+		if _, budgetErr := t.governance.CheckBudget(ctx, tenantID, page.KnowledgeBaseID, "ocr", "", "system"); budgetErr != nil {
+			if hasOffline && t.offlineRecognizer != nil && firstOfflineIdx >= 0 {
+				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidates[0], candidates[firstOfflineIdx], "budget_exceeded", "", "system")
+				candidates = candidates[firstOfflineIdx:]
+				budgetFallback = true
+			} else {
+				return OCRTranscript{SkipReason: OCRSkipBudgetExhausted}, budgetErr
+			}
+		}
+	}
+	if !budgetFallback && plan.PreFlightFrom != "" && t.governance != nil {
+		t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", plan.PreFlightFrom, candidates[0], plan.PreFlightReason, "", "system")
 	}
 
 	var (
-		response  model.ChatResponse
-		usedModel string
-		lastErr   error
-		anyVision bool
+		response          model.ChatResponse
+		usedModel         string
+		usedPromptVersion = version
+		lastErr           error
+		anyVision         bool
 	)
-	for idx, candidate := range plan.Candidates {
-		if !model.ChatterSupportsVisionFor(ctx, t.chatter, candidate) {
+	for idx, candidate := range candidates {
+		if modelregistry.IsOfflineOCRModel(candidate) {
+			if t.offlineRecognizer == nil {
+				lastErr = apperror.Invalidf("vision_unavailable: offline OCR recognizer is not configured")
+				continue
+			}
+			anyVision = true
+			if ctx.Err() != nil {
+				return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
+			}
+			offlineRes, err := t.recognizePageOffline(ctx, candidate, page)
+			if err == nil {
+				engine := strings.TrimSpace(offlineRes.Engine)
+				if engine == "" {
+					engine = offlineEngineFromModel(candidate, t.offlineEngine)
+				}
+				usedModel = modelregistry.OfflineOCRModelName(engine)
+				usedPromptVersion = offlineOCRPromptVersion
+				response = model.ChatResponse{Text: offlineRes.Text, Model: usedModel}
+				break
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
+			}
+			continue
+		}
+
+		if t.chatter == nil || !model.ChatterSupportsVisionFor(ctx, t.chatter, candidate) {
 			lastErr = apperror.Invalidf("vision_unavailable: configured model %s does not support vision", candidate)
-			if idx+1 < len(plan.Candidates) && t.governance != nil {
-				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, plan.Candidates[idx+1], "vision_unsupported", "", "system")
+			if idx+1 < len(candidates) && t.governance != nil {
+				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, candidates[idx+1], "vision_unsupported", "", "system")
 			}
 			continue
 		}
@@ -308,7 +409,7 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		attempts := ocrMaxAttempts
 		// When backup vision models are available, try the current candidate once
 		// before failing over on 429/5xx/circuit-open so we do not double-stall.
-		if idx+1 < len(plan.Candidates) {
+		if idx+1 < len(candidates) {
 			attempts = 1
 		}
 		var err error
@@ -319,6 +420,7 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 			response, err = t.completePage(ctx, candidate, instruction, query, page)
 			if err == nil {
 				usedModel = candidate
+				usedPromptVersion = version
 				break
 			}
 			if errors.Is(err, model.ErrVisionUnsupported) {
@@ -339,7 +441,7 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 			break
 		}
 		lastErr = err
-		if idx+1 >= len(plan.Candidates) {
+		if idx+1 >= len(candidates) {
 			break
 		}
 		reason, eligible := resilience.FallbackReason(err)
@@ -350,9 +452,9 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 			break
 		}
 		slog.Warn("ocr_model_fallback", "tenant_id", tenantID, "knowledge_base_id", page.KnowledgeBaseID,
-			"from_model", candidate, "to_model", plan.Candidates[idx+1], "reason", reason, "page", page.PageNumber)
+			"from_model", candidate, "to_model", candidates[idx+1], "reason", reason, "page", page.PageNumber)
 		if t.governance != nil {
-			t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, plan.Candidates[idx+1], reason, "", "system")
+			t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, candidates[idx+1], reason, "", "system")
 		}
 	}
 
@@ -366,14 +468,19 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		return OCRTranscript{SkipReason: OCRSkipError}, lastErr
 	}
 	if t.governance != nil {
+		provider := ""
+		if modelregistry.IsOfflineOCRModel(usedModel) {
+			provider = "offline"
+		}
 		if recordErr := t.governance.RecordUsage(ctx, modelregistry.UsageRecordInput{
 			TenantID:         tenantID,
 			KnowledgeBaseID:  page.KnowledgeBaseID,
 			Operation:        "ocr",
 			Model:            usedModel,
+			Provider:         provider,
 			PromptTokens:     response.PromptTokens,
 			CompletionTokens: response.CompletionTokens,
-			FallbackUsed:     usedModel != primaryModel || plan.PreFlightFrom != "",
+			FallbackUsed:     usedModel != primaryModel && !offlineEquivalent(usedModel, primaryModel) || plan.PreFlightFrom != "",
 			PrimaryModel:     primaryModel,
 			ActorID:          "system",
 		}); recordErr != nil {
@@ -381,10 +488,37 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		}
 	}
 	text := sanitizeOCRText(response.Text)
-	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, usedModel, version, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil && opts.OverwriteCache {
+	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, usedModel, usedPromptVersion, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil && opts.OverwriteCache {
 		return OCRTranscript{}, fmt.Errorf("store retried ocr cache: %w", storeErr)
 	}
 	return OCRTranscript{Text: text, Model: usedModel}, nil
+}
+
+func (t *visionOCRTranscriber) recognizePageOffline(ctx context.Context, modelName string, page OCRPage) (OfflineOCRResult, error) {
+	if t.pageTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.pageTimeout)
+		defer cancel()
+	}
+	engine := offlineEngineFromModel(modelName, t.offlineEngine)
+	return t.offlineRecognizer.RecognizePage(ctx, page, engine, t.offlineLanguages)
+}
+
+func offlineEngineFromModel(modelName, fallback string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(modelName))
+	if strings.HasPrefix(trimmed, modelregistry.OfflineOCRModelPrefix) {
+		if engine := strings.TrimPrefix(trimmed, modelregistry.OfflineOCRModelPrefix); engine != "" {
+			return engine
+		}
+	}
+	if cleaned := strings.ToLower(strings.TrimSpace(fallback)); cleaned != "" {
+		return cleaned
+	}
+	return "auto"
+}
+
+func offlineEquivalent(usedModel, primaryModel string) bool {
+	return modelregistry.IsOfflineOCRModel(usedModel) && strings.EqualFold(strings.TrimSpace(primaryModel), modelregistry.OfflineOCRModelName("auto"))
 }
 
 func (t *visionOCRTranscriber) completePage(ctx context.Context, modelName, instruction, query string, page OCRPage) (model.ChatResponse, error) {
@@ -417,39 +551,77 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// cachedAny looks up cached OCR transcriptions across all candidate models in a
-// single SQL query and returns the highest-priority candidate's cached text.
+// cachedAny looks up cached OCR transcriptions across all candidate models
+// (both VLM and offline CPU OCR) in a single SQL query and returns the
+// highest-priority candidate's cached text.
 func (t *visionOCRTranscriber) cachedAny(ctx context.Context, tenantID, contentHash string, page int, candidates []string, promptVersion string) (string, string, bool) {
 	if t.db == nil || strings.TrimSpace(contentHash) == "" || len(candidates) == 0 {
 		return "", "", false
 	}
-	if len(candidates) == 1 {
-		var entry models.OcrCache
-		err := tenantdb.MustScoped(t.db.WithContext(ctx), tenantID).
-			Select("model", "text").
-			Where("content_hash = ? AND page = ? AND model = ? AND prompt_version = ?",
-				contentHash, page, candidates[0], promptVersion).
-			Take(&entry).Error
-		if err != nil {
-			return "", "", false
+	queryModels := make([]string, 0, len(candidates)+2)
+	seenModels := make(map[string]struct{}, len(candidates)+2)
+	addModel := func(name string) {
+		if _, dup := seenModels[name]; !dup {
+			seenModels[name] = struct{}{}
+			queryModels = append(queryModels, name)
 		}
-		return entry.Text, candidates[0], true
+	}
+	hasOffline, hasVLM := false, false
+	for _, c := range candidates {
+		if modelregistry.IsOfflineOCRModel(c) {
+			hasOffline = true
+			addModel(c)
+			if strings.EqualFold(c, modelregistry.OfflineOCRModelName("auto")) {
+				addModel(modelregistry.OfflineOCRModelName("rapidocr"))
+				addModel(modelregistry.OfflineOCRModelName("tesseract"))
+			}
+		} else {
+			hasVLM = true
+			addModel(c)
+		}
+	}
+	versions := make([]string, 0, 2)
+	if hasVLM {
+		versions = append(versions, promptVersion)
+	}
+	if hasOffline {
+		versions = append(versions, offlineOCRPromptVersion)
 	}
 	var entries []models.OcrCache
 	err := tenantdb.MustScoped(t.db.WithContext(ctx), tenantID).
-		Select("model", "text").
-		Where("content_hash = ? AND page = ? AND prompt_version = ? AND model IN ?",
-			contentHash, page, promptVersion, candidates).
+		Select("model", "prompt_version", "text").
+		Where("content_hash = ? AND page = ? AND prompt_version IN ? AND model IN ?",
+			contentHash, page, versions, queryModels).
 		Find(&entries).Error
 	if err != nil || len(entries) == 0 {
 		return "", "", false
 	}
-	byModel := make(map[string]string, len(entries))
+	type cacheKey struct {
+		model         string
+		promptVersion string
+	}
+	byKey := make(map[cacheKey]string, len(entries))
 	for _, entry := range entries {
-		byModel[entry.Model] = entry.Text
+		byKey[cacheKey{model: entry.Model, promptVersion: entry.PromptVersion}] = entry.Text
 	}
 	for _, candidate := range candidates {
-		if text, ok := byModel[candidate]; ok {
+		if modelregistry.IsOfflineOCRModel(candidate) {
+			checkList := []string{candidate}
+			if strings.EqualFold(candidate, modelregistry.OfflineOCRModelName("auto")) {
+				checkList = []string{
+					modelregistry.OfflineOCRModelName("rapidocr"),
+					modelregistry.OfflineOCRModelName("tesseract"),
+					candidate,
+				}
+			}
+			for _, m := range checkList {
+				if text, ok := byKey[cacheKey{model: m, promptVersion: offlineOCRPromptVersion}]; ok {
+					return text, m, true
+				}
+			}
+			continue
+		}
+		if text, ok := byKey[cacheKey{model: candidate, promptVersion: promptVersion}]; ok {
 			return text, candidate, true
 		}
 	}

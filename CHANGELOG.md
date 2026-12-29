@@ -7,8 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
 ### Added
 
+- **B42 国产 WPS 格式支持与纯内网离线轻量 CPU OCR 备选**:
+  - 在 [formats](internal/contracts/formats/formats.go) 与前端上传控件注册国产 WPS 三格式（`.wps` / `.et` / `.dps`，共 15 种格式，`PARSER_VERSION=docreader-b42-v1`）；在只读沙箱 [docreader](services/docreader/docreader_pkg/wps_parsers.py) 落地 ZIP/OOXML 封装与历史 OLE2 二进制/RTF/HTML WPS 解析（抽取正文、结构化表格、BIFF8 `.et` 表格流式入 `tablehouse` 与内嵌图片，并终态拒绝加密文档 `encrypted_document`）。
+  - 在 [docreader.proto](contracts/proto/docreader/v1/docreader.proto) 新增 `RecognizePage` gRPC 接口，在 [offline_ocr.py](services/docreader/docreader_pkg/offline_ocr.py) 实现可插拔纯内网 CPU OCR（镜像默认内置 Apache-2.0 Tesseract 5 + `chi_sim`/`eng` 离线模型，支持可选 `INSTALL_RAPIDOCR=1` 扩展），运行时不联网、零 GPU、零 Token 消耗。
+  - 新增 `OCR_OFFLINE_MODE`（`off` / `fallback` / `only`）、`OCR_OFFLINE_ENGINE`、`OCR_OFFLINE_LANGUAGES` 配置及组织级热切换 `mode=offline`（[vision.go](internal/modelregistry/vision.go)、[ModelProvidersTab](web/src/features/models/ModelProvidersTab.tsx)）；在 [ocr.go](internal/ingestion/ocr.go) 与 [ocr_review.go](internal/ingestion/ocr_review.go) 完整复用 `ocr_cache`、`page_coverage`、B41 预算/降级审计与 `OcrReviewDrawer` 逐页复核/单页重跑，并新增 [b42_acceptance.sh](scripts/b42_acceptance.sh)（`make b42-acceptance`）。
 - **B41 模型成本预算告警与 Chat/OCR 模型 Fallback 链**:
   - 新增迁移 `0053_b41_model_budgets_and_fallbacks`：为 `model_catalog_entries` 增加内部估算单价提示（`input_cost_per_million_usd` / `output_cost_per_million_usd`，仅用于成本治理与预警，非商业计费），为 `knowledge_bases` 增加有序备用链（`chat_fallback_models` / `ocr_fallback_models`），并新增全 RLS 强制隔离表 `model_budget_policies` 与 `model_usage_events`（注册进 [tables.go](internal/platform/tenantdb/tables.go)，`worker` 保留清理 ≥90 天）。
   - 在 [modelregistry](internal/modelregistry/budgets.go)、[fallbacks.go](internal/modelregistry/fallbacks.go)、[resilience](internal/platform/resilience/resilience.go)、[conversation](internal/conversation/fallback.go) 与 [ingestion](internal/ingestion/ocr.go) 实现组织/知识库日/月 Token 与估算费用统计、预警阈值与可选硬上限（HTTP `429 quota_exceeded`），以及 Chat / OCR / Table QA 在预检失败、429 或首包前 5xx/熔断时的有序透明降级与 `model_fallback` 审计；落地 `turnOutputGuard` 硬护栏确保一旦输出正文字节或 `tool_call` 事件后绝不跨模型重放。

@@ -53,6 +53,18 @@ var specs = []Spec{
 		return value == "" || value == "text/csv" || value == "application/csv" || value == "text/plain"
 	}},
 	{Name: "pptx", MIME: "application/vnd.openxmlformats-officedocument.presentationml.presentation", Extensions: []string{".pptx"}, Accepts: exact("application/vnd.openxmlformats-officedocument.presentationml.presentation")},
+	// B42 domestic Kingsoft WPS Office formats (.wps / .et / .dps). Browsers
+	// often report application/octet-stream, application/zip, or legacy Office
+	// MIMEs for WPS extensions, so accept those alongside canonical WPS MIMEs.
+	{Name: "wps", MIME: "application/kswps", Extensions: []string{".wps"}, Accepts: func(value string) bool {
+		return value == "" || value == "application/kswps" || value == "application/vnd.ms-works" || value == "application/wps-office.wps" || value == "application/octet-stream" || value == "application/zip" || value == "application/msword" || value == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	}},
+	{Name: "et", MIME: "application/kset", Extensions: []string{".et"}, Accepts: func(value string) bool {
+		return value == "" || value == "application/kset" || value == "application/et" || value == "application/wps-office.et" || value == "application/octet-stream" || value == "application/zip" || value == "application/vnd.ms-excel" || value == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}},
+	{Name: "dps", MIME: "application/ksdps", Extensions: []string{".dps"}, Accepts: func(value string) bool {
+		return value == "" || value == "application/ksdps" || value == "application/dps" || value == "application/wps-office.dps" || value == "application/octet-stream" || value == "application/zip" || value == "application/vnd.ms-powerpoint" || value == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	}},
 	{Name: "html", MIME: "text/html", Extensions: []string{".html", ".htm"}, Accepts: func(value string) bool {
 		return value == "" || value == "text/html" || value == "application/xhtml+xml" || strings.HasPrefix(value, "text/")
 	}},

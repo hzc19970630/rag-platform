@@ -1913,6 +1913,8 @@ type VisionModelSetting struct {
 	EffectiveModel  string `json:"effectiveModel"`
 	EffectiveSource string `json:"effectiveSource"`
 	DeploymentModel string `json:"deploymentModel"`
+	OfflineMode     string `json:"offlineMode,omitempty"`
+	OfflineEngine   string `json:"offlineEngine,omitempty"`
 }
 
 type VisionModelSettingUpdateRequest struct {

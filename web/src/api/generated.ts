@@ -4330,6 +4330,8 @@ export interface components {
             effectiveSource?: string;
             mode?: string;
             model?: string;
+            offlineEngine?: string;
+            offlineMode?: string;
         };
         VisionModelSettingUpdateRequest: {
             mode: string;

@@ -283,6 +283,8 @@ const DOCUMENT_FAILURE_KEYS: Record<string, string> = {
   unsupported_scanned_pdf: "document.failures.scannedPdf",
   unsupported_legacy_office: "document.failures.legacyOffice",
   unsupported_corrupt_document: "document.failures.corrupt",
+  encrypted_document: "document.failures.encrypted",
+  unsupported_wps_binary: "document.failures.unsupportedWpsBinary",
   document_too_complex: "document.failures.tooComplex",
   file_too_large: "document.failures.tooLarge",
   unsupported_mime_type: "document.failures.unsupportedMime",

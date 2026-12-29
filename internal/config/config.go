@@ -14,7 +14,7 @@ import (
 )
 
 // DefaultParserVersion must stay in sync with services/docreader/docreader_pkg/shared.py.
-const DefaultParserVersion = "docreader-b7b-v1"
+const DefaultParserVersion = "docreader-b42-v1"
 
 type Config struct {
 	APIAddr string
@@ -337,6 +337,9 @@ func LoadFrom(lookup Lookup) Config {
 			ToolMaxCalls:           int(reader.positive("CHAT_TOOL_MAX_CALLS", 8)),
 			ToolTimeoutSec:         int(reader.positive("CHAT_TOOL_TIMEOUT_SECONDS", 20)),
 			OCRVisionModel:         strings.TrimSpace(value(lookup, "OCR_VISION_MODEL", "")),
+			OCROfflineMode:         strings.ToLower(strings.TrimSpace(value(lookup, "OCR_OFFLINE_MODE", "off"))),
+			OCROfflineEngine:       strings.ToLower(strings.TrimSpace(value(lookup, "OCR_OFFLINE_ENGINE", "auto"))),
+			OCROfflineLanguages:    strings.TrimSpace(value(lookup, "OCR_OFFLINE_LANGUAGES", "chi_sim+eng")),
 			OCRPageTimeoutSec:      int(reader.nonNegative("OCR_PAGE_TIMEOUT_SECONDS", 30)),
 			OCRDocumentTimeoutSec:  int(reader.nonNegative("OCR_DOCUMENT_TIMEOUT_SECONDS", 0)),
 		},

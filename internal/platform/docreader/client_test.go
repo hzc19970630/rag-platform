@@ -49,6 +49,54 @@ func (earlyRejectServer) RenderPage(stream docreaderv1.DocumentReader_RenderPage
 	})
 }
 
+func (earlyRejectServer) RecognizePage(_ context.Context, req *docreaderv1.RecognizePageRequest) (*docreaderv1.RecognizePageResponse, error) {
+	if req.Engine == "timeout" {
+		return &docreaderv1.RecognizePageResponse{ErrorCode: "ocr_timeout", ErrorMessage: "timed out"}, nil
+	}
+	if req.Engine == "broken" {
+		return &docreaderv1.RecognizePageResponse{ErrorCode: "offline_ocr_unavailable", ErrorMessage: "missing binary"}, nil
+	}
+	return &docreaderv1.RecognizePageResponse{
+		Text:      "离线识别结果 2026",
+		Engine:    "tesseract",
+		ElapsedMs: 32,
+	}, nil
+}
+
+func TestRecognizePageRoundTripAndErrors(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := grpc.NewServer()
+	docreaderv1.RegisterDocumentReaderServer(server, earlyRejectServer{})
+	go func() { _ = server.Serve(listener) }()
+	defer server.Stop()
+
+	client, err := New(listener.Addr().String())
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := client.RecognizePage(ctx, ports.OCRPage{MimeType: "image/png", Content: []byte("png")}, "auto", "chi_sim+eng")
+	if err != nil {
+		t.Fatalf("RecognizePage: %v", err)
+	}
+	if res.Text != "离线识别结果 2026" || res.Engine != "tesseract" || res.ElapsedMS != 32 {
+		t.Fatalf("unexpected offline ocr result: %+v", res)
+	}
+	if _, err := client.RecognizePage(ctx, ports.OCRPage{Content: []byte("png")}, "timeout", ""); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on ocr_timeout, got %v", err)
+	}
+	if _, err := client.RecognizePage(ctx, ports.OCRPage{Content: []byte("png")}, "broken", ""); err == nil {
+		t.Fatal("expected error on offline_ocr_unavailable")
+	}
+}
+
 func TestRenderPageRoundTripAndErrorCode(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

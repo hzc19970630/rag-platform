@@ -38,7 +38,7 @@ import { FolderACLModal } from "../settings/FolderACLModal";
 import { UploadQueueModal } from "../upload/UploadQueueModal";
 import { useUploadQueue } from "../upload/useUploadQueue";
 
-const accept = ".pdf,.docx,.xlsx,.csv,.pptx,.md,.txt,.html,.htm,.png,.jpg,.jpeg,.webp,.bmp";
+const accept = ".pdf,.docx,.xlsx,.csv,.pptx,.wps,.et,.dps,.md,.txt,.html,.htm,.png,.jpg,.jpeg,.webp,.bmp";
 const EMPTY_FOLDERS: Folder[] = [];
 const EMPTY_TAGS: TagView[] = [];
 

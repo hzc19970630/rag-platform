@@ -149,3 +149,151 @@ func TestVisionOCRFallbackDoesNotSwitchOn400(t *testing.T) {
 	}
 	_ = errors.New("")
 }
+
+type fakeOfflineOCRRecognizer struct {
+	calls     int
+	lastEng   string
+	lastLangs string
+	res       OfflineOCRResult
+	err       error
+}
+
+func (f *fakeOfflineOCRRecognizer) RecognizePage(_ context.Context, _ OCRPage, engine, languages string) (OfflineOCRResult, error) {
+	f.calls++
+	f.lastEng = engine
+	f.lastLangs = languages
+	if f.err != nil {
+		return OfflineOCRResult{}, f.err
+	}
+	return f.res, nil
+}
+
+func TestOfflineCPUOCRPureAirGappedCacheAndVLMFallback(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.OcrCache{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+
+	// 1) Pure air-gapped offline OCR mode (Chatter == nil, zero external calls).
+	offline := &fakeOfflineOCRRecognizer{
+		res: OfflineOCRResult{Text: "离线 CPU 识别发票编号 INV-4200", Engine: "tesseract", ElapsedMS: 45},
+	}
+	gov := &fakeOCRGovernance{}
+	airGapped := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		DB:                db,
+		Chatter:           nil,
+		OfflineRecognizer: offline,
+		OfflineEngine:     "auto",
+		OfflineLanguages:  "chi_sim+eng",
+		ChainResolver: func(context.Context, string, string) (modelregistry.VisionRoutePlan, error) {
+			return modelregistry.VisionRoutePlan{
+				Primary:    "offline:auto",
+				Candidates: []string{"offline:auto"},
+			}, nil
+		},
+		Governance: gov,
+	})
+
+	if checker, ok := airGapped.(interface {
+		EnabledForKB(context.Context, string, string) bool
+	}); !ok || !checker.EnabledForKB(context.Background(), "tenant-a", "kb-1") {
+		t.Fatal("expected offline-only OCR transcriber to be enabled without Chatter")
+	}
+
+	first := airGapped.Transcribe(context.Background(), "tenant-a", "scan-hash-1", OCRPage{
+		KnowledgeBaseID: "kb-1", PageNumber: 1, MimeType: "image/jpeg", Content: []byte("scan"),
+	})
+	if first.SkipReason != "" || first.Model != "offline:tesseract" || first.Text != "离线 CPU 识别发票编号 INV-4200" {
+		t.Fatalf("unexpected offline OCR result: %+v", first)
+	}
+	if offline.calls != 1 || offline.lastEng != "auto" || offline.lastLangs != "chi_sim+eng" {
+		t.Fatalf("unexpected offline recognizer call: calls=%d eng=%q langs=%q", offline.calls, offline.lastEng, offline.lastLangs)
+	}
+	if len(gov.usage) != 1 || gov.usage[0].Model != "offline:tesseract" || gov.usage[0].Provider != "offline" || gov.usage[0].PromptTokens != 0 || gov.usage[0].FallbackUsed {
+		t.Fatalf("unexpected offline usage record: %+v", gov.usage)
+	}
+
+	// Second call hits ocr_cache (offline:auto expands to offline:tesseract in 1 SQL query).
+	second := airGapped.Transcribe(context.Background(), "tenant-a", "scan-hash-1", OCRPage{
+		KnowledgeBaseID: "kb-1", PageNumber: 1, MimeType: "image/jpeg", Content: []byte("scan"),
+	})
+	if second.Text != first.Text || second.Model != "offline:tesseract" || offline.calls != 1 {
+		t.Fatalf("expected offline cache hit without second call: %+v calls=%d", second, offline.calls)
+	}
+
+	// 2) Hybrid VLM -> offline fallback when VLM returns 429 OR hits budget cap.
+	chatter := &scriptedOCRChatter{
+		handle: func(req model.ChatRequest) (model.ChatResponse, error) {
+			return model.ChatResponse{}, resilience.ProviderStatusError(429, "vlm rate limited")
+		},
+	}
+	gov2 := &fakeOCRGovernance{}
+	hybrid := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		DB:                db,
+		Chatter:           chatter,
+		OfflineRecognizer: offline,
+		OfflineEngine:     "tesseract",
+		ChainResolver: func(context.Context, string, string) (modelregistry.VisionRoutePlan, error) {
+			return modelregistry.VisionRoutePlan{
+				Primary:    "vlm-primary",
+				Candidates: []string{"vlm-primary", "offline:tesseract"},
+			}, nil
+		},
+		Governance: gov2,
+	})
+	fbRes := hybrid.Transcribe(context.Background(), "tenant-a", "scan-hash-2", OCRPage{
+		KnowledgeBaseID: "kb-1", PageNumber: 1, MimeType: "image/jpeg", Content: []byte("scan2"),
+	})
+	if fbRes.SkipReason != "" || fbRes.Model != "offline:tesseract" {
+		t.Fatalf("expected VLM 429 fallback to offline:tesseract, got %+v", fbRes)
+	}
+	if len(gov2.audits) != 1 || gov2.audits[0] != "ocr:vlm-primary->offline:tesseract:http_429" {
+		t.Fatalf("expected fallback audit for VLM->offline, got %v", gov2.audits)
+	}
+
+	// When VLM budget hard cap is exceeded, offline fallback degrades cleanly without calling VLM!
+	gov2.budgetErr = apperror.ErrQuotaExceeded
+	callsBefore := len(chatter.calls)
+	budgetRes := hybrid.Transcribe(context.Background(), "tenant-a", "scan-hash-3", OCRPage{
+		KnowledgeBaseID: "kb-1", PageNumber: 1, MimeType: "image/jpeg", Content: []byte("scan3"),
+	})
+	if budgetRes.SkipReason != "" || budgetRes.Model != "offline:tesseract" {
+		t.Fatalf("expected budget-capped VLM to fall back to offline:tesseract, got %+v", budgetRes)
+	}
+	if len(chatter.calls) != callsBefore {
+		t.Fatalf("budget-capped VLM must not be called before offline fallback")
+	}
+	if len(gov2.audits) != 2 || gov2.audits[1] != "ocr:vlm-primary->offline:tesseract:budget_exceeded" {
+		t.Fatalf("expected budget_exceeded fallback audit, got %v", gov2.audits)
+	}
+
+	// 3) Hybrid chain with Chatter == nil must skip VLM budget gate and run offline OCR directly.
+	gov3 := &fakeOCRGovernance{budgetErr: apperror.ErrQuotaExceeded}
+	noChatterHybrid := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		DB:                db,
+		Chatter:           nil,
+		OfflineRecognizer: offline,
+		OfflineEngine:     "tesseract",
+		ChainResolver: func(context.Context, string, string) (modelregistry.VisionRoutePlan, error) {
+			return modelregistry.VisionRoutePlan{
+				Primary:    "vlm-primary",
+				Candidates: []string{"vlm-primary", "offline:tesseract"},
+			}, nil
+		},
+		Governance: gov3,
+	})
+	noChatRes := noChatterHybrid.Transcribe(context.Background(), "tenant-a", "scan-hash-4", OCRPage{
+		KnowledgeBaseID: "kb-1", PageNumber: 1, MimeType: "image/jpeg", Content: []byte("scan4"),
+	})
+	if noChatRes.SkipReason != "" || noChatRes.Model != "offline:tesseract" {
+		t.Fatalf("expected nil-Chatter hybrid chain to run offline:tesseract, got %+v", noChatRes)
+	}
+	if len(gov3.audits) != 1 || gov3.audits[0] != "ocr:vlm-primary->offline:tesseract:vision_unsupported" {
+		t.Fatalf("expected single vision_unsupported fallback audit without bogus budget audit, got %v", gov3.audits)
+	}
+}
