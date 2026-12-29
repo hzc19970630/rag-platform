@@ -20,6 +20,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { randomUUID } from "../utils/uuid";
 import { useNavigate } from "react-router-dom";
 import { streamAnswer, type AnswerStreamPhase } from "../api/answerStream";
 import { api, jsonInit } from "../api/client";
@@ -109,7 +110,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
       await streamAnswer({
         conversationId: conversation.id,
         query,
-        requestId: crypto.randomUUID(),
+        requestId: randomUUID(),
         signal: controller.signal,
         onStatus: setStreamPhase,
         onEvent: (event: StreamEvent) => {

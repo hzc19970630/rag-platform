@@ -26,7 +26,7 @@ services:
       - ../observability/alerts.yml:/etc/prometheus/alerts.yml:ro
       - prometheus-data:/prometheus
     ports:
-      - "9092:9090"
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:9092:9090"
     networks:
       - backend
       - tools
@@ -39,7 +39,7 @@ services:
       - ../observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager-data:/alertmanager
     ports:
-      - "9093:9093"
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:9093:9093"
     networks:
       - backend
       - tools
@@ -55,7 +55,7 @@ services:
       - ../observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:3000:3000"
     depends_on:
       - prometheus
     networks:

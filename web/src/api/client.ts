@@ -1,5 +1,6 @@
 import { apiErrorDetail, friendlyApiMessage, friendlyStatusMessage, friendlyTimeoutMessage } from "./errorMessages";
 import type { DocumentView, StreamEvent } from "./types";
+import { randomUUID } from "../utils/uuid";
 
 function isLoopbackHost(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
@@ -179,7 +180,7 @@ export function uploadDocument(knowledgeBaseId: string, file: File, documentId?:
   if (folderId) form.append("folder_id", folderId);
   return api<DocumentView>(`/knowledge-bases/${knowledgeBaseId}/documents`, {
     method: "POST",
-    headers: { "Idempotency-Key": `web-${crypto.randomUUID()}` },
+    headers: { "Idempotency-Key": `web-${randomUUID()}` },
     body: form,
     timeoutMs: UPLOAD_TIMEOUT_MS,
   });

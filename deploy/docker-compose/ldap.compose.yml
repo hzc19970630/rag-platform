@@ -23,7 +23,7 @@ services:
     volumes:
       - ../ldap/bootstrap.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-bootstrap.ldif:ro
     ports:
-      - "3890:389"
+      - "${INFRA_BIND_ADDR:-127.0.0.1}:3890:389"
     networks:
       - backend
       - tools

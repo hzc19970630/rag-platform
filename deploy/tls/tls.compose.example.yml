@@ -1,0 +1,37 @@
+# Example TLS reverse-proxy overlay for shared LAN or production deployments.
+#
+# Prerequisites:
+#   1. Place TLS certificate & key in deploy/tls/certs/tls.crt and tls.key.
+#   2. Build static web assets (`cd web && npm ci && VITE_API_BASE_URL=/api/v1 npm run build`)
+#      so API requests route same-origin through `/api/v1` into web/dist.
+#   3. In .env, set:
+#        APP_ENV=production
+#        CONFIG_PROFILE=on-prem   # or saas
+#        TENANT_RLS_MODE=enforce
+#        DEV_AUTH_ENABLED=false
+#        AUTH_COOKIE_SECURE=true
+#        API_PUBLIC_URL=https://rag.example.com
+#        WEB_PUBLIC_URL=https://rag.example.com
+#        HTTP_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+#      (narrow HTTP_TRUSTED_PROXIES to your actual Docker bridge subnet in prod)
+#   4. Pin the nginx image with `@sha256:...` before merging into production.
+#
+# Usage:
+#   docker compose --env-file .env \
+#     -f deploy/docker-compose/docker-compose.yml \
+#     -f deploy/tls/tls.compose.example.yml up -d --no-deps api worker proxy
+services:
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${TLS_BIND_ADDR:-0.0.0.0}:${HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+      - ../../web/dist:/srv/rag-web:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - frontend

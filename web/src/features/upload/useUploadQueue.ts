@@ -8,6 +8,7 @@ import {
   uploadSessionPart,
   type UploadSession,
 } from "../../api/client";
+import { randomUUID } from "../../utils/uuid";
 
 export type UploadJobStatus = "queued" | "running" | "done" | "failed" | "canceled";
 
@@ -32,7 +33,7 @@ export function resumeKey(knowledgeBaseId: string, file: File): string {
 
 export function createUploadJobs(files: File[]): UploadJob[] {
   return files.map((file) => ({
-    id: crypto.randomUUID(),
+    id: randomUUID(),
     file,
     name: file.name,
     size: file.size,
@@ -114,7 +115,7 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
           sizeBytes: job.file.size,
           mimeType: job.file.type,
           folderId: currentFolder || undefined,
-        }, `web-${crypto.randomUUID()}`);
+        }, `web-${randomUUID()}`);
       }
       localStorage.setItem(resumeKey(kbId, job.file), session.id);
       patch(job.id, { uploadId: session.id });
