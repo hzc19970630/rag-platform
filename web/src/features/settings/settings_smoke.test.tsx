@@ -258,7 +258,7 @@ describe("settings panels", () => {
     expect(document.body.textContent).toContain(knowledgeBase.name);
   });
 
-  it("renders and submits the schema form", async () => {
+  it("renders and submits the schema form without a redundant inherit option on boolean fields", async () => {
     const onSave = vi.fn(async () => undefined);
     const onClear = vi.fn(async () => undefined);
     renderPanel(
@@ -272,9 +272,78 @@ describe("settings panels", () => {
         onClear={onClear}
       />,
     );
-    expect(screen.getByRole("button", { name: /保\s*存/ })).toBeInTheDocument();
+    const saveButton = screen.getByRole("button", { name: /保\s*存/ });
+    expect(saveButton).toBeInTheDocument();
+    expect(saveButton).toBeDisabled();
     expect(onSave).not.toHaveBeenCalled();
     expect(onClear).not.toHaveBeenCalled();
+
+    const rerankSelect = screen.getByLabelText(i18n.t("retrieval.rerank_enabled"));
+    fireEvent.mouseDown(rerankSelect);
+    expect(screen.queryByText(new RegExp(i18n.t("common.inherit") + "\\s*\\("))).not.toBeInTheDocument();
+    const optionTexts = [...document.querySelectorAll(".ant-select-item-option-content")].map((el) => el.textContent);
+    expect(optionTexts).toEqual(["true", "false"]);
+
+    fireEvent.click(document.querySelector('.ant-select-item-option[title="true"]') as HTMLElement);
+    expect(saveButton).not.toBeDisabled();
+    fireEvent.click(saveButton);
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({ rerank_enabled: true }));
+  });
+
+  it("defaults ModelSettings dropdowns to the effective deployment models without an overlapping inherit option", async () => {
+    const savedBodies: Record<string, unknown>[] = [];
+    stubFetch((url, init) => {
+      if (url.endsWith("/models/catalog")) {
+        return {
+          items: [
+            {
+              id: "", providerId: "", provider: "remote", model: "qwen-plus", displayName: "qwen-plus",
+              capability: "chat", version: "", dimension: 0, source: "deployment", enabled: true, supportsTools: true, supportsVision: false,
+            },
+            {
+              id: "m-chat-2", providerId: "p-1", provider: "Bailian", model: "qwen-max", displayName: "qwen-max",
+              capability: "chat", version: "", dimension: 0, source: "provider", enabled: true, supportsTools: true, supportsVision: false,
+            },
+            {
+              id: "", providerId: "", provider: "remote", model: "bge-reranker-v2", displayName: "bge-reranker-v2",
+              capability: "rerank", version: "", dimension: 0, source: "deployment", enabled: true, supportsTools: false, supportsVision: false,
+            },
+          ],
+        };
+      }
+      if (url.endsWith("/knowledge-bases/kb-1") && init?.method === "PATCH") {
+        savedBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+        return {};
+      }
+      return {};
+    });
+
+    const onSaved = vi.fn();
+    renderPanel(
+      <ModelSettings knowledgeBaseId="kb-1" configuration={configurationFixture()} canWrite onSaved={onSaved} />,
+    );
+
+    expect(await screen.findByText(/qwen-plus · 部署默认/)).toBeInTheDocument();
+    expect(screen.getByText(/bge-reranker-v2 · 部署默认/)).toBeInTheDocument();
+    const saveButton = screen.getByRole("button", { name: i18n.t("settings.saveSection", { section: i18n.t("models.title") }) });
+    expect(saveButton).toBeDisabled();
+
+    const chatSelect = screen.getByLabelText(i18n.t("models.chat"));
+    fireEvent.mouseDown(chatSelect);
+    expect(screen.queryByText(/继承部署默认|Inherit deployment default/)).not.toBeInTheDocument();
+
+    fireEvent.click(await screen.findByText(/qwen-max · Bailian/));
+    expect(saveButton).not.toBeDisabled();
+    fireEvent.click(saveButton);
+
+    await waitFor(() => expect(savedBodies).toEqual([{ chat_model: "qwen-max", rerank_model: "" }]));
+    expect(onSaved).toHaveBeenCalled();
+
+    // Switching back to the deployment default clears the KB override back to "".
+    fireEvent.mouseDown(chatSelect);
+    const deploymentOption = document.querySelectorAll(".ant-select-item-option")[0] as HTMLElement;
+    fireEvent.click(deploymentOption);
+    expect(saveButton).toBeDisabled();
   });
 });
 

@@ -204,4 +204,64 @@ describe("ModelProvidersTab vision card", () => {
 
     expect(await screen.findByText(i18n.t("admin.modelProviders.visionUnavailableWarning", { model: "removed-vl" }))).toBeInTheDocument();
   });
+
+  it("omits the redundant inherit option and selects the matching candidate when deploymentModel exists in catalog", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/models/providers")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/catalog")) {
+        return new Response(JSON.stringify({
+          items: [
+            catalogEntry({ id: "m1", providerId: "p1", provider: "多模态", model: "qwen4-max", displayName: "qwen4-max", capability: "chat", supportsVision: true, source: "provider" }),
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/vision")) {
+        return new Response(JSON.stringify({
+          mode: "inherit", model: "", effectiveModel: "qwen4-max", effectiveSource: "deployment", deploymentModel: "qwen4-max",
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <ModelProvidersTab active />
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+
+    const select = await screen.findByLabelText(i18n.t("admin.modelProviders.visionTitle"));
+    expect(await screen.findByText(new RegExp(`qwen4-max · 多模态 · ${i18n.t("admin.modelProviders.deploymentSource")}`))).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /保\s*存|Save/ })).toBeDisabled();
+
+    fireEvent.mouseDown(select);
+    expect(screen.queryByText(i18n.t("admin.modelProviders.visionInheritWithEnv", { model: "qwen4-max" }))).not.toBeInTheDocument();
+    expect(document.querySelectorAll(".ant-select-item-option")).toHaveLength(2);
+  });
+
+  it("keeps deployment-sourced vision candidate when it matches deploymentModel", async () => {
+    const { summarizeProviderCatalog } = await import("./ModelProvidersTab");
+    const summary = summarizeProviderCatalog(
+      [catalogEntry({ model: "qwen4-max", displayName: "qwen4-max", capability: "chat", supportsVision: true, source: "deployment" })],
+      { mode: "inherit", model: "", effectiveModel: "qwen4-max", effectiveSource: "deployment", deploymentModel: "qwen4-max" },
+      false,
+      {
+        deploymentSource: "部署默认",
+        inheritWithEnv: "跟随部署默认（.env: qwen4-max）",
+        inheritUnset: "跟随部署默认（.env 未配置）",
+        disabled: "关闭视觉识别",
+        missingModel: "missing",
+      },
+    );
+    expect(summary.savedVisionKey).toBe("model:qwen4-max");
+    expect(summary.visionOptions).toEqual([
+      { value: "model:qwen4-max", label: "qwen4-max · 部署默认" },
+      { value: "disabled", label: "关闭视觉识别" },
+    ]);
+  });
 });

@@ -14,51 +14,86 @@ type Props = {
   onSaved: () => void;
 };
 
-const capabilities = ["chat", "rerank"] as const;
+type ModelBindingSlot = KnowledgeBaseConfigurationV1["modelBinding"]["chat"];
+type CapabilityKey = "chat" | "rerank";
+type SelectOption = { value: string; label: string };
+type CapabilityCatalogSummary = { options: SelectOption[]; deploymentModel: string };
+
+const capabilities: readonly CapabilityKey[] = ["chat", "rerank"];
+
+// summarizeModelCatalog partitions enabled chat/rerank catalog models and
+// deployment defaults in a single O(n) pass.
+export function summarizeModelCatalog(
+  catalog: ModelCatalogEntry[],
+  deploymentLabel: string,
+): Record<CapabilityKey, CapabilityCatalogSummary> {
+  const result: Record<CapabilityKey, CapabilityCatalogSummary> = {
+    chat: { options: [], deploymentModel: "" },
+    rerank: { options: [], deploymentModel: "" },
+  };
+  const seen: Record<CapabilityKey, Set<string>> = {
+    chat: new Set<string>(),
+    rerank: new Set<string>(),
+  };
+
+  for (const entry of catalog) {
+    if (!entry.enabled || (entry.capability !== "chat" && entry.capability !== "rerank")) continue;
+    const bucket = result[entry.capability];
+    if (!bucket.deploymentModel && entry.source === "deployment") {
+      bucket.deploymentModel = entry.model;
+    }
+    if (seen[entry.capability].has(entry.model)) continue;
+    seen[entry.capability].add(entry.model);
+    bucket.options.push({
+      value: entry.model,
+      label: entry.source === "deployment" ? `${entry.model} · ${deploymentLabel}` : `${entry.model} · ${entry.provider}`,
+    });
+  }
+  return result;
+}
+
+export function nextModelOverride(selected: string | undefined, deploymentDefault: string, savedOverride: string): string {
+  if (!selected) return "";
+  if (deploymentDefault && selected === deploymentDefault && savedOverride !== deploymentDefault) {
+    return "";
+  }
+  return selected;
+}
 
 export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSaved }: Props) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const catalog = useModelCatalog();
   const binding = configuration.modelBinding;
-  const [chatModel, setChatModel] = useState(() => (binding.chat.source === "knowledge_base" ? binding.chat.model : ""));
-  const [rerankModel, setRerankModel] = useState(() => (binding.rerank.source === "knowledge_base" ? binding.rerank.model : ""));
+  const savedOverrides: Record<CapabilityKey, string> = {
+    chat: binding.chat.source === "knowledge_base" ? binding.chat.model : "",
+    rerank: binding.rerank.source === "knowledge_base" ? binding.rerank.model : "",
+  };
+  const [overrides, setOverrides] = useState<Record<CapabilityKey, string>>(savedOverrides);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setChatModel(binding.chat.source === "knowledge_base" ? binding.chat.model : "");
-    setRerankModel(binding.rerank.source === "knowledge_base" ? binding.rerank.model : "");
+    setOverrides({ chat: savedOverrides.chat, rerank: savedOverrides.rerank });
     setError("");
-  }, [binding.chat.source, binding.chat.model, binding.rerank.source, binding.rerank.model]);
+  }, [savedOverrides.chat, savedOverrides.rerank]);
 
-  const options = useMemo(() => {
-    const build = (capability: (typeof capabilities)[number]) => {
-      const seen = new Map<string, ModelCatalogEntry>();
-      for (const entry of catalog.data ?? []) {
-        if (entry.capability === capability && entry.enabled && !seen.has(entry.model)) {
-          seen.set(entry.model, entry);
-        }
-      }
-      return [
-        { value: "", label: t("models.inherit") },
-        ...[...seen.values()].map((entry) => ({
-          value: entry.model,
-          label: entry.source === "deployment" ? `${entry.model} · ${t("models.sourceDeployment")}` : `${entry.model} · ${entry.provider}`,
-        })),
-      ];
-    };
-    return { chat: build("chat"), rerank: build("rerank") };
-  }, [catalog.data, t]);
+  const deploymentLabel = t("models.sourceDeployment");
+  const catalogSummary = useMemo(
+    () => summarizeModelCatalog(catalog.data ?? [], deploymentLabel),
+    [catalog.data, deploymentLabel],
+  );
 
-  const dirty = chatModel !== (binding.chat.source === "knowledge_base" ? binding.chat.model : "")
-    || rerankModel !== (binding.rerank.source === "knowledge_base" ? binding.rerank.model : "");
+  const dirty = overrides.chat !== savedOverrides.chat || overrides.rerank !== savedOverrides.rerank;
 
   async function save() {
     setSaving(true);
     setError("");
     try {
-      await api(`/knowledge-bases/${knowledgeBaseId}`, jsonInit({ chat_model: chatModel, rerank_model: rerankModel }, "PATCH"));
+      await api(
+        `/knowledge-bases/${knowledgeBaseId}`,
+        jsonInit({ chat_model: overrides.chat, rerank_model: overrides.rerank }, "PATCH"),
+      );
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.configuration(knowledgeBaseId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeBase(knowledgeBaseId) }),
@@ -82,40 +117,40 @@ export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSave
           <Tag color="blue">{t("models.routing")}</Tag>
         </header>
         <Flex vertical gap={16}>
-          <div>
-            <Typography.Text strong>{t("models.chat")}</Typography.Text>
-            <Select
-              className="settings-select"
-              value={chatModel}
-              options={options.chat}
-              onChange={setChatModel}
-              disabled={!canWrite || saving}
-              loading={catalog.isLoading}
-              showSearch
-              optionFilterProp="label"
-            />
-            <Typography.Text type="secondary">
-              {binding.chat.source === "knowledge_base" ? t("models.sourceKnowledgeBase") : t("models.sourceDeployment")}
-              {binding.chat.version ? ` · ${binding.chat.version}` : ""}
-            </Typography.Text>
-          </div>
-          <div>
-            <Typography.Text strong>{t("models.rerank")}</Typography.Text>
-            <Select
-              className="settings-select"
-              value={rerankModel}
-              options={options.rerank}
-              onChange={setRerankModel}
-              disabled={!canWrite || saving}
-              loading={catalog.isLoading}
-              showSearch
-              optionFilterProp="label"
-            />
-            <Typography.Text type="secondary">
-              {binding.rerank.source === "knowledge_base" ? t("models.sourceKnowledgeBase") : t("models.sourceDeployment")}
-              {binding.rerank.version ? ` · ${binding.rerank.version}` : ""}
-            </Typography.Text>
-          </div>
+          {capabilities.map((capability) => {
+            const slot: ModelBindingSlot = binding[capability];
+            const summary = catalogSummary[capability];
+            const deploymentDefault = slot.source === "deployment" ? slot.model : summary.deploymentModel;
+            const displayValue = overrides[capability] || deploymentDefault || undefined;
+            const label = t(`models.${capability}`);
+            return (
+              <div key={capability}>
+                <Typography.Text strong>{label}</Typography.Text>
+                <Select
+                  className="settings-select"
+                  aria-label={label}
+                  value={displayValue}
+                  placeholder={t("models.unset")}
+                  allowClear={!deploymentDefault}
+                  options={summary.options}
+                  onChange={(value) => {
+                    const next = nextModelOverride(value, deploymentDefault, savedOverrides[capability]);
+                    setOverrides((current) => ({ ...current, [capability]: next }));
+                  }}
+                  disabled={!canWrite || saving}
+                  loading={catalog.isLoading}
+                  showSearch
+                  optionFilterProp="label"
+                />
+                <Typography.Text type="secondary">
+                  {slot.source === "knowledge_base"
+                    ? t("models.sourceKnowledgeBase")
+                    : slot.model ? deploymentLabel : t("models.unset")}
+                  {slot.version ? ` · ${slot.version}` : ""}
+                </Typography.Text>
+              </div>
+            );
+          })}
           <EmbeddingMigration
             knowledgeBaseId={knowledgeBaseId}
             configuration={configuration}

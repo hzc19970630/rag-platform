@@ -171,12 +171,11 @@ function ConfigFieldRow(props: {
           <div className="config-control-row">
             {field.kind === "bool" ? (
               <Select
-                value={value === null ? "" : String(value)}
+                value={String(typeof value === "boolean" ? value : Boolean(inherited))}
                 disabled={!props.canWrite}
                 aria-label={t(field.labelKey)}
-                onChange={(next) => props.onChange(next === "" ? null : next === "true")}
+                onChange={(next) => props.onChange(next === "true")}
                 options={[
-                  { value: "", label: `${t("common.inherit")} (${displayValue(inherited)})` },
                   { value: "true", label: "true" },
                   { value: "false", label: "false" },
                 ]}

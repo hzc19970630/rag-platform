@@ -1,7 +1,7 @@
 import { DeleteOutlined, EditOutlined, ExperimentOutlined, PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import { Alert, App, Button, Card, Drawer, Flex, Grid, Input, InputNumber, List, Select, Space, Switch, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, jsonInit } from "../../api/client";
 import { queryKeys, useModelCatalog, useModelProviders, useVisionModelSetting } from "../../api/hooks";
@@ -113,6 +113,76 @@ export function visionUpdatePayloadFromKey(key: string): VisionModelSettingUpdat
   if (key === "disabled") return { mode: "disabled" };
   if (key.startsWith("model:")) return { mode: "model", model: key.slice("model:".length) };
   return { mode: "inherit" };
+}
+
+type ProviderCatalogLabels = {
+  deploymentSource: string;
+  inheritWithEnv: string;
+  inheritUnset: string;
+  disabled: string;
+  missingModel: string;
+};
+
+// summarizeProviderCatalog extracts deployment models and deduplicated vision
+// options in a single O(n) pass over the merged catalog.
+export function summarizeProviderCatalog(
+  items: ModelCatalogEntry[],
+  visionSetting: VisionModelSetting | undefined,
+  catalogLoading: boolean,
+  labels: ProviderCatalogLabels,
+) {
+  const deploymentModels: ModelCatalogEntry[] = [];
+  const visionCandidates: ModelCatalogEntry[] = [];
+  const seenVision = new Set<string>();
+
+  for (const entry of items) {
+    if (entry.source === "deployment") {
+      deploymentModels.push(entry);
+    }
+    if (entry.capability === "chat" && entry.supportsVision && entry.enabled !== false && !seenVision.has(entry.model)) {
+      seenVision.add(entry.model);
+      visionCandidates.push(entry);
+    }
+  }
+
+  const deploymentVisionModel = visionSetting?.deploymentModel ?? "";
+  const hasDeploymentInCandidates = Boolean(deploymentVisionModel) && seenVision.has(deploymentVisionModel);
+  const configuredVisionModel = visionSetting?.mode === "model" ? visionSetting.model : "";
+  const missingConfiguredVision =
+    Boolean(configuredVisionModel) && !catalogLoading && !seenVision.has(configuredVisionModel);
+
+  const visionOptions: { value: string; label: string }[] = [];
+  if (!hasDeploymentInCandidates) {
+    visionOptions.push({
+      value: "inherit",
+      label: deploymentVisionModel ? labels.inheritWithEnv : labels.inheritUnset,
+    });
+  }
+  for (const entry of visionCandidates) {
+    const baseName = entry.displayName && entry.displayName !== entry.model ? `${entry.displayName} (${entry.model})` : entry.model;
+    const sourceLabel = entry.source === "deployment" ? labels.deploymentSource : entry.provider;
+    const label = entry.model === deploymentVisionModel && entry.source !== "deployment"
+      ? `${baseName} · ${sourceLabel} · ${labels.deploymentSource}`
+      : `${baseName} · ${sourceLabel}`;
+    visionOptions.push({ value: `model:${entry.model}`, label });
+  }
+  if (missingConfiguredVision) {
+    visionOptions.push({
+      value: `model:${configuredVisionModel}`,
+      label: labels.missingModel,
+    });
+  }
+  visionOptions.push({
+    value: "disabled",
+    label: labels.disabled,
+  });
+
+  const savedVisionKey =
+    hasDeploymentInCandidates && visionSetting?.mode === "inherit"
+      ? `model:${deploymentVisionModel}`
+      : visionSelectionKey(visionSetting);
+
+  return { deploymentModels, visionCandidates, visionOptions, savedVisionKey, missingConfiguredVision };
 }
 
 function visionSourceTagColor(source?: VisionModelSetting["effectiveSource"]): string {
@@ -245,39 +315,41 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
     });
   }
 
-  const deploymentModels = deploymentCatalog(catalog.data ?? []);
-  const visionCandidates = visionModelCandidates(catalog.data ?? []);
-  const savedVisionKey = visionSelectionKey(vision.data);
+  const deploymentVisionModel = vision.data?.deploymentModel ?? "";
+  const configuredVisionModel = vision.data?.mode === "model" ? vision.data.model : "";
+  const deploymentSourceLabel = t("admin.modelProviders.deploymentSource");
+  const inheritWithEnvLabel = t("admin.modelProviders.visionInheritWithEnv", { model: deploymentVisionModel });
+  const inheritUnsetLabel = t("admin.modelProviders.visionInheritUnset");
+  const disabledLabel = t("admin.modelProviders.visionDisabled");
+  const missingModelLabel = t("admin.modelProviders.visionMissingModel", { model: configuredVisionModel });
+
+  const {
+    deploymentModels,
+    visionCandidates,
+    visionOptions,
+    savedVisionKey,
+    missingConfiguredVision,
+  } = useMemo(
+    () => summarizeProviderCatalog(catalog.data ?? [], vision.data, catalog.isLoading, {
+      deploymentSource: deploymentSourceLabel,
+      inheritWithEnv: inheritWithEnvLabel,
+      inheritUnset: inheritUnsetLabel,
+      disabled: disabledLabel,
+      missingModel: missingModelLabel,
+    }),
+    [
+      catalog.data,
+      catalog.isLoading,
+      vision.data,
+      deploymentSourceLabel,
+      inheritWithEnvLabel,
+      inheritUnsetLabel,
+      disabledLabel,
+      missingModelLabel,
+    ],
+  );
   const currentVisionKey = draftVisionKey ?? savedVisionKey;
   const visionDirty = Boolean(vision.data) && currentVisionKey !== savedVisionKey;
-  const configuredVisionModel = vision.data?.mode === "model" ? vision.data.model : "";
-  const missingConfiguredVision =
-    Boolean(configuredVisionModel) &&
-    !catalog.isLoading &&
-    !visionCandidates.some((entry) => entry.model === configuredVisionModel);
-
-  const visionOptions = [
-    {
-      value: "inherit",
-      label: vision.data?.deploymentModel
-        ? t("admin.modelProviders.visionInheritWithEnv", { model: vision.data.deploymentModel })
-        : t("admin.modelProviders.visionInheritUnset"),
-    },
-    ...visionCandidates.map((entry) => ({
-      value: `model:${entry.model}`,
-      label: `${entry.displayName && entry.displayName !== entry.model ? `${entry.displayName} (${entry.model})` : entry.model} · ${entry.source === "deployment" ? t("admin.modelProviders.deploymentSource") : entry.provider}`,
-    })),
-    ...(missingConfiguredVision
-      ? [{
-          value: `model:${configuredVisionModel}`,
-          label: t("admin.modelProviders.visionMissingModel", { model: configuredVisionModel }),
-        }]
-      : []),
-    {
-      value: "disabled",
-      label: t("admin.modelProviders.visionDisabled"),
-    },
-  ];
 
   async function saveVision() {
     setSavingVision(true);
