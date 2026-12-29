@@ -123,11 +123,20 @@ spoof_code="$(curl -sS -o /dev/null -w '%{http_code}' "$base/knowledge-bases/$kb
 [[ "$spoof_code" == "403" ]] || fail "spoofed X-MCP-Tool got HTTP $spoof_code, want 403"
 
 step "run full MCP stdio e2e via cmd/mcp (tools + resources + prompts + default KB + topK)"
-RAG_API_URL="http://host.docker.internal:${api_port}/api/v1" \
-RAG_API_KEY="$key1_tok" \
-RAG_KNOWLEDGE_BASE_ID="$kb1" \
-RAG_FORBIDDEN_KB="$kb2" \
-make mcp-e2e
+if command -v go >/dev/null 2>&1 && [[ "${MCP_E2E_USE_DOCKER:-0}" != "1" ]]; then
+  RAG_E2E=1 \
+  RAG_API_URL="$base" \
+  RAG_API_KEY="$key1_tok" \
+  RAG_KNOWLEDGE_BASE_ID="$kb1" \
+  RAG_FORBIDDEN_KB="$kb2" \
+  go test -tags e2e ./cmd/mcp -run TestQuickstartE2E -count=1
+else
+  RAG_API_URL="http://host.docker.internal:${api_port}/api/v1" \
+  RAG_API_KEY="$key1_tok" \
+  RAG_KNOWLEDGE_BASE_ID="$kb1" \
+  RAG_FORBIDDEN_KB="$kb2" \
+  make mcp-e2e
+fi
 
 step "verify per-key rate limiting returns 429 + Retry-After and isolates sibling key"
 c1="$(curl -sS -o /dev/null -w '%{http_code}' "$base/knowledge-bases/$kb1" -H "Authorization: Bearer $key2_tok" -H "X-MCP-Tool: search")"
@@ -172,13 +181,25 @@ PY
 
 step "verify npx and uvx wrappers complete MCP initialize + tools/list against compiled binary"
 mkdir -p "$tmp_dir/bin"
-target_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-target_arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
-docker run --rm -v "$(pwd)":/src -w /src -v "$tmp_dir/bin":/out \
-  -v rag-go-modcache:/go/pkg/mod -v rag-go-buildcache:/root/.cache/go-build \
-  -e GOPROXY="${GO_PROXY:-https://goproxy.cn,direct}" \
-  golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe \
-  sh -c "CGO_ENABLED=0 GOOS=${target_os} GOARCH=${target_arch} go build -trimpath -o /out/rag-mcp ./cmd/mcp"
+if command -v go >/dev/null 2>&1 && [[ "${MCP_E2E_USE_DOCKER:-0}" != "1" ]]; then
+  CGO_ENABLED=0 go build -trimpath -o "$tmp_dir/bin/rag-mcp" ./cmd/mcp
+else
+  target_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  target_arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+  go_img="golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe"
+  docker image inspect "$go_img" >/dev/null 2>&1 || {
+    for attempt in 1 2 3; do
+      docker pull "$go_img" && break
+      [[ "$attempt" -lt 3 ]] || fail "pull $go_img failed"
+      sleep $((attempt * 3))
+    done
+  }
+  docker run --rm -v "$(pwd)":/src -w /src -v "$tmp_dir/bin":/out \
+    -v rag-go-modcache:/go/pkg/mod -v rag-go-buildcache:/root/.cache/go-build \
+    -e GOPROXY="${GO_PROXY:-https://goproxy.cn,direct}" \
+    "$go_img" \
+    sh -c "CGO_ENABLED=0 GOOS=${target_os} GOARCH=${target_arch} go build -trimpath -o /out/rag-mcp ./cmd/mcp"
+fi
 
 RAG_MCP_TEST_BINARY="$tmp_dir/bin/rag-mcp" node --test packages/mcp-npm/test/launcher.test.mjs
 RAG_MCP_TEST_BINARY="$tmp_dir/bin/rag-mcp" "$PYTHON" -m unittest discover -s packages/mcp-python/tests -p "test_*.py" -v

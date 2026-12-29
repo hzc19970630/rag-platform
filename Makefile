@@ -14,6 +14,13 @@ GO_RUN = docker run --rm \
 	-v rag-go-buildcache:/root/.cache/go-build \
 	-e GOPROXY=$(GO_PROXY) \
 	$(GO_IMAGE)
+ENSURE_GO_IMAGE = docker image inspect $(GO_IMAGE) >/dev/null 2>&1 || { \
+	for attempt in 1 2 3; do \
+		docker pull $(GO_IMAGE) && break; \
+		[ $$attempt -lt 3 ] || exit 1; \
+		sleep $$((attempt * 3)); \
+	done; \
+}
 
 # Ephemeral Go containers need to reach host-bound API/DB ports (which default to
 # 127.0.0.1 via APP_BIND_ADDR/INFRA_BIND_ADDR). On Linux bridge networks,
@@ -26,15 +33,18 @@ HOST_GATEWAY_NET ?= --add-host=host.docker.internal:host-gateway
 endif
 
 deps:
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) go run ./cmd/checkdeps
 
 # api/openapi/openapi.yaml is generated from contracts/httpapi. Regenerate after
 # changing a DTO or a route; openapi-check is part of test/lint and rejects a
 # stale document.
 openapi:
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) go run ./cmd/openapi
 
 openapi-check: openapi-ts-check
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) go run ./cmd/openapi -check
 
 # Both web (standalone Docker context) and sdk/typescript (standalone npm
@@ -93,10 +103,12 @@ web-build:
 	cd web && npm run build
 
 test: openapi-ts-check
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) sh -c 'test -z "$$(gofmt -d $$(find cmd internal -name "*.go"))" && go run ./cmd/checkdeps && go run ./cmd/openapi -check && go run ./cmd/checktenancy && go test ./... && go vet ./...'
 	cd web && npm test -- --passWithNoTests
 
 lint: openapi-ts-check
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) sh -c 'test -z "$$(gofmt -d $$(find cmd internal tests -name "*.go"))" && go run ./cmd/checkdeps && go run ./cmd/openapi -check && go run ./cmd/checktenancy && go vet ./...'
 	cd web && npm run build
 
@@ -105,6 +117,7 @@ lint: openapi-ts-check
 # defaults to warn, so run COVERAGE_GATE_MODE=enforce make coverage-gate before
 # pushing a change that touches a covered package.
 coverage:
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) go test -count=1 -covermode=atomic -coverprofile=coverage.out ./...
 
 coverage-gate:
@@ -273,14 +286,17 @@ m13-object-storage-probe:
 
 # B16: stdio MCP server and SDKs.
 mcp-build:
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) go build -o /tmp/rag-mcp ./cmd/mcp
 
 mcp-test:
+	@$(ENSURE_GO_IMAGE)
 	$(GO_RUN) go test ./cmd/mcp -count=1
 
 # Live MCP E2E against a quickstart stack. Requires RAG_API_URL, RAG_API_KEY,
 # RAG_KNOWLEDGE_BASE_ID and RAG_FORBIDDEN_KB in the environment.
 mcp-e2e:
+	@$(ENSURE_GO_IMAGE)
 	docker run --rm \
 		$(HOST_GATEWAY_NET) \
 		-v "$$(pwd)":/src -w /src \

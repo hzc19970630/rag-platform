@@ -120,11 +120,20 @@ for uploaded in "$document_id" "$table_document_id"; do
 done
 
 step "run the live MCP client: list docs -> detail -> content -> search -> ask -> citation -> table tools -> forbidden KB"
-RAG_API_URL="http://host.docker.internal:${api_port}/api/v1" \
-RAG_API_KEY="$token" \
-RAG_KNOWLEDGE_BASE_ID="$kb" \
-RAG_FORBIDDEN_KB="kb-forbidden-$(date +%s)" \
-make mcp-e2e
+if command -v go >/dev/null 2>&1 && [[ "${MCP_E2E_USE_DOCKER:-0}" != "1" ]]; then
+  RAG_E2E=1 \
+  RAG_API_URL="$base" \
+  RAG_API_KEY="$token" \
+  RAG_KNOWLEDGE_BASE_ID="$kb" \
+  RAG_FORBIDDEN_KB="kb-forbidden-$(date +%s)" \
+  go test -tags e2e ./cmd/mcp -run TestQuickstartE2E -count=1
+else
+  RAG_API_URL="http://host.docker.internal:${api_port}/api/v1" \
+  RAG_API_KEY="$token" \
+  RAG_KNOWLEDGE_BASE_ID="$kb" \
+  RAG_FORBIDDEN_KB="kb-forbidden-$(date +%s)" \
+  make mcp-e2e
+fi
 
 step "run SDK tests"
 [[ -d sdk/typescript/node_modules ]] || fail "run npm install in sdk/typescript first"
