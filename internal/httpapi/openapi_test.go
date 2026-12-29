@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 161
+const businessRouteCount = 179
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -102,6 +102,9 @@ func TestOpenAPIDeclaresRequestAndResponseSchemas(t *testing.T) {
 			if operation.RequestBody != nil {
 				media, ok := operation.RequestBody.Content["application/json"]
 				if !ok {
+					media, ok = operation.RequestBody.Content["application/scim+json"]
+				}
+				if !ok {
 					media, ok = operation.RequestBody.Content["multipart/form-data"]
 				}
 				if !ok {
@@ -174,6 +177,7 @@ func TestOpenAPIDocumentsMigratedRequestBodies(t *testing.T) {
 	spec := loadOpenAPI(t)
 	expected := map[string]string{
 		"POST /api/v1/api-keys":                                        "APIKeyCreateRequest",
+		"POST /api/v1/scim/tokens":                                     "SCIMTokenCreateRequest",
 		"POST /api/v1/auth/dev-login":                                  "DevLoginRequest",
 		"POST /api/v1/chunks/{chunkID}/revisions":                      "ChunkEditRequest",
 		"PATCH /api/v1/connectors/{id}":                                "ConnectorUpdateRequest",
@@ -241,6 +245,11 @@ func TestOpenAPIRequestSchemasMatchContractDTOs(t *testing.T) {
 		dto       any
 	}{
 		{"POST /api/v1/api-keys", "APIKeyCreateRequest", contract.APIKeyCreateRequest{}},
+		{"POST /api/v1/scim/tokens", "SCIMTokenCreateRequest", contract.SCIMTokenCreateRequest{}},
+		{"POST /api/v1/scim/v2/Users", "SCIMUserWriteRequest", contract.SCIMUserWriteRequest{}},
+		{"PATCH /api/v1/scim/v2/Users/{id}", "SCIMPatchRequest", contract.SCIMPatchRequest{}},
+		{"POST /api/v1/scim/v2/Groups", "SCIMGroupWriteRequest", contract.SCIMGroupWriteRequest{}},
+		{"PATCH /api/v1/scim/v2/Groups/{id}", "SCIMPatchRequest", contract.SCIMPatchRequest{}},
 		{"POST /api/v1/auth/dev-login", "DevLoginRequest", contract.DevLoginRequest{}},
 		{"POST /api/v1/chunks/{chunkID}/revisions", "ChunkEditRequest", contract.ChunkEditRequest{}},
 		{"PATCH /api/v1/connectors/{id}", "ConnectorUpdateRequest", contract.ConnectorUpdateRequest{}},
@@ -283,6 +292,15 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 	}{
 		{"GET /api/v1/api-keys", "APIKeyList", contract.APIKeyList{}},
 		{"POST /api/v1/api-keys", "APIKeyCreateResponse", contract.APIKeyCreateResponse{}},
+		{"GET /api/v1/scim/tokens", "SCIMTokenList", contract.SCIMTokenList{}},
+		{"POST /api/v1/scim/tokens", "SCIMTokenCreateResponse", contract.SCIMTokenCreateResponse{}},
+		{"GET /api/v1/scim/v2/ServiceProviderConfig", "SCIMServiceProviderConfig", contract.SCIMServiceProviderConfig{}},
+		{"GET /api/v1/scim/v2/ResourceTypes", "SCIMResourceTypeListResponse", contract.SCIMResourceTypeListResponse{}},
+		{"GET /api/v1/scim/v2/Schemas", "SCIMSchemaListResponse", contract.SCIMSchemaListResponse{}},
+		{"GET /api/v1/scim/v2/Users", "SCIMUserListResponse", contract.SCIMUserListResponse{}},
+		{"POST /api/v1/scim/v2/Users", "SCIMUser", contract.SCIMUser{}},
+		{"GET /api/v1/scim/v2/Groups", "SCIMGroupListResponse", contract.SCIMGroupListResponse{}},
+		{"POST /api/v1/scim/v2/Groups", "SCIMGroup", contract.SCIMGroup{}},
 		{"GET /api/v1/audit", "AuditEventList", contract.AuditEventList{}},
 		{"GET /api/v1/auth/config", "AuthConfig", contract.AuthConfig{}},
 		{"POST /api/v1/auth/dev-login", "DevLoginResponse", contract.DevLoginResponse{}},
@@ -375,6 +393,9 @@ func TestOpenAPIDeclaresWriteStatuses(t *testing.T) {
 	spec := loadOpenAPI(t)
 	expected := map[string]string{
 		"POST /api/v1/api-keys":                                                      "201",
+		"POST /api/v1/scim/tokens":                                                   "201",
+		"POST /api/v1/scim/v2/Users":                                                 "201",
+		"POST /api/v1/scim/v2/Groups":                                                "201",
 		"POST /api/v1/connectors/{id}/runs/{runId}/cancel":                           "202",
 		"POST /api/v1/connectors/{id}/runs/{runId}/retry":                            "202",
 		"POST /api/v1/connectors/{id}/sync":                                          "202",

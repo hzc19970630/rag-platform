@@ -174,6 +174,16 @@ func (s *Service) resolveOIDCUserWithMetadata(ctx context.Context, identity OIDC
 		return models.User{}, models.Membership{}, err
 	}
 
+	if user.ID != "" {
+		deactivated, err := s.scimUserDeactivated(ctx, tenantID, user.ID)
+		if err != nil {
+			return models.User{}, models.Membership{}, err
+		}
+		if deactivated {
+			return models.User{}, models.Membership{}, apperror.ErrForbidden
+		}
+	}
+
 	// Fail closed when OIDC group mapping is enabled and no mapped group or
 	// default role matched. If this user already held a membership in this
 	// tenant, revoke active sessions before returning forbidden so removed IdP

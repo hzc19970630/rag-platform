@@ -145,6 +145,11 @@ app:
     groupRoleMap: ""
     defaultRole: ""
 
+  scim:
+    enabled: false
+    groupRoleMap: ""
+    defaultRole: ""
+
   otel:
     exporterEndpoint: ""
     serviceName: "rag-platform"

@@ -73,12 +73,15 @@ export const AUDIT_ACTION_VALUES = [
   "embedding_migration_rolled_back", "embedding_migration_cancelled", "embedding_migration_finalized",
   "chunk_edited", "ocr_page_retried", "update_vision_model", "mcp_tool",
   "model_fallback", "model_budget_updated", "model_budget_deleted", "model_budget_warning", "model_budget_blocked",
+  "scim_user_created", "scim_user_updated", "scim_user_deactivated", "scim_user_deleted",
+  "scim_group_created", "scim_group_updated", "scim_group_deleted",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [
   "api_key", "chunk", "connector", "dead_letter", "document", "folder", "graph_run", "graph_snapshot",
   "indexing_strategy", "path", "retrieval_config", "session", "tag", "tenant", "tenant_config", "wiki_page",
   "embedding_migration", "membership", "model_binding", "model_budget", "model_provider", "pipeline", "upload_session", "table_asset",
+  "scim_token", "scim_user", "scim_group",
 ] as const;
 
 export const EMBEDDING_MIGRATION_STATUS_VALUES = [

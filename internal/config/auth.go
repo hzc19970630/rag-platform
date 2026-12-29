@@ -27,6 +27,16 @@ type AuthConfig struct {
 	APIKeyPepper        string
 	OIDC                OIDCConfig
 	LDAP                LDAPConfig
+	SCIM                SCIMConfig
+}
+
+// SCIMConfig enables RFC 7643/7644 SCIM 2.0 user and group provisioning.
+// Tenant-scoped bearer tokens are stored hashed in scim_tokens and accepted
+// exclusively on /api/v1/scim/v2/*.
+type SCIMConfig struct {
+	Enabled      bool
+	GroupRoleMap string
+	DefaultRole  string
 }
 
 // LDAPConfig describes one directory-backed identity source. The deployment
@@ -87,6 +97,9 @@ func (a AuthConfig) Validate(appEnv string) error {
 		return err
 	}
 	if err := a.validateLDAP(appEnv); err != nil {
+		return err
+	}
+	if err := a.validateSCIM(); err != nil {
 		return err
 	}
 	if appEnv == "production" {
@@ -159,6 +172,13 @@ func (a AuthConfig) validateLDAP(appEnv string) error {
 		return fmt.Errorf("production LDAP must use ldaps://, LDAP_START_TLS=true, or an explicit LDAP_ALLOW_INSECURE=true acknowledgement")
 	}
 	return nil
+}
+
+func (a AuthConfig) validateSCIM() error {
+	if !a.SCIM.Enabled {
+		return nil
+	}
+	return validateGroupRoleSettings(a.SCIM.GroupRoleMap, a.SCIM.DefaultRole, "SCIM_GROUP_ROLE_MAP", "SCIM_DEFAULT_ROLE")
 }
 
 func (a AuthConfig) validateProduction() error {

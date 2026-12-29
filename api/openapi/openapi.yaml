@@ -158,6 +158,8 @@ components:
           type: boolean
         oidcIssuer:
           type: string
+        scimEnabled:
+          type: boolean
         sessionCookie:
           type: string
         sessionTTLHours:
@@ -166,6 +168,7 @@ components:
         - devAuthEnabled
         - ldapEnabled
         - oidcEnabled
+        - scimEnabled
         - sessionCookie
         - sessionTTLHours
       type: object
@@ -3315,6 +3318,489 @@ components:
         unhelpful:
           format: int64
           type: integer
+      type: object
+    SCIMAuthScheme:
+      properties:
+        description:
+          type: string
+        name:
+          type: string
+        primary:
+          type: boolean
+        type:
+          type: string
+      required:
+        - description
+        - name
+        - type
+      type: object
+    SCIMBulkSupport:
+      properties:
+        maxOperations:
+          type: integer
+        maxPayloadSize:
+          type: integer
+        supported:
+          type: boolean
+      required:
+        - maxOperations
+        - maxPayloadSize
+        - supported
+      type: object
+    SCIMEmail:
+      properties:
+        primary:
+          type: boolean
+        type:
+          type: string
+        value:
+          type: string
+      required:
+        - value
+      type: object
+    SCIMFeatureSupport:
+      properties:
+        supported:
+          type: boolean
+      required:
+        - supported
+      type: object
+    SCIMFilterSupport:
+      properties:
+        maxResults:
+          type: integer
+        supported:
+          type: boolean
+      required:
+        - maxResults
+        - supported
+      type: object
+    SCIMGroup:
+      properties:
+        displayName:
+          type: string
+        externalId:
+          type: string
+        id:
+          type: string
+        members:
+          items:
+            $ref: '#/components/schemas/SCIMMemberRef'
+          type: array
+        meta:
+          $ref: '#/components/schemas/SCIMMeta'
+        schemas:
+          items:
+            type: string
+          type: array
+      required:
+        - displayName
+        - id
+        - members
+        - meta
+        - schemas
+      type: object
+    SCIMGroupListResponse:
+      properties:
+        Resources:
+          items:
+            $ref: '#/components/schemas/SCIMGroup'
+          type: array
+        itemsPerPage:
+          type: integer
+        schemas:
+          items:
+            type: string
+          type: array
+        startIndex:
+          type: integer
+        totalResults:
+          type: integer
+      required:
+        - Resources
+        - itemsPerPage
+        - schemas
+        - startIndex
+        - totalResults
+      type: object
+    SCIMGroupRef:
+      properties:
+        $ref:
+          type: string
+        display:
+          type: string
+        value:
+          type: string
+      required:
+        - value
+      type: object
+    SCIMGroupWriteRequest:
+      properties:
+        displayName:
+          type: string
+        externalId:
+          type: string
+        members:
+          items:
+            $ref: '#/components/schemas/SCIMMemberRef'
+          type: array
+        schemas:
+          items:
+            type: string
+          type: array
+      required:
+        - displayName
+      type: object
+    SCIMMemberRef:
+      properties:
+        $ref:
+          type: string
+        display:
+          type: string
+        value:
+          type: string
+      required:
+        - value
+      type: object
+    SCIMMeta:
+      properties:
+        created:
+          type: string
+        lastModified:
+          type: string
+        location:
+          type: string
+        resourceType:
+          type: string
+      required:
+        - resourceType
+      type: object
+    SCIMName:
+      properties:
+        familyName:
+          type: string
+        formatted:
+          type: string
+        givenName:
+          type: string
+      type: object
+    SCIMPatchOperation:
+      properties:
+        op:
+          type: string
+        path:
+          type: string
+        value: {}
+      required:
+        - op
+      type: object
+    SCIMPatchRequest:
+      properties:
+        Operations:
+          items:
+            $ref: '#/components/schemas/SCIMPatchOperation'
+          type: array
+        schemas:
+          items:
+            type: string
+          type: array
+      required:
+        - Operations
+      type: object
+    SCIMResourceType:
+      properties:
+        description:
+          type: string
+        endpoint:
+          type: string
+        id:
+          type: string
+        meta:
+          $ref: '#/components/schemas/SCIMMeta'
+        name:
+          type: string
+        schema:
+          type: string
+        schemas:
+          items:
+            type: string
+          type: array
+      required:
+        - endpoint
+        - id
+        - meta
+        - name
+        - schema
+        - schemas
+      type: object
+    SCIMResourceTypeListResponse:
+      properties:
+        Resources:
+          items:
+            $ref: '#/components/schemas/SCIMResourceType'
+          type: array
+        itemsPerPage:
+          type: integer
+        schemas:
+          items:
+            type: string
+          type: array
+        startIndex:
+          type: integer
+        totalResults:
+          type: integer
+      required:
+        - Resources
+        - itemsPerPage
+        - schemas
+        - startIndex
+        - totalResults
+      type: object
+    SCIMSchemaAttribute:
+      properties:
+        caseExact:
+          type: boolean
+        multiValued:
+          type: boolean
+        mutability:
+          type: string
+        name:
+          type: string
+        required:
+          type: boolean
+        returned:
+          type: string
+        type:
+          type: string
+        uniqueness:
+          type: string
+      required:
+        - multiValued
+        - name
+        - required
+        - type
+      type: object
+    SCIMSchemaDefinition:
+      properties:
+        attributes:
+          items:
+            $ref: '#/components/schemas/SCIMSchemaAttribute'
+          type: array
+        description:
+          type: string
+        id:
+          type: string
+        meta:
+          $ref: '#/components/schemas/SCIMMeta'
+        name:
+          type: string
+        schemas:
+          items:
+            type: string
+          type: array
+      required:
+        - attributes
+        - id
+        - meta
+        - name
+        - schemas
+      type: object
+    SCIMSchemaListResponse:
+      properties:
+        Resources:
+          items:
+            $ref: '#/components/schemas/SCIMSchemaDefinition'
+          type: array
+        itemsPerPage:
+          type: integer
+        schemas:
+          items:
+            type: string
+          type: array
+        startIndex:
+          type: integer
+        totalResults:
+          type: integer
+      required:
+        - Resources
+        - itemsPerPage
+        - schemas
+        - startIndex
+        - totalResults
+      type: object
+    SCIMServiceProviderConfig:
+      properties:
+        authenticationSchemes:
+          items:
+            $ref: '#/components/schemas/SCIMAuthScheme'
+          type: array
+        bulk:
+          $ref: '#/components/schemas/SCIMBulkSupport'
+        changePassword:
+          $ref: '#/components/schemas/SCIMFeatureSupport'
+        etag:
+          $ref: '#/components/schemas/SCIMFeatureSupport'
+        filter:
+          $ref: '#/components/schemas/SCIMFilterSupport'
+        meta:
+          $ref: '#/components/schemas/SCIMMeta'
+        patch:
+          $ref: '#/components/schemas/SCIMFeatureSupport'
+        schemas:
+          items:
+            type: string
+          type: array
+        sort:
+          $ref: '#/components/schemas/SCIMFeatureSupport'
+      required:
+        - authenticationSchemes
+        - bulk
+        - changePassword
+        - etag
+        - filter
+        - meta
+        - patch
+        - schemas
+        - sort
+      type: object
+    SCIMToken:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        createdBy:
+          type: string
+        expiresAt:
+          format: date-time
+          type: string
+        id:
+          type: string
+        lastUsedAt:
+          format: date-time
+          type: string
+        name:
+          type: string
+        revokedAt:
+          format: date-time
+          type: string
+        tokenPrefix:
+          type: string
+      required:
+        - createdAt
+        - createdBy
+        - id
+        - name
+        - tokenPrefix
+      type: object
+    SCIMTokenCreateRequest:
+      properties:
+        expiresAt:
+          format: date-time
+          type: string
+        name:
+          type: string
+      required:
+        - name
+      type: object
+    SCIMTokenCreateResponse:
+      properties:
+        scimToken:
+          $ref: '#/components/schemas/SCIMToken'
+        token:
+          type: string
+      required:
+        - scimToken
+        - token
+      type: object
+    SCIMTokenList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/SCIMToken'
+          type: array
+      required:
+        - items
+      type: object
+    SCIMUser:
+      properties:
+        active:
+          type: boolean
+        displayName:
+          type: string
+        emails:
+          items:
+            $ref: '#/components/schemas/SCIMEmail'
+          type: array
+        externalId:
+          type: string
+        groups:
+          items:
+            $ref: '#/components/schemas/SCIMGroupRef'
+          type: array
+        id:
+          type: string
+        meta:
+          $ref: '#/components/schemas/SCIMMeta'
+        name:
+          $ref: '#/components/schemas/SCIMName'
+        schemas:
+          items:
+            type: string
+          type: array
+        userName:
+          type: string
+      required:
+        - active
+        - id
+        - meta
+        - schemas
+        - userName
+      type: object
+    SCIMUserListResponse:
+      properties:
+        Resources:
+          items:
+            $ref: '#/components/schemas/SCIMUser'
+          type: array
+        itemsPerPage:
+          type: integer
+        schemas:
+          items:
+            type: string
+          type: array
+        startIndex:
+          type: integer
+        totalResults:
+          type: integer
+      required:
+        - Resources
+        - itemsPerPage
+        - schemas
+        - startIndex
+        - totalResults
+      type: object
+    SCIMUserWriteRequest:
+      properties:
+        active:
+          type: boolean
+        displayName:
+          type: string
+        emails:
+          items:
+            $ref: '#/components/schemas/SCIMEmail'
+          type: array
+        externalId:
+          type: string
+        name:
+          $ref: '#/components/schemas/SCIMName'
+        schemas:
+          items:
+            type: string
+          type: array
+        userName:
+          type: string
+      required:
+        - userName
       type: object
     ScopeView:
       properties:
@@ -7797,6 +8283,447 @@ paths:
       summary: GET /api/v1/requests/{requestID}/events
       tags:
         - conversations
+  /api/v1/scim/tokens:
+    get:
+      operationId: get_scim_tokens
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SCIMTokenList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/tokens
+      tags:
+        - scim
+    post:
+      operationId: post_scim_tokens
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SCIMTokenCreateRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SCIMTokenCreateResponse'
+          description: Created
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/scim/tokens
+      tags:
+        - scim
+  /api/v1/scim/tokens/{id}:
+    delete:
+      operationId: delete_scim_tokens_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/scim/tokens/{id}
+      tags:
+        - scim
+  /api/v1/scim/v2/Groups:
+    get:
+      operationId: get_scim_v2_groups
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMGroupListResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/v2/Groups
+      tags:
+        - scim
+    post:
+      operationId: post_scim_v2_groups
+      requestBody:
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/SCIMGroupWriteRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMGroup'
+          description: Created
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/scim/v2/Groups
+      tags:
+        - scim
+  /api/v1/scim/v2/Groups/{id}:
+    delete:
+      operationId: delete_scim_v2_groups_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/scim/v2/Groups/{id}
+      tags:
+        - scim
+    get:
+      operationId: get_scim_v2_groups_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMGroup'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/v2/Groups/{id}
+      tags:
+        - scim
+    patch:
+      operationId: patch_scim_v2_groups_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/SCIMPatchRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMGroup'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PATCH /api/v1/scim/v2/Groups/{id}
+      tags:
+        - scim
+    put:
+      operationId: put_scim_v2_groups_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/SCIMGroupWriteRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMGroup'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PUT /api/v1/scim/v2/Groups/{id}
+      tags:
+        - scim
+  /api/v1/scim/v2/ResourceTypes:
+    get:
+      operationId: get_scim_v2_resource_types
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMResourceTypeListResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/v2/ResourceTypes
+      tags:
+        - scim
+  /api/v1/scim/v2/Schemas:
+    get:
+      operationId: get_scim_v2_schemas
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMSchemaListResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/v2/Schemas
+      tags:
+        - scim
+  /api/v1/scim/v2/ServiceProviderConfig:
+    get:
+      operationId: get_scim_v2_service_provider_config
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMServiceProviderConfig'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/v2/ServiceProviderConfig
+      tags:
+        - scim
+  /api/v1/scim/v2/Users:
+    get:
+      operationId: get_scim_v2_users
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMUserListResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/v2/Users
+      tags:
+        - scim
+    post:
+      operationId: post_scim_v2_users
+      requestBody:
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/SCIMUserWriteRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMUser'
+          description: Created
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/scim/v2/Users
+      tags:
+        - scim
+  /api/v1/scim/v2/Users/{id}:
+    delete:
+      operationId: delete_scim_v2_users_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/scim/v2/Users/{id}
+      tags:
+        - scim
+    get:
+      operationId: get_scim_v2_users_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMUser'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/scim/v2/Users/{id}
+      tags:
+        - scim
+    patch:
+      operationId: patch_scim_v2_users_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/SCIMPatchRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMUser'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PATCH /api/v1/scim/v2/Users/{id}
+      tags:
+        - scim
+    put:
+      operationId: put_scim_v2_users_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/SCIMUserWriteRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/scim+json:
+              schema:
+                $ref: '#/components/schemas/SCIMUser'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PUT /api/v1/scim/v2/Users/{id}
+      tags:
+        - scim
   /api/v1/search:
     post:
       operationId: post_search
@@ -8658,6 +9585,7 @@ servers:
 tags:
   - name: auth
   - name: identity
+  - name: scim
   - name: tenant
   - name: configuration
   - name: presets

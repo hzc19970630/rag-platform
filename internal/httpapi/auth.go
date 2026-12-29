@@ -47,6 +47,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			deps.Identity.OIDCEnabled(),
 			deps.Identity.OIDCIssuer(),
 			deps.Identity.LDAPEnabled(),
+			deps.Identity.SCIMEnabled(),
 			cfg.Auth.DevAuthEnabled && (cfg.AppEnv == "development" || cfg.AppEnv == "test"),
 			cfg.Auth.CookieName,
 			cfg.Auth.SessionTTLSeconds,

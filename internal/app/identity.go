@@ -54,5 +54,10 @@ func identityOptions(cfg config.AuthConfig) identity.AuthOptions {
 			SyncIntervalSeconds: cfg.LDAP.SyncIntervalSeconds,
 			TimeoutSeconds:      cfg.LDAP.TimeoutSeconds,
 		},
+		SCIM: identity.SCIMOptions{
+			Enabled:      cfg.SCIM.Enabled,
+			GroupRoleMap: cfg.SCIM.GroupRoleMap,
+			DefaultRole:  cfg.SCIM.DefaultRole,
+		},
 	}
 }

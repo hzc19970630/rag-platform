@@ -149,6 +149,16 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 		}
 	}
 
+	if user.ID != "" {
+		deactivated, err := s.scimUserDeactivated(ctx, tenantID, user.ID)
+		if err != nil {
+			return models.User{}, models.Membership{}, err
+		}
+		if deactivated {
+			return models.User{}, models.Membership{}, apperror.ErrForbidden
+		}
+	}
+
 	var membership models.Membership
 	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", tenantID, user.ID).Error; err != nil {
 		if !errors.Is(err, gorm.ErrRecordNotFound) {

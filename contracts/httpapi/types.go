@@ -53,6 +53,7 @@ type AuthConfig struct {
 	OIDCEnabled     bool   `json:"oidcEnabled" oa:"required"`
 	OIDCIssuer      string `json:"oidcIssuer"`
 	LDAPEnabled     bool   `json:"ldapEnabled" oa:"required"`
+	SCIMEnabled     bool   `json:"scimEnabled" oa:"required"`
 	DevAuthEnabled  bool   `json:"devAuthEnabled" oa:"required"`
 	SessionCookie   string `json:"sessionCookie" oa:"required"`
 	SessionTTLHours int    `json:"sessionTTLHours" oa:"required"`

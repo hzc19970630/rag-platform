@@ -38,6 +38,7 @@ import type {
   PresetSummary,
   ProjectionStatus,
   RetrievalQualitySummary,
+  SCIMTokenView,
   TenantMember,
   TenantOverview,
   TenantQuota,
@@ -76,6 +77,7 @@ export const queryKeys = {
   conversations: ["conversations"] as const,
   messages: (id: string) => ["conversations", id, "messages"] as const,
   apiKeys: ["api-keys"] as const,
+  scimTokens: ["scim", "tokens"] as const,
   mcpConnections: (days: number) => ["ops", "mcp", "connections", days] as const,
   mcpInvocations: (filters: MCPInvocationFilters) => ["ops", "mcp", "invocations", filters] as const,
   modelUsage: (days: number, knowledgeBaseId: string) => ["ops", "model-usage", days, knowledgeBaseId] as const,
@@ -461,6 +463,15 @@ export function useVisionModelSetting(enabled = true) {
   return useQuery({
     queryKey: queryKeys.visionModel,
     queryFn: () => api<VisionModelSetting>("/models/vision"),
+    enabled,
+  });
+}
+
+export function useSCIMTokens(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.scimTokens,
+    queryFn: () => api<{ items: SCIMTokenView[] }>("/scim/tokens"),
+    select: (data) => data.items ?? [],
     enabled,
   });
 }

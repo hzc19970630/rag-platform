@@ -47,12 +47,24 @@ func jsonBody(schema any) *RequestBody {
 	return &RequestBody{ContentType: "application/json", Schema: schema, Required: true}
 }
 
+func scimBody(schema any) *RequestBody {
+	return &RequestBody{ContentType: "application/scim+json", Schema: schema, Required: true}
+}
+
 func ok(schema any) Response {
 	return Response{Status: http.StatusOK, ContentType: "application/json", Schema: schema}
 }
 
+func scimOK(schema any) Response {
+	return Response{Status: http.StatusOK, ContentType: "application/scim+json", Schema: schema}
+}
+
 func created(schema any) Response {
 	return Response{Status: http.StatusCreated, ContentType: "application/json", Schema: schema}
+}
+
+func scimCreated(schema any) Response {
+	return Response{Status: http.StatusCreated, ContentType: "application/scim+json", Schema: schema}
 }
 
 func accepted(schema any) Response {
@@ -115,6 +127,42 @@ var Routes = []Route{
 	{Method: http.MethodPost, Path: "/api/v1/api-keys", OperationID: "post_api_keys", Tag: "identity",
 		Request: jsonBody((*APIKeyCreateRequest)(nil)), Success: created((*APIKeyCreateResponse)(nil)), Errors: commonErrors},
 	{Method: http.MethodDelete, Path: "/api/v1/api-keys/{id}", OperationID: "delete_api_keys_id", Tag: "identity",
+		Success: noContent(), Errors: deleteErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/tokens", OperationID: "get_scim_tokens", Tag: "scim",
+		Success: ok((*SCIMTokenList)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/scim/tokens", OperationID: "post_scim_tokens", Tag: "scim",
+		Request: jsonBody((*SCIMTokenCreateRequest)(nil)), Success: created((*SCIMTokenCreateResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/scim/tokens/{id}", OperationID: "delete_scim_tokens_id", Tag: "scim",
+		Success: noContent(), Errors: deleteErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/v2/ServiceProviderConfig", OperationID: "get_scim_v2_service_provider_config", Tag: "scim",
+		Success: scimOK((*SCIMServiceProviderConfig)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/v2/ResourceTypes", OperationID: "get_scim_v2_resource_types", Tag: "scim",
+		Success: scimOK((*SCIMResourceTypeListResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/v2/Schemas", OperationID: "get_scim_v2_schemas", Tag: "scim",
+		Success: scimOK((*SCIMSchemaListResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/v2/Users", OperationID: "get_scim_v2_users", Tag: "scim",
+		Success: scimOK((*SCIMUserListResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/scim/v2/Users", OperationID: "post_scim_v2_users", Tag: "scim",
+		Request: scimBody((*SCIMUserWriteRequest)(nil)), Success: scimCreated((*SCIMUser)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/v2/Users/{id}", OperationID: "get_scim_v2_users_id", Tag: "scim",
+		Success: scimOK((*SCIMUser)(nil)), Errors: commonErrors},
+	{Method: http.MethodPut, Path: "/api/v1/scim/v2/Users/{id}", OperationID: "put_scim_v2_users_id", Tag: "scim",
+		Request: scimBody((*SCIMUserWriteRequest)(nil)), Success: scimOK((*SCIMUser)(nil)), Errors: commonErrors},
+	{Method: http.MethodPatch, Path: "/api/v1/scim/v2/Users/{id}", OperationID: "patch_scim_v2_users_id", Tag: "scim",
+		Request: scimBody((*SCIMPatchRequest)(nil)), Success: scimOK((*SCIMUser)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/scim/v2/Users/{id}", OperationID: "delete_scim_v2_users_id", Tag: "scim",
+		Success: noContent(), Errors: deleteErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/v2/Groups", OperationID: "get_scim_v2_groups", Tag: "scim",
+		Success: scimOK((*SCIMGroupListResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/scim/v2/Groups", OperationID: "post_scim_v2_groups", Tag: "scim",
+		Request: scimBody((*SCIMGroupWriteRequest)(nil)), Success: scimCreated((*SCIMGroup)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/scim/v2/Groups/{id}", OperationID: "get_scim_v2_groups_id", Tag: "scim",
+		Success: scimOK((*SCIMGroup)(nil)), Errors: commonErrors},
+	{Method: http.MethodPut, Path: "/api/v1/scim/v2/Groups/{id}", OperationID: "put_scim_v2_groups_id", Tag: "scim",
+		Request: scimBody((*SCIMGroupWriteRequest)(nil)), Success: scimOK((*SCIMGroup)(nil)), Errors: commonErrors},
+	{Method: http.MethodPatch, Path: "/api/v1/scim/v2/Groups/{id}", OperationID: "patch_scim_v2_groups_id", Tag: "scim",
+		Request: scimBody((*SCIMPatchRequest)(nil)), Success: scimOK((*SCIMGroup)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/scim/v2/Groups/{id}", OperationID: "delete_scim_v2_groups_id", Tag: "scim",
 		Success: noContent(), Errors: deleteErrors},
 	{Method: http.MethodGet, Path: "/api/v1/tenant/members", OperationID: "get_tenant_members", Tag: "identity",
 		Success: ok((*TenantMemberList)(nil)), Errors: commonErrors},

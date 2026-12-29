@@ -1182,3 +1182,44 @@ func TestWorkerHealthAddrValidation(t *testing.T) {
 		t.Fatalf("development wildcard WORKER_HEALTH_ADDR should pass, got: %v", err)
 	}
 }
+
+func TestSCIMConfigLoadAndValidation(t *testing.T) {
+	base := productionAPIEnv()
+	base["SCIM_ENABLED"] = "true"
+	base["SCIM_GROUP_ROLE_MAP"] = "Eng-Admins=admin;All-Staff=member;Auditors=viewer"
+	base["SCIM_DEFAULT_ROLE"] = "viewer"
+	cfg := LoadFrom(lookupFrom(base))
+	if !cfg.Auth.SCIM.Enabled || cfg.Auth.SCIM.DefaultRole != "viewer" || cfg.Auth.SCIM.GroupRoleMap == "" {
+		t.Fatalf("SCIM config not loaded: %+v", cfg.Auth.SCIM)
+	}
+	if err := cfg.Validate("api"); err != nil {
+		t.Fatalf("valid SCIM config rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  string
+		val  string
+		want string
+	}{
+		{"invalid default role", "SCIM_DEFAULT_ROLE", "superadmin", "SCIM_DEFAULT_ROLE"},
+		{"invalid group role", "SCIM_GROUP_ROLE_MAP", "Eng=superadmin", "SCIM_GROUP_ROLE_MAP"},
+		{"malformed pair", "SCIM_GROUP_ROLE_MAP", "missing-equals", "SCIM_GROUP_ROLE_MAP"},
+	} {
+		bad := productionAPIEnv()
+		bad["SCIM_ENABLED"] = "true"
+		bad[tc.key] = tc.val
+		err := LoadFrom(lookupFrom(bad)).Validate("api")
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: Validate(api) = %v, want error containing %s", tc.name, err, tc.want)
+		}
+	}
+
+	// Disabled SCIM ignores malformed map/default settings so toggling off never blocks boot.
+	disabled := productionAPIEnv()
+	disabled["SCIM_ENABLED"] = "false"
+	disabled["SCIM_GROUP_ROLE_MAP"] = "not-valid"
+	if err := LoadFrom(lookupFrom(disabled)).Validate("api"); err != nil {
+		t.Fatalf("disabled SCIM should not fail validation: %v", err)
+	}
+}

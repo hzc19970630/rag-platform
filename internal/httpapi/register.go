@@ -20,6 +20,7 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, deps RouteDeps, logge
 	protected.Use(authenticationMiddleware(cfg, mw))
 
 	registerAuthRoutes(api, protected, cfg, AuthDeps{Identity: deps.Identity, Authorization: deps.Authorization}, mw, logger)
+	RegisterSCIMRoutes(api, protected, cfg, AuthDeps{Identity: deps.Identity, Authorization: deps.Authorization}, mw, logger)
 	RegisterKnowledgeBaseRoutes(protected, cfg, KnowledgeBaseDeps{KnowledgeBase: deps.KnowledgeBase}, mw, logger)
 	RegisterKnowledgeBaseConfigRoutes(protected, cfg, KnowledgeBaseDeps{KnowledgeBase: deps.KnowledgeBase}, mw, logger)
 	RegisterDocumentRoutes(protected, cfg, IngestionDeps{Ingestion: deps.Ingestion}, mw, logger)

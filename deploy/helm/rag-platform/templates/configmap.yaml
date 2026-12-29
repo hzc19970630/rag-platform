@@ -93,5 +93,8 @@ data:
   LDAP_TENANT_ID: {{ .Values.app.ldap.tenantId | quote }}
   LDAP_GROUP_ROLE_MAP: {{ .Values.app.ldap.groupRoleMap | quote }}
   LDAP_DEFAULT_ROLE: {{ .Values.app.ldap.defaultRole | quote }}
+  SCIM_ENABLED: {{ .Values.app.scim.enabled | quote }}
+  SCIM_GROUP_ROLE_MAP: {{ .Values.app.scim.groupRoleMap | quote }}
+  SCIM_DEFAULT_ROLE: {{ .Values.app.scim.defaultRole | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.app.otel.exporterEndpoint | quote }}
   OTEL_SERVICE_NAME: {{ .Values.app.otel.serviceName | quote }}

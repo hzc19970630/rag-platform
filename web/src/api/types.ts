@@ -76,6 +76,12 @@ export type APIKeyCreateRequest = Schemas["APIKeyCreateRequest"];
 
 export type APIKeyCreateResponse = Schemas["APIKeyCreateResponse"];
 
+export type SCIMTokenView = Schemas["SCIMToken"];
+
+export type SCIMTokenCreateRequest = Schemas["SCIMTokenCreateRequest"];
+
+export type SCIMTokenCreateResponse = Schemas["SCIMTokenCreateResponse"];
+
 export type Connector = DeepRequired<Schemas["Connector"]>;
 
 export type ConnectorRun = DeepRequired<Schemas["ConnectorRun"]>;

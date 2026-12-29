@@ -1813,6 +1813,168 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/scim/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/tokens */
+        get: operations["get_scim_tokens"];
+        put?: never;
+        /** POST /api/v1/scim/tokens */
+        post: operations["post_scim_tokens"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scim/tokens/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/scim/tokens/{id} */
+        delete: operations["delete_scim_tokens_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scim/v2/Groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/v2/Groups */
+        get: operations["get_scim_v2_groups"];
+        put?: never;
+        /** POST /api/v1/scim/v2/Groups */
+        post: operations["post_scim_v2_groups"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scim/v2/Groups/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/v2/Groups/{id} */
+        get: operations["get_scim_v2_groups_id"];
+        /** PUT /api/v1/scim/v2/Groups/{id} */
+        put: operations["put_scim_v2_groups_id"];
+        post?: never;
+        /** DELETE /api/v1/scim/v2/Groups/{id} */
+        delete: operations["delete_scim_v2_groups_id"];
+        options?: never;
+        head?: never;
+        /** PATCH /api/v1/scim/v2/Groups/{id} */
+        patch: operations["patch_scim_v2_groups_id"];
+        trace?: never;
+    };
+    "/api/v1/scim/v2/ResourceTypes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/v2/ResourceTypes */
+        get: operations["get_scim_v2_resource_types"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scim/v2/Schemas": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/v2/Schemas */
+        get: operations["get_scim_v2_schemas"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scim/v2/ServiceProviderConfig": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/v2/ServiceProviderConfig */
+        get: operations["get_scim_v2_service_provider_config"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scim/v2/Users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/v2/Users */
+        get: operations["get_scim_v2_users"];
+        put?: never;
+        /** POST /api/v1/scim/v2/Users */
+        post: operations["post_scim_v2_users"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/scim/v2/Users/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/scim/v2/Users/{id} */
+        get: operations["get_scim_v2_users_id"];
+        /** PUT /api/v1/scim/v2/Users/{id} */
+        put: operations["put_scim_v2_users_id"];
+        post?: never;
+        /** DELETE /api/v1/scim/v2/Users/{id} */
+        delete: operations["delete_scim_v2_users_id"];
+        options?: never;
+        head?: never;
+        /** PATCH /api/v1/scim/v2/Users/{id} */
+        patch: operations["patch_scim_v2_users_id"];
+        trace?: never;
+    };
     "/api/v1/search": {
         parameters: {
             query?: never;
@@ -2294,6 +2456,7 @@ export interface components {
             ldapEnabled: boolean;
             oidcEnabled: boolean;
             oidcIssuer?: string;
+            scimEnabled: boolean;
             sessionCookie: string;
             sessionTTLHours: number;
         };
@@ -3913,6 +4076,186 @@ export interface components {
             topUnhelpful?: components["schemas"]["RetrievalQualityChunk"][];
             /** Format: int64 */
             unhelpful?: number;
+        };
+        SCIMAuthScheme: {
+            description: string;
+            name: string;
+            primary?: boolean;
+            type: string;
+        };
+        SCIMBulkSupport: {
+            maxOperations: number;
+            maxPayloadSize: number;
+            supported: boolean;
+        };
+        SCIMEmail: {
+            primary?: boolean;
+            type?: string;
+            value: string;
+        };
+        SCIMFeatureSupport: {
+            supported: boolean;
+        };
+        SCIMFilterSupport: {
+            maxResults: number;
+            supported: boolean;
+        };
+        SCIMGroup: {
+            displayName: string;
+            externalId?: string;
+            id: string;
+            members: components["schemas"]["SCIMMemberRef"][];
+            meta: components["schemas"]["SCIMMeta"];
+            schemas: string[];
+        };
+        SCIMGroupListResponse: {
+            Resources: components["schemas"]["SCIMGroup"][];
+            itemsPerPage: number;
+            schemas: string[];
+            startIndex: number;
+            totalResults: number;
+        };
+        SCIMGroupRef: {
+            $ref?: string;
+            display?: string;
+            value: string;
+        };
+        SCIMGroupWriteRequest: {
+            displayName: string;
+            externalId?: string;
+            members?: components["schemas"]["SCIMMemberRef"][];
+            schemas?: string[];
+        };
+        SCIMMemberRef: {
+            $ref?: string;
+            display?: string;
+            value: string;
+        };
+        SCIMMeta: {
+            created?: string;
+            lastModified?: string;
+            location?: string;
+            resourceType: string;
+        };
+        SCIMName: {
+            familyName?: string;
+            formatted?: string;
+            givenName?: string;
+        };
+        SCIMPatchOperation: {
+            op: string;
+            path?: string;
+            value?: unknown;
+        };
+        SCIMPatchRequest: {
+            Operations: components["schemas"]["SCIMPatchOperation"][];
+            schemas?: string[];
+        };
+        SCIMResourceType: {
+            description?: string;
+            endpoint: string;
+            id: string;
+            meta: components["schemas"]["SCIMMeta"];
+            name: string;
+            schema: string;
+            schemas: string[];
+        };
+        SCIMResourceTypeListResponse: {
+            Resources: components["schemas"]["SCIMResourceType"][];
+            itemsPerPage: number;
+            schemas: string[];
+            startIndex: number;
+            totalResults: number;
+        };
+        SCIMSchemaAttribute: {
+            caseExact?: boolean;
+            multiValued: boolean;
+            mutability?: string;
+            name: string;
+            required: boolean;
+            returned?: string;
+            type: string;
+            uniqueness?: string;
+        };
+        SCIMSchemaDefinition: {
+            attributes: components["schemas"]["SCIMSchemaAttribute"][];
+            description?: string;
+            id: string;
+            meta: components["schemas"]["SCIMMeta"];
+            name: string;
+            schemas: string[];
+        };
+        SCIMSchemaListResponse: {
+            Resources: components["schemas"]["SCIMSchemaDefinition"][];
+            itemsPerPage: number;
+            schemas: string[];
+            startIndex: number;
+            totalResults: number;
+        };
+        SCIMServiceProviderConfig: {
+            authenticationSchemes: components["schemas"]["SCIMAuthScheme"][];
+            bulk: components["schemas"]["SCIMBulkSupport"];
+            changePassword: components["schemas"]["SCIMFeatureSupport"];
+            etag: components["schemas"]["SCIMFeatureSupport"];
+            filter: components["schemas"]["SCIMFilterSupport"];
+            meta: components["schemas"]["SCIMMeta"];
+            patch: components["schemas"]["SCIMFeatureSupport"];
+            schemas: string[];
+            sort: components["schemas"]["SCIMFeatureSupport"];
+        };
+        SCIMToken: {
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: string;
+            /** Format: date-time */
+            expiresAt?: string;
+            id: string;
+            /** Format: date-time */
+            lastUsedAt?: string;
+            name: string;
+            /** Format: date-time */
+            revokedAt?: string;
+            tokenPrefix: string;
+        };
+        SCIMTokenCreateRequest: {
+            /** Format: date-time */
+            expiresAt?: string;
+            name: string;
+        };
+        SCIMTokenCreateResponse: {
+            scimToken: components["schemas"]["SCIMToken"];
+            token: string;
+        };
+        SCIMTokenList: {
+            items: components["schemas"]["SCIMToken"][];
+        };
+        SCIMUser: {
+            active: boolean;
+            displayName?: string;
+            emails?: components["schemas"]["SCIMEmail"][];
+            externalId?: string;
+            groups?: components["schemas"]["SCIMGroupRef"][];
+            id: string;
+            meta: components["schemas"]["SCIMMeta"];
+            name?: components["schemas"]["SCIMName"];
+            schemas: string[];
+            userName: string;
+        };
+        SCIMUserListResponse: {
+            Resources: components["schemas"]["SCIMUser"][];
+            itemsPerPage: number;
+            schemas: string[];
+            startIndex: number;
+            totalResults: number;
+        };
+        SCIMUserWriteRequest: {
+            active?: boolean;
+            displayName?: string;
+            emails?: components["schemas"]["SCIMEmail"][];
+            externalId?: string;
+            name?: components["schemas"]["SCIMName"];
+            schemas?: string[];
+            userName: string;
         };
         ScopeView: {
             aclVersion?: string;
@@ -7849,6 +8192,472 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": components["schemas"]["StreamEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_scim_tokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SCIMTokenList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_scim_tokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SCIMTokenCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SCIMTokenCreateResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_scim_tokens_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    get_scim_v2_groups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMGroupListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_scim_v2_groups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/scim+json": components["schemas"]["SCIMGroupWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMGroup"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_scim_v2_groups_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMGroup"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    put_scim_v2_groups_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/scim+json": components["schemas"]["SCIMGroupWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMGroup"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_scim_v2_groups_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    patch_scim_v2_groups_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/scim+json": components["schemas"]["SCIMPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMGroup"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_scim_v2_resource_types: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMResourceTypeListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_scim_v2_schemas: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMSchemaListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_scim_v2_service_provider_config: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMServiceProviderConfig"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_scim_v2_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMUserListResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_scim_v2_users: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/scim+json": components["schemas"]["SCIMUserWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMUser"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_scim_v2_users_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMUser"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    put_scim_v2_users_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/scim+json": components["schemas"]["SCIMUserWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMUser"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_scim_v2_users_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    patch_scim_v2_users_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/scim+json": components["schemas"]["SCIMPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/scim+json": components["schemas"]["SCIMUser"];
                 };
             };
             400: components["responses"]["BadRequest"];

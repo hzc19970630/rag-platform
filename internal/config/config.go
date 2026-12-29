@@ -231,6 +231,11 @@ func LoadFrom(lookup Lookup) Config {
 				SyncIntervalSeconds: int(reader.positive("LDAP_SYNC_INTERVAL_SECONDS", 3600)),
 				TimeoutSeconds:      int(reader.positive("LDAP_TIMEOUT_SECONDS", 10)),
 			},
+			SCIM: SCIMConfig{
+				Enabled:      reader.boolean("SCIM_ENABLED", false),
+				GroupRoleMap: value(lookup, "SCIM_GROUP_ROLE_MAP", ""),
+				DefaultRole:  strings.TrimSpace(value(lookup, "SCIM_DEFAULT_ROLE", "")),
+			},
 		},
 		Limits: LimitsConfig{
 			// Zero disables the in-process limiter, so this is non-negative

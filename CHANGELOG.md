@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
+### Added
+
+- **B3-B2 SCIM 2.0 身份供给（Okta / Microsoft Entra ID / Keycloak）**:
+  - 新增迁移 `0054_b3b2_scim_provisioning`（`scim_tokens`、`scim_users`、`scim_groups`、`scim_group_members` 四张全 RLS 租户隔离表）与 `SCIM_ENABLED` / `SCIM_GROUP_ROLE_MAP` / `SCIM_DEFAULT_ROLE` 配置项（同步接入 `.env.example` 与 Helm Chart）。
+  - 在 `internal/identity` 与 `internal/httpapi` 落地专用租户级 SCIM Bearer Token 管理（`GET/POST/DELETE /api/v1/scim/tokens`，仅限会话鉴权的租户 Owner/Admin）与 RFC 7643/7644 `/api/v1/scim/v2` 端点（`ServiceProviderConfig`、`ResourceTypes`、`Schemas`、`Users`、`Groups`，含安全白名单 `filter`、全量 `PUT` 与兼容 Okta/Entra ID 的增量 `PATCH`）。
+  - 实现组到租户角色最高权限实时同步、降级/停用/离职同事务清理租户与知识库/文件夹权限并即时撤销 `auth_sessions` 与用户 `api_keys`、阻止 OIDC/LDAP 复活已停用账号、最后一名租户 `owner` 防锁死保护及完整 `audit_logs` 审计，OpenAPI 与 `web`/`sdk/typescript` 生成类型同步无漂移。
+  - 管理台「成员」页签新增 `ScimTokensCard`（SCIM Base URL 复制、一次性令牌签发与吊销）与 SCIM 审计枚举双语标签，新增隔离 PostgreSQL + `TENANT_RLS_MODE=enforce` 实栈验收脚本 `scripts/b3b2_scim_acceptance.sh`（`make b3b2-acceptance`）。
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

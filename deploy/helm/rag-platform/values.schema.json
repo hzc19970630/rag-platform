@@ -42,6 +42,14 @@
           "properties": {
             "source": { "type": "string", "enum": ["none", "local", "remote"] }
           }
+        },
+        "scim": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "groupRoleMap": { "type": "string" },
+            "defaultRole": { "type": "string", "enum": ["", "owner", "admin", "member", "viewer"] }
+          }
         }
       }
     },

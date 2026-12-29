@@ -102,6 +102,11 @@ func TestIdentityOptionsMapsOIDCRoleSettings(t *testing.T) {
 			AutoProvision: true,
 			DefaultTenant: "tenant-a",
 		},
+		SCIM: config.SCIMConfig{
+			Enabled:      true,
+			GroupRoleMap: "Eng-Admins=admin;Staff=member",
+			DefaultRole:  "viewer",
+		},
 	}
 	opts := identityOptions(authCfg)
 	if len(opts.OIDC.GroupClaims) != 2 || opts.OIDC.GroupClaims[1] != "realm_access.roles" {
@@ -109,5 +114,8 @@ func TestIdentityOptionsMapsOIDCRoleSettings(t *testing.T) {
 	}
 	if opts.OIDC.DefaultRole != "viewer" || opts.OIDC.GroupRoleMap != "rag-admins=admin;rag-viewers=viewer" {
 		t.Fatalf("OIDC role options = %+v", opts.OIDC)
+	}
+	if !opts.SCIM.Enabled || opts.SCIM.GroupRoleMap != "Eng-Admins=admin;Staff=member" || opts.SCIM.DefaultRole != "viewer" {
+		t.Fatalf("SCIM options = %+v", opts.SCIM)
 	}
 }

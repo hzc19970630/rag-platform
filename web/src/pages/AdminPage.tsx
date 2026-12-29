@@ -51,6 +51,7 @@ import type {
   TenantQuotaUpdateRequest,
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
+import { ScimTokensCard } from "../features/admin/ScimTokensCard";
 import { ModelProvidersTab } from "../features/models/ModelProvidersTab";
 import { PresetTab } from "../features/settings/PresetTab";
 import { TenantConfigurationTab } from "../features/settings/TenantConfigurationTab";
@@ -571,27 +572,30 @@ export function AdminPage() {
   );
 
   const membersContent = (
-    <Card
-      title={t("admin.members.title")}
-      extra={<Button size="small" shape="round" type="primary" icon={<PlusOutlined />} onClick={() => setMemberOpen(true)}>{t("admin.members.add")}</Button>}
-    >
-      <Typography.Paragraph type="secondary">{t("admin.members.description")}</Typography.Paragraph>
-      {members.isLoading && <LoadingBlock />}
-      {members.error && <QueryFallback error={members.error} retry={() => void members.refetch()} />}
-      {members.data && members.data.length === 0 && <Alert type="info" showIcon title={t("admin.members.empty")} />}
-      {members.data && members.data.length > 0 && (
-        <div ref={membersTable.ref} className="capped-table capped-table-members">
-          <Table<TenantMember>
-            size="middle"
-            rowKey="userId"
-            columns={memberColumns}
-            dataSource={members.data}
-            pagination={false}
-            scroll={{ x: 760, y: membersTable.maxHeight }}
-          />
-        </div>
-      )}
-    </Card>
+    <div className="admin-stack">
+      <Card
+        title={t("admin.members.title")}
+        extra={<Button size="small" shape="round" type="primary" icon={<PlusOutlined />} onClick={() => setMemberOpen(true)}>{t("admin.members.add")}</Button>}
+      >
+        <Typography.Paragraph type="secondary">{t("admin.members.description")}</Typography.Paragraph>
+        {members.isLoading && <LoadingBlock />}
+        {members.error && <QueryFallback error={members.error} retry={() => void members.refetch()} />}
+        {members.data && members.data.length === 0 && <Alert type="info" showIcon title={t("admin.members.empty")} />}
+        {members.data && members.data.length > 0 && (
+          <div ref={membersTable.ref} className="capped-table capped-table-members">
+            <Table<TenantMember>
+              size="middle"
+              rowKey="userId"
+              columns={memberColumns}
+              dataSource={members.data}
+              pagination={false}
+              scroll={{ x: 760, y: membersTable.maxHeight }}
+            />
+          </div>
+        )}
+      </Card>
+      <ScimTokensCard active={canAdmin && tab === "members"} />
+    </div>
   );
 
   const auditContent = (

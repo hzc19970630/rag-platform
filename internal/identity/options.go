@@ -13,6 +13,13 @@ type AuthOptions struct {
 	APIKeyPepper      string
 	OIDC              OIDCOptions
 	LDAP              LDAPOptions
+	SCIM              SCIMOptions
+}
+
+type SCIMOptions struct {
+	Enabled      bool
+	GroupRoleMap string
+	DefaultRole  string
 }
 
 type LDAPOptions struct {
