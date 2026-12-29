@@ -94,6 +94,28 @@ type Application struct {
 	// Chatter is the deployment chat adapter with tenant-provider routing. The
 	// worker uses it for vision OCR of rendered pages.
 	Chatter model.Chatter
+	closers *closerStack
+}
+
+type closerStack struct {
+	closers []func() error
+}
+
+func (s *closerStack) add(fn func() error) {
+	if fn != nil {
+		s.closers = append(s.closers, fn)
+	}
+}
+
+func (s *closerStack) closeAll() error {
+	var firstErr error
+	for i := len(s.closers) - 1; i >= 0; i-- {
+		if err := s.closers[i](); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	s.closers = nil
+	return firstErr
 }
 
 // Role selects the process wiring. The API runs tenant requests on the
@@ -177,6 +199,29 @@ func (a *Application) RedisReady(ctx context.Context) string {
 	return status
 }
 
+type infraDeps struct {
+	authorization     *authz.Service
+	embedder          ingestion.Embedder
+	chatter           model.Chatter
+	reranker          retrieval.Reranker
+	routedChatter     model.Chatter
+	routedReranker    retrieval.Reranker
+	presetResolver    *presets.Resolver
+	identity          *identity.Service
+	objects           *storage.S3Store
+	publisher         *queue.Publisher
+	reader            *docreader.Client
+	tables            *tablehouse.Client
+	credentialCipher  *secrets.Cipher
+	prompts           *prompts.Registry
+	modelCatalog      *modelregistry.Registry
+	embeddingResolver *embeddingRouter
+	indexWriter       *evidenceindex.Writer
+	indexManager      *vector.Manager
+	quotaResolver     *tenantquota.Resolver
+	limiter           ratelimit.Limiter
+}
+
 // Open builds the process-wide object graph. The metrics recorder is supplied
 // by the command so the API, worker and the dedicated /metrics listener share
 // one registry instead of reaching for a package-level default.
@@ -187,6 +232,31 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	if err := tenantdb.ConfigureRLSMode(cfg.TenantRLSMode); err != nil {
 		return nil, err
 	}
+	stack := &closerStack{}
+	armed := true
+	defer func() {
+		if armed {
+			_ = stack.closeAll()
+		}
+	}()
+
+	database, maintenance, err := openDatabases(cfg, role, stack)
+	if err != nil {
+		return nil, err
+	}
+	infra, err := openInfraDeps(cfg, role, database, maintenance, stack)
+	if err != nil {
+		return nil, err
+	}
+	application, err := buildApplication(cfg, recorder, database, maintenance, infra, stack)
+	if err != nil {
+		return nil, err
+	}
+	armed = false
+	return application, nil
+}
+
+func openDatabases(cfg config.Config, role Role, stack *closerStack) (*gorm.DB, *gorm.DB, error) {
 	pool := persistence.PoolOptions{
 		MaxOpenConns:    cfg.DatabaseMaxOpenConns,
 		MaxIdleConns:    cfg.DatabaseMaxIdleConns,
@@ -201,77 +271,146 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	}
 	database, err := persistence.Open(runtimeURL, pool)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	stack.add(func() error { return closeDatabaseErr(database) })
+
 	maintenance := database
-	closeAll := func() {
-		closeDatabase(database)
-		if maintenance != database {
-			closeDatabase(maintenance)
-		}
-	}
 	if enforced {
 		if role == RoleAPI {
 			if err := tenantdb.VerifyRuntimeRole(context.Background(), database); err != nil {
-				closeAll()
-				return nil, err
+				return nil, nil, err
 			}
 			maintenance, err = persistence.Open(cfg.MaintenanceDatabaseURL, pool)
 			if err != nil {
-				closeAll()
-				return nil, err
+				return nil, nil, err
 			}
+			stack.add(func() error { return closeDatabaseErr(maintenance) })
 			if err := tenantdb.VerifyMaintenanceRole(context.Background(), maintenance); err != nil {
-				closeAll()
-				return nil, err
+				return nil, nil, err
 			}
 			// Enforce tenant RLS per database operation (via short operation
 			// transactions or explicit InTx blocks) so requests never pin pooled
 			// connections and recall channels run concurrently.
 			tenantdb.InstallRequestTxCallbacks(database)
 		} else if err := tenantdb.VerifyMaintenanceRole(context.Background(), database); err != nil {
-			closeAll()
-			return nil, err
+			return nil, nil, err
 		}
 	}
+	return database, maintenance, nil
+}
+
+func openInfraDeps(cfg config.Config, role Role, database, maintenance *gorm.DB, stack *closerStack) (*infraDeps, error) {
 	authorization, err := authz.NewService(authz.NewPostgresStores(database))
 	if err != nil {
-		closeAll()
 		return nil, fmt.Errorf("initialize authorization: %w", err)
 	}
+	stack.add(authorization.Close)
 	if err := authorization.StartInvalidationWithOptions(context.Background(), authzRedisOptions(cfg)); err != nil {
-		closeAll()
 		return nil, err
 	}
 	// Resolve the embedder before the knowledge-base service so a knowledge
 	// base's binding is written from the adapter that will actually serve it.
 	embedder, err := NewEmbedder(cfg)
 	if err != nil {
-		_ = authorization.Close()
-		closeAll()
 		return nil, err
 	}
 	presetCatalog, err := presets.LoadBuiltin()
 	if err != nil {
-		_ = authorization.Close()
-		closeAll()
 		return nil, err
 	}
 	presetResolver := presets.NewResolver(presetCatalog, presets.NewStore(database))
 	identityService, err := identity.NewService(maintenance, identityOptions(cfg.Auth))
 	if err != nil {
-		_ = authorization.Close()
-		closeAll()
 		return nil, fmt.Errorf("initialize identity: %w", err)
 	}
 	binding := knowledgebase.EmbeddingBinding{Model: embedder.Name(), Dimension: embedder.Dimension()}
 	if _, err := knowledgebase.BackfillEmbeddingBinding(context.Background(), maintenance, binding); err != nil {
-		_ = authorization.Close()
-		closeAll()
 		return nil, err
 	}
-	knowledgeBaseService := knowledgebase.NewService(database, authorization, binding)
-	knowledgeBaseService.SetPresetCatalog(presetResolver)
+	objects, err := storage.NewS3(cfg.S3Endpoint, cfg.S3PublicEndpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Region, cfg.S3Bucket, cfg.S3UseTLS, cfg.S3ForcePathStyle, cfg.MaxFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := objects.EnsureBucket(context.Background()); err != nil {
+		return nil, err
+	}
+	publisher := queue.NewPublisherWithOptions(QueueRedisOptions(cfg))
+	stack.add(publisher.Close)
+	reader, err := docreader.New(cfg.DocreaderAddr)
+	if err != nil {
+		return nil, err
+	}
+	stack.add(reader.Close)
+
+	var tables *tablehouse.Client
+	if strings.TrimSpace(cfg.TablehouseURL) != "" {
+		tables, err = tablehouse.New(cfg.TablehouseURL, time.Duration(cfg.TablehouseQueryTimeoutSec)*time.Second)
+		if err != nil {
+			return nil, err
+		}
+	}
+	credentialCipher, err := secrets.NewKeyring(cfg.Connector.EncryptionKeys, cfg.Connector.EncryptionKey, cfg.Connector.ActiveKeyID)
+	if err != nil {
+		return nil, fmt.Errorf("initialize connector credentials: %w", err)
+	}
+	registry, err := prompts.Load(cfg.PromptTemplateDir)
+	if err != nil {
+		return nil, fmt.Errorf("load prompt templates: %w", err)
+	}
+	chatter, err := NewChatter(cfg)
+	if err != nil {
+		return nil, err
+	}
+	reranker, err := NewReranker(cfg)
+	if err != nil {
+		return nil, err
+	}
+	modelCatalog, err := newModelRegistry(database, cfg, chatter.Name(), reranker.Name(), embedder.Name(), probeOf(chatter), probeOf(reranker), probeOf(embedder), credentialCipher)
+	if err != nil {
+		return nil, err
+	}
+	var limiter ratelimit.Limiter = ratelimit.New(cfg.Limits.RateLimitPerMinute)
+	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.RedisTargetConfigured() {
+		redisLimiter, err := ratelimit.NewRedisFromOptions(context.Background(), rateLimitRedisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
+		if err != nil {
+			return nil, err
+		}
+		if closer, ok := any(redisLimiter).(io.Closer); ok && redisLimiter != nil {
+			stack.add(closer.Close)
+		}
+		limiter = redisLimiter
+	}
+
+	return &infraDeps{
+		authorization:     authorization,
+		embedder:          embedder,
+		chatter:           chatter,
+		reranker:          reranker,
+		routedChatter:     newRoutingChatter(chatter, modelCatalog),
+		routedReranker:    newRoutingReranker(reranker, modelCatalog),
+		presetResolver:    presetResolver,
+		identity:          identityService,
+		objects:           objects,
+		publisher:         publisher,
+		reader:            reader,
+		tables:            tables,
+		credentialCipher:  credentialCipher,
+		prompts:           registry,
+		modelCatalog:      modelCatalog,
+		embeddingResolver: newEmbeddingRouter(embedder, modelCatalog, cfg),
+		indexWriter:       evidenceindex.New(database),
+		indexManager:      vector.NewManager(database),
+		quotaResolver: tenantquota.NewResolver(database, tenantquota.Limits{
+			MaxDocuments:       int64(cfg.Limits.TenantMaxDocuments),
+			MaxStorageBytes:    cfg.Limits.TenantMaxStorageBytes,
+			ChatRequestsPerDay: int64(cfg.Limits.TenantChatRequestsPerDay),
+		}),
+		limiter: limiter,
+	}, nil
+}
+
+func buildApplication(cfg config.Config, recorder metrics.Recorder, database, maintenance *gorm.DB, infra *infraDeps, stack *closerStack) (*Application, error) {
 	deployment := tenantconfig.Deployment{
 		Retrieval: cfg.RetrievalTier(),
 		Chunking:  cfg.ChunkingTier(),
@@ -279,71 +418,68 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 			Size: cfg.Chunk.Size, Overlap: cfg.Chunk.Overlap, MinSize: cfg.Chunk.MinSize, Markers: cfg.Chunk.Markers,
 		},
 	}
-	tenantConfigService := tenantconfig.NewService(database, authorization, deployment)
+	tenantConfigService := tenantconfig.NewService(database, infra.authorization, deployment)
 	configPreviewService := configpreview.NewService(configpreview.Options{
-		DB: database, Authz: authorization, Deployment: deployment,
-		EmbeddingModel: embedder.Name(), EmbeddingDimension: embedder.Dimension(),
+		DB: database, Authz: infra.authorization, Deployment: deployment,
+		EmbeddingModel: infra.embedder.Name(), EmbeddingDimension: infra.embedder.Dimension(),
 	})
-	knowledgeBaseService.SetTenantParamsResolver(tenantConfigService)
-	objects, err := storage.NewS3(cfg.S3Endpoint, cfg.S3PublicEndpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Region, cfg.S3Bucket, cfg.S3UseTLS, cfg.S3ForcePathStyle, cfg.MaxFileBytes)
-	if err != nil {
-		closeAll()
-		return nil, err
+
+	var visionResolver func(context.Context, string) (string, error)
+	if infra.modelCatalog != nil {
+		visionResolver = infra.modelCatalog.ResolveVisionModel
 	}
-	if err := objects.EnsureBucket(context.Background()); err != nil {
-		closeAll()
-		return nil, err
-	}
-	publisher := queue.NewPublisherWithOptions(QueueRedisOptions(cfg))
-	reader, err := docreader.New(cfg.DocreaderAddr)
-	if err != nil {
-		_ = publisher.Close()
-		closeAll()
-		return nil, err
-	}
-	indexWriter := evidenceindex.New(database)
-	quotaResolver := tenantquota.NewResolver(database, tenantquota.Limits{
-		MaxDocuments:       int64(cfg.Limits.TenantMaxDocuments),
-		MaxStorageBytes:    cfg.Limits.TenantMaxStorageBytes,
-		ChatRequestsPerDay: int64(cfg.Limits.TenantChatRequestsPerDay),
-	})
-	ingestionService := ingestion.NewService(database, authorization, objects, publisher, cfg.MaxFileBytes, cfg.Limits.DocumentRetentionDays, ingestion.Quota{MaxDocuments: int64(cfg.Limits.TenantMaxDocuments), MaxStorageBytes: cfg.Limits.TenantMaxStorageBytes})
-	ingestionService.SetEmbedder(embedder)
-	ingestionService.SetIndexWriter(indexWriter)
-	ingestionService.SetIndexingBudget(cfg.Embedding.TPMBudget, cfg.Embedding.CharsPerToken)
-	ingestionService.SetMetrics(recorder)
-	ingestionService.SetQuotaResolver(quotaResolver)
-	ingestionService.SetPageRenderer(reader)
-	var tables *tablehouse.Client
-	if strings.TrimSpace(cfg.TablehouseURL) != "" {
-		tables, err = tablehouse.New(cfg.TablehouseURL, time.Duration(cfg.TablehouseQueryTimeoutSec)*time.Second)
-		if err != nil {
-			_ = reader.Close()
-			_ = publisher.Close()
-			closeAll()
-			return nil, err
-		}
-		ingestionService.SetTablehouse(tables)
-		ingestionService.SetTablehousePrefix(cfg.TablehousePrefix)
-	}
-	knowledgeBaseService.SetUploadAborter(ingestionService)
-	ingestionService.SetUploadSupport(ingestion.UploadSupport{
-		Multipart:          objects,
+	uploadSupport := ingestion.UploadSupport{
+		Multipart:          infra.objects,
 		Direct:             cfg.S3PublicEndpoint != "",
 		PartSize:           cfg.UploadPartSizeBytes,
 		PresignTTL:         time.Duration(cfg.UploadPresignTTLSeconds) * time.Second,
 		SessionTTL:         time.Duration(cfg.UploadSessionTTLSeconds) * time.Second,
 		MaxActivePerTenant: cfg.UploadMaxActivePerTenant,
 		MaxActivePerKB:     cfg.UploadMaxActivePerKB,
-	})
-	credentialCipher, err := secrets.NewKeyring(cfg.Connector.EncryptionKeys, cfg.Connector.EncryptionKey, cfg.Connector.ActiveKeyID)
-	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
-		return nil, fmt.Errorf("initialize connector credentials: %w", err)
 	}
-	dataSourceService := datasource.NewService(database, authorization, credentialCipher, ingestionService, datasource.FetchOptions{
+	tableAskSQL := ingestion.TableAskSQLOptions{
+		Chat: infra.routedChatter, Models: infra.modelCatalog,
+		RenderPrompt: func(schema, question string) (string, error) {
+			return infra.prompts.Render(prompts.TableQueryPlan, map[string]string{"schema": schema, "question": question})
+		},
+	}
+	ingestionService := ingestion.NewServiceWithOptions(ingestion.ServiceOptions{
+		DB:                database,
+		Authz:             infra.authorization,
+		Objects:           infra.objects,
+		Publisher:         infra.publisher,
+		MaxBytes:          cfg.MaxFileBytes,
+		RetentionDays:     cfg.Limits.DocumentRetentionDays,
+		Quota:             ingestion.Quota{MaxDocuments: int64(cfg.Limits.TenantMaxDocuments), MaxStorageBytes: cfg.Limits.TenantMaxStorageBytes},
+		QuotaResolver:     infra.quotaResolver,
+		Embedder:          infra.embedder,
+		EmbeddingResolver: infra.embeddingResolver,
+		IndexWriter:       infra.indexWriter,
+		EmbeddingTPM:      cfg.Embedding.TPMBudget,
+		CharsPerToken:     cfg.Embedding.CharsPerToken,
+		Metrics:           recorder,
+		Tablehouse:        infra.tables,
+		TablehousePrefix:  cfg.TablehousePrefix,
+		TableAskSQL:       &tableAskSQL,
+		PageRenderer:      infra.reader,
+		OCR: ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
+			DB:            database,
+			Chatter:       infra.routedChatter,
+			Model:         strings.TrimSpace(cfg.Chat.OCRVisionModel),
+			ModelResolver: visionResolver,
+			PageTimeout:   time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
+		}),
+		Uploads: &uploadSupport,
+	})
+
+	binding := knowledgebase.EmbeddingBinding{Model: infra.embedder.Name(), Dimension: infra.embedder.Dimension()}
+	knowledgeBaseService := knowledgebase.NewService(database, infra.authorization, binding)
+	knowledgeBaseService.SetPresetCatalog(infra.presetResolver)
+	knowledgeBaseService.SetTenantParamsResolver(tenantConfigService)
+	knowledgeBaseService.SetUploadAborter(ingestionService)
+	knowledgeBaseService.SetModelCatalog(infra.modelCatalog)
+
+	dataSourceService := datasource.NewService(database, infra.authorization, infra.credentialCipher, ingestionService, datasource.FetchOptions{
 		AllowPrivateNetworks:     cfg.Connector.AllowPrivateNetworks,
 		Timeout:                  time.Duration(cfg.Connector.RequestTimeoutSec) * time.Second,
 		MaxManifestBytes:         cfg.Connector.MaxManifestBytes,
@@ -351,58 +487,88 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		DefaultRequestsPerSecond: cfg.Connector.DefaultRatePerSecond,
 	}, 0)
 
-	// M3 online query path: prompt templates, the generation adapter, hybrid
-	// retrieval and the conversation service.
-	registry, err := prompts.Load(cfg.PromptTemplateDir)
-	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
-		return nil, fmt.Errorf("load prompt templates: %w", err)
-	}
-	chatter, err := NewChatter(cfg)
-	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
-		return nil, err
-	}
-	reranker, err := NewReranker(cfg)
-	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
-		return nil, err
-	}
-	modelCatalog, err := newModelRegistry(database, cfg, chatter.Name(), reranker.Name(), embedder.Name(), probeOf(chatter), probeOf(reranker), probeOf(embedder), credentialCipher)
-	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
-		return nil, err
-	}
-	embeddingResolver := newEmbeddingRouter(embedder, modelCatalog, cfg)
-	ingestionService.SetEmbeddingResolver(embeddingResolver)
-	indexManager := vector.NewManager(database)
 	embeddingMigrations, err := embeddingmigration.NewService(embeddingmigration.Options{
-		DB: database, Authz: authorization, Models: modelCatalog, EmbedderFactory: embeddingResolver,
-		Writer:    variantWriter{writer: indexWriter},
-		Indexer:   embeddingIndexEnsurer{manager: indexManager, lockTimeout: time.Duration(cfg.Embedding.IndexLockTimeoutSec) * time.Second, statementTimeout: time.Duration(cfg.Embedding.IndexStatementTimeoutSec) * time.Second},
-		Publisher: publisher, BatchSize: 256,
+		DB: database, Authz: infra.authorization, Models: infra.modelCatalog, EmbedderFactory: infra.embeddingResolver,
+		Writer:    variantWriter{writer: infra.indexWriter},
+		Indexer:   embeddingIndexEnsurer{manager: infra.indexManager, lockTimeout: time.Duration(cfg.Embedding.IndexLockTimeoutSec) * time.Second, statementTimeout: time.Duration(cfg.Embedding.IndexStatementTimeoutSec) * time.Second},
+		Publisher: infra.publisher, BatchSize: 256,
 	})
 	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
 		return nil, err
 	}
-	configHealthService := confighealth.NewService(confighealth.Options{
+	configHealthService := newConfigHealthService(cfg, database, infra)
+
+	// A knowledge-base binding selects a tenant provider; every other caller
+	// (projections, titles, the worker) keeps the deployment adapter.
+	projectionService, err := openProjectionService(cfg, recorder, database, infra)
+	if err != nil {
+		return nil, err
+	}
+	knowledgeBaseService.SetProjectionLifecycle(projectionService)
+	ingestionService.SetProjectionInvalidator(projectionService)
+
+	var queryRewriter retrieval.Rewriter
+	if cfg.Chat.QueryRewriteEnabled {
+		queryRewriter = conversation.NewQueryRewriter(infra.chatter, infra.prompts, time.Duration(cfg.Chat.QueryRewriteTimeoutSec)*time.Second, recorder)
+	}
+	retrievalService := retrieval.NewService(retrieval.Options{
+		DB: database, Keyword: search.NewBM25Searcher(database), Vector: vector.NewSearcherWithMetrics(database, recorder),
+		Embedder: infra.embedder, EmbeddingResolver: infra.embeddingResolver, Expander: search.NewChunkExpander(database), Reranker: infra.routedReranker,
+		Authz: infra.authorization, Defaults: retrievalDefaults(cfg.Retrieval), Join: projectionService, Planner: retrieval.AdaptivePlanner{Join: projectionService},
+		Channels: []retrieval.RecallChannel{projectionService.WikiChannel(), projectionService.RelationChannel()},
+		Rewriter: queryRewriter, Metrics: recorder, RerankModels: infra.modelCatalog, TenantParams: tenantConfigService,
+	})
+	qualityService := quality.NewService(database)
+	qualityService.SetMetrics(recorder)
+	tenantConfigService.SetQualityGate(qualityService)
+	knowledgeBaseService.SetQualityGate(qualityService)
+
+	toolRegistry := agenttools.NewRegistry()
+	if err := registerBuiltinTools(toolRegistry, ingestionService, retrievalService); err != nil {
+		return nil, fmt.Errorf("register built-in tools: %w", err)
+	}
+	toolRuntime := toolruntime.New(database, toolRegistry, cfg.Chat.ToolsEnabled)
+	conversationService := conversation.NewService(conversation.Options{
+		Stores: conversation.NewPostgresStores(database), Authz: infra.authorization, Retrieval: retrievalService, Chat: infra.routedChatter, Models: infra.modelCatalog,
+		Prompts: infra.prompts, Timeout: time.Duration(cfg.Chat.TimeoutSec) * time.Second,
+		ChatRequestsPerDay: cfg.Limits.TenantChatRequestsPerDay,
+		QuotaResolver:      infra.quotaResolver,
+		HistoryTurns:       cfg.Chat.HistoryTurns,
+		HistoryTokenLimit:  cfg.Chat.HistoryTokenLimit,
+		Metrics:            recorder,
+		AnswerPublisher:    infra.publisher,
+		AsyncEnabled:       cfg.Answer.AsyncEnabled,
+		AnswerLease:        time.Duration(cfg.Answer.LeaseSeconds) * time.Second,
+		ToolRuntime:        toolRuntime,
+		TableFallback:      tableFallback{tables: ingestionService},
+		ToolMaxRounds:      cfg.Chat.ToolMaxRounds,
+		ToolMaxCalls:       cfg.Chat.ToolMaxCalls,
+		ToolTimeout:        time.Duration(cfg.Chat.ToolTimeoutSec) * time.Second,
+	})
+
+	return &Application{
+		DB: database, MaintenanceDB: maintenance, Identity: infra.identity, Authorization: infra.authorization,
+		KnowledgeBase: knowledgeBaseService, Ingestion: ingestionService, Index: infra.indexWriter, Tablehouse: infra.tables,
+		DataSources: dataSourceService, Projection: projectionService, Secrets: infra.credentialCipher,
+		Tasks: ingestion.NewTaskInspector(database, infra.publisher), Retrieval: retrievalService,
+		Conversation: conversationService, Models: infra.modelCatalog, Tools: toolRuntime,
+		Embedding: infra.embeddingResolver, Embeddings: embeddingMigrations, Quality: qualityService,
+		Presets: infra.presetResolver, Prompts: infra.prompts, Ops: ops.NewService(ops.NewPostgresStore(database)),
+		Tenant: tenant.NewService(database, infra.authorization, infra.quotaResolver), TenantConfig: tenantConfigService,
+		ConfigHealth: configHealthService, ConfigPreview: configPreviewService, Objects: infra.objects,
+		Queue: infra.publisher, Docreader: infra.reader, Limiter: infra.limiter, Chatter: infra.routedChatter,
+		closers: stack,
+	}, nil
+}
+
+func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDeps) *confighealth.Service {
+	return confighealth.NewService(confighealth.Options{
 		DB: database, AppEnv: cfg.AppEnv, EmbeddingDimension: cfg.Embedding.Dimension,
 		RerankSource: cfg.Rerank.Source, BackupDir: cfg.BackupDir, BackupMaxAgeHours: cfg.BackupMaxAgeHours,
 		LicenseExpiresAt: cfg.LicenseExpiresAt, RetrievalConfigFile: cfg.RetrievalConfigFile, RetrievalFileHash: cfg.RetrievalFileHash,
-		Models: modelCatalog, Embedder: embedder,
+		Models: infra.modelCatalog, Embedder: infra.embedder,
 		CheckIndexes: func(ctx context.Context) (confighealth.IndexReport, error) {
-			report, err := indexManager.CheckChunksIndexes(ctx)
+			report, err := infra.indexManager.CheckChunksIndexes(ctx)
 			if err != nil {
 				return confighealth.IndexReport{}, err
 			}
@@ -416,7 +582,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 			// Search reads the variant table, so its indexes are part of the
 			// same health contract. A pre-0031 database errors; that is reported
 			// by the migration itself, not by hiding the chunks indexes.
-			if variant, err := indexManager.CheckChunkEmbeddingIndexes(ctx); err == nil {
+			if variant, err := infra.indexManager.CheckChunkEmbeddingIndexes(ctx); err == nil {
 				for _, status := range variant.Indexes {
 					result.Indexes = append(result.Indexes, confighealth.IndexStatus{Name: status.Name, Dimension: status.Dimension, Valid: status.Valid})
 				}
@@ -428,43 +594,18 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 			return result, nil
 		},
 		IndexDimension: func(ctx context.Context) (int, bool, error) {
-			return indexManager.ChunksIndexDimension(ctx)
+			return infra.indexManager.ChunksIndexDimension(ctx)
 		},
 	})
-	// A knowledge-base binding selects a tenant provider; every other caller
-	// (projections, titles, the worker) keeps the deployment adapter.
-	routedChatter := newRoutingChatter(chatter, modelCatalog)
-	routedReranker := newRoutingReranker(reranker, modelCatalog)
-	var visionResolver func(context.Context, string) (string, error)
-	if modelCatalog != nil {
-		visionResolver = modelCatalog.ResolveVisionModel
-	}
-	ingestionService.SetOCR(ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
-		DB:            database,
-		Chatter:       routedChatter,
-		Model:         strings.TrimSpace(cfg.Chat.OCRVisionModel),
-		ModelResolver: visionResolver,
-		PageTimeout:   time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
-	}))
-	ingestionService.SetTableAskSQLOptions(ingestion.TableAskSQLOptions{
-		Chat: routedChatter, Models: modelCatalog,
-		RenderPrompt: func(schema, question string) (string, error) {
-			return registry.Render(prompts.TableQueryPlan, map[string]string{"schema": schema, "question": question})
-		},
-	})
-	knowledgeBaseService.SetModelCatalog(modelCatalog)
-	wikiGenerator, err := knowledgeprojection.NewGenerator(chatter, registry)
+}
+
+func openProjectionService(cfg config.Config, recorder metrics.Recorder, database *gorm.DB, infra *infraDeps) (*knowledgeprojection.Service, error) {
+	wikiGenerator, err := knowledgeprojection.NewGenerator(infra.chatter, infra.prompts)
 	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
 		return nil, err
 	}
-	relationExtractor, err := knowledgeprojection.NewExtractor(chatter, registry)
+	relationExtractor, err := knowledgeprojection.NewExtractor(infra.chatter, infra.prompts)
 	if err != nil {
-		_ = reader.Close()
-		_ = publisher.Close()
-		closeAll()
 		return nil, err
 	}
 	relationExtractor.SetCharBudget(cfg.Projection.RelationCharsPerCall)
@@ -472,9 +613,10 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	if cfg.Projection.IncrementalEnabled {
 		generationCache = pgprojectioncache.New(database)
 	}
-	projectionService := knowledgeprojection.NewService(knowledgeprojection.Options{
-		DB: database, Authz: authorization, Embedder: embedder, Resolver: embeddingResolver, Generator: wikiGenerator, Extractor: relationExtractor,
-		Publisher: publisher, Timeout: time.Duration(cfg.TaskTimeoutSeconds) * time.Second,
+	return knowledgeprojection.NewService(knowledgeprojection.Options{
+		DB: database, Authz: infra.authorization, Embedder: infra.embedder, Resolver: infra.embeddingResolver,
+		Generator: wikiGenerator, Extractor: relationExtractor, Publisher: infra.publisher,
+		Timeout:      time.Duration(cfg.TaskTimeoutSeconds) * time.Second,
 		UnitTimeout:  time.Duration(cfg.Projection.UnitTimeoutSec) * time.Second,
 		UnitChunks:   cfg.Projection.UnitChunks,
 		Store:        pgrelationstore.New(database),
@@ -483,76 +625,30 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		Metrics:      recorder,
 		BatchQuiet:   time.Duration(cfg.Projection.BatchQuietSeconds) * time.Second,
 		BatchMaxWait: time.Duration(cfg.Projection.BatchMaxWaitSeconds) * time.Second,
-	})
-	knowledgeBaseService.SetProjectionLifecycle(projectionService)
-	ingestionService.SetProjectionInvalidator(projectionService)
-	var queryRewriter retrieval.Rewriter
-	if cfg.Chat.QueryRewriteEnabled {
-		queryRewriter = conversation.NewQueryRewriter(chatter, registry, time.Duration(cfg.Chat.QueryRewriteTimeoutSec)*time.Second, recorder)
+	}), nil
+}
+
+func closeDatabaseErr(database *gorm.DB) error {
+	if database == nil {
+		return nil
 	}
-	retrievalService := retrieval.NewService(retrieval.Options{
-		DB: database, Keyword: search.NewBM25Searcher(database), Vector: vector.NewSearcherWithMetrics(database, recorder),
-		Embedder: embedder, EmbeddingResolver: embeddingResolver, Expander: search.NewChunkExpander(database), Reranker: routedReranker,
-		Authz: authorization, Defaults: retrievalDefaults(cfg.Retrieval), Join: projectionService, Planner: retrieval.AdaptivePlanner{Join: projectionService},
-		Channels: []retrieval.RecallChannel{projectionService.WikiChannel(), projectionService.RelationChannel()},
-		Rewriter: queryRewriter, Metrics: recorder, RerankModels: modelCatalog, TenantParams: tenantConfigService,
-	})
-	qualityService := quality.NewService(database)
-	qualityService.SetMetrics(recorder)
-	tenantConfigService.SetQualityGate(qualityService)
-	knowledgeBaseService.SetQualityGate(qualityService)
-	toolRegistry := agenttools.NewRegistry()
-	if err := registerBuiltinTools(toolRegistry, ingestionService, retrievalService); err != nil {
-		return nil, fmt.Errorf("register built-in tools: %w", err)
+	sqlDB, err := database.DB()
+	if err != nil {
+		return err
 	}
-	toolRuntime := toolruntime.New(database, toolRegistry, cfg.Chat.ToolsEnabled)
-	conversationService := conversation.NewService(conversation.Options{
-		Stores: conversation.NewPostgresStores(database), Authz: authorization, Retrieval: retrievalService, Chat: routedChatter, Models: modelCatalog,
-		Prompts: registry, Timeout: time.Duration(cfg.Chat.TimeoutSec) * time.Second,
-		ChatRequestsPerDay: cfg.Limits.TenantChatRequestsPerDay,
-		QuotaResolver:      quotaResolver,
-		HistoryTurns:       cfg.Chat.HistoryTurns,
-		HistoryTokenLimit:  cfg.Chat.HistoryTokenLimit,
-		Metrics:            recorder,
-		AnswerPublisher:    publisher,
-		AsyncEnabled:       cfg.Answer.AsyncEnabled,
-		AnswerLease:        time.Duration(cfg.Answer.LeaseSeconds) * time.Second,
-		ToolRuntime:        toolRuntime,
-		TableFallback:      tableFallback{tables: ingestionService},
-		ToolMaxRounds:      cfg.Chat.ToolMaxRounds,
-		ToolMaxCalls:       cfg.Chat.ToolMaxCalls,
-		ToolTimeout:        time.Duration(cfg.Chat.ToolTimeoutSec) * time.Second,
-	})
-	var limiter ratelimit.Limiter = ratelimit.New(cfg.Limits.RateLimitPerMinute)
-	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.RedisTargetConfigured() {
-		redisLimiter, err := ratelimit.NewRedisFromOptions(context.Background(), rateLimitRedisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
-		if err != nil {
-			if reader != nil {
-				_ = reader.Close()
-			}
-			_ = publisher.Close()
-			_ = authorization.Close()
-			closeAll()
-			return nil, err
-		}
-		limiter = redisLimiter
-	}
-	return &Application{DB: database, MaintenanceDB: maintenance, Identity: identityService, Authorization: authorization, KnowledgeBase: knowledgeBaseService, Ingestion: ingestionService, Index: indexWriter, Tablehouse: tables, DataSources: dataSourceService, Projection: projectionService, Secrets: credentialCipher, Tasks: ingestion.NewTaskInspector(database, publisher), Retrieval: retrievalService, Conversation: conversationService, Models: modelCatalog, Tools: toolRuntime, Embedding: embeddingResolver, Embeddings: embeddingMigrations, Quality: qualityService, Presets: presetResolver, Prompts: registry, Ops: ops.NewService(ops.NewPostgresStore(database)), Tenant: tenant.NewService(database, authorization, quotaResolver), TenantConfig: tenantConfigService, ConfigHealth: configHealthService, ConfigPreview: configPreviewService, Objects: objects, Queue: publisher, Docreader: reader, Limiter: limiter, Chatter: routedChatter}, nil
+	return sqlDB.Close()
 }
 
 func closeDatabase(database *gorm.DB) {
-	if database == nil {
-		return
-	}
-	sqlDB, err := database.DB()
-	if err == nil {
-		_ = sqlDB.Close()
-	}
+	_ = closeDatabaseErr(database)
 }
 
 func (a *Application) Close() error {
 	if a == nil {
 		return nil
+	}
+	if a.closers != nil {
+		return a.closers.closeAll()
 	}
 	if a.Docreader != nil {
 		_ = a.Docreader.Close()
@@ -569,14 +665,7 @@ func (a *Application) Close() error {
 	if a.MaintenanceDB != nil && a.MaintenanceDB != a.DB {
 		closeDatabase(a.MaintenanceDB)
 	}
-	if a.DB == nil {
-		return nil
-	}
-	sqlDB, err := a.DB.DB()
-	if err != nil {
-		return err
-	}
-	return sqlDB.Close()
+	return closeDatabaseErr(a.DB)
 }
 
 func rateLimitRedisOptions(cfg config.Config) ratelimit.RedisOptions {

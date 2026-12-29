@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -63,43 +64,119 @@ func (w *Worker) SetFormatRegistry(registry formats.Registry) {
 	}
 }
 
+type syncExecution struct {
+	connector   models.Connector
+	run         models.SyncRun
+	state       cursorState
+	counters    syncCounters
+	summary     string
+	config      ConnectorConfig
+	manifestURL *url.URL
+	credential  *Credentials
+}
+
 func (w *Worker) Process(ctx context.Context, task SyncTask) error {
+	exec, ready, err := w.prepareExecution(ctx, task)
+	if err != nil || !ready {
+		return err
+	}
+	port, ok := ConnectorFor(exec.connector.Type)
+	if !ok {
+		return w.failTerminal(ctx, exec.connector, exec.run, exec.state, exec.counters, "unsupported connector type: "+exec.connector.Type)
+	}
+	manifest, hash, err := port.FetchManifest(ctx, w.fetcher, exec.connector.ID, exec.manifestURL, exec.credential, exec.config.RequestsPerSecond)
+	if err != nil {
+		if IsRetryable(err) {
+			return err
+		}
+		return w.failTerminal(ctx, exec.connector, exec.run, exec.state, exec.counters, err.Error())
+	}
+	if len(manifest.Items) > exec.config.MaxItemsPerRun {
+		return w.failTerminal(ctx, exec.connector, exec.run, exec.state, exec.counters,
+			fmt.Sprintf("manifest contains %d items, above the configured limit of %d", len(manifest.Items), exec.config.MaxItemsPerRun))
+	}
+	if exec.state.ManifestHash != hash || exec.state.Position < 0 || exec.state.Position > len(manifest.Items) {
+		exec.state = cursorState{ManifestHash: hash, Phase: cursorPhaseItems}
+	}
+	if exec.state.Phase == "" {
+		exec.state.Phase = cursorPhaseItems
+	}
+	exec.counters.total = len(manifest.Items)
+
+	mappings, err := w.loadMappings(ctx, exec.connector.ID)
+	if err != nil {
+		return err
+	}
+	if err := w.syncManifestItems(ctx, exec, port, manifest, mappings); err != nil {
+		return err
+	}
+	if err := w.reconcileTombstones(ctx, exec, manifest, mappings); err != nil {
+		return err
+	}
+	exec.state.Phase = cursorPhaseDone
+	if err := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); err != nil {
+		return err
+	}
+	return w.finishRun(ctx, exec.connector, exec.run, finalSyncStatus(exec.counters), exec.state, exec.counters, exec.summary, true)
+}
+
+func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExecution, bool, error) {
 	if strings.TrimSpace(task.SyncRunID) == "" || strings.TrimSpace(task.TenantID) == "" || strings.TrimSpace(task.ConnectorID) == "" {
-		return fmt.Errorf("sync task is missing its run identity")
+		return nil, false, fmt.Errorf("sync task is missing its run identity")
 	}
 	var run models.SyncRun
 	if err := w.db.WithContext(ctx).Where("id = ? AND tenant_id = ? AND connector_id = ?", task.SyncRunID, task.TenantID, task.ConnectorID).First(&run).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
+			return nil, false, nil
 		}
-		return fmt.Errorf("load sync run: %w", err)
+		return nil, false, fmt.Errorf("load sync run: %w", err)
 	}
 	if !runActive(run.Status) {
-		return nil
+		return nil, false, nil
 	}
 	var connector models.Connector
 	if err := w.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", task.TenantID, task.ConnectorID).First(&connector).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// The connector and its runs are gone; nothing left to do.
-			return nil
+			return nil, false, nil
 		}
-		return fmt.Errorf("load connector: %w", err)
+		return nil, false, fmt.Errorf("load connector: %w", err)
 	}
-	state := decodeCursor(run.Cursor)
-	counters := countersFrom(run)
+	exec := &syncExecution{
+		connector: connector,
+		run:       run,
+		state:     decodeCursor(run.Cursor),
+		counters:  countersFrom(run),
+		summary:   run.ErrorSummary,
+		config:    decodeConfig(connector.Config),
+	}
 	if !connector.Enabled {
-		return w.finishRun(ctx, connector, run, StatusCancelled, state, counters, appendSummary(run.ErrorSummary, "", "connector is disabled"), false)
+		return nil, false, w.finishRun(ctx, connector, run, StatusCancelled, exec.state, exec.counters, appendSummary(run.ErrorSummary, "", "connector is disabled"), false)
 	}
-	config := decodeConfig(connector.Config)
-	manifestURL, err := ParseManifestURL(config.ManifestURL)
+	manifestURL, err := ParseManifestURL(exec.config.ManifestURL)
 	if err != nil {
-		return w.failTerminal(ctx, connector, run, state, counters, "invalid connector config: "+err.Error())
+		return nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, "invalid connector config: "+err.Error())
 	}
+	exec.manifestURL = manifestURL
 	credential, err := w.decryptCredential(connector.CredentialRef)
 	if err != nil {
-		return w.failTerminal(ctx, connector, run, state, counters, err.Error())
+		return nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, err.Error())
 	}
+	exec.credential = credential
 
+	claimed, err := w.claimSyncRun(ctx, &exec.run)
+	if err != nil || !claimed {
+		return nil, false, err
+	}
+	if cancelled, err := w.cancelRequested(ctx, exec.run.ID); err != nil {
+		return nil, false, err
+	} else if cancelled {
+		return nil, false, w.finishRun(ctx, connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
+	}
+	return exec, true, nil
+}
+
+func (w *Worker) claimSyncRun(ctx context.Context, run *models.SyncRun) (bool, error) {
 	now := time.Now()
 	lease := now.Add(syncLease)
 	claim := w.db.WithContext(ctx).Model(&models.SyncRun{}).
@@ -108,179 +185,145 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 			"status": StatusRunning, "lease_until": &lease, "attempts": gorm.Expr("attempts + 1"), "updated_at": now,
 		})
 	if claim.Error != nil {
-		return fmt.Errorf("claim sync run: %w", claim.Error)
+		return false, fmt.Errorf("claim sync run: %w", claim.Error)
 	}
 	if claim.RowsAffected == 0 {
-		return nil
+		return false, nil
 	}
 	if run.StartedAt == nil {
 		if err := w.db.WithContext(ctx).Model(&models.SyncRun{}).Where("id = ?", run.ID).Update("started_at", &now).Error; err != nil {
-			return fmt.Errorf("record sync start: %w", err)
+			return false, fmt.Errorf("record sync start: %w", err)
 		}
 	}
 	run.Status = StatusRunning
 	run.Attempts++
+	return true, nil
+}
 
-	if cancelled, err := w.cancelRequested(ctx, run.ID); err != nil {
-		return err
-	} else if cancelled {
-		return w.finishRun(ctx, connector, run, StatusCancelled, state, counters, appendSummary(run.ErrorSummary, "", "cancelled by operator"), false)
-	}
-
-	port, ok := ConnectorFor(connector.Type)
-	if !ok {
-		return w.failTerminal(ctx, connector, run, state, counters, "unsupported connector type: "+connector.Type)
-	}
-	manifest, hash, err := port.FetchManifest(ctx, w.fetcher, connector.ID, manifestURL, credential, config.RequestsPerSecond)
-	if err != nil {
-		if IsRetryable(err) {
+func (w *Worker) syncManifestItems(ctx context.Context, exec *syncExecution, port Connector, manifest Manifest, mappings map[string]*models.ConnectorItem) error {
+	for index := exec.state.Position; index < len(manifest.Items); index++ {
+		if err := ctx.Err(); err != nil {
+			_ = w.saveProgress(context.Background(), exec.run.ID, exec.state, exec.counters, exec.summary)
 			return err
 		}
-		return w.failTerminal(ctx, connector, run, state, counters, err.Error())
+		if cancelled, err := w.cancelRequested(ctx, exec.run.ID); err != nil {
+			return err
+		} else if cancelled {
+			return w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
+		}
+		if err := w.syncSingleItem(ctx, exec, port, manifest.Items[index], index, mappings); err != nil {
+			return err
+		}
 	}
-	if len(manifest.Items) > config.MaxItemsPerRun {
-		return w.failTerminal(ctx, connector, run, state, counters,
-			fmt.Sprintf("manifest contains %d items, above the configured limit of %d", len(manifest.Items), config.MaxItemsPerRun))
-	}
-	if state.ManifestHash != hash || state.Position < 0 || state.Position > len(manifest.Items) {
-		state = cursorState{ManifestHash: hash, Phase: cursorPhaseItems}
-	}
-	if state.Phase == "" {
-		state.Phase = cursorPhaseItems
-	}
-	counters.total = len(manifest.Items)
+	return nil
+}
 
-	mappings, err := w.loadMappings(ctx, connector.ID)
-	if err != nil {
-		return err
+func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port Connector, item ManifestItem, index int, mappings map[string]*models.ConnectorItem) error {
+	exec.state.Phase = cursorPhaseItems
+	mapping := mappings[item.ExternalID]
+	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && unchangedByMetadata(*mapping, item) {
+		exec.counters.skipped++
+		return w.advanceCursor(ctx, exec, index)
 	}
+	filename := ItemFilename(item)
+	if !w.supportedFilename(filename) {
+		return w.recordItemFailure(ctx, exec, index, item.ExternalID, fmt.Errorf("unsupported file type"))
+	}
+	file, err := port.FetchFile(ctx, w.fetcher, exec.connector.ID, item, exec.manifestURL, exec.credential, exec.config.RequestsPerSecond)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			_ = w.saveProgress(context.Background(), exec.run.ID, exec.state, exec.counters, exec.summary)
+			return err
+		}
+		if IsRetryable(err) {
+			if saveErr := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
+				return saveErr
+			}
+			return err
+		}
+		return w.recordItemFailure(ctx, exec, index, item.ExternalID, err)
+	}
+	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && mapping.ContentHash == file.ContentHash {
+		exec.counters.skipped++
+		return w.advanceCursor(ctx, exec, index)
+	}
+	result, err := w.ingestion.IngestExternal(ctx, ingestion.ExternalUploadInput{
+		TenantID: exec.connector.TenantID, KnowledgeBaseID: exec.connector.KnowledgeBaseID,
+		DocumentID: stableDocumentID(exec.connector.ID, item.ExternalID), Filename: filename, Content: file.Content,
+		IdempotencyKey: stableSyncKey(exec.connector.ID, item.ExternalID, file.ContentHash),
+		RequestID:      exec.run.ID, TraceID: exec.run.ID, ActorID: exec.connector.CreatedBy,
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			_ = w.saveProgress(context.Background(), exec.run.ID, exec.state, exec.counters, exec.summary)
+			return err
+		}
+		if !terminalIngestError(err) {
+			if saveErr := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
+				return saveErr
+			}
+			return fmt.Errorf("ingest manifest item %q: %w", item.ExternalID, err)
+		}
+		return w.recordItemFailure(ctx, exec, index, item.ExternalID, err)
+	}
+	return w.persistSyncedMapping(ctx, exec, item, filename, file.ContentHash, result, index, mapping, mappings)
+}
+
+func (w *Worker) advanceCursor(ctx context.Context, exec *syncExecution, index int) error {
+	exec.state.Position = index + 1
+	return w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary)
+}
+
+func (w *Worker) recordItemFailure(ctx context.Context, exec *syncExecution, index int, externalID string, err error) error {
+	exec.counters.failed++
+	exec.summary = appendSummary(exec.summary, externalID, err)
+	return w.advanceCursor(ctx, exec, index)
+}
+
+func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, item ManifestItem, filename, contentHash string, result ingestion.UploadResult, index int, mapping *models.ConnectorItem, mappings map[string]*models.ConnectorItem) error {
+	created := mapping == nil || mapping.DocumentID == nil
+	itemNow := time.Now()
+	documentID := result.Document.ID
+	versionID := result.Version.ID
+	row := models.ConnectorItem{
+		TenantID: exec.connector.TenantID, ConnectorID: exec.connector.ID, ExternalID: item.ExternalID,
+		RemotePath: filename, RemoteVersion: item.Version, ContentHash: contentHash,
+		DocumentID: &documentID, DocumentVersionID: &versionID, Status: ItemActive, LastSyncedAt: &itemNow,
+	}
+	if created {
+		exec.counters.created++
+	} else {
+		exec.counters.updated++
+	}
+	exec.state.Position = index + 1
+	err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "connector_id"}, {Name: "external_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"remote_path", "remote_version", "content_hash", "document_id", "document_version_id",
+				"status", "last_synced_at", "tombstoned_at", "updated_at",
+			}),
+		}).Create(&row).Error; err != nil {
+			return err
+		}
+		return w.saveProgressTx(tx, exec.run.ID, exec.state, exec.counters, exec.summary)
+	})
+	if err != nil {
+		return fmt.Errorf("record connector item %q: %w", item.ExternalID, err)
+	}
+	stored := row
+	mappings[item.ExternalID] = &stored
+	return nil
+}
+
+func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, manifest Manifest, mappings map[string]*models.ConnectorItem) error {
 	present := make(map[string]struct{}, len(manifest.Items))
 	for _, item := range manifest.Items {
 		present[item.ExternalID] = struct{}{}
 	}
-	summary := run.ErrorSummary
-
-	for index := state.Position; index < len(manifest.Items); index++ {
-		if err := ctx.Err(); err != nil {
-			_ = w.saveProgress(context.Background(), run.ID, state, counters, summary)
-			return err
-		}
-		if cancelled, err := w.cancelRequested(ctx, run.ID); err != nil {
-			return err
-		} else if cancelled {
-			return w.finishRun(ctx, connector, run, StatusCancelled, state, counters, appendSummary(summary, "", "cancelled by operator"), false)
-		}
-		item := manifest.Items[index]
-		state.Phase = cursorPhaseItems
-		mapping := mappings[item.ExternalID]
-		if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && unchangedByMetadata(*mapping, item) {
-			counters.skipped++
-			state.Position = index + 1
-			if err := w.saveProgress(ctx, run.ID, state, counters, summary); err != nil {
-				return err
-			}
-			continue
-		}
-		filename := ItemFilename(item)
-		if !w.supportedFilename(filename) {
-			counters.failed++
-			summary = appendSummary(summary, item.ExternalID, fmt.Errorf("unsupported file type"))
-			state.Position = index + 1
-			if err := w.saveProgress(ctx, run.ID, state, counters, summary); err != nil {
-				return err
-			}
-			continue
-		}
-		file, err := port.FetchFile(ctx, w.fetcher, connector.ID, item, manifestURL, credential, config.RequestsPerSecond)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				_ = w.saveProgress(context.Background(), run.ID, state, counters, summary)
-				return err
-			}
-			if IsRetryable(err) {
-				if saveErr := w.saveProgress(ctx, run.ID, state, counters, summary); saveErr != nil {
-					return saveErr
-				}
-				return err
-			}
-			counters.failed++
-			summary = appendSummary(summary, item.ExternalID, err)
-			state.Position = index + 1
-			if err := w.saveProgress(ctx, run.ID, state, counters, summary); err != nil {
-				return err
-			}
-			continue
-		}
-		if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && mapping.ContentHash == file.ContentHash {
-			counters.skipped++
-			state.Position = index + 1
-			if err := w.saveProgress(ctx, run.ID, state, counters, summary); err != nil {
-				return err
-			}
-			continue
-		}
-		result, err := w.ingestion.IngestExternal(ctx, ingestion.ExternalUploadInput{
-			TenantID: connector.TenantID, KnowledgeBaseID: connector.KnowledgeBaseID,
-			DocumentID: stableDocumentID(connector.ID, item.ExternalID), Filename: filename, Content: file.Content,
-			IdempotencyKey: stableSyncKey(connector.ID, item.ExternalID, file.ContentHash),
-			RequestID:      run.ID, TraceID: run.ID, ActorID: connector.CreatedBy,
-		})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				_ = w.saveProgress(context.Background(), run.ID, state, counters, summary)
-				return err
-			}
-			if !terminalIngestError(err) {
-				if saveErr := w.saveProgress(ctx, run.ID, state, counters, summary); saveErr != nil {
-					return saveErr
-				}
-				return fmt.Errorf("ingest manifest item %q: %w", item.ExternalID, err)
-			}
-			counters.failed++
-			summary = appendSummary(summary, item.ExternalID, err)
-			state.Position = index + 1
-			if err := w.saveProgress(ctx, run.ID, state, counters, summary); err != nil {
-				return err
-			}
-			continue
-		}
-		created := mapping == nil || mapping.DocumentID == nil
-		itemNow := time.Now()
-		documentID := result.Document.ID
-		versionID := result.Version.ID
-		row := models.ConnectorItem{
-			TenantID: connector.TenantID, ConnectorID: connector.ID, ExternalID: item.ExternalID,
-			RemotePath: filename, RemoteVersion: item.Version, ContentHash: file.ContentHash,
-			DocumentID: &documentID, DocumentVersionID: &versionID, Status: ItemActive, LastSyncedAt: &itemNow,
-		}
-		if created {
-			counters.created++
-		} else {
-			counters.updated++
-		}
-		state.Position = index + 1
-		err = w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Clauses(clause.OnConflict{
-				Columns: []clause.Column{{Name: "connector_id"}, {Name: "external_id"}},
-				DoUpdates: clause.AssignmentColumns([]string{
-					"remote_path", "remote_version", "content_hash", "document_id", "document_version_id",
-					"status", "last_synced_at", "tombstoned_at", "updated_at",
-				}),
-			}).Create(&row).Error; err != nil {
-				return err
-			}
-			return w.saveProgressTx(tx, run.ID, state, counters, summary)
-		})
-		if err != nil {
-			return fmt.Errorf("record connector item %q: %w", item.ExternalID, err)
-		}
-		stored := row
-		mappings[item.ExternalID] = &stored
-	}
-
-	state.Phase = cursorPhaseTombstones
-	state.Position = len(manifest.Items)
-	if err := w.saveProgress(ctx, run.ID, state, counters, summary); err != nil {
+	exec.state.Phase = cursorPhaseTombstones
+	exec.state.Position = len(manifest.Items)
+	if err := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); err != nil {
 		return err
 	}
 	for _, mapping := range mappings {
@@ -290,13 +333,13 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 		if _, exists := present[mapping.ExternalID]; exists {
 			continue
 		}
-		if cancelled, err := w.cancelRequested(ctx, run.ID); err != nil {
+		if cancelled, err := w.cancelRequested(ctx, exec.run.ID); err != nil {
 			return err
 		} else if cancelled {
-			return w.finishRun(ctx, connector, run, StatusCancelled, state, counters, appendSummary(summary, "", "cancelled by operator"), false)
+			return w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
 		}
 		itemNow := time.Now()
-		counters.deleted++
+		exec.counters.deleted++
 		// The document soft-delete and the mapping transition share one
 		// transaction: a crash can leave neither or both, never a tombstoned
 		// document with an ACTIVE mapping (or the reverse). The cursor is already
@@ -305,7 +348,7 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 		err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if mapping.DocumentID != nil && *mapping.DocumentID != "" {
 				txCtx := tenantdb.WithTx(ctx, tx)
-				if err := w.ingestion.TombstoneExternal(txCtx, connector.TenantID, *mapping.DocumentID, connector.CreatedBy); err != nil && !errors.Is(err, apperror.ErrNotFound) {
+				if err := w.ingestion.TombstoneExternal(txCtx, exec.connector.TenantID, *mapping.DocumentID, exec.connector.CreatedBy); err != nil && !errors.Is(err, apperror.ErrNotFound) {
 					return fmt.Errorf("tombstone document for %q: %w", mapping.ExternalID, err)
 				}
 			}
@@ -313,27 +356,24 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 				Updates(map[string]any{"status": ItemTombstoned, "tombstoned_at": &itemNow, "updated_at": itemNow}).Error; err != nil {
 				return err
 			}
-			return w.saveProgressTx(tx, run.ID, state, counters, summary)
+			return w.saveProgressTx(tx, exec.run.ID, exec.state, exec.counters, exec.summary)
 		})
 		if err != nil {
 			return fmt.Errorf("tombstone connector item %q: %w", mapping.ExternalID, err)
 		}
 		mapping.Status = ItemTombstoned
 	}
-	state.Phase = cursorPhaseDone
-	if err := w.saveProgress(ctx, run.ID, state, counters, summary); err != nil {
-		return err
-	}
+	return nil
+}
 
-	status := StatusSucceeded
-	if counters.failed > 0 {
-		if counters.created+counters.updated+counters.deleted+counters.skipped > 0 {
-			status = StatusPartial
-		} else {
-			status = StatusFailed
-		}
+func finalSyncStatus(counters syncCounters) string {
+	if counters.failed == 0 {
+		return StatusSucceeded
 	}
-	return w.finishRun(ctx, connector, run, status, state, counters, summary, true)
+	if counters.created+counters.updated+counters.deleted+counters.skipped > 0 {
+		return StatusPartial
+	}
+	return StatusFailed
 }
 
 func (w *Worker) failTerminal(ctx context.Context, connector models.Connector, run models.SyncRun, state cursorState, counters syncCounters, message string) error {

@@ -428,77 +428,106 @@ func chunksMentioning(chunks []evidence.Chunk, names ...string) []string {
 	return ids
 }
 
-// mergeExtraction normalizes entity names, merges aliases and duplicates, then
+type entityAccumulator struct {
+	name       string
+	display    string
+	entityType string
+	aliases    map[string]string // normalized -> original
+	aliasRules map[string]string
+	sources    map[string]bool
+	properties map[string]string
+}
+
+type entityUnionSet struct {
+	entities map[string]*entityAccumulator
+	parent   map[string]string
+}
+
+func newEntityUnionSet() *entityUnionSet {
+	return &entityUnionSet{
+		entities: map[string]*entityAccumulator{},
+		parent:   map[string]string{},
+	}
+}
+
+func (u *entityUnionSet) find(value string) string {
+	root, ok := u.parent[value]
+	if !ok || root == value {
+		return value
+	}
+	resolved := u.find(root)
+	u.parent[value] = resolved
+	return resolved
+}
+
+func (u *entityUnionSet) union(left, right string) {
+	leftRoot, rightRoot := u.find(left), u.find(right)
+	if leftRoot == rightRoot {
+		return
+	}
+	if leftRoot < rightRoot {
+		u.parent[rightRoot] = leftRoot
+	} else {
+		u.parent[leftRoot] = rightRoot
+	}
+}
+
+func (u *entityUnionSet) ensure(name string, explicit bool) *entityAccumulator {
+	key := NormalizeEntityKey(name)
+	if key == "" {
+		return nil
+	}
+	if _, ok := u.parent[key]; !ok {
+		u.parent[key] = key
+	}
+	accumulator, ok := u.entities[key]
+	if !ok {
+		accumulator = &entityAccumulator{
+			name:       strings.TrimSpace(name),
+			aliases:    map[string]string{},
+			aliasRules: map[string]string{},
+			sources:    map[string]bool{},
+			properties: map[string]string{},
+		}
+		u.entities[key] = accumulator
+	}
+	if explicit && accumulator.display == "" {
+		accumulator.display = strings.TrimSpace(name)
+	}
+	return accumulator
+}
+
+// MergeExtraction normalizes entity names, merges aliases and duplicates, then
 // rewrites relations to canonical keys. The rules are deterministic and each
 // alias row records why it belongs to an entity.
 func MergeExtraction(raw RelationProjectionPackage) RelationProjectionPackage {
-	type entityAccumulator struct {
-		name       string
-		display    string
-		entityType string
-		aliases    map[string]string // normalized -> original
-		aliasRules map[string]string
-		sources    map[string]bool
-		properties map[string]string
+	set := collectEntityUnionSet(raw)
+	result := RelationProjectionPackage{
+		SchemaVersion:   SchemaRelationProjection,
+		TenantID:        raw.TenantID,
+		KnowledgeBaseID: raw.KnowledgeBaseID,
+		ACLVersion:      raw.ACLVersion,
+		Entities:        buildMergedEntities(set),
+		Relations:       mergeExtractedRelations(raw.Relations, set),
 	}
-	entities := map[string]*entityAccumulator{}
-	parent := map[string]string{}
-	var find func(string) string
-	find = func(value string) string {
-		root, ok := parent[value]
-		if !ok || root == value {
-			return value
-		}
-		resolved := find(root)
-		parent[value] = resolved
-		return resolved
-	}
-	union := func(left, right string) {
-		leftRoot, rightRoot := find(left), find(right)
-		if leftRoot == rightRoot {
-			return
-		}
-		if leftRoot < rightRoot {
-			parent[rightRoot] = leftRoot
-		} else {
-			parent[leftRoot] = rightRoot
-		}
-	}
-	ensure := func(name string, explicit bool) *entityAccumulator {
-		key := NormalizeEntityKey(name)
-		if key == "" {
-			return nil
-		}
-		if _, ok := parent[key]; !ok {
-			parent[key] = key
-		}
-		accumulator, ok := entities[key]
-		if !ok {
-			accumulator = &entityAccumulator{name: strings.TrimSpace(name), aliases: map[string]string{}, aliasRules: map[string]string{}, sources: map[string]bool{}, properties: map[string]string{}}
-			entities[key] = accumulator
-		}
-		if explicit && accumulator.display == "" {
-			accumulator.display = strings.TrimSpace(name)
-		}
-		return accumulator
-	}
+	return result
+}
+
+func collectEntityUnionSet(raw RelationProjectionPackage) *entityUnionSet {
+	set := newEntityUnionSet()
 	for _, entity := range raw.Entities {
 		name := strings.TrimSpace(entity.Name)
 		if name == "" {
 			name = strings.TrimSpace(entity.Key)
 		}
-		accumulator := ensure(name, true)
+		accumulator := set.ensure(name, true)
 		if accumulator == nil {
 			continue
 		}
 		if accumulator.entityType == "" {
 			accumulator.entityType = strings.TrimSpace(entity.Type)
 		}
-		for key, value := range entity.Properties {
-			if _, exists := accumulator.properties[key]; !exists {
-				accumulator.properties[key] = value
-			}
-		}
+		mergeStringDefaults(accumulator.properties, entity.Properties)
 		for _, source := range entity.SourceChunkIDs {
 			accumulator.sources[source] = true
 		}
@@ -509,87 +538,92 @@ func MergeExtraction(raw RelationProjectionPackage) RelationProjectionPackage {
 			}
 			accumulator.aliases[normalized] = strings.TrimSpace(alias)
 			accumulator.aliasRules[normalized] = "declared_alias"
-			ensure(alias, false)
-			union(NormalizeEntityKey(name), normalized)
+			set.ensure(alias, false)
+			set.union(NormalizeEntityKey(name), normalized)
 		}
 	}
 	// A relation endpoint is an entity even when the model omitted the entity
 	// list. This keeps the graph closed, while sources still gate visibility.
 	for _, relation := range raw.Relations {
-		ensure(relation.SubjectKey, true)
-		ensure(relation.ObjectKey, true)
+		set.ensure(relation.SubjectKey, true)
+		set.ensure(relation.ObjectKey, true)
 	}
+	return set
+}
 
+func buildMergedEntities(set *entityUnionSet) []ExtractedEntity {
 	components := map[string][]string{}
-	for key := range entities {
-		root := find(key)
+	for key := range set.entities {
+		root := set.find(key)
 		components[root] = append(components[root], key)
 	}
-	result := RelationProjectionPackage{SchemaVersion: SchemaRelationProjection, TenantID: raw.TenantID, KnowledgeBaseID: raw.KnowledgeBaseID, ACLVersion: raw.ACLVersion}
+	entities := make([]ExtractedEntity, 0, len(components))
 	for root, members := range components {
-		sort.Strings(members)
-		display := ""
-		aliases := map[string]string{}
-		aliasRules := map[string]string{}
-		entityType := ""
-		properties := map[string]string{}
-		sources := map[string]bool{}
-		for _, member := range members {
-			accumulator := entities[member]
-			if accumulator.display != "" {
-				if display == "" || strings.ToLower(accumulator.display) < strings.ToLower(display) {
-					display = accumulator.display
-				}
-			}
-			if entityType == "" {
-				entityType = accumulator.entityType
-			}
-			for key, value := range accumulator.properties {
-				if _, exists := properties[key]; !exists {
-					properties[key] = value
-				}
-			}
-			for source := range accumulator.sources {
-				sources[source] = true
-			}
-			if member != root {
-				// A key that was already recorded as a declared alias keeps that
-				// rule; the structural merge must not downgrade its audit reason.
-				if _, declared := aliasRules[member]; !declared {
-					aliases[member] = accumulator.name
-					aliasRules[member] = "normalized_merge"
-				}
-			}
-			for normalized, alias := range accumulator.aliases {
-				if normalized != root {
-					aliases[normalized] = alias
-					aliasRules[normalized] = accumulator.aliasRules[normalized]
-					if aliasRules[normalized] == "" {
-						aliasRules[normalized] = "declared_alias"
-					}
-				}
-			}
-		}
-		if display == "" {
-			display = root
-		}
-		aliasValues := make([]string, 0, len(aliases))
-		for _, alias := range aliases {
-			aliasValues = append(aliasValues, alias)
-		}
-		sort.Strings(aliasValues)
-		sourceIDs := mapKeys(sources)
-		result.Entities = append(result.Entities, ExtractedEntity{
-			Key: root, Name: display, Type: entityType, Aliases: aliasValues,
-			AliasRules: aliasRules, Properties: properties, SourceChunkIDs: sourceIDs,
-		})
+		entities = append(entities, mergeEntityComponent(root, members, set.entities))
 	}
-	sort.SliceStable(result.Entities, func(i, j int) bool { return result.Entities[i].Key < result.Entities[j].Key })
+	sort.SliceStable(entities, func(i, j int) bool { return entities[i].Key < entities[j].Key })
+	return entities
+}
 
+func mergeEntityComponent(root string, members []string, all map[string]*entityAccumulator) ExtractedEntity {
+	sort.Strings(members)
+	display := ""
+	aliases := map[string]string{}
+	aliasRules := map[string]string{}
+	entityType := ""
+	properties := map[string]string{}
+	sources := map[string]bool{}
+	for _, member := range members {
+		accumulator := all[member]
+		if accumulator.display != "" && (display == "" || strings.ToLower(accumulator.display) < strings.ToLower(display)) {
+			display = accumulator.display
+		}
+		if entityType == "" {
+			entityType = accumulator.entityType
+		}
+		mergeStringDefaults(properties, accumulator.properties)
+		for source := range accumulator.sources {
+			sources[source] = true
+		}
+		if member != root {
+			// A key that was already recorded as a declared alias keeps that
+			// rule; the structural merge must not downgrade its audit reason.
+			if _, declared := aliasRules[member]; !declared {
+				aliases[member] = accumulator.name
+				aliasRules[member] = "normalized_merge"
+			}
+		}
+		for normalized, alias := range accumulator.aliases {
+			if normalized == root {
+				continue
+			}
+			aliases[normalized] = alias
+			rule := accumulator.aliasRules[normalized]
+			if rule == "" {
+				rule = "declared_alias"
+			}
+			aliasRules[normalized] = rule
+		}
+	}
+	if display == "" {
+		display = root
+	}
+	aliasValues := make([]string, 0, len(aliases))
+	for _, alias := range aliases {
+		aliasValues = append(aliasValues, alias)
+	}
+	sort.Strings(aliasValues)
+	return ExtractedEntity{
+		Key: root, Name: display, Type: entityType, Aliases: aliasValues,
+		AliasRules: aliasRules, Properties: properties, SourceChunkIDs: mapKeys(sources),
+	}
+}
+
+func mergeExtractedRelations(rawRelations []ExtractedRelation, set *entityUnionSet) []ExtractedRelation {
 	relations := map[string]ExtractedRelation{}
-	for _, relation := range raw.Relations {
-		subject := find(NormalizeEntityKey(relation.SubjectKey))
-		object := find(NormalizeEntityKey(relation.ObjectKey))
+	for _, relation := range rawRelations {
+		subject := set.find(NormalizeEntityKey(relation.SubjectKey))
+		object := set.find(NormalizeEntityKey(relation.ObjectKey))
 		predicate := strings.TrimSpace(relation.Predicate)
 		if subject == "" || object == "" || predicate == "" {
 			continue
@@ -608,31 +642,18 @@ func MergeExtraction(raw RelationProjectionPackage) RelationProjectionPackage {
 		if merged.Confidence == 0 {
 			merged.Confidence = 1
 		}
-		for property, value := range relation.Properties {
-			if _, ok := merged.Properties[property]; !ok {
-				merged.Properties[property] = value
-			}
-		}
-		seen := map[string]bool{}
-		for _, source := range merged.SourceChunkIDs {
-			seen[source] = true
-		}
-		for _, source := range relation.SourceChunkIDs {
-			if source != "" && !seen[source] {
-				merged.SourceChunkIDs = append(merged.SourceChunkIDs, source)
-				seen[source] = true
-			}
-		}
+		mergeStringDefaults(merged.Properties, relation.Properties)
+		merged.SourceChunkIDs = appendUniqueStrings(merged.SourceChunkIDs, relation.SourceChunkIDs)
 		relations[key] = merged
 	}
+	result := make([]ExtractedRelation, 0, len(relations))
 	for _, relation := range relations {
-		if len(relation.SourceChunkIDs) == 0 {
-			continue
+		if len(relation.SourceChunkIDs) > 0 {
+			result = append(result, relation)
 		}
-		result.Relations = append(result.Relations, relation)
 	}
-	sort.SliceStable(result.Relations, func(i, j int) bool {
-		left, right := result.Relations[i], result.Relations[j]
+	sort.SliceStable(result, func(i, j int) bool {
+		left, right := result[i], result[j]
 		if left.SubjectKey != right.SubjectKey {
 			return left.SubjectKey < right.SubjectKey
 		}
@@ -642,6 +663,28 @@ func MergeExtraction(raw RelationProjectionPackage) RelationProjectionPackage {
 		return left.ObjectKey < right.ObjectKey
 	})
 	return result
+}
+
+func mergeStringDefaults(dst, src map[string]string) {
+	for key, value := range src {
+		if _, exists := dst[key]; !exists {
+			dst[key] = value
+		}
+	}
+}
+
+func appendUniqueStrings(existing, additions []string) []string {
+	seen := make(map[string]bool, len(existing))
+	for _, item := range existing {
+		seen[item] = true
+	}
+	for _, item := range additions {
+		if item != "" && !seen[item] {
+			existing = append(existing, item)
+			seen[item] = true
+		}
+	}
+	return existing
 }
 
 func NormalizeEntityKey(value string) string {

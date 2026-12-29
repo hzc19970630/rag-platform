@@ -259,12 +259,21 @@ type maintenanceRunner struct {
 	staleAfter  time.Duration
 	gauges      metrics.Gauge
 
-	lastAuditPurge         time.Time
-	lastStreamEventPurge   time.Time
-	lastTaskHistoryPurge   time.Time
-	lastUploadSessionPurge time.Time
-	lastLDAPSync           time.Time
-	projectionCursor       string
+	lastRetentionPurge map[string]time.Time
+	lastLDAPSync       time.Time
+	projectionCursor   string
+}
+
+type retentionPurgeTarget struct {
+	logPrefix string
+	batchSize int
+	purge     func(context.Context, time.Time, int) (int64, error)
+}
+
+type retentionPurgeGroup struct {
+	key     string
+	days    int
+	targets []retentionPurgeTarget
 }
 
 // collectGauges publishes deployment-wide backlog as gauges. It runs on every
@@ -301,9 +310,8 @@ func (m *maintenanceRunner) collectGauges(ctx context.Context) {
 }
 
 func (m *maintenanceRunner) tick(ctx context.Context) {
-	application, cfg, logger := m.application, m.cfg, m.logger
-	purged, err := application.Ingestion.PurgeExpired(ctx, 50)
-	if err != nil {
+	application, logger := m.application, m.logger
+	if purged, err := application.Ingestion.PurgeExpired(ctx, 50); err != nil {
 		logger.Error("maintenance_purge_failed", "error", err)
 	} else if purged > 0 {
 		logger.Info("maintenance_purge_complete", "purged", purged)
@@ -316,113 +324,15 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 			m.gauges.SetGauge("upload_sessions_expired_last", nil, float64(expiredSessions))
 		}
 	}
-	if cfg.Limits.AuditRetentionDays > 0 && time.Since(m.lastAuditPurge) >= retentionPurgeInterval {
-		m.lastAuditPurge = time.Now()
-		cutoff := m.lastAuditPurge.Add(-time.Duration(cfg.Limits.AuditRetentionDays) * 24 * time.Hour)
-		auditPurged, err := purgeInBatches(ctx, cutoff, retentionPurgeBatchSize, application.Authorization.PurgeAuditLogs)
-		if err != nil {
-			logger.Error("audit_purge_failed", "error", err)
-		}
-		if auditPurged > 0 {
-			logger.Info("audit_purge_complete", "rows", auditPurged, "retention_days", cfg.Limits.AuditRetentionDays)
-		}
-		mcpPurged, err := purgeInBatches(ctx, cutoff, retentionPurgeBatchSize, application.Ops.PurgeMCPInvocations)
-		if err != nil {
-			logger.Error("mcp_invocation_purge_failed", "error", err)
-		}
-		if mcpPurged > 0 {
-			logger.Info("mcp_invocation_purge_complete", "rows", mcpPurged, "retention_days", cfg.Limits.AuditRetentionDays)
-		}
-	}
-	if cfg.Limits.StreamEventRetentionDays > 0 && time.Since(m.lastStreamEventPurge) >= retentionPurgeInterval {
-		m.lastStreamEventPurge = time.Now()
-		cutoff := m.lastStreamEventPurge.Add(-time.Duration(cfg.Limits.StreamEventRetentionDays) * 24 * time.Hour)
-		streamPurged, err := purgeInBatches(ctx, cutoff, retentionPurgeBatchSize, application.Conversation.PurgeStreamEvents)
-		if err != nil {
-			logger.Error("stream_event_purge_failed", "error", err)
-		}
-		if streamPurged > 0 {
-			logger.Info("stream_event_purge_complete", "rows", streamPurged, "retention_days", cfg.Limits.StreamEventRetentionDays)
-		}
-	}
-	if cfg.Limits.TaskHistoryRetentionDays > 0 && time.Since(m.lastTaskHistoryPurge) >= retentionPurgeInterval {
-		m.lastTaskHistoryPurge = time.Now()
-		cutoff := m.lastTaskHistoryPurge.Add(-time.Duration(cfg.Limits.TaskHistoryRetentionDays) * 24 * time.Hour)
-		historyPurged, err := purgeInBatches(ctx, cutoff, taskHistoryPurgeBatchSize, application.Ingestion.PurgeTaskHistory)
-		if err != nil {
-			logger.Error("task_history_purge_failed", "error", err)
-		}
-		if historyPurged > 0 {
-			logger.Info("task_history_purge_complete", "rows", historyPurged, "retention_days", cfg.Limits.TaskHistoryRetentionDays)
-		}
-	}
-	if cfg.Limits.UploadSessionRetentionDays > 0 && time.Since(m.lastUploadSessionPurge) >= retentionPurgeInterval {
-		m.lastUploadSessionPurge = time.Now()
-		cutoff := m.lastUploadSessionPurge.Add(-time.Duration(cfg.Limits.UploadSessionRetentionDays) * 24 * time.Hour)
-		sessionPurged, err := purgeInBatches(ctx, cutoff, retentionPurgeBatchSize, application.Ingestion.PurgeUploadSessions)
-		if err != nil {
-			logger.Error("upload_session_purge_failed", "error", err)
-		}
-		if sessionPurged > 0 {
-			logger.Info("upload_session_purge_complete", "rows", sessionPurged, "retention_days", cfg.Limits.UploadSessionRetentionDays)
-		}
-	}
-	triggered, err := application.DataSources.Maintenance().ScheduleDue(ctx, 20)
-	if err != nil {
-		logger.Error("connector_schedule_failed", "error", err)
-	} else if triggered > 0 {
-		logger.Info("connector_sync_scheduled", "runs", triggered)
-	}
-	expired, err := application.DataSources.Maintenance().ExpireStaleRuns(ctx, time.Now())
-	if err != nil {
-		logger.Error("connector_run_expiry_failed", "error", err)
-	} else if expired > 0 {
-		logger.Warn("connector_runs_expired", "runs", expired)
-	}
-	// An answer job whose worker disappeared must end with a terminal event,
-	// otherwise the HTTP tail (and every reconnect) waits forever.
-	if staleAnswers, err := application.Conversation.SweepStaleAnswers(ctx, time.Now(), 100); err != nil {
-		logger.Error("answer_job_sweep_failed", "error", err)
-	} else if staleAnswers > 0 {
-		logger.Warn("answer_jobs_expired", "jobs", staleAnswers)
-	}
+	m.purgeRetentionTables(ctx)
+	m.runConnectorAndAnswerSweeps(ctx)
+
 	report, err := application.Ingestion.Reconcile(ctx, m.staleAfter)
 	if err != nil {
 		logger.Error("maintenance_reconcile_failed", "error", err)
 		return
 	}
-	if scheduled, err := application.Projection.SchedulePendingChanges(ctx, 50); err != nil {
-		logger.Error("projection_batch_schedule_failed", "error", err)
-	} else if scheduled > 0 {
-		logger.Info("projection_batch_scheduled", "runs", scheduled)
-	}
-	if scheduled, nextCursor, err := application.Projection.ScheduleMissing(ctx, 20, m.projectionCursor); err != nil {
-		logger.Error("projection_schedule_failed", "error", err)
-	} else {
-		m.projectionCursor = nextCursor
-		if scheduled > 0 {
-			logger.Info("projection_scheduled", "runs", scheduled)
-		}
-	}
-	if cfg.Auth.LDAP.Enabled && cfg.Auth.LDAP.SyncIntervalSeconds > 0 &&
-		time.Since(m.lastLDAPSync) >= time.Duration(cfg.Auth.LDAP.SyncIntervalSeconds)*time.Second {
-		m.lastLDAPSync = time.Now()
-		if result, err := application.Identity.SyncLDAP(ctx); err != nil {
-			logger.Error("ldap_sync_failed", "error", err)
-		} else {
-			logger.Info("ldap_sync_complete", "users", result.Users, "created", result.Created, "updated", result.Updated, "removed", result.Removed)
-		}
-	}
-	if reconciled, err := application.Projection.Reconcile(ctx); err != nil {
-		logger.Error("projection_reconcile_failed", "error", err)
-	} else if reconciled > 0 {
-		logger.Info("projection_reconciled", "rows", reconciled)
-	}
-	if purged, err := application.Projection.PurgeGenerationCache(ctx, 500); err != nil {
-		logger.Error("projection_cache_purge_failed", "error", err)
-	} else if purged > 0 {
-		logger.Info("projection_cache_purged", "rows", purged)
-	}
+	m.runProjectionAndIdentityPasses(ctx)
 	if report.DocumentsRepaired+report.VersionsRepaired+int64(report.StagesRequeued+report.PipelinesCancelled)+report.InboxesExpired+report.DeadLettersResolved > 0 {
 		logger.Info("maintenance_reconcile_complete",
 			"documents_repaired", report.DocumentsRepaired,
@@ -432,5 +342,114 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 			"inboxes_expired", report.InboxesExpired,
 			"dead_letters_resolved", report.DeadLettersResolved,
 		)
+	}
+}
+
+func (m *maintenanceRunner) purgeRetentionTables(ctx context.Context) {
+	if m.lastRetentionPurge == nil {
+		m.lastRetentionPurge = map[string]time.Time{}
+	}
+	groups := []retentionPurgeGroup{
+		{
+			key:  "audit",
+			days: m.cfg.Limits.AuditRetentionDays,
+			targets: []retentionPurgeTarget{
+				{logPrefix: "audit", batchSize: retentionPurgeBatchSize, purge: m.application.Authorization.PurgeAuditLogs},
+				{logPrefix: "mcp_invocation", batchSize: retentionPurgeBatchSize, purge: m.application.Ops.PurgeMCPInvocations},
+			},
+		},
+		{
+			key:  "stream_event",
+			days: m.cfg.Limits.StreamEventRetentionDays,
+			targets: []retentionPurgeTarget{
+				{logPrefix: "stream_event", batchSize: retentionPurgeBatchSize, purge: m.application.Conversation.PurgeStreamEvents},
+			},
+		},
+		{
+			key:  "task_history",
+			days: m.cfg.Limits.TaskHistoryRetentionDays,
+			targets: []retentionPurgeTarget{
+				{logPrefix: "task_history", batchSize: taskHistoryPurgeBatchSize, purge: m.application.Ingestion.PurgeTaskHistory},
+			},
+		},
+		{
+			key:  "upload_session",
+			days: m.cfg.Limits.UploadSessionRetentionDays,
+			targets: []retentionPurgeTarget{
+				{logPrefix: "upload_session", batchSize: retentionPurgeBatchSize, purge: m.application.Ingestion.PurgeUploadSessions},
+			},
+		},
+	}
+	for _, group := range groups {
+		if group.days <= 0 || time.Since(m.lastRetentionPurge[group.key]) < retentionPurgeInterval {
+			continue
+		}
+		now := time.Now()
+		m.lastRetentionPurge[group.key] = now
+		cutoff := now.Add(-time.Duration(group.days) * 24 * time.Hour)
+		for _, target := range group.targets {
+			purged, err := purgeInBatches(ctx, cutoff, target.batchSize, target.purge)
+			if err != nil {
+				m.logger.Error(target.logPrefix+"_purge_failed", "error", err)
+			}
+			if purged > 0 {
+				m.logger.Info(target.logPrefix+"_purge_complete", "rows", purged, "retention_days", group.days)
+			}
+		}
+	}
+}
+
+func (m *maintenanceRunner) runConnectorAndAnswerSweeps(ctx context.Context) {
+	if triggered, err := m.application.DataSources.Maintenance().ScheduleDue(ctx, 20); err != nil {
+		m.logger.Error("connector_schedule_failed", "error", err)
+	} else if triggered > 0 {
+		m.logger.Info("connector_sync_scheduled", "runs", triggered)
+	}
+	if expired, err := m.application.DataSources.Maintenance().ExpireStaleRuns(ctx, time.Now()); err != nil {
+		m.logger.Error("connector_run_expiry_failed", "error", err)
+	} else if expired > 0 {
+		m.logger.Warn("connector_runs_expired", "runs", expired)
+	}
+	// An answer job whose worker disappeared must end with a terminal event,
+	// otherwise the HTTP tail (and every reconnect) waits forever.
+	if staleAnswers, err := m.application.Conversation.SweepStaleAnswers(ctx, time.Now(), 100); err != nil {
+		m.logger.Error("answer_job_sweep_failed", "error", err)
+	} else if staleAnswers > 0 {
+		m.logger.Warn("answer_jobs_expired", "jobs", staleAnswers)
+	}
+}
+
+func (m *maintenanceRunner) runProjectionAndIdentityPasses(ctx context.Context) {
+	if scheduled, err := m.application.Projection.SchedulePendingChanges(ctx, 50); err != nil {
+		m.logger.Error("projection_batch_schedule_failed", "error", err)
+	} else if scheduled > 0 {
+		m.logger.Info("projection_batch_scheduled", "runs", scheduled)
+	}
+	if scheduled, nextCursor, err := m.application.Projection.ScheduleMissing(ctx, 20, m.projectionCursor); err != nil {
+		m.logger.Error("projection_schedule_failed", "error", err)
+	} else {
+		m.projectionCursor = nextCursor
+		if scheduled > 0 {
+			m.logger.Info("projection_scheduled", "runs", scheduled)
+		}
+	}
+	if m.cfg.Auth.LDAP.Enabled && m.cfg.Auth.LDAP.SyncIntervalSeconds > 0 &&
+		time.Since(m.lastLDAPSync) >= time.Duration(m.cfg.Auth.LDAP.SyncIntervalSeconds)*time.Second {
+		m.lastLDAPSync = time.Now()
+		if result, err := m.application.Identity.SyncLDAP(ctx); err != nil {
+			m.logger.Error("ldap_sync_failed", "error", err)
+		} else {
+			m.logger.Info("ldap_sync_complete", "users", result.Users, "created", result.Created, "updated", result.Updated, "removed", result.Removed)
+		}
+	}
+	if reconciled, err := m.application.Projection.Reconcile(ctx); err != nil {
+		m.logger.Error("projection_reconcile_failed", "error", err)
+	} else if reconciled > 0 {
+		m.logger.Info("projection_reconciled", "rows", reconciled)
+	}
+	if purged, err := m.application.Projection.PurgeGenerationCache(ctx, 500); err != nil {
+		m.logger.Error("projection_cache_purge_failed", "error", err)
+	} else if purged > 0 {
+		m.logger.Info("projection_cache_purged", "rows", purged)
 	}
 }

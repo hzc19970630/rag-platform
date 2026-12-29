@@ -42,6 +42,22 @@ func (s *Service) QueryGraph(ctx context.Context, principal authz.Principal, opt
 	return s.queryGraphScope(ctx, scope, options)
 }
 
+func normalizeGraphBudget(depth, limit int) (int, int) {
+	if depth <= 0 {
+		depth = defaultGraphDepth
+	}
+	if depth > maxGraphDepth {
+		depth = maxGraphDepth
+	}
+	if limit <= 0 {
+		limit = defaultGraphLimit
+	}
+	if limit > maxGraphLimit {
+		limit = maxGraphLimit
+	}
+	return depth, limit
+}
+
 func (s *Service) queryGraphScope(ctx context.Context, scope authz.AuthorizationScope, options GraphQueryOptions) (GraphQueryResult, error) {
 	query := normalizeSearchQuery(options.Query)
 	if query == "" {
@@ -50,20 +66,7 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 	if strings.TrimSpace(options.KnowledgeBaseID) == "" {
 		return GraphQueryResult{}, apperror.Invalidf("knowledge base id is required")
 	}
-	depth := options.Depth
-	if depth <= 0 {
-		depth = defaultGraphDepth
-	}
-	if depth > maxGraphDepth {
-		depth = maxGraphDepth
-	}
-	limit := options.Limit
-	if limit <= 0 {
-		limit = defaultGraphLimit
-	}
-	if limit > maxGraphLimit {
-		limit = maxGraphLimit
-	}
+	depth, limit := normalizeGraphBudget(options.Depth, options.Limit)
 	knowledgeBase, err := s.loadKnowledgeBase(ctx, scope.TenantID, options.KnowledgeBaseID)
 	if err != nil {
 		return GraphQueryResult{}, apperror.ErrNotFound
@@ -95,12 +98,30 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 
 	nodesByID := graph.nodeIndex()
 	visible := graph.visibleEdges()
+	visited, truncated := walkGraphBFS(seeds, nodesByID, visible, depth, limit)
+	edgesByID, nodeSources := collectReachableGraphEdges(visible, visited)
+	if len(visited) == 0 {
+		return result, nil
+	}
+	result.Edges = sortGraphEdges(edgesByID)
+	result.Nodes = buildGraphNodes(visited, nodesByID, nodeSources)
+	result.Paths = buildGraphPaths(graph, visited)
+
+	joinStatus, err := s.joinStatus(ctx, knowledgeBase, strategy)
+	if err != nil {
+		return GraphQueryResult{}, err
+	}
+	result.Joined = joinStatus == JoinKnowledgeReady
+	result.Truncated = truncated
+	return result, nil
+}
+
+func walkGraphBFS(seeds []string, nodesByID map[string]graphEntityRecord, visible []GraphRelationView, depth, limit int) (map[string]graphVisit, bool) {
 	adjacency := map[string][]int{}
 	for index, edge := range visible {
 		adjacency[edge.SubjectID] = append(adjacency[edge.SubjectID], index)
 		adjacency[edge.ObjectID] = append(adjacency[edge.ObjectID], index)
 	}
-
 	visited := map[string]graphVisit{}
 	queue := make([]string, 0, len(seeds))
 	for _, seed := range seeds {
@@ -135,12 +156,15 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 			queue = append(queue, next)
 		}
 	}
+	return visited, truncated
+}
 
-	// Only edges whose both endpoints were reached inside the depth/node budget
-	// are returned. A seed that has no such edge is dropped: entity existence
-	// must not leak when all of its evidence is hidden.
+// collectReachableGraphEdges filters edges to pairs inside the visited budget
+// and prunes isolated seeds so entity existence cannot leak without readable evidence.
+func collectReachableGraphEdges(visible []GraphRelationView, visited map[string]graphVisit) (map[string]GraphRelationView, map[string][]GraphSource) {
 	edgesByID := map[string]GraphRelationView{}
 	nodeSources := map[string][]GraphSource{}
+	visibleNodes := map[string]bool{}
 	for _, edge := range visible {
 		if _, ok := visited[edge.SubjectID]; !ok {
 			continue
@@ -151,9 +175,6 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 		edgesByID[edge.ID] = edge
 		nodeSources[edge.SubjectID] = append(nodeSources[edge.SubjectID], edge.Sources...)
 		nodeSources[edge.ObjectID] = append(nodeSources[edge.ObjectID], edge.Sources...)
-	}
-	visibleNodes := map[string]bool{}
-	for _, edge := range edgesByID {
 		visibleNodes[edge.SubjectID] = true
 		visibleNodes[edge.ObjectID] = true
 	}
@@ -162,18 +183,23 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 			delete(visited, id)
 		}
 	}
-	if len(visited) == 0 {
-		return result, nil
-	}
+	return edgesByID, nodeSources
+}
+
+func sortGraphEdges(edgesByID map[string]GraphRelationView) []GraphRelationView {
 	edgeIDs := make([]string, 0, len(edgesByID))
 	for id := range edgesByID {
 		edgeIDs = append(edgeIDs, id)
 	}
 	sort.Strings(edgeIDs)
+	edges := make([]GraphRelationView, 0, len(edgeIDs))
 	for _, id := range edgeIDs {
-		result.Edges = append(result.Edges, edgesByID[id])
+		edges = append(edges, edgesByID[id])
 	}
+	return edges
+}
 
+func buildGraphNodes(visited map[string]graphVisit, nodesByID map[string]graphEntityRecord, nodeSources map[string][]GraphSource) []GraphNode {
 	nodeIDs := make([]string, 0, len(visited))
 	for id := range visited {
 		nodeIDs = append(nodeIDs, id)
@@ -185,6 +211,7 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 		}
 		return nodeIDs[i] < nodeIDs[j]
 	})
+	nodes := make([]GraphNode, 0, len(nodeIDs))
 	for _, id := range nodeIDs {
 		entity := nodesByID[id]
 		node := GraphNode{
@@ -194,9 +221,12 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 		for _, alias := range entity.Aliases {
 			node.Aliases = append(node.Aliases, alias.Alias)
 		}
-		result.Nodes = append(result.Nodes, node)
+		nodes = append(nodes, node)
 	}
+	return nodes
+}
 
+func buildGraphPaths(graph *snapshotGraph, visited map[string]graphVisit) []GraphPath {
 	paths := make([]GraphPath, 0)
 	for id := range visited {
 		path, ok := graph.pathFor(id, visited[id].edgeID, visited)
@@ -208,15 +238,7 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 	sort.SliceStable(paths, func(i, j int) bool {
 		return strings.Join(paths[i].NodeIDs, "\x00") < strings.Join(paths[j].NodeIDs, "\x00")
 	})
-	result.Paths = paths
-
-	joinStatus, err := s.joinStatus(ctx, knowledgeBase, strategy)
-	if err != nil {
-		return GraphQueryResult{}, err
-	}
-	result.Joined = joinStatus == JoinKnowledgeReady
-	result.Truncated = truncated
-	return result, nil
+	return paths
 }
 
 type graphVisit struct {

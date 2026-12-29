@@ -218,11 +218,65 @@ type DocumentView struct {
 	Stages   []models.StageRun      `json:"stages"`
 }
 
+// ServiceOptions bundles required and optional dependencies for constructing a
+// fully wired ingestion Service without chaining post-construction setters.
+type ServiceOptions struct {
+	DB                *gorm.DB
+	Authz             *authz.Service
+	Objects           ObjectStore
+	Publisher         TaskPublisher
+	MaxBytes          int64
+	RetentionDays     int
+	Quota             Quota
+	QuotaResolver     QuotaResolver
+	Embedder          Embedder
+	EmbeddingResolver EmbeddingResolver
+	IndexWriter       EvidenceIndexWriter
+	Formats           formats.Registry
+	Uploads           *UploadSupport
+	Projection        ProjectionInvalidator
+	EmbeddingTPM      int64
+	CharsPerToken     int
+	Metrics           metrics.Recorder
+	Tablehouse        ColumnarTableReader
+	TablehousePrefix  string
+	TableAskSQL       *TableAskSQLOptions
+	PageRenderer      PageRenderer
+	OCR               OCRTranscriber
+}
+
 func NewService(db *gorm.DB, authorizer *authz.Service, objects ObjectStore, publisher TaskPublisher, maxBytes int64, retentionDays int, quota Quota) *Service {
 	if retentionDays <= 0 {
 		retentionDays = 30
 	}
 	return &Service{db: db, authz: authorizer, objects: objects, publisher: publisher, maxBytes: maxBytes, retention: time.Duration(retentionDays) * 24 * time.Hour, quota: quota, formats: formats.Default()}
+}
+
+// NewServiceWithOptions constructs a Service and applies all configured
+// optional collaborators in a single call.
+func NewServiceWithOptions(opts ServiceOptions) *Service {
+	svc := NewService(opts.DB, opts.Authz, opts.Objects, opts.Publisher, opts.MaxBytes, opts.RetentionDays, opts.Quota)
+	svc.SetQuotaResolver(opts.QuotaResolver)
+	svc.SetEmbedder(opts.Embedder)
+	svc.SetEmbeddingResolver(opts.EmbeddingResolver)
+	svc.SetIndexWriter(opts.IndexWriter)
+	svc.SetFormatRegistry(opts.Formats)
+	svc.SetProjectionInvalidator(opts.Projection)
+	svc.SetIndexingBudget(opts.EmbeddingTPM, opts.CharsPerToken)
+	svc.SetMetrics(opts.Metrics)
+	svc.SetTablehouse(opts.Tablehouse)
+	if opts.TablehousePrefix != "" {
+		svc.SetTablehousePrefix(opts.TablehousePrefix)
+	}
+	svc.SetPageRenderer(opts.PageRenderer)
+	svc.SetOCR(opts.OCR)
+	if opts.TableAskSQL != nil {
+		svc.SetTableAskSQLOptions(*opts.TableAskSQL)
+	}
+	if opts.Uploads != nil {
+		svc.SetUploadSupport(*opts.Uploads)
+	}
+	return svc
 }
 
 // checkQuota reads tenant usage. Deleted documents do not count: their space is

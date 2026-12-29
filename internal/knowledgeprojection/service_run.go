@@ -20,100 +20,64 @@ import (
 	"gorm.io/gorm"
 )
 
+type projectionTriggerSpec struct {
+	projectionType string
+	notEnabledMsg  string
+	enabled        func(retrieval.IndexingStrategy) bool
+	sourceHash     func(models.KnowledgeBase, []ingestion.EvidencePackage) string
+	upsertExpected func(context.Context, models.KnowledgeBase, string) error
+	promptVersion  func() string
+	modelName      func() string
+	readyStatus    string
+	failedStatus   string
+}
+
+func (s *Service) wikiTriggerSpec() projectionTriggerSpec {
+	return projectionTriggerSpec{
+		projectionType: ProjectionTypeWiki,
+		notEnabledMsg:  "wiki projection is not enabled",
+		enabled:        func(st retrieval.IndexingStrategy) bool { return st.WikiEnabled },
+		sourceHash: func(kb models.KnowledgeBase, pkgs []ingestion.EvidencePackage) string {
+			hash, _ := packagesSourceHash(pkgs, kb.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
+			return hash
+		},
+		upsertExpected: s.upsertWikiExpectedHash,
+		promptVersion:  func() string { return s.generator.PromptVersion() },
+		modelName:      func() string { return s.generator.Model() },
+		readyStatus:    ProjectionReady,
+		failedStatus:   ProjectionFailed,
+	}
+}
+
+func (s *Service) relationTriggerSpec() projectionTriggerSpec {
+	return projectionTriggerSpec{
+		projectionType: ProjectionTypeRelation,
+		notEnabledMsg:  "relation projection is not enabled",
+		enabled:        func(st retrieval.IndexingStrategy) bool { return st.GraphEnabled },
+		sourceHash: func(kb models.KnowledgeBase, pkgs []ingestion.EvidencePackage) string {
+			return s.relationSourceHash(pkgs, kb.ACLVersion)
+		},
+		upsertExpected: s.upsertRelationExpectedHash,
+		promptVersion:  func() string { return s.relation.PromptVersion() },
+		modelName:      func() string { return s.relation.Model() },
+		readyStatus:    RelationReady,
+		failedStatus:   RelationFailed,
+	}
+}
+
 // TriggerWiki is called by Pipeline A after it publishes an EvidencePackage.
 // It coalesces triggers per knowledge base: a run projects every current
 // package, so one live run is enough and parallel runs cannot race on pages.
 func (s *Service) TriggerWiki(ctx context.Context, tenantID, knowledgeBaseID, evidencePackageID string, aclVersion int64) error {
-	knowledgeBase, err := s.loadKnowledgeBase(ctx, tenantID, knowledgeBaseID)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
-		}
-		return err
-	}
-	strategy, err := retrieval.ParseIndexingStrategy(knowledgeBase.IndexingStrategy)
-	if err != nil {
-		return err
-	}
-	if !strategy.WikiEnabled {
-		return nil
-	}
-	packages, err := s.loadCurrentPackages(ctx, tenantID, knowledgeBaseID)
-	if err != nil || len(packages) == 0 {
-		return err
-	}
-	sourceHash, _ := packagesSourceHash(packages, knowledgeBase.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
-	_ = s.upsertWikiExpectedHash(ctx, knowledgeBase, sourceHash)
-	var latest models.ProjectionRun
-	lookupErr := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("knowledge_base_id = ? AND projection_type = ?", knowledgeBaseID, ProjectionTypeWiki).
-		Order("created_at DESC, id DESC").First(&latest).Error
-	if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-		return lookupErr
-	}
-	if lookupErr == nil {
-		switch latest.Status {
-		case ProjectionPending, ProjectionRunning, ProjectionRetrying:
-			return nil
-		case ProjectionReady:
-			if latest.SourceHash == sourceHash && latest.PromptVersion == s.generator.PromptVersion() && latest.Model == s.generator.Model() {
-				return nil
-			}
-		case ProjectionFailed:
-			// A concurrent trigger may have claimed the retry first; that is the
-			// intended coalescing outcome, not an ingestion failure.
-			if err := s.resetRunForRetry(ctx, &latest); err != nil && !errors.Is(err, apperror.ErrConflict) {
-				return err
-			}
-			return nil
-		}
-	}
 	_ = aclVersion
-	return s.createRun(ctx, knowledgeBase, evidencePackageID, sourceHash)
+	return s.triggerProjection(ctx, tenantID, knowledgeBaseID, evidencePackageID, s.wikiTriggerSpec())
 }
 
 // RebuildKnowledgeBase is the internal lifecycle hook used after wiki is
 // enabled on a knowledge base. It always creates a fresh run so existing pages
 // are regenerated against the current evidence and prompt version.
 func (s *Service) RebuildKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID string) (int, error) {
-	knowledgeBase, err := s.loadKnowledgeBase(ctx, tenantID, knowledgeBaseID)
-	if err != nil {
-		return 0, err
-	}
-	strategy, err := retrieval.ParseIndexingStrategy(knowledgeBase.IndexingStrategy)
-	if err != nil {
-		return 0, err
-	}
-	if !strategy.WikiEnabled {
-		return 0, fmt.Errorf("wiki projection is not enabled")
-	}
-	packages, err := s.loadCurrentPackages(ctx, tenantID, knowledgeBaseID)
-	if err != nil {
-		return 0, err
-	}
-	if len(packages) == 0 {
-		return 0, nil
-	}
-	var active models.ProjectionRun
-	lookupErr := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("knowledge_base_id = ? AND projection_type = ? AND status IN ?", knowledgeBaseID, ProjectionTypeWiki,
-		[]string{ProjectionPending, ProjectionRunning, ProjectionRetrying}).First(&active).Error
-	if lookupErr == nil {
-		// Another rebuild already owns the single active slot; report coalesced
-		// instead of pretending a new run was queued.
-		return 0, nil
-	}
-	if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-		return 0, lookupErr
-	}
-	if err := s.clearGenerationCache(ctx, tenantID, knowledgeBaseID, ProjectionTypeWiki); err != nil {
-		return 0, err
-	}
-	sourceHash, _ := packagesSourceHash(packages, knowledgeBase.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
-	_ = s.upsertWikiExpectedHash(ctx, knowledgeBase, sourceHash)
-	last := packages[len(packages)-1]
-	if err := s.createRun(ctx, knowledgeBase, last.ID, sourceHash); err != nil {
-		return 0, err
-	}
-	return 1, nil
+	return s.rebuildProjection(ctx, tenantID, knowledgeBaseID, s.wikiTriggerSpec())
 }
 
 // RebuildRelations regenerates the graph snapshot from current evidence. The
@@ -123,43 +87,7 @@ func (s *Service) RebuildRelations(ctx context.Context, tenantID, knowledgeBaseI
 	if s.relation == nil {
 		return 0, fmt.Errorf("relation projection is not configured")
 	}
-	knowledgeBase, err := s.loadKnowledgeBase(ctx, tenantID, knowledgeBaseID)
-	if err != nil {
-		return 0, err
-	}
-	strategy, err := retrieval.ParseIndexingStrategy(knowledgeBase.IndexingStrategy)
-	if err != nil {
-		return 0, err
-	}
-	if !strategy.GraphEnabled {
-		return 0, fmt.Errorf("relation projection is not enabled")
-	}
-	packages, err := s.loadCurrentPackages(ctx, tenantID, knowledgeBaseID)
-	if err != nil {
-		return 0, err
-	}
-	if len(packages) == 0 {
-		return 0, nil
-	}
-	var active models.ProjectionRun
-	lookupErr := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("knowledge_base_id = ? AND projection_type = ? AND status IN ?", knowledgeBaseID, ProjectionTypeRelation,
-		activeStatusesFor(ProjectionTypeRelation)).First(&active).Error
-	if lookupErr == nil {
-		return 0, nil
-	}
-	if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-		return 0, lookupErr
-	}
-	if err := s.clearGenerationCache(ctx, tenantID, knowledgeBaseID, ProjectionTypeRelation); err != nil {
-		return 0, err
-	}
-	last := packages[len(packages)-1]
-	relationHash := s.relationSourceHash(packages, knowledgeBase.ACLVersion)
-	_ = s.upsertRelationExpectedHash(ctx, knowledgeBase, relationHash)
-	if err := s.createRunFor(ctx, knowledgeBase, ProjectionTypeRelation, last.ID, relationHash); err != nil {
-		return 0, err
-	}
-	return 1, nil
+	return s.rebuildProjection(ctx, tenantID, knowledgeBaseID, s.relationTriggerSpec())
 }
 
 // TriggerRelation is the Pipeline B relation entry point. It is independent of
@@ -169,6 +97,11 @@ func (s *Service) TriggerRelation(ctx context.Context, tenantID, knowledgeBaseID
 	if s.relation == nil {
 		return nil
 	}
+	_ = aclVersion
+	return s.triggerProjection(ctx, tenantID, knowledgeBaseID, evidencePackageID, s.relationTriggerSpec())
+}
+
+func (s *Service) triggerProjection(ctx context.Context, tenantID, knowledgeBaseID, evidencePackageID string, spec projectionTriggerSpec) error {
 	knowledgeBase, err := s.loadKnowledgeBase(ctx, tenantID, knowledgeBaseID)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -177,41 +110,91 @@ func (s *Service) TriggerRelation(ctx context.Context, tenantID, knowledgeBaseID
 		return err
 	}
 	strategy, err := retrieval.ParseIndexingStrategy(knowledgeBase.IndexingStrategy)
-	if err != nil {
+	if err != nil || !spec.enabled(strategy) {
 		return err
-	}
-	if !strategy.GraphEnabled {
-		return nil
 	}
 	packages, err := s.loadCurrentPackages(ctx, tenantID, knowledgeBaseID)
 	if err != nil || len(packages) == 0 {
 		return err
 	}
-	sourceHash := s.relationSourceHash(packages, knowledgeBase.ACLVersion)
-	_ = s.upsertRelationExpectedHash(ctx, knowledgeBase, sourceHash)
+	sourceHash := spec.sourceHash(knowledgeBase, packages)
+	_ = spec.upsertExpected(ctx, knowledgeBase, sourceHash)
+
 	var latest models.ProjectionRun
-	lookupErr := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("knowledge_base_id = ? AND projection_type = ?", knowledgeBaseID, ProjectionTypeRelation).
+	lookupErr := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("knowledge_base_id = ? AND projection_type = ?", knowledgeBaseID, spec.projectionType).
 		Order("created_at DESC, id DESC").First(&latest).Error
 	if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
 		return lookupErr
 	}
 	if lookupErr == nil {
-		switch latest.Status {
-		case RelationPending, RelationExtracting, RelationRetrying:
+		if isActiveProjectionStatus(spec.projectionType, latest.Status) {
 			return nil
-		case RelationReady:
-			if latest.SourceHash == sourceHash && latest.PromptVersion == s.relation.PromptVersion() && latest.Model == s.relation.Model() {
+		}
+		switch latest.Status {
+		case spec.readyStatus:
+			if latest.SourceHash == sourceHash && latest.PromptVersion == spec.promptVersion() && latest.Model == spec.modelName() {
 				return nil
 			}
-		case RelationFailed:
+		case spec.failedStatus:
+			// A concurrent trigger may have claimed the retry first; that is the
+			// intended coalescing outcome, not an ingestion failure.
 			if err := s.resetRunForRetry(ctx, &latest); err != nil && !errors.Is(err, apperror.ErrConflict) {
 				return err
 			}
 			return nil
 		}
 	}
-	_ = aclVersion
-	return s.createRunFor(ctx, knowledgeBase, ProjectionTypeRelation, evidencePackageID, sourceHash)
+	return s.createRunFor(ctx, knowledgeBase, spec.projectionType, evidencePackageID, sourceHash)
+}
+
+func (s *Service) rebuildProjection(ctx context.Context, tenantID, knowledgeBaseID string, spec projectionTriggerSpec) (int, error) {
+	knowledgeBase, err := s.loadKnowledgeBase(ctx, tenantID, knowledgeBaseID)
+	if err != nil {
+		return 0, err
+	}
+	strategy, err := retrieval.ParseIndexingStrategy(knowledgeBase.IndexingStrategy)
+	if err != nil {
+		return 0, err
+	}
+	if !spec.enabled(strategy) {
+		return 0, fmt.Errorf("%s", spec.notEnabledMsg)
+	}
+	packages, err := s.loadCurrentPackages(ctx, tenantID, knowledgeBaseID)
+	if err != nil || len(packages) == 0 {
+		return 0, err
+	}
+	var active models.ProjectionRun
+	lookupErr := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("knowledge_base_id = ? AND projection_type = ? AND status IN ?", knowledgeBaseID, spec.projectionType, activeStatusesFor(spec.projectionType)).
+		First(&active).Error
+	if lookupErr == nil {
+		// Another rebuild already owns the single active slot; report coalesced
+		// instead of pretending a new run was queued.
+		return 0, nil
+	}
+	if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+		return 0, lookupErr
+	}
+	if err := s.clearGenerationCache(ctx, tenantID, knowledgeBaseID, spec.projectionType); err != nil {
+		return 0, err
+	}
+	sourceHash := spec.sourceHash(knowledgeBase, packages)
+	_ = spec.upsertExpected(ctx, knowledgeBase, sourceHash)
+	last := packages[len(packages)-1]
+	if err := s.createRunFor(ctx, knowledgeBase, spec.projectionType, last.ID, sourceHash); err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+
+func isActiveProjectionStatus(projectionType, st string) bool {
+	for _, active := range activeStatusesFor(projectionType) {
+		if st == active {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) createRun(ctx context.Context, knowledgeBase models.KnowledgeBase, evidencePackageID, sourceHash string) error {

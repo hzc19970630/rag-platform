@@ -395,6 +395,34 @@ func LoadFrom(lookup Lookup) Config {
 }
 
 func (c Config) Validate(component string) error {
+	if err := c.validateCoreFields(component); err != nil {
+		return err
+	}
+	if err := c.validateComponentRequired(component); err != nil {
+		return err
+	}
+	if err := c.validateRedis(component); err != nil {
+		return err
+	}
+	if c.ConfigError != nil {
+		return c.ConfigError
+	}
+	if err := c.validateProductionCredentials(component); err != nil {
+		return err
+	}
+	if err := c.validateTenantRLS(component); err != nil {
+		return err
+	}
+	if err := c.validateDatabasePool(); err != nil {
+		return err
+	}
+	if err := c.validateMetricsAddr(component); err != nil {
+		return err
+	}
+	return c.validateComponentSubsystems(component)
+}
+
+func (c Config) validateCoreFields(component string) error {
 	switch c.Profile {
 	case "dev", "eval", "on-prem", "saas":
 	default:
@@ -423,110 +451,113 @@ func (c Config) Validate(component string) error {
 	if (component == "api" || component == "worker") && strings.TrimSpace(c.OTELServiceName) == "" {
 		return fmt.Errorf("OTEL_SERVICE_NAME must not be empty")
 	}
-	required := map[string]string{}
+	return nil
+}
+
+func (c Config) validateComponentRequired(component string) error {
+	var required map[string]string
 	switch component {
 	case "api":
 		required = map[string]string{
-			"API_ADDR":            c.APIAddr,
-			"DATABASE_URL":        c.DatabaseURL,
-			"DOCREADER_GRPC_ADDR": c.DocreaderAddr,
-			"S3_ENDPOINT":         c.S3Endpoint,
-			"S3_BUCKET":           c.S3Bucket,
-			"S3_ACCESS_KEY":       c.S3AccessKey,
-			"S3_SECRET_KEY":       c.S3SecretKey,
+			"API_ADDR": c.APIAddr, "DATABASE_URL": c.DatabaseURL, "DOCREADER_GRPC_ADDR": c.DocreaderAddr,
+			"S3_ENDPOINT": c.S3Endpoint, "S3_BUCKET": c.S3Bucket, "S3_ACCESS_KEY": c.S3AccessKey, "S3_SECRET_KEY": c.S3SecretKey,
 		}
 	case "worker":
 		required = map[string]string{
-			"DATABASE_URL":        c.DatabaseURL,
-			"DOCREADER_GRPC_ADDR": c.DocreaderAddr,
-			"S3_ENDPOINT":         c.S3Endpoint,
-			"S3_BUCKET":           c.S3Bucket,
-			"S3_ACCESS_KEY":       c.S3AccessKey,
-			"S3_SECRET_KEY":       c.S3SecretKey,
+			"DATABASE_URL": c.DatabaseURL, "DOCREADER_GRPC_ADDR": c.DocreaderAddr,
+			"S3_ENDPOINT": c.S3Endpoint, "S3_BUCKET": c.S3Bucket, "S3_ACCESS_KEY": c.S3AccessKey, "S3_SECRET_KEY": c.S3SecretKey,
 		}
 	case "migrate", "seed", "embedctl":
 		required = map[string]string{"DATABASE_URL": c.DatabaseURL}
 	default:
 		return fmt.Errorf("unknown configuration component %q", component)
 	}
-
 	for key, current := range required {
 		if strings.TrimSpace(current) == "" {
 			return fmt.Errorf("missing required configuration %s for %s", key, component)
 		}
 	}
-	if err := c.validateRedis(component); err != nil {
-		return err
+	return nil
+}
+
+func (c Config) validateProductionCredentials(component string) error {
+	if c.AppEnv != "production" {
+		return nil
 	}
-	if c.ConfigError != nil {
-		return c.ConfigError
-	}
-	if c.AppEnv == "production" {
-		if component == "api" || component == "worker" {
-			if isRepositoryDefaultSecret(c.S3AccessKey) {
-				return fmt.Errorf("S3_ACCESS_KEY must not use a repository default value in production")
-			}
-			if isRepositoryDefaultSecret(c.S3SecretKey) {
-				return fmt.Errorf("S3_SECRET_KEY must not use a repository default value in production")
-			}
+	if component == "api" || component == "worker" {
+		if isRepositoryDefaultSecret(c.S3AccessKey) {
+			return fmt.Errorf("S3_ACCESS_KEY must not use a repository default value in production")
 		}
-		for _, candidate := range []struct {
-			name string
-			raw  string
-		}{
-			{"DATABASE_URL", c.DatabaseURL},
-			{"MAINTENANCE_DATABASE_URL", c.MaintenanceDatabaseURL},
-			{"ADMIN_DATABASE_URL", c.AdminDatabaseURL},
-		} {
-			if strings.TrimSpace(candidate.raw) == "" {
-				continue
-			}
-			password, err := databaseURLPassword(candidate.raw)
-			if err != nil {
-				return fmt.Errorf("%s: %w", candidate.name, err)
-			}
-			if isRepositoryDefaultSecret(password) {
-				return fmt.Errorf("%s must not use the repository default database password in production", candidate.name)
-			}
+		if isRepositoryDefaultSecret(c.S3SecretKey) {
+			return fmt.Errorf("S3_SECRET_KEY must not use a repository default value in production")
 		}
 	}
+	for _, candidate := range []struct {
+		name string
+		raw  string
+	}{
+		{"DATABASE_URL", c.DatabaseURL},
+		{"MAINTENANCE_DATABASE_URL", c.MaintenanceDatabaseURL},
+		{"ADMIN_DATABASE_URL", c.AdminDatabaseURL},
+	} {
+		if strings.TrimSpace(candidate.raw) == "" {
+			continue
+		}
+		password, err := databaseURLPassword(candidate.raw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", candidate.name, err)
+		}
+		if isRepositoryDefaultSecret(password) {
+			return fmt.Errorf("%s must not use the repository default database password in production", candidate.name)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateTenantRLS(component string) error {
 	if c.AppEnv == "production" && !strings.EqualFold(strings.TrimSpace(c.TenantRLSMode), "enforce") {
 		return fmt.Errorf("TENANT_RLS_MODE must be enforce in production")
 	}
-	switch strings.ToLower(strings.TrimSpace(c.TenantRLSMode)) {
+	mode := strings.ToLower(strings.TrimSpace(c.TenantRLSMode))
+	switch mode {
 	case "off", "shadow", "enforce":
 	default:
 		return fmt.Errorf("TENANT_RLS_MODE must be one of off, shadow, enforce")
 	}
-	if strings.EqualFold(strings.TrimSpace(c.TenantRLSMode), "enforce") {
-		switch component {
-		case "api", "worker":
-			if strings.TrimSpace(c.MaintenanceDatabaseURL) == "" {
-				return fmt.Errorf("MAINTENANCE_DATABASE_URL is required for %s when TENANT_RLS_MODE=enforce", component)
-			}
-			role, err := databaseURLRole(c.DatabaseURL)
-			if err != nil {
-				return err
-			}
-			if role != "rag_app" {
-				return fmt.Errorf("DATABASE_URL must use the rag_app role when TENANT_RLS_MODE=enforce, got %q", role)
-			}
-			maintenanceRole, err := databaseURLRole(c.MaintenanceDatabaseURL)
-			if err != nil {
-				return fmt.Errorf("MAINTENANCE_DATABASE_URL: %w", err)
-			}
-			if maintenanceRole == role {
-				return fmt.Errorf("MAINTENANCE_DATABASE_URL must use a different role than DATABASE_URL when TENANT_RLS_MODE=enforce")
-			}
-		case "migrate", "seed", "embedctl":
-			if strings.TrimSpace(c.AdminDatabaseURL) == "" {
-				return fmt.Errorf("ADMIN_DATABASE_URL is required for %s when TENANT_RLS_MODE=enforce", component)
-			}
-			if _, err := databaseURLRole(c.AdminDatabaseURL); err != nil {
-				return fmt.Errorf("ADMIN_DATABASE_URL: %w", err)
-			}
+	if mode != "enforce" {
+		return nil
+	}
+	switch component {
+	case "api", "worker":
+		if strings.TrimSpace(c.MaintenanceDatabaseURL) == "" {
+			return fmt.Errorf("MAINTENANCE_DATABASE_URL is required for %s when TENANT_RLS_MODE=enforce", component)
+		}
+		role, err := databaseURLRole(c.DatabaseURL)
+		if err != nil {
+			return err
+		}
+		if role != "rag_app" {
+			return fmt.Errorf("DATABASE_URL must use the rag_app role when TENANT_RLS_MODE=enforce, got %q", role)
+		}
+		maintenanceRole, err := databaseURLRole(c.MaintenanceDatabaseURL)
+		if err != nil {
+			return fmt.Errorf("MAINTENANCE_DATABASE_URL: %w", err)
+		}
+		if maintenanceRole == role {
+			return fmt.Errorf("MAINTENANCE_DATABASE_URL must use a different role than DATABASE_URL when TENANT_RLS_MODE=enforce")
+		}
+	case "migrate", "seed", "embedctl":
+		if strings.TrimSpace(c.AdminDatabaseURL) == "" {
+			return fmt.Errorf("ADMIN_DATABASE_URL is required for %s when TENANT_RLS_MODE=enforce", component)
+		}
+		if _, err := databaseURLRole(c.AdminDatabaseURL); err != nil {
+			return fmt.Errorf("ADMIN_DATABASE_URL: %w", err)
 		}
 	}
+	return nil
+}
+
+func (c Config) validateDatabasePool() error {
 	// Pool limits apply to every process that opens the database, so validate
 	// them before the component split.
 	if c.DatabaseMaxOpenConns <= 0 {
@@ -538,27 +569,39 @@ func (c Config) Validate(component string) error {
 	if c.DatabaseConnMaxLifetimeSeconds <= 0 {
 		return fmt.Errorf("DATABASE_CONN_MAX_LIFETIME_SECONDS must be positive")
 	}
+	return nil
+}
+
+func (c Config) validateMetricsAddr(component string) error {
 	// Both the api and the worker can expose process metrics on a dedicated
 	// listener; the port must be a real host:port in either process.
-	if component == "api" || component == "worker" {
-		if metricsAddr := strings.TrimSpace(c.MetricsAddr); metricsAddr != "" {
-			host, port, err := net.SplitHostPort(metricsAddr)
-			if err != nil {
-				return fmt.Errorf("METRICS_ADDR must be a host:port listen address: %w", err)
-			}
-			portNumber, err := strconv.Atoi(port)
-			if err != nil || portNumber < 1 || portNumber > 65535 {
-				return fmt.Errorf("METRICS_ADDR port must be a number between 1 and 65535")
-			}
-			if component == "api" && metricsAddr == strings.TrimSpace(c.APIAddr) {
-				return fmt.Errorf("METRICS_ADDR must differ from API_ADDR")
-			}
-			if c.AppEnv == "production" && !isLoopbackOrPrivateHost(host) {
-				return fmt.Errorf("METRICS_ADDR must bind to a loopback or private address in production, got %q", host)
-			}
-		}
+	if component != "api" && component != "worker" {
+		return nil
 	}
-	if component == "api" {
+	metricsAddr := strings.TrimSpace(c.MetricsAddr)
+	if metricsAddr == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(metricsAddr)
+	if err != nil {
+		return fmt.Errorf("METRICS_ADDR must be a host:port listen address: %w", err)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return fmt.Errorf("METRICS_ADDR port must be a number between 1 and 65535")
+	}
+	if component == "api" && metricsAddr == strings.TrimSpace(c.APIAddr) {
+		return fmt.Errorf("METRICS_ADDR must differ from API_ADDR")
+	}
+	if c.AppEnv == "production" && !isLoopbackOrPrivateHost(host) {
+		return fmt.Errorf("METRICS_ADDR must bind to a loopback or private address in production, got %q", host)
+	}
+	return nil
+}
+
+func (c Config) validateComponentSubsystems(component string) error {
+	switch component {
+	case "api":
 		parsed, err := url.Parse(c.DatabaseURL)
 		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 			return fmt.Errorf("DATABASE_URL must be a valid database URL")
@@ -566,69 +609,53 @@ func (c Config) Validate(component string) error {
 		if c.AppEnv == "production" && !c.ParserSandbox {
 			return fmt.Errorf("PARSER_SANDBOX_ENABLED must be true in production")
 		}
-		if err := validateTrustedProxies(c.TrustedProxies); err != nil {
-			return err
-		}
-		if err := c.Embedding.Validate(c.AppEnv); err != nil {
-			return err
-		}
-		if err := c.Retrieval.Validate(); err != nil {
-			return err
-		}
-		if err := c.Chat.Validate(c.AppEnv); err != nil {
-			return err
-		}
-		if err := c.Answer.Validate(); err != nil {
-			return err
-		}
-		if err := c.Rerank.Validate(); err != nil {
-			return err
+		for _, err := range []error{
+			validateTrustedProxies(c.TrustedProxies),
+			c.Embedding.Validate(c.AppEnv),
+			c.Retrieval.Validate(),
+			c.Chat.Validate(c.AppEnv),
+			c.Answer.Validate(),
+			c.Rerank.Validate(),
+		} {
+			if err != nil {
+				return err
+			}
 		}
 		if strings.TrimSpace(c.PromptTemplateDir) == "" {
 			return fmt.Errorf("PROMPT_TEMPLATE_DIR is required")
 		}
+		return c.validateSharedRuntimePolicies(true)
+	case "worker":
+		for _, err := range []error{
+			c.Embedding.Validate(c.AppEnv),
+			c.Chat.Validate(c.AppEnv),
+			c.Answer.Validate(),
+			c.Chunk.Validate(),
+		} {
+			if err != nil {
+				return err
+			}
+		}
+		return c.validateSharedRuntimePolicies(false)
+	case "embedctl":
+		return c.Embedding.Validate(c.AppEnv)
+	}
+	return nil
+}
+
+func (c Config) validateSharedRuntimePolicies(includeAuth bool) error {
+	if includeAuth {
 		if err := c.Auth.Validate(c.AppEnv); err != nil {
 			return err
 		}
-		if err := c.Limits.Validate(); err != nil {
-			return err
-		}
-		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && !c.RedisTargetConfigured() {
-			return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required when RATE_LIMIT_BACKEND=redis")
-		}
-		if err := c.Connector.Validate(c.AppEnv); err != nil {
-			return err
-		}
 	}
-	if component == "worker" {
-		if err := c.Embedding.Validate(c.AppEnv); err != nil {
-			return err
-		}
-		if err := c.Chat.Validate(c.AppEnv); err != nil {
-			return err
-		}
-		if err := c.Answer.Validate(); err != nil {
-			return err
-		}
-		if err := c.Chunk.Validate(); err != nil {
-			return err
-		}
-		if err := c.Limits.Validate(); err != nil {
-			return err
-		}
-		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && !c.RedisTargetConfigured() {
-			return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required when RATE_LIMIT_BACKEND=redis")
-		}
-		if err := c.Connector.Validate(c.AppEnv); err != nil {
-			return err
-		}
+	if err := c.Limits.Validate(); err != nil {
+		return err
 	}
-	if component == "embedctl" {
-		if err := c.Embedding.Validate(c.AppEnv); err != nil {
-			return err
-		}
+	if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && !c.RedisTargetConfigured() {
+		return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required when RATE_LIMIT_BACKEND=redis")
 	}
-	return nil
+	return c.Connector.Validate(c.AppEnv)
 }
 
 func (c Config) sentinelAddrs() []string {

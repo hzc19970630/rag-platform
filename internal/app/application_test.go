@@ -70,3 +70,22 @@ func TestApplicationReadinessAndRedisReady(t *testing.T) {
 		t.Fatalf("unexpected rateLimitRedisOptions: %+v", rOpts)
 	}
 }
+
+func TestCloserStackClosesInLIFOOrder(t *testing.T) {
+	var closed []string
+	stack := &closerStack{}
+	stack.add(func() error { closed = append(closed, "first"); return nil })
+	stack.add(func() error { closed = append(closed, "second"); return errors.New("boom") })
+	stack.add(func() error { closed = append(closed, "third"); return nil })
+
+	err := stack.closeAll()
+	if err == nil || err.Error() != "boom" {
+		t.Fatalf("closeAll() error = %v, want boom", err)
+	}
+	if len(closed) != 3 || closed[0] != "third" || closed[1] != "second" || closed[2] != "first" {
+		t.Fatalf("close order = %v, want [third second first]", closed)
+	}
+	if err := stack.closeAll(); err != nil {
+		t.Fatalf("second closeAll() error = %v, want nil", err)
+	}
+}

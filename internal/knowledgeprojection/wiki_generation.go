@@ -358,6 +358,12 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 	return generation, nil
 }
 
+type wikiActivationPage struct {
+	page    models.WikiPage
+	version models.WikiPageVersion
+	record  models.KnowledgeIndexRecord
+}
+
 // activateGeneration flips the whole knowledge base at once. The CAS on
 // target_epoch is the only writer of active_wiki_generation_id, so a generation
 // whose epoch moved on is superseded instead of published.
@@ -378,52 +384,37 @@ func (s *Service) activateGeneration(ctx context.Context, tenantID, knowledgeBas
 		}
 		return false, nil
 	}
-	var mappings []models.WikiGenerationPage
-	if err := s.db.WithContext(ctx).Where("generation_id = ?", generation.ID).Order("wiki_page_id").Find(&mappings).Error; err != nil {
+	now := time.Now().UTC()
+	pages, err := s.prepareActivationPages(ctx, tenantID, knowledgeBaseID, generation.ID, now)
+	if err != nil {
 		return false, err
 	}
-	type activationPage struct {
-		page    models.WikiPage
-		version models.WikiPageVersion
-		record  models.KnowledgeIndexRecord
+	if err := s.commitGenerationActivation(ctx, tenantID, knowledgeBaseID, generation, state, pages, now); err != nil {
+		return false, err
 	}
-	pages := make([]activationPage, 0, len(mappings))
+	return true, nil
+}
+
+func (s *Service) prepareActivationPages(ctx context.Context, tenantID, knowledgeBaseID, generationID string, now time.Time) ([]wikiActivationPage, error) {
+	var mappings []models.WikiGenerationPage
+	if err := s.db.WithContext(ctx).Where("generation_id = ?", generationID).Order("wiki_page_id").Find(&mappings).Error; err != nil {
+		return nil, err
+	}
 	versionIDs := make([]string, 0, len(mappings))
 	for _, mapping := range mappings {
-		if mapping.WikiPageVersionID == nil {
-			continue
-		}
-		versionIDs = append(versionIDs, *mapping.WikiPageVersionID)
-	}
-	var pageRows []models.WikiPage
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).Find(&pageRows).Error; err != nil {
-		return false, err
-	}
-	pageByID := map[string]models.WikiPage{}
-	for _, page := range pageRows {
-		pageByID[page.ID] = page
-	}
-	var versionRows []models.WikiPageVersion
-	if len(versionIDs) > 0 {
-		if err := s.db.WithContext(ctx).Where("id IN ?", versionIDs).Find(&versionRows).Error; err != nil {
-			return false, err
+		if mapping.WikiPageVersionID != nil {
+			versionIDs = append(versionIDs, *mapping.WikiPageVersionID)
 		}
 	}
-	versionByID := map[string]models.WikiPageVersion{}
-	for _, version := range versionRows {
-		versionByID[version.ID] = version
+	pageByID, err := s.loadWikiPagesByID(ctx, tenantID, knowledgeBaseID)
+	if err != nil {
+		return nil, err
 	}
-	var existingRecords []models.KnowledgeIndexRecord
-	if len(versionIDs) > 0 {
-		if err := s.db.WithContext(ctx).Where("wiki_page_version_id IN ?", versionIDs).Find(&existingRecords).Error; err != nil {
-			return false, err
-		}
+	versionByID, recordByVersion, err := s.loadWikiActivationVersions(ctx, versionIDs)
+	if err != nil {
+		return nil, err
 	}
-	recordByVersion := map[string]models.KnowledgeIndexRecord{}
-	for _, record := range existingRecords {
-		recordByVersion[record.WikiPageVersionID] = record
-	}
-	now := time.Now().UTC()
+	pages := make([]wikiActivationPage, 0, len(mappings))
 	for _, mapping := range mappings {
 		if mapping.WikiPageVersionID == nil {
 			continue
@@ -438,13 +429,13 @@ func (s *Service) activateGeneration(ctx context.Context, tenantID, knowledgeBas
 		}
 		if version.ReviewStatus != ReviewApproved && mapping.Status == status.GenerationPageGenerated {
 			// Still unreviewed; the caller should not have marked READY.
-			return false, fmt.Errorf("generation %s has an unreviewed page %s", generation.ID, page.ID)
+			return nil, fmt.Errorf("generation %s has an unreviewed page %s", generationID, page.ID)
 		}
 		record, exists := recordByVersion[version.ID]
 		if !exists {
 			binding, vector, err := s.embedPage(ctx, tenantID, knowledgeBaseID, page.Title, version.Content)
 			if err != nil {
-				return false, err
+				return nil, err
 			}
 			record = models.KnowledgeIndexRecord{
 				ID: stableID("kir", page.ID, version.ID), TenantID: tenantID, KnowledgeBaseID: knowledgeBaseID,
@@ -454,9 +445,48 @@ func (s *Service) activateGeneration(ctx context.Context, tenantID, knowledgeBas
 				ACLVersion: version.ACLVersion, Status: IndexActive, IndexedAt: &now, CreatedAt: now, UpdatedAt: now,
 			}
 		}
-		pages = append(pages, activationPage{page: page, version: version, record: record})
+		pages = append(pages, wikiActivationPage{page: page, version: version, record: record})
 	}
-	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+	return pages, nil
+}
+
+func (s *Service) loadWikiPagesByID(ctx context.Context, tenantID, knowledgeBaseID string) (map[string]models.WikiPage, error) {
+	var pageRows []models.WikiPage
+	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).Find(&pageRows).Error; err != nil {
+		return nil, err
+	}
+	pageByID := make(map[string]models.WikiPage, len(pageRows))
+	for _, page := range pageRows {
+		pageByID[page.ID] = page
+	}
+	return pageByID, nil
+}
+
+func (s *Service) loadWikiActivationVersions(ctx context.Context, versionIDs []string) (map[string]models.WikiPageVersion, map[string]models.KnowledgeIndexRecord, error) {
+	versionByID := map[string]models.WikiPageVersion{}
+	recordByVersion := map[string]models.KnowledgeIndexRecord{}
+	if len(versionIDs) == 0 {
+		return versionByID, recordByVersion, nil
+	}
+	var versionRows []models.WikiPageVersion
+	if err := s.db.WithContext(ctx).Where("id IN ?", versionIDs).Find(&versionRows).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, version := range versionRows {
+		versionByID[version.ID] = version
+	}
+	var existingRecords []models.KnowledgeIndexRecord
+	if err := s.db.WithContext(ctx).Where("wiki_page_version_id IN ?", versionIDs).Find(&existingRecords).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, record := range existingRecords {
+		recordByVersion[record.WikiPageVersionID] = record
+	}
+	return versionByID, recordByVersion, nil
+}
+
+func (s *Service) commitGenerationActivation(ctx context.Context, tenantID, knowledgeBaseID string, generation models.WikiGeneration, state models.KnowledgeProjectionState, pages []wikiActivationPage, now time.Time) error {
+	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		var previousActive string
 		var active models.WikiGeneration
 		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, status.Active).
@@ -482,7 +512,9 @@ func (s *Service) activateGeneration(ctx context.Context, tenantID, knowledgeBas
 			s.metrics.Inc("projection_activation_conflict_total", metrics.Labels("reason", "epoch_or_status"))
 			return fmt.Errorf("generation %s is no longer activatable", generation.ID)
 		}
+		present := make(map[string]bool, len(pages))
 		for _, page := range pages {
+			present[page.page.ID] = true
 			if err := tx.Where("wiki_page_id = ?", page.page.ID).Delete(&models.KnowledgeIndexRecord{}).Error; err != nil {
 				return err
 			}
@@ -502,27 +534,8 @@ func (s *Service) activateGeneration(ctx context.Context, tenantID, knowledgeBas
 		}
 		// Pages from the base generation that are absent from this one are
 		// archived together with the switch.
-		present := map[string]bool{}
-		for _, page := range pages {
-			present[page.page.ID] = true
-		}
-		if previousActive != "" {
-			var basePages []models.WikiGenerationPage
-			if err := tx.Where("generation_id = ?", previousActive).Find(&basePages).Error; err != nil {
-				return err
-			}
-			for _, base := range basePages {
-				if present[base.WikiPageID] {
-					continue
-				}
-				if err := tx.Where("wiki_page_id = ?", base.WikiPageID).Delete(&models.KnowledgeIndexRecord{}).Error; err != nil {
-					return err
-				}
-				if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).Where("id = ?", base.WikiPageID).
-					Updates(map[string]any{"status": PageArchived, "updated_at": now}).Error; err != nil {
-					return err
-				}
-			}
+		if err := archiveAbsentGenerationPages(tx, tenantID, previousActive, present, now); err != nil {
+			return err
 		}
 		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.KnowledgeProjectionState{}).
 			Where("knowledge_base_id = ?", knowledgeBaseID).
@@ -536,8 +549,27 @@ func (s *Service) activateGeneration(ctx context.Context, tenantID, knowledgeBas
 			Where("knowledge_base_id = ? AND applied_at IS NULL AND epoch <= ?", knowledgeBaseID, generation.TargetEpoch).
 			Update("applied_at", now).Error
 	})
-	if err != nil {
-		return false, err
+}
+
+func archiveAbsentGenerationPages(tx *gorm.DB, tenantID, previousActive string, present map[string]bool, now time.Time) error {
+	if previousActive == "" {
+		return nil
 	}
-	return true, nil
+	var basePages []models.WikiGenerationPage
+	if err := tx.Where("generation_id = ?", previousActive).Find(&basePages).Error; err != nil {
+		return err
+	}
+	for _, base := range basePages {
+		if present[base.WikiPageID] {
+			continue
+		}
+		if err := tx.Where("wiki_page_id = ?", base.WikiPageID).Delete(&models.KnowledgeIndexRecord{}).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).Where("id = ?", base.WikiPageID).
+			Updates(map[string]any{"status": PageArchived, "updated_at": now}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }

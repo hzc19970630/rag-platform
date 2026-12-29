@@ -71,6 +71,28 @@ type OIDCConfig struct {
 }
 
 func (a AuthConfig) Validate(appEnv string) error {
+	if err := a.validateSigningKeys(); err != nil {
+		return err
+	}
+	if a.SessionTTLSeconds <= 0 {
+		return fmt.Errorf("AUTH_SESSION_TTL_SECONDS must be positive")
+	}
+	if strings.TrimSpace(a.APIKeyPepper) == "" {
+		return fmt.Errorf("API_KEY_PEPPER must not be empty")
+	}
+	if err := a.validateOIDC(); err != nil {
+		return err
+	}
+	if err := a.validateLDAP(appEnv); err != nil {
+		return err
+	}
+	if appEnv == "production" {
+		return a.validateProduction()
+	}
+	return nil
+}
+
+func (a AuthConfig) validateSigningKeys() error {
 	if len(a.SigningKeys) == 0 {
 		return fmt.Errorf("JWT_SIGNING_KEYS must contain at least one kid:secret entry")
 	}
@@ -87,89 +109,95 @@ func (a AuthConfig) Validate(appEnv string) error {
 	if !active {
 		return fmt.Errorf("JWT_ACTIVE_KID must name one of JWT_SIGNING_KEYS")
 	}
-	if a.SessionTTLSeconds <= 0 {
-		return fmt.Errorf("AUTH_SESSION_TTL_SECONDS must be positive")
+	return nil
+}
+
+func (a AuthConfig) validateOIDC() error {
+	if !a.OIDC.Enabled {
+		return nil
 	}
-	if strings.TrimSpace(a.APIKeyPepper) == "" {
-		return fmt.Errorf("API_KEY_PEPPER must not be empty")
+	if strings.TrimSpace(a.OIDC.Issuer) == "" || strings.TrimSpace(a.OIDC.ClientID) == "" || strings.TrimSpace(a.OIDC.RedirectURL) == "" {
+		return fmt.Errorf("OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_REDIRECT_URL are required when OIDC_ENABLED=true")
 	}
-	if a.OIDC.Enabled {
-		if strings.TrimSpace(a.OIDC.Issuer) == "" || strings.TrimSpace(a.OIDC.ClientID) == "" || strings.TrimSpace(a.OIDC.RedirectURL) == "" {
-			return fmt.Errorf("OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_REDIRECT_URL are required when OIDC_ENABLED=true")
-		}
-		parsed, err := url.Parse(a.OIDC.Issuer)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			return fmt.Errorf("OIDC_ISSUER must be a valid URL")
-		}
+	parsed, err := url.Parse(a.OIDC.Issuer)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return fmt.Errorf("OIDC_ISSUER must be a valid URL")
 	}
-	if a.LDAP.Enabled {
-		parsed, err := url.Parse(a.LDAP.URL)
-		if err != nil || (parsed.Scheme != "ldap" && parsed.Scheme != "ldaps") || parsed.Host == "" {
-			return fmt.Errorf("LDAP_URL must be ldap:// or ldaps://host:port")
+	return nil
+}
+
+func (a AuthConfig) validateLDAP(appEnv string) error {
+	if !a.LDAP.Enabled {
+		return nil
+	}
+	parsed, err := url.Parse(a.LDAP.URL)
+	if err != nil || (parsed.Scheme != "ldap" && parsed.Scheme != "ldaps") || parsed.Host == "" {
+		return fmt.Errorf("LDAP_URL must be ldap:// or ldaps://host:port")
+	}
+	if strings.TrimSpace(a.LDAP.BindDN) == "" || strings.TrimSpace(a.LDAP.BindPassword) == "" || strings.TrimSpace(a.LDAP.BaseDN) == "" {
+		return fmt.Errorf("LDAP_BIND_DN, LDAP_BIND_PASSWORD and LDAP_BASE_DN are required when LDAP_ENABLED=true")
+	}
+	if strings.TrimSpace(a.LDAP.TenantID) == "" {
+		return fmt.Errorf("LDAP_TENANT_ID is required when LDAP_ENABLED=true")
+	}
+	if !strings.Contains(a.LDAP.UserFilter, "%s") {
+		return fmt.Errorf("LDAP_USER_FILTER must contain %%s for the escaped username")
+	}
+	if strings.TrimSpace(a.LDAP.GroupFilter) != "" && !strings.Contains(a.LDAP.GroupFilter, "%s") {
+		return fmt.Errorf("LDAP_GROUP_FILTER must contain %%s for the escaped user DN")
+	}
+	if a.LDAP.DefaultRole != "" && !validTenantRoleName(a.LDAP.DefaultRole) {
+		return fmt.Errorf("LDAP_DEFAULT_ROLE must be one of owner, admin, member, viewer")
+	}
+	if strings.TrimSpace(a.LDAP.SyncUserFilter) == "" {
+		return fmt.Errorf("LDAP_SYNC_USER_FILTER is required when LDAP_ENABLED=true")
+	}
+	for _, pair := range strings.Split(a.LDAP.GroupRoleMap, ";") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
 		}
-		if strings.TrimSpace(a.LDAP.BindDN) == "" || strings.TrimSpace(a.LDAP.BindPassword) == "" || strings.TrimSpace(a.LDAP.BaseDN) == "" {
-			return fmt.Errorf("LDAP_BIND_DN, LDAP_BIND_PASSWORD and LDAP_BASE_DN are required when LDAP_ENABLED=true")
-		}
-		if strings.TrimSpace(a.LDAP.TenantID) == "" {
-			return fmt.Errorf("LDAP_TENANT_ID is required when LDAP_ENABLED=true")
-		}
-		if !strings.Contains(a.LDAP.UserFilter, "%s") {
-			return fmt.Errorf("LDAP_USER_FILTER must contain %%s for the escaped username")
-		}
-		if strings.TrimSpace(a.LDAP.GroupFilter) != "" && !strings.Contains(a.LDAP.GroupFilter, "%s") {
-			return fmt.Errorf("LDAP_GROUP_FILTER must contain %%s for the escaped user DN")
-		}
-		if a.LDAP.DefaultRole != "" && !validTenantRoleName(a.LDAP.DefaultRole) {
-			return fmt.Errorf("LDAP_DEFAULT_ROLE must be one of owner, admin, member, viewer")
-		}
-		if strings.TrimSpace(a.LDAP.SyncUserFilter) == "" {
-			return fmt.Errorf("LDAP_SYNC_USER_FILTER is required when LDAP_ENABLED=true")
-		}
-		for _, pair := range strings.Split(a.LDAP.GroupRoleMap, ";") {
-			pair = strings.TrimSpace(pair)
-			if pair == "" {
-				continue
-			}
-			separator := strings.LastIndex(pair, "=")
-			if separator <= 0 || separator == len(pair)-1 ||
-				strings.TrimSpace(pair[:separator]) == "" || !validTenantRoleName(strings.TrimSpace(pair[separator+1:])) {
-				return fmt.Errorf("LDAP_GROUP_ROLE_MAP entries must be group=role with role in owner/admin/member/viewer")
-			}
-		}
-		if appEnv == "production" && parsed.Scheme == "ldap" && !a.LDAP.StartTLS && !a.LDAP.AllowInsecure {
-			return fmt.Errorf("production LDAP must use ldaps://, LDAP_START_TLS=true, or an explicit LDAP_ALLOW_INSECURE=true acknowledgement")
+		separator := strings.LastIndex(pair, "=")
+		if separator <= 0 || separator == len(pair)-1 ||
+			strings.TrimSpace(pair[:separator]) == "" || !validTenantRoleName(strings.TrimSpace(pair[separator+1:])) {
+			return fmt.Errorf("LDAP_GROUP_ROLE_MAP entries must be group=role with role in owner/admin/member/viewer")
 		}
 	}
-	if appEnv == "production" {
-		if !a.SigningKeysExplicit {
-			return fmt.Errorf("JWT_SIGNING_KEYS must be set explicitly in production")
+	if appEnv == "production" && parsed.Scheme == "ldap" && !a.LDAP.StartTLS && !a.LDAP.AllowInsecure {
+		return fmt.Errorf("production LDAP must use ldaps://, LDAP_START_TLS=true, or an explicit LDAP_ALLOW_INSECURE=true acknowledgement")
+	}
+	return nil
+}
+
+func (a AuthConfig) validateProduction() error {
+	if !a.SigningKeysExplicit {
+		return fmt.Errorf("JWT_SIGNING_KEYS must be set explicitly in production")
+	}
+	for _, entry := range a.SigningKeys {
+		kid, secret, _ := strings.Cut(entry, ":")
+		if isRepositoryDefaultSecret(secret) {
+			return fmt.Errorf("JWT_SIGNING_KEYS entry %q uses a repository default secret in production", kid)
 		}
-		for _, entry := range a.SigningKeys {
-			kid, secret, _ := strings.Cut(entry, ":")
-			if isRepositoryDefaultSecret(secret) {
-				return fmt.Errorf("JWT_SIGNING_KEYS entry %q uses a repository default secret in production", kid)
-			}
-		}
-		if isRepositoryDefaultSecret(a.APIKeyPepper) {
-			return fmt.Errorf("API_KEY_PEPPER must not use a repository default value in production")
-		}
-		if !a.OIDC.Enabled && !a.LDAP.Enabled {
-			return fmt.Errorf("OIDC_ENABLED or LDAP_ENABLED must be true in production")
-		}
-		if a.DevAuthEnabled {
-			return fmt.Errorf("DEV_AUTH_ENABLED must be false in production")
-		}
-		if !a.CookieSecure {
-			return fmt.Errorf("AUTH_COOKIE_SECURE must be true in production")
-		}
-		if a.OIDC.Enabled && a.OIDC.ClientSecret == "" {
-			return fmt.Errorf("OIDC_CLIENT_SECRET is required in production")
-		}
-		for _, entry := range a.SigningKeys {
-			_, secret, _ := strings.Cut(entry, ":")
-			if len(secret) < 32 {
-				return fmt.Errorf("JWT signing secrets must be at least 32 characters in production")
-			}
+	}
+	if isRepositoryDefaultSecret(a.APIKeyPepper) {
+		return fmt.Errorf("API_KEY_PEPPER must not use a repository default value in production")
+	}
+	if !a.OIDC.Enabled && !a.LDAP.Enabled {
+		return fmt.Errorf("OIDC_ENABLED or LDAP_ENABLED must be true in production")
+	}
+	if a.DevAuthEnabled {
+		return fmt.Errorf("DEV_AUTH_ENABLED must be false in production")
+	}
+	if !a.CookieSecure {
+		return fmt.Errorf("AUTH_COOKIE_SECURE must be true in production")
+	}
+	if a.OIDC.Enabled && a.OIDC.ClientSecret == "" {
+		return fmt.Errorf("OIDC_CLIENT_SECRET is required in production")
+	}
+	for _, entry := range a.SigningKeys {
+		_, secret, _ := strings.Cut(entry, ":")
+		if len(secret) < 32 {
+			return fmt.Errorf("JWT signing secrets must be at least 32 characters in production")
 		}
 	}
 	return nil
