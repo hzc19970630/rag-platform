@@ -15,6 +15,16 @@ GO_RUN = docker run --rm \
 	-e GOPROXY=$(GO_PROXY) \
 	$(GO_IMAGE)
 
+# Ephemeral Go containers need to reach host-bound API/DB ports (which default to
+# 127.0.0.1 via APP_BIND_ADDR/INFRA_BIND_ADDR). On Linux bridge networks,
+# host-gateway resolves to 172.17.0.1 and cannot reach 127.0.0.1 listeners, so
+# share the host network stack and map host.docker.internal -> 127.0.0.1.
+ifeq ($(shell uname -s),Linux)
+HOST_GATEWAY_NET ?= --network=host --add-host=host.docker.internal:127.0.0.1
+else
+HOST_GATEWAY_NET ?= --add-host=host.docker.internal:host-gateway
+endif
+
 deps:
 	$(GO_RUN) go run ./cmd/checkdeps
 
@@ -107,7 +117,7 @@ nightly:
 		-v "$$(pwd)":/src -w /src \
 		-v rag-go-modcache:/go/pkg/mod \
 		-v rag-go-buildcache:/root/.cache/go-build \
-		--add-host host.docker.internal:host-gateway \
+		$(HOST_GATEWAY_NET) \
 		-e GOPROXY=$(GO_PROXY) \
 		-e TEST_POSTGRES_URL="$${TEST_POSTGRES_URL:-}" \
 		$(GO_IMAGE) go test -tags nightly -count=1 ./tests/nightly/...
@@ -272,7 +282,7 @@ mcp-test:
 # RAG_KNOWLEDGE_BASE_ID and RAG_FORBIDDEN_KB in the environment.
 mcp-e2e:
 	docker run --rm \
-		--add-host=host.docker.internal:host-gateway \
+		$(HOST_GATEWAY_NET) \
 		-v "$$(pwd)":/src -w /src \
 		-v rag-go-modcache:/go/pkg/mod \
 		-v rag-go-buildcache:/root/.cache/go-build \
