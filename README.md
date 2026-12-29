@@ -27,10 +27,10 @@ cd rag-platform && cp .env.example .env && ./scripts/quickstart.sh
 - **零配置但不锁死**：预置包是数据件；建库复制默认值，租户可克隆/编辑自己的包，内置包只读。
 - **可被集成**：提供 `stdio` MCP（11 个受权工具、3 类 Resources 与 2 个 YAML 管理 Prompts，支持单库默认、`topK`/`contextTokenLimit`、按 Key 限流与 `npx`/`uvx` 包装）以及 TypeScript / Python SDK。
 
-**v0.5.0 新增**：B22-B MCP 连接增强（MCP Resources 逐次授权读取、YAML 管理 `grounded_answer`/`evidence_review` Prompts、单库/默认知识库省略 `knowledgeBaseId`、`search` 显式 `topK`/`contextTokenLimit`、按 Key 限流 `429 + Retry-After`、RLS 隔离 `mcp_tool_invocations` 审计与 `/ops` MCP 连接监控、以及零依赖 `npx`/`uvx` 启动器）。完整变更见 [CHANGELOG](CHANGELOG.md)。
+**v0.6.0 新增**：B1 高可用拓扑与故障切换演练（PostgreSQL 物理流复制主备 + WAL 归档 + [promote-standby.sh](deploy/postgres/ha/promote-standby.sh) 升主与 ParadeDB BM25 `REINDEX`、Valkey 主从 + 3 节点 Sentinel 自动选主与本地 `MemoryLimiter` 降级、MinIO 4 节点分布式 `EC:2`、标准库 SSE/S3 主动探活代理 [cmd/edgeproxy](cmd/edgeproxy) 与多节点隔离演练 `make b1-acceptance`）。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
-> 当前版本 [v0.5.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.5.0)（含文件夹级 ACL B6-c、逐页 OCR 复核 B7a、分块不可变修订 B24 与 MCP 连接增强 B22-B）。
-> 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎、HA/K8s 与多外部连接器。
+> 当前版本 [v0.6.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.6.0)（含高可用拓扑 B1、MCP 连接增强 B22-B、文件夹级 ACL B6-c、逐页 OCR 复核 B7a 与分块不可变修订 B24）。
+> 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎、Kubernetes/Helm 与多外部连接器。
 
 [快速开始](docs/quickstart.md) · [在线文档](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [竞品对比](docs/comparison.md)
 
@@ -107,7 +107,7 @@ cp .env.example .env
 | MCP / SDK | 可用 | `stdio` MCP（11 个受权工具、3 类 Resources、2 个 Prompts、按 Key 限流、`npx`/`uvx` 包装）与 TypeScript/Python SDK |
 | 视觉 OCR 与媒体 | 部分可用 | 支持在「组织管理 -> 模型服务」选择视觉模型（或由 `.env` `OCR_VISION_MODEL` 兜底）完成扫描/混合 PDF、PNG/JPEG/WEBP/BMP、Docx/PPTX 嵌图、内联图文与图版 Slide 转录并缓存，并提供逐页视觉 OCR 复核/单页重跑工作台（B7a）；无视觉模型时跳过，尚无独立离线 OCR 引擎 |
 | 更多连接器与文件夹权限 | 部分可用 | 当前仅 `http_manifest`（金融源与 S3 优先规划中）；文件夹树、标签与加性文件夹级 ACL（B6-c，按 `folders.path` 子树继承 `viewer/editor`）已可用，部门树主体（B6-d）待触发 |
-| Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose；HA 集群与 Helm Chart 归属后续 GA 交付 |
+| Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose（已提供 [ha.compose.yml](deploy/docker-compose/ha.compose.yml) 单区域高可用拓扑）；Helm Chart 与跨区多活归属后续 GA 交付 |
 
 ## 发布与校验
 
@@ -116,7 +116,7 @@ cp .env.example .env
 从 Release 下载并校验产物：
 
 ```bash
-VERSION=v0.5.0
+VERSION=v0.6.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 
@@ -181,7 +181,7 @@ go run ./cmd/openapi -check
 - Rerank 默认关闭，需要基于评估集显式开启；内置表问答工具默认按 `table_qa_enabled=auto` 在存在表资产的知识库中触发。
 - 关系投影使用 PostgreSQL 关系表，不提供独立图数据库或独立图查询可视化前端。
 - 外部连接器目前只有 `http_manifest`；文件夹已支持目录树与标签批量管理，但暂不支持文件夹/文档级独立 ACL。
-- Compose 是当前唯一官方部署方式；高可用集群（PG 主备/Valkey Sentinel/多副本 S3）、Kubernetes/Helm 和多区域尚未交付。
+- Compose 是当前唯一官方部署方式（已提供单区域多节点高可用拓扑 [ha.compose.yml](deploy/docker-compose/ha.compose.yml) 与 `make b1-acceptance` 故障切换演练）；Kubernetes/Helm 与跨区域多活尚未交付。
 
 完整的能力与限制说明见[架构说明](docs/architecture.md)和[路线图](ROADMAP.md)。
 

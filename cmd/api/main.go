@@ -53,7 +53,10 @@ func main() {
 	defer application.Close()
 	// /readyz asks the live database and bucket rather than dialing TCP ports,
 	// so it must be built from the opened application.
-	r := httpapi.NewRouterWithReadiness(cfg, logger, metricsRegistry, application.Readiness)
+	r := httpapi.NewRouterWithChecks(cfg, logger, metricsRegistry, httpapi.ReadinessChecks{
+		DatabaseObjects: application.Readiness,
+		Redis:           application.RedisReady,
+	})
 	httpapi.RegisterRoutes(r, cfg, httpapi.RouteDeps{
 		Identity: application.Identity, Authorization: application.Authorization, Limiter: application.Limiter,
 		DB:            application.DB,

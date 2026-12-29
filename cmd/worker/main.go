@@ -122,7 +122,7 @@ func main() {
 	go knowledgeprojection.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(outboxContext)
 	go runMaintenance(rootCtx, application, cfg, logger, metricsRegistry)
 
-	server := asynq.NewServer(asynq.RedisClientOpt{Addr: cfg.RedisAddr, Password: cfg.RedisPassword}, asynq.Config{
+	server := asynq.NewServer(queue.AsynqConnOpt(app.QueueRedisOptions(cfg)), asynq.Config{
 		Concurrency: cfg.Limits.WorkerConcurrency,
 		// Separate pools keep operator retries and maintenance work from waiting
 		// behind a bulk ingestion backlog. The weights are relative.
@@ -146,7 +146,7 @@ func main() {
 	})
 	mux := asynq.NewServeMux()
 	newTaskHandlers(pipeline, application, logger, metricsRegistry).register(mux)
-	logger.Info("worker_bootstrap_ready", slog.String("redis", cfg.RedisAddr), slog.Int("concurrency", cfg.Limits.WorkerConcurrency))
+	logger.Info("worker_bootstrap_ready", slog.String("redis", strings.Join(cfg.RedisProbeAddrs(), ",")), slog.Int("concurrency", cfg.Limits.WorkerConcurrency))
 
 	go func() {
 		<-rootCtx.Done()

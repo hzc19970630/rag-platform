@@ -43,8 +43,47 @@ type Publisher struct {
 	inspector *asynq.Inspector
 }
 
+// RedisOptions configures direct or Sentinel-managed Redis connections for Asynq.
+type RedisOptions struct {
+	Addr             string
+	Password         string
+	SentinelAddrs    []string
+	SentinelMaster   string
+	SentinelPassword string
+}
+
+// AsynqConnOpt builds an Asynq Redis connection option supporting either direct Redis or Redis Sentinel failover.
+func AsynqConnOpt(opts RedisOptions) asynq.RedisConnOpt {
+	sentinels := make([]string, 0, len(opts.SentinelAddrs))
+	for _, raw := range opts.SentinelAddrs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			sentinels = append(sentinels, trimmed)
+		}
+	}
+	if len(sentinels) > 0 && strings.TrimSpace(opts.SentinelMaster) != "" {
+		return asynq.RedisFailoverClientOpt{
+			MasterName:       strings.TrimSpace(opts.SentinelMaster),
+			SentinelAddrs:    sentinels,
+			SentinelPassword: opts.SentinelPassword,
+			Password:         opts.Password,
+		}
+	}
+	return asynq.RedisClientOpt{
+		Addr:     strings.TrimSpace(opts.Addr),
+		Password: opts.Password,
+	}
+}
+
 func NewPublisher(redisAddr, redisPassword string) *Publisher {
-	options := asynq.RedisClientOpt{Addr: redisAddr, Password: redisPassword}
+	return NewPublisherWithOptions(RedisOptions{
+		Addr:     redisAddr,
+		Password: redisPassword,
+	})
+}
+
+// NewPublisherWithOptions constructs an Asynq Publisher configured for Sentinel or direct Redis.
+func NewPublisherWithOptions(opts RedisOptions) *Publisher {
+	options := AsynqConnOpt(opts)
 	return &Publisher{client: asynq.NewClient(options), inspector: asynq.NewInspector(options)}
 }
 

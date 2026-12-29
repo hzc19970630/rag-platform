@@ -288,3 +288,56 @@ func TestDevelopmentCORSAllowsLANAndConfiguredWebPublicURL(t *testing.T) {
 		t.Fatalf("production router must not emit dev CORS allow header, got %q", got)
 	}
 }
+
+func TestReadinessMultiHostPostgresAndLiveRedisChecks(t *testing.T) {
+	pgAddr := startTCPProbe(t)
+	s3Addr := startTCPProbe(t)
+	docAddr := startTCPProbe(t)
+
+	cfg := config.Config{
+		AppEnv:              "development",
+		DatabaseURL:         "postgres://rag:pass@127.0.0.1:1," + pgAddr + "/rag?sslmode=disable",
+		S3Endpoint:          s3Addr,
+		DocreaderAddr:       docAddr,
+		RedisSentinelAddrs:  []string{"127.0.0.1:1"},
+		RedisSentinelMaster: "rag-primary",
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	router := NewRouterWithChecks(cfg, logger, nil, ReadinessChecks{
+		Redis: func(context.Context) string {
+			return "ok"
+		},
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when multi-host PG reaches second host and live Redis check is ok, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	downRouter := NewRouterWithChecks(cfg, logger, nil, ReadinessChecks{
+		Redis: func(context.Context) string {
+			return "unreachable"
+		},
+	})
+	downRec := httptest.NewRecorder()
+	downRouter.ServeHTTP(downRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if downRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when live Redis check returns unreachable, got %d body=%s", downRec.Code, downRec.Body.String())
+	}
+
+	redisAddr := startTCPProbe(t)
+	fallbackCfg := cfg
+	fallbackCfg.RedisSentinelAddrs = nil
+	fallbackCfg.RedisSentinelMaster = ""
+	fallbackCfg.RedisAddr = redisAddr
+	fallbackRouter := NewRouterWithChecks(fallbackCfg, logger, nil, ReadinessChecks{
+		Redis: func(context.Context) string { return "" },
+	})
+	fallbackRec := httptest.NewRecorder()
+	fallbackRouter.ServeHTTP(fallbackRec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if fallbackRec.Code != http.StatusOK {
+		t.Fatalf("expected empty live Redis check to fall back to TCP probe and return 200, got %d body=%s", fallbackRec.Code, fallbackRec.Body.String())
+	}
+}

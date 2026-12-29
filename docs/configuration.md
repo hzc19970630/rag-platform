@@ -183,6 +183,10 @@ dimension with `EMBEDDING_DIMENSION`.
 
 | Variable | Purpose |
 | --- | --- |
+| `REDIS_SENTINEL_ADDRS` | comma-separated Sentinel `host:port` endpoints for Valkey/Redis HA failover |
+| `REDIS_SENTINEL_MASTER` | monitored Sentinel primary name (both Sentinel envs must be set together) |
+| `REDIS_SENTINEL_PASSWORD` | optional password used when authenticating to Sentinel nodes |
+| `DATABASE_URL` | supports libpq/pgx multi-host DSNs (e.g. `pg-primary:5432,pg-standby:5432?...&target_session_attrs=read-write`) |
 | `RATE_LIMIT_PER_MINUTE` | per-tenant API request budget per minute (`0` disables limiting; default `600`) |
 | `RATE_LIMIT_BACKEND` | rate-limit storage backend: `memory` (single-instance, default) or `redis` (shared Redis/Valkey counter across API replicas with local fallback on transient outages) |
 | `BACKUP_DIR` | directory the backup scripts write to; empty makes the backup check `unknown` |

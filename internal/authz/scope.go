@@ -133,7 +133,9 @@ func (s *Service) cachedScope(ctx context.Context, principal Principal, target Q
 	if client == nil {
 		return AuthorizationScope{}, false
 	}
-	raw, err := client.Get(ctx, redisScopeKey(key)).Bytes()
+	opCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	raw, err := client.Get(opCtx, redisScopeKey(key)).Bytes()
 	if err != nil {
 		return AuthorizationScope{}, false
 	}
@@ -164,7 +166,9 @@ func (s *Service) storeScope(ctx context.Context, principal Principal, target Qu
 	if err != nil {
 		return
 	}
-	_ = client.Set(ctx, redisScopeKey(key), raw, scopeRedisTTL).Err()
+	opCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	_ = client.Set(opCtx, redisScopeKey(key), raw, scopeRedisTTL).Err()
 }
 
 // putScopeLocked is called with s.mu held. The per-tenant cap keeps revision

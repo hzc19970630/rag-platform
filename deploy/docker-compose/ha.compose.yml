@@ -1,0 +1,488 @@
+# High-Availability (B1) Compose Topology
+#
+# Isolated self-contained HA stack for active-active API/Worker replicas,
+# PostgreSQL streaming primary/standby with WAL archive, 3-Sentinel Valkey
+# failover, and 4-node Erasure-Coded MinIO behind edgeproxy load balancers.
+#
+# Usage:
+#   COMPOSE_PROJECT_NAME=rag-b1-ha docker compose --env-file .env.example \
+#     -f deploy/docker-compose/ha.compose.yml up -d --build
+#
+# Automated verification & failover drill:
+#   make b1-acceptance
+
+x-app-env: &app-env
+  APP_ENV: ${HA_APP_ENV:-development}
+  CONFIG_PROFILE: ${HA_CONFIG_PROFILE:-dev}
+  APP_LOG_LEVEL: ${HA_LOG_LEVEL:-info}
+  DEV_AUTH_ENABLED: ${HA_DEV_AUTH_ENABLED:-true}
+  OIDC_ENABLED: ${HA_OIDC_ENABLED:-false}
+  CHAT_SOURCE: ${HA_CHAT_SOURCE:-local}
+  EMBEDDING_SOURCE: ${HA_EMBEDDING_SOURCE:-local}
+  EMBEDDING_DIMENSION: ${HA_EMBEDDING_DIMENSION:-3}
+  CONNECTOR_ENCRYPTION_KEY: ${HA_CONNECTOR_ENCRYPTION_KEY:-MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=}
+  TENANT_RLS_MODE: ${HA_TENANT_RLS_MODE:-enforce}
+  API_ADDR: :8080
+  API_PUBLIC_URL: http://localhost:${HA_API_PORT:-18082}
+  WEB_PUBLIC_URL: ${HA_WEB_PUBLIC_URL:-http://localhost:5173}
+  DATABASE_URL: postgres://rag_app:${HA_APP_DB_PASSWORD:-ha-app-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
+  MAINTENANCE_DATABASE_URL: postgres://rag_maintenance:${HA_MAINT_DB_PASSWORD:-ha-maint-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
+  ADMIN_DATABASE_URL: postgres://${HA_POSTGRES_USER:-rag_platform}:${HA_POSTGRES_PASSWORD:-ha-owner-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
+  DATABASE_MAX_OPEN_CONNS: "15"
+  DATABASE_MAX_IDLE_CONNS: "5"
+  DATABASE_CONN_MAX_LIFETIME_SECONDS: "60"
+  REDIS_ADDR: ""
+  REDIS_PASSWORD: ${HA_REDIS_PASSWORD:-}
+  REDIS_SENTINEL_ADDRS: valkey-sentinel-1:26379,valkey-sentinel-2:26379,valkey-sentinel-3:26379
+  REDIS_SENTINEL_MASTER: ${HA_REDIS_SENTINEL_MASTER:-rag-primary}
+  REDIS_SENTINEL_PASSWORD: ${HA_REDIS_SENTINEL_PASSWORD:-}
+  RATE_LIMIT_BACKEND: redis
+  RATE_LIMIT_PER_MINUTE: ${HA_RATE_LIMIT_PER_MINUTE:-200}
+  S3_ENDPOINT: s3-lb:9000
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_BUCKET: ${HA_S3_BUCKET:-rag-platform-ha}
+  S3_ACCESS_KEY: ${HA_S3_ACCESS_KEY:-rag-ha-minio}
+  S3_SECRET_KEY: ${HA_S3_SECRET_KEY:-ha-minio-secret-123}
+  S3_USE_TLS: "false"
+  S3_FORCE_PATH_STYLE: "true"
+  DOCREADER_GRPC_ADDR: docreader:50051
+  TABLEHOUSE_URL: http://tablehouse:8088
+  ANSWER_ASYNC_ENABLED: "true"
+
+x-pg-env: &pg-env
+  POSTGRES_DB: ${HA_POSTGRES_DB:-rag_ha}
+  POSTGRES_USER: ${HA_POSTGRES_USER:-rag_platform}
+  POSTGRES_PASSWORD: ${HA_POSTGRES_PASSWORD:-ha-owner-secret}
+  POSTGRES_REPLICATION_USER: replicator
+  POSTGRES_REPLICATION_PASSWORD: ${HA_REPL_DB_PASSWORD:-ha-repl-secret}
+  POSTGRES_REPLICATION_SLOT: standby_1
+  RAG_APP_DB_PASSWORD: ${HA_APP_DB_PASSWORD:-ha-app-secret}
+  RAG_MAINTENANCE_DB_PASSWORD: ${HA_MAINT_DB_PASSWORD:-ha-maint-secret}
+  POSTGRES_WAL_ARCHIVE_DIR: /var/lib/postgresql/wal_archive
+
+x-minio-common: &minio-common
+  image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+  environment:
+    MINIO_ROOT_USER: ${HA_S3_ACCESS_KEY:-rag-ha-minio}
+    MINIO_ROOT_PASSWORD: ${HA_S3_SECRET_KEY:-ha-minio-secret-123}
+  command: server http://minio-{1...4}:9000/data --console-address :9001
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null"]
+    interval: 5s
+    timeout: 3s
+    retries: 15
+    start_period: 10s
+  restart: unless-stopped
+
+x-sentinel-common: &sentinel-common
+  image: valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1
+  entrypoint: ["/usr/local/bin/sentinel-entrypoint.sh"]
+  volumes:
+    - ../valkey/sentinel-entrypoint.sh:/usr/local/bin/sentinel-entrypoint.sh:ro
+  depends_on:
+    valkey-primary:
+      condition: service_healthy
+    valkey-replica:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD-SHELL", "valkey-cli -p 26379 ping | grep -q PONG"]
+    interval: 3s
+    timeout: 2s
+    retries: 15
+  restart: unless-stopped
+
+x-api-depends: &runtime-depends
+  pg-primary:
+    condition: service_healthy
+  pg-standby:
+    condition: service_healthy
+  valkey-sentinel-1:
+    condition: service_healthy
+  valkey-sentinel-2:
+    condition: service_healthy
+  valkey-sentinel-3:
+    condition: service_healthy
+  s3-lb:
+    condition: service_healthy
+  docreader:
+    condition: service_healthy
+  tablehouse:
+    condition: service_healthy
+  migrate:
+    condition: service_completed_successfully
+  seed:
+    condition: service_completed_successfully
+
+services:
+  pg-primary:
+    image: paradedb/paradedb:v0.22.6-pg17@sha256:58bf87d2a6f1e72f56590b0f0ae1467e82c3f99ca203dde646672c8ac13148b2
+    entrypoint: ["/usr/local/bin/pg-primary-entrypoint.sh"]
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+      - -c
+      - wal_keep_size=256MB
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f
+    environment:
+      <<: *pg-env
+    volumes:
+      - pg-primary-data:/var/lib/postgresql/data
+      - pg-wal-archive:/var/lib/postgresql/wal_archive
+      - ../postgres/ha/pg-primary-entrypoint.sh:/usr/local/bin/pg-primary-entrypoint.sh:ro
+      - ../postgres/ha/00-replication.sh:/docker-entrypoint-initdb.d/00-replication.sh:ro
+      - ./initdb/01-roles.sh:/docker-entrypoint-initdb.d/01-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${HA_POSTGRES_USER:-rag_platform} -d ${HA_POSTGRES_DB:-rag_ha}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  pg-standby:
+    image: paradedb/paradedb:v0.22.6-pg17@sha256:58bf87d2a6f1e72f56590b0f0ae1467e82c3f99ca203dde646672c8ac13148b2
+    entrypoint: ["/usr/local/bin/pg-standby-entrypoint.sh"]
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=10
+      - -c
+      - max_replication_slots=10
+      - -c
+      - hot_standby=on
+      - -c
+      - wal_keep_size=256MB
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f
+    environment:
+      <<: *pg-env
+      PG_PRIMARY_HOST: pg-primary
+      PG_PRIMARY_PORT: "5432"
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+    volumes:
+      - pg-standby-data:/var/lib/postgresql/data
+      - pg-wal-archive:/var/lib/postgresql/wal_archive
+      - ../postgres/ha/pg-standby-entrypoint.sh:/usr/local/bin/pg-standby-entrypoint.sh:ro
+      - ../postgres/ha/promote-standby.sh:/usr/local/bin/promote-standby.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${HA_POSTGRES_USER:-rag_platform} -d ${HA_POSTGRES_DB:-rag_ha}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+
+  valkey-primary:
+    image: valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1
+    hostname: valkey-primary
+    command:
+      - valkey-server
+      - --appendonly
+      - "yes"
+      - --replica-announce-ip
+      - valkey-primary
+      - --replica-announce-port
+      - "6379"
+    volumes:
+      - valkey-primary-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    restart: unless-stopped
+
+  valkey-replica:
+    image: valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1
+    hostname: valkey-replica
+    command:
+      - valkey-server
+      - --appendonly
+      - "yes"
+      - --replicaof
+      - valkey-primary
+      - "6379"
+      - --replica-announce-ip
+      - valkey-replica
+      - --replica-announce-port
+      - "6379"
+    volumes:
+      - valkey-replica-data:/data
+    depends_on:
+      valkey-primary:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    restart: unless-stopped
+
+  valkey-sentinel-1:
+    <<: *sentinel-common
+    hostname: valkey-sentinel-1
+    environment:
+      SENTINEL_MONITOR_HOST: valkey-primary
+      SENTINEL_MONITOR_PORT: "6379"
+      SENTINEL_MASTER_NAME: ${HA_REDIS_SENTINEL_MASTER:-rag-primary}
+      SENTINEL_QUORUM: "2"
+      SENTINEL_ANNOUNCE_HOST: valkey-sentinel-1
+
+  valkey-sentinel-2:
+    <<: *sentinel-common
+    hostname: valkey-sentinel-2
+    environment:
+      SENTINEL_MONITOR_HOST: valkey-primary
+      SENTINEL_MONITOR_PORT: "6379"
+      SENTINEL_MASTER_NAME: ${HA_REDIS_SENTINEL_MASTER:-rag-primary}
+      SENTINEL_QUORUM: "2"
+      SENTINEL_ANNOUNCE_HOST: valkey-sentinel-2
+
+  valkey-sentinel-3:
+    <<: *sentinel-common
+    hostname: valkey-sentinel-3
+    environment:
+      SENTINEL_MONITOR_HOST: valkey-primary
+      SENTINEL_MONITOR_PORT: "6379"
+      SENTINEL_MASTER_NAME: ${HA_REDIS_SENTINEL_MASTER:-rag-primary}
+      SENTINEL_QUORUM: "2"
+      SENTINEL_ANNOUNCE_HOST: valkey-sentinel-3
+
+  minio-1:
+    <<: *minio-common
+    volumes:
+      - minio-1-data:/data
+
+  minio-2:
+    <<: *minio-common
+    volumes:
+      - minio-2-data:/data
+
+  minio-3:
+    <<: *minio-common
+    volumes:
+      - minio-3-data:/data
+
+  minio-4:
+    <<: *minio-common
+    volumes:
+      - minio-4-data:/data
+
+  s3-lb:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/edgeproxy"]
+    environment:
+      EDGEPROXY_LISTEN_ADDR: :9000
+      EDGEPROXY_UPSTREAMS: http://minio-1:9000,http://minio-2:9000,http://minio-3:9000,http://minio-4:9000
+      EDGEPROXY_HEALTH_PATH: /minio/health/live
+      EDGEPROXY_HEALTH_INTERVAL: 1s
+      EDGEPROXY_HEALTH_TIMEOUT: 1500ms
+      EDGEPROXY_PRESERVE_HOST: "true"
+    depends_on:
+      minio-1:
+        condition: service_healthy
+      minio-2:
+        condition: service_healthy
+      minio-3:
+        condition: service_healthy
+      minio-4:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:9000/__edgeproxy/readyz >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    restart: unless-stopped
+
+  docreader:
+    build:
+      context: ../..
+      dockerfile: services/docreader/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    environment:
+      DOCREADER_GRPC_PORT: "50051"
+      DOCREADER_HEALTH_PORT: "8080"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8080/healthz\", timeout=2).read()'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  tablehouse:
+    build:
+      context: ../..
+      dockerfile: services/tablehouse/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    environment:
+      S3_ENDPOINT: s3-lb:9000
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${HA_S3_BUCKET:-rag-platform-ha}
+      S3_ACCESS_KEY: ${HA_S3_ACCESS_KEY:-rag-ha-minio}
+      S3_SECRET_KEY: ${HA_S3_SECRET_KEY:-ha-minio-secret-123}
+      S3_USE_TLS: "false"
+      TABLEHOUSE_PORT: "8088"
+    depends_on:
+      s3-lb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8088/healthz\", timeout=2).read()'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/migrate"]
+    environment:
+      <<: *app-env
+    depends_on:
+      pg-primary:
+        condition: service_healthy
+      pg-standby:
+        condition: service_healthy
+    restart: "no"
+
+  seed:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/seed"]
+    environment:
+      <<: *app-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  api-1:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/api"]
+    environment:
+      <<: *app-env
+    depends_on:
+      <<: *runtime-depends
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  api-2:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/api"]
+    environment:
+      <<: *app-env
+    depends_on:
+      <<: *runtime-depends
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  worker-1:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/worker"]
+    environment:
+      <<: *app-env
+    depends_on:
+      <<: *runtime-depends
+    restart: unless-stopped
+
+  worker-2:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/worker"]
+    environment:
+      <<: *app-env
+    depends_on:
+      <<: *runtime-depends
+    restart: unless-stopped
+
+  api-lb:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      args:
+        GO_PROXY: ${GO_PROXY:-https://goproxy.cn,direct}
+    entrypoint: ["/usr/local/bin/edgeproxy"]
+    environment:
+      EDGEPROXY_LISTEN_ADDR: :8080
+      EDGEPROXY_UPSTREAMS: http://api-1:8080,http://api-2:8080
+      EDGEPROXY_HEALTH_PATH: /readyz
+      EDGEPROXY_HEALTH_INTERVAL: 1s
+      EDGEPROXY_HEALTH_TIMEOUT: 1500ms
+      EDGEPROXY_PRESERVE_HOST: "true"
+    ports:
+      - "127.0.0.1:${HA_API_PORT:-18082}:8080"
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/__edgeproxy/readyz >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 2s
+      retries: 15
+    restart: unless-stopped
+
+volumes:
+  pg-primary-data:
+  pg-standby-data:
+  pg-wal-archive:
+  valkey-primary-data:
+  valkey-replica-data:
+  minio-1-data:
+  minio-2-data:
+  minio-3-data:
+  minio-4-data:

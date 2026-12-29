@@ -2,9 +2,12 @@ package tenantdb
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"sync/atomic"
 
@@ -261,13 +264,36 @@ func BeginRequestTx(ctx context.Context, db *gorm.DB, tenantID string) (context.
 	if err := Require(tenantID); err != nil {
 		return ctx, nil, err
 	}
-	tx := db.WithContext(ctx).Begin()
-	if tx.Error != nil {
-		return ctx, nil, fmt.Errorf("begin tenant request transaction: %w", tx.Error)
+	var tx *gorm.DB
+	var lastErr error
+	maxStaleConnRetries := 6
+	if sqlDB, err := db.DB(); err == nil {
+		if candidate := sqlDB.Stats().Idle + 2; candidate > maxStaleConnRetries {
+			maxStaleConnRetries = min(candidate, 32)
+		}
 	}
-	if err := setTenantContext(tx, tenantID); err != nil {
-		_ = tx.Rollback().Error
-		return ctx, nil, err
+	for attempt := 0; attempt < maxStaleConnRetries; attempt++ {
+		tx = db.WithContext(ctx).Begin()
+		if tx.Error != nil {
+			lastErr = fmt.Errorf("begin tenant request transaction: %w", tx.Error)
+			if isStalePoolConnError(tx.Error) && ctx.Err() == nil {
+				continue
+			}
+			return ctx, nil, lastErr
+		}
+		if err := setTenantContext(tx, tenantID); err != nil {
+			_ = tx.Rollback().Error
+			lastErr = err
+			if isStalePoolConnError(err) && ctx.Err() == nil {
+				continue
+			}
+			return ctx, nil, err
+		}
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		return ctx, nil, lastErr
 	}
 	ctx = WithTxTenant(WithTx(ctx, tx), tenantID)
 	state := txStateFrom(ctx)
@@ -335,4 +361,32 @@ func execTenantContext(ctx context.Context, pool gorm.ConnPool, tenantID string)
 		return fmt.Errorf("set tenant rls context: %w", err)
 	}
 	return nil
+}
+
+// isStalePoolConnError identifies dead/terminated or read-only standby sockets
+// popped from the pool during primary failover so BeginRequestTx can sweep them
+// cleanly before any query or mutation executes.
+func isStalePoolConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, driver.ErrBadConn) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"terminating connection due to administrator command",
+		"read-only sql transaction",
+		"in a read-only transaction",
+		"connection reset by peer",
+		"broken pipe",
+		"unexpected eof",
+		"conn closed",
+		"closed network connection",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }

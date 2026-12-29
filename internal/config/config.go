@@ -48,6 +48,9 @@ type Config struct {
 	DatabaseConnMaxLifetimeSeconds int
 	RedisAddr                      string
 	RedisPassword                  string
+	RedisSentinelAddrs             []string
+	RedisSentinelMaster            string
+	RedisSentinelPassword          string
 	DocreaderAddr                  string
 	// TablehouseURL enables the columnar table copy and query backend. Empty
 	// keeps block-only parsing and makes table queries return not_ready.
@@ -276,6 +279,9 @@ func LoadFrom(lookup Lookup) Config {
 		DatabaseConnMaxLifetimeSeconds: int(reader.positive("DATABASE_CONN_MAX_LIFETIME_SECONDS", 1800)),
 		RedisAddr:                      value(lookup, "REDIS_ADDR", "redis:6379"),
 		RedisPassword:                  value(lookup, "REDIS_PASSWORD", ""),
+		RedisSentinelAddrs:             splitValue(lookup, "REDIS_SENTINEL_ADDRS", nil),
+		RedisSentinelMaster:            strings.TrimSpace(value(lookup, "REDIS_SENTINEL_MASTER", "")),
+		RedisSentinelPassword:          value(lookup, "REDIS_SENTINEL_PASSWORD", ""),
 		DocreaderAddr:                  value(lookup, "DOCREADER_GRPC_ADDR", "docreader:50051"),
 		TablehouseURL:                  strings.TrimSpace(value(lookup, "TABLEHOUSE_URL", "")),
 		TablehousePrefix:               value(lookup, "TABLEHOUSE_S3_PREFIX", "tablehouse"),
@@ -423,7 +429,6 @@ func (c Config) Validate(component string) error {
 		required = map[string]string{
 			"API_ADDR":            c.APIAddr,
 			"DATABASE_URL":        c.DatabaseURL,
-			"REDIS_ADDR":          c.RedisAddr,
 			"DOCREADER_GRPC_ADDR": c.DocreaderAddr,
 			"S3_ENDPOINT":         c.S3Endpoint,
 			"S3_BUCKET":           c.S3Bucket,
@@ -433,7 +438,6 @@ func (c Config) Validate(component string) error {
 	case "worker":
 		required = map[string]string{
 			"DATABASE_URL":        c.DatabaseURL,
-			"REDIS_ADDR":          c.RedisAddr,
 			"DOCREADER_GRPC_ADDR": c.DocreaderAddr,
 			"S3_ENDPOINT":         c.S3Endpoint,
 			"S3_BUCKET":           c.S3Bucket,
@@ -450,6 +454,9 @@ func (c Config) Validate(component string) error {
 		if strings.TrimSpace(current) == "" {
 			return fmt.Errorf("missing required configuration %s for %s", key, component)
 		}
+	}
+	if err := c.validateRedis(component); err != nil {
+		return err
 	}
 	if c.ConfigError != nil {
 		return c.ConfigError
@@ -586,8 +593,8 @@ func (c Config) Validate(component string) error {
 		if err := c.Limits.Validate(); err != nil {
 			return err
 		}
-		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && c.Limits.RateLimitPerMinute > 0 && strings.TrimSpace(c.RedisAddr) == "" {
-			return fmt.Errorf("REDIS_ADDR is required when RATE_LIMIT_BACKEND=redis")
+		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && !c.RedisTargetConfigured() {
+			return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required when RATE_LIMIT_BACKEND=redis")
 		}
 		if err := c.Connector.Validate(c.AppEnv); err != nil {
 			return err
@@ -609,8 +616,8 @@ func (c Config) Validate(component string) error {
 		if err := c.Limits.Validate(); err != nil {
 			return err
 		}
-		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && c.Limits.RateLimitPerMinute > 0 && strings.TrimSpace(c.RedisAddr) == "" {
-			return fmt.Errorf("REDIS_ADDR is required when RATE_LIMIT_BACKEND=redis")
+		if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && !c.RedisTargetConfigured() {
+			return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required when RATE_LIMIT_BACKEND=redis")
 		}
 		if err := c.Connector.Validate(c.AppEnv); err != nil {
 			return err
@@ -620,6 +627,59 @@ func (c Config) Validate(component string) error {
 		if err := c.Embedding.Validate(c.AppEnv); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (c Config) sentinelAddrs() []string {
+	if len(c.RedisSentinelAddrs) == 0 {
+		return nil
+	}
+	addrs := make([]string, 0, len(c.RedisSentinelAddrs))
+	for _, raw := range c.RedisSentinelAddrs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			addrs = append(addrs, trimmed)
+		}
+	}
+	return addrs
+}
+
+// HasRedisSentinel reports whether Redis Sentinel endpoints and master name are both configured.
+func (c Config) HasRedisSentinel() bool {
+	return len(c.sentinelAddrs()) > 0 && strings.TrimSpace(c.RedisSentinelMaster) != ""
+}
+
+// RedisTargetConfigured reports whether either direct REDIS_ADDR or Redis Sentinel is configured.
+func (c Config) RedisTargetConfigured() bool {
+	return c.HasRedisSentinel() || strings.TrimSpace(c.RedisAddr) != ""
+}
+
+// RedisProbeAddrs returns the ordered Redis or Sentinel host:port endpoints for readiness checks.
+func (c Config) RedisProbeAddrs() []string {
+	if c.HasRedisSentinel() {
+		return c.sentinelAddrs()
+	}
+	if addr := strings.TrimSpace(c.RedisAddr); addr != "" {
+		return []string{addr}
+	}
+	return nil
+}
+
+func (c Config) validateRedis(component string) error {
+	addrs := c.sentinelAddrs()
+	hasAddrs := len(addrs) > 0
+	hasMaster := strings.TrimSpace(c.RedisSentinelMaster) != ""
+	if hasAddrs != hasMaster {
+		return fmt.Errorf("REDIS_SENTINEL_ADDRS and REDIS_SENTINEL_MASTER must both be set when Sentinel is enabled")
+	}
+	for _, addr := range addrs {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+			return fmt.Errorf("REDIS_SENTINEL_ADDRS entry %q must be host:port", addr)
+		}
+	}
+	if (component == "api" || component == "worker") && !c.RedisTargetConfigured() {
+		return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required")
 	}
 	return nil
 }

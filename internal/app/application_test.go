@@ -1,0 +1,72 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+type pingStubLimiter struct {
+	ratelimit.Limiter
+	pingErr error
+}
+
+func (p pingStubLimiter) Ping(context.Context) error {
+	return p.pingErr
+}
+
+func TestApplicationReadinessAndRedisReady(t *testing.T) {
+	if got := (*Application)(nil).RedisReady(context.Background()); got != "" {
+		t.Fatalf("nil Application RedisReady = %q, want empty", got)
+	}
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite db: %v", err)
+	}
+
+	application := &Application{
+		DB:      db,
+		Limiter: pingStubLimiter{Limiter: ratelimit.New(10)},
+	}
+	dbStatus, objStatus := application.Readiness(context.Background())
+	if dbStatus != "ok" || objStatus != "unreachable" {
+		t.Fatalf("Readiness(sqlite, nil objects) = (%q, %q), want (\"ok\", \"unreachable\")", dbStatus, objStatus)
+	}
+	if got := application.RedisReady(context.Background()); got != "ok" {
+		t.Fatalf("RedisReady(healthy) = %q, want ok", got)
+	}
+
+	application.Limiter = pingStubLimiter{Limiter: ratelimit.New(10), pingErr: errors.New("connection refused")}
+	if got := application.RedisReady(context.Background()); got != "unreachable" {
+		t.Fatalf("RedisReady(down) = %q, want unreachable", got)
+	}
+
+	_ = time.Second
+	cfg := config.Config{
+		RedisAddr:             "redis:6379",
+		RedisPassword:         "pass",
+		RedisSentinelAddrs:    []string{"s1:26379", "s2:26379"},
+		RedisSentinelMaster:   "rag-primary",
+		RedisSentinelPassword: "spass",
+	}
+	qOpts := QueueRedisOptions(cfg)
+	if qOpts.SentinelMaster != "rag-primary" || len(qOpts.SentinelAddrs) != 2 || qOpts.SentinelPassword != "spass" {
+		t.Fatalf("unexpected queueRedisOptions: %+v", qOpts)
+	}
+	aOpts := authzRedisOptions(cfg)
+	if aOpts.SentinelMaster != "rag-primary" || len(aOpts.SentinelAddrs) != 2 || aOpts.SentinelPassword != "spass" {
+		t.Fatalf("unexpected authzRedisOptions: %+v", aOpts)
+	}
+	rOpts := rateLimitRedisOptions(cfg)
+	if rOpts.SentinelMaster != "rag-primary" || len(rOpts.SentinelAddrs) != 2 || rOpts.SentinelPassword != "spass" {
+		t.Fatalf("unexpected rateLimitRedisOptions: %+v", rOpts)
+	}
+}

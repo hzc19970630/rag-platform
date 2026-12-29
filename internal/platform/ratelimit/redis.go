@@ -21,11 +21,25 @@ end
 return current
 `)
 
+// RedisOptions configures direct or Sentinel-managed Redis connections for rate limiting.
+type RedisOptions struct {
+	Addr             string
+	Password         string
+	SentinelAddrs    []string
+	SentinelMaster   string
+	SentinelPassword string
+}
+
+type redisPinger interface {
+	Ping(context.Context) *redis.StatusCmd
+}
+
 // RedisLimiter shares per-key fixed-window counters across API replicas in
 // Redis/Valkey. When Redis is temporarily unreachable, it degrades to a bounded
 // local MemoryLimiter instead of dropping limits or rejecting traffic.
 type RedisLimiter struct {
 	client   redis.Scripter
+	pinger   redisPinger
 	closer   io.Closer
 	limit    int
 	window   time.Duration
@@ -41,8 +55,13 @@ func NewRedis(client redis.Scripter, limit int, logger *slog.Logger) *RedisLimit
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var pinger redisPinger
+	if candidate, ok := client.(redisPinger); ok {
+		pinger = candidate
+	}
 	return &RedisLimiter{
 		client:   client,
+		pinger:   pinger,
 		limit:    limit,
 		window:   time.Minute,
 		timeout:  defaultRedisOpTimeout,
@@ -55,13 +74,22 @@ func NewRedis(client redis.Scripter, limit int, logger *slog.Logger) *RedisLimit
 
 // NewRedisFromAddr connects to Redis/Valkey and verifies connectivity with PING.
 func NewRedisFromAddr(ctx context.Context, addr, password string, limit int, logger *slog.Logger) (*RedisLimiter, error) {
-	if strings.TrimSpace(addr) == "" {
-		return nil, fmt.Errorf("redis address is required for distributed rate limiter")
-	}
+	return NewRedisFromOptions(ctx, RedisOptions{
+		Addr:     addr,
+		Password: password,
+	}, limit, logger)
+}
+
+// NewRedisFromOptions connects a distributed limiter using Redis Sentinel when
+// configured, falling back to direct Addr otherwise.
+func NewRedisFromOptions(ctx context.Context, opts RedisOptions, limit int, logger *slog.Logger) (*RedisLimiter, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	client := redis.NewClient(&redis.Options{Addr: addr, Password: password})
+	client, err := openUniversalClient(opts)
+	if err != nil {
+		return nil, err
+	}
 	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := client.Ping(pingCtx).Err(); err != nil {
@@ -71,6 +99,57 @@ func NewRedisFromAddr(ctx context.Context, addr, password string, limit int, log
 	limiter := NewRedis(client, limit, logger)
 	limiter.closer = client
 	return limiter, nil
+}
+
+func openUniversalClient(opts RedisOptions) (redis.UniversalClient, error) {
+	sentinels := make([]string, 0, len(opts.SentinelAddrs))
+	for _, raw := range opts.SentinelAddrs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			sentinels = append(sentinels, trimmed)
+		}
+	}
+	master := strings.TrimSpace(opts.SentinelMaster)
+	if len(sentinels) > 0 && master != "" {
+		return redis.NewFailoverClient(&redis.FailoverOptions{
+			MasterName:            master,
+			SentinelAddrs:         sentinels,
+			SentinelPassword:      opts.SentinelPassword,
+			Password:              opts.Password,
+			DialTimeout:           500 * time.Millisecond,
+			ReadTimeout:           500 * time.Millisecond,
+			WriteTimeout:          500 * time.Millisecond,
+			PoolTimeout:           500 * time.Millisecond,
+			MaxRetries:            1,
+			ContextTimeoutEnabled: true,
+		}), nil
+	}
+	addr := strings.TrimSpace(opts.Addr)
+	if addr == "" {
+		return nil, fmt.Errorf("redis address or sentinel configuration is required for distributed rate limiter")
+	}
+	return redis.NewClient(&redis.Options{
+		Addr:                  addr,
+		Password:              opts.Password,
+		DialTimeout:           500 * time.Millisecond,
+		ReadTimeout:           500 * time.Millisecond,
+		WriteTimeout:          500 * time.Millisecond,
+		PoolTimeout:           500 * time.Millisecond,
+		MaxRetries:            1,
+		ContextTimeoutEnabled: true,
+	}), nil
+}
+
+// Ping verifies live connectivity to the active Redis primary.
+func (r *RedisLimiter) Ping(ctx context.Context) error {
+	if r == nil || r.pinger == nil {
+		return fmt.Errorf("redis rate limiter client is not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	return r.pinger.Ping(pingCtx).Err()
 }
 
 // Allow increments the shared fixed-window bucket in Redis for key using the

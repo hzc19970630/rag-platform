@@ -1,0 +1,385 @@
+// Command edgeproxy runs a lightweight active-probing HTTP reverse proxy for
+// stateless API replicas (SSE-capable) and distributed MinIO/S3 nodes.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type config struct {
+	listenAddr     string
+	upstreams      []string
+	healthPath     string
+	healthInterval time.Duration
+	healthTimeout  time.Duration
+	preserveHost   bool
+}
+
+type upstream struct {
+	target  *url.URL
+	rawURL  string
+	proxy   *httputil.ReverseProxy
+	healthy atomic.Bool
+}
+
+type balancer struct {
+	upstreams     []*upstream
+	healthPath    string
+	healthTimeout time.Duration
+	probeClient   *http.Client
+	logger        *slog.Logger
+	cursor        atomic.Uint64
+}
+
+type dialErrorKey struct{}
+
+type bodyReadKey struct{}
+
+type transportErr struct {
+	err   error
+	retry bool
+}
+
+type readTrackingBody struct {
+	rc       io.ReadCloser
+	consumed atomic.Bool
+}
+
+func (b *readTrackingBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.consumed.Store(true)
+	}
+	return n, err
+}
+
+func (b *readTrackingBody) Close() error {
+	return b.rc.Close()
+}
+
+func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Duration, preserveHost bool, logger *slog.Logger) (*balancer, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if strings.TrimSpace(healthPath) == "" {
+		healthPath = "/readyz"
+	}
+	if !strings.HasPrefix(healthPath, "/") {
+		healthPath = "/" + healthPath
+	}
+	if healthTimeout <= 0 {
+		healthTimeout = 1500 * time.Millisecond
+	}
+
+	dialer := &net.Dialer{
+		Timeout:   2 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	b := &balancer{
+		healthPath:    healthPath,
+		healthTimeout: healthTimeout,
+		probeClient: &http.Client{
+			Timeout: healthTimeout,
+			Transport: &http.Transport{
+				DialContext:       dialer.DialContext,
+				DisableKeepAlives: true,
+			},
+		},
+		logger: logger,
+	}
+
+	for _, raw := range rawUpstreams {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		parsed, err := url.Parse(trimmed)
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+			return nil, fmt.Errorf("invalid upstream url %q", trimmed)
+		}
+		u := &upstream{
+			target: parsed,
+			rawURL: trimmed,
+		}
+		transport := &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				conn, err := dialer.DialContext(ctx, network, addr)
+				if err != nil {
+					if marker, ok := ctx.Value(dialErrorKey{}).(*transportErr); ok && marker != nil {
+						marker.err = err
+					}
+					return nil, err
+				}
+				return conn, nil
+			},
+			MaxIdleConnsPerHost: 64,
+			IdleConnTimeout:     30 * time.Second,
+		}
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.SetURL(parsed)
+				pr.SetXForwarded()
+				if preserveHost {
+					pr.Out.Host = pr.In.Host
+				}
+			},
+			Transport:     transport,
+			FlushInterval: -1,
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				u.setHealthy(b.logger, u.rawURL, false, err.Error())
+				if marker, ok := r.Context().Value(dialErrorKey{}).(*transportErr); ok && marker != nil && marker.err != nil {
+					if tracker, hasTracker := r.Context().Value(bodyReadKey{}).(*readTrackingBody); !hasTracker || tracker == nil || !tracker.consumed.Load() {
+						// Pre-write TCP dial failed before headers or body left the proxy;
+						// defer writing a response so handler() can fail over cleanly.
+						marker.retry = true
+						return
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":    "upstream_unavailable",
+					"upstream": u.rawURL,
+				})
+			},
+		}
+		u.proxy = rp
+		u.healthy.Store(true)
+		b.upstreams = append(b.upstreams, u)
+	}
+	if len(b.upstreams) == 0 {
+		return nil, errors.New("at least one EDGEPROXY_UPSTREAMS entry is required")
+	}
+	return b, nil
+}
+
+func (u *upstream) setHealthy(logger *slog.Logger, rawURL string, next bool, reason string) {
+	prev := u.healthy.Swap(next)
+	if prev == next || logger == nil {
+		return
+	}
+	if next {
+		logger.Info("edgeproxy_upstream_healthy", "upstream", rawURL)
+	} else {
+		logger.Warn("edgeproxy_upstream_unhealthy", "upstream", rawURL, "reason", reason)
+	}
+}
+
+func (b *balancer) probeAll(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, u := range b.upstreams {
+		wg.Add(1)
+		go func(up *upstream) {
+			defer wg.Done()
+			probeURL := strings.TrimRight(up.rawURL, "/") + b.healthPath
+			reqCtx, cancel := context.WithTimeout(ctx, b.healthTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
+			if err != nil {
+				up.setHealthy(b.logger, up.rawURL, false, err.Error())
+				return
+			}
+			resp, err := b.probeClient.Do(req)
+			if err != nil {
+				up.setHealthy(b.logger, up.rawURL, false, err.Error())
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusBadRequest {
+				up.setHealthy(b.logger, up.rawURL, true, "")
+				return
+			}
+			up.setHealthy(b.logger, up.rawURL, false, fmt.Sprintf("status=%d", resp.StatusCode))
+		}(u)
+	}
+	wg.Wait()
+}
+
+func (b *balancer) healthyCount() int {
+	count := 0
+	for _, u := range b.upstreams {
+		if u.healthy.Load() {
+			count++
+		}
+	}
+	return count
+}
+
+func (b *balancer) pickHealthy(tried map[*upstream]bool) *upstream {
+	total := len(b.upstreams)
+	if total == 0 {
+		return nil
+	}
+	start := int(b.cursor.Add(1)-1) % total
+	for offset := 0; offset < total; offset++ {
+		idx := (start + offset) % total
+		candidate := b.upstreams[idx]
+		if tried[candidate] || !candidate.healthy.Load() {
+			continue
+		}
+		return candidate
+	}
+	return nil
+}
+
+func (b *balancer) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/__edgeproxy/healthz":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		case "/__edgeproxy/readyz":
+			healthy := b.healthyCount()
+			w.Header().Set("Content-Type", "application/json")
+			if healthy == 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			} else {
+				w.WriteHeader(http.StatusOK)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":            map[bool]string{true: "ok", false: "not_ready"}[healthy > 0],
+				"healthy_upstreams": healthy,
+				"total_upstreams":   len(b.upstreams),
+			})
+			return
+		}
+
+		var tracker *readTrackingBody
+		if r.Body != nil && r.Body != http.NoBody {
+			tracker = &readTrackingBody{rc: r.Body}
+		}
+		tried := make(map[*upstream]bool, len(b.upstreams))
+		for attempt := 0; attempt < len(b.upstreams); attempt++ {
+			target := b.pickHealthy(tried)
+			if target == nil {
+				break
+			}
+			tried[target] = true
+
+			marker := &transportErr{}
+			reqCtx := context.WithValue(r.Context(), dialErrorKey{}, marker)
+			if tracker != nil {
+				reqCtx = context.WithValue(reqCtx, bodyReadKey{}, tracker)
+			}
+			attemptReq := r.Clone(reqCtx)
+			if tracker != nil {
+				attemptReq.Body = io.NopCloser(tracker)
+			}
+			target.proxy.ServeHTTP(w, attemptReq)
+			if marker.retry {
+				continue
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"no_healthy_upstreams"}`))
+	})
+}
+
+func loadConfig() config {
+	return config{
+		listenAddr:     envOr("EDGEPROXY_LISTEN_ADDR", ":8080"),
+		upstreams:      strings.Split(os.Getenv("EDGEPROXY_UPSTREAMS"), ","),
+		healthPath:     envOr("EDGEPROXY_HEALTH_PATH", "/readyz"),
+		healthInterval: parseDurationEnv("EDGEPROXY_HEALTH_INTERVAL", time.Second),
+		healthTimeout:  parseDurationEnv("EDGEPROXY_HEALTH_TIMEOUT", 1500*time.Millisecond),
+		preserveHost:   parseBoolEnv("EDGEPROXY_PRESERVE_HOST", true),
+	}
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func parseDurationEnv(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	return fallback
+}
+
+func parseBoolEnv(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfg := loadConfig()
+	bal, err := newBalancer(cfg.upstreams, cfg.healthPath, cfg.healthTimeout, cfg.preserveHost, logger)
+	if err != nil {
+		logger.Error("edgeproxy_config_invalid", "error", err)
+		os.Exit(1)
+	}
+
+	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	bal.probeAll(rootCtx)
+	go func() {
+		ticker := time.NewTicker(cfg.healthInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-rootCtx.Done():
+				return
+			case <-ticker.C:
+				bal.probeAll(rootCtx)
+			}
+		}
+	}()
+
+	srv := &http.Server{
+		Addr:              cfg.listenAddr,
+		Handler:           bal.handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		logger.Info("edgeproxy_listening", "addr", cfg.listenAddr, "upstreams", len(bal.upstreams), "health_path", cfg.healthPath)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("edgeproxy_listen_failed", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-rootCtx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}

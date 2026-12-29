@@ -15,9 +15,14 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 )
 
-// ReadinessCheck reports the live state of the backing stores. Redis and
-// DocReader stay TCP probes because they own no state the API can query.
+// ReadinessCheck reports the live state of the database and the object store.
 type ReadinessCheck func(ctx context.Context) (database, objects string)
+
+// ReadinessChecks bundles live backend probes used by /readyz.
+type ReadinessChecks struct {
+	DatabaseObjects ReadinessCheck
+	Redis           func(ctx context.Context) string
+}
 
 func NewRouter(cfg config.Config) *gin.Engine {
 	return NewRouterWithLogger(cfg, slog.Default())
@@ -36,6 +41,11 @@ func NewRouterWithMetrics(cfg config.Config, logger *slog.Logger, registry *obse
 // NewRouterWithReadiness wires /readyz to real database and bucket checks. A
 // nil check keeps the TCP-only behavior used by tests and lightweight builds.
 func NewRouterWithReadiness(cfg config.Config, logger *slog.Logger, registry *observability.Registry, check ReadinessCheck) *gin.Engine {
+	return NewRouterWithChecks(cfg, logger, registry, ReadinessChecks{DatabaseObjects: check})
+}
+
+// NewRouterWithChecks wires /readyz to live database, object-store, and Redis/Sentinel probes.
+func NewRouterWithChecks(cfg config.Config, logger *slog.Logger, registry *observability.Registry, liveChecks ReadinessChecks) *gin.Engine {
 	if cfg.AppEnv == "production" {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -57,12 +67,23 @@ func NewRouterWithReadiness(cfg config.Config, logger *slog.Logger, registry *ob
 	})
 	r.GET("/readyz", func(c *gin.Context) {
 		checks := map[string]string{
-			"redis":     probeTCP(cfg.RedisAddr),
 			"docreader": probeTCP(cfg.DocreaderAddr),
 		}
-		if check != nil {
+		if liveChecks.Redis != nil {
 			ctx, cancel := context.WithTimeout(c.Request.Context(), 800*time.Millisecond)
-			database, objects := check(ctx)
+			status := strings.TrimSpace(liveChecks.Redis(ctx))
+			cancel()
+			if status != "" {
+				checks["redis"] = readinessStatus(status)
+			} else {
+				checks["redis"] = probeTCPAddrs(cfg.RedisProbeAddrs())
+			}
+		} else {
+			checks["redis"] = probeTCPAddrs(cfg.RedisProbeAddrs())
+		}
+		if liveChecks.DatabaseObjects != nil {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 800*time.Millisecond)
+			database, objects := liveChecks.DatabaseObjects(ctx)
 			cancel()
 			checks["postgres"] = readinessStatus(database)
 			checks["minio"] = readinessStatus(objects)
@@ -270,6 +291,23 @@ func readinessStatus(status string) string {
 	return status
 }
 
+func probeTCPAddrs(addrs []string) string {
+	if len(addrs) == 0 {
+		return "not_configured"
+	}
+	lastStatus := "unreachable"
+	for _, addr := range addrs {
+		status := probeTCP(addr)
+		if status == "ok" {
+			return "ok"
+		}
+		if status != "not_configured" {
+			lastStatus = status
+		}
+	}
+	return lastStatus
+}
+
 func probeTCP(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return "not_configured"
@@ -278,6 +316,9 @@ func probeTCP(raw string) string {
 	address := raw
 	if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
 		address = parsed.Host
+	}
+	if strings.Contains(address, ",") {
+		return probeTCPAddrs(strings.Split(address, ","))
 	}
 	if !strings.Contains(address, ":") {
 		return "invalid_address"

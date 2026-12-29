@@ -110,13 +110,33 @@ const (
 // /readyz. TCP reachability alone is not enough: a stopped PostgreSQL still
 // accepts connections until it fails the handshake, and a missing bucket makes
 // every upload fail while MinIO itself is healthy.
-func (a *Application) Readiness(ctx context.Context) (string, string) {
-	database := "unreachable"
-	if a.DB != nil {
-		if sqlDB, err := a.DB.DB(); err == nil {
-			if err := sqlDB.PingContext(ctx); err == nil {
-				database = "ok"
+func checkDatabaseReady(ctx context.Context, db *gorm.DB) string {
+	if db == nil {
+		return "unreachable"
+	}
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" {
+		var inRecovery bool
+		if err := db.WithContext(ctx).Raw("SELECT pg_is_in_recovery()").Scan(&inRecovery).Error; err == nil {
+			if inRecovery {
+				return "read_only"
 			}
+			return "ok"
+		}
+		return "unreachable"
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		if err := sqlDB.PingContext(ctx); err == nil {
+			return "ok"
+		}
+	}
+	return "unreachable"
+}
+
+func (a *Application) Readiness(ctx context.Context) (string, string) {
+	database := checkDatabaseReady(ctx, a.DB)
+	if database == "ok" && a.MaintenanceDB != nil && a.MaintenanceDB != a.DB {
+		if maintStatus := checkDatabaseReady(ctx, a.MaintenanceDB); maintStatus != "ok" {
+			database = maintStatus
 		}
 	}
 	objects := "unreachable"
@@ -126,6 +146,35 @@ func (a *Application) Readiness(ctx context.Context) (string, string) {
 		}
 	}
 	return database, objects
+}
+
+// RedisReady verifies live connectivity to the active Redis/Valkey primary via
+// the rate-limiter or authorization invalidation client.
+func (a *Application) RedisReady(ctx context.Context) string {
+	if a == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	status := ""
+	if pinger, ok := a.Limiter.(interface{ Ping(context.Context) error }); ok && a.Limiter != nil {
+		if err := pinger.Ping(pingCtx); err != nil {
+			return "unreachable"
+		}
+		status = "ok"
+	}
+	if a.Authorization != nil {
+		if authStatus := a.Authorization.RedisReady(pingCtx); authStatus != "" {
+			if authStatus != "ok" {
+				return authStatus
+			}
+			status = "ok"
+		}
+	}
+	return status
 }
 
 // Open builds the process-wide object graph. The metrics recorder is supplied
@@ -190,7 +239,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		closeAll()
 		return nil, fmt.Errorf("initialize authorization: %w", err)
 	}
-	if err := authorization.StartInvalidation(context.Background(), cfg.RedisAddr, cfg.RedisPassword); err != nil {
+	if err := authorization.StartInvalidationWithOptions(context.Background(), authzRedisOptions(cfg)); err != nil {
 		closeAll()
 		return nil, err
 	}
@@ -245,7 +294,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		closeAll()
 		return nil, err
 	}
-	publisher := queue.NewPublisher(cfg.RedisAddr, cfg.RedisPassword)
+	publisher := queue.NewPublisherWithOptions(QueueRedisOptions(cfg))
 	reader, err := docreader.New(cfg.DocreaderAddr)
 	if err != nil {
 		_ = publisher.Close()
@@ -475,8 +524,8 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		ToolTimeout:        time.Duration(cfg.Chat.ToolTimeoutSec) * time.Second,
 	})
 	var limiter ratelimit.Limiter = ratelimit.New(cfg.Limits.RateLimitPerMinute)
-	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.Limits.RateLimitPerMinute > 0 {
-		redisLimiter, err := ratelimit.NewRedisFromAddr(context.Background(), cfg.RedisAddr, cfg.RedisPassword, cfg.Limits.RateLimitPerMinute, slog.Default())
+	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.RedisTargetConfigured() {
+		redisLimiter, err := ratelimit.NewRedisFromOptions(context.Background(), rateLimitRedisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
 		if err != nil {
 			if reader != nil {
 				_ = reader.Close()
@@ -528,4 +577,35 @@ func (a *Application) Close() error {
 		return err
 	}
 	return sqlDB.Close()
+}
+
+func rateLimitRedisOptions(cfg config.Config) ratelimit.RedisOptions {
+	return ratelimit.RedisOptions{
+		Addr:             cfg.RedisAddr,
+		Password:         cfg.RedisPassword,
+		SentinelAddrs:    cfg.RedisSentinelAddrs,
+		SentinelMaster:   cfg.RedisSentinelMaster,
+		SentinelPassword: cfg.RedisSentinelPassword,
+	}
+}
+
+func authzRedisOptions(cfg config.Config) authz.RedisInvalidationOptions {
+	return authz.RedisInvalidationOptions{
+		Addr:             cfg.RedisAddr,
+		Password:         cfg.RedisPassword,
+		SentinelAddrs:    cfg.RedisSentinelAddrs,
+		SentinelMaster:   cfg.RedisSentinelMaster,
+		SentinelPassword: cfg.RedisSentinelPassword,
+	}
+}
+
+// QueueRedisOptions maps Config into queue.RedisOptions for Sentinel or direct Redis.
+func QueueRedisOptions(cfg config.Config) queue.RedisOptions {
+	return queue.RedisOptions{
+		Addr:             cfg.RedisAddr,
+		Password:         cfg.RedisPassword,
+		SentinelAddrs:    cfg.RedisSentinelAddrs,
+		SentinelMaster:   cfg.RedisSentinelMaster,
+		SentinelPassword: cfg.RedisSentinelPassword,
+	}
 }

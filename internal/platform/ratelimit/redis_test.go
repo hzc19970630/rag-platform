@@ -273,3 +273,103 @@ func TestRedisLimiterAllowWithLimitEnforcesPerKeyLimit(t *testing.T) {
 		t.Fatalf("fallback second request = (%v, %s), want (false, >0)", ok, retry)
 	}
 }
+
+func TestRedisLimiterNewRedisFromOptionsAndPing(t *testing.T) {
+	if _, err := NewRedisFromOptions(context.Background(), RedisOptions{}, 5, nil); err == nil {
+		t.Fatal("empty RedisOptions must fail")
+	}
+	if err := (*RedisLimiter)(nil).Ping(context.Background()); err == nil {
+		t.Fatal("nil RedisLimiter Ping must return error")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := NewRedisFromOptions(ctx, RedisOptions{
+		SentinelAddrs:  []string{"127.0.0.1:1"},
+		SentinelMaster: "rag-primary",
+	}, 5, nil); err == nil {
+		t.Fatal("unreachable sentinel must fail connection")
+	}
+
+	srv := startFakeRESPServer(t)
+	limiter, err := NewRedisFromOptions(context.Background(), RedisOptions{Addr: srv.addr()}, 2, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewRedisFromOptions direct addr failed: %v", err)
+	}
+	defer limiter.Close()
+	if err := limiter.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping on healthy fake RESP server failed: %v", err)
+	}
+}
+
+func TestRedisLimiterBlackholeTimeoutHonorsContextDeadline(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen blackhole: %v", err)
+	}
+	defer ln.Close()
+
+	var stallScripts sync.Mutex
+	stall := false
+	setStall := func(v bool) {
+		stallScripts.Lock()
+		stall = v
+		stallScripts.Unlock()
+	}
+	isStalled := func() bool {
+		stallScripts.Lock()
+		defer stallScripts.Unlock()
+		return stall
+	}
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					args, err := readRESPArray(r)
+					if err != nil || len(args) == 0 {
+						return
+					}
+					switch strings.ToUpper(args[0]) {
+					case "HELLO":
+						_, _ = c.Write([]byte("-ERR unknown command 'HELLO'\r\n"))
+					case "PING":
+						_, _ = c.Write([]byte("+PONG\r\n"))
+					case "EVALSHA", "EVAL":
+						if isStalled() {
+							time.Sleep(5 * time.Second)
+							return
+						}
+						_, _ = c.Write([]byte(":1\r\n"))
+					default:
+						_, _ = c.Write([]byte("+OK\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	limiter, err := NewRedisFromOptions(context.Background(), RedisOptions{Addr: ln.Addr().String()}, 1, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("NewRedisFromOptions failed: %v", err)
+	}
+	defer limiter.Close()
+
+	setStall(true)
+	start := time.Now()
+	if !limiter.Allow("tenant-blackhole") {
+		t.Fatal("first fallback request during blackhole must succeed")
+	}
+	if limiter.Allow("tenant-blackhole") {
+		t.Fatal("second fallback request exceeding limit=1 must be rejected")
+	}
+	if elapsed := time.Since(start); elapsed > 1200*time.Millisecond {
+		t.Fatalf("blackholed Redis calls took %s, expected fast context-bounded fallback < 1.2s", elapsed)
+	}
+}

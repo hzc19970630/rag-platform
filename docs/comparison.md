@@ -18,11 +18,11 @@ here. Star counts are a distribution signal, not a quality signal.
 | **Auto-Ontology** | Semantic/ontology layer over structured data: NL-to-SQL, answerability checks, SQL validation/repair, MCP/API | Teams querying relational or lakehouse data where metric definitions and SQL provenance matter |
 | **Semantica** | Graph-native context and knowledge-graph infrastructure: OWL/SHACL/SKOS, deterministic reasoning, W3C PROV-O, decision intelligence | Regulated teams needing ontology governance, reasoning, and audit over multi-source knowledge graphs |
 
-## Project snapshot (RAG Platform synced 2026-12-28; competitor data as of 2026-11-13)
+## Project snapshot (RAG Platform synced 2026-12-29; competitor data as of 2026-11-13)
 
 | Project | Stars | Latest version (source) | License | Last push | Deployment |
 | --- | ---: | --- | --- | --- | --- |
-| RAG Platform | 1 | v0.5.0 (2026-12-28) | MIT (application); Valkey BSD-3-Clause; ParadeDB/MinIO reviewed separately | 2026-12-28 | Docker Compose |
+| RAG Platform | 1 | v0.6.0 (2026-12-29) | MIT (application); Valkey BSD-3-Clause; ParadeDB/MinIO reviewed separately | 2026-12-29 | Docker Compose (with HA topology) |
 | WeKnora | 37,364 | v0.9.0 (2026-10-29) | MIT per README; GitHub API reports `NOASSERTION` | 2026-11-09 | Compose, Helm, Lite single binary, desktop |
 | RAGFlow | 94,112 | 1.0.0 (2026-11-06) | Apache-2.0 | 2026-11-13 | Compose; source build |
 | Dify | 161,081 | Not stated in README | Dify Open Source License (Apache-2.0 with additional conditions) | 2026-11-13 | Compose, cloud |
@@ -54,7 +54,7 @@ corpus or acceptance criteria.
 | Agent / workflow | Built-in read-only Q&A tools (`list_tables`/`table_query`/search) + `stdio` MCP (11 tools, 3 Resources, 2 Prompts, per-key rate limits, `npx`/`uvx` wrappers); no general workflow builder | ReAct agent, skills, sandboxes, browser, memory, automations | Agent templates, agentic RAG with thinking modes | Strong visual workflow and agent builder |
 | Observability | Prometheus metrics, OTLP tracing, 10 alert rules, Alertmanager routing, Grafana dashboards | Langfuse tracing for agent steps and pipelines | Basic monitoring | Observability integrations |
 | Browser E2E | Playwright coverage of the main chain, admin console, accessibility, embedding migration entry, retrieval quality feedback, and presets | Not documented | Not documented | Not documented |
-| Deployment | Compose (`tablehouse` + `docreader` stateless services, Valkey 8.1); no Helm, no offline bundle | Compose, Helm, Lite single binary, desktop | Compose; no Helm in reviewed README | Compose, cloud |
+| Deployment | Compose (`api-1/2` + `worker-1/2` + `edgeproxy`, `tablehouse`, `docreader`, PG streaming primary/standby, Valkey 8.1 Sentinel, 4-node MinIO `EC:2`); no Helm, no offline bundle | Compose, Helm, Lite single binary, desktop | Compose; no Helm in reviewed README | Compose, cloud |
 | License | MIT; Valkey (BSD-3-Clause); ParadeDB and MinIO (AGPL-3.0) are distribution decisions | MIT (READM); check bundled components | Apache-2.0 | Custom license with conditions |
 | Maturity | Early 0.1.x; public repository created 2026-11-03 | Active, Tencent-backed, large community | Active, very large community | Mature ecosystem |
 

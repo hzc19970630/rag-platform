@@ -1,10 +1,14 @@
 package authz
 
 import (
+	"bufio"
 	"context"
+	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 func TestKnownCapabilityClosedSet(t *testing.T) {
@@ -137,4 +141,103 @@ func TestPrincipalAllowsActionForAPIKeys(t *testing.T) {
 			}
 		})
 	}
+}
+
+func startMinimalPingServer(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ping server: %v", err)
+	}
+	stop := func() { _ = ln.Close() }
+	t.Cleanup(stop)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if strings.HasPrefix(line, "*") {
+						count := 0
+						for i := 1; i < len(line) && line[i] >= '0' && line[i] <= '9'; i++ {
+							count = count*10 + int(line[i]-'0')
+						}
+						cmd := ""
+						for i := 0; i < count; i++ {
+							hdr, err := r.ReadString('\n')
+							if err != nil {
+								return
+							}
+							if !strings.HasPrefix(hdr, "$") {
+								continue
+							}
+							val, err := r.ReadString('\n')
+							if err != nil {
+								return
+							}
+							if i == 0 {
+								cmd = strings.ToUpper(strings.TrimSpace(val))
+							}
+						}
+						switch cmd {
+						case "HELLO":
+							_, _ = c.Write([]byte("-ERR unknown command 'HELLO'\r\n"))
+						case "PING":
+							_, _ = c.Write([]byte("+PONG\r\n"))
+						case "SUBSCRIBE":
+							_, _ = c.Write([]byte("*3\r\n$9\r\nsubscribe\r\n$23\r\nauthz:policy:changed:v1\r\n:1\r\n"))
+						default:
+							_, _ = c.Write([]byte("+OK\r\n"))
+						}
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), stop
+}
+
+func TestStartInvalidationWithOptionsAndRedisReady(t *testing.T) {
+	service := &Service{}
+	if got := service.RedisReady(context.Background()); got != "" {
+		t.Fatalf("RedisReady without client = %q, want empty", got)
+	}
+	if err := service.StartInvalidationWithOptions(context.Background(), RedisInvalidationOptions{}); err != nil {
+		t.Fatalf("StartInvalidationWithOptions(empty) = %v, want nil", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := service.StartInvalidationWithOptions(ctx, RedisInvalidationOptions{
+		SentinelAddrs:  []string{"127.0.0.1:1"},
+		SentinelMaster: "rag-primary",
+	}); err == nil || !strings.Contains(err.Error(), "connect authorization invalidation redis") {
+		t.Fatalf("expected sentinel connect error, got %v", err)
+	}
+
+	addr, stop := startMinimalPingServer(t)
+	if err := service.StartInvalidationWithOptions(context.Background(), RedisInvalidationOptions{Addr: addr}); err != nil {
+		t.Fatalf("StartInvalidationWithOptions(live) = %v, want nil", err)
+	}
+	if got := service.RedisReady(context.Background()); got != "ok" {
+		t.Fatalf("RedisReady on live server = %q, want ok", got)
+	}
+	stop()
+	// Also test unreachable RedisReady with a fast-failing client.
+	service.mu.Lock()
+	_ = service.redis.Close()
+	service.redis = redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 50 * time.Millisecond, MaxRetries: 0})
+	service.mu.Unlock()
+	if got := service.RedisReady(context.Background()); got != "unreachable" {
+		t.Fatalf("RedisReady on unreachable client = %q, want unreachable", got)
+	}
+	_ = service.Close()
 }

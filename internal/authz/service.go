@@ -26,7 +26,7 @@ type Service struct {
 	// tenant policy can be reused without a rebuild.
 	revisionByTenant map[string]int64
 	refreshMu        sync.Mutex
-	redis            *redis.Client
+	redis            redis.UniversalClient
 	now              func() time.Time
 }
 

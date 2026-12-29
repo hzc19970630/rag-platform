@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+### Added
+
+- **B1 High Availability Topology & Failover Drills**:
+  - Added `REDIS_SENTINEL_ADDRS`, `REDIS_SENTINEL_MASTER`, and `REDIS_SENTINEL_PASSWORD` configuration and validation across [internal/config](internal/config), distributed rate limiting ([internal/platform/ratelimit](internal/platform/ratelimit)), cross-instance authorization invalidation/scope cache ([internal/authz](internal/authz)), Asynq queue publisher/worker ([internal/platform/queue](internal/platform/queue), [cmd/worker](cmd/worker)), and live `/readyz` checks ([internal/httpapi](internal/httpapi), [internal/app](internal/app)).
+  - Added write-readiness verification in `Application.Readiness` (`SELECT pg_is_in_recovery()` -> `read_only` -> `503`), multi-host Postgres DSN readiness/TCP probing, and context-bounded Redis/FailoverClient timeouts (`ContextTimeoutEnabled: true`, `500ms` dial/read/write/pool limits) for fast blackhole degradation to `MemoryLimiter`.
+  - Added stdlib active health-checking HTTP/SSE/S3 reverse proxy [cmd/edgeproxy](cmd/edgeproxy) compiled into [Dockerfile](Dockerfile) with pre-write TCP dial failover and Host preservation for S3 SigV4.
+  - Added isolated multi-node HA Compose topology [ha.compose.yml](deploy/docker-compose/ha.compose.yml) (PG streaming primary/standby + WAL archive + [promote-standby.sh](deploy/postgres/ha/promote-standby.sh) BM25 reindex, Valkey primary/replica + 3 Sentinels, 4-node MinIO `EC:2` + `s3-lb`, dual `api`/`worker` replicas + `api-lb`) and end-to-end failover drill [b1_ha_acceptance.sh](scripts/b1_ha_acceptance.sh) (`make b1-acceptance`).
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

@@ -41,3 +41,33 @@ func TestIsUncreatedQueue(t *testing.T) {
 		}
 	}
 }
+
+func TestAsynqConnOptSelectsDirectOrSentinel(t *testing.T) {
+	direct, ok := AsynqConnOpt(RedisOptions{
+		Addr:     "redis:6379",
+		Password: "secret",
+	}).(asynq.RedisClientOpt)
+	if !ok {
+		t.Fatalf("expected asynq.RedisClientOpt for direct mode")
+	}
+	if direct.Addr != "redis:6379" || direct.Password != "secret" {
+		t.Fatalf("unexpected direct opts: %+v", direct)
+	}
+
+	failover, ok := AsynqConnOpt(RedisOptions{
+		Addr:             "redis:6379",
+		Password:         "redis-pass",
+		SentinelAddrs:    []string{" valkey-sentinel-1:26379 ", "", "valkey-sentinel-2:26379"},
+		SentinelMaster:   "rag-primary",
+		SentinelPassword: "sentinel-pass",
+	}).(asynq.RedisFailoverClientOpt)
+	if !ok {
+		t.Fatalf("expected asynq.RedisFailoverClientOpt when Sentinel is configured")
+	}
+	if failover.MasterName != "rag-primary" || failover.Password != "redis-pass" || failover.SentinelPassword != "sentinel-pass" {
+		t.Fatalf("unexpected failover opts: %+v", failover)
+	}
+	if len(failover.SentinelAddrs) != 2 || failover.SentinelAddrs[0] != "valkey-sentinel-1:26379" || failover.SentinelAddrs[1] != "valkey-sentinel-2:26379" {
+		t.Fatalf("unexpected failover SentinelAddrs: %#v", failover.SentinelAddrs)
+	}
+}

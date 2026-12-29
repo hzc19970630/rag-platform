@@ -27,10 +27,10 @@ Open <http://localhost:5173>, create a knowledge base, upload `examples/demo/ret
 - **Zero-config without a fork**: preset packs are data; defaults are copied at creation, tenants can clone/edit their own packs, and built-in packs stay read-only.
 - **Integrable**: `stdio` MCP with 11 scoped tools, 3 authorization-checked Resources, 2 YAML-managed Prompts, per-key rate limiting, and `npx`/`uvx` launchers, plus TypeScript/Python SDKs.
 
-**New in v0.5.0**: `B22-B` MCP connection enhancements (scoped MCP Resources, YAML-managed `grounded_answer`/`evidence_review` Prompts, single-KB / `RAG_DEFAULT_KNOWLEDGE_BASE_ID` default resolution, explicit `search` `topK`/`contextTokenLimit`, per-key rate limiting `429 + Retry-After`, RLS-isolated `mcp_tool_invocations` telemetry + `/ops` MCP Connections view, and zero-dependency `npx`/`uvx` wrappers). See [CHANGELOG](CHANGELOG.md) for the full list.
+**New in v0.6.0**: `B1` High Availability topology and failover drills (PostgreSQL streaming primary/standby + WAL archive + [promote-standby.sh](deploy/postgres/ha/promote-standby.sh) BM25 `REINDEX`, Valkey primary/replica + 3 Sentinels with fast `MemoryLimiter` degradation, 4-node MinIO `EC:2`, stdlib SSE/S3 active health-checking reverse proxy [cmd/edgeproxy](cmd/edgeproxy), and automated `make b1-acceptance` drills). See [CHANGELOG](CHANGELOG.md) for the full list.
 
-> Current release: [v0.5.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.5.0) (includes folder-level ACLs `B6-c`, OCR workbench `B7a`, chunk revisions `B24`, and MCP enhancements `B22-B`).
-> Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): offline local OCR engines, HA/Kubernetes, and multiple external connectors are not supported yet.
+> Current release: [v0.6.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.6.0) (includes HA topology `B1`, MCP enhancements `B22-B`, folder-level ACLs `B6-c`, OCR workbench `B7a`, and chunk revisions `B24`).
+> Before production, read the [capability boundaries](#capability-boundaries) and [security policy](SECURITY.md): offline local OCR engines, Kubernetes/Helm, and multiple external connectors are not supported yet.
 
 [Quickstart](docs/quickstart.md) · [Docs](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [Comparison](docs/comparison.md)
 
@@ -107,7 +107,7 @@ The quickstart uses local deterministic models and the development identity, **f
 | MCP / SDK | Available | `stdio` MCP (11 scoped tools, 3 Resources, 2 Prompts, per-key rate limits, `npx`/`uvx` wrappers) plus TypeScript/Python SDKs |
 | Vision OCR & media | Partial | Vision transcription (`OCR_VISION_MODEL` or Organization Model Services) for scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, embedded Office/Markdown/HTML images, and image slides with `ocr_cache`, plus a page-by-page OCR review and single-page retry workbench (`B7a`); skipped when unconfigured; no offline local OCR engine |
 | More connectors & folder ACLs | Partial | `http_manifest` only (finance sources & S3 prioritized); folder trees, tags, and additive subtree-inherited folder-level ACLs (`B6-c`, `viewer/editor`) are available while org/department principals (`B6-d`) await customer trigger |
-| Kubernetes/Helm | Not provided | Docker Compose is the only official deployment today; HA topology and Helm charts remain on the GA track |
+| Kubernetes/Helm | Not provided | Docker Compose is the official deployment today (with [ha.compose.yml](deploy/docker-compose/ha.compose.yml) single-region HA topology); Helm charts remain on the GA track |
 
 ## Release and verification
 
@@ -116,7 +116,7 @@ A `v*.*.*` tag triggers the release: full verification, image build and scan, Cy
 Download and verify release artifacts:
 
 ```bash
-VERSION=v0.5.0
+VERSION=v0.6.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 
@@ -183,7 +183,7 @@ go run ./cmd/openapi -check
 - Rerank is off by default and must be enabled explicitly based on an evaluation set; built-in table Q&A tools auto-enable (`table_qa_enabled=auto`) on knowledge bases with table assets.
 - Relation projection uses PostgreSQL relation tables; there is no separate graph database or standalone graph visualization UI.
 - The only external connector is `http_manifest`; folder trees and tags are supported, whereas folder-level ACLs are deferred to POC entry.
-- Compose is the only official deployment today; HA clusters, Kubernetes/Helm, and multi-region are not delivered.
+- Compose is the official deployment today (including the single-region HA topology [ha.compose.yml](deploy/docker-compose/ha.compose.yml) and `make b1-acceptance` failover drills); Kubernetes/Helm and multi-region are not delivered.
 
 See [architecture](docs/architecture.md) and the [roadmap](ROADMAP.md) for the full capability and limitation list.
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/casbin/casbin/v3"
 	"github.com/casbin/casbin/v3/model"
@@ -55,15 +56,66 @@ func newEnforcer() (*casbin.Enforcer, error) {
 	return enforcer, nil
 }
 
+// RedisInvalidationOptions configures direct or Sentinel-managed Redis connections
+// for cross-instance authorization policy invalidation and scope caching.
+type RedisInvalidationOptions struct {
+	Addr             string
+	Password         string
+	SentinelAddrs    []string
+	SentinelMaster   string
+	SentinelPassword string
+}
+
 // StartInvalidation subscribes to the policy-change channel so every API/worker
 // instance drops its cached projection promptly. Correctness does not depend on
 // delivery: every request reads the tenant revision from the database.
 func (s *Service) StartInvalidation(ctx context.Context, redisAddr, redisPassword string) error {
-	if strings.TrimSpace(redisAddr) == "" {
+	return s.StartInvalidationWithOptions(ctx, RedisInvalidationOptions{
+		Addr:     redisAddr,
+		Password: redisPassword,
+	})
+}
+
+// StartInvalidationWithOptions subscribes to authorization invalidations using
+// Redis Sentinel failover when configured, otherwise falling back to RedisAddr.
+func (s *Service) StartInvalidationWithOptions(ctx context.Context, opts RedisInvalidationOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sentinels := make([]string, 0, len(opts.SentinelAddrs))
+	for _, raw := range opts.SentinelAddrs {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			sentinels = append(sentinels, trimmed)
+		}
+	}
+	var client redis.UniversalClient
+	if len(sentinels) > 0 && strings.TrimSpace(opts.SentinelMaster) != "" {
+		client = redis.NewFailoverClient(&redis.FailoverOptions{
+			MasterName:            strings.TrimSpace(opts.SentinelMaster),
+			SentinelAddrs:         sentinels,
+			SentinelPassword:      opts.SentinelPassword,
+			Password:              opts.Password,
+			DialTimeout:           500 * time.Millisecond,
+			PoolTimeout:           500 * time.Millisecond,
+			MaxRetries:            1,
+			ContextTimeoutEnabled: true,
+		})
+	} else if addr := strings.TrimSpace(opts.Addr); addr != "" {
+		client = redis.NewClient(&redis.Options{
+			Addr:                  addr,
+			Password:              opts.Password,
+			DialTimeout:           500 * time.Millisecond,
+			PoolTimeout:           500 * time.Millisecond,
+			MaxRetries:            1,
+			ContextTimeoutEnabled: true,
+		})
+	} else {
 		return nil
 	}
-	client := redis.NewClient(&redis.Options{Addr: redisAddr, Password: redisPassword})
-	if err := client.Ping(ctx).Err(); err != nil {
+	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	err := client.Ping(pingCtx).Err()
+	cancel()
+	if err != nil {
 		_ = client.Close()
 		return fmt.Errorf("connect authorization invalidation redis: %w", err)
 	}
@@ -294,7 +346,30 @@ func (s *Service) BumpRevision(ctx context.Context, tenantID string) error {
 	s.mu.RUnlock()
 	if client != nil {
 		payload, _ := json.Marshal(map[string]any{"tenantId": tenantID, "revision": revision})
-		_ = client.Publish(ctx, authorizationChangedChannel, payload).Err()
+		pubCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		_ = client.Publish(pubCtx, authorizationChangedChannel, payload).Err()
+		cancel()
 	}
 	return nil
+}
+
+// RedisReady checks live connectivity to the invalidation/scope Redis primary.
+// It returns "" when authorization Redis is not configured, "ok" when PING succeeds,
+// or "unreachable" when PING fails.
+func (s *Service) RedisReady(ctx context.Context) string {
+	s.mu.RLock()
+	client := s.redis
+	s.mu.RUnlock()
+	if client == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pingCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	if err := client.Ping(pingCtx).Err(); err != nil {
+		return "unreachable"
+	}
+	return "ok"
 }

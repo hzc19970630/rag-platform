@@ -1021,3 +1021,61 @@ func TestOCRTimeoutDefaultsAllowUnlimitedDocumentBudget(t *testing.T) {
 		t.Fatalf("positive OCR timeouts = %d/%d, want 45/180", positive.Chat.OCRPageTimeoutSec, positive.Chat.OCRDocumentTimeoutSec)
 	}
 }
+
+func TestRedisSentinelAndMultiHostPostgresValidation(t *testing.T) {
+	baseEnv := productionAPIEnv()
+	baseEnv["DATABASE_URL"] = "postgres://rag_app:app-secret@pg-primary:5432,pg-standby:5432/rag?sslmode=disable&target_session_attrs=read-write"
+	delete(baseEnv, "REDIS_ADDR")
+	baseEnv["REDIS_SENTINEL_ADDRS"] = "valkey-sentinel-1:26379, valkey-sentinel-2:26379, valkey-sentinel-3:26379"
+	baseEnv["REDIS_SENTINEL_MASTER"] = "rag-primary"
+	baseEnv["RATE_LIMIT_BACKEND"] = "redis"
+
+	cfg := LoadFrom(lookupFrom(baseEnv))
+	cfg.RedisAddr = ""
+	if !cfg.HasRedisSentinel() {
+		t.Fatalf("expected HasRedisSentinel=true")
+	}
+	if !cfg.RedisTargetConfigured() {
+		t.Fatalf("expected RedisTargetConfigured=true")
+	}
+	if got := cfg.RedisProbeAddrs(); len(got) != 3 || got[0] != "valkey-sentinel-1:26379" || got[2] != "valkey-sentinel-3:26379" {
+		t.Fatalf("unexpected RedisProbeAddrs: %#v", got)
+	}
+	if err := cfg.Validate("api"); err != nil {
+		t.Fatalf("Validate(api) with Sentinel + multi-host PG DSN failed: %v", err)
+	}
+
+	halfSentinel := LoadFrom(lookupFrom(map[string]string{
+		"REDIS_SENTINEL_ADDRS": "valkey-sentinel-1:26379",
+	}))
+	if err := halfSentinel.Validate("api"); err == nil {
+		t.Fatalf("expected half-configured Sentinel without master name to fail validation")
+	}
+
+	badAddrSentinel := LoadFrom(lookupFrom(map[string]string{
+		"REDIS_SENTINEL_ADDRS":  "valkey-sentinel-1",
+		"REDIS_SENTINEL_MASTER": "rag-primary",
+	}))
+	if err := badAddrSentinel.Validate("worker"); err == nil {
+		t.Fatalf("expected Sentinel address without port to fail validation")
+	}
+}
+
+func TestConfigBlankSentinelAddrsIgnored(t *testing.T) {
+	baseEnv := productionAPIEnv()
+	delete(baseEnv, "REDIS_ADDR")
+	cfg := LoadFrom(lookupFrom(baseEnv))
+	cfg.RedisAddr = ""
+	cfg.RedisSentinelAddrs = []string{"  ", "\t", ""}
+	cfg.RedisSentinelMaster = "rag-primary"
+
+	if cfg.HasRedisSentinel() {
+		t.Fatalf("expected whitespace-only Sentinel addresses not to report HasRedisSentinel=true")
+	}
+	if addrs := cfg.RedisProbeAddrs(); len(addrs) != 0 {
+		t.Fatalf("expected empty RedisProbeAddrs for blank Sentinel entries, got %#v", addrs)
+	}
+	if err := cfg.Validate("api"); err == nil {
+		t.Fatalf("expected Validate(api) to reject Sentinel master with only blank addresses")
+	}
+}

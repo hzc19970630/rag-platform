@@ -196,12 +196,13 @@ func TestPostgresEnforceOperationTxAndInTx(t *testing.T) {
 }
 
 type fakePGRecorder struct {
-	begins          int
-	commits         int
-	rollbacks       int
-	setConfigs      int
-	failExecPattern string
-	failCommit      bool
+	begins                 int
+	commits                int
+	rollbacks              int
+	setConfigs             int
+	failExecPattern        string
+	failCommit             bool
+	transientSetConfigErrs []error
 }
 
 func (r *fakePGRecorder) reset() {
@@ -211,6 +212,7 @@ func (r *fakePGRecorder) reset() {
 	r.setConfigs = 0
 	r.failExecPattern = ""
 	r.failCommit = false
+	r.transientSetConfigErrs = nil
 }
 
 func openFakePostgresDB(t *testing.T, rec *fakePGRecorder) *gorm.DB {
@@ -257,6 +259,11 @@ func (c *fakePGConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, erro
 }
 func (c *fakePGConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
 	if strings.Contains(query, "set_config") {
+		if len(c.rec.transientSetConfigErrs) > 0 {
+			err := c.rec.transientSetConfigErrs[0]
+			c.rec.transientSetConfigErrs = c.rec.transientSetConfigErrs[1:]
+			return nil, err
+		}
 		if c.rec.failExecPattern != "" && strings.Contains(query, c.rec.failExecPattern) {
 			return nil, errors.New("forced set_config error")
 		}
@@ -301,3 +308,28 @@ type fakePGRows struct{}
 func (*fakePGRows) Columns() []string         { return []string{"id", "tenant_id"} }
 func (*fakePGRows) Close() error              { return nil }
 func (*fakePGRows) Next([]driver.Value) error { return io.EOF }
+
+func TestBeginRequestTxSweepsStalePoolConnections(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	rec := &fakePGRecorder{
+		transientSetConfigErrs: []error{
+			errors.New("FATAL: terminating connection due to administrator command (SQLSTATE 57P01)"),
+			io.EOF,
+			errors.New("ERROR: cannot execute SELECT in a read-only transaction (SQLSTATE 25006)"),
+		},
+	}
+	db := openFakePostgresDB(t, rec)
+	reqCtx, finish, err := BeginRequestTx(context.Background(), db, "t-failover")
+	if err != nil {
+		t.Fatalf("BeginRequestTx should sweep stale pooled sockets and succeed, got %v", err)
+	}
+	if rec.begins != 4 || rec.rollbacks != 3 || rec.setConfigs != 1 {
+		t.Fatalf("unexpected retry counters after failover sweep: %+v", rec)
+	}
+	finish(nil)
+	_ = reqCtx
+}
