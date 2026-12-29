@@ -86,11 +86,27 @@ test("executes real rag-mcp binary via wrapper and completes MCP initialize + to
     t.skip("set RAG_MCP_TEST_BINARY to run live stdio handshake test");
     return;
   }
+  const apiServer = http.createServer((req, res) => {
+    if (req.url === "/api/v1/me" && req.headers.authorization === "Bearer rk_dummy_smoke") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        principal: { allowedMcpTools: [] },
+        scope: { knowledgeBaseIds: ["kb-smoke"] },
+      }));
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: { code: "not_found", message: "not found" } }));
+  });
+  await new Promise((resolve) => apiServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => apiServer.close());
+  const apiPort = apiServer.address().port;
+
   const child = spawn(process.execPath, [cliPath], {
     env: {
       ...process.env,
       RAG_MCP_BINARY: realBin,
-      RAG_API_URL: "http://127.0.0.1:8082/api/v1",
+      RAG_API_URL: `http://127.0.0.1:${apiPort}/api/v1`,
       RAG_API_KEY: "rk_dummy_smoke",
     },
     stdio: ["pipe", "pipe", "pipe"],

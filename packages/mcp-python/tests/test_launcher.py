@@ -83,11 +83,36 @@ class LauncherTests(unittest.TestCase):
         real_bin = os.environ.get("RAG_MCP_TEST_BINARY", "").strip()
         if not real_bin:
             self.skipTest("set RAG_MCP_TEST_BINARY to run live stdio handshake test")
+
+        class MeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/v1/me" and self.headers.get("Authorization") == "Bearer rk_dummy_smoke":
+                    body = json.dumps({
+                        "principal": {"allowedMcpTools": []},
+                        "scope": {"knowledgeBaseIds": ["kb-smoke"]},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        api_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MeHandler)
+        api_thread = threading.Thread(target=api_srv.serve_forever, daemon=True)
+        api_thread.start()
+        self.addCleanup(api_srv.shutdown)
+        self.addCleanup(api_srv.server_close)
+
         env = {
             **os.environ,
             "PYTHONPATH": str(SRC),
             "RAG_MCP_BINARY": real_bin,
-            "RAG_API_URL": "http://127.0.0.1:8082/api/v1",
+            "RAG_API_URL": f"http://127.0.0.1:{api_srv.server_address[1]}/api/v1",
             "RAG_API_KEY": "rk_dummy_smoke",
         }
         proc = subprocess.Popen(

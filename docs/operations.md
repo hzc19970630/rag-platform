@@ -700,8 +700,8 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 ## 21. 国产 WPS 格式解析与纯内网离线轻量 OCR（B42）
 
 - **WPS 三格式支持（`.wps` / `.et` / `.dps`）**：
-  - [formats.go](internal/contracts/formats/formats.go) 注册 `wps`（`application/kswps`）、`et`（`application/kset`）与 `dps`（`application/ksdps`），`/readyz` 与前端上传选择器自动放行（共 15 种支持格式，`PARSER_VERSION=docreader-b42-v1`）。
-  - 沙箱 `docreader`（[wps_parsers.py](services/docreader/docreader_pkg/wps_parsers.py)）对现代 ZIP/OOXML 封装的 WPS 文件复用 `_OoxmlArchive` 压缩炸弹防线及现有 Word/Excel/PPT 解析与表格流式物化链路；对历史 OLE2 二进制 `.wps`（MS-DOC FIB/Clx 文本+表格+嵌图）、`.et`（BIFF8 经 BSD `xlrd` 接入统一 `SheetRowSink`/`tablehouse` 管线）、`.dps`（二进制幻灯片文本+嵌图）及 RTF/HTML 伪装 `.wps` 在只读沙箱内纯 Python 解析；对密码加密文件返回终态错误 `encrypted_document`。
+  - `internal/contracts/formats/formats.go` 注册 `wps`（`application/kswps`）、`et`（`application/kset`）与 `dps`（`application/ksdps`），`/readyz` 与前端上传选择器自动放行（共 15 种支持格式，`PARSER_VERSION=docreader-b42-v1`）。
+  - 沙箱 `docreader`（`services/docreader/docreader_pkg/wps_parsers.py`）对现代 ZIP/OOXML 封装的 WPS 文件复用 `_OoxmlArchive` 压缩炸弹防线及现有 Word/Excel/PPT 解析与表格流式物化链路；对历史 OLE2 二进制 `.wps`（MS-DOC FIB/Clx 文本+表格+嵌图）、`.et`（BIFF8 经 BSD `xlrd` 接入统一 `SheetRowSink`/`tablehouse` 管线）、`.dps`（二进制幻灯片文本+嵌图）及 RTF/HTML 伪装 `.wps` 在只读沙箱内纯 Python 解析；对密码加密文件返回终态错误 `encrypted_document`。
 - **纯内网离线轻量 CPU OCR 备选**：
   - `docreader` 镜像默认内置 Apache-2.0 的 Tesseract 5 + `chi_sim`/`eng` 离线模型（不联网、零 GPU、无运行时下载），并预留可选构建参数 `INSTALL_RAPIDOCR=1` 支持 RapidOCR ONNX 插件；通过新增 gRPC `RecognizePage` 在只读沙箱内执行（单进程 `OMP_THREAD_LIMIT=1` + 并发闸门 + 语言白名单正则校验），`/healthz` 暴露 `offline_ocr` 与 `offline_ocr_engines`。
   - 环境变量：`OCR_OFFLINE_MODE=off|fallback|only`（默认 `off`，保持历史 VLM-only 兼容；`fallback` 在未配置 VLM、VLM 故障或命中 B41 预算硬上限时自动降级到本地 CPU OCR；`only` 强制全量走离线 CPU OCR）、`OCR_OFFLINE_ENGINE=auto|tesseract|rapidocr`、`OCR_OFFLINE_LANGUAGES=chi_sim+eng`。
