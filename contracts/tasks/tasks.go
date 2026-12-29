@@ -20,6 +20,8 @@ const (
 	// TypeEmbeddingMigration carries one batch step of a managed vector-space
 	// move. The durable row owns progress; the task only names it.
 	TypeEmbeddingMigration = "embedding.migration.v1"
+	// TypeEDiscoveryExport carries one asynchronous eDiscovery bundle export job.
+	TypeEDiscoveryExport = "compliance.ediscovery.export.v1"
 
 	SchemaIngestion          = "IngestionTaskV1"
 	SchemaSync               = "connector.sync.v1"
@@ -27,6 +29,7 @@ const (
 	SchemaRelation           = "RelationProjectionTaskV1"
 	SchemaAnswer             = "AnswerTaskV1"
 	SchemaEmbeddingMigration = "EmbeddingMigrationTaskV1"
+	SchemaEDiscoveryExport   = "EDiscoveryExportTaskV1"
 )
 
 // Ingestion is one Evidence pipeline stage. It carries ids and an object key,
@@ -114,4 +117,14 @@ type EmbeddingMigration struct {
 
 func (t EmbeddingMigration) QueueID() string {
 	return t.MigrationID + ":" + strconv.Itoa(t.Attempt)
+}
+
+// EDiscoveryExport asks a worker to assemble one tenant-scoped eDiscovery ZIP
+// archive with a SHA-256 manifest in object storage.
+type EDiscoveryExport struct {
+	SchemaVersion string    `json:"schema_version"`
+	TenantID      string    `json:"tenant_id"`
+	ExportID      string    `json:"export_id"`
+	CreatedAt     time.Time `json:"created_at"`
+	TraceParent   string    `json:"trace_parent,omitempty"`
 }

@@ -300,64 +300,139 @@ func (s *Service) DeleteFolder(ctx context.Context, principal authz.Principal, f
 // document inside it. Folders themselves have no recycle bin; documents keep
 // their retention window and are detached so a restore lands at the root.
 func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principal, folder models.Folder) error {
-	// The subtree read, document soft-deletes and folder deletes share one
-	// transaction under the KB lock, so a concurrent move cannot land between
-	// the read and the delete.
-	var deletedDocuments []models.Document
-	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		if err := persistence.LockKnowledgeBaseXact(tx, principal.TenantID, folder.KnowledgeBaseID); err != nil {
-			return err
+	// Resolve retention window and pre-check legal holds outside the locked
+	// write transaction so we never acquire a second pooled DB connection while
+	// holding the KB advisory lock (which would also deadlock single-conn pools).
+	retentionWindow := s.effectiveRetentionWindow(ctx, principal.TenantID, folder.KnowledgeBaseID)
+	checkedUnheld := map[string]struct{}{}
+	checkDocsHold := func(docs []models.Document) error {
+		if len(docs) == 0 || s.legalHold == nil {
+			return nil
 		}
-		current, err := s.loadFolderByIDOn(ctx, tx, principal.TenantID, folder.ID)
+		heldMap, holdErr := s.legalHold.BatchHeldDocumentIDs(ctx, principal.TenantID, docs)
+		if holdErr != nil {
+			return holdErr
+		}
+		for _, doc := range docs {
+			if match, held := heldMap[doc.ID]; held {
+				s.legalHold.RecordBlockedDeletion(ctx, principal.TenantID, principal.SubjectID, "delete", "document", doc.ID, principal.RequestID, principal.IPAddress, principal.UserAgent, match, "api_folder_delete")
+				return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+			}
+			checkedUnheld[doc.ID] = struct{}{}
+		}
+		return nil
+	}
+
+	var deletedDocuments []models.Document
+	var uncheckedDocs []models.Document
+	errNeedHoldRecheck := errors.New("folder delete needs legal hold recheck")
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if len(uncheckedDocs) > 0 {
+			if err := checkDocsHold(uncheckedDocs); err != nil {
+				return err
+			}
+			uncheckedDocs = nil
+		} else if attempt == 0 && s.legalHold != nil {
+			var preSubtree []models.Folder
+			if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+				Select("id").
+				Where("knowledge_base_id = ? AND path LIKE ?", folder.KnowledgeBaseID, folder.Path+"%").
+				Find(&preSubtree).Error; err != nil {
+				return fmt.Errorf("load folder subtree: %w", err)
+			}
+			if len(preSubtree) > 0 {
+				preFolderIDs := make([]string, 0, len(preSubtree))
+				for _, node := range preSubtree {
+					preFolderIDs = append(preFolderIDs, node.ID)
+				}
+				var preDocs []models.Document
+				if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+					Where("knowledge_base_id = ? AND folder_id IN ? AND deleted_at IS NULL", folder.KnowledgeBaseID, preFolderIDs).
+					Find(&preDocs).Error; err != nil {
+					return fmt.Errorf("load folder documents: %w", err)
+				}
+				if err := checkDocsHold(preDocs); err != nil {
+					return err
+				}
+			}
+		}
+
+		// The subtree read, document soft-deletes and folder deletes share one
+		// transaction under the KB lock, so a concurrent move cannot land between
+		// the read and the delete.
+		err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+			if err := persistence.LockKnowledgeBaseXact(tx, principal.TenantID, folder.KnowledgeBaseID); err != nil {
+				return err
+			}
+			current, err := s.loadFolderByIDOn(ctx, tx, principal.TenantID, folder.ID)
+			if err != nil {
+				return err
+			}
+			var subtree []models.Folder
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND path LIKE ?", current.KnowledgeBaseID, current.Path+"%").
+				Order("depth DESC").Find(&subtree).Error; err != nil {
+				return fmt.Errorf("load folder subtree: %w", err)
+			}
+			folderIDs := make([]string, 0, len(subtree))
+			for _, node := range subtree {
+				folderIDs = append(folderIDs, node.ID)
+			}
+			var documents []models.Document
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND folder_id IN ? AND deleted_at IS NULL", current.KnowledgeBaseID, folderIDs).
+				Find(&documents).Error; err != nil {
+				return fmt.Errorf("load folder documents: %w", err)
+			}
+			if s.legalHold != nil {
+				for _, doc := range documents {
+					if _, ok := checkedUnheld[doc.ID]; !ok {
+						uncheckedDocs = append(uncheckedDocs, doc)
+					}
+				}
+				if len(uncheckedDocs) > 0 {
+					return errNeedHoldRecheck
+				}
+			}
+			now := time.Now()
+			for _, document := range documents {
+				if err := s.softDeleteTx(tx, document, principal.SubjectID, now, retentionWindow); err != nil {
+					return err
+				}
+			}
+			deletedDocuments = documents
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Document{}).
+				Where("knowledge_base_id = ? AND folder_id IN ?", current.KnowledgeBaseID, folderIDs).
+				Update("folder_id", nil).Error; err != nil {
+				return fmt.Errorf("detach folder documents: %w", err)
+			}
+			if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
+				if err := tenantdb.MustScoped(tx, principal.TenantID).
+					Where("knowledge_base_id = ? AND folder_id IN ?", current.KnowledgeBaseID, folderIDs).
+					Delete(&models.FolderACLEntry{}).Error; err != nil {
+					return fmt.Errorf("delete folder acl entries: %w", err)
+				}
+			}
+			for _, node := range subtree {
+				if err := tenantdb.MustScoped(tx, principal.TenantID).
+					Where("id = ? AND knowledge_base_id = ?", node.ID, current.KnowledgeBaseID).
+					Delete(&models.Folder{}).Error; err != nil {
+					return fmt.Errorf("delete folder subtree: %w", err)
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errNeedHoldRecheck) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		var subtree []models.Folder
-		if err := tenantdb.MustScoped(tx, principal.TenantID).
-			Where("knowledge_base_id = ? AND path LIKE ?", current.KnowledgeBaseID, current.Path+"%").
-			Order("depth DESC").Find(&subtree).Error; err != nil {
-			return fmt.Errorf("load folder subtree: %w", err)
-		}
-		folderIDs := make([]string, 0, len(subtree))
-		for _, node := range subtree {
-			folderIDs = append(folderIDs, node.ID)
-		}
-		var documents []models.Document
-		if err := tenantdb.MustScoped(tx, principal.TenantID).
-			Where("knowledge_base_id = ? AND folder_id IN ? AND deleted_at IS NULL", current.KnowledgeBaseID, folderIDs).
-			Find(&documents).Error; err != nil {
-			return fmt.Errorf("load folder documents: %w", err)
-		}
-		now := time.Now()
-		for _, document := range documents {
-			if err := s.softDeleteTx(tx, document, principal.SubjectID, now); err != nil {
-				return err
-			}
-		}
-		deletedDocuments = documents
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Document{}).
-			Where("knowledge_base_id = ? AND folder_id IN ?", current.KnowledgeBaseID, folderIDs).
-			Update("folder_id", nil).Error; err != nil {
-			return fmt.Errorf("detach folder documents: %w", err)
-		}
-		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND folder_id IN ?", current.KnowledgeBaseID, folderIDs).
-				Delete(&models.FolderACLEntry{}).Error; err != nil {
-				return fmt.Errorf("delete folder acl entries: %w", err)
-			}
-		}
-		for _, node := range subtree {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("id = ? AND knowledge_base_id = ?", node.ID, current.KnowledgeBaseID).
-				Delete(&models.Folder{}).Error; err != nil {
-				return fmt.Errorf("delete folder subtree: %w", err)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return err
+		break
+	}
+	if len(uncheckedDocs) > 0 {
+		return fmt.Errorf("%w: folder contents changed concurrently during legal hold check", apperror.ErrConflict)
 	}
 	for _, document := range deletedDocuments {
 		if err := s.invalidateDeletedDocument(ctx, document); err != nil {

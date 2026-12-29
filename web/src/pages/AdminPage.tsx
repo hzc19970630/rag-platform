@@ -3,6 +3,7 @@ import {
   DashboardOutlined,
   DownloadOutlined,
   FileSearchOutlined,
+  LockOutlined,
   PlusOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -51,6 +52,8 @@ import type {
   TenantQuotaUpdateRequest,
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
+import { AccessReviewsTab } from "../features/admin/AccessReviewsTab";
+import { LegalHoldsTab } from "../features/admin/LegalHoldsTab";
 import { ScimTokensCard } from "../features/admin/ScimTokensCard";
 import { ModelProvidersTab } from "../features/models/ModelProvidersTab";
 import { PresetTab } from "../features/settings/PresetTab";
@@ -707,6 +710,8 @@ export function AdminPage() {
         items={[
           { key: "overview", label: t("admin.tabs.overview"), icon: <DashboardOutlined />, children: overviewContent },
           { key: "members", label: t("admin.tabs.members"), icon: <TeamOutlined />, children: membersContent },
+          { key: "access-reviews", label: t("admin.tabs.accessReviews"), icon: <SafetyCertificateOutlined />, children: <AccessReviewsTab active={canAdmin && tab === "access-reviews"} /> },
+          { key: "legal-holds", label: t("admin.tabs.legalHolds"), icon: <LockOutlined />, children: <LegalHoldsTab active={canAdmin && tab === "legal-holds"} /> },
           { key: "audit", label: t("admin.tabs.audit"), icon: <FileSearchOutlined />, children: auditContent },
           { key: "models", label: t("admin.tabs.models"), icon: <CloudServerOutlined />, children: <ModelProvidersTab active={tab === "models"} /> },
           { key: "configuration", label: t("admin.tabs.configuration"), icon: <SettingOutlined />, children: <TenantConfigurationTab /> },

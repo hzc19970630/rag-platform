@@ -45,6 +45,12 @@ import type {
   TenantConfiguration,
   ConfigHealth,
   TableAssetItem,
+  AccessReviewCampaign,
+  AccessReviewCampaignDetail,
+  AccessReviewFindingsResponse,
+  LegalHold,
+  RetentionPolicy,
+  EDiscoveryExport,
 } from "./types";
 
 export const queryKeys = {
@@ -95,6 +101,12 @@ export const queryKeys = {
   modelProviders: ["models", "providers"] as const,
   visionModel: ["models", "vision"] as const,
   audit: (filters: AuditFilters) => ["audit", filters] as const,
+  accessReviewFindings: (inactiveDays: number) => ["access-reviews", "findings", inactiveDays] as const,
+  accessReviewCampaigns: ["access-reviews", "campaigns"] as const,
+  accessReviewCampaign: (id: string) => ["access-reviews", "campaigns", id] as const,
+  legalHolds: ["legal-holds"] as const,
+  retentionPolicies: ["retention-policies"] as const,
+  ediscoveryExports: ["ediscovery", "exports"] as const,
 };
 
 export type AuditFilters = {
@@ -124,11 +136,12 @@ export function useMe() {
   return useQuery({ queryKey: queryKeys.me, queryFn: () => api<MeResponse>("/me"), retry: false });
 }
 
-export function useKnowledgeBases() {
+export function useKnowledgeBases(enabled = true) {
   return useQuery({
     queryKey: queryKeys.knowledgeBases,
     queryFn: () => api<{ items: KnowledgeBase[] }>("/knowledge-bases"),
     select: (data) => data.items,
+    enabled,
   });
 }
 
@@ -519,5 +532,61 @@ export function useMCPInvocations(filters: MCPInvocationFilters, enabled = true)
       return api<MCPInvocationPage>(`/ops/mcp/invocations?${params.toString()}`);
     },
     enabled,
+  });
+}
+
+export function useAccessReviewFindings(inactiveDays = 90, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.accessReviewFindings(inactiveDays),
+    queryFn: () => api<AccessReviewFindingsResponse>(`/access-reviews/findings?inactiveDays=${inactiveDays}`),
+    enabled,
+  });
+}
+
+export function useAccessReviewCampaigns(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.accessReviewCampaigns,
+    queryFn: () => api<{ items: AccessReviewCampaign[] }>("/access-reviews"),
+    select: (data) => data.items ?? [],
+    enabled,
+  });
+}
+
+export function useAccessReviewCampaignDetail(id: string | null, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.accessReviewCampaign(id ?? ""),
+    queryFn: () => api<AccessReviewCampaignDetail>(`/access-reviews/${encodeURIComponent(id ?? "")}`),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useLegalHolds(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.legalHolds,
+    queryFn: () => api<{ items: LegalHold[] }>("/legal-holds"),
+    select: (data) => data.items ?? [],
+    enabled,
+  });
+}
+
+export function useRetentionPolicies(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.retentionPolicies,
+    queryFn: () => api<{ items: RetentionPolicy[] }>("/retention-policies"),
+    select: (data) => data.items ?? [],
+    enabled,
+  });
+}
+
+export function useEDiscoveryExports(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.ediscoveryExports,
+    queryFn: () => api<{ items: EDiscoveryExport[] }>("/ediscovery/exports"),
+    select: (data) => data.items ?? [],
+    enabled,
+    refetchInterval: (query) => {
+      const rows = query.state.data?.items ?? [];
+      return rows.some((row) => row.status === "QUEUED" || row.status === "RUNNING") ? 2500 : false;
+    },
   });
 }

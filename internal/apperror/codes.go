@@ -10,6 +10,7 @@ const (
 	CodeForbidden          = "forbidden"
 	CodeNotFound           = "not_found"
 	CodeConflict           = "conflict"
+	CodeLegalHoldActive    = "legal_hold_active"
 	CodeNotReady           = "not_ready"
 	CodeRateLimited        = "rate_limited"
 	CodeQuotaExceeded      = "quota_exceeded"

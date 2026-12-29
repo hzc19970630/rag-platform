@@ -52,6 +52,53 @@ type Service struct {
 	tableSQL      TableAskSQLOptions
 	pageRenderer  PageRenderer
 	ocr           OCRTranscriber
+	legalHold     LegalHoldGuard
+}
+
+// LegalHoldMatch identifies the active hold blocking a deletion or purge.
+type LegalHoldMatch struct {
+	HoldID     string
+	CaseNumber string
+	ScopeType  string
+	CreatedBy  string
+}
+
+// AutoExpireRule describes a tenant/KB age-based expiration policy.
+type AutoExpireRule struct {
+	TenantID                 string
+	KnowledgeBaseID          string
+	AutoExpireDays           int
+	ExpiryAction             string
+	ExcludedKnowledgeBaseIDs []string
+}
+
+// BlockedDeletionRecord describes one legal-hold-blocked deletion event to audit.
+type BlockedDeletionRecord struct {
+	ActorID      string
+	Action       string
+	ResourceType string
+	ResourceID   string
+	RequestID    string
+	IPAddress    string
+	UserAgent    string
+	Match        LegalHoldMatch
+	Source       string
+}
+
+// LegalHoldGuard enforces B32 legal holds and tenant/KB retention policies
+// without coupling ingestion to the legalhold package.
+type LegalHoldGuard interface {
+	CheckDocumentHold(ctx context.Context, tenantID, knowledgeBaseID, documentID string, versionIDs []string) (*LegalHoldMatch, error)
+	BatchHeldDocumentIDs(ctx context.Context, tenantID string, docs []models.Document) (map[string]LegalHoldMatch, error)
+	RecordBlockedDeletion(ctx context.Context, tenantID, actorID, action, resourceType, resourceID, requestID, ipAddress, userAgent string, match LegalHoldMatch, source string)
+	RecordBlockedDeletions(ctx context.Context, tenantID string, entries []BlockedDeletionRecord)
+	ResolveRetention(ctx context.Context, tenantID, knowledgeBaseID string) (retentionDays int, expiryAction string, err error)
+	ListAutoExpirePolicies(ctx context.Context) ([]AutoExpireRule, error)
+}
+
+// SetLegalHoldGuard wires B32 legal-hold enforcement and custom retention policies.
+func (s *Service) SetLegalHoldGuard(guard LegalHoldGuard) {
+	s.legalHold = guard
 }
 
 // ProjectionInvalidator hides derived content immediately after a document

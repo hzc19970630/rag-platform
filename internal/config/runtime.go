@@ -24,12 +24,14 @@ type LimitsConfig struct {
 	TaskHistoryRetentionDays int
 	// UploadSessionRetentionDays bounds completed/aborted/expired upload
 	// session rows. Zero keeps them forever; active sessions are never purged.
-	UploadSessionRetentionDays int
-	OutboxMaxAttempts          int
-	OutboxBatchSize            int
-	ReconcileIntervalSeconds   int
-	WorkerConcurrency          int
-	ShutdownTimeoutSeconds     int
+	UploadSessionRetentionDays   int
+	EDiscoveryDownloadTTLSeconds int
+	EDiscoveryExportTTLHours     int
+	OutboxMaxAttempts            int
+	OutboxBatchSize              int
+	ReconcileIntervalSeconds     int
+	WorkerConcurrency            int
+	ShutdownTimeoutSeconds       int
 }
 
 // ConnectorConfig is the M5 external-source baseline. Credentials are sealed

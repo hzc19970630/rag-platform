@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
+### Added
+
+- **B33 访问复核与权限导出**:
+  - 新增迁移 `0055_b33_access_reviews`（`access_review_campaigns`、`access_review_items` 全 RLS 租户隔离表）与 `internal/accessreview` 服务，支持按租户/知识库创建周期性复核活动并一次批量快照成员角色、知识库成员、目录 ACL、API Key（含 `capabilities`/`knowledgeBaseIds`/`allowedMcpTools`/`expiresAt`/`lastUsedAt`，零明文/哈希）与 SCIM 令牌。
+  - 提供只读失效/高权限风险清单（`GET /api/v1/access-reviews/findings`：识别长期未登录用户、长期未使用 Key、无主知识库、单一所有者与高权限角色/密钥，不自动撤权）、逐项确认/例外（强制原因与未来到期日）/即时撤销（同事务清理权限并吊销会话与 Key、即时 `BumpRevision`）以及租户隔离 JSON/CSV 导出（含电子表格公式注入中和与审计记录）。
+  - 管理台新增「访问复核」页签并完成全枚举中英文国际化，运维 API Key 列表补全知识库范围列与创建期知识库范围/过期天数配置，新增隔离实栈验收脚本 `scripts/b33_acceptance.sh`（`make b33-acceptance`）。
+- **B32 法律保留、数据保留策略与 eDiscovery 导出**:
+  - 新增迁移 `0056_b32_legal_holds_ediscovery`（`legal_holds`、`retention_policies`、`ediscovery_exports` 全 RLS 租户隔离表及 `documents.metadata_only`/`purged_content_at`）与 `internal/legalhold` 服务及 `GuardedObjectStore` 存储删除守卫。
+  - 在 API 删文档、递归删目录、删知识库、强清、连接器外部墓碑、Worker `PurgeExpired` 及对象存储 `Delete`/`DeletePrefix` 全路径强制校验活跃法律保留，命中时返回稳定错误码 `409 legal_hold_active` 并写拒绝审计；支持单人解除与可选双人复核解除（`RELEASE_PENDING` 期间继续拦截、禁止同人自批）。
+  - 支持租户默认与知识库级保留天数、`delete` / `keep_metadata_only` 到期策略及可选自动到期（租户规则自动排除 KB 级覆盖）；新增 Asynq 异步任务 `compliance.ediscovery.export.v1` 单遍流式打包 JSONL 元数据、原文件、解析文本、版本链、引用、相关审计、范围声明及逐文件 `manifest.sha256` 到对象存储，签发短期 HMAC 下载链接（`EDISCOVERY_DOWNLOAD_TTL_SECONDS`、`EDISCOVERY_EXPORT_TTL_HOURS`，同步接入 `.env.example` 与 Helm Chart）并严格按请求人 `FilterReadable` 过滤未授权文档。
+  - 管理台新增「法律保留」页签（保留管理、保留策略配置与 eDiscovery 导出下载）并补齐跨源下载 `Access-Control-Expose-Headers: Content-Disposition, X-Bundle-SHA256` 与文件名兜底，OpenAPI（198 条业务路由）与 `web`/`sdk/typescript` 生成类型同步无漂移，新增隔离实栈验收脚本 `scripts/b32_acceptance.sh`（`make b32-acceptance`）。
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

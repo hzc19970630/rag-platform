@@ -48,6 +48,33 @@ func (h *taskHandlers) register(mux *asynq.ServeMux) {
 	mux.HandleFunc(queue.TaskTypeRelation, h.relation)
 	mux.HandleFunc(queue.TaskTypeAnswer, h.answer)
 	mux.HandleFunc(queue.TaskTypeEmbeddingMigration, h.embeddingMigration)
+	mux.HandleFunc(queue.TaskTypeEDiscoveryExport, h.ediscoveryExport)
+}
+
+// ediscoveryExport builds one asynchronous tenant-scoped eDiscovery ZIP archive
+// with a SHA-256 manifest in object storage.
+func (h *taskHandlers) ediscoveryExport(ctx context.Context, task *asynq.Task) (err error) {
+	var message tasks.EDiscoveryExport
+	if err := json.Unmarshal(task.Payload(), &message); err != nil {
+		return fmt.Errorf("decode ediscovery export task: %w", err)
+	}
+	if h.application.LegalHold == nil {
+		return apperror.Terminalf("ediscovery_unavailable", "legal hold service is not configured")
+	}
+	ctx = tenantdb.WithTenant(ctx, message.TenantID)
+	ctx = observability.ExtractTraceParent(ctx, message.TraceParent)
+	ctx, span := observability.StartSpan(ctx, "compliance.ediscovery.export",
+		attribute.String("tenant.id", message.TenantID),
+		attribute.String("ediscovery.export.id", message.ExportID),
+	)
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	return h.application.LegalHold.ProcessExport(ctx, message.TenantID, message.ExportID)
 }
 
 // embeddingMigration advances one managed vector-space move. The durable job

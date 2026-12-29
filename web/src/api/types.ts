@@ -580,3 +580,15 @@ export type ModelUsageSummaryResponse = Omit<
 > & {
   budgetStatuses: ModelBudgetStatus[];
 };
+
+export type AccessReviewCampaignSummary = Schemas["AccessReviewCampaignSummary"];
+export type AccessReviewCampaign = Schemas["AccessReviewCampaign"];
+export type AccessReviewItem = Schemas["AccessReviewItem"];
+export type AccessReviewCampaignDetail = Schemas["AccessReviewCampaignDetail"];
+export type AccessReviewFinding = Schemas["AccessReviewFinding"];
+export type AccessReviewFindingsResponse = Schemas["AccessReviewFindingsResponse"];
+
+export type LegalHold = Schemas["LegalHold"];
+export type RetentionPolicy = Schemas["RetentionPolicy"];
+export type EDiscoveryExport = Schemas["EDiscoveryExport"];
+export type EDiscoveryDownloadLink = Schemas["EDiscoveryDownloadLink"];

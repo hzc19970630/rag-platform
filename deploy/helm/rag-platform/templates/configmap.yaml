@@ -96,5 +96,7 @@ data:
   SCIM_ENABLED: {{ .Values.app.scim.enabled | quote }}
   SCIM_GROUP_ROLE_MAP: {{ .Values.app.scim.groupRoleMap | quote }}
   SCIM_DEFAULT_ROLE: {{ .Values.app.scim.defaultRole | quote }}
+  EDISCOVERY_DOWNLOAD_TTL_SECONDS: {{ .Values.app.compliance.ediscoveryDownloadTtlSeconds | quote }}
+  EDISCOVERY_EXPORT_TTL_HOURS: {{ .Values.app.compliance.ediscoveryExportTtlHours | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.app.otel.exporterEndpoint | quote }}
   OTEL_SERVICE_NAME: {{ .Values.app.otel.serviceName | quote }}

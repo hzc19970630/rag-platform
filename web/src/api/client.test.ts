@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, api, devHeaders, resolveApiBase } from "./client";
+import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, api, apiBlob, devHeaders, resolveApiBase } from "./client";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -102,5 +102,35 @@ describe("api client", () => {
     const assertion = expect(pending).rejects.toMatchObject({ name: "AbortError" });
     controller.abort();
     await assertion;
+  });
+
+  it("extracts filename from Content-Disposition or falls back cleanly by option or Content-Type", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("a,b\n1,2\n", {
+        status: 200,
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="permissions-dev-tenant-20261229.csv"',
+        },
+      }))
+      .mockResolvedValueOnce(new Response("a,b\n1,2\n", {
+        status: 200,
+        headers: { "Content-Type": "text/csv; charset=utf-8" },
+      }))
+      .mockResolvedValueOnce(new Response("{}", {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const first = await apiBlob("/access-reviews/export?format=csv");
+    expect(first.filename).toBe("permissions-dev-tenant-20261229.csv");
+
+    const second = await apiBlob("/access-reviews/export?format=csv", { fallbackFilename: "permissions-snapshot.csv" });
+    expect(second.filename).toBe("permissions-snapshot.csv");
+
+    const third = await apiBlob("/access-reviews/export?format=json");
+    expect(third.filename).toBe("export.json");
   });
 });

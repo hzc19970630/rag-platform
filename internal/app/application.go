@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/accessreview"
 	"github.com/hzc19970630/rag-platform/internal/agenttools"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
@@ -24,6 +25,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/knowledgebase"
 	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection"
+	"github.com/hzc19970630/rag-platform/internal/legalhold"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/ops"
 	"github.com/hzc19970630/rag-platform/internal/platform/docreader"
@@ -59,6 +61,8 @@ type Application struct {
 	MaintenanceDB *gorm.DB
 	Identity      *identity.Service
 	Authorization *authz.Service
+	AccessReview  *accessreview.Service
+	LegalHold     *legalhold.Service
 	KnowledgeBase *knowledgebase.Service
 	Ingestion     *ingestion.Service
 	Index         ingestion.EvidenceIndexWriter
@@ -446,10 +450,20 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 			return infra.prompts.Render(prompts.TableQueryPlan, map[string]string{"schema": schema, "question": question})
 		},
 	}
+	accessReviewService := accessreview.NewService(database, infra.authorization)
+	downloadSigningKey := activeSigningSecret(cfg.Auth)
+	legalHoldService := legalhold.NewService(database, infra.authorization, infra.objects, infra.publisher, legalhold.Options{
+		DownloadSigningKey: downloadSigningKey,
+		DownloadTTL:        time.Duration(cfg.Limits.EDiscoveryDownloadTTLSeconds) * time.Second,
+		ExportTTL:          time.Duration(cfg.Limits.EDiscoveryExportTTLHours) * time.Hour,
+		DefaultRetDays:     cfg.Limits.DocumentRetentionDays,
+	})
+	guardedObjects := legalhold.NewGuardedObjectStore(infra.objects, legalHoldService)
+
 	ingestionService := ingestion.NewServiceWithOptions(ingestion.ServiceOptions{
 		DB:                database,
 		Authz:             infra.authorization,
-		Objects:           infra.objects,
+		Objects:           guardedObjects,
 		Publisher:         infra.publisher,
 		MaxBytes:          cfg.MaxFileBytes,
 		RetentionDays:     cfg.Limits.DocumentRetentionDays,
@@ -480,12 +494,14 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		Uploads: &uploadSupport,
 	})
 
+	ingestionService.SetLegalHoldGuard(legalHoldIngestionAdapter{holds: legalHoldService})
 	binding := knowledgebase.EmbeddingBinding{Model: infra.embedder.Name(), Dimension: infra.embedder.Dimension()}
 	knowledgeBaseService := knowledgebase.NewService(database, infra.authorization, binding)
 	knowledgeBaseService.SetPresetCatalog(infra.presetResolver)
 	knowledgeBaseService.SetTenantParamsResolver(tenantConfigService)
 	knowledgeBaseService.SetUploadAborter(ingestionService)
 	knowledgeBaseService.SetModelCatalog(infra.modelCatalog)
+	knowledgeBaseService.SetLegalHoldChecker(legalHoldKBAdapter{holds: legalHoldService})
 
 	dataSourceService := datasource.NewService(database, infra.authorization, infra.credentialCipher, ingestionService, datasource.FetchOptions{
 		AllowPrivateNetworks:     cfg.Connector.AllowPrivateNetworks,
@@ -556,6 +572,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 
 	return &Application{
 		DB: database, MaintenanceDB: maintenance, Identity: infra.identity, Authorization: infra.authorization,
+		AccessReview: accessReviewService, LegalHold: legalHoldService,
 		KnowledgeBase: knowledgeBaseService, Ingestion: ingestionService, Index: infra.indexWriter, Tablehouse: infra.tables,
 		DataSources: dataSourceService, Projection: projectionService, Secrets: infra.credentialCipher,
 		Tasks: ingestion.NewTaskInspector(database, infra.publisher), Retrieval: retrievalService,

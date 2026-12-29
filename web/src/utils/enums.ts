@@ -4,7 +4,33 @@ import type { TFunction } from "i18next";
 // enum values to i18n keys themselves: adding a backend state or capability is
 // a change to this file plus the two translation blocks, nothing else.
 
-export type EnumGroup = "status" | "role" | "capability" | "source" | "connector_type" | "provider_kind" | "audit_action" | "audit_resource" | "api_key_status" | "mcp_outcome" | "queue" | "embedding_migration_status" | "table_storage" | "table_parse_status" | "table_materialize";
+export type EnumGroup =
+  | "status"
+  | "role"
+  | "capability"
+  | "source"
+  | "connector_type"
+  | "provider_kind"
+  | "audit_action"
+  | "audit_resource"
+  | "api_key_status"
+  | "mcp_outcome"
+  | "queue"
+  | "embedding_migration_status"
+  | "table_storage"
+  | "table_parse_status"
+  | "table_materialize"
+  | "access_review_severity"
+  | "access_review_finding"
+  | "access_review_subject_type"
+  | "access_review_cycle"
+  | "access_review_status"
+  | "access_review_decision"
+  | "access_review_action"
+  | "legal_hold_scope"
+  | "legal_hold_status"
+  | "retention_expiry_action"
+  | "ediscovery_status";
 export type EnumTone = "success" | "warning" | "error" | "default";
 
 export const STATUS_VALUES = [
@@ -75,13 +101,19 @@ export const AUDIT_ACTION_VALUES = [
   "model_fallback", "model_budget_updated", "model_budget_deleted", "model_budget_warning", "model_budget_blocked",
   "scim_user_created", "scim_user_updated", "scim_user_deactivated", "scim_user_deleted",
   "scim_group_created", "scim_group_updated", "scim_group_deleted",
+  "access_review_created", "access_review_confirmed", "access_review_revoked",
+  "access_review_exception", "access_review_completed", "access_review_cancelled", "access_review_exported",
+  "legal_hold_created", "legal_hold_release_requested", "legal_hold_released",
+  "retention_policy_updated", "ediscovery_export_requested", "ediscovery_export_completed",
+  "ediscovery_export_link_issued", "ediscovery_export_downloaded", "delete_object",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [
   "api_key", "chunk", "connector", "dead_letter", "document", "folder", "graph_run", "graph_snapshot",
-  "indexing_strategy", "path", "retrieval_config", "session", "tag", "tenant", "tenant_config", "wiki_page",
+  "indexing_strategy", "knowledge_base", "path", "retrieval_config", "session", "tag", "tenant", "tenant_config", "wiki_page",
   "embedding_migration", "membership", "model_binding", "model_budget", "model_provider", "pipeline", "upload_session", "table_asset",
   "scim_token", "scim_user", "scim_group",
+  "access_review", "access_review_item", "legal_hold", "retention_policy", "ediscovery_export",
 ] as const;
 
 export const EMBEDDING_MIGRATION_STATUS_VALUES = [
@@ -93,6 +125,27 @@ export const TABLE_STORAGE_VALUES = ["full", "sampled", "metadata"] as const;
 export const TABLE_PARSE_STATUS_VALUES = [
   "parsed", "truncated", "sampled", "metadata", "skipped", "failed", "partial",
 ] as const;
+
+export const ACCESS_REVIEW_SEVERITY_VALUES = ["high", "medium", "low"] as const;
+export const ACCESS_REVIEW_FINDING_VALUES = [
+  "inactive_user", "unused_api_key", "ownerless_kb", "single_owner_tenant",
+  "overprivileged_role", "overprivileged_api_key",
+] as const;
+export const ACCESS_REVIEW_SUBJECT_TYPE_VALUES = [
+  "tenant", "knowledge_base", "tenant_member", "kb_member", "folder_acl", "api_key", "scim_token",
+] as const;
+export const ACCESS_REVIEW_CYCLE_VALUES = ["one_time", "monthly", "quarterly", "semiannual", "annual"] as const;
+export const ACCESS_REVIEW_STATUS_VALUES = ["OPEN", "COMPLETED", "CANCELLED"] as const;
+export const ACCESS_REVIEW_DECISION_VALUES = ["PENDING", "CONFIRMED", "REVOKED", "EXCEPTION"] as const;
+export const ACCESS_REVIEW_ACTION_VALUES = [
+  "assign_backup_owner", "reassign_kb_owner", "review_or_revoke_member",
+  "review_or_downgrade_role", "review_or_revoke_api_key", "narrow_scope_or_rotate_key",
+] as const;
+
+export const LEGAL_HOLD_SCOPE_VALUES = ["tenant", "knowledge_base", "document", "document_version"] as const;
+export const LEGAL_HOLD_STATUS_VALUES = ["ACTIVE", "RELEASE_PENDING", "RELEASED"] as const;
+export const RETENTION_EXPIRY_ACTION_VALUES = ["delete", "keep_metadata_only"] as const;
+export const EDISCOVERY_STATUS_VALUES = ["QUEUED", "RUNNING", "COMPLETED", "FAILED", "EXPIRED"] as const;
 
 export type StatusValue = (typeof STATUS_VALUES)[number];
 
@@ -405,4 +458,55 @@ export function auditResourceLabel(t: TFunction, resource: string): string {
 
 export function statusTone(status: string): EnumTone {
   return STATUS_TONES[status] ?? "default";
+}
+
+export function accessReviewSeverityLabel(t: TFunction, severity: string): string {
+  return enumLabel(t, "access_review_severity", severity);
+}
+
+export function accessReviewFindingLabel(t: TFunction, category: string): string {
+  return enumLabel(t, "access_review_finding", category);
+}
+
+export function accessReviewSubjectTypeLabel(t: TFunction, subjectType: string): string {
+  return enumLabel(t, "access_review_subject_type", subjectType);
+}
+
+export function accessReviewCycleLabel(t: TFunction, cycle: string): string {
+  return enumLabel(t, "access_review_cycle", cycle);
+}
+
+export function accessReviewStatusLabel(t: TFunction, status: string): string {
+  return enumLabel(t, "access_review_status", status);
+}
+
+export function accessReviewDecisionLabel(t: TFunction, decision: string): string {
+  return enumLabel(t, "access_review_decision", decision);
+}
+
+export function accessReviewActionLabel(t: TFunction, action: string): string {
+  return enumLabel(t, "access_review_action", action);
+}
+
+export function accessReviewGrantRoleLabel(t: TFunction, role: string): string {
+  if (role === "api_key" || role === "scim_token") {
+    return accessReviewSubjectTypeLabel(t, role);
+  }
+  return roleLabel(t, role);
+}
+
+export function legalHoldScopeLabel(t: TFunction, scope: string): string {
+  return enumLabel(t, "legal_hold_scope", scope);
+}
+
+export function legalHoldStatusLabel(t: TFunction, status: string): string {
+  return enumLabel(t, "legal_hold_status", status);
+}
+
+export function retentionExpiryActionLabel(t: TFunction, action: string): string {
+  return enumLabel(t, "retention_expiry_action", action);
+}
+
+export function ediscoveryStatusLabel(t: TFunction, status: string): string {
+  return enumLabel(t, "ediscovery_status", status);
 }

@@ -103,6 +103,291 @@ components:
       required:
         - items
       type: object
+    AccessReviewCampaign:
+      properties:
+        completedAt:
+          format: date-time
+          type: string
+        completedBy:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        createdBy:
+          type: string
+        cycle:
+          type: string
+        description:
+          type: string
+        dueAt:
+          format: date-time
+          type: string
+        id:
+          type: string
+        name:
+          type: string
+        reviewerId:
+          type: string
+        scopeId:
+          type: string
+        scopeType:
+          type: string
+        staleDays:
+          type: integer
+        status:
+          type: string
+        summary:
+          $ref: '#/components/schemas/AccessReviewCampaignSummary'
+        tenantId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+        - createdAt
+        - createdBy
+        - cycle
+        - description
+        - dueAt
+        - id
+        - name
+        - reviewerId
+        - scopeId
+        - scopeType
+        - staleDays
+        - status
+        - summary
+        - tenantId
+        - updatedAt
+      type: object
+    AccessReviewCampaignCreateRequest:
+      properties:
+        cycle:
+          type: string
+        description:
+          type: string
+        dueAt:
+          format: date-time
+          type: string
+        name:
+          type: string
+        reviewerId:
+          type: string
+        scopeId:
+          type: string
+        scopeType:
+          type: string
+        staleDays:
+          type: integer
+      required:
+        - dueAt
+        - name
+      type: object
+    AccessReviewCampaignDetail:
+      properties:
+        campaign:
+          $ref: '#/components/schemas/AccessReviewCampaign'
+        items:
+          items:
+            $ref: '#/components/schemas/AccessReviewItem'
+          type: array
+      required:
+        - campaign
+        - items
+      type: object
+    AccessReviewCampaignList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/AccessReviewCampaign'
+          type: array
+      required:
+        - items
+      type: object
+    AccessReviewCampaignSummary:
+      properties:
+        confirmedItems:
+          type: integer
+        exceptionItems:
+          type: integer
+        pendingItems:
+          type: integer
+        revokedItems:
+          type: integer
+        riskItems:
+          type: integer
+        totalItems:
+          type: integer
+      required:
+        - confirmedItems
+        - exceptionItems
+        - pendingItems
+        - revokedItems
+        - riskItems
+        - totalItems
+      type: object
+    AccessReviewDecisionRequest:
+      properties:
+        decision:
+          type: string
+        exceptionExpiresAt:
+          format: date-time
+          type: string
+        reason:
+          type: string
+      required:
+        - decision
+      type: object
+    AccessReviewFinding:
+      properties:
+        category:
+          type: string
+        detail:
+          type: string
+        id:
+          type: string
+        knowledgeBaseId:
+          type: string
+        lastActivityAt:
+          format: date-time
+          type: string
+        recommendedAction:
+          type: string
+        severity:
+          type: string
+        subjectId:
+          type: string
+        subjectLabel:
+          type: string
+        subjectType:
+          type: string
+      required:
+        - category
+        - detail
+        - id
+        - recommendedAction
+        - severity
+        - subjectId
+        - subjectLabel
+        - subjectType
+      type: object
+    AccessReviewFindingsResponse:
+      properties:
+        findings:
+          items:
+            $ref: '#/components/schemas/AccessReviewFinding'
+          type: array
+        generatedAt:
+          format: date-time
+          type: string
+        inactiveDays:
+          type: integer
+        tenantId:
+          type: string
+      required:
+        - findings
+        - generatedAt
+        - inactiveDays
+        - tenantId
+      type: object
+    AccessReviewItem:
+      properties:
+        campaignId:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        decidedAt:
+          format: date-time
+          type: string
+        decidedBy:
+          type: string
+        decision:
+          type: string
+        decisionReason:
+          type: string
+        exceptionExpiresAt:
+          format: date-time
+          type: string
+        folderId:
+          type: string
+        grantedRole:
+          type: string
+        id:
+          type: string
+        knowledgeBaseId:
+          type: string
+        riskFlags:
+          items:
+            type: string
+          type: array
+        snapshot:
+          $ref: '#/components/schemas/AccessReviewItemSnapshot'
+        subjectId:
+          type: string
+        subjectLabel:
+          type: string
+        subjectType:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+        - campaignId
+        - createdAt
+        - decision
+        - id
+        - riskFlags
+        - snapshot
+        - subjectId
+        - subjectLabel
+        - subjectType
+        - updatedAt
+      type: object
+    AccessReviewItemSnapshot:
+      properties:
+        allowedMcpTools:
+          items:
+            type: string
+          type: array
+        capabilities:
+          items:
+            type: string
+          type: array
+        createdBy:
+          type: string
+        displayName:
+          type: string
+        email:
+          type: string
+        expiresAt:
+          format: date-time
+          type: string
+        folderName:
+          type: string
+        folderPath:
+          type: string
+        isOwner:
+          type: boolean
+        keyPrefix:
+          type: string
+        knowledgeBaseIds:
+          items:
+            type: string
+          type: array
+        knowledgeBaseName:
+          type: string
+        lastSeenAt:
+          format: date-time
+          type: string
+        lastUsedAt:
+          format: date-time
+          type: string
+        rateLimitPerMinute:
+          type: integer
+        status:
+          type: string
+      type: object
     AuditEvent:
       properties:
         action:
@@ -835,11 +1120,16 @@ components:
           type: string
         latestVersionId:
           type: string
+        metadataOnly:
+          type: boolean
         mimeType:
           type: string
         ownerId:
           type: string
         purgeAfter:
+          format: date-time
+          type: string
+        purgedContentAt:
           format: date-time
           type: string
         restoredAt:
@@ -1214,6 +1504,138 @@ components:
           type: array
         version:
           $ref: '#/components/schemas/DocumentVersion'
+      type: object
+    EDiscoveryDownloadLink:
+      properties:
+        bundleSha256:
+          type: string
+        downloadUrl:
+          type: string
+        expiresAt:
+          format: date-time
+          type: string
+        exportId:
+          type: string
+        manifestSha256:
+          type: string
+        sizeBytes:
+          format: int64
+          type: integer
+      required:
+        - bundleSha256
+        - downloadUrl
+        - expiresAt
+        - exportId
+        - manifestSha256
+        - sizeBytes
+      type: object
+    EDiscoveryExport:
+      properties:
+        auditEventCount:
+          type: integer
+        bundleSha256:
+          type: string
+        bundleSizeBytes:
+          format: int64
+          type: integer
+        caseNumber:
+          type: string
+        citationCount:
+          type: integer
+        completedAt:
+          format: date-time
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        custodian:
+          type: string
+        dateFrom:
+          format: date-time
+          type: string
+        dateTo:
+          format: date-time
+          type: string
+        documentCount:
+          type: integer
+        documentIds:
+          items:
+            type: string
+          type: array
+        errorCode:
+          type: string
+        errorMessage:
+          type: string
+        expiresAt:
+          format: date-time
+          type: string
+        id:
+          type: string
+        knowledgeBaseId:
+          type: string
+        legalHoldId:
+          type: string
+        manifestSha256:
+          type: string
+        requestedBy:
+          type: string
+        scopeDeclaration:
+          additionalProperties: true
+          type: object
+        startedAt:
+          format: date-time
+          type: string
+        status:
+          type: string
+        tenantId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+        versionCount:
+          type: integer
+      required:
+        - auditEventCount
+        - bundleSizeBytes
+        - citationCount
+        - createdAt
+        - documentCount
+        - id
+        - requestedBy
+        - status
+        - tenantId
+        - updatedAt
+        - versionCount
+      type: object
+    EDiscoveryExportCreateRequest:
+      properties:
+        caseNumber:
+          type: string
+        custodian:
+          type: string
+        dateFrom:
+          format: date-time
+          type: string
+        dateTo:
+          format: date-time
+          type: string
+        documentIds:
+          items:
+            type: string
+          type: array
+        knowledgeBaseId:
+          type: string
+        legalHoldId:
+          type: string
+      type: object
+    EDiscoveryExportList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/EDiscoveryExport'
+          type: array
+      required:
+        - items
       type: object
     EmbeddingMigrationStartRequest:
       properties:
@@ -1965,6 +2387,113 @@ components:
       required:
         - password
         - username
+      type: object
+    LegalHold:
+      properties:
+        caseNumber:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        createdBy:
+          type: string
+        custodian:
+          type: string
+        dualControl:
+          type: boolean
+        effectiveActive:
+          type: boolean
+        endsAt:
+          format: date-time
+          type: string
+        id:
+          type: string
+        reason:
+          type: string
+        releaseReason:
+          type: string
+        releaseRequestReason:
+          type: string
+        releaseRequestedAt:
+          format: date-time
+          type: string
+        releaseRequestedBy:
+          type: string
+        releasedAt:
+          format: date-time
+          type: string
+        releasedBy:
+          type: string
+        scopeId:
+          type: string
+        scopeType:
+          type: string
+        startsAt:
+          format: date-time
+          type: string
+        status:
+          type: string
+        tenantId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      required:
+        - caseNumber
+        - createdAt
+        - createdBy
+        - custodian
+        - dualControl
+        - effectiveActive
+        - id
+        - reason
+        - scopeId
+        - scopeType
+        - startsAt
+        - status
+        - tenantId
+        - updatedAt
+      type: object
+    LegalHoldCreateRequest:
+      properties:
+        caseNumber:
+          type: string
+        custodian:
+          type: string
+        dualControl:
+          type: boolean
+        endsAt:
+          format: date-time
+          type: string
+        reason:
+          type: string
+        scopeId:
+          type: string
+        scopeType:
+          type: string
+        startsAt:
+          format: date-time
+          type: string
+      required:
+        - caseNumber
+        - reason
+        - scopeType
+      type: object
+    LegalHoldList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/LegalHold'
+          type: array
+      required:
+        - items
+      type: object
+    LegalHoldReleaseRequest:
+      properties:
+        reason:
+          type: string
+      required:
+        - reason
       type: object
     MCPConnectionSummary:
       properties:
@@ -3125,6 +3654,63 @@ components:
       required:
         - expiresAt
         - token
+      type: object
+    RetentionPolicy:
+      properties:
+        autoExpireDays:
+          type: integer
+        dualControlRelease:
+          type: boolean
+        effectiveRetentionDays:
+          type: integer
+        expiryAction:
+          type: string
+        id:
+          type: string
+        knowledgeBaseId:
+          type: string
+        retentionDays:
+          type: integer
+        source:
+          type: string
+        tenantId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+        updatedBy:
+          type: string
+      required:
+        - autoExpireDays
+        - dualControlRelease
+        - effectiveRetentionDays
+        - expiryAction
+        - knowledgeBaseId
+        - retentionDays
+        - source
+        - tenantId
+      type: object
+    RetentionPolicyList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/RetentionPolicy'
+          type: array
+      required:
+        - items
+      type: object
+    RetentionPolicyUpsertRequest:
+      properties:
+        autoExpireDays:
+          type: integer
+        dualControlRelease:
+          type: boolean
+        expiryAction:
+          type: string
+        knowledgeBaseId:
+          type: string
+        retentionDays:
+          type: integer
       type: object
     RetrievalConfigOverride:
       properties:
@@ -4837,6 +5423,215 @@ info:
   version: 0.10.0
 openapi: 3.0.3
 paths:
+  /api/v1/access-reviews:
+    get:
+      operationId: get_access_reviews
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessReviewCampaignList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/access-reviews
+      tags:
+        - compliance
+    post:
+      operationId: post_access_reviews
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessReviewCampaignCreateRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessReviewCampaign'
+          description: Created
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/access-reviews
+      tags:
+        - compliance
+  /api/v1/access-reviews/{id}:
+    get:
+      operationId: get_access_reviews_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessReviewCampaignDetail'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/access-reviews/{id}
+      tags:
+        - compliance
+  /api/v1/access-reviews/{id}/cancel:
+    post:
+      operationId: post_access_reviews_id_cancel
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessReviewCampaign'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/access-reviews/{id}/cancel
+      tags:
+        - compliance
+  /api/v1/access-reviews/{id}/complete:
+    post:
+      operationId: post_access_reviews_id_complete
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessReviewCampaign'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/access-reviews/{id}/complete
+      tags:
+        - compliance
+  /api/v1/access-reviews/{id}/items/{itemId}/decision:
+    post:
+      operationId: post_access_reviews_id_items_itemId_decision
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: itemId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccessReviewDecisionRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessReviewItem'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/access-reviews/{id}/items/{itemId}/decision
+      tags:
+        - compliance
+  /api/v1/access-reviews/export:
+    get:
+      operationId: get_access_reviews_export
+      responses:
+        "200":
+          content:
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+          description: Original file bytes with the stored MIME type
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/access-reviews/export
+      tags:
+        - compliance
+  /api/v1/access-reviews/findings:
+    get:
+      operationId: get_access_reviews_findings
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessReviewFindingsResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/access-reviews/findings
+      tags:
+        - compliance
   /api/v1/api-keys:
     get:
       operationId: get_api_keys
@@ -5988,6 +6783,135 @@ paths:
       summary: POST /api/v1/documents/{id}/versions/{versionID}/activate
       tags:
         - documents
+  /api/v1/ediscovery/exports:
+    get:
+      operationId: get_ediscovery_exports
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EDiscoveryExportList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/ediscovery/exports
+      tags:
+        - compliance
+    post:
+      operationId: post_ediscovery_exports
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EDiscoveryExportCreateRequest'
+        required: true
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EDiscoveryExport'
+          description: Accepted
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/ediscovery/exports
+      tags:
+        - compliance
+  /api/v1/ediscovery/exports/{id}:
+    get:
+      operationId: get_ediscovery_exports_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EDiscoveryExport'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/ediscovery/exports/{id}
+      tags:
+        - compliance
+  /api/v1/ediscovery/exports/{id}/download:
+    get:
+      operationId: get_ediscovery_exports_id_download
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+          description: Original file bytes with the stored MIME type
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/ediscovery/exports/{id}/download
+      tags:
+        - compliance
+  /api/v1/ediscovery/exports/{id}/download-link:
+    post:
+      operationId: post_ediscovery_exports_id_download_link
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EDiscoveryDownloadLink'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/ediscovery/exports/{id}/download-link
+      tags:
+        - compliance
   /api/v1/folders/{folderID}:
     delete:
       operationId: delete_folders_folderID
@@ -7515,6 +8439,113 @@ paths:
       summary: GET /api/v1/knowledge-bases/{id}/wiki/runs
       tags:
         - projections
+  /api/v1/legal-holds:
+    get:
+      operationId: get_legal_holds
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LegalHoldList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/legal-holds
+      tags:
+        - compliance
+    post:
+      operationId: post_legal_holds
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LegalHoldCreateRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LegalHold'
+          description: Created
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/legal-holds
+      tags:
+        - compliance
+  /api/v1/legal-holds/{id}:
+    get:
+      operationId: get_legal_holds_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LegalHold'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/legal-holds/{id}
+      tags:
+        - compliance
+  /api/v1/legal-holds/{id}/release:
+    post:
+      operationId: post_legal_holds_id_release
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LegalHoldReleaseRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LegalHold'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/legal-holds/{id}/release
+      tags:
+        - compliance
   /api/v1/me:
     get:
       operationId: get_me
@@ -8283,6 +9314,53 @@ paths:
       summary: GET /api/v1/requests/{requestID}/events
       tags:
         - conversations
+  /api/v1/retention-policies:
+    get:
+      operationId: get_retention_policies
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetentionPolicyList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/retention-policies
+      tags:
+        - compliance
+    put:
+      operationId: put_retention_policies
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetentionPolicyUpsertRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetentionPolicy'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PUT /api/v1/retention-policies
+      tags:
+        - compliance
   /api/v1/scim/tokens:
     get:
       operationId: get_scim_tokens
@@ -9597,3 +10675,4 @@ tags:
   - name: operations
   - name: models
   - name: embedding-migration
+  - name: compliance

@@ -25,6 +25,8 @@ func Document(row models.Document) httpapi.Document {
 		DeletedBy:       row.DeletedBy,
 		PurgeAfter:      row.PurgeAfter,
 		RestoredAt:      row.RestoredAt,
+		MetadataOnly:    row.MetadataOnly,
+		PurgedContentAt: row.PurgedContentAt,
 		CreatedAt:       row.CreatedAt,
 		UpdatedAt:       row.UpdatedAt,
 	}

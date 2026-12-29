@@ -7,6 +7,8 @@ import "sort"
 // with both. task_inbox gained a real tenant_id in 0023, so it is a parent
 // table here, not a child scoped through pipeline/projection runs.
 var tenantTables = []string{
+	"access_review_campaigns",
+	"access_review_items",
 	"answer_jobs",
 	"api_keys",
 	"audit_logs",
@@ -21,6 +23,7 @@ var tenantTables = []string{
 	"document_tags",
 	"document_versions",
 	"documents",
+	"ediscovery_exports",
 	"embedding_migrations",
 	"evidence_packages",
 	"folder_acl_entries",
@@ -33,6 +36,7 @@ var tenantTables = []string{
 	"knowledge_bases",
 	"knowledge_index_records",
 	"knowledge_projection_states",
+	"legal_holds",
 	"mcp_tool_invocations",
 	"memberships",
 	"message_citations",
@@ -47,6 +51,7 @@ var tenantTables = []string{
 	"projection_changes",
 	"projection_generation_cache",
 	"projection_runs",
+	"retention_policies",
 	"retrieval_eval_runs",
 	"retrieval_feedback",
 	"scim_group_members",

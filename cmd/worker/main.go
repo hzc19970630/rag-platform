@@ -176,6 +176,10 @@ func main() {
 				recordAnswerFailure(logger, application, ctx, task, taskErr)
 				return
 			}
+			if task.Type() == queue.TaskTypeEDiscoveryExport {
+				logger.Warn("ediscovery_export_task_failed", "error", taskErr)
+				return
+			}
 			recordDeadLetter(logger, application, ctx, task, taskErr)
 		}),
 	})
@@ -350,6 +354,13 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 		logger.Error("maintenance_purge_failed", "error", err)
 	} else if purged > 0 {
 		logger.Info("maintenance_purge_complete", "purged", purged)
+	}
+	if application.LegalHold != nil {
+		if expiredExports, err := application.LegalHold.ExpireExports(ctx, 50); err != nil {
+			logger.Error("ediscovery_export_expiry_failed", "error", err)
+		} else if expiredExports > 0 {
+			logger.Info("ediscovery_exports_expired", "exports", expiredExports)
+		}
 	}
 	if expiredSessions, err := application.Ingestion.ExpireUploadSessions(ctx, time.Now(), 50); err != nil {
 		logger.Error("upload_session_expiry_failed", "error", err)

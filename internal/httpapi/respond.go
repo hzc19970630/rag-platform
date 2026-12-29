@@ -63,6 +63,9 @@ func writeError(c *gin.Context, err error) {
 	case errors.Is(err, apperror.ErrNotFound):
 		status = http.StatusNotFound
 		code = apperror.CodeNotFound
+	case errors.Is(err, apperror.ErrLegalHoldActive):
+		status = http.StatusConflict
+		code = apperror.CodeLegalHoldActive
 	case errors.Is(err, apperror.ErrConflict):
 		status = http.StatusConflict
 		code = apperror.CodeConflict

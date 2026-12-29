@@ -31,6 +31,18 @@ type Service struct {
 	quality      QualityGate
 	presets      PresetCatalog
 	uploads      UploadAborter
+	legalHold    LegalHoldChecker
+}
+
+// LegalHoldChecker blocks deleting a knowledge base covered by an active B32
+// legal hold (directly or via any document/version inside it).
+type LegalHoldChecker interface {
+	CheckKnowledgeBaseHold(ctx context.Context, tenantID, knowledgeBaseID string) (held bool, holdID, caseNumber string, err error)
+	RecordBlockedKBDeletion(ctx context.Context, principal authz.Principal, knowledgeBaseID, holdID, caseNumber string)
+}
+
+func (s *Service) SetLegalHoldChecker(checker LegalHoldChecker) {
+	s.legalHold = checker
 }
 
 // UploadAborter removes storage-side multipart uploads before the knowledge
@@ -642,6 +654,16 @@ func (s *Service) recordRetrievalConfigAudit(ctx context.Context, principal auth
 func (s *Service) Delete(ctx context.Context, principal authz.Principal, id string) error {
 	if _, err := s.authorizedScope(ctx, principal, id, "delete"); err != nil {
 		return err
+	}
+	if s.legalHold != nil {
+		held, holdID, caseNumber, err := s.legalHold.CheckKnowledgeBaseHold(ctx, principal.TenantID, id)
+		if err != nil {
+			return err
+		}
+		if held {
+			s.legalHold.RecordBlockedKBDeletion(ctx, principal, id, holdID, caseNumber)
+			return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, holdID, caseNumber)
+		}
 	}
 	// The tenant lock is the same one uploads take, so an in-flight upload
 	// either commits before the delete (and is cascaded) or starts after it and

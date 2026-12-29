@@ -253,6 +253,37 @@ func TestDeleteKnowledgeBase(t *testing.T) {
 	}
 }
 
+type stubKBLegalHold struct {
+	held     bool
+	recorded int
+}
+
+func (s *stubKBLegalHold) CheckKnowledgeBaseHold(_ context.Context, _, _ string) (bool, string, string, error) {
+	return s.held, "lh-kb", "CASE-KB-1", nil
+}
+
+func (s *stubKBLegalHold) RecordBlockedKBDeletion(_ context.Context, _ authz.Principal, _, _, _ string) {
+	s.recorded++
+}
+
+func TestDeleteKnowledgeBaseBlockedByLegalHold(t *testing.T) {
+	service, db := newKBFixture(t)
+	ctx := context.Background()
+	checker := &stubKBLegalHold{held: true}
+	service.SetLegalHoldChecker(checker)
+
+	if err := service.Delete(ctx, ownerA(), "kb-a"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("Delete under hold = %v, want ErrLegalHoldActive", err)
+	}
+	if checker.recorded != 1 {
+		t.Fatalf("expected 1 blocked audit recorded, got %d", checker.recorded)
+	}
+	var count int64
+	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb-a").Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("held knowledge base must remain intact: count=%d err=%v", count, err)
+	}
+}
+
 func TestKnowledgeBaseMembers(t *testing.T) {
 	t.Run("list", func(t *testing.T) {
 		service, _ := newKBFixture(t)

@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 179
+const businessRouteCount = 198
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -178,6 +178,12 @@ func TestOpenAPIDocumentsMigratedRequestBodies(t *testing.T) {
 	expected := map[string]string{
 		"POST /api/v1/api-keys":                                        "APIKeyCreateRequest",
 		"POST /api/v1/scim/tokens":                                     "SCIMTokenCreateRequest",
+		"POST /api/v1/access-reviews":                                  "AccessReviewCampaignCreateRequest",
+		"POST /api/v1/access-reviews/{id}/items/{itemId}/decision":     "AccessReviewDecisionRequest",
+		"POST /api/v1/legal-holds":                                     "LegalHoldCreateRequest",
+		"POST /api/v1/legal-holds/{id}/release":                        "LegalHoldReleaseRequest",
+		"PUT /api/v1/retention-policies":                               "RetentionPolicyUpsertRequest",
+		"POST /api/v1/ediscovery/exports":                              "EDiscoveryExportCreateRequest",
 		"POST /api/v1/auth/dev-login":                                  "DevLoginRequest",
 		"POST /api/v1/chunks/{chunkID}/revisions":                      "ChunkEditRequest",
 		"PATCH /api/v1/connectors/{id}":                                "ConnectorUpdateRequest",
@@ -246,6 +252,12 @@ func TestOpenAPIRequestSchemasMatchContractDTOs(t *testing.T) {
 	}{
 		{"POST /api/v1/api-keys", "APIKeyCreateRequest", contract.APIKeyCreateRequest{}},
 		{"POST /api/v1/scim/tokens", "SCIMTokenCreateRequest", contract.SCIMTokenCreateRequest{}},
+		{"POST /api/v1/access-reviews", "AccessReviewCampaignCreateRequest", contract.AccessReviewCampaignCreateRequest{}},
+		{"POST /api/v1/access-reviews/{id}/items/{itemId}/decision", "AccessReviewDecisionRequest", contract.AccessReviewDecisionRequest{}},
+		{"POST /api/v1/legal-holds", "LegalHoldCreateRequest", contract.LegalHoldCreateRequest{}},
+		{"POST /api/v1/legal-holds/{id}/release", "LegalHoldReleaseRequest", contract.LegalHoldReleaseRequest{}},
+		{"PUT /api/v1/retention-policies", "RetentionPolicyUpsertRequest", contract.RetentionPolicyUpsertRequest{}},
+		{"POST /api/v1/ediscovery/exports", "EDiscoveryExportCreateRequest", contract.EDiscoveryExportCreateRequest{}},
 		{"POST /api/v1/scim/v2/Users", "SCIMUserWriteRequest", contract.SCIMUserWriteRequest{}},
 		{"PATCH /api/v1/scim/v2/Users/{id}", "SCIMPatchRequest", contract.SCIMPatchRequest{}},
 		{"POST /api/v1/scim/v2/Groups", "SCIMGroupWriteRequest", contract.SCIMGroupWriteRequest{}},

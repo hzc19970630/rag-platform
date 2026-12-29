@@ -169,6 +169,65 @@ export function api<T>(path: string, init: ApiInit = {}): Promise<T> {
   });
 }
 
+function parseContentDispositionFilename(disposition: string): string | null {
+  if (!disposition) return null;
+  const starMatch = /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)/i.exec(disposition);
+  if (starMatch?.[1]) {
+    try {
+      return decodeURIComponent(starMatch[1].trim().replace(/^"(.*)"$/, "$1"));
+    } catch {
+      return starMatch[1].trim().replace(/^"(.*)"$/, "$1");
+    }
+  }
+  const quotedMatch = /filename\s*=\s*"([^"]+)"/i.exec(disposition);
+  if (quotedMatch?.[1]) return quotedMatch[1];
+  const bareMatch = /filename\s*=\s*([^;\r\n]+)/i.exec(disposition);
+  return bareMatch?.[1]?.trim() || null;
+}
+
+function inferDownloadFilename(contentType: string, fallbackFilename?: string): string {
+  if (fallbackFilename) return fallbackFilename;
+  const mime = contentType.split(";")[0].trim().toLowerCase();
+  switch (mime) {
+    case "text/csv":
+      return "export.csv";
+    case "application/json":
+      return "export.json";
+    case "application/zip":
+      return "export.zip";
+    case "text/plain":
+      return "export.txt";
+    default:
+      return "download.bin";
+  }
+}
+
+export function apiBlob(path: string, init: ApiInit & { fallbackFilename?: string } = {}): Promise<{ blob: Blob; filename: string }> {
+  const { fallbackFilename, ...restInit } = init;
+  return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS, ...restInit }, async (timedInit) => {
+    const response = await request(path, timedInit);
+    if (!response.ok) throw await toApiError(response);
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const contentType = response.headers.get("Content-Type") ?? "";
+    const filename = parseContentDispositionFilename(disposition) ?? inferDownloadFilename(contentType, fallbackFilename);
+    return {
+      blob: await response.blob(),
+      filename,
+    };
+  });
+}
+
+export function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function jsonInit(body: unknown, method = "POST"): RequestInit {
   return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }

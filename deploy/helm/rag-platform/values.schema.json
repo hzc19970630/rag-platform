@@ -50,6 +50,13 @@
             "groupRoleMap": { "type": "string" },
             "defaultRole": { "type": "string", "enum": ["", "owner", "admin", "member", "viewer"] }
           }
+        },
+        "compliance": {
+          "type": "object",
+          "properties": {
+            "ediscoveryDownloadTtlSeconds": { "type": "integer", "minimum": 1 },
+            "ediscoveryExportTtlHours": { "type": "integer", "minimum": 1 }
+          }
         }
       }
     },

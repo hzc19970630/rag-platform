@@ -197,6 +197,8 @@ type Document struct {
 	DeletedBy       string     `gorm:"size:64;not null;default:''" json:"deletedBy,omitempty"`
 	PurgeAfter      *time.Time `json:"purgeAfter,omitempty"`
 	RestoredAt      *time.Time `json:"restoredAt,omitempty"`
+	MetadataOnly    bool       `gorm:"column:metadata_only;not null" json:"metadataOnly"`
+	PurgedContentAt *time.Time `gorm:"column:purged_content_at" json:"purgedContentAt,omitempty"`
 	CreatedAt       time.Time  `gorm:"not null" json:"createdAt"`
 	UpdatedAt       time.Time  `gorm:"not null" json:"updatedAt"`
 }

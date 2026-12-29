@@ -251,6 +251,8 @@ func LoadFrom(lookup Lookup) Config {
 			StreamEventRetentionDays:     int(reader.nonNegative("STREAM_EVENT_RETENTION_DAYS", 7)),
 			TaskHistoryRetentionDays:     int(reader.nonNegative("TASK_HISTORY_RETENTION_DAYS", 90)),
 			UploadSessionRetentionDays:   int(reader.nonNegative("UPLOAD_SESSION_RETENTION_DAYS", 30)),
+			EDiscoveryDownloadTTLSeconds: int(reader.positive("EDISCOVERY_DOWNLOAD_TTL_SECONDS", 300)),
+			EDiscoveryExportTTLHours:     int(reader.positive("EDISCOVERY_EXPORT_TTL_HOURS", 24)),
 			OutboxMaxAttempts:            int(reader.positive("OUTBOX_MAX_ATTEMPTS", 10)),
 			OutboxBatchSize:              int(reader.positive("OUTBOX_BATCH_SIZE", 64)),
 			ReconcileIntervalSeconds:     int(reader.positive("RECONCILE_INTERVAL_SECONDS", 60)),

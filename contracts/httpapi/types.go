@@ -598,6 +598,8 @@ type Document struct {
 	DeletedBy       string     `json:"deletedBy,omitempty"`
 	PurgeAfter      *time.Time `json:"purgeAfter,omitempty"`
 	RestoredAt      *time.Time `json:"restoredAt,omitempty"`
+	MetadataOnly    bool       `json:"metadataOnly"`
+	PurgedContentAt *time.Time `json:"purgedContentAt,omitempty"`
 	CreatedAt       time.Time  `json:"createdAt"`
 	UpdatedAt       time.Time  `json:"updatedAt"`
 }

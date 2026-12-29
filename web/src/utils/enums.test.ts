@@ -2,7 +2,18 @@ import { describe, expect, it } from "vitest";
 import type { TFunction } from "i18next";
 import i18n from "../i18n";
 import {
+  ACCESS_REVIEW_ACTION_VALUES,
+  ACCESS_REVIEW_CYCLE_VALUES,
+  ACCESS_REVIEW_DECISION_VALUES,
+  ACCESS_REVIEW_FINDING_VALUES,
+  ACCESS_REVIEW_SEVERITY_VALUES,
+  ACCESS_REVIEW_STATUS_VALUES,
+  ACCESS_REVIEW_SUBJECT_TYPE_VALUES,
   CAPABILITY_VALUES,
+  EDISCOVERY_STATUS_VALUES,
+  LEGAL_HOLD_SCOPE_VALUES,
+  LEGAL_HOLD_STATUS_VALUES,
+  RETENTION_EXPIRY_ACTION_VALUES,
   ROLE_VALUES,
   API_KEY_STATUS_VALUES,
   AUDIT_ACTION_VALUES,
@@ -74,6 +85,39 @@ describe("enum registry", () => {
       for (const status of TABLE_PARSE_STATUS_VALUES) {
         expect(i18n.exists(enumLabelKey("table_parse_status", status), { lng: language }), `${language} table_parse_status.${status}`).toBe(true);
       }
+      for (const severity of ACCESS_REVIEW_SEVERITY_VALUES) {
+        expect(i18n.exists(enumLabelKey("access_review_severity", severity), { lng: language }), `${language} access_review_severity.${severity}`).toBe(true);
+      }
+      for (const finding of ACCESS_REVIEW_FINDING_VALUES) {
+        expect(i18n.exists(enumLabelKey("access_review_finding", finding), { lng: language }), `${language} access_review_finding.${finding}`).toBe(true);
+      }
+      for (const subjectType of ACCESS_REVIEW_SUBJECT_TYPE_VALUES) {
+        expect(i18n.exists(enumLabelKey("access_review_subject_type", subjectType), { lng: language }), `${language} access_review_subject_type.${subjectType}`).toBe(true);
+      }
+      for (const cycle of ACCESS_REVIEW_CYCLE_VALUES) {
+        expect(i18n.exists(enumLabelKey("access_review_cycle", cycle), { lng: language }), `${language} access_review_cycle.${cycle}`).toBe(true);
+      }
+      for (const status of ACCESS_REVIEW_STATUS_VALUES) {
+        expect(i18n.exists(enumLabelKey("access_review_status", status), { lng: language }), `${language} access_review_status.${status}`).toBe(true);
+      }
+      for (const decision of ACCESS_REVIEW_DECISION_VALUES) {
+        expect(i18n.exists(enumLabelKey("access_review_decision", decision), { lng: language }), `${language} access_review_decision.${decision}`).toBe(true);
+      }
+      for (const action of ACCESS_REVIEW_ACTION_VALUES) {
+        expect(i18n.exists(enumLabelKey("access_review_action", action), { lng: language }), `${language} access_review_action.${action}`).toBe(true);
+      }
+      for (const scope of LEGAL_HOLD_SCOPE_VALUES) {
+        expect(i18n.exists(enumLabelKey("legal_hold_scope", scope), { lng: language }), `${language} legal_hold_scope.${scope}`).toBe(true);
+      }
+      for (const status of LEGAL_HOLD_STATUS_VALUES) {
+        expect(i18n.exists(enumLabelKey("legal_hold_status", status), { lng: language }), `${language} legal_hold_status.${status}`).toBe(true);
+      }
+      for (const action of RETENTION_EXPIRY_ACTION_VALUES) {
+        expect(i18n.exists(enumLabelKey("retention_expiry_action", action), { lng: language }), `${language} retention_expiry_action.${action}`).toBe(true);
+      }
+      for (const status of EDISCOVERY_STATUS_VALUES) {
+        expect(i18n.exists(enumLabelKey("ediscovery_status", status), { lng: language }), `${language} ediscovery_status.${status}`).toBe(true);
+      }
     }
   });
 
@@ -86,10 +130,19 @@ describe("enum registry", () => {
       "model_fallback", "model_budget_updated", "model_budget_deleted", "model_budget_warning", "model_budget_blocked",
       "scim_user_created", "scim_user_updated", "scim_user_deactivated", "scim_user_deleted",
       "scim_group_created", "scim_group_updated", "scim_group_deleted",
+      "access_review_created", "access_review_confirmed", "access_review_revoked",
+      "access_review_exception", "access_review_completed", "access_review_cancelled", "access_review_exported",
+      "legal_hold_created", "legal_hold_release_requested", "legal_hold_released",
+      "retention_policy_updated", "ediscovery_export_requested", "ediscovery_export_completed",
+      "ediscovery_export_link_issued", "ediscovery_export_downloaded", "delete_object",
     ]) {
       expect(AUDIT_ACTION_VALUES).toContain(action);
     }
-    for (const resource of ["membership", "model_binding", "model_budget", "model_provider", "pipeline", "scim_token", "scim_user", "scim_group"]) {
+    for (const resource of [
+      "membership", "model_binding", "model_budget", "model_provider", "pipeline",
+      "scim_token", "scim_user", "scim_group",
+      "access_review", "access_review_item", "legal_hold", "retention_policy", "ediscovery_export", "knowledge_base",
+    ]) {
       expect(AUDIT_RESOURCE_VALUES).toContain(resource);
     }
   });

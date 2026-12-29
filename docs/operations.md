@@ -714,3 +714,19 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - 官方 Helm Chart 位于 `deploy/helm/rag-platform`（含 `values.yaml`、`values.schema.json`、`values-prod.yaml`、`values-airgap.yaml`），提供 `api`/`worker`/`docreader`/`tablehouse`/可选 `web`（`web/Dockerfile.prod`）的探针、`PodDisruptionBudget`、`HorizontalPodAutoscaler`、`NetworkPolicy`（`docreader` 强制 `egress: []` 零出站）、`Secret` 最小权限注入（生产强制 `secrets.existingSecret` + `enforce` RLS）以及 `pre-install`/`pre-upgrade` 迁移钩子。
 - `worker` 新增可选环境变量 `WORKER_HEALTH_ADDR`（默认关闭，K8s 默认通过 Downward API 绑定 `$(POD_IP):8081`）提供 `/healthz` 与 `/readyz` HTTP 探针；`METRICS_ADDR` 同样使用 `$(POD_IP):9091` 满足生产私网地址校验。
 - 详细部署、升级、回滚与验收命令见 [kubernetes.md](kubernetes.md)（静态门禁 `make helm-lint`、实集群演练 `make b2-acceptance`）。
+
+## 23. 访问复核与权限导出（B33）
+
+- **复核活动与快照**：通过「组织管理 → 访问复核」或 `/api/v1/access-reviews`（仅限会话鉴权的租户 Owner/Admin；被指派的复核人仅可查看与处置其负责的活动）按组织或知识库创建复核活动，创建瞬间批量快照租户成员（含最近会话活跃时间）、知识库成员、目录 ACL、API Key（含 `capabilities`、`knowledgeBaseIds`、`allowedMcpTools`、`expiresAt`、`lastUsedAt`）及 SCIM 令牌，全程不含明文密钥与哈希。
+- **失效发现（只读）**：`GET /api/v1/access-reviews/findings?inactiveDays=90` 识别长期未登录用户、长期未使用 API Key、无有效 Owner 的知识库、单一 Owner 租户及高权限角色/密钥；仅用于生成待复核清单，永不自动撤权。
+- **处置与即时撤权**：复核人可逐项确认（`confirm`）、标记例外（`exception`，强制填写原因与未来到期日）或撤销（`revoke`）。撤销在同一事务内清理对应权限并立即吊销目标 `auth_sessions` / `api_keys` / `scim_tokens`，随后立刻触发 `BumpRevision`，目标凭据下一次请求即刻失效（无需等待 TTL）；每一步处置与导出均写入 `audit_logs`。
+- **合规导出**：`GET /api/v1/access-reviews/export?format=json|csv[&campaignId=...]` 导出本租户权限快照或指定活动复核结果，CSV 自动执行公式注入中和（前缀 `=`/`+`/`-`/`@` 加单引号）。
+- **实栈验收命令**：`make b33-acceptance`（`scripts/b33_acceptance.sh`，隔离 PostgreSQL + `TENANT_RLS_MODE=enforce`）。
+
+## 24. 法律保留、数据保留策略与 eDiscovery（B32）
+
+- **法律保留强制拦截**：通过「组织管理 → 法律保留」或 `/api/v1/legal-holds`（仅限会话鉴权的租户 Owner/Admin）按组织、知识库、文档或文档版本维度创建法律保留；保留生效期间（含双人复核中的 `RELEASE_PENDING` 状态），API 软删除、强清（`POST /documents/:id/purge`）、递归删目录、删知识库、连接器外部墓碑、Worker `PurgeExpired` 以及对象存储 `Delete`/`DeletePrefix`（经 `GuardedObjectStore` 守卫）均返回稳定冲突码 `409 legal_hold_active` 并写入拒绝审计。
+- **单人 / 双人复核解除**：解除保留需填写原因并记录解除人与时间；开启 `dualControl`（可在单条保留或保留策略默认中启用）后，首位管理员调用 `POST /api/v1/legal-holds/:id/release` 将状态置为 `RELEASE_PENDING`（仍继续拦截删除），必须由另一位租户管理员二次审批方可变为 `RELEASED`（同人自批返回 `403` 并记拒绝审计）；解除后原保留清理策略由 Worker 自动恢复执行。
+- **数据保留策略配置**：`GET/PUT /api/v1/retention-policies` 支持配置租户默认与知识库级 `retentionDays`（0 继承 `DOCUMENT_RETENTION_DAYS`）、`autoExpireDays`（0 关闭）以及到期动作 `delete`（彻底删除）或 `keep_metadata_only`（删除原文件/解析对象、切片、证据包与向量索引，保留 `documents`/`document_versions` 元数据并标记 `metadata_only=true`，禁止恢复为在线正文）。
+- **异步 eDiscovery 导出与短期链接**：`POST /api/v1/ediscovery/exports` 强制限定至少一个范围条件（`legalHoldId`/`caseNumber`/`custodian`/`knowledgeBaseId`/`documentIds`），经 `authz.BuildScope` + `FilterReadable` 排除一切未授权文档后由 Worker 异步打包 ZIP（含 `scope_declaration.json`、`metadata/{documents,versions,citations,audit_logs}.jsonl`、`files/...`、`parsed/...`、`manifest.json` 及可供 `sha256sum -c` 逐文件校验的 `manifest.sha256`）。通过 `POST /api/v1/ediscovery/exports/:id/download-link` 签发与操作人、租户及导出 ID 绑定的短期 HMAC 下载链接（`EDISCOVERY_DOWNLOAD_TTL_SECONDS`，默认 `300` 秒；归档有效期 `EDISCOVERY_EXPORT_TTL_HOURS`，默认 `24` 小时，到期后由 Worker 维护循环自动清理）。
+- **实栈验收命令**：`make b32-acceptance`（`scripts/b32_acceptance.sh`，隔离 PostgreSQL + Redis + MinIO + API + Worker + `TENANT_RLS_MODE=enforce`）。

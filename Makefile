@@ -1,4 +1,4 @@
-.PHONY: deps quickstart quickstart-check quickstart-down dev-up dev-down logs migrate seed api-test web-install web-build test lint coverage coverage-gate nightly acceptance b1-acceptance b2-acceptance b3b2-acceptance helm-lint b15a-acceptance b15c-acceptance b6a-acceptance b6c-acceptance b22b-acceptance b30-acceptance b34-acceptance b35-acceptance b36-acceptance b38-acceptance b39-acceptance b40-acceptance b41-acceptance b42-acceptance b43-acceptance tool-matrix d3-acceptance b23-acceptance b24-acceptance d3-dataplane d3-dataplane-validate m0-acceptance m1-acceptance m2-acceptance m3-acceptance m4-acceptance m5-acceptance m6-acceptance m7-acceptance m7-eval m7-eval-validate m8-capacity m8-capacity-validate m13-dataplane m13-dataplane-validate m3-eval m3-eval-validate eval-validation-tests eval-validate eval-suite eval-public vector-recall-probe embed-index embed-check embed-rebuild embed-verify embed-acceptance m13-rls-setup m13-rls-acceptance m13-async-acceptance m13-backup-drill m13-pitr-drill m13-object-storage-drill m13-recovery-drills backup-postgres backup-basebackup m13-pitr-check m13-object-storage-check m13-object-storage-probe mcp-build mcp-test mcp-e2e openapi openapi-check openapi-ts openapi-ts-check observability-check
+.PHONY: deps quickstart quickstart-check quickstart-down dev-up dev-down logs migrate seed api-test web-install web-build test lint coverage coverage-gate nightly acceptance b1-acceptance b2-acceptance b3b2-acceptance b32-acceptance b33-acceptance helm-lint b15a-acceptance b15c-acceptance b6a-acceptance b6c-acceptance b22b-acceptance b30-acceptance b34-acceptance b35-acceptance b36-acceptance b38-acceptance b39-acceptance b40-acceptance b41-acceptance b42-acceptance b43-acceptance tool-matrix d3-acceptance b23-acceptance b24-acceptance d3-dataplane d3-dataplane-validate m0-acceptance m1-acceptance m2-acceptance m3-acceptance m4-acceptance m5-acceptance m6-acceptance m7-acceptance m7-eval m7-eval-validate m8-capacity m8-capacity-validate m13-dataplane m13-dataplane-validate m3-eval m3-eval-validate eval-validation-tests eval-validate eval-suite eval-public vector-recall-probe embed-index embed-check embed-rebuild embed-verify embed-acceptance m13-rls-setup m13-rls-acceptance m13-async-acceptance m13-backup-drill m13-pitr-drill m13-object-storage-drill m13-recovery-drills backup-postgres backup-basebackup m13-pitr-check m13-object-storage-check m13-object-storage-probe mcp-build mcp-test mcp-e2e openapi openapi-check openapi-ts openapi-ts-check observability-check
 
 # One-off Go container for test/lint. The module and build caches are named
 # volumes so modules are only downloaded once; override GO_PROXY if you are
@@ -254,6 +254,12 @@ b2-acceptance:
 
 b3b2-acceptance:
 	./scripts/b3b2_scim_acceptance.sh
+
+b32-acceptance:
+	./scripts/b32_acceptance.sh
+
+b33-acceptance:
+	./scripts/b33_acceptance.sh
 
 # Real v0.1.0 -> HEAD upgrade drill with locally built images. Creates two
 # detached worktrees and a disposable Compose project; never touches .env,

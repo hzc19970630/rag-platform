@@ -10,6 +10,9 @@ var (
 	ErrForbidden       = errors.New("forbidden")
 	ErrNotFound        = errors.New("not_found")
 	ErrConflict        = errors.New("conflict")
+	// ErrLegalHoldActive reports a deletion or purge blocked by an active
+	// litigation/regulatory hold (B32).
+	ErrLegalHoldActive = errors.New("legal_hold_active")
 	// ErrNotReady means the resource exists and is readable, but its content is
 	// not available yet (still processing, superseded or already consumed). The
 	// caller must show a status rather than partial content.

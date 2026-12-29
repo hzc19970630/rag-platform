@@ -52,7 +52,7 @@ helm upgrade --install rag-platform deploy/helm/rag-platform \
   --wait --timeout 10m
 ```
 
-推荐在生产环境中按 `images.<component>.digest=sha256:...` 固定每个发布镜像的摘要，并与 `release-manifest.txt` 保持一致（见 [releases.md](releases.md)）。若启用内建前端（`web.enabled=true`），可从 `web/Dockerfile.prod` 构建并推送前端镜像（`docker build -f web/Dockerfile.prod -t <registry>/rag-platform/web:v0.9.0 web`），或保持 `web.enabled=false` 继续通过外部 Nginx/CDN 托管 `rag-platform-web-<version>.tar.gz`。
+推荐在生产环境中按 `images.<component>.digest=sha256:...` 固定每个发布镜像的摘要，并与 `release-manifest.txt` 保持一致（见 [releases.md](releases.md)）。若启用内建前端（`web.enabled=true`），可从 `web/Dockerfile.prod` 构建并推送前端镜像（`docker build -f web/Dockerfile.prod -t <registry>/rag-platform/web:v0.10.0 web`），或保持 `web.enabled=false` 继续通过外部 Nginx/CDN 托管 `rag-platform-web-<version>.tar.gz`。
 
 ### 2.3 验证部署状态
 
@@ -73,9 +73,9 @@ kubectl logs -n rag-platform -l app.kubernetes.io/component=api --tail=50
 helm upgrade rag-platform deploy/helm/rag-platform \
   -n rag-platform \
   -f deploy/helm/rag-platform/values-prod.yaml \
-  --set images.api.tag=v0.9.0 \
-  --set images.docreader.tag=v0.9.0 \
-  --set images.tablehouse.tag=v0.9.0 \
+  --set images.api.tag=v0.10.0 \
+  --set images.docreader.tag=v0.10.0 \
+  --set images.tablehouse.tag=v0.10.0 \
   --wait --timeout 10m
 
 # 查看发布历史并回滚（兼容 expand 型迁移时直接切回上一修订）

@@ -29,6 +29,8 @@ const (
 	// TaskTypeEmbeddingMigration carries one batch step of a managed embedding
 	// migration. It runs in the maintenance pool because it is operator work.
 	TaskTypeEmbeddingMigration = tasks.TypeEmbeddingMigration
+	// TaskTypeEDiscoveryExport builds one asynchronous eDiscovery bundle.
+	TaskTypeEDiscoveryExport = tasks.TypeEDiscoveryExport
 
 	QueueIngestion   = "ingestion"
 	QueueInteractive = "interactive"
@@ -108,6 +110,30 @@ func (p *Publisher) EnqueueEmbeddingMigration(ctx context.Context, tenantID, mig
 	)
 	if err != nil && err != asynq.ErrTaskIDConflict {
 		return fmt.Errorf("enqueue embedding migration: %w", err)
+	}
+	return nil
+}
+
+// EnqueueEDiscoveryExport schedules asynchronous assembly of one eDiscovery
+// bundle on the maintenance pool. ExportID is the task ID so redelivery is idempotent.
+func (p *Publisher) EnqueueEDiscoveryExport(ctx context.Context, tenantID, exportID string) error {
+	payload, err := json.Marshal(tasks.EDiscoveryExport{
+		SchemaVersion: tasks.SchemaEDiscoveryExport,
+		TenantID:      tenantID,
+		ExportID:      exportID,
+		CreatedAt:     time.Now().UTC(),
+	})
+	if err != nil {
+		return fmt.Errorf("encode ediscovery export task: %w", err)
+	}
+	task := asynq.NewTask(TaskTypeEDiscoveryExport, payload)
+	_, err = p.client.EnqueueContext(ctx, task,
+		asynq.Queue(QueueMaintenance),
+		asynq.TaskID("ediscovery:"+exportID),
+		asynq.MaxRetry(3),
+	)
+	if err != nil && err != asynq.ErrTaskIDConflict {
+		return fmt.Errorf("enqueue ediscovery export: %w", err)
 	}
 	return nil
 }

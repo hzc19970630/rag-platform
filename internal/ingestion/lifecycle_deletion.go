@@ -33,6 +33,9 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, documen
 	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "delete"); err != nil {
 		return err
 	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "delete", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+		return err
+	}
 	return s.softDelete(ctx, document, principal.SubjectID)
 }
 
@@ -53,15 +56,51 @@ func (s *Service) TombstoneExternal(ctx context.Context, tenantID, documentID, a
 		}
 		return fmt.Errorf("load connector document: %w", err)
 	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, actorID, "delete", "", "", "", "connector"); err != nil {
+		return err
+	}
 	return s.softDelete(ctx, document, actorID)
+}
+
+func (s *Service) ensureNotUnderLegalHold(ctx context.Context, document models.Document, actorID, action, requestID, ipAddress, userAgent, source string) error {
+	return s.ensureNotUnderLegalHoldWithVersions(ctx, document, nil, actorID, action, requestID, ipAddress, userAgent, source)
+}
+
+func (s *Service) ensureNotUnderLegalHoldWithVersions(ctx context.Context, document models.Document, versionIDs []string, actorID, action, requestID, ipAddress, userAgent, source string) error {
+	if s.legalHold == nil {
+		return nil
+	}
+	match, err := s.legalHold.CheckDocumentHold(ctx, document.TenantID, document.KnowledgeBaseID, document.ID, versionIDs)
+	if err != nil {
+		return err
+	}
+	if match == nil {
+		return nil
+	}
+	actor := actorID
+	if actor == "" {
+		actor = document.OwnerID
+	}
+	s.legalHold.RecordBlockedDeletion(ctx, document.TenantID, actor, action, "document", document.ID, requestID, ipAddress, userAgent, *match, source)
+	return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+}
+
+func (s *Service) effectiveRetentionWindow(ctx context.Context, tenantID, knowledgeBaseID string) time.Duration {
+	if s.legalHold != nil {
+		if days, _, err := s.legalHold.ResolveRetention(ctx, tenantID, knowledgeBaseID); err == nil && days > 0 {
+			return time.Duration(days) * 24 * time.Hour
+		}
+	}
+	return s.retention
 }
 
 func (s *Service) softDelete(ctx context.Context, document models.Document, actorID string) error {
 	if document.DeletedAt != nil {
 		return s.invalidateDeletedDocument(ctx, document)
 	}
+	retentionWindow := s.effectiveRetentionWindow(ctx, document.TenantID, document.KnowledgeBaseID)
 	err := tenantdb.InTx(ctx, s.db, document.TenantID, func(tx *gorm.DB) error {
-		return s.softDeleteTx(tx, document, actorID, time.Now())
+		return s.softDeleteTx(tx, document, actorID, time.Now(), retentionWindow)
 	})
 	if err != nil {
 		return fmt.Errorf("delete document: %w", err)
@@ -85,11 +124,15 @@ func (s *Service) invalidateDeletedDocument(ctx context.Context, document models
 // softDeleteTx is the transaction body shared by single-document deletes and
 // the recursive folder delete, which must keep the whole subtree removal in one
 // critical section.
-func (s *Service) softDeleteTx(tx *gorm.DB, document models.Document, actorID string, now time.Time) error {
+func (s *Service) softDeleteTx(tx *gorm.DB, document models.Document, actorID string, now time.Time, retention ...time.Duration) error {
 	if document.DeletedAt != nil {
 		return nil
 	}
-	purgeAfter := now.Add(s.retention)
+	window := s.retention
+	if len(retention) > 0 && retention[0] > 0 {
+		window = retention[0]
+	}
+	purgeAfter := now.Add(window)
 	if err := tenantdb.MustScoped(tx, document.TenantID).Model(&models.Document{}).Where("id = ?", document.ID).Updates(map[string]any{
 		"status": StatusCancelled, "deleted_at": &now, "deleted_by": actorID,
 		"purge_after": &purgeAfter, "restored_at": nil, "updated_at": now,
@@ -135,6 +178,9 @@ func (s *Service) Restore(ctx context.Context, principal authz.Principal, docume
 	}
 	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write"); err != nil {
 		return models.Document{}, err
+	}
+	if document.MetadataOnly {
+		return models.Document{}, fmt.Errorf("%w: document content was purged under metadata-only retention policy", apperror.ErrConflict)
 	}
 	if document.DeletedAt == nil {
 		return document, nil
@@ -204,6 +250,9 @@ func (s *Service) Purge(ctx context.Context, principal authz.Principal, document
 	if document.DeletedAt == nil {
 		return apperror.Invalidf("document must be deleted before it can be purged")
 	}
+	if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "purge", principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
+		return err
+	}
 	if err := s.purgeDocument(ctx, document.TenantID, document.ID); err != nil {
 		return err
 	}
@@ -236,28 +285,317 @@ func (s *Service) recordDocumentAudit(ctx context.Context, principal authz.Princ
 }
 
 // PurgeExpired is the retention job. It returns the number of documents purged
-// and never touches a document whose purge_after is still in the future.
-
-// PurgeExpired is the retention job. It returns the number of documents purged
-// and never touches a document whose purge_after is still in the future.
+// (or reduced to metadata-only under retention policy), skips any document
+// covered by an active legal hold (writing batched denied audit events), and
+// uses bounded keyset pagination so a large set of held documents never causes
+// O(n^2) NOT IN scans or unbounded maintenance ticks.
 func (s *Service) PurgeExpired(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	var documents []models.Document
-	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge expired documents across tenants").
-		Where("deleted_at IS NOT NULL AND purge_after IS NOT NULL AND purge_after <= ?", time.Now()).
-		Order("purge_after").Limit(limit).Find(&documents).Error; err != nil {
-		return 0, fmt.Errorf("list expired documents: %w", err)
-	}
 	purged := 0
-	for _, document := range documents {
-		if err := s.purgeDocument(ctx, document.TenantID, document.ID); err != nil {
-			return purged, err
+	if s.legalHold != nil {
+		autoPurged, err := s.applyAutoExpirePolicies(ctx, limit)
+		if err != nil {
+			return autoPurged, err
 		}
-		purged++
+		purged += autoPurged
+		if purged >= limit {
+			return purged, nil
+		}
+	}
+
+	const maxScanRounds = 4
+	remaining := limit - purged
+	now := time.Now()
+	actionCache := map[string]string{}
+	seenDocs := map[string]struct{}{}
+	var cursorAfter *time.Time
+	cursorID := ""
+
+	for round := 0; round < maxScanRounds && remaining > 0; round++ {
+		batchLimit := remaining
+		query := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge expired documents across tenants").
+			Where("deleted_at IS NOT NULL AND purge_after IS NOT NULL AND purge_after <= ? AND metadata_only = ?", now, false)
+		if cursorAfter != nil {
+			query = query.Where("(purge_after > ? OR (purge_after = ? AND id > ?))", *cursorAfter, *cursorAfter, cursorID)
+		}
+		var documents []models.Document
+		if err := query.Order("purge_after ASC, id ASC").Limit(batchLimit).Find(&documents).Error; err != nil {
+			return purged, fmt.Errorf("list expired documents: %w", err)
+		}
+		if len(documents) == 0 {
+			break
+		}
+		last := documents[len(documents)-1]
+		if last.PurgeAfter != nil {
+			ts := *last.PurgeAfter
+			cursorAfter = &ts
+		}
+		cursorID = last.ID
+
+		heldByDoc := s.batchCheckHeldAcrossTenants(ctx, documents)
+		blockedByTenant := map[string][]BlockedDeletionRecord{}
+		for _, document := range documents {
+			if _, dup := seenDocs[document.ID]; dup {
+				continue
+			}
+			seenDocs[document.ID] = struct{}{}
+			if match, held := heldByDoc[document.ID]; held {
+				blockedByTenant[document.TenantID] = append(blockedByTenant[document.TenantID], BlockedDeletionRecord{
+					ActorID:      document.OwnerID,
+					Action:       "purge",
+					ResourceType: "document",
+					ResourceID:   document.ID,
+					Match:        match,
+					Source:       "retention_worker",
+				})
+				continue
+			}
+			action := s.cachedExpiryAction(ctx, document.TenantID, document.KnowledgeBaseID, actionCache)
+			if err := s.executeDocumentExpiry(ctx, document, action); err != nil {
+				if errors.Is(err, apperror.ErrLegalHoldActive) {
+					continue
+				}
+				s.flushBlockedAudits(ctx, blockedByTenant)
+				return purged, err
+			}
+			purged++
+			remaining--
+		}
+		s.flushBlockedAudits(ctx, blockedByTenant)
+		if len(documents) < batchLimit {
+			break
+		}
 	}
 	return purged, nil
+}
+
+func (s *Service) cachedExpiryAction(ctx context.Context, tenantID, kbID string, cache map[string]string) string {
+	if s.legalHold == nil {
+		return "delete"
+	}
+	key := tenantID + "\x00" + kbID
+	if cached, ok := cache[key]; ok {
+		return cached
+	}
+	action := "delete"
+	if _, resolved, err := s.legalHold.ResolveRetention(ctx, tenantID, kbID); err == nil && resolved != "" {
+		action = resolved
+	}
+	cache[key] = action
+	return action
+}
+
+func (s *Service) flushBlockedAudits(ctx context.Context, byTenant map[string][]BlockedDeletionRecord) {
+	if s.legalHold == nil || len(byTenant) == 0 {
+		return
+	}
+	for tenantID, records := range byTenant {
+		if len(records) > 0 {
+			s.legalHold.RecordBlockedDeletions(ctx, tenantID, records)
+		}
+	}
+}
+
+func (s *Service) applyAutoExpirePolicies(ctx context.Context, limit int) (int, error) {
+	rules, err := s.legalHold.ListAutoExpirePolicies(ctx)
+	if err != nil || len(rules) == 0 {
+		return 0, err
+	}
+	const maxScanRounds = 4
+	now := time.Now()
+	processed := 0
+	for _, rule := range rules {
+		if processed >= limit || rule.AutoExpireDays <= 0 {
+			continue
+		}
+		cutoff := now.Add(-time.Duration(rule.AutoExpireDays) * 24 * time.Hour)
+		seenDocs := map[string]struct{}{}
+		var cursorCreated *time.Time
+		cursorID := ""
+
+		for round := 0; round < maxScanRounds && processed < limit; round++ {
+			batchLimit := limit - processed
+			query := tenantdb.MustScoped(s.db.WithContext(ctx), rule.TenantID).
+				Where("deleted_at IS NULL AND metadata_only = ? AND created_at <= ?", false, cutoff)
+			if rule.KnowledgeBaseID != "" {
+				query = query.Where("knowledge_base_id = ?", rule.KnowledgeBaseID)
+			} else if len(rule.ExcludedKnowledgeBaseIDs) > 0 {
+				query = query.Where("knowledge_base_id NOT IN ?", rule.ExcludedKnowledgeBaseIDs)
+			}
+			if cursorCreated != nil {
+				query = query.Where("(created_at > ? OR (created_at = ? AND id > ?))", *cursorCreated, *cursorCreated, cursorID)
+			}
+			var candidates []models.Document
+			if err := query.Order("created_at ASC, id ASC").Limit(batchLimit).Find(&candidates).Error; err != nil {
+				return processed, fmt.Errorf("list auto-expire documents: %w", err)
+			}
+			if len(candidates) == 0 {
+				break
+			}
+			last := candidates[len(candidates)-1]
+			ts := last.CreatedAt
+			cursorCreated = &ts
+			cursorID = last.ID
+
+			heldMap, err := s.legalHold.BatchHeldDocumentIDs(ctx, rule.TenantID, candidates)
+			if err != nil {
+				return processed, err
+			}
+			blocked := make([]BlockedDeletionRecord, 0)
+			for _, doc := range candidates {
+				if _, dup := seenDocs[doc.ID]; dup {
+					continue
+				}
+				seenDocs[doc.ID] = struct{}{}
+				if match, held := heldMap[doc.ID]; held {
+					blocked = append(blocked, BlockedDeletionRecord{
+						ActorID:      doc.OwnerID,
+						Action:       "purge",
+						ResourceType: "document",
+						ResourceID:   doc.ID,
+						Match:        match,
+						Source:       "retention_worker",
+					})
+					continue
+				}
+				if err := s.executeDocumentExpiry(ctx, doc, rule.ExpiryAction); err != nil {
+					if errors.Is(err, apperror.ErrLegalHoldActive) {
+						continue
+					}
+					if len(blocked) > 0 {
+						s.legalHold.RecordBlockedDeletions(ctx, rule.TenantID, blocked)
+					}
+					return processed, err
+				}
+				processed++
+			}
+			if len(blocked) > 0 {
+				s.legalHold.RecordBlockedDeletions(ctx, rule.TenantID, blocked)
+			}
+			if len(candidates) < batchLimit {
+				break
+			}
+		}
+	}
+	return processed, nil
+}
+
+func (s *Service) batchCheckHeldAcrossTenants(ctx context.Context, docs []models.Document) map[string]LegalHoldMatch {
+	result := map[string]LegalHoldMatch{}
+	if s.legalHold == nil || len(docs) == 0 {
+		return result
+	}
+	byTenant := map[string][]models.Document{}
+	for _, doc := range docs {
+		byTenant[doc.TenantID] = append(byTenant[doc.TenantID], doc)
+	}
+	for tenantID, tenantDocs := range byTenant {
+		held, err := s.legalHold.BatchHeldDocumentIDs(ctx, tenantID, tenantDocs)
+		if err != nil {
+			continue
+		}
+		for docID, match := range held {
+			result[docID] = match
+		}
+	}
+	return result
+}
+
+func (s *Service) executeDocumentExpiry(ctx context.Context, document models.Document, action string) error {
+	if action == "keep_metadata_only" {
+		return s.purgeDocumentContentKeepMetadata(ctx, document)
+	}
+	return s.purgeDocument(ctx, document.TenantID, document.ID)
+}
+
+func (s *Service) purgeDocumentContentKeepMetadata(ctx context.Context, document models.Document) error {
+	var versions []models.DocumentVersion
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), document.TenantID).Where("document_id = ?", document.ID).Find(&versions).Error; err != nil {
+		return fmt.Errorf("load versions for metadata-only purge: %w", err)
+	}
+	versionIDs := make([]string, 0, len(versions))
+	for _, version := range versions {
+		versionIDs = append(versionIDs, version.ID)
+	}
+	if err := s.ensureNotUnderLegalHoldWithVersions(ctx, document, versionIDs, document.OwnerID, "purge", "", "", "", "retention_worker"); err != nil {
+		return err
+	}
+	for _, version := range versions {
+		if version.SourceObjectKey != "" {
+			if err := s.objects.Delete(ctx, version.SourceObjectKey); err != nil {
+				return err
+			}
+		}
+		if version.NormalizedKey != "" {
+			if err := s.objects.Delete(ctx, version.NormalizedKey); err != nil {
+				return err
+			}
+		}
+	}
+	if s.tablePrefix != "" && len(versions) > 0 {
+		prefix := fmt.Sprintf("%s/tenant=%s/kb=%s/doc=%s/", s.tablePrefix, document.TenantID, versions[0].KnowledgeBaseID, document.ID)
+		if err := s.objects.DeletePrefix(ctx, prefix); err != nil {
+			return err
+		}
+	}
+	now := time.Now()
+	err := tenantdb.InTx(ctx, s.db, document.TenantID, func(tx *gorm.DB) error {
+		if len(versionIDs) > 0 {
+			if tx.Migrator().HasTable(&models.ChunkRevision{}) {
+				if err := tenantdb.MustScoped(tx, document.TenantID).Where("chunk_id IN (?)",
+					tenantdb.MustScoped(tx, document.TenantID).Table("chunks").Select("id").Where("document_version_id IN ?", versionIDs),
+				).Delete(&models.ChunkRevision{}).Error; err != nil {
+					return err
+				}
+			}
+			if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.Chunk{}).Error; err != nil {
+				return err
+			}
+			if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.EvidencePackage{}).Error; err != nil {
+				return err
+			}
+			if tx.Migrator().HasTable(&models.TableRow{}) {
+				if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableRow{}).Error; err != nil {
+					return err
+				}
+			}
+		}
+		deletedAt := document.DeletedAt
+		if deletedAt == nil {
+			deletedAt = &now
+		}
+		if err := tenantdb.MustScoped(tx, document.TenantID).Model(&models.Document{}).Where("id = ?", document.ID).Updates(map[string]any{
+			"status":            StatusCancelled,
+			"deleted_at":        deletedAt,
+			"purge_after":       nil,
+			"metadata_only":     true,
+			"purged_content_at": &now,
+			"updated_at":        now,
+		}).Error; err != nil {
+			return err
+		}
+		if _, err := projectionintent.RecordTx(tx, projectionintent.Input{
+			TenantID: document.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, Kind: projectionintent.KindDelete,
+			DocumentID: document.ID, DocumentVersionID: document.LatestVersionID,
+		}); err != nil {
+			return err
+		}
+		return cancelDocumentPipelines(tx, document.TenantID, document.ID)
+	})
+	if err != nil {
+		return fmt.Errorf("purge document content keep metadata: %w", err)
+	}
+	if s.index != nil {
+		for _, versionID := range versionIDs {
+			if err := s.index.DeleteVersion(ctx, versionID); err != nil {
+				slog.Warn("index_delete_failed", "document_id", document.ID, "document_version_id", versionID, "error", err)
+			}
+		}
+	}
+	_ = s.invalidateDeletedDocument(ctx, document)
+	return nil
 }
 
 func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string) error {
@@ -268,6 +606,14 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 	versionIDs := make([]string, 0, len(versions))
 	for _, version := range versions {
 		versionIDs = append(versionIDs, version.ID)
+	}
+	var doc models.Document
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id = ?", documentID).First(&doc).Error; err == nil {
+		if holdErr := s.ensureNotUnderLegalHoldWithVersions(ctx, doc, versionIDs, doc.OwnerID, "purge", "", "", "", "retention_worker"); holdErr != nil {
+			return holdErr
+		}
+	}
+	for _, version := range versions {
 		if version.SourceObjectKey != "" {
 			if err := s.objects.Delete(ctx, version.SourceObjectKey); err != nil {
 				return err

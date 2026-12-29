@@ -150,6 +150,10 @@ app:
     groupRoleMap: ""
     defaultRole: ""
 
+  compliance:
+    ediscoveryDownloadTtlSeconds: 300
+    ediscoveryExportTtlHours: 24
+
   otel:
     exporterEndpoint: ""
     serviceName: "rag-platform"

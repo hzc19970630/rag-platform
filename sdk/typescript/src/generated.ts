@@ -4,6 +4,126 @@
  */
 
 export interface paths {
+    "/api/v1/access-reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/access-reviews */
+        get: operations["get_access_reviews"];
+        put?: never;
+        /** POST /api/v1/access-reviews */
+        post: operations["post_access_reviews"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/access-reviews/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/access-reviews/{id} */
+        get: operations["get_access_reviews_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/access-reviews/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/access-reviews/{id}/cancel */
+        post: operations["post_access_reviews_id_cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/access-reviews/{id}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/access-reviews/{id}/complete */
+        post: operations["post_access_reviews_id_complete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/access-reviews/{id}/items/{itemId}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/access-reviews/{id}/items/{itemId}/decision */
+        post: operations["post_access_reviews_id_items_itemId_decision"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/access-reviews/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/access-reviews/export */
+        get: operations["get_access_reviews_export"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/access-reviews/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/access-reviews/findings */
+        get: operations["get_access_reviews_findings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/api-keys": {
         parameters: {
             query?: never;
@@ -666,6 +786,75 @@ export interface paths {
         put?: never;
         /** POST /api/v1/documents/{id}/versions/{versionID}/activate */
         post: operations["post_documents_id_versions_versionID_activate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ediscovery/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/ediscovery/exports */
+        get: operations["get_ediscovery_exports"];
+        put?: never;
+        /** POST /api/v1/ediscovery/exports */
+        post: operations["post_ediscovery_exports"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ediscovery/exports/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/ediscovery/exports/{id} */
+        get: operations["get_ediscovery_exports_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ediscovery/exports/{id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/ediscovery/exports/{id}/download */
+        get: operations["get_ediscovery_exports_id_download"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ediscovery/exports/{id}/download-link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/ediscovery/exports/{id}/download-link */
+        post: operations["post_ediscovery_exports_id_download_link"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1397,6 +1586,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/legal-holds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/legal-holds */
+        get: operations["get_legal_holds"];
+        put?: never;
+        /** POST /api/v1/legal-holds */
+        post: operations["post_legal_holds"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/legal-holds/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/legal-holds/{id} */
+        get: operations["get_legal_holds_id"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/legal-holds/{id}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/legal-holds/{id}/release */
+        post: operations["post_legal_holds_id_release"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -1806,6 +2047,24 @@ export interface paths {
         /** GET /api/v1/requests/{requestID}/events */
         get: operations["get_requests_requestID_events"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/retention-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/retention-policies */
+        get: operations["get_retention_policies"];
+        /** PUT /api/v1/retention-policies */
+        put: operations["put_retention_policies"];
         post?: never;
         delete?: never;
         options?: never;
@@ -2428,6 +2687,125 @@ export interface components {
         APIKeyList: {
             items: components["schemas"]["APIKey"][];
         };
+        AccessReviewCampaign: {
+            /** Format: date-time */
+            completedAt?: string;
+            completedBy?: string;
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: string;
+            cycle: string;
+            description: string;
+            /** Format: date-time */
+            dueAt: string;
+            id: string;
+            name: string;
+            reviewerId: string;
+            scopeId: string;
+            scopeType: string;
+            staleDays: number;
+            status: string;
+            summary: components["schemas"]["AccessReviewCampaignSummary"];
+            tenantId: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        AccessReviewCampaignCreateRequest: {
+            cycle?: string;
+            description?: string;
+            /** Format: date-time */
+            dueAt: string;
+            name: string;
+            reviewerId?: string;
+            scopeId?: string;
+            scopeType?: string;
+            staleDays?: number;
+        };
+        AccessReviewCampaignDetail: {
+            campaign: components["schemas"]["AccessReviewCampaign"];
+            items: components["schemas"]["AccessReviewItem"][];
+        };
+        AccessReviewCampaignList: {
+            items: components["schemas"]["AccessReviewCampaign"][];
+        };
+        AccessReviewCampaignSummary: {
+            confirmedItems: number;
+            exceptionItems: number;
+            pendingItems: number;
+            revokedItems: number;
+            riskItems: number;
+            totalItems: number;
+        };
+        AccessReviewDecisionRequest: {
+            decision: string;
+            /** Format: date-time */
+            exceptionExpiresAt?: string;
+            reason?: string;
+        };
+        AccessReviewFinding: {
+            category: string;
+            detail: string;
+            id: string;
+            knowledgeBaseId?: string;
+            /** Format: date-time */
+            lastActivityAt?: string;
+            recommendedAction: string;
+            severity: string;
+            subjectId: string;
+            subjectLabel: string;
+            subjectType: string;
+        };
+        AccessReviewFindingsResponse: {
+            findings: components["schemas"]["AccessReviewFinding"][];
+            /** Format: date-time */
+            generatedAt: string;
+            inactiveDays: number;
+            tenantId: string;
+        };
+        AccessReviewItem: {
+            campaignId: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            decidedAt?: string;
+            decidedBy?: string;
+            decision: string;
+            decisionReason?: string;
+            /** Format: date-time */
+            exceptionExpiresAt?: string;
+            folderId?: string;
+            grantedRole?: string;
+            id: string;
+            knowledgeBaseId?: string;
+            riskFlags: string[];
+            snapshot: components["schemas"]["AccessReviewItemSnapshot"];
+            subjectId: string;
+            subjectLabel: string;
+            subjectType: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        AccessReviewItemSnapshot: {
+            allowedMcpTools?: string[];
+            capabilities?: string[];
+            createdBy?: string;
+            displayName?: string;
+            email?: string;
+            /** Format: date-time */
+            expiresAt?: string;
+            folderName?: string;
+            folderPath?: string;
+            isOwner?: boolean;
+            keyPrefix?: string;
+            knowledgeBaseIds?: string[];
+            knowledgeBaseName?: string;
+            /** Format: date-time */
+            lastSeenAt?: string;
+            /** Format: date-time */
+            lastUsedAt?: string;
+            rateLimitPerMinute?: number;
+            status?: string;
+        };
         AuditEvent: {
             action?: string;
             actorId?: string;
@@ -2795,10 +3173,13 @@ export interface components {
             indexMode?: string;
             knowledgeBaseId?: string;
             latestVersionId?: string;
+            metadataOnly?: boolean;
             mimeType?: string;
             ownerId?: string;
             /** Format: date-time */
             purgeAfter?: string;
+            /** Format: date-time */
+            purgedContentAt?: string;
             /** Format: date-time */
             restoredAt?: string;
             status?: string;
@@ -2995,6 +3376,68 @@ export interface components {
             pipeline?: components["schemas"]["PipelineRun"];
             stages?: components["schemas"]["StageRun"][];
             version?: components["schemas"]["DocumentVersion"];
+        };
+        EDiscoveryDownloadLink: {
+            bundleSha256: string;
+            downloadUrl: string;
+            /** Format: date-time */
+            expiresAt: string;
+            exportId: string;
+            manifestSha256: string;
+            /** Format: int64 */
+            sizeBytes: number;
+        };
+        EDiscoveryExport: {
+            auditEventCount: number;
+            bundleSha256?: string;
+            /** Format: int64 */
+            bundleSizeBytes: number;
+            caseNumber?: string;
+            citationCount: number;
+            /** Format: date-time */
+            completedAt?: string;
+            /** Format: date-time */
+            createdAt: string;
+            custodian?: string;
+            /** Format: date-time */
+            dateFrom?: string;
+            /** Format: date-time */
+            dateTo?: string;
+            documentCount: number;
+            documentIds?: string[];
+            errorCode?: string;
+            errorMessage?: string;
+            /** Format: date-time */
+            expiresAt?: string;
+            id: string;
+            knowledgeBaseId?: string;
+            legalHoldId?: string;
+            manifestSha256?: string;
+            requestedBy: string;
+            scopeDeclaration?: {
+                [key: string]: unknown;
+            };
+            /** Format: date-time */
+            startedAt?: string;
+            status: string;
+            tenantId: string;
+            /** Format: date-time */
+            updatedAt: string;
+            versionCount: number;
+        };
+        EDiscoveryExportCreateRequest: {
+            caseNumber?: string;
+            custodian?: string;
+            /** Format: date-time */
+            dateFrom?: string;
+            /** Format: date-time */
+            dateTo?: string;
+            documentIds?: string[];
+            knowledgeBaseId?: string;
+            legalHoldId?: string;
+        };
+        EDiscoveryExportList: {
+            items: components["schemas"]["EDiscoveryExport"][];
         };
         EmbeddingMigrationStartRequest: {
             targetModel: string;
@@ -3367,6 +3810,53 @@ export interface components {
         LDAPLoginRequest: {
             password: string;
             username: string;
+        };
+        LegalHold: {
+            caseNumber: string;
+            /** Format: date-time */
+            createdAt: string;
+            createdBy: string;
+            custodian: string;
+            dualControl: boolean;
+            effectiveActive: boolean;
+            /** Format: date-time */
+            endsAt?: string;
+            id: string;
+            reason: string;
+            releaseReason?: string;
+            releaseRequestReason?: string;
+            /** Format: date-time */
+            releaseRequestedAt?: string;
+            releaseRequestedBy?: string;
+            /** Format: date-time */
+            releasedAt?: string;
+            releasedBy?: string;
+            scopeId: string;
+            scopeType: string;
+            /** Format: date-time */
+            startsAt: string;
+            status: string;
+            tenantId: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        LegalHoldCreateRequest: {
+            caseNumber: string;
+            custodian?: string;
+            dualControl?: boolean;
+            /** Format: date-time */
+            endsAt?: string;
+            reason: string;
+            scopeId?: string;
+            scopeType: string;
+            /** Format: date-time */
+            startsAt?: string;
+        };
+        LegalHoldList: {
+            items: components["schemas"]["LegalHold"][];
+        };
+        LegalHoldReleaseRequest: {
+            reason: string;
         };
         MCPConnectionSummary: {
             allowedMcpTools?: string[];
@@ -3974,6 +4464,30 @@ export interface components {
             /** Format: date-time */
             expiresAt: string;
             token: string;
+        };
+        RetentionPolicy: {
+            autoExpireDays: number;
+            dualControlRelease: boolean;
+            effectiveRetentionDays: number;
+            expiryAction: string;
+            id?: string;
+            knowledgeBaseId: string;
+            retentionDays: number;
+            source: string;
+            tenantId: string;
+            /** Format: date-time */
+            updatedAt?: string;
+            updatedBy?: string;
+        };
+        RetentionPolicyList: {
+            items: components["schemas"]["RetentionPolicy"][];
+        };
+        RetentionPolicyUpsertRequest: {
+            autoExpireDays?: number;
+            dualControlRelease?: boolean;
+            expiryAction?: string;
+            knowledgeBaseId?: string;
+            retentionDays?: number;
         };
         RetrievalConfigOverride: {
             adjacent_expansion?: number;
@@ -4818,6 +5332,215 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_access_reviews: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReviewCampaignList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_access_reviews: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessReviewCampaignCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReviewCampaign"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_access_reviews_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReviewCampaignDetail"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_access_reviews_id_cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReviewCampaign"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_access_reviews_id_complete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReviewCampaign"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_access_reviews_id_items_itemId_decision: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                itemId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessReviewDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReviewItem"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_access_reviews_export: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Original file bytes with the stored MIME type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_access_reviews_findings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AccessReviewFindingsResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
     get_api_keys: {
         parameters: {
             query?: never;
@@ -5941,6 +6664,136 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DocumentView"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_ediscovery_exports: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EDiscoveryExportList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_ediscovery_exports: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EDiscoveryExportCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EDiscoveryExport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_ediscovery_exports_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EDiscoveryExport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_ediscovery_exports_id_download: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Original file bytes with the stored MIME type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_ediscovery_exports_id_download_link: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EDiscoveryDownloadLink"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -7390,6 +8243,114 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    get_legal_holds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LegalHoldList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_legal_holds: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LegalHoldCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LegalHold"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_legal_holds_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LegalHold"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_legal_holds_id_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LegalHoldReleaseRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LegalHold"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
     get_me: {
         parameters: {
             query?: never;
@@ -8192,6 +9153,58 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": components["schemas"]["StreamEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_retention_policies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionPolicyList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    put_retention_policies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RetentionPolicyUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionPolicy"];
                 };
             };
             400: components["responses"]["BadRequest"];

@@ -36,4 +36,6 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, deps RouteDeps, logge
 	RegisterModelRoutes(protected, ModelDeps{Models: deps.Models}, mw)
 	RegisterEmbeddingMigrationRoutes(protected, EmbeddingMigrationDeps{Embeddings: deps.Embeddings}, mw)
 	RegisterPresetRoutes(protected, PresetDeps{Catalog: deps.Presets}, mw)
+	RegisterAccessReviewRoutes(protected, AccessReviewDeps{AccessReview: deps.AccessReview}, mw)
+	RegisterLegalHoldRoutes(protected, LegalHoldDeps{LegalHold: deps.LegalHold}, mw)
 }

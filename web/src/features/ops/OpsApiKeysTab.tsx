@@ -1,10 +1,10 @@
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
 import { Alert, App, Button, Card, Checkbox, Flex, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, jsonInit } from "../../api/client";
-import { queryKeys, useAPIKeys } from "../../api/hooks";
+import { queryKeys, useAPIKeys, useKnowledgeBases } from "../../api/hooks";
 import type { APIKeyView } from "../../api/types";
 import { LoadingBlock, QueryFallback } from "../../components/QueryFallback";
 import { useRemainingTableHeight } from "../../components/useRemainingTableHeight";
@@ -28,9 +28,20 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
   const { message, modal } = App.useApp();
   const queryClient = useQueryClient();
   const apiKeys = useAPIKeys();
+  const knowledgeBases = useKnowledgeBases();
+  const kbNames = useMemo(
+    () => new Map((knowledgeBases.data ?? []).map((kb) => [kb.id, kb.name])),
+    [knowledgeBases.data],
+  );
+  const kbOptions = useMemo(
+    () => (knowledgeBases.data ?? []).map((kb) => ({ value: kb.id, label: kb.name })),
+    [knowledgeBases.data],
+  );
   const [keyOpen, setKeyOpen] = useState(false);
   const [keyName, setKeyName] = useState("");
   const [selectedCapabilities, setSelectedCapabilities] = useState<string[]>([]);
+  const [selectedKnowledgeBaseIds, setSelectedKnowledgeBaseIds] = useState<string[]>([]);
+  const [keyExpiresInDays, setKeyExpiresInDays] = useState<number | null>(null);
   const [keyRateLimit, setKeyRateLimit] = useState<number | null>(null);
   const [selectedAllowedMcpTools, setSelectedAllowedMcpTools] = useState<string[]>([]);
   const [creatingKey, setCreatingKey] = useState(false);
@@ -41,15 +52,22 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
     if (!keyName.trim()) return;
     setCreatingKey(true);
     try {
+      const expiresAt = typeof keyExpiresInDays === "number" && keyExpiresInDays > 0
+        ? new Date(Date.now() + keyExpiresInDays * 24 * 60 * 60 * 1000).toISOString()
+        : undefined;
       const result = await api<{ apiKey: APIKeyView; token: string }>("/api-keys", jsonInit({
         name: keyName.trim(),
         capabilities: selectedCapabilities,
+        ...(selectedKnowledgeBaseIds.length > 0 ? { knowledgeBaseIds: selectedKnowledgeBaseIds } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
         ...(selectedAllowedMcpTools.length > 0 ? { allowedMcpTools: selectedAllowedMcpTools } : {}),
         ...(typeof keyRateLimit === "number" && keyRateLimit > 0 ? { rateLimitPerMinute: keyRateLimit } : {}),
       }));
       setIssuedToken(result.token);
       setKeyName("");
       setSelectedCapabilities([]);
+      setSelectedKnowledgeBaseIds([]);
+      setKeyExpiresInDays(null);
       setSelectedAllowedMcpTools([]);
       setKeyRateLimit(null);
       setKeyOpen(false);
@@ -105,6 +123,20 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
         <Space size={4} wrap>
           {row.capabilities.map((capability) => <Tag key={capability}>{capabilityLabel(t, capability)}</Tag>)}
         </Space>
+      ),
+    },
+    {
+      title: t("ops.kbScope"),
+      key: "knowledgeBaseIds",
+      width: 200,
+      render: (_, row) => row.knowledgeBaseIds && row.knowledgeBaseIds.length > 0 ? (
+        <Space size={4} wrap>
+          {row.knowledgeBaseIds.map((kbId) => (
+            <Tag key={kbId} color="purple">{kbNames.get(kbId) ?? kbId}</Tag>
+          ))}
+        </Space>
+      ) : (
+        <Tag>{t("ops.allKbs")}</Tag>
       ),
     },
     {
@@ -173,7 +205,7 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
               columns={keyColumns}
               dataSource={apiKeys.data}
               pagination={false}
-              scroll={{ x: 1520, y: apiKeysTable.maxHeight }}
+              scroll={{ x: 1720, y: apiKeysTable.maxHeight }}
             />
           </div>
         )}
@@ -201,6 +233,31 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
               value={selectedCapabilities}
               onChange={(values) => setSelectedCapabilities(values as string[])}
               options={capabilityOptions.map((capability) => ({ value: capability, label: capabilityLabel(t, capability) }))}
+            />
+          </div>
+          <div>
+            <Typography.Text strong>{t("ops.kbScopeInputLabel")}</Typography.Text>
+            <Select
+              style={{ width: "100%", marginTop: 6 }}
+              mode="multiple"
+              allowClear
+              showSearch
+              optionFilterProp="label"
+              value={selectedKnowledgeBaseIds}
+              placeholder={t("ops.kbScopeInputPlaceholder")}
+              options={kbOptions}
+              onChange={(values) => setSelectedKnowledgeBaseIds(values)}
+            />
+          </div>
+          <div>
+            <Typography.Text strong>{t("ops.expiresInDaysLabel")}</Typography.Text>
+            <InputNumber
+              style={{ width: "100%", marginTop: 6 }}
+              min={0}
+              max={3650}
+              value={keyExpiresInDays}
+              placeholder={t("ops.expiresInDaysPlaceholder")}
+              onChange={(value) => setKeyExpiresInDays(typeof value === "number" ? value : null)}
             />
           </div>
           <div>
