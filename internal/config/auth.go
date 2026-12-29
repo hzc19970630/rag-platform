@@ -66,8 +66,11 @@ type OIDCConfig struct {
 	TenantClaim   string
 	EmailClaim    string
 	NameClaim     string
+	GroupClaims   []string
 	AutoProvision bool
 	DefaultTenant string
+	DefaultRole   string
+	GroupRoleMap  string
 }
 
 func (a AuthConfig) Validate(appEnv string) error {
@@ -123,7 +126,7 @@ func (a AuthConfig) validateOIDC() error {
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return fmt.Errorf("OIDC_ISSUER must be a valid URL")
 	}
-	return nil
+	return validateGroupRoleSettings(a.OIDC.GroupRoleMap, a.OIDC.DefaultRole, "OIDC_GROUP_ROLE_MAP", "OIDC_DEFAULT_ROLE")
 }
 
 func (a AuthConfig) validateLDAP(appEnv string) error {
@@ -146,22 +149,11 @@ func (a AuthConfig) validateLDAP(appEnv string) error {
 	if strings.TrimSpace(a.LDAP.GroupFilter) != "" && !strings.Contains(a.LDAP.GroupFilter, "%s") {
 		return fmt.Errorf("LDAP_GROUP_FILTER must contain %%s for the escaped user DN")
 	}
-	if a.LDAP.DefaultRole != "" && !validTenantRoleName(a.LDAP.DefaultRole) {
-		return fmt.Errorf("LDAP_DEFAULT_ROLE must be one of owner, admin, member, viewer")
-	}
 	if strings.TrimSpace(a.LDAP.SyncUserFilter) == "" {
 		return fmt.Errorf("LDAP_SYNC_USER_FILTER is required when LDAP_ENABLED=true")
 	}
-	for _, pair := range strings.Split(a.LDAP.GroupRoleMap, ";") {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		separator := strings.LastIndex(pair, "=")
-		if separator <= 0 || separator == len(pair)-1 ||
-			strings.TrimSpace(pair[:separator]) == "" || !validTenantRoleName(strings.TrimSpace(pair[separator+1:])) {
-			return fmt.Errorf("LDAP_GROUP_ROLE_MAP entries must be group=role with role in owner/admin/member/viewer")
-		}
+	if err := validateGroupRoleSettings(a.LDAP.GroupRoleMap, a.LDAP.DefaultRole, "LDAP_GROUP_ROLE_MAP", "LDAP_DEFAULT_ROLE"); err != nil {
+		return err
 	}
 	if appEnv == "production" && parsed.Scheme == "ldap" && !a.LDAP.StartTLS && !a.LDAP.AllowInsecure {
 		return fmt.Errorf("production LDAP must use ldaps://, LDAP_START_TLS=true, or an explicit LDAP_ALLOW_INSECURE=true acknowledgement")
@@ -220,6 +212,25 @@ func validateTrustedProxies(entries []string) error {
 		}
 		if net.ParseIP(entry) == nil {
 			return fmt.Errorf("HTTP_TRUSTED_PROXIES entry %q is not a valid IP address", entry)
+		}
+	}
+	return nil
+}
+
+func validateGroupRoleSettings(groupRoleMap, defaultRole, mapKey, defaultKey string) error {
+	trimmedDefault := strings.TrimSpace(defaultRole)
+	if trimmedDefault != "" && !validTenantRoleName(trimmedDefault) {
+		return fmt.Errorf("%s must be one of owner, admin, member, viewer", defaultKey)
+	}
+	for _, pair := range strings.Split(groupRoleMap, ";") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		separator := strings.LastIndex(pair, "=")
+		if separator <= 0 || separator == len(pair)-1 ||
+			strings.TrimSpace(pair[:separator]) == "" || !validTenantRoleName(strings.TrimSpace(pair[separator+1:])) {
+			return fmt.Errorf("%s entries must be group=role with role in owner/admin/member/viewer", mapKey)
 		}
 	}
 	return nil

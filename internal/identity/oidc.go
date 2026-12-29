@@ -17,12 +17,15 @@ import (
 	"time"
 )
 
+var defaultOIDCGroupClaims = []string{"groups", "roles", "realm_access.roles"}
+
 // OIDCClient is a discovery-based OpenID Connect client. It deliberately
 // supports the standard authorization-code flow with PKCE and RS256 ID tokens,
 // so any compliant provider works without a provider-specific adapter.
 type OIDCClient struct {
-	cfg    OIDCOptions
-	client *http.Client
+	cfg         OIDCOptions
+	client      *http.Client
+	roleByGroup map[string]string
 
 	mu        sync.Mutex
 	discovery *oidcDiscovery
@@ -43,6 +46,7 @@ type OIDCIdentity struct {
 	EmailVerified bool
 	Name          string
 	TenantID      string
+	Groups        []string
 }
 
 type oidcTokenResponse struct {
@@ -65,10 +69,36 @@ type jwksDocument struct {
 }
 
 func NewOIDCClient(cfg OIDCOptions) *OIDCClient {
-	return &OIDCClient{cfg: cfg, client: &http.Client{Timeout: 15 * time.Second}, keys: map[string]*rsa.PublicKey{}}
+	return &OIDCClient{
+		cfg:         cfg,
+		client:      &http.Client{Timeout: 15 * time.Second},
+		roleByGroup: parseGroupRoleMapWith(cfg.GroupRoleMap, normalizeOIDCGroup),
+		keys:        map[string]*rsa.PublicKey{},
+	}
 }
 
 func (c *OIDCClient) Enabled() bool { return c != nil && c.cfg.Enabled }
+
+// HasGroupRoleMap reports whether OIDC logins are governed by group/role claim
+// mapping rules rather than static manual tenant memberships.
+func (c *OIDCClient) HasGroupRoleMap() bool {
+	return c != nil && len(c.roleByGroup) > 0
+}
+
+// RoleForGroups maps OIDC group/role claims to the highest-privilege tenant
+// role, falling back to OIDC_DEFAULT_ROLE when configured.
+func (c *OIDCClient) RoleForGroups(groups []string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	return resolveMappedRole(groups, c.roleByGroup, c.cfg.DefaultRole, func(group string) []string {
+		key := normalizeOIDCGroup(group)
+		if key == "" {
+			return nil
+		}
+		return []string{key}
+	})
+}
 
 func (c *OIDCClient) AuthorizationURL(ctx context.Context, state, nonce, verifier string) (string, error) {
 	discovery, err := c.loadDiscovery(ctx)
@@ -198,6 +228,7 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, expectedNonce strin
 		Email:    stringClaim(claims, c.cfg.EmailClaim),
 		Name:     stringClaim(claims, c.cfg.NameClaim),
 		TenantID: stringClaim(claims, c.cfg.TenantClaim),
+		Groups:   extractGroupClaims(claims, c.groupClaims()),
 	}
 	if identity.Email == "" {
 		identity.Email = stringClaim(claims, "email")
@@ -345,4 +376,79 @@ func numericClaim(value any) (int64, bool) {
 		return 0, false
 	}
 	return int64(number), true
+}
+
+func (c *OIDCClient) groupClaims() []string {
+	if len(c.cfg.GroupClaims) > 0 {
+		return c.cfg.GroupClaims
+	}
+	return defaultOIDCGroupClaims
+}
+
+func normalizeOIDCGroup(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+func extractGroupClaims(claims map[string]any, paths []string) []string {
+	seen := map[string]struct{}{}
+	var groups []string
+	appendValue := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		key := normalizeOIDCGroup(trimmed)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		groups = append(groups, trimmed)
+	}
+	for _, path := range paths {
+		value, ok := lookupClaimPath(claims, strings.TrimSpace(path))
+		if !ok {
+			continue
+		}
+		switch typed := value.(type) {
+		case string:
+			appendValue(typed)
+		case []string:
+			for _, item := range typed {
+				appendValue(item)
+			}
+		case []any:
+			for _, item := range typed {
+				if text, ok := item.(string); ok {
+					appendValue(text)
+				}
+			}
+		}
+	}
+	return groups
+}
+
+func lookupClaimPath(claims map[string]any, path string) (any, bool) {
+	if path == "" || claims == nil {
+		return nil, false
+	}
+	if value, ok := claims[path]; ok {
+		return value, true
+	}
+	current := any(claims)
+	for _, segment := range strings.Split(path, ".") {
+		segment = strings.TrimSpace(segment)
+		if segment == "" {
+			return nil, false
+		}
+		object, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		next, ok := object[segment]
+		if !ok {
+			return nil, false
+		}
+		current = next
+	}
+	return current, true
 }

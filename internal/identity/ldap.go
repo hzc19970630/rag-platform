@@ -37,14 +37,12 @@ type LDAPDirectory interface {
 type LDAPClient struct {
 	cfg         LDAPOptions
 	roleByGroup map[string]string
-	roleOrder   map[string]int
 }
 
 func NewLDAPClient(cfg LDAPOptions) *LDAPClient {
 	return &LDAPClient{
 		cfg:         cfg,
-		roleByGroup: parseGroupRoleMap(cfg.GroupRoleMap),
-		roleOrder:   map[string]int{"owner": 4, "admin": 3, "member": 2, "viewer": 1},
+		roleByGroup: parseGroupRoleMapWith(cfg.GroupRoleMap, normalizeDN),
 	}
 }
 
@@ -120,41 +118,13 @@ func (c *LDAPClient) ListUsers(ctx context.Context) ([]LDAPIdentity, error) {
 // RoleForGroups returns the highest-privilege mapped role. The second result is
 // false when no group matches and no default role is configured.
 func (c *LDAPClient) RoleForGroups(groups []string) (string, bool) {
-	best := ""
-	bestRank := 0
-	for _, group := range groups {
-		role, ok := c.roleForGroup(group)
-		if !ok {
-			continue
+	return resolveMappedRole(groups, c.roleByGroup, c.cfg.DefaultRole, func(group string) []string {
+		candidates := []string{normalizeDN(group)}
+		if cn := commonName(group); cn != "" {
+			candidates = append(candidates, normalizeDN(cn))
 		}
-		rank := c.roleOrder[role]
-		if rank > bestRank {
-			best = role
-			bestRank = rank
-		}
-	}
-	if best != "" {
-		return best, true
-	}
-	if role := strings.TrimSpace(c.cfg.DefaultRole); role != "" {
-		return role, true
-	}
-	return "", false
-}
-
-func (c *LDAPClient) roleForGroup(group string) (string, bool) {
-	normalized := normalizeDN(group)
-	if role, ok := c.roleByGroup[normalized]; ok {
-		return role, true
-	}
-	// Allow matching by CN as well as the full DN: AD returns DNs while some
-	// OpenLDAP fixtures use groupOfNames with a simple cn.
-	if cn := commonName(group); cn != "" {
-		if role, ok := c.roleByGroup[normalizeDN(cn)]; ok {
-			return role, true
-		}
-	}
-	return "", false
+		return candidates
+	})
 }
 
 func (c *LDAPClient) connect(ctx context.Context) (*ldap.Conn, error) {
@@ -259,24 +229,7 @@ func (c *LDAPClient) attributes() []string {
 }
 
 func parseGroupRoleMap(raw string) map[string]string {
-	result := map[string]string{}
-	for _, pair := range strings.Split(raw, ";") {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		separator := strings.LastIndex(pair, "=")
-		if separator <= 0 || separator == len(pair)-1 {
-			continue
-		}
-		group := strings.TrimSpace(pair[:separator])
-		role := strings.ToLower(strings.TrimSpace(pair[separator+1:]))
-		if group == "" || role == "" {
-			continue
-		}
-		result[normalizeDN(group)] = role
-	}
-	return result
+	return parseGroupRoleMapWith(raw, normalizeDN)
 }
 
 func normalizeDN(value string) string {

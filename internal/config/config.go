@@ -197,8 +197,11 @@ func LoadFrom(lookup Lookup) Config {
 				TenantClaim:   value(lookup, "OIDC_TENANT_CLAIM", "tenant_id"),
 				EmailClaim:    value(lookup, "OIDC_EMAIL_CLAIM", "email"),
 				NameClaim:     value(lookup, "OIDC_NAME_CLAIM", "name"),
+				GroupClaims:   listValue(lookup, "OIDC_GROUP_CLAIMS", []string{"groups", "roles", "realm_access.roles"}),
 				AutoProvision: reader.boolean("OIDC_AUTO_PROVISION", false),
 				DefaultTenant: value(lookup, "OIDC_DEFAULT_TENANT", ""),
+				DefaultRole:   strings.TrimSpace(value(lookup, "OIDC_DEFAULT_ROLE", "")),
+				GroupRoleMap:  value(lookup, "OIDC_GROUP_ROLE_MAP", ""),
 			},
 			LDAP: LDAPConfig{
 				Enabled:             reader.boolean("LDAP_ENABLED", false),

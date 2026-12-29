@@ -1079,3 +1079,47 @@ func TestConfigBlankSentinelAddrsIgnored(t *testing.T) {
 		t.Fatalf("expected Validate(api) to reject Sentinel master with only blank addresses")
 	}
 }
+
+func TestOIDCGroupRoleMappingConfigAndValidation(t *testing.T) {
+	defaults := LoadFrom(lookupFrom(map[string]string{}))
+	if len(defaults.Auth.OIDC.GroupClaims) != 3 ||
+		defaults.Auth.OIDC.GroupClaims[0] != "groups" ||
+		defaults.Auth.OIDC.GroupClaims[1] != "roles" ||
+		defaults.Auth.OIDC.GroupClaims[2] != "realm_access.roles" {
+		t.Fatalf("unexpected default OIDC_GROUP_CLAIMS: %#v", defaults.Auth.OIDC.GroupClaims)
+	}
+
+	env := productionAPIEnv()
+	env["OIDC_GROUP_CLAIMS"] = "groups, resource_access.rag-platform.roles"
+	env["OIDC_GROUP_ROLE_MAP"] = "rag-admins=admin;rag-viewers=viewer"
+	env["OIDC_DEFAULT_ROLE"] = "member"
+	valid := LoadFrom(lookupFrom(env))
+	if err := valid.Validate("api"); err != nil {
+		t.Fatalf("Validate(api) with valid OIDC group mapping failed: %v", err)
+	}
+	if len(valid.Auth.OIDC.GroupClaims) != 2 || valid.Auth.OIDC.GroupClaims[1] != "resource_access.rag-platform.roles" {
+		t.Fatalf("parsed OIDC_GROUP_CLAIMS = %#v", valid.Auth.OIDC.GroupClaims)
+	}
+	if valid.Auth.OIDC.DefaultRole != "member" || valid.Auth.OIDC.GroupRoleMap != "rag-admins=admin;rag-viewers=viewer" {
+		t.Fatalf("parsed OIDC role config = %+v", valid.Auth.OIDC)
+	}
+
+	for _, tc := range []struct {
+		name string
+		key  string
+		val  string
+		want string
+	}{
+		{name: "invalid default role", key: "OIDC_DEFAULT_ROLE", val: "superadmin", want: "OIDC_DEFAULT_ROLE"},
+		{name: "missing equals in map", key: "OIDC_GROUP_ROLE_MAP", val: "rag-admins", want: "OIDC_GROUP_ROLE_MAP"},
+		{name: "empty group in map", key: "OIDC_GROUP_ROLE_MAP", val: "=admin", want: "OIDC_GROUP_ROLE_MAP"},
+		{name: "invalid role in map", key: "OIDC_GROUP_ROLE_MAP", val: "rag-admins=superuser", want: "OIDC_GROUP_ROLE_MAP"},
+	} {
+		badEnv := productionAPIEnv()
+		badEnv[tc.key] = tc.val
+		err := LoadFrom(lookupFrom(badEnv)).Validate("api")
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: Validate(api) = %v, want error naming %s", tc.name, err, tc.want)
+		}
+	}
+}

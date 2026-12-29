@@ -25,11 +25,12 @@ const (
 )
 
 type Service struct {
-	db     *gorm.DB
-	cfg    AuthOptions
-	signer *tokenSigner
-	oidc   *OIDCClient
-	ldap   LDAPDirectory
+	db             *gorm.DB
+	cfg            AuthOptions
+	signer         *tokenSigner
+	oidc           *OIDCClient
+	ldap           LDAPDirectory
+	onAuthzChanged func(context.Context, string) error
 }
 
 type SessionResult struct {
@@ -81,6 +82,19 @@ func (s *Service) LDAPEnabled() bool { return s.ldap != nil && s.cfg.LDAP.Enable
 
 func (s *Service) OIDCIssuer() string { return s.cfg.OIDC.Issuer }
 
+// SetAuthorizationChangedHook registers a callback (typically authz.Service.BumpRevision)
+// invoked whenever IdP group mapping adds or changes a tenant membership role.
+func (s *Service) SetAuthorizationChangedHook(hook func(context.Context, string) error) {
+	s.onAuthzChanged = hook
+}
+
+func (s *Service) notifyAuthorizationChanged(ctx context.Context, tenantID string) error {
+	if s.onAuthzChanged == nil {
+		return nil
+	}
+	return s.onAuthzChanged(ctx, tenantID)
+}
+
 // BeginOIDC creates the state, nonce and PKCE verifier for one login attempt.
 // The caller stores them in short-lived HttpOnly cookies and verifies that the
 // callback state matches before exchanging the code.
@@ -115,7 +129,7 @@ func (s *Service) CompleteOIDC(ctx context.Context, code, verifier, nonce, userA
 	if err != nil {
 		return SessionResult{}, err
 	}
-	user, membership, err := s.resolveOIDCUser(ctx, identity)
+	user, membership, err := s.resolveOIDCUserWithMetadata(ctx, identity, userAgent, ipAddress)
 	if err != nil {
 		return SessionResult{}, err
 	}
@@ -126,6 +140,10 @@ func (s *Service) CompleteOIDC(ctx context.Context, code, verifier, nonce, userA
 // is only linked by email when the provider says the email is verified, and a
 // membership is never invented unless OIDC_AUTO_PROVISION is explicitly on.
 func (s *Service) resolveOIDCUser(ctx context.Context, identity OIDCIdentity) (models.User, models.Membership, error) {
+	return s.resolveOIDCUserWithMetadata(ctx, identity, "", "")
+}
+
+func (s *Service) resolveOIDCUserWithMetadata(ctx context.Context, identity OIDCIdentity, userAgent, ipAddress string) (models.User, models.Membership, error) {
 	tenantID := strings.TrimSpace(identity.TenantID)
 	if tenantID == "" {
 		tenantID = strings.TrimSpace(s.cfg.OIDC.DefaultTenant)
@@ -141,51 +159,64 @@ func (s *Service) resolveOIDCUser(ctx context.Context, identity OIDCIdentity) (m
 		return models.User{}, models.Membership{}, fmt.Errorf("load oidc tenant: %w", err)
 	}
 
-	var user models.User
-	err := s.db.WithContext(ctx).Where("oidc_issuer = ? AND oidc_subject = ?", identity.Issuer, identity.Subject).First(&user).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		err = nil
-		if identity.Email != "" {
-			var byEmail models.User
-			if lookupErr := s.db.WithContext(ctx).Where("LOWER(email) = ?", strings.ToLower(identity.Email)).First(&byEmail).Error; lookupErr == nil {
-				if !identity.EmailVerified {
-					return models.User{}, models.Membership{}, fmt.Errorf("email is not verified by the OIDC provider")
-				}
-				byEmail.OIDCIssuer = identity.Issuer
-				byEmail.OIDCSubject = identity.Subject
-				byEmail.DisplayName = firstNonEmpty(identity.Name, byEmail.DisplayName)
-				if updateErr := s.db.WithContext(ctx).Save(&byEmail).Error; updateErr != nil {
-					return models.User{}, models.Membership{}, fmt.Errorf("link oidc identity: %w", updateErr)
-				}
-				user = byEmail
-			} else if !errors.Is(lookupErr, gorm.ErrRecordNotFound) {
-				return models.User{}, models.Membership{}, fmt.Errorf("lookup user by email: %w", lookupErr)
+	hasRoleMap := s.oidc != nil && s.oidc.HasGroupRoleMap()
+	mappedRole := ""
+	roleMatched := true
+	if hasRoleMap {
+		mappedRole, roleMatched = s.oidc.RoleForGroups(identity.Groups)
+	}
+
+	user, byVerifiedEmail, err := s.lookupOIDCUser(ctx, identity)
+	if err != nil {
+		return models.User{}, models.Membership{}, err
+	}
+
+	// Fail closed when OIDC group mapping is enabled and no mapped group or
+	// default role matched. If this user already held a membership in this
+	// tenant, revoke active sessions before returning forbidden so removed IdP
+	// groups cannot linger.
+	if hasRoleMap && !roleMatched {
+		if user.ID != "" {
+			if err := s.denyUnmappedOIDCLogin(ctx, tenantID, user.ID, userAgent, ipAddress); err != nil {
+				return models.User{}, models.Membership{}, err
 			}
 		}
-		if user.ID == "" {
-			if !s.cfg.OIDC.AutoProvision {
-				return models.User{}, models.Membership{}, apperror.ErrForbidden
-			}
-			id, idErr := newIdentityID("usr")
-			if idErr != nil {
-				return models.User{}, models.Membership{}, idErr
-			}
-			email := identity.Email
-			if email == "" {
-				email = identity.Subject + "@" + hostOf(identity.Issuer)
-			}
-			user = models.User{ID: id, Email: email, DisplayName: firstNonEmpty(identity.Name, email), OIDCIssuer: identity.Issuer, OIDCSubject: identity.Subject}
-			if createErr := s.db.WithContext(ctx).Create(&user).Error; createErr != nil {
-				return models.User{}, models.Membership{}, fmt.Errorf("create oidc user: %w", createErr)
-			}
+		return models.User{}, models.Membership{}, apperror.ErrForbidden
+	}
+
+	if user.ID == "" {
+		if !s.cfg.OIDC.AutoProvision {
+			return models.User{}, models.Membership{}, apperror.ErrForbidden
 		}
-	} else if err != nil {
-		return models.User{}, models.Membership{}, fmt.Errorf("load oidc user: %w", err)
+		id, idErr := newIdentityID("usr")
+		if idErr != nil {
+			return models.User{}, models.Membership{}, idErr
+		}
+		email := identity.Email
+		if email == "" {
+			email = identity.Subject + "@" + hostOf(identity.Issuer)
+		}
+		user = models.User{ID: id, Email: email, DisplayName: firstNonEmpty(identity.Name, email), OIDCIssuer: identity.Issuer, OIDCSubject: identity.Subject}
+		if createErr := s.db.WithContext(ctx).Create(&user).Error; createErr != nil {
+			return models.User{}, models.Membership{}, fmt.Errorf("create oidc user: %w", createErr)
+		}
+	} else if byVerifiedEmail {
+		user.OIDCIssuer = identity.Issuer
+		user.OIDCSubject = identity.Subject
+		user.DisplayName = firstNonEmpty(identity.Name, user.DisplayName)
+		if updateErr := s.db.WithContext(ctx).Save(&user).Error; updateErr != nil {
+			return models.User{}, models.Membership{}, fmt.Errorf("link oidc identity: %w", updateErr)
+		}
 	} else {
 		updates := map[string]any{"email": firstNonEmpty(identity.Email, user.Email), "display_name": firstNonEmpty(identity.Name, user.DisplayName)}
 		if err := s.db.WithContext(ctx).Model(&user).Updates(updates).Error; err != nil {
 			return models.User{}, models.Membership{}, fmt.Errorf("update oidc user: %w", err)
 		}
+	}
+
+	targetRole := mappedRole
+	if !hasRoleMap {
+		targetRole = firstNonEmpty(strings.ToLower(strings.TrimSpace(s.cfg.OIDC.DefaultRole)), "member")
 	}
 
 	var membership models.Membership
@@ -196,12 +227,110 @@ func (s *Service) resolveOIDCUser(ctx context.Context, identity OIDCIdentity) (m
 		if !s.cfg.OIDC.AutoProvision {
 			return models.User{}, models.Membership{}, apperror.ErrForbidden
 		}
-		membership = models.Membership{TenantID: tenantID, UserID: user.ID, Role: "member"}
+		membership = models.Membership{TenantID: tenantID, UserID: user.ID, Role: targetRole}
 		if err := s.db.WithContext(ctx).Create(&membership).Error; err != nil {
 			return models.User{}, models.Membership{}, fmt.Errorf("create oidc membership: %w", err)
 		}
+		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
+			return models.User{}, models.Membership{}, err
+		}
+		return user, membership, nil
+	}
+
+	if hasRoleMap && membership.Role != mappedRole {
+		if err := s.syncOIDCMembershipRole(ctx, &membership, mappedRole, userAgent, ipAddress); err != nil {
+			return models.User{}, models.Membership{}, err
+		}
+		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
+			return models.User{}, models.Membership{}, err
+		}
 	}
 	return user, membership, nil
+}
+
+func (s *Service) lookupOIDCUser(ctx context.Context, identity OIDCIdentity) (models.User, bool, error) {
+	var user models.User
+	err := s.db.WithContext(ctx).Where("oidc_issuer = ? AND oidc_subject = ?", identity.Issuer, identity.Subject).First(&user).Error
+	if err == nil {
+		return user, false, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return models.User{}, false, fmt.Errorf("load oidc user: %w", err)
+	}
+	if identity.Email == "" {
+		return models.User{}, false, nil
+	}
+	var byEmail models.User
+	if lookupErr := s.db.WithContext(ctx).Where("LOWER(email) = ?", strings.ToLower(identity.Email)).First(&byEmail).Error; lookupErr != nil {
+		if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+			return models.User{}, false, nil
+		}
+		return models.User{}, false, fmt.Errorf("lookup user by email: %w", lookupErr)
+	}
+	if !identity.EmailVerified {
+		return models.User{}, false, fmt.Errorf("email is not verified by the OIDC provider")
+	}
+	return byEmail, true, nil
+}
+
+func (s *Service) denyUnmappedOIDCLogin(ctx context.Context, tenantID, userID, userAgent, ipAddress string) error {
+	var membership models.Membership
+	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", tenantID, userID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return fmt.Errorf("check unmapped oidc membership: %w", err)
+	}
+	now := time.Now()
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := revokeUserTenantSessions(tx, tenantID, userID, now); err != nil {
+			return fmt.Errorf("revoke unmapped oidc sessions: %w", err)
+		}
+		if err := tx.Create(&models.AuditLog{
+			TenantID: tenantID, ActorID: userID, Action: "login",
+			ResourceType: "session", ResourceID: userID, Allowed: false,
+			Reason: "oidc_group_role_unmapped", IPAddress: truncate(ipAddress, 128), UserAgent: truncate(userAgent, 512),
+		}).Error; err != nil {
+			return fmt.Errorf("record denied oidc audit: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *Service) syncOIDCMembershipRole(ctx context.Context, membership *models.Membership, nextRole, userAgent, ipAddress string) error {
+	previousRole := membership.Role
+	downgraded := roleRank(nextRole) < roleRank(previousRole)
+	now := time.Now()
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.Membership{}).
+			Where("tenant_id = ? AND user_id = ?", membership.TenantID, membership.UserID).
+			Updates(map[string]any{"role": nextRole, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("update oidc membership role: %w", err)
+		}
+		if downgraded {
+			if err := revokeUserTenantSessions(tx, membership.TenantID, membership.UserID, now); err != nil {
+				return fmt.Errorf("revoke downgraded oidc sessions: %w", err)
+			}
+		}
+		if err := tx.Create(&models.AuditLog{
+			TenantID: membership.TenantID, ActorID: membership.UserID, Action: "update_member",
+			ResourceType: "membership", ResourceID: membership.UserID, Allowed: true,
+			Reason: fmt.Sprintf("oidc_group_role_sync:%s->%s", previousRole, nextRole), IPAddress: truncate(ipAddress, 128), UserAgent: truncate(userAgent, 512),
+		}).Error; err != nil {
+			return fmt.Errorf("record oidc role sync audit: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	membership.Role = nextRole
+	return nil
+}
+
+func revokeUserTenantSessions(tx *gorm.DB, tenantID, userID string, now time.Time) error {
+	return tx.Model(&models.AuthSession{}).
+		Where("tenant_id = ? AND user_id = ? AND revoked_at IS NULL", tenantID, userID).
+		Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error
 }
 
 func (s *Service) LoginDevelopment(ctx context.Context, userID, tenantID, userAgent, ipAddress string) (SessionResult, error) {

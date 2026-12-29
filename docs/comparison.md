@@ -1,7 +1,7 @@
 # Comparison
 
-This comparison is based on public repository metadata (GitHub API) and README
-documentation read on **2026-11-13** (RAG Platform capabilities synced to **`main` as of 2026-12-23**). Repository activity and versions change
+This comparison is based on public repository metadata (GitHub API) and README/release
+documentation read on **2026-12-29** (RAG Platform capabilities synced to **`main` / `v0.6.0` as of 2026-12-29**). Repository activity and versions change
 quickly; verify the current state before procurement. It is **not a benchmark**:
 no competitor was deployed, loaded with this repository's corpus, or measured
 here. Star counts are a distribution signal, not a quality signal.
@@ -18,21 +18,21 @@ here. Star counts are a distribution signal, not a quality signal.
 | **Auto-Ontology** | Semantic/ontology layer over structured data: NL-to-SQL, answerability checks, SQL validation/repair, MCP/API | Teams querying relational or lakehouse data where metric definitions and SQL provenance matter |
 | **Semantica** | Graph-native context and knowledge-graph infrastructure: OWL/SHACL/SKOS, deterministic reasoning, W3C PROV-O, decision intelligence | Regulated teams needing ontology governance, reasoning, and audit over multi-source knowledge graphs |
 
-## Project snapshot (RAG Platform synced 2026-12-29; competitor data as of 2026-11-13)
+## Project snapshot (synced 2026-12-29)
 
 | Project | Stars | Latest version (source) | License | Last push | Deployment |
 | --- | ---: | --- | --- | --- | --- |
-| RAG Platform | 1 | v0.6.0 (2026-12-29) | MIT (application); Valkey BSD-3-Clause; ParadeDB/MinIO reviewed separately | 2026-12-29 | Docker Compose (with HA topology) |
-| WeKnora | 37,364 | v0.9.0 (2026-10-29) | MIT per README; GitHub API reports `NOASSERTION` | 2026-11-09 | Compose, Helm, Lite single binary, desktop |
-| RAGFlow | 94,112 | 1.0.0 (2026-11-06) | Apache-2.0 | 2026-11-13 | Compose; source build |
-| Dify | 161,081 | Not stated in README | Dify Open Source License (Apache-2.0 with additional conditions) | 2026-11-13 | Compose, cloud |
-| EdgeQuake | 2,305 | v0.40.7 (README) | Apache-2.0 | 2026-11-13 | Docker, single Rust binary + Postgres |
-| Auto-Ontology | 12,392 | Not stated in README | Apache-2.0 | 2026-11-13 | Compose, Helm |
-| Semantica | 14,589 | v0.7.0 published / v0.8.0 referenced (README) | MIT | 2026-11-12 | Docker, Kubernetes, Helm |
+| RAG Platform | 1 | v0.6.0 (2026-12-29) | MIT (application); Valkey BSD-3-Clause; ParadeDB/MinIO reviewed separately | 2026-12-29 | Docker Compose (single-node + HA topology) |
+| WeKnora | 40,213 | v0.9.3 (2026-12-25) | MIT per README; GitHub API reports `NOASSERTION` | 2026-12-29 | Compose, Helm, Lite single binary, desktop |
+| RAGFlow | 96,299 | v1.1.0 (2026-12-07; README lists 1.0.0) | Apache-2.0 | 2026-12-29 | Compose; standalone single-process (v1.1.0); source build |
+| Dify | 163,887 | 1.21.1 (2026-12-25; `2.0.0-beta.2` tagged) | Dify Open Source License (Apache-2.0 with additional conditions) | 2026-12-29 | Compose, cloud |
+| EdgeQuake | 2,347 | v0.40.13 (2026-11-16) | Apache-2.0 | 2026-12-26 | Docker, single Rust binary + Postgres |
+| Auto-Ontology | 21,122 | v1.5.0 (2026-12-22) | Apache-2.0 | 2026-12-28 | Compose, Helm |
+| Semantica | 15,205 | v0.8.0 (2026-12-08) | MIT | 2026-12-28 | Docker, Kubernetes, Helm |
 
-Repository metadata: GitHub API on 2026-11-13. Versions and capabilities: each
-project's README. "Not stated" means the reviewed README does not state it; it
-is not proof the capability is absent.
+Repository metadata: GitHub API on 2026-12-29. Versions and capabilities: each
+project's README and latest GitHub Release notes. "Not stated" means the reviewed
+README/release note does not state it; it is not proof the capability is absent.
 
 ## Capability matrix
 
@@ -41,81 +41,91 @@ corpus or acceptance criteria.
 
 | Dimension | RAG Platform | WeKnora | RAGFlow | Dify |
 | --- | --- | --- | --- | --- |
-| Primary input | Documents: PDF (digital + scanned/mixed via VLM), DOCX (tables/textboxes/charts), XLSX, CSV, PPTX (tables/SmartArt/charts/image slides), Markdown, TXT, HTML; PNG/JPEG (10 formats) | Documents, images, web sources, IM; Wiki pages | Documents, scans, tables, web pages | Documents and web content through workflows |
-| Knowledge model | Chunks + `tablehouse` S3 Parquet/DuckDB table copies + optional Wiki & relation projection (`AdaptivePlanner` across all 3 planes) | Chunks + Wiki pages + Neo4j knowledge graph (GraphRAG) | Chunks with template-based chunking; agentic multi-step retrieval | Chunks/retrieval nodes inside workflows |
-| Answer provenance | Citation registration and validation (chunks + table row spans); refusal when evidence is insufficient; permission-negative evaluation | Citations with answer-to-passage navigation; explicit refusal policy not documented | Citations with chunk visualization; evidence verification in agentic RAG; refusal policy not documented | Not documented |
-| Multi-tenancy / auth | Tenant/KB RBAC, API keys, audit, quotas, distributed Valkey rate limiting; application scoping plus PostgreSQL RLS (`ENABLE+FORCE`, operation-level short tx), static tenancy checks, and authorization revisions | Workspace RBAC with four roles, per-resource ownership, per-workspace audit; row-level isolation not documented | Multi-tenancy/RBAC/audit not documented in the reviewed README | RBAC and SSO in the enterprise edition; multi-tenancy/audit not documented |
-| Model routing / re-embedding | Per-KB chat/rerank/embedding binding, tenant provider catalog, variant vectors by (chunk, model, dimension), managed migration with build → verify → cutover → rollback and a backfill CLI | Model configuration documented; per-KB vector-space migration runbook not documented | Embedding model selection documented; per-KB space migration runbook not documented | Model providers are first-class; per-KB vector-space migration not documented |
-| Quality operations | Explicit helpful/unhelpful feedback, citation clicks, evaluation-report import, regression threshold with alerting, and a recent-eval gate before high-risk retrieval changes | Not documented in the reviewed README | Evaluation tooling exists; inline feedback and a save-time regression gate are not documented | Annotation/evaluation features exist; a save-time regression gate is not documented |
-| Zero-config presets | Versioned manifest pack copied into each KB at creation; tenant can clone/import/edit own packs; built-in packs immutable | Templates/onboarding documented; versioned tenant preset packs not documented | Chunking templates exist; versioned tenant preset packs not documented | App templates exist; versioned tenant preset packs not documented |
-| Async ingestion reliability | Outbox/inbox, stage state machine, idempotency, leases, dead letters, reconcile | Task queue and worker-pool governance; reliability primitives not documented at this depth | Task pipeline and Syncer service | Workflow/task engine |
-| Parsing / OCR | Vision-model page OCR & multimodal parsing (configurable per organization in Model Services or via `OCR_VISION_MODEL` fallback) for scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, & Office/HTML/MD embedded media (`ocr_cache`); no bundled offline local OCR engine or DeepDoc-level layout parsing yet | Multimodal parsing, OCR preprocessing, image-vector retrieval, EPUB/MHTML | DeepDoc layout analysis, OCR, and table recognition (CPU inference) | Text extraction from common formats; OCR not documented |
-| Connectors | `http_manifest` only | 10 sources: Feishu wiki/Drive, Lark, Confluence, GitLab, Tencent IMA, Notion, Yuque, DingTalk Docs, Seafile, RSS | File sources, sitemap ingestion, BigQuery incremental sync; broader catalog not documented | Tools/MCP and custom APIs; document-connector catalog not documented |
-| Agent / workflow | Built-in read-only Q&A tools (`list_tables`/`table_query`/search) + `stdio` MCP (11 tools, 3 Resources, 2 Prompts, per-key rate limits, `npx`/`uvx` wrappers); no general workflow builder | ReAct agent, skills, sandboxes, browser, memory, automations | Agent templates, agentic RAG with thinking modes | Strong visual workflow and agent builder |
-| Observability | Prometheus metrics, OTLP tracing, 10 alert rules, Alertmanager routing, Grafana dashboards | Langfuse tracing for agent steps and pipelines | Basic monitoring | Observability integrations |
+| Primary input | Documents & images: PDF (digital + scanned/mixed via VLM), DOCX (tables/textboxes/charts), XLSX, CSV, PPTX (tables/SmartArt/charts/image slides), Markdown, TXT, HTML, PNG/JPEG/WEBP/BMP (12 formats); no WPS/audio yet | Documents (incl. WPS `.wps/.et/.dps`, XMind), images, audio/voice input (`v0.9.1`), web sources, IM; Wiki pages | Documents, scans, tables, sitemaps/web pages | Documents and web content through workflows |
+| Knowledge model | Chunks with immutable revisions (`chunk_revisions`) + `tablehouse` S3 Parquet/DuckDB table copies + optional Wiki (atomic generation cutover/rollback) & unit-based relation projection (`AdaptivePlanner` across all 3 planes) | Chunks (edit/diff/rollback) + Wiki pages (resumable plans, per-source citations) + Neo4j knowledge graph (GraphRAG) + cross-session memory | Chunks with template-based chunking; Knowledge Compilation (Wikis/Graphs/Trees/PageIndex/Mind Maps/Timelines); agentic multi-step retrieval | Chunks/retrieval nodes inside workflows |
+| Answer provenance | Citation registration and validation (chunk revision pinning + table row spans); enforced refusal when evidence is insufficient; permission-negative evaluation | Citations with answer-to-passage & original-doc navigation; explicit refusal policy not documented | Citations with chunk visualization; evidence verification in agentic RAG; refusal policy not documented | Not documented |
+| Multi-tenancy / auth | Tenant/KB RBAC, additive folder-level ACLs (`B6-c`), OIDC group/role claim mapping (`B3-B1`) + LDAP group sync (`B3`), API keys, audit, quotas, distributed Valkey rate limiting; application scoping plus PostgreSQL RLS (`ENABLE+FORCE`, 54 tenant + 4 child tables, operation-level short tx), static tenancy checks, and authorization revisions | Workspace RBAC with four roles, per-resource ownership, per-workspace audit; row-level isolation not documented | Multi-tenancy/RBAC/audit not documented in the reviewed README | RBAC and SSO in the enterprise edition; per-MCP-agent access control (`1.21.1`); multi-tenancy/audit not documented |
+| Model routing / re-embedding | Per-KB chat/rerank/embedding binding, tenant provider catalog, org-level hot-reloaded OCR vision model, variant vectors by (chunk, model, dimension), managed migration with build → verify → cutover → rollback and a backfill CLI; no per-model spending limits or multi-model chat fallback list yet | 31 built-in vendors; model usage/cost tracing with alerts, spending limits, and up to 5 fallback chat models (`v0.9.3`); per-KB vector-space migration runbook not documented | Embedding model selection documented; dataset fallback isolation (`v1.1.0`); per-KB space migration runbook not documented | Model providers are first-class; per-KB vector-space migration not documented |
+| Quality operations | Explicit helpful/unhelpful feedback, citation clicks, evaluation-report import, regression threshold with alerting, and a recent-eval gate before high-risk retrieval changes | Recall + BLEU/ROUGE evaluation documented | Evaluation tooling exists; inline feedback and a save-time regression gate are not documented | Annotation/evaluation features exist; a save-time regression gate is not documented |
+| Zero-config presets | Versioned manifest pack copied into each KB at creation; tenant can clone/import/edit own packs; built-in packs immutable | Templates/onboarding documented; versioned tenant preset packs not documented | Chunking & Knowledge Compilation templates exist; versioned tenant preset packs not documented | App templates exist; versioned tenant preset packs not documented |
+| Async ingestion reliability | Outbox/inbox, stage state machine, idempotency, leases, dead letters, reconcile, version supersede fences; during reparse the previous ready version stays searchable until replacement finishes | Task queue and worker-pool governance; in-place reparse keeps old content searchable (`v0.9.3`); deep outbox/inbox primitives not documented | Task pipeline and Syncer service | Workflow/task engine |
+| Parsing / OCR | Dual-strategy vision-model parsing (`ocr`/`describe`/`layout`, org-level hot config, unlimited default pages) for scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, & Office/HTML/MD embedded media (`ocr_cache`), plus page-by-page OCR review & single-page retry drawer (`B7a`); no bundled offline local OCR engine or DeepDoc-level layout parsing yet | Multimodal parsing, OCR preprocessing, image-vector retrieval, WPS/XMind/audio/EPUB/MHTML | DeepDoc layout analysis, OCR, and table recognition (CPU inference); Unlimited-OCR-2 & PaddleOCR-VL-1.8 integrations (`v1.1.0`) | Text extraction from common formats; OCR not documented |
+| Connectors | `http_manifest` only (`B7b` real enterprise connectors & `D4` per-item ACL sync pending) | 10+ sources: Feishu wiki/Drive, WeCom Drive (`v0.9.3`), Lark, Confluence, GitLab, Tencent IMA, Notion, Yuque, DingTalk Docs, Seafile, RSS | File sources, sitemap ingestion, BigQuery incremental sync; broader catalog not documented | Tools/MCP and custom APIs; document-connector catalog not documented |
+| Agent / workflow | Built-in read-only Q&A tools (`list_tables`/`table_query`/search) + `stdio` MCP (11 tools, 3 Resources, 2 Prompts, per-key rate limits, `npx`/`uvx` wrappers); no general workflow builder or remote HTTP/SSE MCP (`B22-C`) yet | Multi-agent collaboration, ReAct agent, tool-loop guard (`v0.9.3`), skills, sandboxes, browser handoff, memory, automations | Agent templates, Agent Skills, agentic RAG with thinking modes | Strong visual workflow and agent builder; Point-and-Talk canvas edits & MCP agent control (`1.21.1`) |
+| Observability | Prometheus metrics, OTLP tracing, 19 alert rules, Alertmanager routing, Grafana dashboards, `/ops` MCP & quality views | Langfuse tracing for agent steps/pipelines; model cost & budget tracing (`v0.9.3`) | Basic monitoring (EE ingestion-log ClickHouse hook in `v1.1.0`) | Observability integrations |
 | Browser E2E | Playwright coverage of the main chain, admin console, accessibility, embedding migration entry, retrieval quality feedback, and presets | Not documented | Not documented | Not documented |
-| Deployment | Compose (`api-1/2` + `worker-1/2` + `edgeproxy`, `tablehouse`, `docreader`, PG streaming primary/standby, Valkey 8.1 Sentinel, 4-node MinIO `EC:2`); no Helm, no offline bundle | Compose, Helm, Lite single binary, desktop | Compose; no Helm in reviewed README | Compose, cloud |
-| License | MIT; Valkey (BSD-3-Clause); ParadeDB and MinIO (AGPL-3.0) are distribution decisions | MIT (READM); check bundled components | Apache-2.0 | Custom license with conditions |
-| Maturity | Early 0.1.x; public repository created 2026-11-03 | Active, Tencent-backed, large community | Active, very large community | Mature ecosystem |
+| Deployment | Compose (`api-1/2` + `worker-1/2` + `edgeproxy`, `tablehouse`, `docreader`, PG streaming primary/standby, Valkey 8.1 Sentinel, 4-node MinIO `EC:2`); no Helm (`B2`), offline bundle, Lite binary, or desktop app | Compose, Helm, Lite single binary, desktop | Compose, standalone single-process mode (`v1.1.0`), source build; no Helm in reviewed README | Compose, cloud |
+| License | MIT; Valkey (BSD-3-Clause); ParadeDB and MinIO (AGPL-3.0) are distribution decisions | MIT (README); check bundled components | Apache-2.0 | Custom license with conditions |
+| Maturity | `v0.6.0` (public repository created 2026-11-03; pre-1.0, active) | Active, Tencent-backed, large community (`v0.9.3`) | Active, very large community (`v1.1.0` GA) | Mature ecosystem (`1.21.1` / `2.0-beta`) |
 
 ## Graph and ontology projects
 
-Reviewed 2026-11-13 from GitHub metadata and upstream READMEs. These projects are
+Reviewed 2026-12-29 from GitHub metadata, upstream READMEs, and latest release notes. These projects are
 adjacent to, not drop-in replacements for, document RAG. None was deployed,
 loaded with this repository's corpus, or benchmarked here.
 
 | Dimension | RAG Platform | EdgeQuake | Auto-Ontology | Semantica |
 | --- | --- | --- | --- | --- |
-| Primary input | Documents | Documents; PDF text and vision pipelines | Structured data only; 10 database engines; no document ingestion documented | Files, web, SQL/lakehouse, streams, Git, email, MCP |
-| Knowledge model | Chunks; optional relation projection | Entity/relation graph (LightRAG) in Postgres with pgvector and Apache AGE | Ontology/catalog over schemas: terms, SQL attributes, relationships | RDF and labeled property graphs; OWL/SHACL/SKOS; bi-temporal facts |
-| Query interface | BM25 + vector + RRF, optional rerank; citation validation and refusal | Six modes: naive, local, global, hybrid, mix, bypass; vector + graph traversal | NL-to-SQL; answerability; SQL validation/repair; MCP, REST | Graph traversal + semantic search; Datalog, Rete, SPARQL; REST, MCP |
-| Answer provenance | Validated citations and audit log; PROV-O export not yet delivered | Sources included; answer-level citation validation/refusal not documented | SQL, rows, and reasoning steps returned; answerability refusal | W3C PROV-O on facts; JSON/CSV/RDF export; answer-level citation/refusal not documented |
-| Multi-tenancy and auth | Tenant/KB RBAC, API keys, audit, quotas, PostgreSQL RLS, static tenancy checks | Fail-closed workspace isolation, auth, SSO (Keycloak/OIDC), audit; RBAC/row-level isolation not documented | Better Auth + RBAC; per-user MCP calls; multi-tenancy/audit not documented | Single API key documented; multi-tenant/RBAC not documented |
-| Async reliability | Outbox/inbox, stage state machine, leases, dead letters, reconcile | Batch ingestion; reliability primitives not documented | Ingestion worker; semantic compilation; reliability primitives not documented | Pipeline stages; reliability primitives not documented |
-| Deployment | Compose | Docker, single binary + Postgres; Helm not documented in README | Compose, Helm | Docker/Kubernetes/Helm recommended for production |
+| Primary input | 12 doc/image formats (incl. scanned PDF, Office media, CSV/XLSX tables) | Documents; PDF text (pdfium) and vision pipelines | Structured data + AO conversation memory (`v1.5.0`); 13 database engines (incl. Oracle & Fabric); no general doc ingestion | Files, web, SQL/lakehouse (Databricks, Snowflake, SAP), streams, Git, email, MCP |
+| Knowledge model | Chunks (`chunk_revisions`) + `tablehouse` Parquet + optional Wiki & unit-based relation projection | Entity/relation graph (LightRAG) in Postgres with pgvector and Apache AGE | Ontology/catalog over schemas: terms, SQL attributes, semantic joins | RDF (Oxigraph/Blazegraph/Jena/RDF4J) and LPG (Neo4j/FalkorDB/AGE/Neptune); OWL/SHACL/SKOS; bi-temporal facts |
+| Query interface | BM25 + vector + RRF, optional rerank; Q&A table SQL tools; citation validation and refusal | Six modes: naive, local, global, hybrid, mix, bypass; vector + graph traversal | NL-to-SQL; answerability; SQL validation/repair; MCP, Skills, REST | Graph traversal + semantic search; Datalog, Rete, SPARQL; REST, MCP |
+| Answer provenance | Validated citations (chunk revision + table rows) and audit log; PROV-O export (`B18`) not yet delivered | Sources included; answer-level citation validation/refusal not documented | SQL, rows, and reasoning steps returned; answerability refusal | W3C PROV-O on facts; JSON/CSV/RDF/JSON-LD export; decision intelligence lineage; answer-level citation/refusal not documented |
+| Multi-tenancy and auth | Tenant/KB RBAC, folder ACLs (`B6-c`), API keys, audit, quotas, PostgreSQL RLS, static tenancy checks | Fail-closed workspace isolation, auth, SSO (Keycloak/OIDC), audit; write-only AES-256-GCM keys; row-level isolation not documented | Better Auth + RBAC; per-user MCP calls; multi-tenancy/audit not documented | API key enforcement on legacy `/build` (`v0.8.0`); multi-tenant/RBAC not documented |
+| Async reliability | Outbox/inbox, stage state machine, leases, dead letters, reconcile, supersede fences | Batch ingestion; reliability primitives not documented | Ingestion worker; semantic compilation; reliability primitives not documented | Pipeline stages; reliability primitives not documented |
+| Deployment | Compose (single-node + HA topology `B1`) | Docker, single Rust binary + Postgres (multi-arch GHCR); Helm not documented in README | Compose, Helm | Docker/Kubernetes/Helm recommended for production |
 | License | MIT | Apache-2.0 | Apache-2.0 | MIT |
-| Maturity | Early 0.3.x | v0.40.7; active; self-published LightRAG comparison (n=200) | NVIDIA-maintained; active; not accepting external contributions | Active; self-published v0.5.0 benchmarks; Rete matcher flagged as simple |
-| Tested here | M3/M7 self-evaluation | Not tested | Not tested | Not tested |
+| Maturity | `v0.6.0` | `v0.40.13`; active; self-published LightRAG comparison (n=200) | `v1.5.0`; NVIDIA-maintained; active; not accepting external contributions | `v0.8.0` (security & enterprise release); active; self-published v0.5.0 benchmarks |
+| Tested here | M3/M7/B37/B40 self-evaluation | Not tested | Not tested | Not tested |
 
 ### Evidence notes
 
 - **WeKnora**: [repository](https://github.com/Tencent/WeKnora), README on
-  `main`, v0.9.0 (2026-10-29). GitHub API on 2026-11-13: 37,364 stars, 5,182
-  forks, last push 2026-11-09. MIT per README; the API reports `NOASSERTION`.
-  The README documents workspace RBAC, per-workspace audit, multimodal parsing,
-  10 data sources, 10 IM channels, Compose/Helm/Lite/desktop deployment, Neo4j
-  GraphRAG, skills/sandboxes, and recall + BLEU/ROUGE evaluation.
+  `main`, latest release `v0.9.3` (2026-12-25). GitHub API on 2026-12-29: 40,213
+  stars, 5,804 forks, last push 2026-12-29. MIT per README; the API reports
+  `NOASSERTION`. The README and `v0.9.x` release notes document workspace RBAC,
+  per-workspace audit, multimodal parsing + image queries + voice input, WPS
+  formats, chunk edit/diff/rollback, 10+ data sources (incl. WeCom Drive), IM
+  channels, Compose/Helm/Lite/desktop deployment, Neo4j GraphRAG, model cost/usage
+  budgets with fallback chat models, tool-loop stop, resumable Wiki recovery,
+  skills/sandboxes, and recall + BLEU/ROUGE evaluation.
 - **RAGFlow**: [repository](https://github.com/infiniflow/ragflow), README on
-  `main`, 1.0.0 released 2026-11-06. GitHub API on 2026-11-13: 94,112 stars,
-  11,318 forks, last push 2026-11-13. Apache-2.0. DeepDoc performs layout
-  analysis, OCR, and table recognition with CPU inference. The reviewed README
-  documents agentic RAG and citations, but not multi-tenancy, RBAC, or audit.
-- **Dify**: [repository](https://github.com/langgenius/dify), README on `main`.
-  GitHub API on 2026-11-13: 161,081 stars, 25,474 forks, last push 2026-11-13.
-  The Dify Open Source License is based on Apache-2.0 with additional
-  conditions; review it before redistribution. RBAC/SSO are described for the
-  enterprise edition; multi-tenancy, audit, citations, and OCR are not
-  documented in the reviewed README.
+  `main`, latest GitHub Release `v1.1.0` (2026-12-07; README highlights `1.0.0`
+  released 2026-11-06). GitHub API on 2026-12-29: 96,299 stars, 11,806 forks,
+  last push 2026-12-29. Apache-2.0. DeepDoc performs layout analysis, OCR, and
+  table recognition with CPU inference; `v1.0/v1.1` add Knowledge Compilation,
+  thinking-mode Agentic RAG, Unlimited-OCR-2 / PaddleOCR-VL-1.8 integrations,
+  and a standalone single-process deployment mode. The reviewed README does not
+  document multi-tenancy, RBAC, or audit.
+- **Dify**: [repository](https://github.com/langgenius/dify), README on `main`,
+  latest GitHub Release `1.21.1` (2026-12-25; `2.0.0-beta.2` tagged). GitHub API
+  on 2026-12-29: 163,887 stars, 26,035 forks, last push 2026-12-29. The Dify Open
+  Source License is based on Apache-2.0 with additional conditions; review it
+  before redistribution. Release `1.21.1` highlights per-MCP-agent scoping and
+  Point-and-Talk workflow edits; RBAC/SSO are described for the enterprise
+  edition; multi-tenancy, audit, citations, and OCR are not documented in the
+  reviewed README.
 - **EdgeQuake**: [repository](https://github.com/raphaelmansuy/edgequake), README
-  on `edgequake-main`, version banner 0.40.7. GitHub API on 2026-11-13: 2,305
-  stars, 276 forks, last push 2026-11-13; repository created 2025-12-21.
-  Apache-2.0. Documents six query modes, Apache AGE + pgvector, SSO, audit, and
-  fail-closed workspace isolation. No connector catalog or Helm deployment is
-  documented in the README. The LightRAG comparison is self-published (n=200)
-  and was not reproduced here.
+  on `edgequake-main`, version `v0.40.13` (2026-11-16). GitHub API on 2026-12-29:
+  2,347 stars, 278 forks, last push 2026-12-26; repository created 2025-12-21.
+  Apache-2.0. Documents six query modes, Apache AGE + pgvector, PDF-to-LLM vision
+  pipeline, SSO, audit, write-only AES-256-GCM keys, and fail-closed workspace
+  isolation. No connector catalog or Helm deployment is documented in the README.
+  The LightRAG comparison is self-published (n=200) and was not reproduced here.
 - **Auto-Ontology**: [repository](https://github.com/NVIDIA/auto-ontology),
-  README on `main`. GitHub API on 2026-11-13: 12,392 stars, 1,017 forks, last
-  push 2026-11-13; repository created 2026-04-27. Apache-2.0. NVIDIA maintains
-  the project and does not accept external pull requests. It ingests structured
-  data only and documents answerability, SQL validation/repair, MCP, Compose,
-  and Helm; multi-tenancy and audit are not documented.
-- **Semantica**: [repository](https://github.com/semantica-agi/semantica), README
-  on `main`. GitHub API on 2026-11-13: 14,589 stars, 1,723 forks, last push
-  2026-11-12. MIT. Documents RDF/LPG, OWL/SHACL/SKOS, Datalog/Rete/SPARQL,
-  PROV-O lineage, and many connectors. Multi-tenancy, RBAC, and answer-level
-  citation/refusal are not documented. Its benchmarks are self-published
-  (v0.5.0), and the README flags the Rete alpha-node matcher as intentionally
-  simple.
+  README on `main`, latest GitHub Release `v1.5.0` (2026-12-22). GitHub API on
+  2026-12-29: 21,122 stars, 2,041 forks, last push 2026-12-28; repository
+  created 2026-04-27. Apache-2.0. NVIDIA maintains the project and does not accept
+  external pull requests. It ingests 13 structured data engines (plus AO
+  conversation memory in `v1.5.0`) and documents answerability, SQL
+  validation/repair, semantic joins, Apache Ossie export, MCP, Compose, and Helm;
+  multi-tenancy and audit are not documented.
+- **Semantica**: [repository](https://github.com/semantica-agi/semantica),
+  README on `main`, latest release `v0.8.0` (2026-12-08). GitHub API on
+  2026-12-29: 15,205 stars, 1,830 forks, last push 2026-12-28. MIT. Documents
+  polyglot RDF/LPG storage, OWL/SHACL/SKOS, Datalog/Rete/SPARQL, W3C PROV-O
+  lineage, decision intelligence, bi-temporal facts, Databricks/Snowflake/SAP
+  connectors, and `v0.8.0` security fixes. Multi-tenancy, RBAC, and answer-level
+  citation/refusal are not documented. Its benchmarks are self-published (v0.5.0).
 - **Not tested**: no source-code audit, deployment, corpus run, security test, or
   benchmark was performed against any competitor by this project. Rows are
   documentation review only; verify current upstream documentation before
@@ -123,41 +133,27 @@ loaded with this repository's corpus, or benchmarked here.
 
 ## Where this project is stronger
 
-- **Evidence discipline**: citation registration, validation, and refusal are part of
-  the answer path, not a UI convention.
-- **Tenant isolation depth**: application scoping plus PostgreSQL RLS, static
-  tenancy checks, authorization revisions, and audit. None of the compared
-  projects documents row-level isolation.
-- **Operable asynchronous ingestion**: explicit stage state, outbox/inbox, leases,
-  dead letters, and reconciliation are core primitives.
-- **Searchable upgrades**: per-KB embedding spaces with a managed migration state
-  machine (build → verify → cutover → rollback), a 1M-row ANN performance gate,
-  and a tested expand-only upgrade path with a required backfill.
-- **Quality loop tied to releases**: inline feedback, citation clicks, imported
-  evaluation reports, regression alerting, and a save-time gate that requires a
-  recent evaluation before high-risk retrieval changes.
-- **Zero-config packages without engine forks**: versioned preset manifests are
-  data; knowledge bases copy defaults at creation, and tenant operators can
-  clone/edit their own packs while built-in packs stay immutable.
-- **Reviewable delivery**: one OpenAPI source of truth, generated TypeScript
-  types, CycloneDX SBOM, cosign-signed images, upgrade/rollback runbooks,
-  reproducible evaluation, and a Prometheus/Grafana/Alertmanager package.
-- **Columnar table scale without full-table embeddings**: `tablehouse` (S3 Parquet + isolated DuckDB read-only SQL) plus built-in Q&A table tools allow exact filtering and aggregation across million-row sheets with bounded tokens and row-level citations.
-- **Small, auditable deployment**: one PostgreSQL, Valkey 8.1, object storage, and stateless Python `docreader` / `tablehouse` sidecars; no extra vector database or graph database required.
+- **Evidence discipline**: citation registration, validation (including immutable chunk revision pinning and table row spans), and enforced refusal are part of the answer path, not a UI convention.
+- **Tenant & folder isolation depth**: application scoping plus PostgreSQL RLS (`ENABLE+FORCE` across 54 tenant and 4 child tables, operation-level short transactions), additive folder ACLs (`B6-c`), static tenancy checks, authorization revisions, and audit. None of the compared projects documents row-level isolation at this depth.
+- **Operable asynchronous ingestion**: explicit stage state, outbox/inbox, leases, dead letters, reconciliation, version supersede fences, and resumable multipart uploads.
+- **Searchable upgrades**: per-KB embedding spaces with a managed migration state machine (build → verify → cutover → rollback), a 1M-row ANN performance gate, and a tested expand-only upgrade path with a required backfill.
+- **Quality loop tied to releases**: inline feedback, citation clicks, imported evaluation reports, regression alerting, and a save-time gate that requires a recent evaluation before high-risk retrieval changes.
+- **Zero-config packages without engine forks**: versioned preset manifests are data; knowledge bases copy defaults at creation, and tenant operators can clone/edit their own packs while built-in packs stay immutable.
+- **Reviewable delivery**: one OpenAPI source of truth, generated TypeScript types, CycloneDX SBOM, cosign-signed images, upgrade/rollback runbooks, reproducible evaluation, and a Prometheus/Grafana/Alertmanager package (19 alert rules).
+- **Columnar table scale without full-table embeddings**: `tablehouse` (stateless S3 Parquet + isolated DuckDB read-only SQL) plus built-in Q&A table tools (`B40`) allow exact filtering and aggregation across million-row sheets with bounded tokens and row-level citations.
+- **Auditable HA topology without external vector/graph DBs**: one PostgreSQL (`pgvector` + `pg_search` BM25, streaming primary/standby in HA Compose), Valkey 8.1 Sentinel, object storage (`EC:2`), and stateless `docreader` / `tablehouse` / `edgeproxy` components.
 
 ## Where this project is weaker
 
-- **Parsing & inline workflows**: OCR depends on a configured vision model (selected in Organization Model Services or via `OCR_VISION_MODEL`) without a bundled offline local OCR engine, DeepDoc-level complex layout reconstruction, or a standalone OCR review workbench (while immutable chunk editing, history inspection, and revision rollback are now supported in `B24`). RAGFlow and WeKnora lead in offline parsing breadth.
-- **Connectors and channels**: one connector (`http_manifest`) with KB-level and additive folder-level ACLs (`B6-c` landed; connector ACL sync `B7b`/`D4` and org principals `B6-d` pending); no IM channels. Onyx leads in 50+ SaaS connectors with native ACL sync, and WeKnora documents 10 sources and 10 IM channels.
-- **Application breadth**: no general agent builder, skills sandbox, or workflow canvas (intentionally delegated to callers over MCP/SDK). Dify, WeKnora, and RAGFlow cover these directly.
-- **Zero-configuration breadth**: the setup wizard, config preview, and a generic
-  enterprise preset exist, but there are no industry-specific packs (finance /
-  healthcare), no Lite binary, and no desktop app. WeKnora offers onboarding, a
-  Lite binary, and a desktop app.
-- **Deployment options**: Compose only; no official Helm chart or offline bundle (`B1`/`B2` pending).
-- **Community/maturity**: much smaller than WeKnora, RAGFlow, or Dify. APIs and
-  schemas may change before 1.0.
-- **Distribution licensing**: the application is MIT and Redis has been replaced with BSD-3-Clause Valkey 8.1, while ParadeDB and MinIO (AGPL-3.0) must still be reviewed or replaced before OEM distribution.
+- **Parsing breadth & offline OCR**: OCR relies on a configured vision model (org-level hot-reloaded setting or `.env` `OCR_VISION_MODEL`), with a page-by-page OCR review & single-page retry workbench (`B7a`) and immutable chunk revisions (`B24`) already delivered, but without a bundled offline local OCR engine (`RapidOCR`/`PaddleOCR`), DeepDoc-level complex layout reconstruction, image-to-image vector retrieval, or WPS (`.wps/.et/.dps`) and audio formats (`B7a-3` corpus quality gate pending). RAGFlow and WeKnora lead in offline parsing and format breadth.
+- **Connectors and channels**: one connector (`http_manifest`) with KB-level and additive folder-level ACLs (`B6-c` landed; real enterprise connectors `B7b`, per-item connector ACL sync `D4`, and org/department principals `B6-d` pending); no IM channels (WeCom/Feishu/DingTalk) or embeddable web widget. WeKnora documents 10+ synced sources and IM channels, and Onyx leads in SaaS connectors with ACL sync.
+- **Identity & compliance governance depth**: OIDC login with group/role claim mapping (`B3-B1`) and single-tenant LDAP/AD are implemented, while SCIM 2.0 provisioning (`B3-B2`), financial/enterprise compliance controls (`B8` KMS, tamper-evident audit export, PII/DLP, model egress allowlist; `B31` SM crypto; `B32` legal hold/eDiscovery; `B33` access review), and W3C PROV-O export (`B18`) remain pending.
+- **Model cost controls & fallback chains**: tenant/KB quotas and provider circuit breakers exist, but per-KB/per-model token spending budgets, billing alerts, and multi-model chat fallback lists (which WeKnora added in `v0.9.3`) are not yet built.
+- **Application breadth**: no general agent builder, skills sandbox, cross-session user memory, or workflow canvas (intentionally delegated to callers over `stdio` MCP / SDKs; remote HTTP/SSE MCP `B22-C` pending). Dify, WeKnora, and RAGFlow cover these directly.
+- **Zero-configuration breadth**: the setup wizard, config preview, and a generic enterprise preset exist, while industry packs (`B23-V` finance / healthcare) remain pending.
+- **Deployment options**: Docker Compose only (single-node and `B1` HA Compose); no official Helm/Kubernetes chart (`B2`), air-gapped offline image bundle, single-process standalone mode (RAGFlow `v1.1.0`), Lite binary, or desktop app (WeKnora).
+- **Community/maturity**: much smaller than WeKnora, RAGFlow, or Dify. APIs and schemas may change before 1.0, and external independent benchmark reproduction (`B17`) is still open.
+- **Distribution licensing**: the application is MIT and Redis has been replaced with BSD-3-Clause Valkey 8.1, while ParadeDB and MinIO (AGPL-3.0) must still be reviewed or replaced before commercial/OEM distribution (`A2` legal sign-off).
 
 ## How to choose
 

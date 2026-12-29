@@ -324,6 +324,7 @@ func openInfraDeps(cfg config.Config, role Role, database, maintenance *gorm.DB,
 	if err != nil {
 		return nil, fmt.Errorf("initialize identity: %w", err)
 	}
+	identityService.SetAuthorizationChangedHook(authorization.BumpRevision)
 	binding := knowledgebase.EmbeddingBinding{Model: embedder.Name(), Dimension: embedder.Dimension()}
 	if _, err := knowledgebase.BackfillEmbeddingBinding(context.Background(), maintenance, binding); err != nil {
 		return nil, err

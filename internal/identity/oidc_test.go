@@ -21,12 +21,13 @@ import (
 // endpoints over real HTTP with RS256 signatures, so the client is exercised
 // the same way it meets a hosted identity provider.
 type oidcTestProvider struct {
-	server   *httptest.Server
-	key      *rsa.PrivateKey
-	kid      string
-	clientID string
-	nonce    string
-	issuer   string
+	server      *httptest.Server
+	key         *rsa.PrivateKey
+	kid         string
+	clientID    string
+	nonce       string
+	issuer      string
+	extraClaims map[string]any
 }
 
 func newOIDCTestProvider(t *testing.T, clientID string) *oidcTestProvider {
@@ -75,12 +76,16 @@ func newOIDCTestProvider(t *testing.T, clientID string) *oidcTestProvider {
 }
 
 func (p *oidcTestProvider) claims() map[string]any {
-	return map[string]any{
+	claims := map[string]any{
 		"iss": p.issuer, "aud": p.clientID, "sub": "user-42",
 		"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
 		"nonce": p.nonce, "email": "user@example.com", "email_verified": true,
 		"name": "Test User", "tenant_id": "tenant-42",
 	}
+	for k, v := range p.extraClaims {
+		claims[k] = v
+	}
+	return claims
 }
 
 func (p *oidcTestProvider) signToken(claims map[string]any) (string, error) {
@@ -219,5 +224,65 @@ func TestOIDCDiscoveryIssuerMismatchFailsClosed(t *testing.T) {
 	})
 	if _, err := client.loadDiscovery(context.Background()); err == nil || !strings.Contains(err.Error(), "issuer") {
 		t.Fatalf("discovery must reject an issuer that differs from configuration, got %v", err)
+	}
+}
+
+func TestOIDCExtractsAndMapsStandardIdPClaims(t *testing.T) {
+	provider := newOIDCTestProvider(t, "client-1")
+	provider.nonce = "nonce-1"
+
+	// Cover Okta `groups`, Azure AD/Entra `roles`, Keycloak nested
+	// `realm_access.roles` + `resource_access.<client>.roles`, and literal dots.
+	provider.extraClaims = map[string]any{
+		"groups": []any{"  ", 42, "rag-viewers", "Engineering"},
+		"roles":  "App.Member",
+		"realm_access": map[string]any{
+			"roles": []any{"rag-admins"},
+		},
+		"resource_access": map[string]any{
+			"client-1": map[string]any{
+				"roles": []any{"rag-owners"},
+			},
+		},
+		"https://example.com/claims/groups": []any{"custom-owner"},
+	}
+
+	client := NewOIDCClient(OIDCOptions{
+		Enabled: true, Issuer: provider.server.URL, ClientID: "client-1", ClientSecret: "secret",
+		RedirectURL: "http://localhost/callback", Scopes: []string{"openid", "email", "profile"},
+		TenantClaim: "tenant_id", EmailClaim: "email", NameClaim: "name",
+		GroupClaims: []string{
+			"groups", "roles", "realm_access.roles", "resource_access.client-1.roles",
+			"https://example.com/claims/groups",
+		},
+		GroupRoleMap: "rag-viewers=viewer;app.member=member;RAG-ADMINS=admin",
+		DefaultRole:  "viewer",
+	})
+	identity, err := client.Exchange(context.Background(), "valid-code", "valid-verifier", "nonce-1")
+	if err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if len(identity.Groups) != 6 {
+		t.Fatalf("extracted groups = %#v", identity.Groups)
+	}
+	role, ok := client.RoleForGroups(identity.Groups)
+	if !ok || role != "admin" {
+		t.Fatalf("RoleForGroups = (%q, %v), want (admin, true)", role, ok)
+	}
+
+	// Missing/unknown groups fall back to DefaultRole when configured, and fail
+	// closed when DefaultRole is empty.
+	if fallback, ok := client.RoleForGroups([]string{"marketing"}); !ok || fallback != "viewer" {
+		t.Fatalf("RoleForGroups unknown with default = (%q, %v), want (viewer, true)", fallback, ok)
+	}
+	strict := NewOIDCClient(OIDCOptions{
+		Enabled:      true,
+		GroupRoleMap: "rag-admins=admin",
+	})
+	if role, ok := strict.RoleForGroups(nil); ok || role != "" {
+		t.Fatalf("RoleForGroups missing without default = (%q, %v), want (\"\", false)", role, ok)
+	}
+	if role, ok := strict.RoleForGroups([]string{"unknown"}); ok || role != "" {
+		t.Fatalf("RoleForGroups unknown without default = (%q, %v), want (\"\", false)", role, ok)
 	}
 }

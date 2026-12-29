@@ -26,8 +26,11 @@ func identityOptions(cfg config.AuthConfig) identity.AuthOptions {
 			TenantClaim:   cfg.OIDC.TenantClaim,
 			EmailClaim:    cfg.OIDC.EmailClaim,
 			NameClaim:     cfg.OIDC.NameClaim,
+			GroupClaims:   cfg.OIDC.GroupClaims,
 			AutoProvision: cfg.OIDC.AutoProvision,
 			DefaultTenant: cfg.OIDC.DefaultTenant,
+			DefaultRole:   cfg.OIDC.DefaultRole,
+			GroupRoleMap:  cfg.OIDC.GroupRoleMap,
 		},
 		LDAP: identity.LDAPOptions{
 			Enabled:             cfg.LDAP.Enabled,

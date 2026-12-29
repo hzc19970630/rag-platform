@@ -89,3 +89,25 @@ func TestCloserStackClosesInLIFOOrder(t *testing.T) {
 		t.Fatalf("second closeAll() error = %v, want nil", err)
 	}
 }
+
+func TestIdentityOptionsMapsOIDCRoleSettings(t *testing.T) {
+	authCfg := config.AuthConfig{
+		OIDC: config.OIDCConfig{
+			Enabled:       true,
+			Issuer:        "https://idp.example.com/realms/rag",
+			ClientID:      "rag-platform",
+			GroupClaims:   []string{"groups", "realm_access.roles"},
+			DefaultRole:   "viewer",
+			GroupRoleMap:  "rag-admins=admin;rag-viewers=viewer",
+			AutoProvision: true,
+			DefaultTenant: "tenant-a",
+		},
+	}
+	opts := identityOptions(authCfg)
+	if len(opts.OIDC.GroupClaims) != 2 || opts.OIDC.GroupClaims[1] != "realm_access.roles" {
+		t.Fatalf("OIDC.GroupClaims = %#v", opts.OIDC.GroupClaims)
+	}
+	if opts.OIDC.DefaultRole != "viewer" || opts.OIDC.GroupRoleMap != "rag-admins=admin;rag-viewers=viewer" {
+		t.Fatalf("OIDC role options = %+v", opts.OIDC)
+	}
+}

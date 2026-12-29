@@ -553,3 +553,219 @@ func TestOIDCClosedRegistrationAndIdentityLinking(t *testing.T) {
 		t.Fatal("CompleteOIDC must fail when OIDC is disabled")
 	}
 }
+
+func TestOIDCGroupRoleSyncRevocationAndNegativeCases(t *testing.T) {
+	provider := newOIDCTestProvider(t, "client-1")
+	provider.nonce = "nonce-1"
+	provider.extraClaims = map[string]any{
+		"realm_access": map[string]any{"roles": []any{"rag-admins"}},
+	}
+
+	db := openIdentityDB(t)
+	seedIdentityDB(t, db)
+	var bumpedTenants []string
+	service := newIdentityAuthService(t, db, func(options *AuthOptions) {
+		options.OIDC = OIDCOptions{
+			Enabled: true, Issuer: provider.server.URL, ClientID: "client-1", ClientSecret: "secret",
+			RedirectURL: "http://localhost/callback", Scopes: []string{"openid", "email", "profile"},
+			TenantClaim: "tenant_id", EmailClaim: "email", NameClaim: "name",
+			AutoProvision: true, DefaultTenant: "tenant-42",
+			GroupRoleMap: "rag-owners=owner;rag-admins=admin;rag-viewers=viewer",
+		}
+	})
+	service.SetAuthorizationChangedHook(func(_ context.Context, tenantID string) error {
+		bumpedTenants = append(bumpedTenants, tenantID)
+		return nil
+	})
+	ctx := context.Background()
+
+	// 1. Initial login auto-provisions with mapped `admin` role instead of `member`.
+	adminSession, err := service.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("initial OIDC admin login: %v", err)
+	}
+	var membership models.Membership
+	if err := db.First(&membership, "tenant_id = ? AND user_id = ?", "tenant-42", adminSession.User.ID).Error; err != nil {
+		t.Fatalf("load membership: %v", err)
+	}
+	if membership.Role != "admin" {
+		t.Fatalf("initial role = %q, want admin", membership.Role)
+	}
+	if len(bumpedTenants) != 1 || bumpedTenants[0] != "tenant-42" {
+		t.Fatalf("bumpedTenants after provision = %#v", bumpedTenants)
+	}
+
+	// Seed a separate membership & live session for the same user in `tenant-a`
+	// to prove tenant isolation during downgrade and revocation in `tenant-42`.
+	if err := db.Create(&models.Membership{TenantID: "tenant-a", UserID: adminSession.User.ID, Role: "owner"}).Error; err != nil {
+		t.Fatalf("seed cross-tenant membership: %v", err)
+	}
+	otherTenantToken, err := service.signer.issue(sessionClaims{
+		Subject: adminSession.User.ID, TenantID: "tenant-a", SessionID: "ses-other", TokenID: "tok-other",
+		ExpiresAt: time.Now().Add(time.Hour), IssuedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("sign cross-tenant token: %v", err)
+	}
+	if err := db.Create(&models.AuthSession{
+		ID: "ses-other", UserID: adminSession.User.ID, TenantID: "tenant-a", TokenID: "tok-other",
+		ExpiresAt: time.Now().Add(time.Hour), LastSeenAt: time.Now(),
+	}).Error; err != nil {
+		t.Fatalf("seed cross-tenant session: %v", err)
+	}
+
+	// 2. Role downgrade (admin -> viewer) updates membership, revokes old
+	// tenant-42 session immediately, keeps tenant-a untouched, and bumps revision.
+	provider.extraClaims = map[string]any{
+		"groups": []any{"rag-viewers"},
+	}
+	viewerSession, err := service.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("downgraded OIDC login: %v", err)
+	}
+	if err := db.First(&membership, "tenant_id = ? AND user_id = ?", "tenant-42", adminSession.User.ID).Error; err != nil {
+		t.Fatalf("reload membership: %v", err)
+	}
+	if membership.Role != "viewer" {
+		t.Fatalf("downgraded role = %q, want viewer", membership.Role)
+	}
+	if _, err := service.Authenticate(ctx, adminSession.Token); !errors.Is(err, apperror.ErrUnauthenticated) {
+		t.Fatalf("old admin session after downgrade = %v, want unauthenticated", err)
+	}
+	if _, err := service.Authenticate(ctx, viewerSession.Token); err != nil {
+		t.Fatalf("new viewer session must authenticate: %v", err)
+	}
+	if _, err := service.Authenticate(ctx, otherTenantToken); err != nil {
+		t.Fatalf("cross-tenant session must remain valid: %v", err)
+	}
+	var otherMembership models.Membership
+	if err := db.First(&otherMembership, "tenant_id = ? AND user_id = ?", "tenant-a", adminSession.User.ID).Error; err != nil {
+		t.Fatalf("load cross-tenant membership: %v", err)
+	}
+	if otherMembership.Role != "owner" {
+		t.Fatalf("cross-tenant membership role = %q, want owner", otherMembership.Role)
+	}
+	if len(bumpedTenants) != 2 {
+		t.Fatalf("bumpedTenants after downgrade = %#v", bumpedTenants)
+	}
+
+	// 3. Role promotion (viewer -> owner via highest-privilege match) syncs without
+	// revoking the live session.
+	provider.extraClaims = map[string]any{
+		"groups": []any{"rag-viewers", "rag-owners"},
+	}
+	if _, err := service.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("promoted OIDC login: %v", err)
+	}
+	if err := db.First(&membership, "tenant_id = ? AND user_id = ?", "tenant-42", adminSession.User.ID).Error; err != nil {
+		t.Fatalf("reload promoted membership: %v", err)
+	}
+	if membership.Role != "owner" {
+		t.Fatalf("promoted role = %q, want owner", membership.Role)
+	}
+	if _, err := service.Authenticate(ctx, viewerSession.Token); err != nil {
+		t.Fatalf("viewer session on upgrade should remain valid, got %v", err)
+	}
+
+	// 4. Unmapped / missing claims fail closed without OIDC_DEFAULT_ROLE, and
+	// revoke active tenant-42 sessions while keeping tenant-a valid.
+	provider.extraClaims = map[string]any{
+		"groups": []any{"unknown-group"},
+	}
+	if _, err := service.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("unmapped OIDC group login = %v, want forbidden", err)
+	}
+	if _, err := service.Authenticate(ctx, viewerSession.Token); !errors.Is(err, apperror.ErrUnauthenticated) {
+		t.Fatalf("session after unmapped group denial = %v, want unauthenticated", err)
+	}
+	if _, err := service.Authenticate(ctx, otherTenantToken); err != nil {
+		t.Fatalf("cross-tenant session after tenant-42 denial = %v", err)
+	}
+
+	// 5. New unknown user with missing group claim must fail closed without creating
+	// an orphan user record.
+	provider.extraClaims = nil
+	if _, _, err := service.resolveOIDCUser(ctx, OIDCIdentity{
+		Issuer: provider.server.URL, Subject: "new-unmapped-sub",
+		Email: "unmapped@example.com", EmailVerified: true, TenantID: "tenant-42",
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("new unmapped user = %v, want forbidden", err)
+	}
+	var orphanCount int64
+	if err := db.Model(&models.User{}).Where("email = ?", "unmapped@example.com").Count(&orphanCount).Error; err != nil {
+		t.Fatalf("count orphan user: %v", err)
+	}
+	if orphanCount != 0 {
+		t.Fatalf("rejected OIDC user should not persist user row, count=%d", orphanCount)
+	}
+
+	// 6. With OIDC_DEFAULT_ROLE configured, missing/unknown groups fall back cleanly.
+	withDefault := newIdentityAuthService(t, db, func(options *AuthOptions) {
+		options.OIDC = OIDCOptions{
+			Enabled: true, Issuer: provider.server.URL, ClientID: "client-1", ClientSecret: "secret",
+			RedirectURL: "http://localhost/callback", Scopes: []string{"openid", "email"},
+			TenantClaim: "tenant_id", EmailClaim: "email", NameClaim: "name",
+			AutoProvision: true, DefaultTenant: "tenant-42",
+			GroupRoleMap: "rag-admins=admin", DefaultRole: "viewer",
+		}
+	})
+	fallbackRes, err := withDefault.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("OIDC fallback login: %v", err)
+	}
+	if err := db.First(&membership, "tenant_id = ? AND user_id = ?", "tenant-42", fallbackRes.User.ID).Error; err != nil {
+		t.Fatalf("reload fallback membership: %v", err)
+	}
+	if membership.Role != "viewer" {
+		t.Fatalf("fallback role = %q, want viewer", membership.Role)
+	}
+
+	// 7. When OIDC_GROUP_ROLE_MAP is empty, manual role overrides stay intact.
+	noMap := newIdentityAuthService(t, db, func(options *AuthOptions) {
+		options.OIDC = OIDCOptions{
+			Enabled: true, Issuer: provider.server.URL, ClientID: "client-1", ClientSecret: "secret",
+			RedirectURL: "http://localhost/callback", Scopes: []string{"openid", "email"},
+			TenantClaim: "tenant_id", EmailClaim: "email", NameClaim: "name",
+			AutoProvision: false, DefaultTenant: "tenant-42",
+		}
+	})
+	if err := db.Model(&models.Membership{}).Where("tenant_id = ? AND user_id = ?", "tenant-42", fallbackRes.User.ID).Update("role", "owner").Error; err != nil {
+		t.Fatalf("promote manual owner: %v", err)
+	}
+	if _, err := noMap.CompleteOIDC(ctx, "valid-code", "valid-verifier", "nonce-1", "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("noMap OIDC login: %v", err)
+	}
+	if err := db.First(&membership, "tenant_id = ? AND user_id = ?", "tenant-42", fallbackRes.User.ID).Error; err != nil {
+		t.Fatalf("reload manual role membership: %v", err)
+	}
+	if membership.Role != "owner" {
+		t.Fatalf("manual role without map = %q, want owner", membership.Role)
+	}
+
+	// 8. Closed registration still rejects an unprovisioned user even when the
+	// token carries a valid mapped group, and role sync/denial audits record IP/UA.
+	closedWithMap := newIdentityAuthService(t, db, func(options *AuthOptions) {
+		options.OIDC = OIDCOptions{
+			Enabled: true, Issuer: provider.server.URL, ClientID: "client-1", ClientSecret: "secret",
+			RedirectURL: "http://localhost/callback", Scopes: []string{"openid", "email"},
+			TenantClaim: "tenant_id", EmailClaim: "email", NameClaim: "name",
+			AutoProvision: false, DefaultTenant: "tenant-42",
+			GroupRoleMap: "rag-admins=admin",
+		}
+	})
+	if _, _, err := closedWithMap.resolveOIDCUser(ctx, OIDCIdentity{
+		Issuer: provider.server.URL, Subject: "closed-sub",
+		Email: "closed@example.com", EmailVerified: true, TenantID: "tenant-42",
+		Groups: []string{"rag-admins"},
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("closed registration with mapped group = %v, want forbidden", err)
+	}
+	var syncAudit models.AuditLog
+	if err := db.Where("tenant_id = ? AND actor_id = ? AND action = ? AND reason = ?",
+		"tenant-42", adminSession.User.ID, "update_member", "oidc_group_role_sync:admin->viewer").First(&syncAudit).Error; err != nil {
+		t.Fatalf("load role sync audit: %v", err)
+	}
+	if syncAudit.IPAddress != "127.0.0.1" || syncAudit.UserAgent != "ua" {
+		t.Fatalf("role sync audit missing client metadata: %+v", syncAudit)
+	}
+}

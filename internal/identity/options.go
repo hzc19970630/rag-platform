@@ -48,6 +48,9 @@ type OIDCOptions struct {
 	TenantClaim   string
 	EmailClaim    string
 	NameClaim     string
+	GroupClaims   []string
 	AutoProvision bool
 	DefaultTenant string
+	DefaultRole   string
+	GroupRoleMap  string
 }

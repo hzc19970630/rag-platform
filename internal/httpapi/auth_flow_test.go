@@ -1,12 +1,20 @@
 package httpapi
 
 import (
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
@@ -301,5 +309,141 @@ func TestAPIKeyCredentialCannotManageAPIKeys(t *testing.T) {
 	remove := authRequestWithBearer(t, router, http.MethodDelete, "/api/v1/api-keys/"+created.APIKey.ID, "", created.Token)
 	if remove.Code != http.StatusForbidden {
 		t.Fatalf("api-key delete with api key status = %d, want 403", remove.Code)
+	}
+}
+
+func TestOIDCCallbackClaimRoleSyncAndAuthzInvalidation(t *testing.T) {
+	_, _, db := newTenantHTTPTest(t)
+	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.FolderACLEntry{}); err != nil {
+		t.Fatalf("migrate auth tables: %v", err)
+	}
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+
+	var currentNonce string
+	var currentGroups []string
+	var idp *httptest.Server
+	idp = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(writer).Encode(map[string]string{
+				"issuer":                 idp.URL,
+				"authorization_endpoint": idp.URL + "/authorize",
+				"token_endpoint":         idp.URL + "/token",
+				"jwks_uri":               idp.URL + "/jwks",
+			})
+		case "/jwks":
+			_ = json.NewEncoder(writer).Encode(map[string]any{"keys": []map[string]string{{
+				"kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig",
+				"n": base64.RawURLEncoding.EncodeToString(privateKey.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(privateKey.E)).Bytes()),
+			}}})
+		case "/token":
+			header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": "k1"})
+			payload, _ := json.Marshal(map[string]any{
+				"iss": idp.URL, "aud": "client-1", "sub": "kc-user-1",
+				"exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
+				"nonce": currentNonce, "email": "kc@example.com", "email_verified": true,
+				"name": "Keycloak User", "tenant_id": "tenant-a",
+				"realm_access": map[string]any{"roles": currentGroups},
+			})
+			input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
+			digest := sha256.Sum256([]byte(input))
+			sig, _ := rsa.SignPKCS1v15(rand.Reader, privateKey, crypto.SHA256, digest[:])
+			_ = json.NewEncoder(writer).Encode(map[string]string{
+				"id_token":     input + "." + base64.RawURLEncoding.EncodeToString(sig),
+				"access_token": "acc",
+				"token_type":   "Bearer",
+			})
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	t.Cleanup(idp.Close)
+
+	authzService, err := authz.NewService(authz.NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("authz service: %v", err)
+	}
+	identities, err := identity.NewService(db, identity.AuthOptions{
+		SigningKeys: []string{"test:secret"}, ActiveKeyID: "test", SessionTTLSeconds: 3600, APIKeyPepper: "test-pepper",
+		OIDC: identity.OIDCOptions{
+			Enabled: true, Issuer: idp.URL, ClientID: "client-1", ClientSecret: "secret",
+			RedirectURL: "https://web.example/api/v1/auth/callback", Scopes: []string{"openid", "email", "profile"},
+			TenantClaim: "tenant_id", EmailClaim: "email", NameClaim: "name",
+			GroupClaims:   []string{"groups", "roles", "realm_access.roles"},
+			AutoProvision: true, DefaultTenant: "tenant-a",
+			GroupRoleMap: "rag-admins=admin;rag-viewers=viewer",
+		},
+	})
+	if err != nil {
+		t.Fatalf("identity service: %v", err)
+	}
+	identities.SetAuthorizationChangedHook(authzService.BumpRevision)
+
+	cfg := config.Config{
+		AppEnv:       "test",
+		WebPublicURL: "https://web.example",
+		Auth:         config.AuthConfig{CookieName: "rag_session"},
+	}
+	router := gin.New()
+	RegisterAuthRoutes(router, cfg, AuthDeps{Identity: identities, Authorization: authzService}, MiddlewareDeps{Identity: identities, Limiter: ratelimit.New(0)}, slog.Default())
+
+	loginOnce := func(groups []string) (*httptest.ResponseRecorder, *http.Cookie) {
+		currentGroups = groups
+		start := authRequest(t, router, http.MethodGet, "/api/v1/auth/oidc/login", "")
+		if start.Code != http.StatusFound {
+			t.Fatalf("oidc start status = %d", start.Code)
+		}
+		parsed, err := url.Parse(start.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("parse redirect: %v", err)
+		}
+		stateCookie := responseCookie(t, start, oidcStateCookie)
+		nonceCookie := responseCookie(t, start, oidcNonceCookie)
+		verifierCookie := responseCookie(t, start, oidcVerifierCookie)
+		currentNonce = nonceCookie.Value
+		cb := authRequest(t, router, http.MethodGet, "/api/v1/auth/callback?state="+parsed.Query().Get("state")+"&code=ok", "", stateCookie, nonceCookie, verifierCookie)
+		if cb.Code != http.StatusFound {
+			t.Fatalf("oidc callback status = %d", cb.Code)
+		}
+		if strings.Contains(cb.Header().Get("Location"), "error=") {
+			return cb, nil
+		}
+		return cb, responseCookie(t, cb, "rag_session")
+	}
+
+	// Login 1: rag-admins -> admin -> tenant/members allowed (200).
+	_, adminCookie := loginOnce([]string{"rag-admins"})
+	if adminCookie == nil {
+		t.Fatal("expected admin session cookie")
+	}
+	membersResp := authRequest(t, router, http.MethodGet, "/api/v1/tenant/members", "", adminCookie)
+	if membersResp.Code != http.StatusOK {
+		t.Fatalf("admin tenant/members = %d, want 200: %s", membersResp.Code, membersResp.Body.String())
+	}
+
+	// Login 2: downgraded to rag-viewers -> old cookie returns 401, new cookie
+	// returns 403 immediately (cache invalidated via BumpRevision).
+	_, viewerCookie := loginOnce([]string{"rag-viewers"})
+	if viewerCookie == nil {
+		t.Fatal("expected viewer session cookie")
+	}
+	if oldResp := authRequest(t, router, http.MethodGet, "/api/v1/tenant/members", "", adminCookie); oldResp.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked admin cookie tenant/members = %d, want 401", oldResp.Code)
+	}
+	if viewerResp := authRequest(t, router, http.MethodGet, "/api/v1/tenant/members", "", viewerCookie); viewerResp.Code != http.StatusForbidden {
+		t.Fatalf("downgraded viewer cookie tenant/members = %d, want 403", viewerResp.Code)
+	}
+
+	// Login 3: unmapped group -> redirects to login error, revokes viewer cookie.
+	deniedResp, deniedCookie := loginOnce([]string{"unknown-group"})
+	if deniedCookie != nil || deniedResp.Header().Get("Location") != "https://web.example/login?error=oidc_callback_failed" {
+		t.Fatalf("unmapped redirect = %q, cookie = %+v", deniedResp.Header().Get("Location"), deniedCookie)
+	}
+	if afterDeny := authRequest(t, router, http.MethodGet, "/api/v1/me", "", viewerCookie); afterDeny.Code != http.StatusUnauthorized {
+		t.Fatalf("session after unmapped group denial = %d, want 401", afterDeny.Code)
 	}
 }
