@@ -507,6 +507,11 @@ func (r *Registry) normalizeProviderInput(ctx context.Context, tenantID string, 
 	if err != nil {
 		return ProviderInput{}, false, nil, nil, apperror.Invalidf("invalid base url: %v", err)
 	}
+	if r.validateEgressURL != nil {
+		if err := r.validateEgressURL(tenantdb.WithTenant(ctx, tenantID), baseURL); err != nil {
+			return ProviderInput{}, false, nil, nil, err
+		}
+	}
 	normalized.BaseURL = baseURL
 	if strings.TrimSpace(input.HealthURL) == "" {
 		normalized.HealthURL = ""
@@ -514,6 +519,11 @@ func (r *Registry) normalizeProviderInput(ctx context.Context, tenantID string, 
 		healthURL, err := normalizeEndpoint(input.HealthURL)
 		if err != nil {
 			return ProviderInput{}, false, nil, nil, apperror.Invalidf("invalid health url: %v", err)
+		}
+		if r.validateEgressURL != nil {
+			if err := r.validateEgressURL(tenantdb.WithTenant(ctx, tenantID), healthURL); err != nil {
+				return ProviderInput{}, false, nil, nil, err
+			}
 		}
 		normalized.HealthURL = healthURL
 	}

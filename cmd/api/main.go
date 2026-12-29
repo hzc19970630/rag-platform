@@ -58,7 +58,7 @@ func main() {
 		Redis:           application.RedisReady,
 	})
 	httpapi.RegisterRoutes(r, cfg, httpapi.RouteDeps{
-		Identity: application.Identity, Authorization: application.Authorization, AccessReview: application.AccessReview, LegalHold: application.LegalHold, Limiter: application.Limiter,
+		Identity: application.Identity, Authorization: application.Authorization, AccessReview: application.AccessReview, LegalHold: application.LegalHold, Compliance: application.Compliance, DLP: application.DLP, Limiter: application.Limiter,
 		DB:            application.DB,
 		KnowledgeBase: application.KnowledgeBase, Ingestion: application.Ingestion, Conversation: application.Conversation,
 		Retrieval: application.Retrieval, DataSources: application.DataSources, Projection: application.Projection,

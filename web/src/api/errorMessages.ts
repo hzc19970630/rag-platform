@@ -22,6 +22,8 @@ const CODE_KEYS: Record<string, string> = {
   not_found: "errors.codes.not_found",
   conflict: "errors.codes.conflict",
   legal_hold_active: "errors.codes.legal_hold_active",
+  dlp_policy_blocked: "errors.codes.dlp_policy_blocked",
+  egress_denied: "errors.codes.egress_denied",
   not_ready: "errors.codes.not_ready",
   rate_limited: "errors.codes.rate_limited",
   quota_exceeded: "errors.codes.quota_exceeded",

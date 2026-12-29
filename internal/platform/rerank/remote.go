@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/netprobe"
 )
 
@@ -36,7 +37,8 @@ type RemoteRerankerOptions struct {
 	Timeout time.Duration
 	// HealthURL overrides the liveness endpoint. Empty uses /health, the
 	// conventional endpoint for the self-hosted rerank servers this targets.
-	HealthURL string
+	HealthURL  string
+	HTTPClient *http.Client
 }
 
 func NewRemoteReranker(options RemoteRerankerOptions) (*RemoteReranker, error) {
@@ -55,12 +57,20 @@ func NewRemoteReranker(options RemoteRerankerOptions) (*RemoteReranker, error) {
 	if healthURL == "" {
 		healthURL = baseURL + "/health"
 	}
+	httpClient := options.HTTPClient
+	if httpClient == nil {
+		if guard := egress.DefaultGuard(); guard != nil {
+			httpClient = guard.HTTPClient(timeout)
+		} else {
+			httpClient = &http.Client{Timeout: timeout}
+		}
+	}
 	return &RemoteReranker{
 		baseURL:   baseURL,
 		apiKey:    strings.TrimSpace(options.APIKey),
 		model:     options.Model,
 		healthURL: healthURL,
-		client:    &http.Client{Timeout: timeout},
+		client:    httpClient,
 	}, nil
 }
 

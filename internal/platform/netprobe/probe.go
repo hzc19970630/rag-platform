@@ -11,6 +11,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 )
 
 const probeTimeout = 3 * time.Second
@@ -20,8 +22,13 @@ var client = &http.Client{Timeout: probeTimeout}
 // Check reports whether endpoint answered. 401/403 is a failure because the
 // configured credential was rejected; 5xx is a failure because the provider
 // itself reports it cannot serve; any other status below 500 counts as
-// reachable.
+// reachable. When a process-wide model egress guard is active, Check enforces
+// the same allowlist, DNS-rebinding and redirect rules as model calls.
 func Check(ctx context.Context, endpoint, apiKey string) error {
+	httpClient := client
+	if guard := egress.DefaultGuard(); guard != nil {
+		httpClient = guard.HTTPClient(probeTimeout)
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("build probe request: %w", err)
@@ -29,7 +36,7 @@ func Check(ctx context.Context, endpoint, apiKey string) error {
 	if apiKey != "" {
 		request.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	response, err := client.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return fmt.Errorf("probe %s: %w", endpoint, err)
 	}

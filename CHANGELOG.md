@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **B8 合规加固（金融最小合规集）**:
+  - **静态加密与 KMS 信封封装**：新增 `internal/platform/secrets/kms.go`（支持 `local` / HashiCorp Vault Transit / 通用 HTTP KMS Proxy），在 `secrets.Cipher` 实现 `v3:` 信封加密（有界 DEK 缓存、兼容读取历史 `v1`/`v2` 密文、$O(1)$ `NeedsRotation`、探活检查）与租户 `owner` 专属批量凭据重封装接口 `POST /api/v1/compliance/kms/rotate-credentials`；`internal/platform/storage/s3.go` 与 `services/tablehouse/main.py` 接入 `S3_SSE_MODE=none|s3|kms`（`SSE-S3`/`SSE-KMS`，不破坏浏览器预签名分片直传）。
+  - **防篡改审计哈希链与签章导出**：新增迁移 `0057_b8_compliance_hardening`（为 `audit_logs` 增加 `chain_seq`/`prev_hash`/`row_hash`/`chain_alg`/`chain_kid` 与 PostgreSQL `audit_logs_immutable` 不可变触发器；新增 `audit_chain_heads`、`audit_chain_checkpoints`、`dlp_policies`、`tenant_egress_policies` 四张全 RLS 隔离表，共 69 租户表 + 4 子表 = 73 张 RLS 表）；默认开箱 `sha256` 哈希链并在配置 `AUDIT_HMAC_KEY` 时渐进升级至 `hmac-sha256`（继续无缝校验历史 `sha256` 记录）；新增 $O(n)$ 游标分页全链校验 `POST /api/v1/audit/verify`、附带 SHA-256 与签名响应头的流式导出 `GET /api/v1/audit/export`（JSONL/CSV）以及独立离线验签脚本 `scripts/verify_audit_export.py`。
+  - **PII/DLP 脱敏与阻断**：新增 `internal/dlp` 线性时间 RE2 引擎（内置 GB 11643 身份证校验码、手机号、Luhn 银行卡、邮箱、GB 32100 统一社会信用代码、常见密钥令牌及自定义正则，定长 $k$-路小顶堆归并 + 单遍 `strings.Builder` 严格 $O(n)$ 替换，`audit_only`/`mask`/`block` 三模式），贯通文档入库（按文档单批汇总避免审计写放大）、B24 分块手工编辑/历史回滚防旁路、检索查询与回答/引用输出全链路，支持租户默认 + 知识库级覆写与试跑接口 `POST /api/v1/compliance/dlp/test`，阻断返回稳定错误码 `422 dlp_blocked` 且审计/指标零原文泄漏。
+  - **模型 Egress 白名单与 SSRF/DNS-Rebinding 防护**：新增 `internal/platform/egress`（预编译 $O(1)$ 精确域名表 + 通配后缀/CIDR、部署基线与租户策略只缩不扩交集、自定义 `DialContext` 解析后逐 IP 校验 + 重定向复核 + 恒阻断云元数据 IP `169.254.169.254/32`、`100.100.100.200/32`、`fd00:ec2::254/128`），全量接入 `llm/remote`、`ingestion/embedder`、`rerank/remote`、`netprobe` 与 `modelregistry` 保存期校验，拒绝返回 `403 egress_denied`。
+  - **控制面、可观测性与合规基线**：管理台新增「合规加固」页签并在「审计」页签集成一键链校验与签章 JSONL/CSV 导出；`confighealth` 新增 4 项合规健康检查；Prometheus 新增 3 条合规告警（`RagAuditChainTampered`、`RagModelEgressBlocked`、`RagDLPBlockedSpike`）；同步 OpenAPI（214 条业务路由）、`sdk/typescript` 与 `web/src/api/generated.ts`、`.env.example`、Helm Chart、`docs/security.md`、`docs/configuration.md`、等保 2.0 三级 / ISO 27001 差距评估文档 `docs/compliance-assessment.md` 及隔离实栈验收脚本 `scripts/b8_acceptance.sh`（`make b8-acceptance`）。
+
 ## [0.11.0] - 2026-12-29
 
 ### Added

@@ -47,6 +47,7 @@ nav:
   - 竞品对比: comparison.md
   - Demo: demo.md
   - 安全策略: security.md
+  - 合规与差距评估: compliance-assessment.md
   - 贡献指南: contributing.md
   - 许可证: licensing.md
   - 架构决策: adr/0001-relationstore-port.md

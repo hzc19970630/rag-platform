@@ -2,10 +2,12 @@ package app
 
 import (
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 )
 
 // NewEmbedder resolves the embedding adapter from configuration. The pipeline
@@ -18,6 +20,11 @@ func NewEmbedder(cfg config.Config) (ingestion.Embedder, error) {
 	case "local":
 		return ingestion.NewLocalEmbedder(cfg.Embedding.Dimension), nil
 	case "remote":
+		timeout := time.Duration(cfg.Embedding.TimeoutSec) * time.Second
+		var httpClient *http.Client
+		if guard := egress.DefaultGuard(); guard != nil {
+			httpClient = guard.HTTPClient(timeout)
+		}
 		return ingestion.NewRemoteEmbedder(ingestion.RemoteEmbedderOptions{
 			BaseURL:        cfg.Embedding.BaseURL,
 			APIKey:         cfg.Embedding.APIKey,
@@ -28,8 +35,9 @@ func NewEmbedder(cfg config.Config) (ingestion.Embedder, error) {
 			TPMBudget:      cfg.Embedding.TPMBudget,
 			CharsPerToken:  cfg.Embedding.CharsPerToken,
 			RetryAfterMax:  time.Duration(cfg.Embedding.RetryAfterMaxSec) * time.Second,
-			Timeout:        time.Duration(cfg.Embedding.TimeoutSec) * time.Second,
+			Timeout:        timeout,
 			HealthURL:      cfg.Embedding.HealthURL,
+			HTTPClient:     httpClient,
 		})
 	default:
 		return nil, fmt.Errorf("unsupported EMBEDDING_SOURCE %q", cfg.Embedding.Source)

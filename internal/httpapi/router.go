@@ -132,7 +132,7 @@ func corsMiddleware(cfg config.Config) gin.HandlerFunc {
 		}
 		c.Header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, X-Dev-User-ID, X-Dev-Tenant-ID, X-Request-ID, X-Trace-ID, Authorization, X-MCP-Tool, X-MCP-Client, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id")
+		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id, X-Audit-Export-SHA256, X-Audit-Export-Signature, X-Audit-Export-Algorithm, X-Audit-Export-Count, X-Audit-Chain-Head-Seq, X-Audit-Chain-Head-Hash, X-Audit-Export-Truncated")
 		if c.Request.Method == http.MethodOptions {
 			c.Status(http.StatusNoContent)
 			c.Abort()
@@ -244,11 +244,14 @@ const (
 )
 
 var routeDeadlines = map[string]time.Duration{
-	"POST /api/v1" + documentUploadPath: uploadDeadline,
-	"POST /api/v1/uploads/:id/complete": transferDeadline,
-	"GET /api/v1/documents/:id/preview": transferDeadline,
-	"GET /api/v1/audit":                 transferDeadline,
-	"POST /api/v1/ops/reconcile":        transferDeadline,
+	"POST /api/v1" + documentUploadPath:              uploadDeadline,
+	"POST /api/v1/uploads/:id/complete":              transferDeadline,
+	"GET /api/v1/documents/:id/preview":              transferDeadline,
+	"GET /api/v1/audit":                              transferDeadline,
+	"POST /api/v1/audit/verify":                      transferDeadline,
+	"GET /api/v1/audit/export":                       transferDeadline,
+	"POST /api/v1/compliance/kms/rotate-credentials": transferDeadline,
+	"POST /api/v1/ops/reconcile":                     transferDeadline,
 }
 
 // routeDeadline returns the budget for one method+route. A zero budget with ok

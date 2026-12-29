@@ -69,6 +69,18 @@ type Service struct {
 	rewriter      Rewriter
 	executor      *PlanExecutor
 	metrics       metrics.Recorder
+	dlp           DLPGuard
+}
+
+// DLPGuard optionally masks or blocks sensitive data on retrieval queries and
+// returned evidence snippets without coupling retrieval to internal/dlp.
+type DLPGuard interface {
+	ProcessQuery(ctx context.Context, tenantID, kbID, actorID, text string) (string, error)
+	ProcessOutput(ctx context.Context, tenantID, kbID, actorID, text string) (string, error)
+}
+
+func (s *Service) SetDLPGuard(guard DLPGuard) {
+	s.dlp = guard
 }
 
 // TenantParamsResolver loads the tenant tier of the retrieval override chain.
@@ -176,6 +188,13 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	}
 	if strings.TrimSpace(scope.TenantID) == "" {
 		return EvidenceSet{}, apperror.Invalidf("authorization scope is required")
+	}
+	if s.dlp != nil {
+		maskedQuery, dlpErr := s.dlp.ProcessQuery(ctx, scope.TenantID, strings.TrimSpace(input.KnowledgeBaseID), scope.SubjectID, query)
+		if dlpErr != nil {
+			return EvidenceSet{}, dlpErr
+		}
+		query = maskedQuery
 	}
 	retrievalQuery := query
 	if len(input.History) > 0 {
@@ -372,6 +391,13 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	kbCounts := make(map[string]int, len(targetIDs))
 	for index := range authorized {
 		authorized[index].EvidenceKind = evidenceKind(authorized[index].SourcePath)
+		if s.dlp != nil && authorized[index].Content != "" {
+			masked, dlpErr := s.dlp.ProcessOutput(ctx, scope.TenantID, authorized[index].KnowledgeBaseID, scope.SubjectID, authorized[index].Content)
+			if dlpErr != nil {
+				return EvidenceSet{}, dlpErr
+			}
+			authorized[index].Content = masked
+		}
 		if authorized[index].KnowledgeBaseID != "" {
 			kbCounts[authorized[index].KnowledgeBaseID]++
 		}

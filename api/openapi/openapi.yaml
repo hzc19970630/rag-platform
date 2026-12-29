@@ -388,6 +388,85 @@ components:
         status:
           type: string
       type: object
+    AuditChainSummary:
+      properties:
+        algorithm:
+          type: string
+        anchorSeq:
+          format: int64
+          type: integer
+        hmacConfigured:
+          type: boolean
+        keyId:
+          type: string
+        lastHash:
+          type: string
+        lastSeq:
+          format: int64
+          type: integer
+        lastVerifiedAt:
+          format: date-time
+          type: string
+        lastVerifiedSeq:
+          format: int64
+          type: integer
+        lastVerifiedValid:
+          type: boolean
+      required:
+        - algorithm
+        - anchorSeq
+        - hmacConfigured
+        - lastHash
+        - lastSeq
+        - lastVerifiedSeq
+      type: object
+    AuditChainVerifyResponse:
+      properties:
+        algorithm:
+          type: string
+        anchorSeq:
+          format: int64
+          type: integer
+        brokenAtSeq:
+          format: int64
+          type: integer
+        brokenReason:
+          type: string
+        checkedCount:
+          format: int64
+          type: integer
+        firstSeq:
+          format: int64
+          type: integer
+        headHash:
+          type: string
+        keyId:
+          type: string
+        lastSeq:
+          format: int64
+          type: integer
+        legacyCount:
+          format: int64
+          type: integer
+        tenantId:
+          type: string
+        valid:
+          type: boolean
+        verifiedAt:
+          format: date-time
+          type: string
+      required:
+        - algorithm
+        - anchorSeq
+        - checkedCount
+        - firstSeq
+        - headHash
+        - lastSeq
+        - legacyCount
+        - tenantId
+        - valid
+        - verifiedAt
+      type: object
     AuditEvent:
       properties:
         action:
@@ -396,13 +475,24 @@ components:
           type: string
         allowed:
           type: boolean
+        chainSeq:
+          format: int64
+          type: integer
         createdAt:
           format: date-time
+          type: string
+        entryHash:
+          type: string
+        hashAlg:
+          type: string
+        hashKid:
           type: string
         id:
           format: int64
           type: integer
         ipAddress:
+          type: string
+        prevHash:
           type: string
         reason:
           type: string
@@ -628,6 +718,67 @@ components:
           type: number
         sourcePath:
           type: string
+      type: object
+    ComplianceStatus:
+      properties:
+        auditChain:
+          $ref: '#/components/schemas/AuditChainSummary'
+        dlpEnabled:
+          type: boolean
+        dlpKbOverrides:
+          type: integer
+        dlpMode:
+          type: string
+        egressDenyPrivate:
+          type: boolean
+        egressDeployHosts:
+          items:
+            type: string
+          type: array
+        egressMode:
+          type: string
+        egressRequireTls:
+          type: boolean
+        egressTenantHosts:
+          items:
+            type: string
+          type: array
+        generatedAt:
+          format: date-time
+          type: string
+        kmsError:
+          type: string
+        kmsHealthy:
+          type: boolean
+        kmsKeyId:
+          type: string
+        kmsProvider:
+          type: string
+        rlsMode:
+          type: string
+        s3SseKmsKeyId:
+          type: string
+        s3SseMode:
+          type: string
+        tenantId:
+          type: string
+      required:
+        - auditChain
+        - dlpEnabled
+        - dlpKbOverrides
+        - dlpMode
+        - egressDenyPrivate
+        - egressDeployHosts
+        - egressMode
+        - egressRequireTls
+        - egressTenantHosts
+        - generatedAt
+        - kmsHealthy
+        - kmsKeyId
+        - kmsProvider
+        - rlsMode
+        - s3SseMode
+        - tenantId
       type: object
     ConfigChange:
       properties:
@@ -1064,6 +1215,163 @@ components:
           type: string
         username:
           type: string
+      type: object
+    DLPBuiltinRule:
+      properties:
+        action:
+          type: string
+        enabled:
+          type: boolean
+        id:
+          type: string
+      required:
+        - action
+        - enabled
+        - id
+      type: object
+    DLPCustomRule:
+      properties:
+        action:
+          type: string
+        enabled:
+          type: boolean
+        name:
+          type: string
+        pattern:
+          type: string
+        replacement:
+          type: string
+      required:
+        - action
+        - enabled
+        - name
+        - pattern
+      type: object
+    DLPFindingCount:
+      properties:
+        action:
+          type: string
+        count:
+          type: integer
+        rule:
+          type: string
+      required:
+        - action
+        - count
+        - rule
+      type: object
+    DLPPolicy:
+      properties:
+        applyOnIngest:
+          type: boolean
+        applyOnOutput:
+          type: boolean
+        applyOnQuery:
+          type: boolean
+        builtinRules:
+          items:
+            $ref: '#/components/schemas/DLPBuiltinRule'
+          type: array
+        createdAt:
+          format: date-time
+          type: string
+        customRules:
+          items:
+            $ref: '#/components/schemas/DLPCustomRule'
+          type: array
+        enabled:
+          type: boolean
+        id:
+          type: string
+        knowledgeBaseId:
+          type: string
+        mode:
+          type: string
+        tenantId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+        updatedBy:
+          type: string
+      required:
+        - applyOnIngest
+        - applyOnOutput
+        - applyOnQuery
+        - builtinRules
+        - createdAt
+        - customRules
+        - enabled
+        - id
+        - knowledgeBaseId
+        - mode
+        - tenantId
+        - updatedAt
+        - updatedBy
+      type: object
+    DLPPolicyList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/DLPPolicy'
+          type: array
+      required:
+        - items
+      type: object
+    DLPPolicyUpsertRequest:
+      properties:
+        applyOnIngest:
+          type: boolean
+        applyOnOutput:
+          type: boolean
+        applyOnQuery:
+          type: boolean
+        builtinRules:
+          items:
+            $ref: '#/components/schemas/DLPBuiltinRule'
+          type: array
+        customRules:
+          items:
+            $ref: '#/components/schemas/DLPCustomRule'
+          type: array
+        enabled:
+          type: boolean
+        knowledgeBaseId:
+          type: string
+        mode:
+          type: string
+      type: object
+    DLPTestRequest:
+      properties:
+        knowledgeBaseId:
+          type: string
+        policy:
+          $ref: '#/components/schemas/DLPPolicyUpsertRequest'
+        text:
+          type: string
+      required:
+        - text
+      type: object
+    DLPTestResponse:
+      properties:
+        blocked:
+          type: boolean
+        findings:
+          items:
+            $ref: '#/components/schemas/DLPFindingCount'
+          type: array
+        modified:
+          type: boolean
+        text:
+          type: string
+        total:
+          type: integer
+      required:
+        - blocked
+        - findings
+        - modified
+        - text
+        - total
       type: object
     DeadLetterList:
       properties:
@@ -1637,6 +1945,82 @@ components:
       required:
         - items
       type: object
+    EgressCheckRequest:
+      properties:
+        url:
+          type: string
+      required:
+        - url
+      type: object
+    EgressCheckResponse:
+      properties:
+        allowed:
+          type: boolean
+        audited:
+          type: boolean
+        host:
+          type: string
+        mode:
+          type: string
+        reason:
+          type: string
+      required:
+        - allowed
+        - audited
+        - host
+        - mode
+        - reason
+      type: object
+    EgressPolicy:
+      properties:
+        deploymentAllowlist:
+          items:
+            type: string
+          type: array
+        deploymentDenyPrivate:
+          type: boolean
+        deploymentMode:
+          type: string
+        deploymentRequireTls:
+          type: boolean
+        tenantAllowedHosts:
+          items:
+            type: string
+          type: array
+        tenantDenyPrivate:
+          type: boolean
+        tenantEnabled:
+          type: boolean
+        tenantRequireTls:
+          type: boolean
+        updatedAt:
+          format: date-time
+          type: string
+        updatedBy:
+          type: string
+      required:
+        - deploymentAllowlist
+        - deploymentDenyPrivate
+        - deploymentMode
+        - deploymentRequireTls
+        - tenantAllowedHosts
+        - tenantDenyPrivate
+        - tenantEnabled
+        - tenantRequireTls
+      type: object
+    EgressPolicyUpsertRequest:
+      properties:
+        allowedHosts:
+          items:
+            type: string
+          type: array
+        denyPrivateIps:
+          type: boolean
+        enabled:
+          type: boolean
+        requireHttps:
+          type: boolean
+      type: object
     EmbeddingMigrationStartRequest:
       properties:
         targetModel:
@@ -2163,6 +2547,29 @@ components:
           type: string
         userId:
           type: string
+      type: object
+    KMSRotationReport:
+      properties:
+        completedAt:
+          format: date-time
+          type: string
+        keyId:
+          type: string
+        provider:
+          type: string
+        rotatedConnectors:
+          type: integer
+        rotatedProviders:
+          type: integer
+        skippedAlreadyFresh:
+          type: integer
+      required:
+        - completedAt
+        - keyId
+        - provider
+        - rotatedConnectors
+        - rotatedProviders
+        - skippedAlreadyFresh
       type: object
     KnowledgeBase:
       properties:
@@ -5779,6 +6186,49 @@ paths:
       summary: GET /api/v1/audit/authorization
       tags:
         - identity
+  /api/v1/audit/export:
+    get:
+      operationId: get_audit_export
+      responses:
+        "200":
+          content:
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+          description: Original file bytes with the stored MIME type
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/audit/export
+      tags:
+        - compliance
+  /api/v1/audit/verify:
+    post:
+      operationId: post_audit_verify
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditChainVerifyResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/audit/verify
+      tags:
+        - compliance
   /api/v1/auth/callback:
     get:
       operationId: get_auth_callback
@@ -6051,6 +6501,215 @@ paths:
       summary: POST /api/v1/chunks/{chunkID}/revisions/{revision}/activate
       tags:
         - documents
+  /api/v1/compliance/dlp-policies:
+    get:
+      operationId: get_compliance_dlp_policies
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DLPPolicyList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/compliance/dlp-policies
+      tags:
+        - compliance
+    put:
+      operationId: put_compliance_dlp_policies
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DLPPolicyUpsertRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DLPPolicy'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PUT /api/v1/compliance/dlp-policies
+      tags:
+        - compliance
+  /api/v1/compliance/dlp-policies/{id}:
+    delete:
+      operationId: delete_compliance_dlp_policies_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/compliance/dlp-policies/{id}
+      tags:
+        - compliance
+  /api/v1/compliance/dlp/test:
+    post:
+      operationId: post_compliance_dlp_test
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DLPTestRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DLPTestResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/compliance/dlp/test
+      tags:
+        - compliance
+  /api/v1/compliance/egress-policy:
+    get:
+      operationId: get_compliance_egress_policy
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressPolicy'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/compliance/egress-policy
+      tags:
+        - compliance
+    put:
+      operationId: put_compliance_egress_policy
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EgressPolicyUpsertRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressPolicy'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PUT /api/v1/compliance/egress-policy
+      tags:
+        - compliance
+  /api/v1/compliance/egress/check:
+    post:
+      operationId: post_compliance_egress_check
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EgressCheckRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EgressCheckResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/compliance/egress/check
+      tags:
+        - compliance
+  /api/v1/compliance/kms/rotate-credentials:
+    post:
+      operationId: post_compliance_kms_rotate_credentials
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KMSRotationReport'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/compliance/kms/rotate-credentials
+      tags:
+        - compliance
+  /api/v1/compliance/status:
+    get:
+      operationId: get_compliance_status
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceStatus'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/compliance/status
+      tags:
+        - compliance
   /api/v1/config/preview:
     post:
       operationId: post_config_preview

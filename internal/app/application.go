@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/accessreview"
 	"github.com/hzc19970630/rag-platform/internal/agenttools"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/compliance"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/confighealth"
 	"github.com/hzc19970630/rag-platform/internal/configpreview"
@@ -20,6 +21,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/projectioncache"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/datasource"
+	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/embeddingmigration"
 	"github.com/hzc19970630/rag-platform/internal/identity"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
@@ -29,6 +31,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/ops"
 	"github.com/hzc19970630/rag-platform/internal/platform/docreader"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/evidenceindex"
 	"github.com/hzc19970630/rag-platform/internal/platform/evidencestore"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
@@ -63,6 +66,8 @@ type Application struct {
 	Authorization *authz.Service
 	AccessReview  *accessreview.Service
 	LegalHold     *legalhold.Service
+	Compliance    *compliance.Service
+	DLP           *dlp.Service
 	KnowledgeBase *knowledgebase.Service
 	Ingestion     *ingestion.Service
 	Index         ingestion.EvidenceIndexWriter
@@ -224,6 +229,9 @@ type infraDeps struct {
 	indexManager      *vector.Manager
 	quotaResolver     *tenantquota.Resolver
 	limiter           ratelimit.Limiter
+	dlpService        *dlp.Service
+	complianceService *compliance.Service
+	egressGuard       *egress.Guard
 }
 
 // Open builds the process-wide object graph. The metrics recorder is supplied
@@ -236,6 +244,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	if err := tenantdb.ConfigureRLSMode(cfg.TenantRLSMode); err != nil {
 		return nil, err
 	}
+	persistence.ConfigureAuditChainSigner(cfg.Compliance.AuditHMACKey, cfg.Compliance.AuditHMACKID)
 	stack := &closerStack{}
 	armed := true
 	defer func() {
@@ -313,6 +322,55 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 	if err := authorization.StartInvalidationWithOptions(context.Background(), authzRedisOptions(cfg)); err != nil {
 		return nil, err
 	}
+	kmsManager, err := secrets.NewKeyManager(secrets.KMSOptions{
+		Provider:     cfg.Compliance.KMSProvider,
+		VaultAddr:    cfg.Compliance.KMSVaultAddr,
+		VaultToken:   cfg.Compliance.KMSVaultToken,
+		VaultMount:   cfg.Compliance.KMSVaultMount,
+		VaultKey:     cfg.Compliance.KMSVaultKey,
+		HTTPEndpoint: cfg.Compliance.KMSHTTPEndpoint,
+		HTTPToken:    cfg.Compliance.KMSHTTPToken,
+		KeyID:        cfg.Compliance.KMSKeyID,
+		Timeout:      time.Duration(cfg.Compliance.KMSTimeoutSec) * time.Second,
+		DEKCacheTTL:  time.Duration(cfg.Compliance.KMSDEKCacheSec) * time.Second,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize kms key manager: %w", err)
+	}
+	credentialCipher, err := secrets.NewKeyringWithKMS(
+		cfg.Connector.EncryptionKeys, cfg.Connector.EncryptionKey, cfg.Connector.ActiveKeyID,
+		kmsManager, time.Duration(cfg.Compliance.KMSDEKCacheSec)*time.Second,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("initialize connector credentials: %w", err)
+	}
+	baseEgress, err := egress.NewPolicy(egress.Config{
+		Mode:           cfg.Compliance.ModelEgressMode,
+		Allowlist:      cfg.Compliance.ModelEgressAllowlist,
+		DenyPrivateIPs: cfg.Compliance.ModelEgressDenyPrivateIPs,
+		RequireHTTPS:   cfg.Compliance.ModelEgressRequireHTTPS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize model egress policy: %w", err)
+	}
+	dlpService := dlp.NewService(database, recorder)
+	complianceService := compliance.NewService(compliance.Options{
+		DB:            database,
+		Cipher:        credentialCipher,
+		Authorization: authorization,
+		DLP:           dlpService,
+		BaseEgress:    baseEgress,
+		S3SSEMode:     cfg.Compliance.S3SSEMode,
+		S3SSEKMSKeyID: cfg.Compliance.S3SSEKMSKeyID,
+		Metrics:       recorder,
+	})
+	egressGuard := egress.NewGuard(baseEgress, complianceService, complianceService.RecordEgressDecision)
+	egress.SetDefaultGuard(egressGuard)
+	validateEgress := func(ctx context.Context, rawURL string) error {
+		_, err := egressGuard.ValidateURL(ctx, rawURL)
+		return err
+	}
+
 	// Resolve the embedder before the knowledge-base service so a knowledge
 	// base's binding is written from the adapter that will actually serve it.
 	embedder, err := NewEmbedder(cfg)
@@ -333,7 +391,10 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 	if _, err := knowledgebase.BackfillEmbeddingBinding(context.Background(), maintenance, binding); err != nil {
 		return nil, err
 	}
-	objects, err := storage.NewS3(cfg.S3Endpoint, cfg.S3PublicEndpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Region, cfg.S3Bucket, cfg.S3UseTLS, cfg.S3ForcePathStyle, cfg.MaxFileBytes)
+	objects, err := storage.NewS3WithSSE(cfg.S3Endpoint, cfg.S3PublicEndpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Region, cfg.S3Bucket, cfg.S3UseTLS, cfg.S3ForcePathStyle, cfg.MaxFileBytes, storage.SSEOptions{
+		Mode:     cfg.Compliance.S3SSEMode,
+		KMSKeyID: cfg.Compliance.S3SSEKMSKeyID,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -355,10 +416,6 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 			return nil, err
 		}
 	}
-	credentialCipher, err := secrets.NewKeyring(cfg.Connector.EncryptionKeys, cfg.Connector.EncryptionKey, cfg.Connector.ActiveKeyID)
-	if err != nil {
-		return nil, fmt.Errorf("initialize connector credentials: %w", err)
-	}
 	registry, err := prompts.Load(cfg.PromptTemplateDir)
 	if err != nil {
 		return nil, fmt.Errorf("load prompt templates: %w", err)
@@ -371,7 +428,7 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 	if err != nil {
 		return nil, err
 	}
-	modelCatalog, err := newModelRegistry(database, cfg, chatter.Name(), reranker.Name(), embedder.Name(), probeOf(chatter), probeOf(reranker), probeOf(embedder), credentialCipher, recorder)
+	modelCatalog, err := newModelRegistry(database, cfg, chatter.Name(), reranker.Name(), embedder.Name(), probeOf(chatter), probeOf(reranker), probeOf(embedder), credentialCipher, recorder, validateEgress)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +468,10 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 			MaxStorageBytes:    cfg.Limits.TenantMaxStorageBytes,
 			ChatRequestsPerDay: int64(cfg.Limits.TenantChatRequestsPerDay),
 		}),
-		limiter: limiter,
+		limiter:           limiter,
+		dlpService:        dlpService,
+		complianceService: complianceService,
+		egressGuard:       egressGuard,
 	}, nil
 }
 
@@ -495,6 +555,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	})
 
 	ingestionService.SetLegalHoldGuard(legalHoldIngestionAdapter{holds: legalHoldService})
+	ingestionService.SetDLPProcessor(NewDLPProcessor(infra.dlpService))
 	binding := knowledgebase.EmbeddingBinding{Model: infra.embedder.Name(), Dimension: infra.embedder.Dimension()}
 	knowledgeBaseService := knowledgebase.NewService(database, infra.authorization, binding)
 	knowledgeBaseService.SetPresetCatalog(infra.presetResolver)
@@ -542,6 +603,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		Channels: []retrieval.RecallChannel{projectionService.WikiChannel(), projectionService.RelationChannel()},
 		Rewriter: queryRewriter, Metrics: recorder, RerankModels: infra.modelCatalog, TenantParams: tenantConfigService,
 	})
+	retrievalService.SetDLPGuard(dlpRuntimeAdapter{service: infra.dlpService})
 	qualityService := quality.NewService(database)
 	qualityService.SetMetrics(recorder)
 	tenantConfigService.SetQualityGate(qualityService)
@@ -570,9 +632,11 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		ToolTimeout:        time.Duration(cfg.Chat.ToolTimeoutSec) * time.Second,
 	})
 
+	conversationService.SetDLPGuard(dlpRuntimeAdapter{service: infra.dlpService})
+
 	return &Application{
 		DB: database, MaintenanceDB: maintenance, Identity: infra.identity, Authorization: infra.authorization,
-		AccessReview: accessReviewService, LegalHold: legalHoldService,
+		AccessReview: accessReviewService, LegalHold: legalHoldService, Compliance: infra.complianceService, DLP: infra.dlpService,
 		KnowledgeBase: knowledgeBaseService, Ingestion: ingestionService, Index: infra.indexWriter, Tablehouse: infra.tables,
 		DataSources: dataSourceService, Projection: projectionService, Secrets: infra.credentialCipher,
 		Tasks: ingestion.NewTaskInspector(database, infra.publisher), Retrieval: retrievalService,
@@ -620,6 +684,19 @@ func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDe
 		},
 		IndexDimension: func(ctx context.Context) (int, bool, error) {
 			return infra.indexManager.ChunksIndexDimension(ctx)
+		},
+		KMSProvider:     cfg.Compliance.KMSProvider,
+		KMSKeyID:        cfg.Compliance.KMSKeyID,
+		CheckKMSReady:   infra.credentialCipher.Ready,
+		S3SSEMode:       cfg.Compliance.S3SSEMode,
+		ModelEgressMode: cfg.Compliance.ModelEgressMode,
+		AuditHMACSet:    strings.TrimSpace(cfg.Compliance.AuditHMACKey) != "",
+		CheckAuditChain: func(ctx context.Context, tenantID string) (int64, *bool, error) {
+			summary, err := infra.authorization.AuditChainStatus(ctx, tenantID)
+			if err != nil {
+				return 0, nil, err
+			}
+			return summary.LastSeq, summary.LastVerifiedValid, nil
 		},
 	})
 }

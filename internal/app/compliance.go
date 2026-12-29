@@ -2,13 +2,14 @@ package app
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/legalhold"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
-	"strings"
 )
 
 func activeSigningSecret(auth config.AuthConfig) string {
@@ -136,4 +137,46 @@ func (a legalHoldKBAdapter) RecordBlockedKBDeletion(ctx context.Context, princip
 		ScopeType:  legalhold.ScopeKnowledgeBase,
 		CreatedBy:  principal.SubjectID,
 	}, "api")
+}
+
+// dlpIngestionAdapter bridges *dlp.Service to ingestion.DLPProcessor.
+type dlpIngestionAdapter struct {
+	service *dlp.Service
+}
+
+// NewDLPProcessor constructs the worker ingestion DLP bridge.
+func NewDLPProcessor(service *dlp.Service) ingestion.DLPProcessor {
+	if service == nil {
+		return nil
+	}
+	return dlpIngestionAdapter{service: service}
+}
+
+func (a dlpIngestionAdapter) ProcessIngestBlocks(ctx context.Context, tenantID, kbID, actorID, documentID string, texts []string) ([]string, int, error) {
+	res, err := a.service.ApplyStageBatch(ctx, tenantID, kbID, dlp.StageIngest, texts)
+	if len(res.Findings) > 0 {
+		a.service.RecordEvent(ctx, tenantID, actorID, dlp.StageIngest, "document", documentID, res.Blocked, res.Findings)
+	}
+	return res.Texts, res.Total, err
+}
+
+// dlpRuntimeAdapter bridges *dlp.Service to retrieval.DLPGuard and conversation.DLPGuard.
+type dlpRuntimeAdapter struct {
+	service *dlp.Service
+}
+
+func (a dlpRuntimeAdapter) ProcessQuery(ctx context.Context, tenantID, kbID, actorID, text string) (string, error) {
+	res, err := a.service.ApplyStage(ctx, tenantID, kbID, dlp.StageQuery, text)
+	if len(res.Findings) > 0 {
+		a.service.RecordEvent(ctx, tenantID, actorID, dlp.StageQuery, "knowledge_base", kbID, res.Blocked, res.Findings)
+	}
+	return res.Text, err
+}
+
+func (a dlpRuntimeAdapter) ProcessOutput(ctx context.Context, tenantID, kbID, actorID, text string) (string, error) {
+	res, err := a.service.ApplyStage(ctx, tenantID, kbID, dlp.StageOutput, text)
+	if len(res.Findings) > 0 {
+		a.service.RecordEvent(ctx, tenantID, actorID, dlp.StageOutput, "knowledge_base", kbID, res.Blocked, res.Findings)
+	}
+	return res.Text, err
 }

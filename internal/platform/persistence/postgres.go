@@ -38,5 +38,6 @@ func Open(databaseURL string, pool PoolOptions) (*gorm.DB, error) {
 		sqlDB.SetConnMaxLifetime(pool.ConnMaxLifetime)
 	}
 	tenantdb.InstallTenantScopeCallbacks(database)
+	InstallAuditChainCallbacks(database)
 	return database, nil
 }

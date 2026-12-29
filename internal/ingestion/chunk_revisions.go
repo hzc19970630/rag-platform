@@ -203,8 +203,24 @@ func (s *Service) EditChunk(ctx context.Context, principal authz.Principal, chun
 	if input.Content == target.chunk.Content {
 		return ChunkView{}, apperror.Invalidf("chunk content is unchanged")
 	}
+	targetContent := input.Content
+	if s.dlp != nil {
+		cleaned, _, dlpErr := s.dlp.ProcessIngestBlocks(ctx, principal.TenantID, target.document.KnowledgeBaseID, principal.SubjectID, target.document.ID, []string{targetContent})
+		if dlpErr != nil {
+			return ChunkView{}, dlpErr
+		}
+		if len(cleaned) > 0 {
+			targetContent = cleaned[0]
+		}
+		// If the caller attempted to re-introduce raw PII that DLP masked back
+		// to the exact stored text, keep the chunk unchanged without writing a
+		// duplicate revision (the dlp_masked audit row is already recorded).
+		if targetContent == target.chunk.Content {
+			return chunkView(target.chunk, target.document.ID), nil
+		}
+	}
 	return s.commitChunkMutation(ctx, principal, target, chunkMutationSpec{
-		targetContent:    input.Content,
+		targetContent:    targetContent,
 		reason:           reason,
 		expectedRevision: input.ExpectedRevision,
 		appendNew:        true,
@@ -255,6 +271,15 @@ func (s *Service) ActivateChunkRevision(ctx context.Context, principal authz.Pri
 	currentRevision := effectiveChunkRevision(target.chunk.CurrentRevision)
 	if revision == currentRevision && revRow.Content == target.chunk.Content {
 		return chunkView(target.chunk, target.document.ID), nil
+	}
+	if s.dlp != nil && strings.TrimSpace(revRow.Content) != "" {
+		cleaned, findings, dlpErr := s.dlp.ProcessIngestBlocks(ctx, principal.TenantID, target.document.KnowledgeBaseID, principal.SubjectID, target.document.ID, []string{revRow.Content})
+		if dlpErr != nil {
+			return ChunkView{}, dlpErr
+		}
+		if findings > 0 && len(cleaned) > 0 && cleaned[0] != revRow.Content {
+			return ChunkView{}, fmt.Errorf("%w: historical revision %d contains unmasked sensitive data disallowed by active DLP policy", apperror.ErrDLPBlocked, revision)
+		}
 	}
 	return s.commitChunkMutation(ctx, principal, target, chunkMutationSpec{
 		targetRevision: revision,

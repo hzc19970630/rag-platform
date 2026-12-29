@@ -167,6 +167,10 @@ risk area:
 | `license.expiry` | `LICENSE_EXPIRES_AT` is valid and not expired |
 | `drift.retrieval_file` | `RETRIEVAL_CONFIG_FILE` has not changed since startup without a restart |
 | `drift.stored_config` | tenant/knowledge-base JSON does not contain unknown or out-of-range keys |
+| `compliance.kms` | external KMS reachability (`KMS_PROVIDER=vault\|http`) and active KEK reference |
+| `compliance.s3_sse` | object storage server-side encryption posture (`S3_SSE_MODE=none\|s3\|kms`) |
+| `compliance.audit_chain` | tamper-evident audit chain algorithm (`sha256` vs `hmac-sha256`) and latest verified integrity |
+| `compliance.model_egress` | outbound model egress allowlist enforcement mode (`off\|audit\|enforce`) |
 
 Statuses are `ok`, `warning`, `error`, `unknown` and `skipped`. High-risk
 warnings (stale backup, shadow RLS, expired license, unreachable model,
@@ -192,6 +196,14 @@ dimension with `EMBEDDING_DIMENSION`.
 | `BACKUP_DIR` | directory the backup scripts write to; empty makes the backup check `unknown` |
 | `BACKUP_MAX_AGE_HOURS` | staleness threshold for the newest backup (default 24) |
 | `LICENSE_EXPIRES_AT` | RFC3339 or `YYYY-MM-DD`; no license issuer exists yet, so empty reports `unknown` |
+| `KMS_PROVIDER` | credential envelope encryption provider: `local` (default keyring), `vault` (HashiCorp Vault Transit), or `http` (generic HTTP KMS proxy) |
+| `KMS_VAULT_ADDR` / `KMS_VAULT_TOKEN` / `KMS_VAULT_MOUNT` / `KMS_VAULT_KEY` | Vault Transit connection and KEK settings when `KMS_PROVIDER=vault` |
+| `KMS_HTTP_ENDPOINT` / `KMS_HTTP_TOKEN` / `KMS_KEY_ID` | HTTP KMS proxy endpoint, bearer token, and active KEK ID when `KMS_PROVIDER=http` |
+| `KMS_TIMEOUT_SECONDS` / `KMS_DEK_CACHE_TTL_SECONDS` | KMS RPC timeout (default `5s`) and bounded DEK cache TTL (default `60s`) |
+| `S3_SSE_MODE` / `S3_SSE_KMS_KEY_ID` | S3/MinIO & `tablehouse` server-side encryption mode: `none` (default), `s3` (SSE-S3 AES256), or `kms` (SSE-KMS) |
+| `AUDIT_HMAC_KEY` / `AUDIT_HMAC_KID` | optional HMAC secret upgrading the tamper-evident audit hash chain and export signature from `sha256` to `hmac-sha256` |
+| `MODEL_EGRESS_MODE` / `MODEL_EGRESS_ALLOWLIST` | outbound model egress allowlist mode (`off`, `audit`, `enforce`) and comma-separated host/wildcard/CIDR rules |
+| `MODEL_EGRESS_DENY_PRIVATE_IPS` / `MODEL_EGRESS_REQUIRE_HTTPS` | block loopback/RFC1918/link-local IPs after DNS resolution (cloud metadata IPs are always blocked when active) and enforce HTTPS on outbound model endpoints |
 
 The API container must see `BACKUP_DIR` for the backup check to be meaningful.
 Mount it read-only; the check never writes.

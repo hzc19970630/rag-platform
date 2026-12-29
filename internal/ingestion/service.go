@@ -53,6 +53,7 @@ type Service struct {
 	pageRenderer  PageRenderer
 	ocr           OCRTranscriber
 	legalHold     LegalHoldGuard
+	dlp           DLPProcessor
 }
 
 // LegalHoldMatch identifies the active hold blocking a deletion or purge.
@@ -99,6 +100,12 @@ type LegalHoldGuard interface {
 // SetLegalHoldGuard wires B32 legal-hold enforcement and custom retention policies.
 func (s *Service) SetLegalHoldGuard(guard LegalHoldGuard) {
 	s.legalHold = guard
+}
+
+// SetDLPProcessor wires B8 PII/DLP enforcement onto manual chunk revisions and
+// historical revision rollbacks so chunk editing cannot bypass ingest DLP.
+func (s *Service) SetDLPProcessor(processor DLPProcessor) {
+	s.dlp = processor
 }
 
 // ProjectionInvalidator hides derived content immediately after a document

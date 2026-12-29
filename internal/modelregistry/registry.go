@@ -88,6 +88,9 @@ type Options struct {
 	RequestsPerMinute int
 	HealthTTL         time.Duration
 	Now               func() time.Time
+	// ValidateEgressURL optionally enforces B8 model egress allowlisting when
+	// tenants create, update, or probe model provider endpoints.
+	ValidateEgressURL func(ctx context.Context, rawURL string) error
 	// Cipher protects tenant provider credentials. A registry without one can
 	// still resolve the deployment catalog, but provider writes are rejected.
 	Cipher SecretCipher
@@ -107,6 +110,7 @@ type Registry struct {
 	requestsPerMinute     int
 	healthTTL             time.Duration
 	now                   func() time.Time
+	validateEgressURL     func(ctx context.Context, rawURL string) error
 	cipher                SecretCipher
 	probeProvider         func(context.Context, ProviderRoute) error
 	metrics               metrics.Recorder
@@ -161,6 +165,7 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 		requestsPerMinute:     options.RequestsPerMinute,
 		healthTTL:             options.HealthTTL,
 		now:                   options.Now,
+		validateEgressURL:     options.ValidateEgressURL,
 		cipher:                options.Cipher,
 		probeProvider:         options.ProbeProvider,
 		metrics:               recorder,

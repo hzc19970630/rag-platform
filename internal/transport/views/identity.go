@@ -203,6 +203,11 @@ func AuditEvent(row models.AuditLog) httpapi.AuditEvent {
 		RequestID:    row.RequestID,
 		IPAddress:    row.IPAddress,
 		UserAgent:    row.UserAgent,
+		ChainSeq:     row.ChainSeq,
+		PrevHash:     row.PrevHash,
+		EntryHash:    row.EntryHash,
+		HashAlg:      row.HashAlg,
+		HashKID:      row.HashKID,
 		CreatedAt:    row.CreatedAt,
 	}
 }

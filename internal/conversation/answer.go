@@ -83,6 +83,13 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	if err := s.checkModelBudget(ctx, principal, conversation.KnowledgeBaseID, requestID); err != nil {
 		return preparedAnswer{}, nil, err
 	}
+	if s.dlp != nil {
+		maskedQuery, dlpErr := s.dlp.ProcessQuery(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, query)
+		if dlpErr != nil {
+			return preparedAnswer{}, nil, dlpErr
+		}
+		query = maskedQuery
+	}
 	plan, err := s.resolveChatRoute(ctx, principal.TenantID, conversation.KnowledgeBaseID)
 	if err != nil {
 		return preparedAnswer{}, nil, err
@@ -175,6 +182,15 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		History: retrievalHistory(history),
 	})
 	if err != nil {
+		if errors.Is(err, apperror.ErrDLPBlocked) {
+			validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: 0}
+			return s.finishAnswer(ctx, emitEvent, finishInput{
+				conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+				query: query, started: started, evidence: retrieval.EvidenceSet{}, validation: validation,
+				content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
+				model: answerModel, message: err.Error(),
+			})
+		}
 		return s.failAnswer(ctx, emitEvent, conversation, principal, requestID, scope, query, started, answerModel, CodeModelError, err)
 	}
 	toolMode := s.toolsEnabled(ctx, scope, conversation.KnowledgeBaseID, chatModel)
@@ -259,6 +275,20 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		}
 		return result, nil
 	}
+	if s.dlp != nil && strings.TrimSpace(response.Text) != "" {
+		maskedAnswer, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, response.Text)
+		if dlpErr != nil {
+			validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: registry.Len()}
+			return s.finishAnswer(ctx, emitEvent, finishInput{
+				conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+				query: query, started: started, evidence: evidence, validation: validation,
+				content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
+				model: answerModel, message: dlpErr.Error(),
+				promptTokens: response.PromptTokens, completionTokens: response.CompletionTokens,
+			})
+		}
+		response.Text = maskedAnswer
+	}
 	if err := emitEvent(EventStatus, map[string]any{"state": AnswerCitationValidating}); err != nil {
 		return AnswerResult{}, err
 	}
@@ -295,6 +325,24 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 			model: answerModel, message: "a cited chunk left the authorization scope before delivery",
 			promptTokens: response.PromptTokens, completionTokens: response.CompletionTokens,
 		})
+	}
+	if s.dlp != nil {
+		for idx := range citations {
+			if citations[idx].Quote != "" {
+				masked, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, citations[idx].Quote)
+				if dlpErr != nil {
+					validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: registry.Len()}
+					return s.finishAnswer(ctx, emitEvent, finishInput{
+						conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+						query: query, started: started, evidence: evidence, validation: validation,
+						content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
+						model: answerModel, message: dlpErr.Error(),
+						promptTokens: response.PromptTokens, completionTokens: response.CompletionTokens,
+					})
+				}
+				citations[idx].Quote = masked
+			}
+		}
 	}
 	if err := emitEvent(EventStatus, map[string]any{"state": AnswerDelivering, "citationCount": len(citations)}); err != nil {
 		return AnswerResult{}, err

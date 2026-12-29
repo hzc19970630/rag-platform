@@ -59,8 +59,21 @@ type AuditFilter struct {
 	ResourceType string
 	ResourceID   string
 	Allowed      *bool
+	From         *time.Time
+	To           *time.Time
 	Limit        int
 	Offset       int
+}
+
+// AuditChainStore is an optional extension of AuditStore implemented by
+// PostgresAuditStore for tamper-evident hash chain verification and streaming
+// signed exports (B8).
+type AuditChainStore interface {
+	LoadChainHead(ctx context.Context, tenantID string) (models.AuditChainHead, bool, error)
+	UpdateChainVerification(ctx context.Context, tenantID string, verifiedSeq int64, verifiedAt time.Time, valid bool) error
+	CountLegacyAudit(ctx context.Context, tenantID string) (int64, error)
+	ListChainedBatch(ctx context.Context, tenantID string, afterSeq int64, limit int) ([]models.AuditLog, error)
+	ListExportBatch(ctx context.Context, tenantID string, filter AuditFilter, afterID uint64, limit int) ([]models.AuditLog, error)
 }
 
 // AuditStore owns the audit trail: membership role lookup for visibility,

@@ -292,6 +292,24 @@ docreader receives ZERO secret env vars; tablehouse receives only S3 credentials
       name: {{ $secretName }}
       key: {{ $keys.rerankApiKey }}
       optional: true
+- name: KMS_VAULT_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.kmsVaultToken }}
+      optional: true
+- name: KMS_HTTP_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.kmsHttpToken }}
+      optional: true
+- name: AUDIT_HMAC_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.auditHmacKey }}
+      optional: true
 {{- end -}}
 
 {{/*

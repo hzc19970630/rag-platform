@@ -54,6 +54,18 @@ type PipelineWorker struct {
 	// an explicit reason). ocrBudget bounds all transcription of one document.
 	ocr       OCRTranscriber
 	ocrBudget time.Duration
+	// dlp optionally applies tenant/KB PII masking or blocking at normalize.
+	dlp DLPProcessor
+}
+
+// DLPProcessor applies tenant/knowledge-base PII/DLP rules across a document's
+// normalized blocks or edited chunks without coupling ingestion to internal/dlp.
+type DLPProcessor interface {
+	ProcessIngestBlocks(ctx context.Context, tenantID, kbID, actorID, documentID string, texts []string) (cleaned []string, findings int, err error)
+}
+
+func (w *PipelineWorker) SetDLPProcessor(processor DLPProcessor) {
+	w.dlp = processor
 }
 
 // SetOCR wires vision-model transcription for pages without a text layer. A

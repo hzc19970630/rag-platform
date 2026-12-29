@@ -11,6 +11,8 @@ const (
 	CodeNotFound           = "not_found"
 	CodeConflict           = "conflict"
 	CodeLegalHoldActive    = "legal_hold_active"
+	CodeDLPBlocked         = "dlp_policy_blocked"
+	CodeEgressDenied       = "egress_denied"
 	CodeNotReady           = "not_ready"
 	CodeRateLimited        = "rate_limited"
 	CodeQuotaExceeded      = "quota_exceeded"

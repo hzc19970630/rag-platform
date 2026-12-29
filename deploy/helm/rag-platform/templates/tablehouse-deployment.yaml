@@ -65,6 +65,10 @@ spec:
               value: {{ .Values.app.s3.region | quote }}
             - name: S3_USE_TLS
               value: {{ ternary "false" (.Values.app.s3.useTls | toString) .Values.bundledDependencies.enabled | quote }}
+            - name: S3_SSE_MODE
+              value: {{ .Values.app.compliance.s3SseMode | quote }}
+            - name: S3_SSE_KMS_KEY_ID
+              value: {{ .Values.app.compliance.s3SseKmsKeyId | quote }}
             - name: S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:

@@ -47,7 +47,10 @@ export type TenantQuota = DeepRequired<Schemas["TenantQuota"]>;
 
 export type TenantQuotaUpdateRequest = Schemas["TenantQuotaUpdateRequest"];
 
-export type AuditEvent = DeepRequired<Schemas["AuditEvent"]>;
+export type AuditEvent = WithOptional<
+  DeepRequired<Schemas["AuditEvent"]>,
+  "chainSeq" | "prevHash" | "entryHash" | "hashAlg" | "hashKid"
+>;
 
 export type ChunkView = DeepRequired<Schemas["Chunk"]>;
 
@@ -593,3 +596,17 @@ export type LegalHold = Schemas["LegalHold"];
 export type RetentionPolicy = Schemas["RetentionPolicy"];
 export type EDiscoveryExport = Schemas["EDiscoveryExport"];
 export type EDiscoveryDownloadLink = Schemas["EDiscoveryDownloadLink"];
+
+export type AuditChainSummary = Schemas["AuditChainSummary"];
+export type AuditChainVerifyResponse = Schemas["AuditChainVerifyResponse"];
+export type ComplianceStatus = Schemas["ComplianceStatus"];
+export type KMSRotationReport = Schemas["KMSRotationReport"];
+export type DLPBuiltinRule = Schemas["DLPBuiltinRule"];
+export type DLPCustomRule = Schemas["DLPCustomRule"];
+export type DLPPolicy = Schemas["DLPPolicy"];
+export type DLPPolicyUpsertRequest = Schemas["DLPPolicyUpsertRequest"];
+export type DLPFindingCount = Schemas["DLPFindingCount"];
+export type DLPTestResponse = Schemas["DLPTestResponse"];
+export type EgressPolicy = Schemas["EgressPolicy"];
+export type EgressPolicyUpsertRequest = Schemas["EgressPolicyUpsertRequest"];
+export type EgressCheckResponse = Schemas["EgressCheckResponse"];

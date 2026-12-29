@@ -3,10 +3,12 @@ package httpapi
 import (
 	"github.com/hzc19970630/rag-platform/internal/accessreview"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/compliance"
 	"github.com/hzc19970630/rag-platform/internal/confighealth"
 	"github.com/hzc19970630/rag-platform/internal/configpreview"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/datasource"
+	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/embeddingmigration"
 	"github.com/hzc19970630/rag-platform/internal/identity"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
@@ -126,6 +128,8 @@ type RouteDeps struct {
 	Authorization *authz.Service
 	AccessReview  *accessreview.Service
 	LegalHold     *legalhold.Service
+	Compliance    *compliance.Service
+	DLP           *dlp.Service
 	Limiter       ratelimit.Limiter
 	DB            *gorm.DB
 	KnowledgeBase *knowledgebase.Service

@@ -232,3 +232,33 @@ groups:
         annotations:
           summary: "Requests waited for a database connection"
           description: "The pool handed out no connection immediately. Correlate with db_pool_in_use and sse_tails_active; sustained waits are the D9 trigger."
+
+  - name: rag-platform-compliance
+    rules:
+      - alert: RagAuditChainTampered
+        expr: sum(increase(audit_chain_verify_failures_total[15m])) > 0
+        for: 1m
+        labels:
+          severity: page
+          service: rag-compliance
+        annotations:
+          summary: "Audit hash chain integrity verification failed"
+          description: "One or more tenant audit_logs hash-chain verifications reported a broken sequence or digest mismatch. Investigate immediate unauthorized DB tampering."
+      - alert: RagModelEgressBlocked
+        expr: sum(increase(model_egress_decisions_total{decision="blocked"}[10m])) > 0
+        for: 2m
+        labels:
+          severity: ticket
+          service: rag-compliance
+        annotations:
+          summary: "Outbound model egress requests were blocked by allowlist"
+          description: "One or more model provider or inference calls attempted to reach an endpoint outside the effective model egress allowlist."
+      - alert: RagDLPBlockedSpike
+        expr: sum(increase(dlp_detections_total{action="block"}[10m])) >= 5
+        for: 2m
+        labels:
+          severity: ticket
+          service: rag-compliance
+        annotations:
+          summary: "Repeated DLP sensitive-data blocks detected"
+          description: "At least 5 ingestion, query, or output operations were blocked by DLP policies over 10 minutes. Inspect audit logs for rule hits."

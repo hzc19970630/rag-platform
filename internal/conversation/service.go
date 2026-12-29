@@ -53,6 +53,18 @@ type Service struct {
 	toolRounds    int
 	toolCalls     int
 	toolTimeout   time.Duration
+	dlp           DLPGuard
+}
+
+// DLPGuard optionally applies tenant/KB PII masking or blocking on chat
+// queries and final generated answers/quotes.
+type DLPGuard interface {
+	ProcessQuery(ctx context.Context, tenantID, kbID, actorID, text string) (string, error)
+	ProcessOutput(ctx context.Context, tenantID, kbID, actorID, text string) (string, error)
+}
+
+func (s *Service) SetDLPGuard(guard DLPGuard) {
+	s.dlp = guard
 }
 
 // TableFallback answers one table question deterministically when the bound

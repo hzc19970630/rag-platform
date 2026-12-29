@@ -355,6 +355,11 @@ type AuditEvent struct {
 	RequestID    string    `json:"requestId"`
 	IPAddress    string    `json:"ipAddress"`
 	UserAgent    string    `json:"userAgent"`
+	ChainSeq     int64     `json:"chainSeq,omitempty"`
+	PrevHash     string    `json:"prevHash,omitempty"`
+	EntryHash    string    `json:"entryHash,omitempty"`
+	HashAlg      string    `json:"hashAlg,omitempty"`
+	HashKID      string    `json:"hashKid,omitempty"`
 	CreatedAt    time.Time `json:"createdAt"`
 }
 

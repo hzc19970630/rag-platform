@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const (
@@ -26,8 +28,74 @@ const (
 // still reads the historical "v1:" envelope, which was always sealed with the
 // legacy key.
 type Cipher struct {
-	active string
-	aeads  map[string]cipher.AEAD
+	active   string
+	aeads    map[string]cipher.AEAD
+	kms      KeyManager
+	dekCache *dekCache
+}
+
+// NewKeyringWithKMS creates a Cipher that wraps new secrets through an
+// external KeyManager (v3 envelopes) while still decrypting historical local
+// v1/v2 envelopes from the configured keyring. Passing a nil KeyManager
+// behaves identically to NewKeyring.
+func NewKeyringWithKMS(entriesCSV, legacyKey, activeKeyID string, kms KeyManager, dekCacheTTL time.Duration) (*Cipher, error) {
+	var c *Cipher
+	if strings.TrimSpace(entriesCSV) != "" || strings.TrimSpace(legacyKey) != "" {
+		var err error
+		c, err = NewKeyring(entriesCSV, legacyKey, activeKeyID)
+		if err != nil {
+			return nil, err
+		}
+	} else if kms != nil {
+		c = &Cipher{active: kms.KeyID(), aeads: map[string]cipher.AEAD{}}
+	} else {
+		return nil, fmt.Errorf("CONNECTOR_ENCRYPTION_KEY, CONNECTOR_ENCRYPTION_KEYS, or external KMS is required")
+	}
+	if kms != nil {
+		c.kms = kms
+		c.dekCache = newDEKCache(dekCacheTTL)
+	}
+	return c, nil
+}
+
+// ActiveKeyRef reports the currently active envelope provider and key id.
+func (c *Cipher) ActiveKeyRef() (provider, keyID string) {
+	if c == nil {
+		return KMSProviderLocal, ""
+	}
+	if c.kms != nil {
+		return c.kms.Provider(), c.kms.KeyID()
+	}
+	return KMSProviderLocal, c.active
+}
+
+// Ready checks the external KMS health when configured; local keyring is always
+// ready once constructed.
+func (c *Cipher) Ready(ctx context.Context) error {
+	if c == nil {
+		return fmt.Errorf("credential cipher is not configured")
+	}
+	if c.kms != nil {
+		return c.kms.Ready(ctx)
+	}
+	if len(c.aeads) == 0 {
+		return fmt.Errorf("credential cipher has no keys")
+	}
+	return nil
+}
+
+// NeedsRotation reports in O(1) whether envelope is sealed with an older
+// version, provider, or key id than the active encryption key.
+func (c *Cipher) NeedsRotation(envelope string) bool {
+	if c == nil || strings.TrimSpace(envelope) == "" {
+		return false
+	}
+	if c.kms != nil {
+		expectedPrefix := envelopeV3Prefix + c.kms.Provider() + ":" + c.kms.KeyID() + ":"
+		return !strings.HasPrefix(envelope, expectedPrefix)
+	}
+	expectedPrefix := envelopeV2Prefix + c.active + ":"
+	return !strings.HasPrefix(envelope, expectedPrefix)
 }
 
 // NewCipher keeps the single-key contract for callers and tests: the key is
@@ -134,6 +202,13 @@ func (c *Cipher) activeAEAD() (cipher.AEAD, error) {
 }
 
 func (c *Cipher) Encrypt(plaintext []byte) (string, error) {
+	return c.EncryptContext(context.Background(), plaintext)
+}
+
+func (c *Cipher) EncryptContext(ctx context.Context, plaintext []byte) (string, error) {
+	if c != nil && c.kms != nil {
+		return c.encryptV3(ctx, plaintext)
+	}
 	aead, err := c.activeAEAD()
 	if err != nil {
 		return "", err
@@ -148,7 +223,17 @@ func (c *Cipher) Encrypt(plaintext []byte) (string, error) {
 }
 
 func (c *Cipher) Decrypt(envelope string) ([]byte, error) {
-	if c == nil || len(c.aeads) == 0 {
+	return c.DecryptContext(context.Background(), envelope)
+}
+
+func (c *Cipher) DecryptContext(ctx context.Context, envelope string) ([]byte, error) {
+	if c == nil {
+		return nil, fmt.Errorf("connector credential cipher is not configured")
+	}
+	if strings.HasPrefix(envelope, envelopeV3Prefix) {
+		return c.decryptV3(ctx, envelope)
+	}
+	if len(c.aeads) == 0 {
 		return nil, fmt.Errorf("connector credential cipher is not configured")
 	}
 	switch {

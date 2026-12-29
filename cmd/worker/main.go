@@ -115,6 +115,9 @@ func main() {
 	pipeline.SetChunkingResolver(app.TenantChunkingResolver(application.TenantConfig))
 	pipeline.SetEmbeddingResolver(application.Embedding)
 	pipeline.SetProjectionTrigger(application.Projection)
+	if application.DLP != nil {
+		pipeline.SetDLPProcessor(app.NewDLPProcessor(application.DLP))
+	}
 	if application.Tablehouse != nil {
 		pipeline.SetTableMaterializer(application.Tablehouse)
 	}

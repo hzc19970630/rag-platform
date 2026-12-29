@@ -19,9 +19,17 @@
 - 替换所有 `change-me-*` / `replace-*` 占位值，使用受管密钥。
 - PostgreSQL、Valkey（Redis 兼容）、MinIO、`tablehouse` 与指标监听器只放在私网。
 - 入口启用 TLS，设置 `AUTH_COOKIE_SECURE=true`。
-- 评估 `TENANT_RLS_MODE=enforce`。
+- 评估并启用 `TENANT_RLS_MODE=enforce`。
+- 启用外部 KMS 信封加密（`KMS_PROVIDER=vault|http`）与对象存储服务端加密（`S3_SSE_MODE=s3|kms`）。
+- 配置独立 `AUDIT_HMAC_KEY` 将防篡改审计链升级为 `hmac-sha256`，并定期执行 `POST /api/v1/audit/verify` 与签章归档导出。
+- 启用 `MODEL_EGRESS_MODE=enforce` 与 `MODEL_EGRESS_ALLOWLIST` 约束外部模型出口并阻断 SSRF / 云元数据地址。
+- 按需在管理台「合规加固」页启用 PII/DLP 脱敏或阻断策略。
 - 启用数据库备份/PITR 与对象存储版本化。
 - 按 digest 固定发布镜像，并校验签名与 SBOM。
+
+## 合规与安全评审文档
+
+等保 2.0 三级 / ISO 27001 控制映射、差距评估与渗透测试自检基线见 [合规加固与差距评估](compliance-assessment.md)。
 
 ## 供应链
 

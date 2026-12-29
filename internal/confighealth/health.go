@@ -130,6 +130,14 @@ type Options struct {
 	// ProbeDeployment and ProbeProvider default to the model registry.
 	ProbeDeployment func(context.Context, model.Capability) (modelregistry.ProviderTestResult, error)
 	ProbeProvider   func(context.Context, string, modelregistry.Actor, string) (modelregistry.ProviderTestResult, error)
+	// B8 compliance health inputs (all optional so existing unit tests stay unchanged).
+	KMSProvider     string
+	KMSKeyID        string
+	CheckKMSReady   func(context.Context) error
+	S3SSEMode       string
+	ModelEgressMode string
+	AuditHMACSet    bool
+	CheckAuditChain func(ctx context.Context, tenantID string) (lastSeq int64, lastVerifiedValid *bool, err error)
 }
 
 func NewService(options Options) *Service {
@@ -179,6 +187,10 @@ func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 		s.licenseCheck(now),
 		s.fileDriftCheck(now),
 		s.storedDriftCheck(ctx, tenantID, now),
+		s.kmsCheck(ctx, now),
+		s.storageEncryptionCheck(now),
+		s.modelEgressCheck(now),
+		s.auditChainCheck(ctx, tenantID, now),
 	}
 	report := Report{Checks: checks, GeneratedAt: now, Status: StatusOK}
 	for _, check := range checks {
@@ -597,4 +609,78 @@ func validateStored(label, domain, raw string) []string {
 
 func newCheck(id, status, severity, summary, detail, remediation string, now time.Time) Check {
 	return Check{ID: id, Status: status, Severity: severity, Summary: summary, Detail: detail, Remediation: remediation, CheckedAt: now}
+}
+
+func (s *Service) kmsCheck(ctx context.Context, now time.Time) Check {
+	const id = "compliance.kms"
+	provider := strings.ToLower(strings.TrimSpace(s.options.KMSProvider))
+	if provider == "" {
+		provider = "local"
+	}
+	if s.options.CheckKMSReady != nil {
+		if err := s.options.CheckKMSReady(ctx); err != nil {
+			return newCheck(id, StatusError, SeverityHigh, "KMS 密钥服务不可达", err.Error(), "检查 KMS_VAULT_ADDR/KMS_HTTP_ENDPOINT 与凭据配置", now)
+		}
+	}
+	if provider == "local" {
+		if s.options.AppEnv == "production" {
+			return newCheck(id, StatusWarning, SeverityHigh, "生产环境仍使用本地密钥环", "KMS_PROVIDER=local", "金融/合规生产环境建议切换为 KMS_PROVIDER=vault 或 http 信封加密", now)
+		}
+		return newCheck(id, StatusOK, SeverityInfo, "本地密钥环可用", "provider=local", "", now)
+	}
+	return newCheck(id, StatusOK, SeverityInfo, "外部 KMS 密钥封装正常", fmt.Sprintf("provider=%s, key=%s", provider, s.options.KMSKeyID), "", now)
+}
+
+func (s *Service) storageEncryptionCheck(now time.Time) Check {
+	const id = "compliance.storage_encryption"
+	mode := strings.ToLower(strings.TrimSpace(s.options.S3SSEMode))
+	if mode == "" {
+		mode = "none"
+	}
+	if mode == "none" {
+		if s.options.AppEnv == "production" {
+			return newCheck(id, StatusWarning, SeverityHigh, "对象存储未开启应用侧服务端加密", "S3_SSE_MODE=none", "建议启用 S3_SSE_MODE=s3 或 kms（或确认底层对象存储桶强制默认加密）", now)
+		}
+		return newCheck(id, StatusOK, SeverityInfo, "对象存储加密未开启（非生产）", "S3_SSE_MODE=none", "", now)
+	}
+	return newCheck(id, StatusOK, SeverityInfo, "对象存储服务端加密已启用", "S3_SSE_MODE="+mode, "", now)
+}
+
+func (s *Service) modelEgressCheck(now time.Time) Check {
+	const id = "compliance.model_egress"
+	mode := strings.ToLower(strings.TrimSpace(s.options.ModelEgressMode))
+	if mode == "" {
+		mode = "off"
+	}
+	if mode == "off" {
+		if s.options.AppEnv == "production" {
+			return newCheck(id, StatusWarning, SeverityHigh, "模型出站白名单未开启", "MODEL_EGRESS_MODE=off", "生产环境建议开启 MODEL_EGRESS_MODE=enforce 并配置 MODEL_EGRESS_ALLOWLIST", now)
+		}
+		return newCheck(id, StatusOK, SeverityInfo, "模型出站白名单未开启（非生产）", "MODEL_EGRESS_MODE=off", "", now)
+	}
+	if mode == "audit" {
+		return newCheck(id, StatusWarning, SeverityWarning, "模型出站处于审计模式", "MODEL_EGRESS_MODE=audit（仅记录不阻断）", "梳理白名单后切换为 MODEL_EGRESS_MODE=enforce", now)
+	}
+	return newCheck(id, StatusOK, SeverityInfo, "模型出站白名单已强制生效", "MODEL_EGRESS_MODE=enforce", "", now)
+}
+
+func (s *Service) auditChainCheck(ctx context.Context, tenantID string, now time.Time) Check {
+	const id = "compliance.audit_chain"
+	if s.options.CheckAuditChain != nil && tenantID != "" {
+		lastSeq, valid, err := s.options.CheckAuditChain(ctx, tenantID)
+		if err != nil {
+			return newCheck(id, StatusUnknown, SeverityWarning, "无法读取审计链状态", err.Error(), "检查数据库迁移 0057 是否已执行", now)
+		}
+		if valid != nil && !*valid {
+			return newCheck(id, StatusError, SeverityHigh, "审计哈希链校验失败", fmt.Sprintf("last_seq=%d", lastSeq), "立即排查 audit_logs 是否被非法篡改并运行 POST /api/v1/audit/verify", now)
+		}
+	}
+	if s.options.AppEnv == "production" && !s.options.AuditHMACSet {
+		return newCheck(id, StatusWarning, SeverityWarning, "审计链使用 SHA-256（未配置 HMAC 密钥）", "AUDIT_HMAC_KEY 为空", "金融生产建议配置独立 AUDIT_HMAC_KEY 升级为 hmac-sha256 防特权重算", now)
+	}
+	alg := "sha256"
+	if s.options.AuditHMACSet {
+		alg = "hmac-sha256"
+	}
+	return newCheck(id, StatusOK, SeverityInfo, "防篡改审计链正常", "alg="+alg, "", now)
 }

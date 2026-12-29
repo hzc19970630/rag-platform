@@ -60,6 +60,12 @@ func writeError(c *gin.Context, err error) {
 	case errors.Is(err, apperror.ErrForbidden):
 		status = http.StatusForbidden
 		code = apperror.CodeForbidden
+	case errors.Is(err, apperror.ErrEgressDenied):
+		status = http.StatusForbidden
+		code = apperror.CodeEgressDenied
+	case errors.Is(err, apperror.ErrDLPBlocked):
+		status = http.StatusUnprocessableEntity
+		code = apperror.CodeDLPBlocked
 	case errors.Is(err, apperror.ErrNotFound):
 		status = http.StatusNotFound
 		code = apperror.CodeNotFound

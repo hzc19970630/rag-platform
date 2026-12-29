@@ -38,6 +38,9 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, deps RouteDeps, logge
 	RegisterPresetRoutes(protected, PresetDeps{Catalog: deps.Presets}, mw)
 	RegisterAccessReviewRoutes(protected, AccessReviewDeps{AccessReview: deps.AccessReview}, mw)
 	RegisterLegalHoldRoutes(protected, LegalHoldDeps{LegalHold: deps.LegalHold}, mw)
+	RegisterComplianceHardeningRoutes(protected, ComplianceDeps{
+		Authorization: deps.Authorization, Compliance: deps.Compliance, DLP: deps.DLP, Metrics: deps.Metrics,
+	})
 	RegisterMCPRemoteRoutes(api, cfg, MCPRemoteDeps{
 		Identity: deps.Identity, Authorization: deps.Authorization, KnowledgeBase: deps.KnowledgeBase,
 		Ingestion: deps.Ingestion, Retrieval: deps.Retrieval, Conversation: deps.Conversation,

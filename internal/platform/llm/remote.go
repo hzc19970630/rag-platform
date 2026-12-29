@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/netprobe"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"go.opentelemetry.io/otel/attribute"
@@ -51,6 +52,9 @@ type RemoteChatterOptions struct {
 	// SupportsVision declares the model accepts image parts. Nil means false:
 	// OCR must never assume an endpoint renders images.
 	SupportsVision *bool
+	// HTTPClient optionally supplies an egress-guarded HTTP client. Nil uses
+	// egress.DefaultGuard() when configured, otherwise a plain http.Client.
+	HTTPClient *http.Client
 }
 
 func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
@@ -83,6 +87,14 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 	if opts.SupportsVision != nil {
 		supportsVision = *opts.SupportsVision
 	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		if guard := egress.DefaultGuard(); guard != nil {
+			httpClient = guard.HTTPClient(opts.Timeout)
+		} else {
+			httpClient = &http.Client{Timeout: opts.Timeout}
+		}
+	}
 	return &RemoteChatter{
 		baseURL:        baseURL,
 		apiKey:         opts.APIKey,
@@ -91,7 +103,7 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 		healthURL:      healthURL,
 		supportsTools:  supportsTools,
 		supportsVision: supportsVision,
-		client:         &http.Client{Timeout: opts.Timeout},
+		client:         httpClient,
 		guard:          guard,
 	}, nil
 }

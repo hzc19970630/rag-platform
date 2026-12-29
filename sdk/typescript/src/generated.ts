@@ -193,6 +193,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/audit/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/audit/export */
+        get: operations["get_audit_export"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/verify": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/audit/verify */
+        post: operations["post_audit_verify"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/callback": {
         parameters: {
             query?: never;
@@ -358,6 +392,127 @@ export interface paths {
         put?: never;
         /** POST /api/v1/chunks/{chunkID}/revisions/{revision}/activate */
         post: operations["post_chunks_chunkID_revisions_revision_activate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/dlp-policies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/compliance/dlp-policies */
+        get: operations["get_compliance_dlp_policies"];
+        /** PUT /api/v1/compliance/dlp-policies */
+        put: operations["put_compliance_dlp_policies"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/dlp-policies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/compliance/dlp-policies/{id} */
+        delete: operations["delete_compliance_dlp_policies_id"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/dlp/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/compliance/dlp/test */
+        post: operations["post_compliance_dlp_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/egress-policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/compliance/egress-policy */
+        get: operations["get_compliance_egress_policy"];
+        /** PUT /api/v1/compliance/egress-policy */
+        put: operations["put_compliance_egress_policy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/egress/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/compliance/egress/check */
+        post: operations["post_compliance_egress_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/kms/rotate-credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/compliance/kms/rotate-credentials */
+        post: operations["post_compliance_kms_rotate_credentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/compliance/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/compliance/status */
+        get: operations["get_compliance_status"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2843,15 +2998,58 @@ export interface components {
             rateLimitPerMinute?: number;
             status?: string;
         };
+        AuditChainSummary: {
+            algorithm: string;
+            /** Format: int64 */
+            anchorSeq: number;
+            hmacConfigured: boolean;
+            keyId?: string;
+            lastHash: string;
+            /** Format: int64 */
+            lastSeq: number;
+            /** Format: date-time */
+            lastVerifiedAt?: string;
+            /** Format: int64 */
+            lastVerifiedSeq: number;
+            lastVerifiedValid?: boolean;
+        };
+        AuditChainVerifyResponse: {
+            algorithm: string;
+            /** Format: int64 */
+            anchorSeq: number;
+            /** Format: int64 */
+            brokenAtSeq?: number;
+            brokenReason?: string;
+            /** Format: int64 */
+            checkedCount: number;
+            /** Format: int64 */
+            firstSeq: number;
+            headHash: string;
+            keyId?: string;
+            /** Format: int64 */
+            lastSeq: number;
+            /** Format: int64 */
+            legacyCount: number;
+            tenantId: string;
+            valid: boolean;
+            /** Format: date-time */
+            verifiedAt: string;
+        };
         AuditEvent: {
             action?: string;
             actorId?: string;
             allowed?: boolean;
+            /** Format: int64 */
+            chainSeq?: number;
             /** Format: date-time */
             createdAt?: string;
+            entryHash?: string;
+            hashAlg?: string;
+            hashKid?: string;
             /** Format: int64 */
             id?: number;
             ipAddress?: string;
+            prevHash?: string;
             reason?: string;
             requestId?: string;
             resourceId?: string;
@@ -2957,6 +3155,27 @@ export interface components {
             rank?: number;
             score?: number;
             sourcePath?: string;
+        };
+        ComplianceStatus: {
+            auditChain: components["schemas"]["AuditChainSummary"];
+            dlpEnabled: boolean;
+            dlpKbOverrides: number;
+            dlpMode: string;
+            egressDenyPrivate: boolean;
+            egressDeployHosts: string[];
+            egressMode: string;
+            egressRequireTls: boolean;
+            egressTenantHosts: string[];
+            /** Format: date-time */
+            generatedAt: string;
+            kmsError?: string;
+            kmsHealthy: boolean;
+            kmsKeyId: string;
+            kmsProvider: string;
+            rlsMode: string;
+            s3SseKmsKeyId?: string;
+            s3SseMode: string;
+            tenantId: string;
         };
         ConfigChange: {
             applyMode?: string;
@@ -3183,6 +3402,65 @@ export interface components {
             token?: string;
             type?: string;
             username?: string;
+        };
+        DLPBuiltinRule: {
+            action: string;
+            enabled: boolean;
+            id: string;
+        };
+        DLPCustomRule: {
+            action: string;
+            enabled: boolean;
+            name: string;
+            pattern: string;
+            replacement?: string;
+        };
+        DLPFindingCount: {
+            action: string;
+            count: number;
+            rule: string;
+        };
+        DLPPolicy: {
+            applyOnIngest: boolean;
+            applyOnOutput: boolean;
+            applyOnQuery: boolean;
+            builtinRules: components["schemas"]["DLPBuiltinRule"][];
+            /** Format: date-time */
+            createdAt: string;
+            customRules: components["schemas"]["DLPCustomRule"][];
+            enabled: boolean;
+            id: string;
+            knowledgeBaseId: string;
+            mode: string;
+            tenantId: string;
+            /** Format: date-time */
+            updatedAt: string;
+            updatedBy: string;
+        };
+        DLPPolicyList: {
+            items: components["schemas"]["DLPPolicy"][];
+        };
+        DLPPolicyUpsertRequest: {
+            applyOnIngest?: boolean;
+            applyOnOutput?: boolean;
+            applyOnQuery?: boolean;
+            builtinRules?: components["schemas"]["DLPBuiltinRule"][];
+            customRules?: components["schemas"]["DLPCustomRule"][];
+            enabled?: boolean;
+            knowledgeBaseId?: string;
+            mode?: string;
+        };
+        DLPTestRequest: {
+            knowledgeBaseId?: string;
+            policy?: components["schemas"]["DLPPolicyUpsertRequest"];
+            text: string;
+        };
+        DLPTestResponse: {
+            blocked: boolean;
+            findings: components["schemas"]["DLPFindingCount"][];
+            modified: boolean;
+            text: string;
+            total: number;
         };
         DeadLetterList: {
             items: components["schemas"]["TaskDeadLetter"][];
@@ -3476,6 +3754,35 @@ export interface components {
         EDiscoveryExportList: {
             items: components["schemas"]["EDiscoveryExport"][];
         };
+        EgressCheckRequest: {
+            url: string;
+        };
+        EgressCheckResponse: {
+            allowed: boolean;
+            audited: boolean;
+            host: string;
+            mode: string;
+            reason: string;
+        };
+        EgressPolicy: {
+            deploymentAllowlist: string[];
+            deploymentDenyPrivate: boolean;
+            deploymentMode: string;
+            deploymentRequireTls: boolean;
+            tenantAllowedHosts: string[];
+            tenantDenyPrivate: boolean;
+            tenantEnabled: boolean;
+            tenantRequireTls: boolean;
+            /** Format: date-time */
+            updatedAt?: string;
+            updatedBy?: string;
+        };
+        EgressPolicyUpsertRequest: {
+            allowedHosts?: string[];
+            denyPrivateIps?: boolean;
+            enabled?: boolean;
+            requireHttps?: boolean;
+        };
         EmbeddingMigrationStartRequest: {
             targetModel: string;
         };
@@ -3736,6 +4043,15 @@ export interface components {
             sourceFolderName?: string;
             sourceFolderPath?: string;
             userId?: string;
+        };
+        KMSRotationReport: {
+            /** Format: date-time */
+            completedAt: string;
+            keyId: string;
+            provider: string;
+            rotatedConnectors: number;
+            rotatedProviders: number;
+            skippedAlreadyFresh: number;
         };
         KnowledgeBase: {
             /** Format: int64 */
@@ -5722,6 +6038,54 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    get_audit_export: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Original file bytes with the stored MIME type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_audit_verify: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditChainVerifyResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
     get_auth_callback: {
         parameters: {
             query?: never;
@@ -5993,6 +6357,236 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Chunk"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_compliance_dlp_policies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DLPPolicyList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    put_compliance_dlp_policies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DLPPolicyUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DLPPolicy"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_compliance_dlp_policies_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    post_compliance_dlp_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DLPTestRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DLPTestResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_compliance_egress_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EgressPolicy"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    put_compliance_egress_policy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EgressPolicyUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EgressPolicy"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_compliance_egress_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EgressCheckRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EgressCheckResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_compliance_kms_rotate_credentials: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KMSRotationReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_compliance_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ComplianceStatus"];
                 };
             };
             400: components["responses"]["BadRequest"];

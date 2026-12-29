@@ -68,7 +68,14 @@
           "type": "object",
           "properties": {
             "ediscoveryDownloadTtlSeconds": { "type": "integer", "minimum": 1 },
-            "ediscoveryExportTtlHours": { "type": "integer", "minimum": 1 }
+            "ediscoveryExportTtlHours": { "type": "integer", "minimum": 1 },
+            "kmsProvider": { "type": "string", "enum": ["local", "vault", "http"] },
+            "kmsTimeoutSeconds": { "type": "integer", "minimum": 1 },
+            "kmsDekCacheTtlSeconds": { "type": "integer", "minimum": 0 },
+            "s3SseMode": { "type": "string", "enum": ["none", "s3", "kms"] },
+            "modelEgressMode": { "type": "string", "enum": ["off", "audit", "enforce"] },
+            "modelEgressDenyPrivateIps": { "type": "boolean" },
+            "modelEgressRequireHttps": { "type": "boolean" }
           }
         }
       }

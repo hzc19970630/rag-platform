@@ -106,6 +106,7 @@ type Config struct {
 	Limits           LimitsConfig
 	Connector        ConnectorConfig
 	Projection       ProjectionConfig
+	Compliance       ComplianceConfig
 	WebPublicURL     string
 	// TrustedProxies lists the IPs or CIDRs of reverse proxies whose forwarded
 	// client-IP headers may be trusted. Empty trusts no proxy: the audit IP is
@@ -404,6 +405,26 @@ func LoadFrom(lookup Lookup) Config {
 			Overlap: int(reader.nonNegative("CHUNK_OVERLAP", int64(configschema.IntDefault("overlap")))),
 			Markers: listValue(lookup, "CHUNK_SPLIT_MARKERS", configschema.StringsDefault("split_markers")),
 			MinSize: int(reader.nonNegative("CHUNK_MIN_SIZE", int64(configschema.IntDefault("min_size")))),
+		},
+		Compliance: ComplianceConfig{
+			KMSProvider:               strings.ToLower(strings.TrimSpace(value(lookup, "KMS_PROVIDER", "local"))),
+			KMSVaultAddr:              strings.TrimSpace(value(lookup, "KMS_VAULT_ADDR", "")),
+			KMSVaultToken:             strings.TrimSpace(value(lookup, "KMS_VAULT_TOKEN", "")),
+			KMSVaultMount:             strings.TrimSpace(value(lookup, "KMS_VAULT_MOUNT", "transit")),
+			KMSVaultKey:               strings.TrimSpace(value(lookup, "KMS_VAULT_KEY", "")),
+			KMSHTTPEndpoint:           strings.TrimSpace(value(lookup, "KMS_HTTP_ENDPOINT", "")),
+			KMSHTTPToken:              strings.TrimSpace(value(lookup, "KMS_HTTP_TOKEN", "")),
+			KMSKeyID:                  strings.TrimSpace(value(lookup, "KMS_KEY_ID", "")),
+			KMSTimeoutSec:             int(reader.positive("KMS_TIMEOUT_SECONDS", 5)),
+			KMSDEKCacheSec:            int(reader.nonNegative("KMS_DEK_CACHE_TTL_SECONDS", 60)),
+			S3SSEMode:                 strings.ToLower(strings.TrimSpace(value(lookup, "S3_SSE_MODE", "none"))),
+			S3SSEKMSKeyID:             strings.TrimSpace(value(lookup, "S3_SSE_KMS_KEY_ID", "")),
+			AuditHMACKey:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KEY", "")),
+			AuditHMACKID:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KID", "hmac-v1")),
+			ModelEgressMode:           strings.ToLower(strings.TrimSpace(value(lookup, "MODEL_EGRESS_MODE", "off"))),
+			ModelEgressAllowlist:      listValue(lookup, "MODEL_EGRESS_ALLOWLIST", nil),
+			ModelEgressDenyPrivateIPs: reader.boolean("MODEL_EGRESS_DENY_PRIVATE_IPS", false),
+			ModelEgressRequireHTTPS:   reader.boolean("MODEL_EGRESS_REQUIRE_HTTPS", false),
 		},
 	}
 	for env, key := range map[string]string{
@@ -712,6 +733,9 @@ func (c Config) validateSharedRuntimePolicies(includeAuth bool) error {
 	}
 	if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && !c.RedisTargetConfigured() {
 		return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required when RATE_LIMIT_BACKEND=redis")
+	}
+	if err := c.Compliance.Validate(c.AppEnv, c.Chat, c.Embedding, c.Rerank); err != nil {
+		return err
 	}
 	return c.Connector.Validate(c.AppEnv)
 }

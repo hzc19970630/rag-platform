@@ -51,6 +51,9 @@ import type {
   LegalHold,
   RetentionPolicy,
   EDiscoveryExport,
+  ComplianceStatus,
+  DLPPolicy,
+  EgressPolicy,
 } from "./types";
 
 export const queryKeys = {
@@ -107,6 +110,9 @@ export const queryKeys = {
   legalHolds: ["legal-holds"] as const,
   retentionPolicies: ["retention-policies"] as const,
   ediscoveryExports: ["ediscovery", "exports"] as const,
+  complianceStatus: ["compliance", "status"] as const,
+  dlpPolicies: ["compliance", "dlp-policies"] as const,
+  egressPolicy: ["compliance", "egress-policy"] as const,
 };
 
 export type AuditFilters = {
@@ -588,5 +594,30 @@ export function useEDiscoveryExports(enabled = true) {
       const rows = query.state.data?.items ?? [];
       return rows.some((row) => row.status === "QUEUED" || row.status === "RUNNING") ? 2500 : false;
     },
+  });
+}
+
+export function useComplianceStatus(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.complianceStatus,
+    queryFn: () => api<ComplianceStatus>("/compliance/status"),
+    enabled,
+  });
+}
+
+export function useDLPPolicies(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.dlpPolicies,
+    queryFn: () => api<{ items: DLPPolicy[] }>("/compliance/dlp-policies"),
+    select: (data) => data.items ?? [],
+    enabled,
+  });
+}
+
+export function useEgressPolicy(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.egressPolicy,
+    queryFn: () => api<EgressPolicy>("/compliance/egress-policy"),
+    enabled,
   });
 }

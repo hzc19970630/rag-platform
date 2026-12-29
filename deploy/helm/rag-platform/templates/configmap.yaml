@@ -106,5 +106,20 @@ data:
   MCP_WRITE_MAX_UPLOAD_KB: {{ .Values.app.mcp.writeMaxUploadKb | quote }}
   EDISCOVERY_DOWNLOAD_TTL_SECONDS: {{ .Values.app.compliance.ediscoveryDownloadTtlSeconds | quote }}
   EDISCOVERY_EXPORT_TTL_HOURS: {{ .Values.app.compliance.ediscoveryExportTtlHours | quote }}
+  KMS_PROVIDER: {{ .Values.app.compliance.kmsProvider | quote }}
+  KMS_VAULT_ADDR: {{ .Values.app.compliance.kmsVaultAddr | quote }}
+  KMS_VAULT_MOUNT: {{ .Values.app.compliance.kmsVaultMount | quote }}
+  KMS_VAULT_KEY: {{ .Values.app.compliance.kmsVaultKey | quote }}
+  KMS_HTTP_ENDPOINT: {{ .Values.app.compliance.kmsHttpEndpoint | quote }}
+  KMS_KEY_ID: {{ .Values.app.compliance.kmsKeyId | quote }}
+  KMS_TIMEOUT_SECONDS: {{ .Values.app.compliance.kmsTimeoutSeconds | quote }}
+  KMS_DEK_CACHE_TTL_SECONDS: {{ .Values.app.compliance.kmsDekCacheTtlSeconds | quote }}
+  S3_SSE_MODE: {{ .Values.app.compliance.s3SseMode | quote }}
+  S3_SSE_KMS_KEY_ID: {{ .Values.app.compliance.s3SseKmsKeyId | quote }}
+  AUDIT_HMAC_KID: {{ .Values.app.compliance.auditHmacKid | quote }}
+  MODEL_EGRESS_MODE: {{ .Values.app.compliance.modelEgressMode | quote }}
+  MODEL_EGRESS_ALLOWLIST: {{ .Values.app.compliance.modelEgressAllowlist | quote }}
+  MODEL_EGRESS_DENY_PRIVATE_IPS: {{ .Values.app.compliance.modelEgressDenyPrivateIps | quote }}
+  MODEL_EGRESS_REQUIRE_HTTPS: {{ .Values.app.compliance.modelEgressRequireHttps | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.app.otel.exporterEndpoint | quote }}
   OTEL_SERVICE_NAME: {{ .Values.app.otel.serviceName | quote }}

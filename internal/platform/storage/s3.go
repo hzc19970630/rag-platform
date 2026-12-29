@@ -16,7 +16,23 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+	"github.com/minio/minio-go/v7/pkg/encrypt"
 )
+
+const (
+	SSEModeNone = "none"
+	SSEModeS3   = "s3"
+	SSEModeKMS  = "kms"
+)
+
+// SSEOptions configures S3-compatible server-side encryption for written
+// objects. SSE-S3 and SSE-KMS are transparent to multipart upload parts and
+// browser presigned direct uploads (unlike SSE-C, which would require shipping
+// key material to clients).
+type SSEOptions struct {
+	Mode     string
+	KMSKeyID string
+}
 
 type S3Store struct {
 	client *minio.Client
@@ -27,9 +43,28 @@ type S3Store struct {
 	signer         *minio.Client
 	bucket         string
 	maxObjectBytes int64
+	sseMode        string
+	sseKMSKeyID    string
 }
 
 func NewS3(endpoint, publicEndpoint, accessKey, secretKey, region, bucket string, useTLS, forcePathStyle bool, maxObjectBytes int64) (*S3Store, error) {
+	return NewS3WithSSE(endpoint, publicEndpoint, accessKey, secretKey, region, bucket, useTLS, forcePathStyle, maxObjectBytes, SSEOptions{})
+}
+
+func NewS3WithSSE(endpoint, publicEndpoint, accessKey, secretKey, region, bucket string, useTLS, forcePathStyle bool, maxObjectBytes int64, sse SSEOptions) (*S3Store, error) {
+	sseMode := strings.ToLower(strings.TrimSpace(sse.Mode))
+	if sseMode == "" {
+		sseMode = SSEModeNone
+	}
+	switch sseMode {
+	case SSEModeNone, SSEModeS3, SSEModeKMS:
+	default:
+		return nil, fmt.Errorf("unsupported S3_SSE_MODE %q (expected none, s3, or kms)", sse.Mode)
+	}
+	sseKMSKeyID := strings.TrimSpace(sse.KMSKeyID)
+	if sseMode == SSEModeKMS && sseKMSKeyID == "" {
+		return nil, fmt.Errorf("S3_SSE_KMS_KEY_ID is required when S3_SSE_MODE=kms")
+	}
 	options := &minio.Options{Creds: credentials.NewStaticV4(accessKey, secretKey, ""), Secure: useTLS, Region: region}
 	if forcePathStyle {
 		// S3-compatible endpoints such as MinIO cannot be addressed as
@@ -62,7 +97,41 @@ func NewS3(endpoint, publicEndpoint, accessKey, secretKey, region, bucket string
 			return nil, fmt.Errorf("create public object storage client: %w", err)
 		}
 	}
-	return &S3Store{client: client, core: core, signer: signer, bucket: bucket, maxObjectBytes: maxObjectBytes}, nil
+	return &S3Store{
+		client: client, core: core, signer: signer, bucket: bucket,
+		maxObjectBytes: maxObjectBytes, sseMode: sseMode, sseKMSKeyID: sseKMSKeyID,
+	}, nil
+}
+
+// SSEMode returns the configured server-side encryption mode (none, s3, or kms).
+func (s *S3Store) SSEMode() string {
+	if s == nil || s.sseMode == "" {
+		return SSEModeNone
+	}
+	return s.sseMode
+}
+
+// SSEKMSKeyID returns the configured SSE-KMS key identifier, if any.
+func (s *S3Store) SSEKMSKeyID() string {
+	if s == nil {
+		return ""
+	}
+	return s.sseKMSKeyID
+}
+
+func (s *S3Store) putOptions(contentType string) (minio.PutObjectOptions, error) {
+	opts := minio.PutObjectOptions{ContentType: contentType}
+	switch s.sseMode {
+	case SSEModeS3:
+		opts.ServerSideEncryption = encrypt.NewSSE()
+	case SSEModeKMS:
+		sse, err := encrypt.NewSSEKMS(s.sseKMSKeyID, nil)
+		if err != nil {
+			return minio.PutObjectOptions{}, fmt.Errorf("configure s3 sse-kms: %w", err)
+		}
+		opts.ServerSideEncryption = sse
+	}
+	return opts, nil
 }
 
 // Ready reports whether the configured bucket is reachable. A TCP check on the
@@ -97,7 +166,11 @@ func (s *S3Store) EnsureBucket(ctx context.Context) error {
 }
 
 func (s *S3Store) Put(ctx context.Context, key string, content []byte, contentType string) error {
-	if _, err := s.client.PutObject(ctx, s.bucket, key, bytes.NewReader(content), int64(len(content)), minio.PutObjectOptions{ContentType: contentType}); err != nil {
+	opts, err := s.putOptions(contentType)
+	if err != nil {
+		return err
+	}
+	if _, err := s.client.PutObject(ctx, s.bucket, key, bytes.NewReader(content), int64(len(content)), opts); err != nil {
 		return fmt.Errorf("put object %s: %w", key, err)
 	}
 	return nil
@@ -106,7 +179,11 @@ func (s *S3Store) Put(ctx context.Context, key string, content []byte, contentTy
 // NewMultipart starts a resumable upload. The content type is fixed on the
 // upload so the completed object carries it without a second metadata write.
 func (s *S3Store) NewMultipart(ctx context.Context, key, contentType string) (string, error) {
-	uploadID, err := s.core.NewMultipartUpload(ctx, s.bucket, key, minio.PutObjectOptions{ContentType: contentType})
+	opts, err := s.putOptions(contentType)
+	if err != nil {
+		return "", err
+	}
+	uploadID, err := s.core.NewMultipartUpload(ctx, s.bucket, key, opts)
 	if err != nil {
 		return "", fmt.Errorf("start multipart upload %s: %w", key, err)
 	}

@@ -568,3 +568,91 @@ func (r *cuttingOverEmbeddingResolver) ResolveEmbedding(ctx context.Context, ten
 	}
 	return embedding.Binding{Model: r.model, Dimension: r.dim}, NewLocalEmbedder(r.dim), nil
 }
+
+type stubChunkDLPProcessor struct {
+	block      bool
+	lastActor  string
+	callCount  int
+	maskSource string
+	maskTarget string
+}
+
+func (s *stubChunkDLPProcessor) ProcessIngestBlocks(_ context.Context, _, _, actorID, _ string, texts []string) ([]string, int, error) {
+	s.callCount++
+	s.lastActor = actorID
+	out := make([]string, len(texts))
+	findings := 0
+	for i, text := range texts {
+		if strings.Contains(text, s.maskSource) {
+			findings++
+			if s.block {
+				return texts, findings, apperror.ErrDLPBlocked
+			}
+			out[i] = strings.ReplaceAll(text, s.maskSource, s.maskTarget)
+		} else {
+			out[i] = text
+		}
+	}
+	return out, findings, nil
+}
+
+func TestEditChunkAndRollbackEnforceDLP(t *testing.T) {
+	service, db, _, _, _ := newChunkRevFixture(t, true)
+	principal := authz.Principal{SubjectID: "editor-a", TenantID: "tenant-a", CredentialType: "session"}
+	ctx := context.Background()
+
+	// Seed revision 1 with legacy unmasked phone before DLP was enabled.
+	if err := db.Model(&models.Chunk{}).Where("id = ?", "chunk-1").Update("content", "客户手机 13812345678").Error; err != nil {
+		t.Fatalf("seed legacy chunk: %v", err)
+	}
+
+	stub := &stubChunkDLPProcessor{maskSource: "13812345678", maskTarget: "138****5678"}
+	service.SetDLPProcessor(stub)
+
+	// 1) Mask mode: editing re-masks PII before persistence and attributes actor.
+	updated, err := service.EditChunk(ctx, principal, "chunk-1", EditChunkInput{
+		Content: "客户张先生手机 13812345678",
+		Reason:  "fix name",
+	})
+	if err != nil {
+		t.Fatalf("EditChunk mask mode: %v", err)
+	}
+	if updated.Content != "客户张先生手机 138****5678" || updated.CurrentRevision != 2 {
+		t.Fatalf("expected masked revision 2, got %+v", updated)
+	}
+	if stub.lastActor != "editor-a" {
+		t.Fatalf("expected actor attribution editor-a, got %q", stub.lastActor)
+	}
+
+	// 2) Attempting to replace masked PII back with identical raw PII stays masked without creating revision 3.
+	reverted, err := service.EditChunk(ctx, principal, "chunk-1", EditChunkInput{
+		Content: "客户张先生手机 13812345678",
+		Reason:  "try restore raw pii",
+	})
+	if err != nil {
+		t.Fatalf("EditChunk masked-noop: %v", err)
+	}
+	if reverted.CurrentRevision != 2 || reverted.Content != "客户张先生手机 138****5678" {
+		t.Fatalf("expected no duplicate revision when masked text equals stored text, got %+v", reverted)
+	}
+
+	// 3) Rollback to legacy unmasked revision 1 is blocked under active mask DLP.
+	if _, err := service.ActivateChunkRevision(ctx, principal, "chunk-1", 1); !errors.Is(err, apperror.ErrDLPBlocked) {
+		t.Fatalf("rollback to unmasked r1 err = %v, want ErrDLPBlocked", err)
+	}
+
+	// 4) Block mode rejects edits containing PII with ErrDLPBlocked and leaves chunk untouched.
+	stub.block = true
+	if _, err := service.EditChunk(ctx, principal, "chunk-1", EditChunkInput{
+		Content: "新增联系 13812345678",
+	}); !errors.Is(err, apperror.ErrDLPBlocked) {
+		t.Fatalf("EditChunk block mode err = %v, want ErrDLPBlocked", err)
+	}
+	var current models.Chunk
+	if err := db.First(&current, "id = ?", "chunk-1").Error; err != nil {
+		t.Fatalf("reload chunk: %v", err)
+	}
+	if current.CurrentRevision != 2 || strings.Contains(current.Content, "13812345678") {
+		t.Fatalf("blocked edit mutated chunk: %+v", current)
+	}
+}

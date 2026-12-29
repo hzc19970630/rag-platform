@@ -177,6 +177,11 @@ type AuditLog struct {
 	RequestID    string    `gorm:"size:128;not null;default:''" json:"requestId"`
 	IPAddress    string    `gorm:"size:128;not null;default:''" json:"ipAddress"`
 	UserAgent    string    `gorm:"size:512;not null;default:''" json:"userAgent"`
+	ChainSeq     int64     `gorm:"column:chain_seq;not null;default:0" json:"chainSeq,omitempty"`
+	PrevHash     string    `gorm:"column:prev_hash;size:64;not null;default:''" json:"prevHash,omitempty"`
+	EntryHash    string    `gorm:"column:entry_hash;size:64;not null;default:''" json:"entryHash,omitempty"`
+	HashAlg      string    `gorm:"column:hash_alg;size:32;not null;default:'legacy'" json:"hashAlg,omitempty"`
+	HashKID      string    `gorm:"column:hash_kid;size:64;not null;default:''" json:"hashKid,omitempty"`
 	CreatedAt    time.Time `gorm:"not null" json:"createdAt"`
 }
 

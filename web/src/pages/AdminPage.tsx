@@ -7,6 +7,7 @@ import {
   PlusOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
+  SafetyOutlined,
   SettingOutlined,
   TeamOutlined,
   UserDeleteOutlined,
@@ -36,7 +37,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { LONG_REQUEST_TIMEOUT_MS, api, jsonInit } from "../api/client";
+import { LONG_REQUEST_TIMEOUT_MS, api, apiBlob, jsonInit, triggerBlobDownload } from "../api/client";
 import {
   queryKeys,
   useAuditEvents,
@@ -46,6 +47,7 @@ import {
   type AuditFilters,
 } from "../api/hooks";
 import type {
+  AuditChainVerifyResponse,
   AuditEvent,
   TenantMember,
   TenantQuota,
@@ -53,6 +55,7 @@ import type {
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { AccessReviewsTab } from "../features/admin/AccessReviewsTab";
+import { ComplianceHardeningTab } from "../features/admin/ComplianceHardeningTab";
 import { LegalHoldsTab } from "../features/admin/LegalHoldsTab";
 import { ScimTokensCard } from "../features/admin/ScimTokensCard";
 import { ModelProvidersTab } from "../features/models/ModelProvidersTab";
@@ -135,19 +138,6 @@ export function buildAuditCsv(rows: AuditEvent[]): string {
   return `\uFEFF${lines.join("\r\n")}`;
 }
 
-function downloadAuditCsv(rows: AuditEvent[], tenantId: string): void {
-  const blob = new Blob([buildAuditCsv(rows)], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "-");
-  anchor.href = url;
-  anchor.download = `audit-${tenantId || "tenant"}-${stamp}.csv`;
-  document.body.append(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
-}
-
 function formatQuotaValue(value: number, unlimited: string, formatter: (value: number) => string): string {
   return value <= 0 ? unlimited : formatter(value);
 }
@@ -180,6 +170,8 @@ export function AdminPage() {
   const [auditPage, setAuditPage] = useState(1);
   const [auditPageSize, setAuditPageSize] = useState(20);
   const [auditExporting, setAuditExporting] = useState(false);
+  const [auditVerifying, setAuditVerifying] = useState(false);
+  const [auditVerifyResult, setAuditVerifyResult] = useState<AuditChainVerifyResponse | null>(null);
   const appliedAuditFilters = useMemo<AuditFilters>(() => ({
     ...auditFilters,
     limit: auditPageSize,
@@ -333,7 +325,7 @@ export function AdminPage() {
     setAuditPage(1);
   }
 
-  async function exportAudit() {
+  async function exportAudit(format: "csv" | "jsonl" = "csv") {
     setAuditExporting(true);
     try {
       const params = new URLSearchParams();
@@ -341,13 +333,31 @@ export function AdminPage() {
       if (auditFilters.action) params.set("action", auditFilters.action);
       if (auditFilters.resourceType) params.set("resourceType", auditFilters.resourceType);
       if (auditFilters.allowed) params.set("allowed", auditFilters.allowed);
-      params.set("limit", String(auditExportLimit));
-      const data = await api<{ items: AuditEvent[] }>(`/audit?${params.toString()}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS });
-      downloadAuditCsv(data.items, overview.data?.id ?? me.principal.tenantId);
+      params.set("format", format);
+      const { blob, filename } = await apiBlob(`/audit/export?${params.toString()}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+      triggerBlobDownload(blob, filename || `audit-${overview.data?.id ?? me.principal.tenantId}.${format}`);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("admin.audit.exportFailed"));
     } finally {
       setAuditExporting(false);
+    }
+  }
+
+  async function verifyAuditChain() {
+    setAuditVerifying(true);
+    try {
+      const res = await api<AuditChainVerifyResponse>("/audit/verify", { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+      setAuditVerifyResult(res);
+      if (res.valid) {
+        message.success(t("admin.audit.verifyValid", { checked: res.checkedCount, lastSeq: res.lastSeq }));
+      } else {
+        message.error(t("admin.audit.verifyBroken", { seq: res.brokenAtSeq ?? 0, reason: res.brokenReason ?? "" }));
+      }
+      await queryClient.invalidateQueries({ queryKey: ["audit"] });
+    } catch (cause) {
+      message.error(cause instanceof Error ? cause.message : t("admin.audit.verifyFailed"));
+    } finally {
+      setAuditVerifying(false);
     }
   }
 
@@ -610,11 +620,30 @@ export function AdminPage() {
           <Button
             size="small"
             shape="round"
+            icon={<SafetyOutlined />}
+            loading={auditVerifying}
+            onClick={() => void verifyAuditChain()}
+          >
+            {t("admin.audit.verifyChain")}
+          </Button>
+          <Button
+            size="small"
+            shape="round"
+            icon={<DownloadOutlined />}
+            disabled={auditTotal === 0}
+            loading={auditExporting}
+            onClick={() => void exportAudit("jsonl")}
+          >
+            {t("admin.audit.exportJsonl")}
+          </Button>
+          <Button
+            size="small"
+            shape="round"
             type="primary"
             icon={<DownloadOutlined />}
             disabled={auditTotal === 0}
             loading={auditExporting}
-            onClick={() => void exportAudit()}
+            onClick={() => void exportAudit("csv")}
           >
             {t("admin.audit.export")}
           </Button>
@@ -669,6 +698,19 @@ export function AdminPage() {
           <Button onClick={resetAuditFilters}>{t("admin.audit.reset")}</Button>
         </Space>
       </div>
+      {auditVerifyResult && (
+        <Alert
+          className="settings-alert"
+          type={auditVerifyResult.valid ? "success" : "error"}
+          showIcon
+          title={
+            auditVerifyResult.valid
+              ? t("admin.audit.verifyValid", { checked: auditVerifyResult.checkedCount, lastSeq: auditVerifyResult.lastSeq })
+              : t("admin.audit.verifyBroken", { seq: auditVerifyResult.brokenAtSeq ?? 0, reason: auditVerifyResult.brokenReason ?? "" })
+          }
+          description={`alg=${auditVerifyResult.algorithm} · head=${auditVerifyResult.headHash.slice(0, 16)}… · legacy=${auditVerifyResult.legacyCount}`}
+        />
+      )}
       <Alert className="settings-alert admin-audit-hint" type="info" showIcon title={t("admin.audit.exportHint", { count: auditExportLimit })} />
       {audit.isLoading && <LoadingBlock />}
       {audit.error && <QueryFallback error={audit.error} retry={() => void audit.refetch()} />}
@@ -712,6 +754,7 @@ export function AdminPage() {
           { key: "members", label: t("admin.tabs.members"), icon: <TeamOutlined />, children: membersContent },
           { key: "access-reviews", label: t("admin.tabs.accessReviews"), icon: <SafetyCertificateOutlined />, children: <AccessReviewsTab active={canAdmin && tab === "access-reviews"} /> },
           { key: "legal-holds", label: t("admin.tabs.legalHolds"), icon: <LockOutlined />, children: <LegalHoldsTab active={canAdmin && tab === "legal-holds"} /> },
+          { key: "compliance", label: t("admin.tabs.compliance"), icon: <SafetyOutlined />, children: <ComplianceHardeningTab active={canAdmin && tab === "compliance"} /> },
           { key: "audit", label: t("admin.tabs.audit"), icon: <FileSearchOutlined />, children: auditContent },
           { key: "models", label: t("admin.tabs.models"), icon: <CloudServerOutlined />, children: <ModelProvidersTab active={tab === "models"} /> },
           { key: "configuration", label: t("admin.tabs.configuration"), icon: <SettingOutlined />, children: <TenantConfigurationTab /> },

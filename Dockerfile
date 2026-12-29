@@ -2,13 +2,14 @@ FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892
 # The module proxy must be selectable at build time: the default proxy is not
 # reachable from every network, and a failed download otherwise stalls the
 # whole image build.
-ARG GOPROXY=https://goproxy.cn,direct
+ARG GOPROXY=https://goproxy.cn,https://mirrors.aliyun.com/goproxy/,direct
+ARG GOSUMDB=sum.golang.google.cn
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN GOPROXY=${GOPROXY} go mod download
+RUN GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB} go mod download
 COPY . .
 RUN LDFLAGS="-buildid= -X github.com/hzc19970630/rag-platform/internal/buildinfo.Version=${VERSION} -X github.com/hzc19970630/rag-platform/internal/buildinfo.Commit=${COMMIT} -X github.com/hzc19970630/rag-platform/internal/buildinfo.Date=${BUILD_DATE}" && \
     CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /out/api ./cmd/api && \

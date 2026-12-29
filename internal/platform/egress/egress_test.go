@@ -1,0 +1,173 @@
+package egress
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/apperror"
+)
+
+func TestPolicyAllowlistWildcardCIDRAndMetadata(t *testing.T) {
+	policy, err := NewPolicy(Config{
+		Mode:           ModeEnforce,
+		Allowlist:      []string{"api.openai.com:443", "*.aliyuncs.com", "10.20.0.0/16"},
+		DenyPrivateIPs: false,
+		RequireHTTPS:   false,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+
+	cases := []struct {
+		url     string
+		allowed bool
+	}{
+		{"https://api.openai.com/v1/chat/completions", true},
+		{"http://api.openai.com/v1/chat/completions", false}, // port 80 != 443
+		{"https://dashscope.aliyuncs.com/compatible-mode/v1", true},
+		{"https://aliyuncs.com/v1", false}, // wildcard requires subdomain
+		{"https://evil.example.com/v1", false},
+		{"http://10.20.5.10:8000/v1", true},
+		{"http://169.254.169.254/latest/meta-data/", false},
+		{"http://100.100.100.200/latest/meta-data/", false},
+	}
+	for _, tc := range cases {
+		d := policy.ValidateURL(tc.url)
+		if d.Allowed != tc.allowed {
+			t.Errorf("ValidateURL(%q): got allowed=%v (%s), want %v", tc.url, d.Allowed, d.Reason, tc.allowed)
+		}
+	}
+}
+
+func TestPolicyAuditModeAllowsButFlagsAudited(t *testing.T) {
+	policy, err := NewPolicy(Config{
+		Mode:      ModeAudit,
+		Allowlist: []string{"allowed.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	d := policy.ValidateURL("https://blocked.example.com/v1")
+	if !d.Allowed || !d.Audited {
+		t.Fatalf("expected audit mode to allow with Audited=true, got %+v", d)
+	}
+}
+
+func TestTenantIntersectOnlyNarrowsNeverWidens(t *testing.T) {
+	deploy, err := NewPolicy(Config{
+		Mode:         ModeEnforce,
+		Allowlist:    []string{"*.aliyuncs.com", "api.openai.com"},
+		RequireHTTPS: true,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	narrowed, err := deploy.Intersect(TenantOverride{
+		Enabled:      true,
+		AllowedHosts: []string{"dashscope.aliyuncs.com", "evil.attacker.com"},
+		RequireHTTPS: false, // cannot relax deployment RequireHTTPS
+	})
+	if err != nil {
+		t.Fatalf("Intersect: %v", err)
+	}
+	if !narrowed.ValidateURL("https://dashscope.aliyuncs.com/v1").Allowed {
+		t.Fatalf("expected intersection member to be allowed")
+	}
+	if narrowed.ValidateURL("https://api.openai.com/v1").Allowed {
+		t.Fatalf("expected host outside tenant allowlist to be blocked")
+	}
+	if narrowed.ValidateURL("https://evil.attacker.com/v1").Allowed {
+		t.Fatalf("tenant must never widen deployment allowlist")
+	}
+	if narrowed.ValidateURL("http://dashscope.aliyuncs.com/v1").Allowed {
+		t.Fatalf("tenant must never relax deployment RequireHTTPS")
+	}
+}
+
+func TestHTTPClientBlocksRedirectAndPrivateIP(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://blocked.example.com/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	// Allow loopback target explicitly, block external redirect host.
+	policy, err := NewPolicy(Config{
+		Mode:      ModeEnforce,
+		Allowlist: []string{"127.0.0.1"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	guard := NewGuard(policy, nil, nil)
+	client := guard.HTTPClient(2 * time.Second)
+
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("expected allowlisted loopback request to succeed: %v", err)
+	}
+	resp.Body.Close()
+
+	_, err = client.Get(redirector.URL)
+	if !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("expected redirect to non-allowlisted host to fail with ErrEgressDenied, got %v", err)
+	}
+
+	// DenyPrivateIPs blocks 127.0.0.1 even if allowlist is empty.
+	strictPolicy, err := NewPolicy(Config{
+		Mode:           ModeEnforce,
+		DenyPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy strict: %v", err)
+	}
+	strictClient := NewGuard(strictPolicy, nil, nil).HTTPClient(2 * time.Second)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, target.URL, nil)
+	_, err = strictClient.Do(req)
+	if !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("expected DenyPrivateIPs to block loopback, got %v", err)
+	}
+}
+
+func TestValidateEntriesAndDefaultGuard(t *testing.T) {
+	valid, err := ValidateEntries([]string{"api.openai.com", "API.OPENAI.COM", "*.aliyuncs.com:443", "10.0.0.0/8:8080", "[::1]:8443", "2001:db8::1"})
+	if err != nil || len(valid) != 5 {
+		t.Fatalf("ValidateEntries valid: %v %v", valid, err)
+	}
+	for _, bad := range [][]string{
+		{"https://api.openai.com"},
+		{"bad.*.example.com"},
+		{"10.0.0.0/99"},
+		{"api.openai.com:99999"},
+	} {
+		if _, err := ValidateEntries(bad); err == nil {
+			t.Fatalf("expected ValidateEntries(%v) to fail", bad)
+		}
+	}
+
+	policy, err := NewPolicy(Config{Mode: ModeEnforce, Allowlist: []string{"api.openai.com"}, DenyPrivateIPs: true, RequireHTTPS: true})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	if policy.Mode() != ModeEnforce || !policy.DenyPrivateIPs() || !policy.RequireHTTPS() || len(policy.Allowlist()) != 1 {
+		t.Fatalf("unexpected policy getters")
+	}
+	var hooked Decision
+	guard := NewGuard(policy, nil, func(_ context.Context, _ string, d Decision) { hooked = d })
+	SetDefaultGuard(guard)
+	defer SetDefaultGuard(nil)
+	if DefaultGuard() != guard || guard.Base() != policy {
+		t.Fatalf("default guard mismatch")
+	}
+	if _, err := guard.ValidateURL(context.Background(), "http://evil.example.com/v1"); !errors.Is(err, apperror.ErrEgressDenied) || hooked.Allowed {
+		t.Fatalf("expected ValidateURL denial and hook, got err=%v hooked=%+v", err, hooked)
+	}
+}

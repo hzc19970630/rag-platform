@@ -163,6 +163,21 @@ app:
   compliance:
     ediscoveryDownloadTtlSeconds: 300
     ediscoveryExportTtlHours: 24
+    kmsProvider: "local"
+    kmsVaultAddr: ""
+    kmsVaultMount: "transit"
+    kmsVaultKey: ""
+    kmsHttpEndpoint: ""
+    kmsKeyId: ""
+    kmsTimeoutSeconds: 5
+    kmsDekCacheTtlSeconds: 60
+    s3SseMode: "none"
+    s3SseKmsKeyId: ""
+    auditHmacKid: "hmac-v1"
+    modelEgressMode: "off"
+    modelEgressAllowlist: ""
+    modelEgressDenyPrivateIps: false
+    modelEgressRequireHttps: false
 
   otel:
     exporterEndpoint: ""
@@ -224,6 +239,9 @@ secrets:
     chatApiKey: CHAT_API_KEY
     embeddingApiKey: EMBEDDING_API_KEY
     rerankApiKey: RERANK_API_KEY
+    kmsVaultToken: KMS_VAULT_TOKEN
+    kmsHttpToken: KMS_HTTP_TOKEN
+    auditHmacKey: AUDIT_HMAC_KEY
   # Inline secret values used only when secrets.create=true (never commit real secrets).
   values:
     databaseUrl: ""
@@ -241,6 +259,9 @@ secrets:
     chatApiKey: ""
     embeddingApiKey: ""
     rerankApiKey: ""
+    kmsVaultToken: ""
+    kmsHttpToken: ""
+    auditHmacKey: ""
 
 api:
   replicaCount: 2

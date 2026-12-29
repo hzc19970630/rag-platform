@@ -100,7 +100,8 @@ type RemoteEmbedderOptions struct {
 	RetryAfterMax time.Duration
 	// Guard is optional; nil creates a breaker and tenant bulkhead. The batch
 	// retry policy stays inside this adapter, so the guard does not retry again.
-	Guard *resilience.Guard
+	Guard      *resilience.Guard
+	HTTPClient *http.Client
 }
 
 func NewRemoteEmbedder(opts RemoteEmbedderOptions) (*RemoteEmbedder, error) {
@@ -140,10 +141,14 @@ func NewRemoteEmbedder(opts RemoteEmbedderOptions) (*RemoteEmbedder, error) {
 	if opts.TPMBudget > 0 {
 		limiter = rate.NewLimiter(rate.Limit(float64(opts.TPMBudget)/60), int(opts.TPMBudget))
 	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: opts.Timeout}
+	}
 	return &RemoteEmbedder{
 		baseURL: baseURL, apiKey: opts.APIKey, model: opts.Model,
 		dimension: opts.Dimension, batchSize: opts.BatchSize,
-		healthURL: healthURL, client: &http.Client{Timeout: opts.Timeout}, guard: guard,
+		healthURL: healthURL, client: httpClient, guard: guard,
 		maxBatchTokens: opts.BatchMaxTokens, charsPerToken: opts.CharsPerToken,
 		limiter: limiter, retryAfterMax: opts.RetryAfterMax,
 	}, nil

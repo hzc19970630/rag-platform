@@ -13,6 +13,12 @@ var (
 	// ErrLegalHoldActive reports a deletion or purge blocked by an active
 	// litigation/regulatory hold (B32).
 	ErrLegalHoldActive = errors.New("legal_hold_active")
+	// ErrDLPBlocked reports content blocked by a tenant or knowledge-base DLP
+	// policy (B8).
+	ErrDLPBlocked = errors.New("dlp_policy_blocked")
+	// ErrEgressDenied reports an outbound model request or provider endpoint
+	// rejected by the model egress allowlist (B8).
+	ErrEgressDenied = errors.New("egress_denied")
 	// ErrNotReady means the resource exists and is readable, but its content is
 	// not available yet (still processing, superseded or already consumed). The
 	// caller must show a status rather than partial content.

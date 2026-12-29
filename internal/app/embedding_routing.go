@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 )
 
 // embeddingSpaceResolver is the registry subset the router needs. Keeping it
@@ -111,6 +113,10 @@ func (r *embeddingRouter) adapter(space modelregistry.EmbeddingSpace) (*ingestio
 		return cached, nil
 	}
 	r.mu.Unlock()
+	var httpClient *http.Client
+	if guard := egress.DefaultGuard(); guard != nil {
+		httpClient = guard.HTTPClient(r.timeout)
+	}
 	adapter, err := ingestion.NewRemoteEmbedder(ingestion.RemoteEmbedderOptions{
 		BaseURL:        route.BaseURL,
 		APIKey:         route.APIKey,
@@ -123,6 +129,7 @@ func (r *embeddingRouter) adapter(space modelregistry.EmbeddingSpace) (*ingestio
 		RetryAfterMax:  r.retryAfterMax,
 		Timeout:        r.timeout,
 		HealthURL:      route.HealthURL,
+		HTTPClient:     httpClient,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build embedding adapter for provider %q: %w", route.ProviderID, err)

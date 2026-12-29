@@ -59,12 +59,30 @@ INT_VALUE = re.compile(r"^[+-]?\d+$")
 LEADING_COMMENTS = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.S)
 SELECT_STATEMENT = re.compile(r"^(?i:select|with)\b")
 
-FILESYSTEM = S3FileSystem(
-    access_key=os.getenv("S3_ACCESS_KEY", os.getenv("MINIO_ROOT_USER", "rag-local")),
-    secret_key=os.getenv("S3_SECRET_KEY", os.getenv("MINIO_ROOT_PASSWORD", "change-me-local-only")),
-    endpoint_override=_endpoint_override(),
-    region=os.getenv("S3_REGION", "us-east-1"),
-)
+def _s3_default_metadata():
+    mode = os.getenv("S3_SSE_MODE", "none").strip().lower()
+    if mode == "s3":
+        return {"x-amz-server-side-encryption": "AES256"}
+    if mode == "kms":
+        meta = {"x-amz-server-side-encryption": "aws:kms"}
+        key_id = os.getenv("S3_SSE_KMS_KEY_ID", "").strip()
+        if key_id:
+            meta["x-amz-server-side-encryption-aws-kms-key-id"] = key_id
+        return meta
+    return None
+
+
+_S3_KWARGS = {
+    "access_key": os.getenv("S3_ACCESS_KEY", os.getenv("MINIO_ROOT_USER", "rag-local")),
+    "secret_key": os.getenv("S3_SECRET_KEY", os.getenv("MINIO_ROOT_PASSWORD", "change-me-local-only")),
+    "endpoint_override": _endpoint_override(),
+    "region": os.getenv("S3_REGION", "us-east-1"),
+}
+_SSE_METADATA = _s3_default_metadata()
+if _SSE_METADATA:
+    _S3_KWARGS["default_metadata"] = _SSE_METADATA
+
+FILESYSTEM = S3FileSystem(**_S3_KWARGS)
 
 QUERY_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENCY)
 

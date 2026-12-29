@@ -275,6 +275,29 @@ func (w *PipelineWorker) normalize(ctx context.Context, task Task) error {
 			blocks = append(blocks, block)
 		}
 	}
+	if w.dlp != nil && len(blocks) > 0 {
+		rawTexts := make([]string, len(blocks))
+		for i := range blocks {
+			rawTexts[i] = blocks[i].Text
+		}
+		cleanedTexts, _, dlpErr := w.dlp.ProcessIngestBlocks(ctx, version.TenantID, version.KnowledgeBaseID, "system", version.DocumentID, rawTexts)
+		if dlpErr != nil {
+			if errors.Is(dlpErr, apperror.ErrDLPBlocked) {
+				return apperror.Terminalf(apperror.CodeDLPBlocked, "%s", dlpErr.Error())
+			}
+			return fmt.Errorf("apply dlp on ingest: %w", dlpErr)
+		}
+		filtered := blocks[:0]
+		for i, block := range blocks {
+			if i < len(cleanedTexts) {
+				block.Text = cleanedTexts[i]
+			}
+			if block.Text != "" {
+				filtered = append(filtered, block)
+			}
+		}
+		blocks = filtered
+	}
 	if len(blocks) == 0 {
 		return apperror.Terminalf("empty_document", "normalized document has no text")
 	}

@@ -250,3 +250,40 @@ tests:
             exp_annotations:
               summary: "Chat or OCR model fallback chain was triggered"
               description: "Primary model requests failed over to a backup model due to 429, pre-first-byte 5xx, or pre-flight failure. Inspect provider health and audit logs."
+
+  - interval: 1m
+    input_series:
+      - series: 'audit_chain_verify_failures_total{tenant="tenant-a"}'
+        values: '0+1x5'
+      - series: 'model_egress_decisions_total{decision="blocked",mode="enforce"}'
+        values: '0+1x5'
+      - series: 'dlp_detections_total{stage="ingest",rule="cn_id_card",action="block"}'
+        values: '0+2x5'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RagAuditChainTampered
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: rag-compliance
+            exp_annotations:
+              summary: "Audit hash chain integrity verification failed"
+              description: "One or more tenant audit_logs hash-chain verifications reported a broken sequence or digest mismatch. Investigate immediate unauthorized DB tampering."
+      - eval_time: 4m
+        alertname: RagModelEgressBlocked
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              service: rag-compliance
+            exp_annotations:
+              summary: "Outbound model egress requests were blocked by allowlist"
+              description: "One or more model provider or inference calls attempted to reach an endpoint outside the effective model egress allowlist."
+      - eval_time: 5m
+        alertname: RagDLPBlockedSpike
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              service: rag-compliance
+            exp_annotations:
+              summary: "Repeated DLP sensitive-data blocks detected"
+              description: "At least 5 ingestion, query, or output operations were blocked by DLP policies over 10 minutes. Inspect audit logs for rule hits."
