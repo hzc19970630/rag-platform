@@ -203,15 +203,16 @@ type ParseResult struct {
 // OCRPage is one rendered page or embedded media image. The worker calls
 // the configured vision model; bytes never enter the block stream.
 type OCRPage struct {
-	PageNumber  int
-	MimeType    string
-	Content     []byte
-	Width       int
-	Height      int
-	Reason      string
-	VisionMode  string
-	SourcePath  string
-	HeadingPath string
+	KnowledgeBaseID string
+	PageNumber      int
+	MimeType        string
+	Content         []byte
+	Width           int
+	Height          int
+	Reason          string
+	VisionMode      string
+	SourcePath      string
+	HeadingPath     string
 }
 
 // OCRPageSkip is one page the reader refused to render for OCR.

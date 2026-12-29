@@ -1,0 +1,1133 @@
+package modelregistry
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+const (
+	AuditActionModelBudgetUpdated = "model_budget_updated"
+	AuditActionModelBudgetDeleted = "model_budget_deleted"
+	AuditActionModelBudgetWarning = "model_budget_warning"
+	AuditActionModelBudgetBlocked = "model_budget_blocked"
+	AuditResourceModelBudget      = "model_budget"
+
+	BudgetStatusOK       = "ok"
+	BudgetStatusWarning  = "warning"
+	BudgetStatusExceeded = "exceeded"
+)
+
+// BudgetPolicy describes one tenant-wide (KnowledgeBaseID=="") or per-KB
+// token and estimated USD cost governance policy. Zero disables a threshold.
+type BudgetPolicy struct {
+	ID                  string    `json:"id"`
+	TenantID            string    `json:"tenantId"`
+	KnowledgeBaseID     string    `json:"knowledgeBaseId"`
+	KnowledgeBaseName   string    `json:"knowledgeBaseName,omitempty"`
+	DailyTokenWarn      int64     `json:"dailyTokenWarn"`
+	DailyTokenLimit     int64     `json:"dailyTokenLimit"`
+	MonthlyTokenWarn    int64     `json:"monthlyTokenWarn"`
+	MonthlyTokenLimit   int64     `json:"monthlyTokenLimit"`
+	DailyCostWarnUSD    float64   `json:"dailyCostWarnUsd"`
+	DailyCostLimitUSD   float64   `json:"dailyCostLimitUsd"`
+	MonthlyCostWarnUSD  float64   `json:"monthlyCostWarnUsd"`
+	MonthlyCostLimitUSD float64   `json:"monthlyCostLimitUsd"`
+	Enabled             bool      `json:"enabled"`
+	CreatedAt           time.Time `json:"createdAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
+}
+
+// BudgetPolicyInput is the upsert payload for a tenant or KB budget policy.
+type BudgetPolicyInput struct {
+	KnowledgeBaseID     string
+	DailyTokenWarn      int64
+	DailyTokenLimit     int64
+	MonthlyTokenWarn    int64
+	MonthlyTokenLimit   int64
+	DailyCostWarnUSD    float64
+	DailyCostLimitUSD   float64
+	MonthlyCostWarnUSD  float64
+	MonthlyCostLimitUSD float64
+	Enabled             *bool
+}
+
+// BudgetAlert identifies one crossed threshold (warning or hard limit).
+type BudgetAlert struct {
+	Scope           string  `json:"scope"`
+	KnowledgeBaseID string  `json:"knowledgeBaseId,omitempty"`
+	Window          string  `json:"window"`
+	Metric          string  `json:"metric"`
+	Level           string  `json:"level"`
+	Current         float64 `json:"current"`
+	Threshold       float64 `json:"threshold"`
+}
+
+// BudgetCheckResult reports the pre-flight evaluation of applicable policies.
+type BudgetCheckResult struct {
+	Status  string
+	Warning bool
+	Alerts  []BudgetAlert
+}
+
+// UsageRecordInput records one executed model call into model_usage_events.
+type UsageRecordInput struct {
+	TenantID         string
+	KnowledgeBaseID  string
+	Operation        string
+	Model            string
+	Provider         string
+	PromptTokens     int
+	CompletionTokens int
+	FallbackUsed     bool
+	PrimaryModel     string
+	RequestID        string
+	ActorID          string
+	CreatedAt        time.Time
+}
+
+// UsageTotals aggregates tokens, estimated USD cost, request counts and fallbacks.
+type UsageTotals struct {
+	PromptTokens     int64   `json:"promptTokens"`
+	CompletionTokens int64   `json:"completionTokens"`
+	TotalTokens      int64   `json:"totalTokens"`
+	EstimatedCostUSD float64 `json:"estimatedCostUsd"`
+	RequestCount     int64   `json:"requestCount"`
+	FallbackCount    int64   `json:"fallbackCount"`
+}
+
+// KnowledgeBaseUsageSummary summarizes daily/monthly/window usage for one KB.
+type KnowledgeBaseUsageSummary struct {
+	KnowledgeBaseID   string  `json:"knowledgeBaseId"`
+	KnowledgeBaseName string  `json:"knowledgeBaseName"`
+	DailyTokens       int64   `json:"dailyTokens"`
+	MonthlyTokens     int64   `json:"monthlyTokens"`
+	WindowTokens      int64   `json:"windowTokens"`
+	DailyCostUSD      float64 `json:"dailyCostUsd"`
+	MonthlyCostUSD    float64 `json:"monthlyCostUsd"`
+	WindowCostUSD     float64 `json:"windowCostUsd"`
+	RequestCount      int64   `json:"requestCount"`
+	FallbackCount     int64   `json:"fallbackCount"`
+}
+
+// ModelUsageSummary summarizes daily/monthly/window usage for one (model, operation).
+type ModelUsageSummary struct {
+	Model          string  `json:"model"`
+	Provider       string  `json:"provider"`
+	Operation      string  `json:"operation"`
+	DailyTokens    int64   `json:"dailyTokens"`
+	MonthlyTokens  int64   `json:"monthlyTokens"`
+	WindowTokens   int64   `json:"windowTokens"`
+	DailyCostUSD   float64 `json:"dailyCostUsd"`
+	MonthlyCostUSD float64 `json:"monthlyCostUsd"`
+	WindowCostUSD  float64 `json:"windowCostUsd"`
+	RequestCount   int64   `json:"requestCount"`
+	FallbackCount  int64   `json:"fallbackCount"`
+}
+
+// BudgetScopeStatus combines a saved policy with its live daily/monthly usage.
+type BudgetScopeStatus struct {
+	Policy         BudgetPolicy  `json:"policy"`
+	DailyTokens    int64         `json:"dailyTokens"`
+	MonthlyTokens  int64         `json:"monthlyTokens"`
+	DailyCostUSD   float64       `json:"dailyCostUsd"`
+	MonthlyCostUSD float64       `json:"monthlyCostUsd"`
+	Status         string        `json:"status"`
+	Alerts         []BudgetAlert `json:"alerts"`
+}
+
+// ModelUsageSummaryReport is returned by GET /api/v1/ops/model-usage.
+type ModelUsageSummaryReport struct {
+	WindowDays      int                         `json:"windowDays"`
+	Today           UsageTotals                 `json:"today"`
+	Month           UsageTotals                 `json:"month"`
+	Window          UsageTotals                 `json:"window"`
+	ByKnowledgeBase []KnowledgeBaseUsageSummary `json:"byKnowledgeBase"`
+	ByModel         []ModelUsageSummary         `json:"byModel"`
+	BudgetStatuses  []BudgetScopeStatus         `json:"budgetStatuses"`
+}
+
+// ListBudgetPolicies returns every tenant and KB budget policy for tenantID.
+func (r *Registry) ListBudgetPolicies(ctx context.Context, tenantID string) ([]BudgetPolicy, error) {
+	if r.db == nil || !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+		return []BudgetPolicy{}, nil
+	}
+	var rows []models.ModelBudgetPolicy
+	var kbNames map[string]string
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Order("knowledge_base_id ASC, created_at ASC").
+			Find(&rows).Error; err != nil {
+			return fmt.Errorf("list model budget policies: %w", err)
+		}
+		var err error
+		kbNames, err = r.loadKnowledgeBaseNames(tx, tenantID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := make([]BudgetPolicy, 0, len(rows))
+	for _, row := range rows {
+		result = append(result, budgetPolicyView(row, kbNames[row.KnowledgeBaseID]))
+	}
+	return result, nil
+}
+
+// UpsertBudgetPolicy creates or updates one tenant-wide or per-KB budget policy.
+func (r *Registry) UpsertBudgetPolicy(ctx context.Context, tenantID string, actor Actor, input BudgetPolicyInput) (BudgetPolicy, error) {
+	if r.db == nil {
+		return BudgetPolicy{}, apperror.Invalidf("model registry database is not configured")
+	}
+	if err := validateBudgetPolicyInput(input); err != nil {
+		return BudgetPolicy{}, err
+	}
+	kbID := strings.TrimSpace(input.KnowledgeBaseID)
+	enabled := true
+	if input.Enabled != nil {
+		enabled = *input.Enabled
+	}
+	now := r.now().UTC()
+	var saved models.ModelBudgetPolicy
+	var kbName string
+
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		if kbID != "" {
+			var kb models.KnowledgeBase
+			if err := tenantdb.MustScoped(tx, tenantID).Select("id", "name").Where("id = ?", kbID).Take(&kb).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return apperror.ErrNotFound
+				}
+				return fmt.Errorf("load knowledge base for budget policy: %w", err)
+			}
+			kbName = kb.Name
+		}
+		var existing models.ModelBudgetPolicy
+		err := tenantdb.MustScoped(tx, tenantID).Where("knowledge_base_id = ?", kbID).Take(&existing).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("load budget policy: %w", err)
+		}
+		id := existing.ID
+		createdAt := existing.CreatedAt
+		if id == "" {
+			generated, genErr := newProviderID("mbp")
+			if genErr != nil {
+				return genErr
+			}
+			id = generated
+			createdAt = now
+		}
+		saved = models.ModelBudgetPolicy{
+			ID:                  id,
+			TenantID:            tenantID,
+			KnowledgeBaseID:     kbID,
+			DailyTokenWarn:      input.DailyTokenWarn,
+			DailyTokenLimit:     input.DailyTokenLimit,
+			MonthlyTokenWarn:    input.MonthlyTokenWarn,
+			MonthlyTokenLimit:   input.MonthlyTokenLimit,
+			DailyCostWarnUSD:    roundUSD(input.DailyCostWarnUSD),
+			DailyCostLimitUSD:   roundUSD(input.DailyCostLimitUSD),
+			MonthlyCostWarnUSD:  roundUSD(input.MonthlyCostWarnUSD),
+			MonthlyCostLimitUSD: roundUSD(input.MonthlyCostLimitUSD),
+			Enabled:             enabled,
+			CreatedAt:           createdAt,
+			UpdatedAt:           now,
+		}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "tenant_id"}, {Name: "knowledge_base_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"daily_token_warn":       saved.DailyTokenWarn,
+				"daily_token_limit":      saved.DailyTokenLimit,
+				"monthly_token_warn":     saved.MonthlyTokenWarn,
+				"monthly_token_limit":    saved.MonthlyTokenLimit,
+				"daily_cost_warn_usd":    saved.DailyCostWarnUSD,
+				"daily_cost_limit_usd":   saved.DailyCostLimitUSD,
+				"monthly_cost_warn_usd":  saved.MonthlyCostWarnUSD,
+				"monthly_cost_limit_usd": saved.MonthlyCostLimitUSD,
+				"enabled":                saved.Enabled,
+				"updated_at":             saved.UpdatedAt,
+			}),
+		}).Create(&saved).Error; err != nil {
+			return fmt.Errorf("save model budget policy: %w", err)
+		}
+		scopeLabel := "tenant"
+		resourceID := tenantID
+		if kbID != "" {
+			scopeLabel = "knowledge_base:" + kbID
+			resourceID = kbID
+		}
+		reason := fmt.Sprintf("scope=%s enabled=%t dailyTokens=%d/%d monthlyTokens=%d/%d dailyCost=%.4f/%.4f monthlyCost=%.4f/%.4f",
+			scopeLabel, saved.Enabled,
+			saved.DailyTokenWarn, saved.DailyTokenLimit,
+			saved.MonthlyTokenWarn, saved.MonthlyTokenLimit,
+			saved.DailyCostWarnUSD, saved.DailyCostLimitUSD,
+			saved.MonthlyCostWarnUSD, saved.MonthlyCostLimitUSD,
+		)
+		return tx.Create(&models.AuditLog{
+			TenantID:     tenantID,
+			ActorID:      actor.ID,
+			Action:       AuditActionModelBudgetUpdated,
+			ResourceType: AuditResourceModelBudget,
+			ResourceID:   resourceID,
+			Allowed:      true,
+			Reason:       reason,
+			RequestID:    actor.RequestID,
+			IPAddress:    actor.IPAddress,
+			UserAgent:    actor.UserAgent,
+		}).Error
+	})
+	if err != nil {
+		return BudgetPolicy{}, err
+	}
+	return budgetPolicyView(saved, kbName), nil
+}
+
+// DeleteBudgetPolicy removes the tenant-wide (knowledgeBaseID=="") or per-KB
+// budget policy. Deleting a non-existent policy returns ErrNotFound.
+func (r *Registry) DeleteBudgetPolicy(ctx context.Context, tenantID string, actor Actor, knowledgeBaseID string) error {
+	if r.db == nil {
+		return apperror.Invalidf("model registry database is not configured")
+	}
+	kbID := strings.TrimSpace(knowledgeBaseID)
+	return tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		result := tenantdb.MustScoped(tx, tenantID).
+			Where("knowledge_base_id = ?", kbID).
+			Delete(&models.ModelBudgetPolicy{})
+		if result.Error != nil {
+			return fmt.Errorf("delete model budget policy: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return apperror.ErrNotFound
+		}
+		resourceID := tenantID
+		scopeLabel := "tenant"
+		if kbID != "" {
+			resourceID = kbID
+			scopeLabel = "knowledge_base:" + kbID
+		}
+		return tx.Create(&models.AuditLog{
+			TenantID:     tenantID,
+			ActorID:      actor.ID,
+			Action:       AuditActionModelBudgetDeleted,
+			ResourceType: AuditResourceModelBudget,
+			ResourceID:   resourceID,
+			Allowed:      true,
+			Reason:       "scope=" + scopeLabel,
+			RequestID:    actor.RequestID,
+			IPAddress:    actor.IPAddress,
+			UserAgent:    actor.UserAgent,
+		}).Error
+	})
+}
+
+// CheckBudget evaluates applicable tenant-wide and knowledge-base budget
+// policies against current UTC daily and monthly usage. Hard caps return
+// ErrQuotaExceeded (HTTP 429) and write a denial audit; warning thresholds
+// increment model_budget_warnings_total and emit a deduplicated audit notice
+// without blocking the call.
+func (r *Registry) CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (BudgetCheckResult, error) {
+	if r.db == nil || strings.TrimSpace(tenantID) == "" {
+		return BudgetCheckResult{Status: BudgetStatusOK}, nil
+	}
+	if !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") ||
+		!r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+		return BudgetCheckResult{Status: BudgetStatusOK}, nil
+	}
+	kbID := strings.TrimSpace(knowledgeBaseID)
+	now := r.now().UTC()
+	alerts, blockedAlert, err := r.evaluateScopedBudgets(ctx, tenantID, kbID, now)
+	if err != nil {
+		return BudgetCheckResult{}, err
+	}
+	if len(alerts) == 0 && blockedAlert == nil {
+		return BudgetCheckResult{Status: BudgetStatusOK}, nil
+	}
+
+	if blockedAlert != nil {
+		if r.metrics != nil {
+			r.metrics.Inc("model_budget_blocked_total", metrics.Labels(
+				"scope", blockedAlert.Scope,
+				"window", blockedAlert.Window,
+				"metric", blockedAlert.Metric,
+			))
+		}
+		r.recordBudgetAudit(ctx, tenantID, actorID, requestID, AuditActionModelBudgetBlocked, false, *blockedAlert, operation)
+		return BudgetCheckResult{Status: BudgetStatusExceeded, Warning: true, Alerts: alerts},
+			fmt.Errorf("%w: %s %s %s budget limit reached (%.4g >= %.4g)",
+				apperror.ErrQuotaExceeded, blockedAlert.Scope, blockedAlert.Window, blockedAlert.Metric,
+				blockedAlert.Current, blockedAlert.Threshold)
+	}
+
+	warning := false
+	for _, alert := range alerts {
+		if alert.Level != BudgetStatusWarning {
+			continue
+		}
+		warning = true
+		if r.metrics != nil {
+			r.metrics.Inc("model_budget_warnings_total", metrics.Labels(
+				"scope", alert.Scope,
+				"window", alert.Window,
+				"metric", alert.Metric,
+			))
+		}
+		if r.markBudgetWarned(tenantID, alert, now) {
+			r.recordBudgetAudit(ctx, tenantID, actorID, requestID, AuditActionModelBudgetWarning, true, alert, operation)
+		}
+	}
+	status := BudgetStatusOK
+	if warning {
+		status = BudgetStatusWarning
+	}
+	return BudgetCheckResult{Status: status, Warning: warning, Alerts: alerts}, nil
+}
+
+// evaluateScopedBudgets loads active tenant/KB budget policies and computes
+// daily + monthly usage for both scopes in ONE transaction and ONE conditional
+// SQL aggregation query (O(1) DB round-trips, zero N+1).
+func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID string, now time.Time) ([]BudgetAlert, *BudgetAlert, error) {
+	scopes := []string{""}
+	if kbID != "" {
+		scopes = append(scopes, kbID)
+	}
+	dayStart, monthStart := utcWindowStarts(now)
+	var alerts []BudgetAlert
+	var blockedAlert *BudgetAlert
+
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		var policies []models.ModelBudgetPolicy
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Where("enabled = ? AND knowledge_base_id IN ?", true, scopes).
+			Find(&policies).Error; err != nil {
+			return fmt.Errorf("load model budget policies: %w", err)
+		}
+		activePolicies := make([]models.ModelBudgetPolicy, 0, len(policies))
+		needTenant, needKB := false, false
+		for _, policy := range policies {
+			if !hasAnyThreshold(policy) {
+				continue
+			}
+			activePolicies = append(activePolicies, policy)
+			if policy.KnowledgeBaseID == "" {
+				needTenant = true
+			} else {
+				needKB = true
+			}
+		}
+		if len(activePolicies) == 0 {
+			return nil
+		}
+		usage, err := sumPolicyUsage(tx, tenantID, kbID, dayStart, monthStart, needTenant, needKB)
+		if err != nil {
+			return err
+		}
+		for _, policy := range activePolicies {
+			var dTokens, mTokens int64
+			var dCost, mCost float64
+			if policy.KnowledgeBaseID == "" {
+				dTokens, mTokens = usage.TenantDailyTokens, usage.TenantMonthlyTokens
+				dCost, mCost = usage.TenantDailyCost, usage.TenantMonthlyCost
+			} else {
+				dTokens, mTokens = usage.KBDailyTokens, usage.KBMonthlyTokens
+				dCost, mCost = usage.KBDailyCost, usage.KBMonthlyCost
+			}
+			status, scopeAlerts := evaluatePolicy(policy, dTokens, mTokens, dCost, mCost)
+			alerts = append(alerts, scopeAlerts...)
+			if status == BudgetStatusExceeded && blockedAlert == nil {
+				for index := range scopeAlerts {
+					if scopeAlerts[index].Level == BudgetStatusExceeded {
+						copyAlert := scopeAlerts[index]
+						blockedAlert = &copyAlert
+						break
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return alerts, blockedAlert, nil
+}
+
+// RecordUsage persists one model invocation's tokens and estimated USD cost,
+// updates Prometheus token counters, and emits immediate budget warnings if a
+// threshold was just crossed.
+func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) error {
+	tenantID := strings.TrimSpace(input.TenantID)
+	modelName := strings.TrimSpace(input.Model)
+	if tenantID == "" || modelName == "" {
+		return nil
+	}
+	promptTokens := input.PromptTokens
+	if promptTokens < 0 {
+		promptTokens = 0
+	}
+	completionTokens := input.CompletionTokens
+	if completionTokens < 0 {
+		completionTokens = 0
+	}
+	totalTokens := promptTokens + completionTokens
+	operation := strings.TrimSpace(input.Operation)
+	if operation == "" {
+		operation = "chat"
+	}
+
+	if r.metrics != nil {
+		r.addCounter("model_tokens_total", int64(promptTokens), metrics.Labels("operation", operation, "direction", "prompt"))
+		r.addCounter("model_tokens_total", int64(completionTokens), metrics.Labels("operation", operation, "direction", "completion"))
+	}
+
+	if r.db == nil || !r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+		return nil
+	}
+	createdAt := input.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = r.now().UTC()
+	}
+
+	providerName := strings.TrimSpace(input.Provider)
+	var inputCost, outputCost float64
+	if entry, ok := r.models[modelName]; ok {
+		if providerName == "" {
+			providerName = entry.Provider
+		}
+	} else if r.hasTable(r.db, &models.ModelCatalogEntry{}, "model_catalog_entries") {
+		var entry models.ModelCatalogEntry
+		if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
+			Select("provider_id", "input_cost_per_million_usd", "output_cost_per_million_usd").
+			Where("model = ?", modelName).
+			Take(&entry).Error; err == nil {
+			inputCost = entry.InputCostPerMillionUSD
+			outputCost = entry.OutputCostPerMillionUSD
+			if providerName == "" && entry.ProviderID != "" {
+				var provider models.ModelProvider
+				if pErr := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
+					Select("name").
+					Where("id = ?", entry.ProviderID).
+					Take(&provider).Error; pErr == nil {
+					providerName = provider.Name
+				}
+			}
+		}
+	}
+	estimatedCost := estimateCostUSD(promptTokens, completionTokens, inputCost, outputCost)
+
+	row := models.ModelUsageEvent{
+		TenantID:         tenantID,
+		KnowledgeBaseID:  strings.TrimSpace(input.KnowledgeBaseID),
+		Operation:        operation,
+		Model:            modelName,
+		Provider:         providerName,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      totalTokens,
+		EstimatedCostUSD: estimatedCost,
+		FallbackUsed:     input.FallbackUsed,
+		PrimaryModel:     strings.TrimSpace(input.PrimaryModel),
+		RequestID:        strings.TrimSpace(input.RequestID),
+		CreatedAt:        createdAt,
+	}
+	if err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Create(&row).Error
+	}); err != nil {
+		return fmt.Errorf("record model usage: %w", err)
+	}
+
+	// Best-effort post-write warning evaluation so the very first request that
+	// crosses a warning threshold immediately emits an alert metric & audit row.
+	r.evaluatePostWriteWarnings(ctx, tenantID, row.KnowledgeBaseID, operation, row.RequestID, input.ActorID)
+	return nil
+}
+
+func (r *Registry) evaluatePostWriteWarnings(ctx context.Context, tenantID, kbID, operation, requestID, actorID string) {
+	if r.db == nil || !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+		return
+	}
+	now := r.now().UTC()
+	alerts, _, err := r.evaluateScopedBudgets(ctx, tenantID, kbID, now)
+	if err != nil || len(alerts) == 0 {
+		return
+	}
+	for _, alert := range alerts {
+		if alert.Level != BudgetStatusWarning {
+			continue
+		}
+		if r.markBudgetWarned(tenantID, alert, now) {
+			if r.metrics != nil {
+				r.metrics.Inc("model_budget_warnings_total", metrics.Labels(
+					"scope", alert.Scope,
+					"window", alert.Window,
+					"metric", alert.Metric,
+				))
+			}
+			r.recordBudgetAudit(ctx, tenantID, actorID, requestID, AuditActionModelBudgetWarning, true, alert, operation)
+		}
+	}
+}
+
+// UsageSummary builds the tenant's daily, monthly and rolling-window token and
+// estimated USD cost breakdown across knowledge bases, models, and budget policies.
+// All aggregations run in SQL via conditional SUMs so memory stays O(#KBs + #models)
+// regardless of how many usage events exist in the window.
+func (r *Registry) UsageSummary(ctx context.Context, tenantID, knowledgeBaseID string, days int) (ModelUsageSummaryReport, error) {
+	if days <= 0 {
+		days = 30
+	}
+	if days > 365 {
+		days = 365
+	}
+	report := ModelUsageSummaryReport{
+		WindowDays:      days,
+		ByKnowledgeBase: []KnowledgeBaseUsageSummary{},
+		ByModel:         []ModelUsageSummary{},
+		BudgetStatuses:  []BudgetScopeStatus{},
+	}
+	if r.db == nil || !r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+		return report, nil
+	}
+
+	now := r.now().UTC()
+	dayStart, monthStart := utcWindowStarts(now)
+	windowStart := now.Add(-time.Duration(days) * 24 * time.Hour)
+	earliest := windowStart
+	if monthStart.Before(earliest) {
+		earliest = monthStart
+	}
+	if dayStart.Before(earliest) {
+		earliest = dayStart
+	}
+	filterKB := strings.TrimSpace(knowledgeBaseID)
+
+	type kbAggRow struct {
+		KnowledgeBaseID        string  `gorm:"column:knowledge_base_id"`
+		DailyPromptTokens      int64   `gorm:"column:daily_prompt_tokens"`
+		DailyCompletionTokens  int64   `gorm:"column:daily_completion_tokens"`
+		DailyTokens            int64   `gorm:"column:daily_tokens"`
+		DailyCostUSD           float64 `gorm:"column:daily_cost_usd"`
+		DailyRequests          int64   `gorm:"column:daily_requests"`
+		DailyFallbacks         int64   `gorm:"column:daily_fallbacks"`
+		MonthlyPromptTokens    int64   `gorm:"column:monthly_prompt_tokens"`
+		MonthlyCompletionToks  int64   `gorm:"column:monthly_completion_tokens"`
+		MonthlyTokens          int64   `gorm:"column:monthly_tokens"`
+		MonthlyCostUSD         float64 `gorm:"column:monthly_cost_usd"`
+		MonthlyRequests        int64   `gorm:"column:monthly_requests"`
+		MonthlyFallbacks       int64   `gorm:"column:monthly_fallbacks"`
+		WindowPromptTokens     int64   `gorm:"column:window_prompt_tokens"`
+		WindowCompletionTokens int64   `gorm:"column:window_completion_tokens"`
+		WindowTokens           int64   `gorm:"column:window_tokens"`
+		WindowCostUSD          float64 `gorm:"column:window_cost_usd"`
+		WindowRequests         int64   `gorm:"column:window_requests"`
+		WindowFallbacks        int64   `gorm:"column:window_fallbacks"`
+	}
+	type modelAggRow struct {
+		Model          string  `gorm:"column:model"`
+		Provider       string  `gorm:"column:provider"`
+		Operation      string  `gorm:"column:operation"`
+		DailyTokens    int64   `gorm:"column:daily_tokens"`
+		MonthlyTokens  int64   `gorm:"column:monthly_tokens"`
+		WindowTokens   int64   `gorm:"column:window_tokens"`
+		DailyCostUSD   float64 `gorm:"column:daily_cost_usd"`
+		MonthlyCostUSD float64 `gorm:"column:monthly_cost_usd"`
+		WindowCostUSD  float64 `gorm:"column:window_cost_usd"`
+		RequestCount   int64   `gorm:"column:request_count"`
+		FallbackCount  int64   `gorm:"column:fallback_count"`
+	}
+
+	var kbRows []kbAggRow
+	var modelRows []modelAggRow
+	var policies []models.ModelBudgetPolicy
+	var kbNames map[string]string
+	var tenantUsage dualScopeUsage
+	var loadedTenantUsage bool
+
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		kbQ := tenantdb.MustScoped(tx, tenantID).
+			Table("model_usage_events").
+			Select(
+				`knowledge_base_id,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN prompt_tokens ELSE 0 END), 0) AS daily_prompt_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN completion_tokens ELSE 0 END), 0) AS daily_completion_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS daily_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS daily_cost_usd,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS daily_requests,
+				 COALESCE(SUM(CASE WHEN created_at >= ? AND fallback_used = ? THEN 1 ELSE 0 END), 0) AS daily_fallbacks,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN prompt_tokens ELSE 0 END), 0) AS monthly_prompt_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN completion_tokens ELSE 0 END), 0) AS monthly_completion_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS monthly_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS monthly_cost_usd,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS monthly_requests,
+				 COALESCE(SUM(CASE WHEN created_at >= ? AND fallback_used = ? THEN 1 ELSE 0 END), 0) AS monthly_fallbacks,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN prompt_tokens ELSE 0 END), 0) AS window_prompt_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN completion_tokens ELSE 0 END), 0) AS window_completion_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS window_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS window_cost_usd,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS window_requests,
+				 COALESCE(SUM(CASE WHEN created_at >= ? AND fallback_used = ? THEN 1 ELSE 0 END), 0) AS window_fallbacks`,
+				dayStart, dayStart, dayStart, dayStart, dayStart, dayStart, true,
+				monthStart, monthStart, monthStart, monthStart, monthStart, monthStart, true,
+				windowStart, windowStart, windowStart, windowStart, windowStart, windowStart, true,
+			).
+			Where("created_at >= ?", earliest)
+		if filterKB != "" {
+			kbQ = kbQ.Where("knowledge_base_id = ?", filterKB)
+		}
+		if err := kbQ.Group("knowledge_base_id").Scan(&kbRows).Error; err != nil {
+			return fmt.Errorf("aggregate model usage by knowledge base: %w", err)
+		}
+
+		modelQ := tenantdb.MustScoped(tx, tenantID).
+			Table("model_usage_events").
+			Select(
+				`model, provider, operation,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS daily_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS monthly_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS window_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS daily_cost_usd,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS monthly_cost_usd,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS window_cost_usd,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS request_count,
+				 COALESCE(SUM(CASE WHEN created_at >= ? AND fallback_used = ? THEN 1 ELSE 0 END), 0) AS fallback_count`,
+				dayStart, monthStart, windowStart,
+				dayStart, monthStart, windowStart,
+				windowStart, windowStart, true,
+			).
+			Where("created_at >= ?", earliest)
+		if filterKB != "" {
+			modelQ = modelQ.Where("knowledge_base_id = ?", filterKB)
+		}
+		if err := modelQ.Group("model, provider, operation").Scan(&modelRows).Error; err != nil {
+			return fmt.Errorf("aggregate model usage by model: %w", err)
+		}
+
+		if r.hasTable(tx, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+			pq := tenantdb.MustScoped(tx, tenantID).Model(&models.ModelBudgetPolicy{})
+			if filterKB != "" {
+				pq = pq.Where("knowledge_base_id IN ?", []string{"", filterKB})
+			}
+			if err := pq.Order("knowledge_base_id ASC, created_at ASC").Find(&policies).Error; err != nil {
+				return fmt.Errorf("load budget policies: %w", err)
+			}
+		}
+		if filterKB != "" {
+			for _, p := range policies {
+				if p.KnowledgeBaseID == "" {
+					usage, err := sumPolicyUsage(tx, tenantID, "", dayStart, monthStart, true, false)
+					if err != nil {
+						return err
+					}
+					tenantUsage = usage
+					loadedTenantUsage = true
+					break
+				}
+			}
+		}
+		var err error
+		kbNames, err = r.loadKnowledgeBaseNames(tx, tenantID)
+		return err
+	})
+	if err != nil {
+		return ModelUsageSummaryReport{}, err
+	}
+
+	kbMap := make(map[string]KnowledgeBaseUsageSummary, len(kbRows))
+	report.ByKnowledgeBase = make([]KnowledgeBaseUsageSummary, 0, len(kbRows))
+	for _, row := range kbRows {
+		report.Today.PromptTokens += row.DailyPromptTokens
+		report.Today.CompletionTokens += row.DailyCompletionTokens
+		report.Today.TotalTokens += row.DailyTokens
+		report.Today.EstimatedCostUSD += row.DailyCostUSD
+		report.Today.RequestCount += row.DailyRequests
+		report.Today.FallbackCount += row.DailyFallbacks
+
+		report.Month.PromptTokens += row.MonthlyPromptTokens
+		report.Month.CompletionTokens += row.MonthlyCompletionToks
+		report.Month.TotalTokens += row.MonthlyTokens
+		report.Month.EstimatedCostUSD += row.MonthlyCostUSD
+		report.Month.RequestCount += row.MonthlyRequests
+		report.Month.FallbackCount += row.MonthlyFallbacks
+
+		report.Window.PromptTokens += row.WindowPromptTokens
+		report.Window.CompletionTokens += row.WindowCompletionTokens
+		report.Window.TotalTokens += row.WindowTokens
+		report.Window.EstimatedCostUSD += row.WindowCostUSD
+		report.Window.RequestCount += row.WindowRequests
+		report.Window.FallbackCount += row.WindowFallbacks
+
+		entry := KnowledgeBaseUsageSummary{
+			KnowledgeBaseID:   row.KnowledgeBaseID,
+			KnowledgeBaseName: kbNames[row.KnowledgeBaseID],
+			DailyTokens:       row.DailyTokens,
+			MonthlyTokens:     row.MonthlyTokens,
+			WindowTokens:      row.WindowTokens,
+			DailyCostUSD:      roundUSD(row.DailyCostUSD),
+			MonthlyCostUSD:    roundUSD(row.MonthlyCostUSD),
+			WindowCostUSD:     roundUSD(row.WindowCostUSD),
+			RequestCount:      row.WindowRequests,
+			FallbackCount:     row.WindowFallbacks,
+		}
+		kbMap[row.KnowledgeBaseID] = entry
+		report.ByKnowledgeBase = append(report.ByKnowledgeBase, entry)
+	}
+	report.Today.EstimatedCostUSD = roundUSD(report.Today.EstimatedCostUSD)
+	report.Month.EstimatedCostUSD = roundUSD(report.Month.EstimatedCostUSD)
+	report.Window.EstimatedCostUSD = roundUSD(report.Window.EstimatedCostUSD)
+
+	sort.Slice(report.ByKnowledgeBase, func(i, j int) bool {
+		if report.ByKnowledgeBase[i].WindowTokens != report.ByKnowledgeBase[j].WindowTokens {
+			return report.ByKnowledgeBase[i].WindowTokens > report.ByKnowledgeBase[j].WindowTokens
+		}
+		return report.ByKnowledgeBase[i].KnowledgeBaseID < report.ByKnowledgeBase[j].KnowledgeBaseID
+	})
+
+	report.ByModel = make([]ModelUsageSummary, 0, len(modelRows))
+	for _, row := range modelRows {
+		report.ByModel = append(report.ByModel, ModelUsageSummary{
+			Model:          row.Model,
+			Provider:       row.Provider,
+			Operation:      row.Operation,
+			DailyTokens:    row.DailyTokens,
+			MonthlyTokens:  row.MonthlyTokens,
+			WindowTokens:   row.WindowTokens,
+			DailyCostUSD:   roundUSD(row.DailyCostUSD),
+			MonthlyCostUSD: roundUSD(row.MonthlyCostUSD),
+			WindowCostUSD:  roundUSD(row.WindowCostUSD),
+			RequestCount:   row.RequestCount,
+			FallbackCount:  row.FallbackCount,
+		})
+	}
+	sort.Slice(report.ByModel, func(i, j int) bool {
+		if report.ByModel[i].WindowTokens != report.ByModel[j].WindowTokens {
+			return report.ByModel[i].WindowTokens > report.ByModel[j].WindowTokens
+		}
+		if report.ByModel[i].Model != report.ByModel[j].Model {
+			return report.ByModel[i].Model < report.ByModel[j].Model
+		}
+		return report.ByModel[i].Operation < report.ByModel[j].Operation
+	})
+
+	tenantDailyTokens, tenantMonthlyTokens := report.Today.TotalTokens, report.Month.TotalTokens
+	tenantDailyCost, tenantMonthlyCost := report.Today.EstimatedCostUSD, report.Month.EstimatedCostUSD
+	if loadedTenantUsage {
+		tenantDailyTokens, tenantMonthlyTokens = tenantUsage.TenantDailyTokens, tenantUsage.TenantMonthlyTokens
+		tenantDailyCost, tenantMonthlyCost = tenantUsage.TenantDailyCost, tenantUsage.TenantMonthlyCost
+	}
+
+	report.BudgetStatuses = make([]BudgetScopeStatus, 0, len(policies))
+	for _, policy := range policies {
+		var dTokens, mTokens int64
+		var dCost, mCost float64
+		if policy.KnowledgeBaseID == "" {
+			dTokens, mTokens = tenantDailyTokens, tenantMonthlyTokens
+			dCost, mCost = tenantDailyCost, tenantMonthlyCost
+		} else if kbEntry, ok := kbMap[policy.KnowledgeBaseID]; ok {
+			dTokens, mTokens = kbEntry.DailyTokens, kbEntry.MonthlyTokens
+			dCost, mCost = kbEntry.DailyCostUSD, kbEntry.MonthlyCostUSD
+		}
+		status := BudgetStatusOK
+		var alerts []BudgetAlert
+		if policy.Enabled {
+			status, alerts = evaluatePolicy(policy, dTokens, mTokens, dCost, mCost)
+		}
+		if alerts == nil {
+			alerts = []BudgetAlert{}
+		}
+		report.BudgetStatuses = append(report.BudgetStatuses, BudgetScopeStatus{
+			Policy:         budgetPolicyView(policy, kbNames[policy.KnowledgeBaseID]),
+			DailyTokens:    dTokens,
+			MonthlyTokens:  mTokens,
+			DailyCostUSD:   roundUSD(dCost),
+			MonthlyCostUSD: roundUSD(mCost),
+			Status:         status,
+			Alerts:         alerts,
+		})
+	}
+	return report, nil
+}
+
+// PurgeUsageEvents deletes at most one bounded batch of expired model usage rows
+// across all tenants during worker retention maintenance.
+func (r *Registry) PurgeUsageEvents(ctx context.Context, before time.Time, limit int) (int64, error) {
+	if r.db == nil || before.IsZero() || !r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	result := tenantdb.Unscoped(r.db.WithContext(ctx), "retention: purge expired model usage events across tenants").Exec(`
+		DELETE FROM model_usage_events
+		WHERE id IN (
+			SELECT id FROM model_usage_events WHERE created_at < ? ORDER BY created_at, id LIMIT ?
+		)`, before, limit)
+	if result.Error != nil {
+		return 0, fmt.Errorf("purge model usage events: %w", result.Error)
+	}
+	return result.RowsAffected, nil
+}
+
+func (r *Registry) addCounter(name string, value int64, labels map[string]string) {
+	if value <= 0 || r.metrics == nil {
+		return
+	}
+	if adder, ok := r.metrics.(metrics.Adder); ok {
+		adder.Add(name, value, labels)
+		return
+	}
+	r.metrics.Inc(name, labels)
+}
+
+func (r *Registry) markBudgetWarned(tenantID string, alert BudgetAlert, now time.Time) bool {
+	period := now.UTC().Format("2006-01-02")
+	if alert.Window == "monthly" {
+		period = now.UTC().Format("2006-01")
+	}
+	key := fmt.Sprintf("%s|%s|%s|%s|%s|%s", tenantID, alert.Scope, alert.KnowledgeBaseID, alert.Window, alert.Metric, period)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.warnedBudgets) > 4096 {
+		r.warnedBudgets = make(map[string]struct{}, 64)
+	}
+	if _, exists := r.warnedBudgets[key]; exists {
+		return false
+	}
+	r.warnedBudgets[key] = struct{}{}
+	return true
+}
+
+func (r *Registry) recordBudgetAudit(ctx context.Context, tenantID, actorID, requestID, action string, allowed bool, alert BudgetAlert, operation string) {
+	if r.db == nil || !r.hasTable(r.db, &models.AuditLog{}, "audit_logs") {
+		return
+	}
+	if strings.TrimSpace(actorID) == "" {
+		actorID = "system"
+	}
+	resourceID := tenantID
+	if alert.KnowledgeBaseID != "" {
+		resourceID = alert.KnowledgeBaseID
+	}
+	reason := fmt.Sprintf("scope=%s window=%s metric=%s operation=%s current=%.6g threshold=%.6g",
+		alert.Scope, alert.Window, alert.Metric, operation, alert.Current, alert.Threshold)
+	_ = tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Create(&models.AuditLog{
+			TenantID:     tenantID,
+			ActorID:      actorID,
+			Action:       action,
+			ResourceType: AuditResourceModelBudget,
+			ResourceID:   resourceID,
+			Allowed:      allowed,
+			Reason:       reason,
+			RequestID:    strings.TrimSpace(requestID),
+		}).Error
+	})
+}
+
+func validateBudgetPolicyInput(input BudgetPolicyInput) error {
+	intFields := []struct {
+		name  string
+		value int64
+	}{
+		{"daily_token_warn", input.DailyTokenWarn},
+		{"daily_token_limit", input.DailyTokenLimit},
+		{"monthly_token_warn", input.MonthlyTokenWarn},
+		{"monthly_token_limit", input.MonthlyTokenLimit},
+	}
+	for _, field := range intFields {
+		if field.value < 0 {
+			return apperror.Invalidf("%s must not be negative", field.name)
+		}
+	}
+	floatFields := []struct {
+		name  string
+		value float64
+	}{
+		{"daily_cost_warn_usd", input.DailyCostWarnUSD},
+		{"daily_cost_limit_usd", input.DailyCostLimitUSD},
+		{"monthly_cost_warn_usd", input.MonthlyCostWarnUSD},
+		{"monthly_cost_limit_usd", input.MonthlyCostLimitUSD},
+	}
+	for _, field := range floatFields {
+		if math.IsNaN(field.value) || math.IsInf(field.value, 0) || field.value < 0 {
+			return apperror.Invalidf("%s must be a non-negative number", field.name)
+		}
+	}
+	if input.DailyTokenWarn > 0 && input.DailyTokenLimit > 0 && input.DailyTokenWarn > input.DailyTokenLimit {
+		return apperror.Invalidf("daily_token_warn cannot exceed daily_token_limit")
+	}
+	if input.MonthlyTokenWarn > 0 && input.MonthlyTokenLimit > 0 && input.MonthlyTokenWarn > input.MonthlyTokenLimit {
+		return apperror.Invalidf("monthly_token_warn cannot exceed monthly_token_limit")
+	}
+	if input.DailyCostWarnUSD > 0 && input.DailyCostLimitUSD > 0 && input.DailyCostWarnUSD > input.DailyCostLimitUSD {
+		return apperror.Invalidf("daily_cost_warn_usd cannot exceed daily_cost_limit_usd")
+	}
+	if input.MonthlyCostWarnUSD > 0 && input.MonthlyCostLimitUSD > 0 && input.MonthlyCostWarnUSD > input.MonthlyCostLimitUSD {
+		return apperror.Invalidf("monthly_cost_warn_usd cannot exceed monthly_cost_limit_usd")
+	}
+	return nil
+}
+
+func hasAnyThreshold(policy models.ModelBudgetPolicy) bool {
+	return policy.DailyTokenWarn > 0 || policy.DailyTokenLimit > 0 ||
+		policy.MonthlyTokenWarn > 0 || policy.MonthlyTokenLimit > 0 ||
+		policy.DailyCostWarnUSD > 0 || policy.DailyCostLimitUSD > 0 ||
+		policy.MonthlyCostWarnUSD > 0 || policy.MonthlyCostLimitUSD > 0
+}
+
+func evaluatePolicy(policy models.ModelBudgetPolicy, dailyTokens, monthlyTokens int64, dailyCost, monthlyCost float64) (string, []BudgetAlert) {
+	scope := "tenant"
+	if policy.KnowledgeBaseID != "" {
+		scope = "knowledge_base"
+	}
+	var alerts []BudgetAlert
+	status := BudgetStatusOK
+
+	check := func(window, metric string, current, warn, limit float64) {
+		if limit > 0 && current >= limit {
+			status = BudgetStatusExceeded
+			alerts = append(alerts, BudgetAlert{
+				Scope: scope, KnowledgeBaseID: policy.KnowledgeBaseID,
+				Window: window, Metric: metric, Level: BudgetStatusExceeded,
+				Current: current, Threshold: limit,
+			})
+			return
+		}
+		if warn > 0 && current >= warn {
+			if status == BudgetStatusOK {
+				status = BudgetStatusWarning
+			}
+			alerts = append(alerts, BudgetAlert{
+				Scope: scope, KnowledgeBaseID: policy.KnowledgeBaseID,
+				Window: window, Metric: metric, Level: BudgetStatusWarning,
+				Current: current, Threshold: warn,
+			})
+		}
+	}
+
+	check("daily", "tokens", float64(dailyTokens), float64(policy.DailyTokenWarn), float64(policy.DailyTokenLimit))
+	check("monthly", "tokens", float64(monthlyTokens), float64(policy.MonthlyTokenWarn), float64(policy.MonthlyTokenLimit))
+	check("daily", "cost", roundUSD(dailyCost), policy.DailyCostWarnUSD, policy.DailyCostLimitUSD)
+	check("monthly", "cost", roundUSD(monthlyCost), policy.MonthlyCostWarnUSD, policy.MonthlyCostLimitUSD)
+	return status, alerts
+}
+
+type dualScopeUsage struct {
+	TenantDailyTokens   int64   `gorm:"column:tenant_daily_tokens"`
+	TenantDailyCost     float64 `gorm:"column:tenant_daily_cost"`
+	TenantMonthlyTokens int64   `gorm:"column:tenant_monthly_tokens"`
+	TenantMonthlyCost   float64 `gorm:"column:tenant_monthly_cost"`
+	KBDailyTokens       int64   `gorm:"column:kb_daily_tokens"`
+	KBDailyCost         float64 `gorm:"column:kb_daily_cost"`
+	KBMonthlyTokens     int64   `gorm:"column:kb_monthly_tokens"`
+	KBMonthlyCost       float64 `gorm:"column:kb_monthly_cost"`
+}
+
+// sumPolicyUsage aggregates daily and monthly tokens + cost for the requested
+// tenant and/or knowledge-base scope in a single SQL pass (dayStart >= monthStart).
+func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart time.Time, needTenant, needKB bool) (dualScopeUsage, error) {
+	var row dualScopeUsage
+	base := tenantdb.MustScoped(tx, tenantID).Table("model_usage_events")
+	var q *gorm.DB
+	switch {
+	case !needTenant && needKB:
+		q = base.Select(
+			`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
+			 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
+			 COALESCE(SUM(total_tokens), 0) AS kb_monthly_tokens,
+			 COALESCE(SUM(estimated_cost_usd), 0) AS kb_monthly_cost`,
+			dayStart, dayStart,
+		).Where("knowledge_base_id = ? AND created_at >= ?", kbID, monthStart)
+	case needTenant && !needKB:
+		q = base.Select(
+			`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS tenant_daily_tokens,
+			 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS tenant_daily_cost,
+			 COALESCE(SUM(total_tokens), 0) AS tenant_monthly_tokens,
+			 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost`,
+			dayStart, dayStart,
+		).Where("created_at >= ?", monthStart)
+	default:
+		q = base.Select(
+			`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS tenant_daily_tokens,
+			 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS tenant_daily_cost,
+			 COALESCE(SUM(total_tokens), 0) AS tenant_monthly_tokens,
+			 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost,
+			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
+			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
+			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN total_tokens ELSE 0 END), 0) AS kb_monthly_tokens,
+			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_monthly_cost`,
+			dayStart, dayStart, kbID, dayStart, kbID, dayStart, kbID, kbID,
+		).Where("created_at >= ?", monthStart)
+	}
+	if err := q.Scan(&row).Error; err != nil {
+		return dualScopeUsage{}, fmt.Errorf("aggregate model usage window: %w", err)
+	}
+	row.TenantDailyCost = roundUSD(row.TenantDailyCost)
+	row.TenantMonthlyCost = roundUSD(row.TenantMonthlyCost)
+	row.KBDailyCost = roundUSD(row.KBDailyCost)
+	row.KBMonthlyCost = roundUSD(row.KBMonthlyCost)
+	return row, nil
+}
+
+func (r *Registry) loadKnowledgeBaseNames(tx *gorm.DB, tenantID string) (map[string]string, error) {
+	names := map[string]string{}
+	if !r.hasTable(tx, &models.KnowledgeBase{}, "knowledge_bases") {
+		return names, nil
+	}
+	var rows []models.KnowledgeBase
+	if err := tenantdb.MustScoped(tx, tenantID).Select("id", "name").Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("load knowledge base names: %w", err)
+	}
+	for _, row := range rows {
+		names[row.ID] = row.Name
+	}
+	return names, nil
+}
+
+func budgetPolicyView(row models.ModelBudgetPolicy, kbName string) BudgetPolicy {
+	return BudgetPolicy{
+		ID:                  row.ID,
+		TenantID:            row.TenantID,
+		KnowledgeBaseID:     row.KnowledgeBaseID,
+		KnowledgeBaseName:   kbName,
+		DailyTokenWarn:      row.DailyTokenWarn,
+		DailyTokenLimit:     row.DailyTokenLimit,
+		MonthlyTokenWarn:    row.MonthlyTokenWarn,
+		MonthlyTokenLimit:   row.MonthlyTokenLimit,
+		DailyCostWarnUSD:    roundUSD(row.DailyCostWarnUSD),
+		DailyCostLimitUSD:   roundUSD(row.DailyCostLimitUSD),
+		MonthlyCostWarnUSD:  roundUSD(row.MonthlyCostWarnUSD),
+		MonthlyCostLimitUSD: roundUSD(row.MonthlyCostLimitUSD),
+		Enabled:             row.Enabled,
+		CreatedAt:           row.CreatedAt,
+		UpdatedAt:           row.UpdatedAt,
+	}
+}
+
+func utcWindowStarts(now time.Time) (dayStart, monthStart time.Time) {
+	u := now.UTC()
+	dayStart = time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+	monthStart = time.Date(u.Year(), u.Month(), 1, 0, 0, 0, 0, time.UTC)
+	return dayStart, monthStart
+}
+
+func estimateCostUSD(promptTokens, completionTokens int, inputPerMillion, outputPerMillion float64) float64 {
+	if (inputPerMillion <= 0 && outputPerMillion <= 0) || (promptTokens <= 0 && completionTokens <= 0) {
+		return 0
+	}
+	cost := (float64(promptTokens)*inputPerMillion + float64(completionTokens)*outputPerMillion) / 1_000_000.0
+	return roundUSD(cost)
+}
+
+func roundUSD(value float64) float64 {
+	return math.Round(value*1_000_000) / 1_000_000
+}

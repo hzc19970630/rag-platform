@@ -1621,6 +1621,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ops/model-budgets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/ops/model-budgets */
+        get: operations["get_ops_model_budgets"];
+        /** PUT /api/v1/ops/model-budgets */
+        put: operations["put_ops_model_budgets"];
+        post?: never;
+        /** DELETE /api/v1/ops/model-budgets */
+        delete: operations["delete_ops_model_budgets"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ops/model-usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/ops/model-usage */
+        get: operations["get_ops_model_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ops/pipelines/{id}/cancel": {
         parameters: {
             query?: never;
@@ -3121,13 +3157,32 @@ export interface components {
         KnowledgeBaseMemberList: {
             items?: components["schemas"]["KnowledgeBaseMember"][];
         };
+        KnowledgeBaseModelUsage: {
+            dailyCostUsd?: number;
+            /** Format: int64 */
+            dailyTokens?: number;
+            /** Format: int64 */
+            fallbackCount?: number;
+            knowledgeBaseId?: string;
+            knowledgeBaseName?: string;
+            monthlyCostUsd?: number;
+            /** Format: int64 */
+            monthlyTokens?: number;
+            /** Format: int64 */
+            requestCount?: number;
+            windowCostUsd?: number;
+            /** Format: int64 */
+            windowTokens?: number;
+        };
         KnowledgeBaseUpdateRequest: {
+            chat_fallback_models?: string[];
             chat_model?: string;
             description?: string;
             embedding_dimension?: number;
             embedding_model?: string;
             indexing_strategy?: components["schemas"]["IndexingStrategy"];
             name?: string;
+            ocr_fallback_models?: string[];
             rerank_model?: string;
             retrieval_config?: components["schemas"]["RetrievalConfigOverride"];
             table_qa_enabled?: string;
@@ -3303,16 +3358,80 @@ export interface components {
         };
         ModelBinding: {
             chat?: components["schemas"]["ModelBindingEntry"];
+            chatFallbacks?: string[];
             embedding?: components["schemas"]["ModelBindingEntry"];
             embeddingDimension?: number;
             embeddingLockReason?: string;
             embeddingLocked?: boolean;
+            ocrFallbacks?: string[];
             rerank?: components["schemas"]["ModelBindingEntry"];
         };
         ModelBindingEntry: {
             model?: string;
             source?: string;
             version?: string;
+        };
+        ModelBudgetAlert: {
+            current?: number;
+            knowledgeBaseId?: string;
+            level?: string;
+            metric?: string;
+            scope?: string;
+            threshold?: number;
+            window?: string;
+        };
+        ModelBudgetPolicy: {
+            /** Format: date-time */
+            createdAt?: string;
+            dailyCostLimitUsd?: number;
+            dailyCostWarnUsd?: number;
+            /** Format: int64 */
+            dailyTokenLimit?: number;
+            /** Format: int64 */
+            dailyTokenWarn?: number;
+            enabled?: boolean;
+            id?: string;
+            knowledgeBaseId?: string;
+            knowledgeBaseName?: string;
+            monthlyCostLimitUsd?: number;
+            monthlyCostWarnUsd?: number;
+            /** Format: int64 */
+            monthlyTokenLimit?: number;
+            /** Format: int64 */
+            monthlyTokenWarn?: number;
+            tenantId?: string;
+            /** Format: date-time */
+            updatedAt?: string;
+        };
+        ModelBudgetPolicyList: {
+            items: components["schemas"]["ModelBudgetPolicy"][];
+        };
+        ModelBudgetPolicyUpsertRequest: {
+            daily_cost_limit_usd?: number;
+            daily_cost_warn_usd?: number;
+            /** Format: int64 */
+            daily_token_limit?: number;
+            /** Format: int64 */
+            daily_token_warn?: number;
+            enabled?: boolean;
+            knowledge_base_id?: string;
+            monthly_cost_limit_usd?: number;
+            monthly_cost_warn_usd?: number;
+            /** Format: int64 */
+            monthly_token_limit?: number;
+            /** Format: int64 */
+            monthly_token_warn?: number;
+        };
+        ModelBudgetStatus: {
+            alerts: components["schemas"]["ModelBudgetAlert"][];
+            dailyCostUsd?: number;
+            /** Format: int64 */
+            dailyTokens?: number;
+            monthlyCostUsd?: number;
+            /** Format: int64 */
+            monthlyTokens?: number;
+            policy: components["schemas"]["ModelBudgetPolicy"];
+            status?: string;
         };
         ModelCatalog: {
             items?: components["schemas"]["ModelCatalogEntry"][];
@@ -3323,7 +3442,9 @@ export interface components {
             displayName?: string;
             enabled?: boolean;
             id?: string;
+            inputCostPerMillionUsd?: number;
             model?: string;
+            outputCostPerMillionUsd?: number;
             provider?: string;
             providerId?: string;
             source?: string;
@@ -3336,7 +3457,9 @@ export interface components {
             dimension?: number;
             display_name?: string;
             enabled?: boolean;
+            input_cost_per_million_usd?: number;
             model: string;
+            output_cost_per_million_usd?: number;
             supports_tools?: boolean;
             supports_vision?: boolean;
             version?: string;
@@ -3372,6 +3495,46 @@ export interface components {
             kind: string;
             models?: components["schemas"]["ModelCatalogEntryRequest"][];
             name: string;
+        };
+        ModelUsageByModel: {
+            dailyCostUsd?: number;
+            /** Format: int64 */
+            dailyTokens?: number;
+            /** Format: int64 */
+            fallbackCount?: number;
+            model?: string;
+            monthlyCostUsd?: number;
+            /** Format: int64 */
+            monthlyTokens?: number;
+            operation?: string;
+            provider?: string;
+            /** Format: int64 */
+            requestCount?: number;
+            windowCostUsd?: number;
+            /** Format: int64 */
+            windowTokens?: number;
+        };
+        ModelUsageSummaryResponse: {
+            budgetStatuses: components["schemas"]["ModelBudgetStatus"][];
+            byKnowledgeBase: components["schemas"]["KnowledgeBaseModelUsage"][];
+            byModel: components["schemas"]["ModelUsageByModel"][];
+            month: components["schemas"]["ModelUsageTotals"];
+            today: components["schemas"]["ModelUsageTotals"];
+            window: components["schemas"]["ModelUsageTotals"];
+            windowDays?: number;
+        };
+        ModelUsageTotals: {
+            /** Format: int64 */
+            completionTokens?: number;
+            estimatedCostUsd?: number;
+            /** Format: int64 */
+            fallbackCount?: number;
+            /** Format: int64 */
+            promptTokens?: number;
+            /** Format: int64 */
+            requestCount?: number;
+            /** Format: int64 */
+            totalTokens?: number;
         };
         OCRPageRetryResult: {
             documentId?: string;
@@ -7272,6 +7435,102 @@ export interface operations {
                 };
                 content: {
                     "text/plain": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_ops_model_budgets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelBudgetPolicyList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    put_ops_model_budgets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ModelBudgetPolicyUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelBudgetPolicy"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_ops_model_budgets: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    get_ops_model_usage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ModelUsageSummaryResponse"];
                 };
             };
             400: components["responses"]["BadRequest"];

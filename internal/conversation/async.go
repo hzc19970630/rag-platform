@@ -151,13 +151,19 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if !containsString(scope.KnowledgeBaseIDs, conversation.KnowledgeBaseID) {
 		return s.failAnswerJob(ctx, &job, CodeForbidden, apperror.ErrForbidden)
 	}
-	chatModel := ""
-	if s.models != nil {
-		resolved, err := s.models.ChatModel(ctx, principal.TenantID, conversation.KnowledgeBaseID)
-		if err != nil {
-			return s.releaseAnswerJob(ctx, &job, err)
+	if err := s.checkModelBudget(ctx, principal, conversation.KnowledgeBaseID, task.RequestID); err != nil {
+		if errors.Is(err, apperror.ErrQuotaExceeded) {
+			return s.failAnswerJob(ctx, &job, apperror.CodeQuotaExceeded, err)
 		}
-		chatModel = resolved
+		return s.releaseAnswerJob(ctx, &job, err)
+	}
+	plan, err := s.resolveChatRoute(ctx, principal.TenantID, conversation.KnowledgeBaseID)
+	if err != nil {
+		return s.releaseAnswerJob(ctx, &job, err)
+	}
+	chatModel := ""
+	if len(plan.Candidates) > 0 {
+		chatModel = plan.Candidates[0]
 	}
 	answerModel := chatModel
 	if strings.TrimSpace(answerModel) == "" {
@@ -174,7 +180,9 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	prepared := preparedAnswer{
 		conversation: conversation, principal: principal, scope: scope,
 		requestID: task.RequestID, query: query, sessionOverride: task.SessionOverride,
-		history: history, chatModel: chatModel, answerModel: answerModel, started: time.Now(),
+		history: history, chatModel: chatModel, chatCandidates: plan.Candidates,
+		primaryChatModel: plan.Primary, preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
+		answerModel: answerModel, started: time.Now(),
 	}
 	result, execErr := s.execute(ctx, prepared, s.jobEvents(ctx, &job, nil))
 	if execErr != nil {

@@ -109,7 +109,7 @@ func newProjectionHTTPRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 		&models.KnowledgeIndexRecord{}, &models.ProjectionRun{}, &models.ProjectionStageRun{},
 		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
 		&models.WikiGeneration{}, &models.WikiGenerationPage{}, &models.EvidencePackage{}, &models.TaskInbox{}, &models.TaskDeadLetter{},
-		&models.PipelineRun{}, &models.StageRun{}, &models.EmbeddingMigration{}, &models.OutboxEvent{}, &models.SyncRun{}, &models.AnswerJob{}, &models.Message{}, &models.Tenant{}, &models.Connector{}, &models.ConnectorItem{}, &models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.TenantPreset{},
+		&models.PipelineRun{}, &models.StageRun{}, &models.EmbeddingMigration{}, &models.OutboxEvent{}, &models.SyncRun{}, &models.AnswerJob{}, &models.Message{}, &models.Tenant{}, &models.Connector{}, &models.ConnectorItem{}, &models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.ModelBudgetPolicy{}, &models.ModelUsageEvent{}, &models.TenantPreset{},
 	); err != nil {
 		t.Fatalf("migrate http projection tables: %v", err)
 	}
@@ -251,6 +251,7 @@ func newProjectionHTTPRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	if err != nil {
 		t.Fatalf("model registry: %v", err)
 	}
+	knowledgeBases.SetModelCatalog(modelRegistry)
 	builtinPresets, err := presets.LoadBuiltin()
 	if err != nil {
 		t.Fatalf("load builtin presets: %v", err)

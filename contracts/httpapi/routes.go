@@ -392,6 +392,14 @@ var Routes = []Route{
 		Success: ok((*MCPConnectionsResponse)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/ops/mcp/invocations", OperationID: "get_ops_mcp_invocations", Tag: "operations",
 		Success: ok((*MCPInvocationPage)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/ops/model-usage", OperationID: "get_ops_model_usage", Tag: "operations",
+		Success: ok((*ModelUsageSummaryResponse)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/ops/model-budgets", OperationID: "get_ops_model_budgets", Tag: "operations",
+		Success: ok((*ModelBudgetPolicyList)(nil)), Errors: commonErrors},
+	{Method: http.MethodPut, Path: "/api/v1/ops/model-budgets", OperationID: "put_ops_model_budgets", Tag: "operations",
+		Request: jsonBody((*ModelBudgetPolicyUpsertRequest)(nil)), Success: ok((*ModelBudgetPolicy)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/ops/model-budgets", OperationID: "delete_ops_model_budgets", Tag: "operations",
+		Success: noContent(), Errors: deleteErrors},
 
 	// model providers
 	{Method: http.MethodGet, Path: "/api/v1/models/catalog", OperationID: "get_models_catalog", Tag: "models",

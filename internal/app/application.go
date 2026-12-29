@@ -244,7 +244,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	if err != nil {
 		return nil, err
 	}
-	infra, err := openInfraDeps(cfg, role, database, maintenance, stack)
+	infra, err := openInfraDeps(cfg, recorder, role, database, maintenance, stack)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +300,7 @@ func openDatabases(cfg config.Config, role Role, stack *closerStack) (*gorm.DB, 
 	return database, maintenance, nil
 }
 
-func openInfraDeps(cfg config.Config, role Role, database, maintenance *gorm.DB, stack *closerStack) (*infraDeps, error) {
+func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, database, maintenance *gorm.DB, stack *closerStack) (*infraDeps, error) {
 	authorization, err := authz.NewService(authz.NewPostgresStores(database))
 	if err != nil {
 		return nil, fmt.Errorf("initialize authorization: %w", err)
@@ -367,7 +367,7 @@ func openInfraDeps(cfg config.Config, role Role, database, maintenance *gorm.DB,
 	if err != nil {
 		return nil, err
 	}
-	modelCatalog, err := newModelRegistry(database, cfg, chatter.Name(), reranker.Name(), embedder.Name(), probeOf(chatter), probeOf(reranker), probeOf(embedder), credentialCipher)
+	modelCatalog, err := newModelRegistry(database, cfg, chatter.Name(), reranker.Name(), embedder.Name(), probeOf(chatter), probeOf(reranker), probeOf(embedder), credentialCipher, recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -426,8 +426,10 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	})
 
 	var visionResolver func(context.Context, string) (string, error)
+	var visionChainResolver func(context.Context, string, string) (modelregistry.VisionRoutePlan, error)
 	if infra.modelCatalog != nil {
 		visionResolver = infra.modelCatalog.ResolveVisionModel
+		visionChainResolver = infra.modelCatalog.ResolveVisionChain
 	}
 	uploadSupport := ingestion.UploadSupport{
 		Multipart:          infra.objects,
@@ -439,7 +441,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		MaxActivePerKB:     cfg.UploadMaxActivePerKB,
 	}
 	tableAskSQL := ingestion.TableAskSQLOptions{
-		Chat: infra.routedChatter, Models: infra.modelCatalog,
+		Chat: infra.routedChatter, Models: infra.modelCatalog, Governance: infra.modelCatalog,
 		RenderPrompt: func(schema, question string) (string, error) {
 			return infra.prompts.Render(prompts.TableQueryPlan, map[string]string{"schema": schema, "question": question})
 		},
@@ -468,6 +470,8 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 			Chatter:       infra.routedChatter,
 			Model:         strings.TrimSpace(cfg.Chat.OCRVisionModel),
 			ModelResolver: visionResolver,
+			ChainResolver: visionChainResolver,
+			Governance:    infra.modelCatalog,
 			PageTimeout:   time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
 		}),
 		Uploads: &uploadSupport,

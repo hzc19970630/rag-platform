@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **B41 模型成本预算告警与 Chat/OCR 模型 Fallback 链**:
+  - 新增迁移 `0053_b41_model_budgets_and_fallbacks`：为 `model_catalog_entries` 增加内部估算单价提示（`input_cost_per_million_usd` / `output_cost_per_million_usd`，仅用于成本治理与预警，非商业计费），为 `knowledge_bases` 增加有序备用链（`chat_fallback_models` / `ocr_fallback_models`），并新增全 RLS 强制隔离表 `model_budget_policies` 与 `model_usage_events`（注册进 [tables.go](internal/platform/tenantdb/tables.go)，`worker` 保留清理 ≥90 天）。
+  - 在 [modelregistry](internal/modelregistry/budgets.go)、[fallbacks.go](internal/modelregistry/fallbacks.go)、[resilience](internal/platform/resilience/resilience.go)、[conversation](internal/conversation/fallback.go) 与 [ingestion](internal/ingestion/ocr.go) 实现组织/知识库日/月 Token 与估算费用统计、预警阈值与可选硬上限（HTTP `429 quota_exceeded`），以及 Chat / OCR / Table QA 在预检失败、429 或首包前 5xx/熔断时的有序透明降级与 `model_fallback` 审计；落地 `turnOutputGuard` 硬护栏确保一旦输出正文字节或 `tool_call` 事件后绝不跨模型重放。
+  - 新增 `/api/v1/ops/model-usage` 与 `/api/v1/ops/model-budgets`（GET/PUT/DELETE）端点、Prometheus 告警规则（`RagModelBudgetWarning`、`RagModelBudgetExceeded`、`RagModelFallbackActive`），更新 OpenAPI/TS SDK 与 Web 工作台（[ModelProvidersTab](web/src/features/models/ModelProvidersTab.tsx)、[ModelSettings](web/src/features/settings/ModelSettings.tsx)、[OpsBudgetsTab](web/src/features/ops/OpsBudgetsTab.tsx)）并新增 [b41_acceptance.sh](scripts/b41_acceptance.sh)（`make b41-acceptance`）。
 - **B43 MCP 细粒度工具白名单 (`allowedMcpTools`)**:
   - 新增迁移 `0052_b43_api_key_allowed_mcp_tools`（`api_keys.allowed_mcp_tools` 默认 `'[]'`，向后兼容旧 Key）与共享闭合工具集包 [mcptools](internal/contracts/mcptools)，并在 [identity](internal/identity/service.go) 与 [contracts/httpapi](contracts/httpapi/types.go) 校验、存储和暴露该白名单。
   - 在 [httpapi](internal/httpapi/middleware.go) 与 [authz](internal/authz/audit.go) 为非空允许列表执行路由级 + 请求头双向拦截，拒绝未授权或伪造工具调用（403）、写入 `audit_logs`（`action=mcp_tool`）并透出至 `/ops/mcp/connections`；[cmd/mcp](cmd/mcp) 经 `/api/v1/me` 动态按白名单裁剪 `tools/list` 露出并在 `tools/call` 确定性拒绝越权调用（单库 Key 免 `list_knowledge_bases` 权限自动从 `/me` 解析 KB）。

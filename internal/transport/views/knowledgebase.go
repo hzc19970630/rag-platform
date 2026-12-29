@@ -65,6 +65,8 @@ func UpdateKnowledgeBaseInput(input httpapi.KnowledgeBaseUpdateRequest) knowledg
 		EmbeddingDimension: input.EmbeddingDimension,
 		ChatModel:          input.ChatModel,
 		RerankModel:        input.RerankModel,
+		ChatFallbackModels: input.ChatFallbackModels,
+		OCRFallbackModels:  input.OCRFallbackModels,
 		TableQAEnabled:     input.TableQAEnabled,
 	}
 	if input.RetrievalConfig != nil {
@@ -107,6 +109,8 @@ func ModelBinding(view knowledgebase.ModelBindingV1) httpapi.ModelBinding {
 		EmbeddingDimension:  view.EmbeddingDimension,
 		EmbeddingLocked:     view.EmbeddingLocked,
 		EmbeddingLockReason: view.EmbeddingLockReason,
+		ChatFallbacks:       cloneStrings(view.ChatFallbacks),
+		OCRFallbacks:        cloneStrings(view.OCRFallbacks),
 	}
 }
 

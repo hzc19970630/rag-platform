@@ -75,6 +75,13 @@ type ModelCatalog interface {
 	ResolveEmbeddingModel(ctx context.Context, tenantID, requested string) (model.EmbeddingBinding, error)
 }
 
+// FallbackModelCatalog is the optional B41 extension that validates ordered
+// Chat and OCR fallback model lists against the tenant/deployment catalog.
+type FallbackModelCatalog interface {
+	ValidateChatFallbacks(ctx context.Context, tenantID string, requested []string) ([]string, error)
+	ValidateOCRFallbacks(ctx context.Context, tenantID string, requested []string) ([]string, error)
+}
+
 // EmbeddingBinding is the model and dimension this deployment writes and
 // queries. A knowledge base pins the pair at creation so vectors from two
 // deployments can never be compared silently.
@@ -111,6 +118,10 @@ type UpdateInput struct {
 	// audited; embedding stays locked because it defines the vector contract.
 	ChatModel   *string `json:"chat_model"`
 	RerankModel *string `json:"rerank_model"`
+	// ChatFallbackModels and OCRFallbackModels define ordered backup model chains
+	// tried on 429 or pre-first-byte 5xx / pre-flight failure (B41).
+	ChatFallbackModels *[]string `json:"chat_fallback_models"`
+	OCRFallbackModels  *[]string `json:"ocr_fallback_models"`
 	// TableQAEnabled is auto|on|off for the built-in tool layer.
 	TableQAEnabled *string `json:"table_qa_enabled"`
 }
@@ -341,6 +352,35 @@ func (s *Service) Update(ctx context.Context, principal authz.Principal, id stri
 			bindingAudits = append(bindingAudits, *audit)
 		}
 	}
+	fallbackAudits := make([]fallbackBindingAudit, 0, 2)
+	if input.ChatFallbackModels != nil {
+		validated, err := s.validateFallbackModels(ctx, principal.TenantID, *input.ChatFallbackModels, false)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		prev := decodeFallbackModels(row.ChatFallbackModels)
+		encoded := encodeFallbackModels(validated)
+		if encoded != encodeFallbackModels(prev) {
+			row.ChatFallbackModels = encoded
+			fallbackAudits = append(fallbackAudits, fallbackBindingAudit{
+				Capability: "chat_fallback", Models: validated, PreviousModels: prev,
+			})
+		}
+	}
+	if input.OCRFallbackModels != nil {
+		validated, err := s.validateFallbackModels(ctx, principal.TenantID, *input.OCRFallbackModels, true)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		prev := decodeFallbackModels(row.OCRFallbackModels)
+		encoded := encodeFallbackModels(validated)
+		if encoded != encodeFallbackModels(prev) {
+			row.OCRFallbackModels = encoded
+			fallbackAudits = append(fallbackAudits, fallbackBindingAudit{
+				Capability: "ocr_fallback", Models: validated, PreviousModels: prev,
+			})
+		}
+	}
 	if input.RetrievalConfig != nil {
 		if err := retrieval.ValidateOverride(*input.RetrievalConfig); err != nil {
 			return models.KnowledgeBase{}, err
@@ -399,6 +439,11 @@ func (s *Service) Update(ctx context.Context, principal authz.Principal, id stri
 			return models.KnowledgeBase{}, err
 		}
 	}
+	for _, audit := range fallbackAudits {
+		if err := s.recordFallbackBindingAudit(ctx, principal, id, audit); err != nil {
+			return models.KnowledgeBase{}, err
+		}
+	}
 	if input.RetrievalConfig != nil {
 		if err := s.recordRetrievalConfigAudit(ctx, principal, id, row.RetrievalConfig); err != nil {
 			return models.KnowledgeBase{}, err
@@ -454,6 +499,88 @@ type modelBindingAudit struct {
 	Version         string           `json:"version"`
 	PreviousModel   string           `json:"previousModel"`
 	PreviousVersion string           `json:"previousVersion"`
+}
+
+type fallbackBindingAudit struct {
+	Capability     string   `json:"capability"`
+	Models         []string `json:"models"`
+	PreviousModels []string `json:"previousModels"`
+}
+
+func (s *Service) validateFallbackModels(ctx context.Context, tenantID string, requested []string, requireVision bool) ([]string, error) {
+	if len(requested) == 0 {
+		return []string{}, nil
+	}
+	if s.catalog == nil {
+		return nil, apperror.Invalidf("model registry is not configured")
+	}
+	if validator, ok := s.catalog.(FallbackModelCatalog); ok {
+		if requireVision {
+			return validator.ValidateOCRFallbacks(ctx, tenantID, requested)
+		}
+		return validator.ValidateChatFallbacks(ctx, tenantID, requested)
+	}
+	if requireVision {
+		return nil, apperror.Invalidf("vision fallback validation is not supported by this model catalog")
+	}
+	cleaned := make([]string, 0, len(requested))
+	seen := make(map[string]struct{}, len(requested))
+	for _, raw := range requested {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			return nil, apperror.Invalidf("fallback model %q is listed more than once", name)
+		}
+		seen[name] = struct{}{}
+		if _, err := s.catalog.ResolveBinding(ctx, tenantID, model.CapabilityChat, name); err != nil {
+			return nil, err
+		}
+		cleaned = append(cleaned, name)
+	}
+	if len(cleaned) > 5 {
+		return nil, apperror.Invalidf("at most 5 fallback models may be configured")
+	}
+	return cleaned, nil
+}
+
+func (s *Service) recordFallbackBindingAudit(ctx context.Context, principal authz.Principal, id string, audit fallbackBindingAudit) error {
+	encoded, err := json.Marshal(audit)
+	if err != nil {
+		return fmt.Errorf("encode fallback binding audit: %w", err)
+	}
+	return s.db.WithContext(ctx).Create(&models.AuditLog{
+		TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "write",
+		ResourceType: "model_binding", ResourceID: id, Allowed: true, Reason: "model_fallback_updated: " + string(encoded),
+		RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent,
+	}).Error
+}
+
+func decodeFallbackModels(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" || raw == "null" {
+		return []string{}
+	}
+	var values []string
+	if err := json.Unmarshal([]byte(raw), &values); err != nil {
+		return []string{}
+	}
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+func encodeFallbackModels(values []string) string {
+	if values == nil {
+		values = []string{}
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
 }
 
 // nextModelBinding validates the requested model and reports whether the
@@ -546,6 +673,11 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, id stri
 		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
 			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("knowledge_base_id = ?", id).Delete(&models.FolderACLEntry{}).Error; err != nil {
 				return fmt.Errorf("delete knowledge base folder acl entries: %w", err)
+			}
+		}
+		if tx.Migrator().HasTable(&models.ModelBudgetPolicy{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("knowledge_base_id = ?", id).Delete(&models.ModelBudgetPolicy{}).Error; err != nil {
+				return fmt.Errorf("delete knowledge base model budget policy: %w", err)
 			}
 		}
 		return nil

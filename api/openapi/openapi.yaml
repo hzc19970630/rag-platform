@@ -1865,8 +1865,40 @@ components:
             $ref: '#/components/schemas/KnowledgeBaseMember'
           type: array
       type: object
+    KnowledgeBaseModelUsage:
+      properties:
+        dailyCostUsd:
+          type: number
+        dailyTokens:
+          format: int64
+          type: integer
+        fallbackCount:
+          format: int64
+          type: integer
+        knowledgeBaseId:
+          type: string
+        knowledgeBaseName:
+          type: string
+        monthlyCostUsd:
+          type: number
+        monthlyTokens:
+          format: int64
+          type: integer
+        requestCount:
+          format: int64
+          type: integer
+        windowCostUsd:
+          type: number
+        windowTokens:
+          format: int64
+          type: integer
+      type: object
     KnowledgeBaseUpdateRequest:
       properties:
+        chat_fallback_models:
+          items:
+            type: string
+          type: array
         chat_model:
           type: string
         description:
@@ -1880,6 +1912,10 @@ components:
         name:
           maxLength: 255
           type: string
+        ocr_fallback_models:
+          items:
+            type: string
+          type: array
         rerank_model:
           type: string
         retrieval_config:
@@ -2214,6 +2250,10 @@ components:
       properties:
         chat:
           $ref: '#/components/schemas/ModelBindingEntry'
+        chatFallbacks:
+          items:
+            type: string
+          type: array
         embedding:
           $ref: '#/components/schemas/ModelBindingEntry'
         embeddingDimension:
@@ -2222,6 +2262,10 @@ components:
           type: string
         embeddingLocked:
           type: boolean
+        ocrFallbacks:
+          items:
+            type: string
+          type: array
         rerank:
           $ref: '#/components/schemas/ModelBindingEntry'
       type: object
@@ -2233,6 +2277,122 @@ components:
           type: string
         version:
           type: string
+      type: object
+    ModelBudgetAlert:
+      properties:
+        current:
+          type: number
+        knowledgeBaseId:
+          type: string
+        level:
+          type: string
+        metric:
+          type: string
+        scope:
+          type: string
+        threshold:
+          type: number
+        window:
+          type: string
+      type: object
+    ModelBudgetPolicy:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        dailyCostLimitUsd:
+          type: number
+        dailyCostWarnUsd:
+          type: number
+        dailyTokenLimit:
+          format: int64
+          type: integer
+        dailyTokenWarn:
+          format: int64
+          type: integer
+        enabled:
+          type: boolean
+        id:
+          type: string
+        knowledgeBaseId:
+          type: string
+        knowledgeBaseName:
+          type: string
+        monthlyCostLimitUsd:
+          type: number
+        monthlyCostWarnUsd:
+          type: number
+        monthlyTokenLimit:
+          format: int64
+          type: integer
+        monthlyTokenWarn:
+          format: int64
+          type: integer
+        tenantId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      type: object
+    ModelBudgetPolicyList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/ModelBudgetPolicy'
+          type: array
+      required:
+        - items
+      type: object
+    ModelBudgetPolicyUpsertRequest:
+      properties:
+        daily_cost_limit_usd:
+          type: number
+        daily_cost_warn_usd:
+          type: number
+        daily_token_limit:
+          format: int64
+          type: integer
+        daily_token_warn:
+          format: int64
+          type: integer
+        enabled:
+          type: boolean
+        knowledge_base_id:
+          type: string
+        monthly_cost_limit_usd:
+          type: number
+        monthly_cost_warn_usd:
+          type: number
+        monthly_token_limit:
+          format: int64
+          type: integer
+        monthly_token_warn:
+          format: int64
+          type: integer
+      type: object
+    ModelBudgetStatus:
+      properties:
+        alerts:
+          items:
+            $ref: '#/components/schemas/ModelBudgetAlert'
+          type: array
+        dailyCostUsd:
+          type: number
+        dailyTokens:
+          format: int64
+          type: integer
+        monthlyCostUsd:
+          type: number
+        monthlyTokens:
+          format: int64
+          type: integer
+        policy:
+          $ref: '#/components/schemas/ModelBudgetPolicy'
+        status:
+          type: string
+      required:
+        - alerts
+        - policy
       type: object
     ModelCatalog:
       properties:
@@ -2253,8 +2413,12 @@ components:
           type: boolean
         id:
           type: string
+        inputCostPerMillionUsd:
+          type: number
         model:
           type: string
+        outputCostPerMillionUsd:
+          type: number
         provider:
           type: string
         providerId:
@@ -2278,8 +2442,12 @@ components:
           type: string
         enabled:
           type: boolean
+        input_cost_per_million_usd:
+          type: number
         model:
           type: string
+        output_cost_per_million_usd:
+          type: number
         supports_tools:
           type: boolean
         supports_vision:
@@ -2356,6 +2524,86 @@ components:
         - base_url
         - kind
         - name
+      type: object
+    ModelUsageByModel:
+      properties:
+        dailyCostUsd:
+          type: number
+        dailyTokens:
+          format: int64
+          type: integer
+        fallbackCount:
+          format: int64
+          type: integer
+        model:
+          type: string
+        monthlyCostUsd:
+          type: number
+        monthlyTokens:
+          format: int64
+          type: integer
+        operation:
+          type: string
+        provider:
+          type: string
+        requestCount:
+          format: int64
+          type: integer
+        windowCostUsd:
+          type: number
+        windowTokens:
+          format: int64
+          type: integer
+      type: object
+    ModelUsageSummaryResponse:
+      properties:
+        budgetStatuses:
+          items:
+            $ref: '#/components/schemas/ModelBudgetStatus'
+          type: array
+        byKnowledgeBase:
+          items:
+            $ref: '#/components/schemas/KnowledgeBaseModelUsage'
+          type: array
+        byModel:
+          items:
+            $ref: '#/components/schemas/ModelUsageByModel'
+          type: array
+        month:
+          $ref: '#/components/schemas/ModelUsageTotals'
+        today:
+          $ref: '#/components/schemas/ModelUsageTotals'
+        window:
+          $ref: '#/components/schemas/ModelUsageTotals'
+        windowDays:
+          type: integer
+      required:
+        - budgetStatuses
+        - byKnowledgeBase
+        - byModel
+        - month
+        - today
+        - window
+      type: object
+    ModelUsageTotals:
+      properties:
+        completionTokens:
+          format: int64
+          type: integer
+        estimatedCostUsd:
+          type: number
+        fallbackCount:
+          format: int64
+          type: integer
+        promptTokens:
+          format: int64
+          type: integer
+        requestCount:
+          format: int64
+          type: integer
+        totalTokens:
+          format: int64
+          type: integer
       type: object
     OCRPageRetryResult:
       properties:
@@ -7140,6 +7388,86 @@ paths:
         "500":
           $ref: '#/components/responses/InternalError'
       summary: GET /api/v1/ops/metrics/prometheus
+      tags:
+        - operations
+  /api/v1/ops/model-budgets:
+    delete:
+      operationId: delete_ops_model_budgets
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/ops/model-budgets
+      tags:
+        - operations
+    get:
+      operationId: get_ops_model_budgets
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelBudgetPolicyList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/ops/model-budgets
+      tags:
+        - operations
+    put:
+      operationId: put_ops_model_budgets
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelBudgetPolicyUpsertRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelBudgetPolicy'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PUT /api/v1/ops/model-budgets
+      tags:
+        - operations
+  /api/v1/ops/model-usage:
+    get:
+      operationId: get_ops_model_usage
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelUsageSummaryResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/ops/model-usage
       tags:
         - operations
   /api/v1/ops/pipelines/{id}/cancel:

@@ -681,3 +681,18 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
   - **ParadeDB BM25 升主重建注意事项**：镜像内置的 `pg_search` `USING bm25` 索引（`amname = 'bm25'`：`chunks_bm25_idx`、`knowledge_index_records_bm25_idx`、`platform_index_probe_bm25_idx`）依赖本地索引段而非标准 PostgreSQL 堆 WAL 复制；在物理从库执行 `pg_ctl promote` 或 PITR 恢复后、接管写入流量前，必须对所有 `bm25` 索引执行 `REINDEX INDEX`（见 `deploy/postgres/ha/promote-standby.sh`，通过 `psql \gexec` 在独立顶层语句中自动重建全部 `bm25` 索引），否则新写入 `chunks` 会触发 `SQLSTATE XX001 (could not read blocks 0..0 ...)`。
   - **MinIO 4 节点 EC:2**：`minio-1..4` 组成分布式纠删码集群（容忍单节点宕机，读写法定人数持续可用且 `RPO = 0`），经 `s3-lb` 为 API、Worker 与 Tablehouse 提供统一 S3 入口。
 - 自动化演练入口：`make b1-acceptance`（执行 `scripts/b1_ha_acceptance.sh`）在隔离项目 `rag-b1-ha` 上运行基线入库/问答、跨 API 共享限流 `429 + Retry-After`、Valkey 全暂停黑洞 `MemoryLimiter` 降级、Valkey Sentinel 自动切换、MinIO 单节点宕机读写（`RPO = 0`）、单 API 下线连续性以及 `pg_switch_wal` + `pg-primary` 停机 + `promote-standby.sh` 升主重建 + `enforce` RLS 写入恢复演练，在临时目录输出 RTO/RPO JSON 报告（默认不污染仓库），结束后自动 `down -v` 清理卷。
+
+## 20. 模型成本预算治理与 Chat/OCR 模型 Fallback 链（B41）
+
+- **定位与非计费护栏**：`model_budget_policies` 与 `model_usage_events`（迁移 `0053_b41_model_budgets_and_fallbacks`，均启用 `ENABLE + FORCE ROW LEVEL SECURITY` 与 `rls_shadow_write` 触发器）仅用于组织/知识库级内部成本治理、预算预警与可选硬上限控制，不提供商业计费、套餐或账单。
+- **预算配置与用量查询**：
+  - 在「组织管理 → 模型服务」可为每个供应商模型配置可选的估算输入/输出单价（`$/1M tokens`，默认 `0` 表示仅统计 Token）。
+  - 在「运维监控 → 成本与预算」（`GET /api/v1/ops/model-usage`、`GET/PUT/DELETE /api/v1/ops/model-budgets`，仅 `tenant:admin`）可按组织或单个知识库设置日/月 Token 与估算 USD 费用的预警阈值和可选硬上限（`0` 表示关闭；硬上限命中返回 HTTP `429 quota_exceeded` 并写 `model_budget_blocked` 审计）。
+  - `worker` 保留清理任务会对 `model_usage_events` 执行分批清理（保留窗口取 `max(AUDIT_RETENTION_DAYS, 90)` 天，避免截断月度统计）。
+- **Chat / OCR 有序备用模型链与流式护栏**：
+  - 在「知识库设置 → 模型路由」（`PATCH /api/v1/knowledge-bases/:id` 的 `chat_fallback_models` / `ocr_fallback_models`，最多各 5 个）配置有序备选模型链；OCR 备选仅允许开启 `supports_vision` 的启用态对话模型。
+  - 仅在**首包前**发生主模型预检失败、HTTP `429`、上游 `5xx`、熔断打开或传输错误时按顺序切换，并写入 `audit_logs`（`action=model_fallback`）及 `model_fallback_total`；400/鉴权类 4xx 与客户端取消不触发降级。
+  - **严格流式/工具护栏**：一旦某轮问答已向 SSE 流输出任何正文字节或 `tool_call`/`tool_result` 事件，禁止切换至备选模型或重放（计数记入 `model_fallback_suppressed_total`），杜绝拼半截答案。
+- **监控告警与实栈验收**：
+  - `deploy/observability/alerts.yml` 新增 `RagModelBudgetWarning`、`RagModelBudgetExceeded` 与 `RagModelFallbackActive`（经 `make observability-check` 验证）。
+  - 实栈验收命令：`make b41-acceptance`（`scripts/b41_acceptance.sh`）与 `make m13-rls-acceptance`。

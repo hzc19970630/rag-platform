@@ -213,3 +213,40 @@ tests:
             exp_annotations:
               summary: "MCP tool timeout rate is above 2%"
               description: "Over 2% of MCP tool requests timed out over 5 minutes; inspect retrieval/chat model latency and RAG_MCP_TIMEOUT_SECONDS."
+
+  - interval: 1m
+    input_series:
+      - series: 'model_budget_warnings_total{scope="tenant",window="daily",metric="tokens"}'
+        values: '0+1x6'
+      - series: 'model_budget_blocked_total{scope="knowledge_base",window="daily",metric="cost"}'
+        values: '0+1x6'
+      - series: 'model_fallback_total{capability="chat",reason="http_429"}'
+        values: '0+1x6'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RagModelBudgetWarning
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              service: rag-model
+            exp_annotations:
+              summary: "Model token or cost budget warning threshold reached"
+              description: "A tenant or knowledge base crossed its daily/monthly model warning threshold. Inspect /ops Budgets & Usage."
+      - eval_time: 3m
+        alertname: RagModelBudgetExceeded
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              service: rag-model
+            exp_annotations:
+              summary: "Model budget hard cap blocked requests"
+              description: "Requests were rejected with 429 because a tenant or knowledge base reached its configured model token/cost hard limit."
+      - eval_time: 4m
+        alertname: RagModelFallbackActive
+        exp_alerts:
+          - exp_labels:
+              severity: ticket
+              service: rag-model
+            exp_annotations:
+              summary: "Chat or OCR model fallback chain was triggered"
+              description: "Primary model requests failed over to a backup model due to 429, pre-first-byte 5xx, or pre-flight failure. Inspect provider health and audit logs."

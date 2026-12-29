@@ -134,6 +134,11 @@ type KnowledgeBase struct {
 	ChatModelVersion   string `gorm:"size:64;not null;default:''" json:"-"`
 	RerankModel        string `gorm:"size:128;not null;default:''" json:"-"`
 	RerankModelVersion string `gorm:"size:64;not null;default:''" json:"-"`
+	// ChatFallbackModels and OCRFallbackModels store ordered JSON arrays of
+	// backup model names used when the primary provider returns 429, pre-first-byte
+	// 5xx, or fails pre-flight health checks (B41).
+	ChatFallbackModels string `gorm:"column:chat_fallback_models;type:jsonb;not null;default:'[]'" json:"-"`
+	OCRFallbackModels  string `gorm:"column:ocr_fallback_models;type:jsonb;not null;default:'[]'" json:"-"`
 	ACLVersion         int64  `gorm:"not null;default:1" json:"aclVersion"`
 	// RetrievalConfig is the knowledge-base tier of the retrieval parameter
 	// override chain (YAML defaults -> knowledge base -> session). Stored in the
@@ -765,9 +770,56 @@ type ModelCatalogEntry struct {
 	SupportsTools bool `gorm:"column:supports_tools;not null;default:true" json:"supportsTools"`
 	// SupportsVision declares the chat model accepts image parts. Vision OCR
 	// only calls entries that opt in.
-	SupportsVision bool      `gorm:"column:supports_vision;not null;default:false" json:"supportsVision"`
-	CreatedAt      time.Time `gorm:"not null" json:"createdAt"`
-	UpdatedAt      time.Time `gorm:"not null" json:"updatedAt"`
+	SupportsVision bool `gorm:"column:supports_vision;not null;default:false" json:"supportsVision"`
+	// InputCostPerMillionUSD and OutputCostPerMillionUSD are optional unit-cost
+	// hints for internal cost estimation and budget alerting (non-billing).
+	InputCostPerMillionUSD  float64   `gorm:"column:input_cost_per_million_usd;not null;default:0" json:"inputCostPerMillionUsd"`
+	OutputCostPerMillionUSD float64   `gorm:"column:output_cost_per_million_usd;not null;default:0" json:"outputCostPerMillionUsd"`
+	CreatedAt               time.Time `gorm:"not null" json:"createdAt"`
+	UpdatedAt               time.Time `gorm:"not null" json:"updatedAt"`
 }
 
 func (ModelCatalogEntry) TableName() string { return "model_catalog_entries" }
+
+// ModelBudgetPolicy defines daily/monthly token and estimated USD cost alert
+// thresholds and optional hard limits for either a tenant (KnowledgeBaseID="")
+// or a specific knowledge base (B41). Used solely for cost governance, never billing.
+type ModelBudgetPolicy struct {
+	ID                  string    `gorm:"primaryKey;size:64" json:"id"`
+	TenantID            string    `gorm:"size:64;not null;index;uniqueIndex:model_budget_policies_scope_unique" json:"tenantId"`
+	KnowledgeBaseID     string    `gorm:"column:knowledge_base_id;size:64;not null;default:'';uniqueIndex:model_budget_policies_scope_unique" json:"knowledgeBaseId"`
+	DailyTokenWarn      int64     `gorm:"column:daily_token_warn;not null;default:0" json:"dailyTokenWarn"`
+	DailyTokenLimit     int64     `gorm:"column:daily_token_limit;not null;default:0" json:"dailyTokenLimit"`
+	MonthlyTokenWarn    int64     `gorm:"column:monthly_token_warn;not null;default:0" json:"monthlyTokenWarn"`
+	MonthlyTokenLimit   int64     `gorm:"column:monthly_token_limit;not null;default:0" json:"monthlyTokenLimit"`
+	DailyCostWarnUSD    float64   `gorm:"column:daily_cost_warn_usd;not null;default:0" json:"dailyCostWarnUsd"`
+	DailyCostLimitUSD   float64   `gorm:"column:daily_cost_limit_usd;not null;default:0" json:"dailyCostLimitUsd"`
+	MonthlyCostWarnUSD  float64   `gorm:"column:monthly_cost_warn_usd;not null;default:0" json:"monthlyCostWarnUsd"`
+	MonthlyCostLimitUSD float64   `gorm:"column:monthly_cost_limit_usd;not null;default:0" json:"monthlyCostLimitUsd"`
+	Enabled             bool      `gorm:"not null;default:true" json:"enabled"`
+	CreatedAt           time.Time `gorm:"not null" json:"createdAt"`
+	UpdatedAt           time.Time `gorm:"not null" json:"updatedAt"`
+}
+
+func (ModelBudgetPolicy) TableName() string { return "model_budget_policies" }
+
+// ModelUsageEvent records one model invocation's token consumption and estimated
+// cost across chat, OCR, table QA, and eval (B41).
+type ModelUsageEvent struct {
+	ID               uint64    `gorm:"primaryKey;autoIncrement" json:"id"`
+	TenantID         string    `gorm:"size:64;not null;index" json:"tenantId"`
+	KnowledgeBaseID  string    `gorm:"column:knowledge_base_id;size:64;not null;default:'';index" json:"knowledgeBaseId"`
+	Operation        string    `gorm:"size:32;not null" json:"operation"`
+	Model            string    `gorm:"size:128;not null" json:"model"`
+	Provider         string    `gorm:"size:128;not null;default:''" json:"provider"`
+	PromptTokens     int       `gorm:"column:prompt_tokens;not null;default:0" json:"promptTokens"`
+	CompletionTokens int       `gorm:"column:completion_tokens;not null;default:0" json:"completionTokens"`
+	TotalTokens      int       `gorm:"column:total_tokens;not null;default:0" json:"totalTokens"`
+	EstimatedCostUSD float64   `gorm:"column:estimated_cost_usd;not null;default:0" json:"estimatedCostUsd"`
+	FallbackUsed     bool      `gorm:"column:fallback_used;not null;default:false" json:"fallbackUsed"`
+	PrimaryModel     string    `gorm:"column:primary_model;size:128;not null;default:''" json:"primaryModel"`
+	RequestID        string    `gorm:"column:request_id;size:128;not null;default:''" json:"requestId"`
+	CreatedAt        time.Time `gorm:"not null" json:"createdAt"`
+}
+
+func (ModelUsageEvent) TableName() string { return "model_usage_events" }

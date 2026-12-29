@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -89,6 +90,8 @@ type Options struct {
 	// ProbeProvider checks a tenant provider's endpoint. The composition root
 	// supplies it because probing an HTTP endpoint belongs there.
 	ProbeProvider func(context.Context, ProviderRoute) error
+	// Metrics records budget warnings, blocks, tokens and fallback switches.
+	Metrics metrics.Recorder
 }
 
 // Registry is safe for concurrent use by the API and worker processes.
@@ -100,6 +103,7 @@ type Registry struct {
 	now                   func() time.Time
 	cipher                SecretCipher
 	probeProvider         func(context.Context, ProviderRoute) error
+	metrics               metrics.Recorder
 
 	mu             sync.Mutex
 	models         map[string]Model
@@ -107,6 +111,8 @@ type Registry struct {
 	health         map[string]healthEntry
 	providerHealth map[string]healthEntry
 	usage          map[string]usageWindow
+	warnedBudgets  map[string]struct{}
+	knownTables    sync.Map
 }
 
 type healthEntry struct {
@@ -129,6 +135,10 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
+	recorder := options.Metrics
+	if recorder == nil {
+		recorder = metrics.Nop{}
+	}
 	registry := &Registry{
 		db:                    db,
 		deploymentVisionModel: strings.TrimSpace(options.DeploymentVisionModel),
@@ -137,11 +147,13 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 		now:                   options.Now,
 		cipher:                options.Cipher,
 		probeProvider:         options.ProbeProvider,
+		metrics:               recorder,
 		models:                make(map[string]Model, len(options.Models)),
 		defaults:              make(map[model.Capability]string, len(options.Defaults)),
 		health:                make(map[string]healthEntry),
 		providerHealth:        make(map[string]healthEntry),
 		usage:                 make(map[string]usageWindow),
+		warnedBudgets:         make(map[string]struct{}),
 	}
 	for _, entry := range options.Models {
 		entry.Name = strings.TrimSpace(entry.Name)
@@ -438,6 +450,23 @@ func (r *Registry) resolve(ctx context.Context, capability model.Capability, req
 	return r.degraded(bound.ref(), fallback, "bound provider is unhealthy")
 }
 
+// hasTable memoizes positive table-existence checks per Registry so hot paths
+// never issue repeated information_schema queries on PostgreSQL while still
+// discovering tables migrated lazily in unit tests.
+func (r *Registry) hasTable(db *gorm.DB, model any, tableName string) bool {
+	if db == nil {
+		return false
+	}
+	if _, ok := r.knownTables.Load(tableName); ok {
+		return true
+	}
+	if db.Migrator().HasTable(model) {
+		r.knownTables.Store(tableName, struct{}{})
+		return true
+	}
+	return false
+}
+
 func (r *Registry) loadTenantEntry(ctx context.Context, tenantID, name string) (models.ModelCatalogEntry, models.ModelProvider, error) {
 	var entry models.ModelCatalogEntry
 	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("model = ?", name).Take(&entry).Error; err != nil {
@@ -513,9 +542,11 @@ func (r *Registry) routeFor(provider models.ModelProvider, entry models.ModelCat
 		ProviderID: provider.ID, Kind: provider.Kind, BaseURL: provider.BaseURL, APIKey: apiKey,
 		HealthURL: provider.HealthURL, Model: entry.Model, Version: entry.Version,
 		Dimension: entry.Dimension, Capability: model.Capability(entry.Capability),
-		SupportsTools:  entry.SupportsTools && model.Capability(entry.Capability) == model.CapabilityChat,
-		SupportsVision: entry.SupportsVision && model.Capability(entry.Capability) == model.CapabilityChat,
-		UpdatedAt:      provider.UpdatedAt,
+		SupportsTools:           entry.SupportsTools && model.Capability(entry.Capability) == model.CapabilityChat,
+		SupportsVision:          entry.SupportsVision && model.Capability(entry.Capability) == model.CapabilityChat,
+		InputCostPerMillionUSD:  entry.InputCostPerMillionUSD,
+		OutputCostPerMillionUSD: entry.OutputCostPerMillionUSD,
+		UpdatedAt:               provider.UpdatedAt,
 	}, nil
 }
 
@@ -662,17 +693,30 @@ func (r *Registry) Health(ctx context.Context) []HealthStatus {
 	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Order("model ASC").Find(&tenantEntries).Error; err != nil {
 		return statuses
 	}
-	providerCache := make(map[string]providerEntries)
+	providerIDs := make([]string, 0, len(tenantEntries))
+	seenProviders := make(map[string]struct{}, len(tenantEntries))
 	for _, entry := range tenantEntries {
-		group, cached := providerCache[entry.ProviderID]
-		if !cached {
-			if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("id = ?", entry.ProviderID).Take(&group.row).Error; err != nil {
-				continue
-			}
-			providerCache[entry.ProviderID] = group
+		if _, dup := seenProviders[entry.ProviderID]; !dup {
+			seenProviders[entry.ProviderID] = struct{}{}
+			providerIDs = append(providerIDs, entry.ProviderID)
 		}
-		group.entries = append(group.entries, entry)
-		providerCache[entry.ProviderID] = group
+	}
+	providerCache := make(map[string]*providerEntries, len(providerIDs))
+	if len(providerIDs) > 0 {
+		var providers []models.ModelProvider
+		if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
+			Where("id IN ?", providerIDs).
+			Find(&providers).Error; err != nil {
+			return statuses
+		}
+		for _, provider := range providers {
+			providerCache[provider.ID] = &providerEntries{row: provider}
+		}
+	}
+	for _, entry := range tenantEntries {
+		if group, ok := providerCache[entry.ProviderID]; ok {
+			group.entries = append(group.entries, entry)
+		}
 	}
 	for _, group := range providerCache {
 		healthy, _ := r.probeProviderHealth(ctx, group.row, group.entries)

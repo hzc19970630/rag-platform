@@ -359,7 +359,7 @@ type ModelBindingEntryV1 = Omit<DeepRequired<Schemas["ModelBindingEntry"]>, "sou
 
 type ModelBindingV1 = WithOptional<
   Omit<DeepRequired<Schemas["ModelBinding"]>, "chat" | "rerank" | "embedding">,
-  "embeddingLockReason"
+  "embeddingLockReason" | "chatFallbacks" | "ocrFallbacks"
 > & {
   chat: ModelBindingEntryV1;
   rerank: ModelBindingEntryV1;
@@ -377,7 +377,7 @@ export type KnowledgeBaseConfigurationV1 = Omit<
 
 export type ModelCatalogEntry = WithOptional<
   DeepRequired<Schemas["ModelCatalogEntry"]>,
-  "supportsVision"
+  "supportsVision" | "inputCostPerMillionUsd" | "outputCostPerMillionUsd"
 >;
 
 export type ModelCatalog = Omit<DeepRequired<Schemas["ModelCatalog"]>, "items"> & {
@@ -539,4 +539,38 @@ export type MCPInvocationPage = {
   total: number;
   limit: number;
   offset: number;
+};
+
+export type ModelBudgetPolicy = WithOptional<
+  DeepRequired<Schemas["ModelBudgetPolicy"]>,
+  "knowledgeBaseName"
+>;
+
+export type ModelBudgetPolicyList = {
+  items: ModelBudgetPolicy[];
+};
+
+export type ModelBudgetPolicyUpsertRequest = Schemas["ModelBudgetPolicyUpsertRequest"];
+
+export type ModelBudgetAlert = WithOptional<
+  DeepRequired<Schemas["ModelBudgetAlert"]>,
+  "knowledgeBaseId"
+>;
+
+export type ModelUsageTotals = DeepRequired<Schemas["ModelUsageTotals"]>;
+
+export type KnowledgeBaseModelUsage = DeepRequired<Schemas["KnowledgeBaseModelUsage"]>;
+
+export type ModelUsageByModel = DeepRequired<Schemas["ModelUsageByModel"]>;
+
+export type ModelBudgetStatus = Omit<DeepRequired<Schemas["ModelBudgetStatus"]>, "policy" | "alerts"> & {
+  policy: ModelBudgetPolicy;
+  alerts: ModelBudgetAlert[];
+};
+
+export type ModelUsageSummaryResponse = Omit<
+  DeepRequired<Schemas["ModelUsageSummaryResponse"]>,
+  "budgetStatuses"
+> & {
+  budgetStatuses: ModelBudgetStatus[];
 };

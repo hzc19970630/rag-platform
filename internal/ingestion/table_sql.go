@@ -11,7 +11,9 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/tableqa"
 )
 
@@ -63,11 +65,21 @@ type TableChatModelResolver interface {
 	ChatModel(ctx context.Context, tenantID, knowledgeBaseID string) (string, error)
 }
 
+// TableChatModelGovernance provides optional B41 fallback resolution, budget
+// enforcement, and token usage recording for table SQL planner LLM calls.
+type TableChatModelGovernance interface {
+	ResolveChatChain(ctx context.Context, tenantID, knowledgeBaseID string) (modelregistry.ChatRoutePlan, error)
+	CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error)
+	RecordUsage(ctx context.Context, input modelregistry.UsageRecordInput) error
+	RecordFallbackAudit(ctx context.Context, tenantID, knowledgeBaseID, capability, fromModel, toModel, reason, requestID, actorID string)
+}
+
 // TableAskSQLOptions wires the optional SQL planner. A nil Chat keeps the
 // endpoint on the deterministic fallback path instead of failing the request.
 type TableAskSQLOptions struct {
 	Chat          model.Chatter
 	Models        TableChatModelResolver
+	Governance    TableChatModelGovernance
 	RenderPrompt  func(schema, question string) (string, error)
 	MinConfidence float64
 	MaxRows       int
@@ -145,23 +157,79 @@ func (s *Service) askTableSQL(ctx context.Context, principal authz.Principal, kn
 	timeout := s.tableSQL.Timeout
 	planCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	modelName := ""
-	if s.tableSQL.Models != nil {
+	if s.tableSQL.Governance != nil {
+		if _, err := s.tableSQL.Governance.CheckBudget(planCtx, principal.TenantID, knowledgeBaseID, "table_qa", principal.RequestID, principal.SubjectID); err != nil {
+			return TableAskSQLResult{}, err
+		}
+	}
+	candidates := []string{""}
+	primaryModel := ""
+	preFlightFrom := ""
+	if s.tableSQL.Governance != nil {
+		plan, err := s.tableSQL.Governance.ResolveChatChain(planCtx, principal.TenantID, knowledgeBaseID)
+		if err != nil {
+			return s.tableAskSQLFallback(ctx, principal, knowledgeBaseID, input, asset, "chat_model_unavailable: "+err.Error())
+		}
+		candidates = plan.Candidates
+		primaryModel = plan.Primary
+		preFlightFrom = plan.PreFlightFrom
+		if plan.PreFlightFrom != "" && len(candidates) > 0 {
+			s.tableSQL.Governance.RecordFallbackAudit(planCtx, principal.TenantID, knowledgeBaseID, "chat", plan.PreFlightFrom, candidates[0], plan.PreFlightReason, principal.RequestID, principal.SubjectID)
+		}
+	} else if s.tableSQL.Models != nil {
 		resolved, err := s.tableSQL.Models.ChatModel(planCtx, principal.TenantID, knowledgeBaseID)
 		if err != nil {
 			return s.tableAskSQLFallback(ctx, principal, knowledgeBaseID, input, asset, "chat_model_unavailable: "+err.Error())
 		}
-		modelName = resolved
+		candidates = []string{resolved}
+		primaryModel = resolved
 	}
 	systemPrompt, err := s.tableSQL.RenderPrompt(tableAssetSummary(asset), question)
 	if err != nil {
 		return s.tableAskSQLFallback(ctx, principal, knowledgeBaseID, input, asset, "prompt_render_failed")
 	}
-	response, err := s.tableSQL.Chat.Complete(planCtx, model.ChatRequest{
-		SystemInstruction: systemPrompt, Query: question, MaxTokens: 512, Model: modelName,
-	})
+	var (
+		response  model.ChatResponse
+		usedModel string
+	)
+	for idx, candidate := range candidates {
+		response, err = s.tableSQL.Chat.Complete(planCtx, model.ChatRequest{
+			SystemInstruction: systemPrompt, Query: question, MaxTokens: 512, Model: candidate,
+		})
+		if err == nil {
+			usedModel = candidate
+			if usedModel == "" {
+				usedModel = response.Model
+			}
+			break
+		}
+		if idx+1 >= len(candidates) || ctx.Err() != nil {
+			break
+		}
+		reason, eligible := resilience.FallbackReason(err)
+		if !eligible {
+			break
+		}
+		if s.tableSQL.Governance != nil {
+			s.tableSQL.Governance.RecordFallbackAudit(planCtx, principal.TenantID, knowledgeBaseID, "chat", candidate, candidates[idx+1], reason, principal.RequestID, principal.SubjectID)
+		}
+	}
 	if err != nil {
 		return s.tableAskSQLFallback(ctx, principal, knowledgeBaseID, input, asset, "model_error")
+	}
+	if s.tableSQL.Governance != nil {
+		_ = s.tableSQL.Governance.RecordUsage(planCtx, modelregistry.UsageRecordInput{
+			TenantID:         principal.TenantID,
+			KnowledgeBaseID:  knowledgeBaseID,
+			Operation:        "table_qa",
+			Model:            usedModel,
+			PromptTokens:     response.PromptTokens,
+			CompletionTokens: response.CompletionTokens,
+			FallbackUsed:     (primaryModel != "" && usedModel != primaryModel) || preFlightFrom != "",
+			PrimaryModel:     primaryModel,
+			RequestID:        principal.RequestID,
+			ActorID:          principal.SubjectID,
+		})
 	}
 	plan, err := parseTableAskSQLPlan(response.Text, header, s.tableSQL.MaxRows)
 	if err != nil {

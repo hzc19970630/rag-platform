@@ -382,6 +382,8 @@ type KnowledgeBaseUpdateRequest struct {
 	EmbeddingDimension *int                     `json:"embedding_dimension"`
 	ChatModel          *string                  `json:"chat_model"`
 	RerankModel        *string                  `json:"rerank_model"`
+	ChatFallbackModels *[]string                `json:"chat_fallback_models"`
+	OCRFallbackModels  *[]string                `json:"ocr_fallback_models"`
 	TableQAEnabled     *string                  `json:"table_qa_enabled"`
 }
 
@@ -570,6 +572,8 @@ type ModelBinding struct {
 	EmbeddingDimension  int               `json:"embeddingDimension"`
 	EmbeddingLocked     bool              `json:"embeddingLocked"`
 	EmbeddingLockReason string            `json:"embeddingLockReason,omitempty"`
+	ChatFallbacks       []string          `json:"chatFallbacks"`
+	OCRFallbacks        []string          `json:"ocrFallbacks"`
 }
 
 type ModelBindingEntry struct {
@@ -1833,18 +1837,20 @@ type OpsMetrics map[string]any
 // B13 tenant model catalog. The admin surface manages providers; the catalog
 // endpoint is the read-only merged view used by knowledge-base settings.
 type ModelCatalogEntry struct {
-	ID             string `json:"id"`
-	ProviderID     string `json:"providerId"`
-	Provider       string `json:"provider"`
-	Model          string `json:"model"`
-	DisplayName    string `json:"displayName"`
-	Capability     string `json:"capability"`
-	Version        string `json:"version"`
-	Dimension      int    `json:"dimension"`
-	Source         string `json:"source"`
-	Enabled        bool   `json:"enabled"`
-	SupportsTools  bool   `json:"supportsTools"`
-	SupportsVision bool   `json:"supportsVision"`
+	ID                      string  `json:"id"`
+	ProviderID              string  `json:"providerId"`
+	Provider                string  `json:"provider"`
+	Model                   string  `json:"model"`
+	DisplayName             string  `json:"displayName"`
+	Capability              string  `json:"capability"`
+	Version                 string  `json:"version"`
+	Dimension               int     `json:"dimension"`
+	Source                  string  `json:"source"`
+	Enabled                 bool    `json:"enabled"`
+	SupportsTools           bool    `json:"supportsTools"`
+	SupportsVision          bool    `json:"supportsVision"`
+	InputCostPerMillionUSD  float64 `json:"inputCostPerMillionUsd"`
+	OutputCostPerMillionUSD float64 `json:"outputCostPerMillionUsd"`
 }
 
 type ModelCatalog struct {
@@ -1869,14 +1875,16 @@ type ModelProviderList struct {
 }
 
 type ModelCatalogEntryRequest struct {
-	Model          string `json:"model" binding:"required"`
-	DisplayName    string `json:"display_name"`
-	Capability     string `json:"capability" binding:"required"`
-	Version        string `json:"version"`
-	Dimension      int    `json:"dimension"`
-	Enabled        *bool  `json:"enabled"`
-	SupportsTools  *bool  `json:"supports_tools"`
-	SupportsVision *bool  `json:"supports_vision"`
+	Model                   string  `json:"model" binding:"required"`
+	DisplayName             string  `json:"display_name"`
+	Capability              string  `json:"capability" binding:"required"`
+	Version                 string  `json:"version"`
+	Dimension               int     `json:"dimension"`
+	Enabled                 *bool   `json:"enabled"`
+	SupportsTools           *bool   `json:"supports_tools"`
+	SupportsVision          *bool   `json:"supports_vision"`
+	InputCostPerMillionUSD  float64 `json:"input_cost_per_million_usd"`
+	OutputCostPerMillionUSD float64 `json:"output_cost_per_million_usd"`
 }
 
 // ModelProviderUpsertRequest is a whole-provider write: Models replaces the
@@ -2093,4 +2101,106 @@ type MCPInvocationPage struct {
 	Total  int64           `json:"total"`
 	Limit  int             `json:"limit"`
 	Offset int             `json:"offset"`
+}
+
+// B41 model token/cost budget governance and usage summary DTOs.
+type ModelBudgetPolicy struct {
+	ID                  string    `json:"id"`
+	TenantID            string    `json:"tenantId"`
+	KnowledgeBaseID     string    `json:"knowledgeBaseId"`
+	KnowledgeBaseName   string    `json:"knowledgeBaseName,omitempty"`
+	DailyTokenWarn      int64     `json:"dailyTokenWarn"`
+	DailyTokenLimit     int64     `json:"dailyTokenLimit"`
+	MonthlyTokenWarn    int64     `json:"monthlyTokenWarn"`
+	MonthlyTokenLimit   int64     `json:"monthlyTokenLimit"`
+	DailyCostWarnUSD    float64   `json:"dailyCostWarnUsd"`
+	DailyCostLimitUSD   float64   `json:"dailyCostLimitUsd"`
+	MonthlyCostWarnUSD  float64   `json:"monthlyCostWarnUsd"`
+	MonthlyCostLimitUSD float64   `json:"monthlyCostLimitUsd"`
+	Enabled             bool      `json:"enabled"`
+	CreatedAt           time.Time `json:"createdAt"`
+	UpdatedAt           time.Time `json:"updatedAt"`
+}
+
+type ModelBudgetPolicyList struct {
+	Items []ModelBudgetPolicy `json:"items" oa:"required"`
+}
+
+type ModelBudgetPolicyUpsertRequest struct {
+	KnowledgeBaseID     string  `json:"knowledge_base_id"`
+	DailyTokenWarn      int64   `json:"daily_token_warn"`
+	DailyTokenLimit     int64   `json:"daily_token_limit"`
+	MonthlyTokenWarn    int64   `json:"monthly_token_warn"`
+	MonthlyTokenLimit   int64   `json:"monthly_token_limit"`
+	DailyCostWarnUSD    float64 `json:"daily_cost_warn_usd"`
+	DailyCostLimitUSD   float64 `json:"daily_cost_limit_usd"`
+	MonthlyCostWarnUSD  float64 `json:"monthly_cost_warn_usd"`
+	MonthlyCostLimitUSD float64 `json:"monthly_cost_limit_usd"`
+	Enabled             *bool   `json:"enabled"`
+}
+
+type ModelBudgetAlert struct {
+	Scope           string  `json:"scope"`
+	KnowledgeBaseID string  `json:"knowledgeBaseId,omitempty"`
+	Window          string  `json:"window"`
+	Metric          string  `json:"metric"`
+	Level           string  `json:"level"`
+	Current         float64 `json:"current"`
+	Threshold       float64 `json:"threshold"`
+}
+
+type ModelUsageTotals struct {
+	PromptTokens     int64   `json:"promptTokens"`
+	CompletionTokens int64   `json:"completionTokens"`
+	TotalTokens      int64   `json:"totalTokens"`
+	EstimatedCostUSD float64 `json:"estimatedCostUsd"`
+	RequestCount     int64   `json:"requestCount"`
+	FallbackCount    int64   `json:"fallbackCount"`
+}
+
+type KnowledgeBaseModelUsage struct {
+	KnowledgeBaseID   string  `json:"knowledgeBaseId"`
+	KnowledgeBaseName string  `json:"knowledgeBaseName"`
+	DailyTokens       int64   `json:"dailyTokens"`
+	MonthlyTokens     int64   `json:"monthlyTokens"`
+	WindowTokens      int64   `json:"windowTokens"`
+	DailyCostUSD      float64 `json:"dailyCostUsd"`
+	MonthlyCostUSD    float64 `json:"monthlyCostUsd"`
+	WindowCostUSD     float64 `json:"windowCostUsd"`
+	RequestCount      int64   `json:"requestCount"`
+	FallbackCount     int64   `json:"fallbackCount"`
+}
+
+type ModelUsageByModel struct {
+	Model          string  `json:"model"`
+	Provider       string  `json:"provider"`
+	Operation      string  `json:"operation"`
+	DailyTokens    int64   `json:"dailyTokens"`
+	MonthlyTokens  int64   `json:"monthlyTokens"`
+	WindowTokens   int64   `json:"windowTokens"`
+	DailyCostUSD   float64 `json:"dailyCostUsd"`
+	MonthlyCostUSD float64 `json:"monthlyCostUsd"`
+	WindowCostUSD  float64 `json:"windowCostUsd"`
+	RequestCount   int64   `json:"requestCount"`
+	FallbackCount  int64   `json:"fallbackCount"`
+}
+
+type ModelBudgetStatus struct {
+	Policy         ModelBudgetPolicy  `json:"policy" oa:"required"`
+	DailyTokens    int64              `json:"dailyTokens"`
+	MonthlyTokens  int64              `json:"monthlyTokens"`
+	DailyCostUSD   float64            `json:"dailyCostUsd"`
+	MonthlyCostUSD float64            `json:"monthlyCostUsd"`
+	Status         string             `json:"status"`
+	Alerts         []ModelBudgetAlert `json:"alerts" oa:"required"`
+}
+
+type ModelUsageSummaryResponse struct {
+	WindowDays      int                       `json:"windowDays"`
+	Today           ModelUsageTotals          `json:"today" oa:"required"`
+	Month           ModelUsageTotals          `json:"month" oa:"required"`
+	Window          ModelUsageTotals          `json:"window" oa:"required"`
+	ByKnowledgeBase []KnowledgeBaseModelUsage `json:"byKnowledgeBase" oa:"required"`
+	ByModel         []ModelUsageByModel       `json:"byModel" oa:"required"`
+	BudgetStatuses  []ModelBudgetStatus       `json:"budgetStatuses" oa:"required"`
 }

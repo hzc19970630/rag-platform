@@ -31,7 +31,7 @@ type VisionModelSetting struct {
 }
 
 func (r *Registry) loadTenantVisionRaw(ctx context.Context, tenantID string) (string, error) {
-	if r.db == nil || strings.TrimSpace(tenantID) == "" || !r.db.Migrator().HasTable(&models.Tenant{}) {
+	if r.db == nil || strings.TrimSpace(tenantID) == "" || !r.hasTable(r.db, &models.Tenant{}, "tenants") {
 		return "", nil
 	}
 	var row models.Tenant
@@ -140,14 +140,15 @@ func (r *Registry) validateVisionCandidate(ctx context.Context, tenantID, modelN
 	if r.db == nil {
 		return apperror.Invalidf("model registry database is not configured")
 	}
-	catalog, err := r.ListCatalog(ctx, tenantID)
+	entry, provider, err := r.loadTenantEntry(ctx, tenantID, modelName)
 	if err != nil {
-		return err
-	}
-	for _, entry := range catalog {
-		if entry.Model == modelName && entry.Enabled && entry.Capability == model.CapabilityChat && entry.SupportsVision {
-			return nil
+		if err == gorm.ErrRecordNotFound {
+			return apperror.Invalidf("model %q must be an enabled chat model with supports_vision enabled", modelName)
 		}
+		return fmt.Errorf("validate vision candidate: %w", err)
 	}
-	return apperror.Invalidf("model %q must be an enabled chat model with supports_vision enabled", modelName)
+	if !entry.Enabled || !provider.Enabled || model.Capability(entry.Capability) != model.CapabilityChat || !entry.SupportsVision {
+		return apperror.Invalidf("model %q must be an enabled chat model with supports_vision enabled", modelName)
+	}
+	return nil
 }

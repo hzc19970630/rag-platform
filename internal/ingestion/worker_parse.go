@@ -50,7 +50,11 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 	}
 	ocrEntries := make([]OCROutcome, 0, 8)
 	ocrEnabled := w.ocr != nil && ocrStreamOK && w.streamChunkBytes > 0
-	if checker, ok := w.ocr.(interface {
+	if checkerKB, ok := w.ocr.(interface {
+		EnabledForKB(context.Context, string, string) bool
+	}); ok {
+		ocrEnabled = ocrEnabled && checkerKB.EnabledForKB(parseCtx, version.TenantID, version.KnowledgeBaseID)
+	} else if checker, ok := w.ocr.(interface {
 		EnabledFor(context.Context, string) bool
 	}); ok {
 		ocrEnabled = ocrEnabled && checker.EnabledFor(parseCtx, version.TenantID)
@@ -79,6 +83,9 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		ocrBlocks := make([]DocumentBlock, 0, 8)
 		replacedLayoutPages := map[int]bool{}
 		onOCR := func(page OCRPage) error {
+			if page.KnowledgeBaseID == "" {
+				page.KnowledgeBaseID = version.KnowledgeBaseID
+			}
 			entry := w.ocr.Transcribe(ocrCtx, version.TenantID, version.ContentHash, page)
 			if entry.SkipReason == OCRSkipTimeout && ocrCtx.Err() != nil {
 				entry.SkipReason = OCRSkipBudgetExhausted

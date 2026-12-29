@@ -83,10 +83,11 @@ describe("enum registry", () => {
       "model_provider_created", "model_provider_updated", "model_provider_deleted", "model_provider_tested",
       "wiki_retry", "graph_retry", "wiki_cancel", "graph_cancel",
       "chunk_edited", "ocr_page_retried", "update_vision_model", "mcp_tool",
+      "model_fallback", "model_budget_updated", "model_budget_deleted", "model_budget_warning", "model_budget_blocked",
     ]) {
       expect(AUDIT_ACTION_VALUES).toContain(action);
     }
-    for (const resource of ["membership", "model_binding", "model_provider", "pipeline"]) {
+    for (const resource of ["membership", "model_binding", "model_budget", "model_provider", "pipeline"]) {
       expect(AUDIT_RESOURCE_VALUES).toContain(resource);
     }
   });

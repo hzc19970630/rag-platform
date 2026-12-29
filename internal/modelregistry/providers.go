@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -64,15 +65,17 @@ type Provider struct {
 // CatalogEntry is one routable model. Capability and dimension are validated
 // against what the deployment can actually do.
 type CatalogEntry struct {
-	ID             string           `json:"id"`
-	Model          string           `json:"model"`
-	DisplayName    string           `json:"displayName"`
-	Capability     model.Capability `json:"capability"`
-	Version        string           `json:"version"`
-	Dimension      int              `json:"dimension"`
-	Enabled        bool             `json:"enabled"`
-	SupportsTools  bool             `json:"supportsTools"`
-	SupportsVision bool             `json:"supportsVision"`
+	ID                      string           `json:"id"`
+	Model                   string           `json:"model"`
+	DisplayName             string           `json:"displayName"`
+	Capability              model.Capability `json:"capability"`
+	Version                 string           `json:"version"`
+	Dimension               int              `json:"dimension"`
+	Enabled                 bool             `json:"enabled"`
+	SupportsTools           bool             `json:"supportsTools"`
+	SupportsVision          bool             `json:"supportsVision"`
+	InputCostPerMillionUSD  float64          `json:"inputCostPerMillionUsd"`
+	OutputCostPerMillionUSD float64          `json:"outputCostPerMillionUsd"`
 }
 
 // ProviderRoute is the resolved connection for one model. APIKey is decrypted
@@ -90,8 +93,10 @@ type ProviderRoute struct {
 	// SupportsTools is true only for chat entries that accept function schemas.
 	SupportsTools bool
 	// SupportsVision is true only for chat entries that accept image parts.
-	SupportsVision bool
-	UpdatedAt      time.Time
+	SupportsVision          bool
+	InputCostPerMillionUSD  float64
+	OutputCostPerMillionUSD float64
+	UpdatedAt               time.Time
 }
 
 // ProviderInput is the whole-provider write shape. Models replace the entry
@@ -107,14 +112,16 @@ type ProviderInput struct {
 }
 
 type CatalogEntryInput struct {
-	Model          string
-	DisplayName    string
-	Capability     string
-	Version        string
-	Dimension      int
-	Enabled        *bool
-	SupportsTools  *bool
-	SupportsVision *bool
+	Model                   string
+	DisplayName             string
+	Capability              string
+	Version                 string
+	Dimension               int
+	Enabled                 *bool
+	SupportsTools           *bool
+	SupportsVision          *bool
+	InputCostPerMillionUSD  float64
+	OutputCostPerMillionUSD float64
 }
 
 type ProviderTestResult struct {
@@ -135,18 +142,20 @@ func newProviderID(prefix string) (string, error) {
 // Source distinguishes a deployment adapter from an administrator entry without
 // exposing credentials.
 type CatalogModel struct {
-	ID             string           `json:"id"`
-	ProviderID     string           `json:"providerId"`
-	Provider       string           `json:"provider"`
-	Model          string           `json:"model"`
-	DisplayName    string           `json:"displayName"`
-	Capability     model.Capability `json:"capability"`
-	Version        string           `json:"version"`
-	Dimension      int              `json:"dimension"`
-	Source         string           `json:"source"`
-	Enabled        bool             `json:"enabled"`
-	SupportsTools  bool             `json:"supportsTools"`
-	SupportsVision bool             `json:"supportsVision"`
+	ID                      string           `json:"id"`
+	ProviderID              string           `json:"providerId"`
+	Provider                string           `json:"provider"`
+	Model                   string           `json:"model"`
+	DisplayName             string           `json:"displayName"`
+	Capability              model.Capability `json:"capability"`
+	Version                 string           `json:"version"`
+	Dimension               int              `json:"dimension"`
+	Source                  string           `json:"source"`
+	Enabled                 bool             `json:"enabled"`
+	SupportsTools           bool             `json:"supportsTools"`
+	SupportsVision          bool             `json:"supportsVision"`
+	InputCostPerMillionUSD  float64          `json:"inputCostPerMillionUsd"`
+	OutputCostPerMillionUSD float64          `json:"outputCostPerMillionUsd"`
 }
 
 // ListCatalog merges the deployment catalog with the tenant providers so a
@@ -174,25 +183,40 @@ func (r *Registry) ListCatalog(ctx context.Context, tenantID string) ([]CatalogM
 	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Order("model ASC").Find(&entries).Error; err != nil {
 		return nil, fmt.Errorf("list model catalog: %w", err)
 	}
-	providerNames := make(map[string]string, 4)
-	providersEnabled := make(map[string]bool, 4)
+	providerIDs := make([]string, 0, len(entries))
+	seenProviders := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		name, ok := providerNames[entry.ProviderID]
+		if _, dup := seenProviders[entry.ProviderID]; !dup {
+			seenProviders[entry.ProviderID] = struct{}{}
+			providerIDs = append(providerIDs, entry.ProviderID)
+		}
+	}
+	providersByID := make(map[string]models.ModelProvider, len(providerIDs))
+	if len(providerIDs) > 0 {
+		var providers []models.ModelProvider
+		if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
+			Where("id IN ?", providerIDs).
+			Find(&providers).Error; err != nil {
+			return nil, fmt.Errorf("list model providers for catalog: %w", err)
+		}
+		for _, provider := range providers {
+			providersByID[provider.ID] = provider
+		}
+	}
+	for _, entry := range entries {
+		provider, ok := providersByID[entry.ProviderID]
 		if !ok {
-			var provider models.ModelProvider
-			if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("id = ?", entry.ProviderID).Take(&provider).Error; err != nil {
-				continue
-			}
-			name = provider.Name
-			providerNames[entry.ProviderID] = name
-			providersEnabled[entry.ProviderID] = provider.Enabled
+			continue
 		}
 		result = append(result, CatalogModel{
-			ID: entry.ID, ProviderID: entry.ProviderID, Provider: name, Model: entry.Model,
+			ID: entry.ID, ProviderID: entry.ProviderID, Provider: provider.Name, Model: entry.Model,
 			DisplayName: entry.DisplayName, Capability: model.Capability(entry.Capability),
 			Version: entry.Version, Dimension: entry.Dimension, Source: "provider",
-			Enabled:       entry.Enabled && providersEnabled[entry.ProviderID],
-			SupportsTools: entry.SupportsTools, SupportsVision: entry.SupportsVision,
+			Enabled:                 entry.Enabled && provider.Enabled,
+			SupportsTools:           entry.SupportsTools,
+			SupportsVision:          entry.SupportsVision,
+			InputCostPerMillionUSD:  entry.InputCostPerMillionUSD,
+			OutputCostPerMillionUSD: entry.OutputCostPerMillionUSD,
 		})
 	}
 	return result, nil
@@ -285,33 +309,45 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("provider_id = ?", id).Find(&existing).Error; err != nil {
 		return Provider{}, fmt.Errorf("load catalog entries: %w", err)
 	}
-	kept := make(map[string]struct{}, len(entries))
+	nextByModel := make(map[string]models.ModelCatalogEntry, len(entries))
 	for _, entry := range entries {
-		kept[entry.Model] = struct{}{}
+		nextByModel[entry.Model] = entry
+	}
+	var boundModels map[string]struct{}
+	ensureBoundModels := func() (map[string]struct{}, error) {
+		if boundModels != nil {
+			return boundModels, nil
+		}
+		loaded, loadErr := r.boundModelSet(ctx, tenantID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		boundModels = loaded
+		return boundModels, nil
 	}
 	for _, old := range existing {
-		if _, ok := kept[old.Model]; !ok {
-			if bound, err := r.modelIsBound(ctx, tenantID, old.Model); err != nil {
+		nextEntry, kept := nextByModel[old.Model]
+		if !kept {
+			bound, err := ensureBoundModels()
+			if err != nil {
 				return Provider{}, err
-			} else if bound {
+			}
+			if _, isBound := bound[old.Model]; isBound {
 				return Provider{}, fmt.Errorf("%w: model %q is bound to a knowledge base", apperror.ErrConflict, old.Model)
 			}
 			continue
 		}
 		// A bound entry keeps its meaning: capability and the embedding
 		// dimension define what the stored vectors and prompts mean.
-		for _, entry := range entries {
-			if entry.Model != old.Model {
-				continue
-			}
-			if entry.Capability == old.Capability && entry.Dimension == old.Dimension {
-				continue
-			}
-			if bound, err := r.modelIsBound(ctx, tenantID, old.Model); err != nil {
-				return Provider{}, err
-			} else if bound {
-				return Provider{}, fmt.Errorf("%w: model %q is bound to a knowledge base; only its version may change", apperror.ErrConflict, old.Model)
-			}
+		if nextEntry.Capability == old.Capability && nextEntry.Dimension == old.Dimension {
+			continue
+		}
+		bound, err := ensureBoundModels()
+		if err != nil {
+			return Provider{}, err
+		}
+		if _, isBound := bound[old.Model]; isBound {
+			return Provider{}, fmt.Errorf("%w: model %q is bound to a knowledge base; only its version may change", apperror.ErrConflict, old.Model)
 		}
 	}
 	now := r.now().UTC()
@@ -333,7 +369,7 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 			byModel[row.Model] = row
 		}
 		for _, old := range existing {
-			if _, ok := kept[old.Model]; !ok {
+			if _, ok := nextByModel[old.Model]; !ok {
 				if err := tenantdb.MustScoped(tx, tenantID).Where("id = ?", old.ID).Delete(&models.ModelCatalogEntry{}).Error; err != nil {
 					return err
 				}
@@ -385,13 +421,15 @@ func (r *Registry) DeleteProvider(ctx context.Context, tenantID string, actor Ac
 	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("provider_id = ?", id).Find(&entries).Error; err != nil {
 		return fmt.Errorf("load catalog entries: %w", err)
 	}
-	for _, entry := range entries {
-		bound, err := r.modelIsBound(ctx, tenantID, entry.Model)
+	if len(entries) > 0 {
+		boundModels, err := r.boundModelSet(ctx, tenantID)
 		if err != nil {
 			return err
 		}
-		if bound {
-			return fmt.Errorf("%w: model %q is bound to a knowledge base", apperror.ErrConflict, entry.Model)
+		for _, entry := range entries {
+			if _, bound := boundModels[entry.Model]; bound {
+				return fmt.Errorf("%w: model %q is bound to a knowledge base", apperror.ErrConflict, entry.Model)
+			}
 		}
 	}
 	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("id = ?", id).Delete(&models.ModelProvider{}).Error; err != nil {
@@ -531,6 +569,7 @@ func (r *Registry) validateProviderName(ctx context.Context, tenantID, name stri
 func (r *Registry) buildEntries(ctx context.Context, tenantID, providerID string, inputs []CatalogEntryInput) ([]models.ModelCatalogEntry, error) {
 	entries := make([]models.ModelCatalogEntry, 0, len(inputs))
 	seen := make(map[string]struct{}, len(inputs))
+	names := make([]string, 0, len(inputs))
 	for _, input := range inputs {
 		name := strings.TrimSpace(input.Model)
 		if name == "" || len(name) > 128 {
@@ -569,14 +608,6 @@ func (r *Registry) buildEntries(ctx context.Context, tenantID, providerID string
 		if input.Enabled != nil {
 			enabled = *input.Enabled
 		}
-		var existing models.ModelCatalogEntry
-		err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("model = ?", name).Take(&existing).Error
-		if err == nil && existing.ProviderID != providerID {
-			return nil, fmt.Errorf("%w: model %q is already registered", apperror.ErrConflict, name)
-		}
-		if err != nil && err != gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("check model name: %w", err)
-		}
 		supportsTools := capability == model.CapabilityChat
 		if input.SupportsTools != nil {
 			supportsTools = *input.SupportsTools && capability == model.CapabilityChat
@@ -585,26 +616,72 @@ func (r *Registry) buildEntries(ctx context.Context, tenantID, providerID string
 		if input.SupportsVision != nil {
 			supportsVision = *input.SupportsVision && capability == model.CapabilityChat
 		}
+		if math.IsNaN(input.InputCostPerMillionUSD) || math.IsInf(input.InputCostPerMillionUSD, 0) || input.InputCostPerMillionUSD < 0 {
+			return nil, apperror.Invalidf("model %q input_cost_per_million_usd must be a non-negative number", name)
+		}
+		if math.IsNaN(input.OutputCostPerMillionUSD) || math.IsInf(input.OutputCostPerMillionUSD, 0) || input.OutputCostPerMillionUSD < 0 {
+			return nil, apperror.Invalidf("model %q output_cost_per_million_usd must be a non-negative number", name)
+		}
+		names = append(names, name)
 		entries = append(entries, models.ModelCatalogEntry{
 			Model: name, DisplayName: displayName, Capability: string(capability),
 			Version: version, Dimension: dimension, Enabled: enabled,
 			SupportsTools: supportsTools, SupportsVision: supportsVision,
+			InputCostPerMillionUSD:  input.InputCostPerMillionUSD,
+			OutputCostPerMillionUSD: input.OutputCostPerMillionUSD,
 		})
+	}
+	if len(names) > 0 {
+		var existing []models.ModelCatalogEntry
+		if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
+			Select("model", "provider_id").
+			Where("model IN ?", names).
+			Find(&existing).Error; err != nil {
+			return nil, fmt.Errorf("check model names: %w", err)
+		}
+		ownerByModel := make(map[string]string, len(existing))
+		for _, row := range existing {
+			ownerByModel[row.Model] = row.ProviderID
+		}
+		for _, name := range names {
+			if owner, exists := ownerByModel[name]; exists && owner != providerID {
+				return nil, fmt.Errorf("%w: model %q is already registered", apperror.ErrConflict, name)
+			}
+		}
 	}
 	return entries, nil
 }
 
-// modelIsBound reports whether any knowledge base in the tenant still routes
-// through the model. Removing a bound entry would silently break a binding.
-func (r *Registry) modelIsBound(ctx context.Context, tenantID, modelName string) (bool, error) {
-	var count int64
-	err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Model(&models.KnowledgeBase{}).
-		Where("chat_model = ? OR rerank_model = ? OR embedding_model = ?", modelName, modelName, modelName).
-		Count(&count).Error
+// boundModelSet loads all model names currently referenced by any knowledge base
+// in the tenant (primary bindings or Chat/OCR fallback chains) in a single DB
+// query and O(K) pass so provider mutations check every entry in O(1).
+func (r *Registry) boundModelSet(ctx context.Context, tenantID string) (map[string]struct{}, error) {
+	var rows []models.KnowledgeBase
+	err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
+		Select("id", "chat_model", "rerank_model", "embedding_model", "chat_fallback_models", "ocr_fallback_models").
+		Find(&rows).Error
 	if err != nil {
-		return false, fmt.Errorf("check model binding: %w", err)
+		return nil, fmt.Errorf("check model binding: %w", err)
 	}
-	return count > 0, nil
+	bound := make(map[string]struct{}, len(rows)*3)
+	for _, row := range rows {
+		if row.ChatModel != "" {
+			bound[row.ChatModel] = struct{}{}
+		}
+		if row.RerankModel != "" {
+			bound[row.RerankModel] = struct{}{}
+		}
+		if row.EmbeddingModel != "" {
+			bound[row.EmbeddingModel] = struct{}{}
+		}
+		for _, fallback := range ParseFallbackList(row.ChatFallbackModels) {
+			bound[fallback] = struct{}{}
+		}
+		for _, fallback := range ParseFallbackList(row.OCRFallbackModels) {
+			bound[fallback] = struct{}{}
+		}
+	}
+	return bound, nil
 }
 
 func providerView(row models.ModelProvider, entries []CatalogEntry) Provider {
@@ -621,6 +698,8 @@ func catalogEntryView(row models.ModelCatalogEntry) CatalogEntry {
 		Capability: model.Capability(row.Capability), Version: row.Version,
 		Dimension: row.Dimension, Enabled: row.Enabled,
 		SupportsTools: row.SupportsTools, SupportsVision: row.SupportsVision,
+		InputCostPerMillionUSD:  row.InputCostPerMillionUSD,
+		OutputCostPerMillionUSD: row.OutputCostPerMillionUSD,
 	}
 }
 

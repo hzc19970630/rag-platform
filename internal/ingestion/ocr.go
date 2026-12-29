@@ -12,7 +12,9 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -103,6 +105,14 @@ type PageCoverageEntry struct {
 	Model  string `json:"model,omitempty"`
 }
 
+// OCRModelGovernance provides optional B41 budget checks, usage recording, and
+// fallback audit logging for vision OCR calls.
+type OCRModelGovernance interface {
+	CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error)
+	RecordUsage(ctx context.Context, input modelregistry.UsageRecordInput) error
+	RecordFallbackAudit(ctx context.Context, tenantID, knowledgeBaseID, capability, fromModel, toModel, reason, requestID, actorID string)
+}
+
 type VisionOCRTranscriberOptions struct {
 	DB      *gorm.DB
 	Chatter model.Chatter
@@ -110,6 +120,11 @@ type VisionOCRTranscriberOptions struct {
 	Model string
 	// ModelResolver dynamically resolves the effective vision model for a tenant.
 	ModelResolver func(ctx context.Context, tenantID string) (string, error)
+	// ChainResolver dynamically resolves the ordered vision fallback chain for a
+	// tenant and knowledge base (B41).
+	ChainResolver func(ctx context.Context, tenantID, knowledgeBaseID string) (modelregistry.VisionRoutePlan, error)
+	// Governance enforces model budgets, records token usage, and audits OCR fallbacks.
+	Governance OCRModelGovernance
 	// PageTimeout bounds one page transcription; zero disables it.
 	PageTimeout time.Duration
 	// PromptVersion overrides OCRPromptVersion; empty uses the constant.
@@ -121,6 +136,8 @@ type visionOCRTranscriber struct {
 	chatter       model.Chatter
 	model         string
 	modelResolver func(ctx context.Context, tenantID string) (string, error)
+	chainResolver func(ctx context.Context, tenantID, knowledgeBaseID string) (modelregistry.VisionRoutePlan, error)
+	governance    OCRModelGovernance
 	pageTimeout   time.Duration
 	promptVersion string
 }
@@ -136,6 +153,7 @@ func NewVisionOCRTranscriber(options VisionOCRTranscriberOptions) OCRTranscriber
 	return &visionOCRTranscriber{
 		db: options.DB, chatter: options.Chatter,
 		model: strings.TrimSpace(options.Model), modelResolver: options.ModelResolver,
+		chainResolver: options.ChainResolver, governance: options.Governance,
 		pageTimeout: options.PageTimeout, promptVersion: version,
 	}
 }
@@ -160,8 +178,32 @@ func (t *visionOCRTranscriber) modelForTenant(ctx context.Context, tenantID stri
 
 // EnabledFor reports whether vision transcription has a configured model for tenantID.
 func (t *visionOCRTranscriber) EnabledFor(ctx context.Context, tenantID string) bool {
+	return t.EnabledForKB(ctx, tenantID, "")
+}
+
+// EnabledForKB reports whether vision transcription has at least one candidate
+// model for (tenantID, knowledgeBaseID), including KB OCR fallback chains.
+func (t *visionOCRTranscriber) EnabledForKB(ctx context.Context, tenantID, knowledgeBaseID string) bool {
 	ctx = withOCRTenant(ctx, tenantID)
-	return t.chatter != nil && t.modelForTenant(ctx, tenantID) != ""
+	if t.chatter == nil {
+		return false
+	}
+	plan := t.chainFor(ctx, tenantID, knowledgeBaseID)
+	return len(plan.Candidates) > 0
+}
+
+func (t *visionOCRTranscriber) chainFor(ctx context.Context, tenantID, knowledgeBaseID string) modelregistry.VisionRoutePlan {
+	if t.chainResolver != nil {
+		plan, err := t.chainResolver(ctx, tenantID, knowledgeBaseID)
+		if err == nil {
+			return plan
+		}
+		slog.Warn("vision_chain_resolve_failed", "tenant_id", tenantID, "knowledge_base_id", knowledgeBaseID, "error", err)
+	}
+	if modelName := t.modelForTenant(ctx, tenantID); modelName != "" {
+		return modelregistry.VisionRoutePlan{Primary: modelName, Candidates: []string{modelName}}
+	}
+	return modelregistry.VisionRoutePlan{}
 }
 
 func (t *visionOCRTranscriber) visionSpec(page OCRPage) (instruction, query, version string) {
@@ -223,57 +265,126 @@ func (t *visionOCRTranscriber) RetryPage(ctx context.Context, tenantID, contentH
 
 func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, contentHash string, page OCRPage, opts OCRTranscribeOptions) (OCRTranscript, error) {
 	ctx = withOCRTenant(ctx, tenantID)
-	modelName := t.modelForTenant(ctx, tenantID)
-	if t.chatter == nil || modelName == "" {
+	plan := t.chainFor(ctx, tenantID, page.KnowledgeBaseID)
+	if t.chatter == nil || len(plan.Candidates) == 0 {
 		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: no active vision model is configured")
-	}
-	if !model.ChatterSupportsVisionFor(ctx, t.chatter, modelName) {
-		return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: configured model %s does not support vision", modelName)
 	}
 	instruction, query, version := t.visionSpec(page)
 	cacheHash, cachePage := visionCacheKey(contentHash, page)
 	if !opts.BypassCache {
-		if text, ok := t.cached(ctx, tenantID, cacheHash, cachePage, modelName, version); ok {
-			return OCRTranscript{Text: text, Model: modelName}, nil
+		if text, cachedModel, ok := t.cachedAny(ctx, tenantID, cacheHash, cachePage, plan.Candidates, version); ok {
+			return OCRTranscript{Text: text, Model: cachedModel}, nil
 		}
 	}
-	var (
-		response model.ChatResponse
-		err      error
-	)
-	for attempt := 0; attempt < ocrMaxAttempts; attempt++ {
-		if ctx.Err() != nil {
-			return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
+	if t.governance != nil {
+		if _, budgetErr := t.governance.CheckBudget(ctx, tenantID, page.KnowledgeBaseID, "ocr", "", "system"); budgetErr != nil {
+			return OCRTranscript{SkipReason: OCRSkipBudgetExhausted}, budgetErr
 		}
-		response, err = t.completePage(ctx, modelName, instruction, query, page)
+	}
+	if plan.PreFlightFrom != "" && t.governance != nil {
+		t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", plan.PreFlightFrom, plan.Candidates[0], plan.PreFlightReason, "", "system")
+	}
+
+	primaryModel := plan.Primary
+	if primaryModel == "" {
+		primaryModel = plan.Candidates[0]
+	}
+
+	var (
+		response  model.ChatResponse
+		usedModel string
+		lastErr   error
+		anyVision bool
+	)
+	for idx, candidate := range plan.Candidates {
+		if !model.ChatterSupportsVisionFor(ctx, t.chatter, candidate) {
+			lastErr = apperror.Invalidf("vision_unavailable: configured model %s does not support vision", candidate)
+			if idx+1 < len(plan.Candidates) && t.governance != nil {
+				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, plan.Candidates[idx+1], "vision_unsupported", "", "system")
+			}
+			continue
+		}
+		anyVision = true
+		attempts := ocrMaxAttempts
+		// When backup vision models are available, try the current candidate once
+		// before failing over on 429/5xx/circuit-open so we do not double-stall.
+		if idx+1 < len(plan.Candidates) {
+			attempts = 1
+		}
+		var err error
+		for attempt := 0; attempt < attempts; attempt++ {
+			if ctx.Err() != nil {
+				return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
+			}
+			response, err = t.completePage(ctx, candidate, instruction, query, page)
+			if err == nil {
+				usedModel = candidate
+				break
+			}
+			if errors.Is(err, model.ErrVisionUnsupported) {
+				err = apperror.Invalidf("vision_unavailable: %s", err.Error())
+				break
+			}
+			if ctx.Err() != nil {
+				return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
+			}
+			if attempt+1 < attempts {
+				slog.Warn("ocr_page_retrying", "tenant_id", tenantID, "model", candidate, "page", page.PageNumber, "attempt", attempt+1, "error", err)
+				if !sleepWithContext(ctx, ocrRetryDelay) {
+					return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
+				}
+			}
+		}
 		if err == nil {
 			break
 		}
-		if errors.Is(err, model.ErrVisionUnsupported) {
-			return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, apperror.Invalidf("vision_unavailable: %s", err.Error())
+		lastErr = err
+		if idx+1 >= len(plan.Candidates) {
+			break
 		}
-		// Never retry once the outer parse/document budget is cancelled or expired.
-		if ctx.Err() != nil {
-			return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
+		reason, eligible := resilience.FallbackReason(err)
+		if errors.Is(err, model.ErrVisionUnsupported) || strings.Contains(err.Error(), "vision_unavailable") {
+			reason, eligible = "vision_unsupported", true
 		}
-		if attempt+1 < ocrMaxAttempts {
-			slog.Warn("ocr_page_retrying", "tenant_id", tenantID, "page", page.PageNumber, "attempt", attempt+1, "error", err)
-			if !sleepWithContext(ctx, ocrRetryDelay) {
-				return OCRTranscript{SkipReason: OCRSkipTimeout}, ctx.Err()
-			}
+		if !eligible || ctx.Err() != nil {
+			break
+		}
+		slog.Warn("ocr_model_fallback", "tenant_id", tenantID, "knowledge_base_id", page.KnowledgeBaseID,
+			"from_model", candidate, "to_model", plan.Candidates[idx+1], "reason", reason, "page", page.PageNumber)
+		if t.governance != nil {
+			t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidate, plan.Candidates[idx+1], reason, "", "system")
 		}
 	}
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return OCRTranscript{SkipReason: OCRSkipTimeout}, err
+
+	if usedModel == "" {
+		if !anyVision || errors.Is(lastErr, model.ErrVisionUnsupported) || (lastErr != nil && strings.Contains(lastErr.Error(), "vision_unavailable")) {
+			return OCRTranscript{SkipReason: OCRSkipVisionUnavailable}, lastErr
 		}
-		return OCRTranscript{SkipReason: OCRSkipError}, err
+		if errors.Is(lastErr, context.DeadlineExceeded) || errors.Is(lastErr, context.Canceled) {
+			return OCRTranscript{SkipReason: OCRSkipTimeout}, lastErr
+		}
+		return OCRTranscript{SkipReason: OCRSkipError}, lastErr
+	}
+	if t.governance != nil {
+		if recordErr := t.governance.RecordUsage(ctx, modelregistry.UsageRecordInput{
+			TenantID:         tenantID,
+			KnowledgeBaseID:  page.KnowledgeBaseID,
+			Operation:        "ocr",
+			Model:            usedModel,
+			PromptTokens:     response.PromptTokens,
+			CompletionTokens: response.CompletionTokens,
+			FallbackUsed:     usedModel != primaryModel || plan.PreFlightFrom != "",
+			PrimaryModel:     primaryModel,
+			ActorID:          "system",
+		}); recordErr != nil {
+			slog.Warn("ocr_usage_record_failed", "tenant_id", tenantID, "model", usedModel, "error", recordErr)
+		}
 	}
 	text := sanitizeOCRText(response.Text)
-	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, modelName, version, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil && opts.OverwriteCache {
+	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, usedModel, version, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil && opts.OverwriteCache {
 		return OCRTranscript{}, fmt.Errorf("store retried ocr cache: %w", storeErr)
 	}
-	return OCRTranscript{Text: text, Model: modelName}, nil
+	return OCRTranscript{Text: text, Model: usedModel}, nil
 }
 
 func (t *visionOCRTranscriber) completePage(ctx context.Context, modelName, instruction, query string, page OCRPage) (model.ChatResponse, error) {
@@ -306,19 +417,43 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (t *visionOCRTranscriber) cached(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion string) (string, bool) {
-	if t.db == nil || strings.TrimSpace(contentHash) == "" {
-		return "", false
+// cachedAny looks up cached OCR transcriptions across all candidate models in a
+// single SQL query and returns the highest-priority candidate's cached text.
+func (t *visionOCRTranscriber) cachedAny(ctx context.Context, tenantID, contentHash string, page int, candidates []string, promptVersion string) (string, string, bool) {
+	if t.db == nil || strings.TrimSpace(contentHash) == "" || len(candidates) == 0 {
+		return "", "", false
 	}
-	var entry models.OcrCache
+	if len(candidates) == 1 {
+		var entry models.OcrCache
+		err := tenantdb.MustScoped(t.db.WithContext(ctx), tenantID).
+			Select("model", "text").
+			Where("content_hash = ? AND page = ? AND model = ? AND prompt_version = ?",
+				contentHash, page, candidates[0], promptVersion).
+			Take(&entry).Error
+		if err != nil {
+			return "", "", false
+		}
+		return entry.Text, candidates[0], true
+	}
+	var entries []models.OcrCache
 	err := tenantdb.MustScoped(t.db.WithContext(ctx), tenantID).
-		Where("content_hash = ? AND page = ? AND model = ? AND prompt_version = ?",
-			contentHash, page, modelName, promptVersion).
-		Take(&entry).Error
-	if err != nil {
-		return "", false
+		Select("model", "text").
+		Where("content_hash = ? AND page = ? AND prompt_version = ? AND model IN ?",
+			contentHash, page, promptVersion, candidates).
+		Find(&entries).Error
+	if err != nil || len(entries) == 0 {
+		return "", "", false
 	}
-	return entry.Text, true
+	byModel := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		byModel[entry.Model] = entry.Text
+	}
+	for _, candidate := range candidates {
+		if text, ok := byModel[candidate]; ok {
+			return text, candidate, true
+		}
+	}
+	return "", "", false
 }
 
 func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion, text string, promptTokens, completionTokens int, overwrite bool) error {

@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,6 +47,26 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 			writeError(c, err)
 			return
 		}
+		if deps.Models != nil {
+			promptTokens := evalMetricInt(input.Metrics, "promptTokens", "prompt_tokens")
+			completionTokens := evalMetricInt(input.Metrics, "completionTokens", "completion_tokens")
+			if promptTokens+completionTokens > 0 {
+				evalModel := evalReportModel(input.Report)
+				if evalModel == "" {
+					evalModel = "eval"
+				}
+				_ = deps.Models.RecordUsage(c.Request.Context(), modelregistry.UsageRecordInput{
+					TenantID:         principal.TenantID,
+					KnowledgeBaseID:  input.KnowledgeBaseID,
+					Operation:        "eval",
+					Model:            evalModel,
+					PromptTokens:     promptTokens,
+					CompletionTokens: completionTokens,
+					RequestID:        principal.RequestID,
+					ActorID:          principal.SubjectID,
+				})
+			}
+		}
 		c.JSON(http.StatusCreated, views.RetrievalEvalRun(run))
 	})
 	opsGroup.GET("/quality", func(c *gin.Context) {
@@ -85,6 +107,58 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 			return
 		}
 		c.JSON(http.StatusOK, views.MCPInvocationPage(page))
+	})
+	opsGroup.GET("/model-usage", func(c *gin.Context) {
+		if deps.Models == nil {
+			writeError(c, apperror.ErrNotReady)
+			return
+		}
+		report, err := deps.Models.UsageSummary(c.Request.Context(), accessContext(c).Principal.TenantID, c.Query("knowledgeBaseId"), intQuery(c, "days"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.ModelUsageSummaryResponse(report))
+	})
+	opsGroup.GET("/model-budgets", func(c *gin.Context) {
+		if deps.Models == nil {
+			writeError(c, apperror.ErrNotReady)
+			return
+		}
+		items, err := deps.Models.ListBudgetPolicies(c.Request.Context(), accessContext(c).Principal.TenantID)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, httpapi.ModelBudgetPolicyList{Items: views.ModelBudgetPolicies(items)})
+	})
+	opsGroup.PUT("/model-budgets", func(c *gin.Context) {
+		if deps.Models == nil {
+			writeError(c, apperror.ErrNotReady)
+			return
+		}
+		var input httpapi.ModelBudgetPolicyUpsertRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		policy, err := deps.Models.UpsertBudgetPolicy(c.Request.Context(), accessContext(c).Principal.TenantID, modelActor(c), views.ModelBudgetPolicyInput(input))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.ModelBudgetPolicy(policy))
+	})
+	opsGroup.DELETE("/model-budgets", func(c *gin.Context) {
+		if deps.Models == nil {
+			writeError(c, apperror.ErrNotReady)
+			return
+		}
+		if err := deps.Models.DeleteBudgetPolicy(c.Request.Context(), accessContext(c).Principal.TenantID, modelActor(c), c.Query("knowledgeBaseId")); err != nil {
+			writeError(c, err)
+			return
+		}
+		c.Status(http.StatusNoContent)
 	})
 	opsGroup.GET("/tasks/:key", func(c *gin.Context) {
 		inspection, err := deps.Tasks.Inspect(c.Request.Context(), accessContext(c).Principal, c.Param("key"))
@@ -202,4 +276,29 @@ func prometheusLabel(value string) string {
 	value = strings.ReplaceAll(value, `\`, `\\`)
 	value = strings.ReplaceAll(value, `"`, `\"`)
 	return strings.ReplaceAll(value, "\n", `\n`)
+}
+
+func evalMetricInt(values map[string]float64, keys ...string) int {
+	for _, key := range keys {
+		if v, ok := values[key]; ok && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			if v >= float64(math.MaxInt32) {
+				return math.MaxInt32
+			}
+			return int(math.Round(v))
+		}
+	}
+	return 0
+}
+
+func evalReportModel(report json.RawMessage) string {
+	if len(report) == 0 {
+		return ""
+	}
+	var payload struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(report, &payload); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(payload.Model)
 }

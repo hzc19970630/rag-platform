@@ -279,7 +279,15 @@ func (s *Service) RetryDocumentPageOCR(ctx context.Context, principal authz.Prin
 		return OCRPageRetryResult{}, apperror.Invalidf("page_not_renderable: this file format does not support OCR review")
 	}
 	if activeModel := strings.TrimSpace(retryer.ResolveVisionModel(ctx, principal.TenantID)); activeModel == "" {
-		return OCRPageRetryResult{}, apperror.Invalidf("vision_unavailable: no active vision model is configured")
+		hasKBChain := false
+		if checkerKB, ok := s.ocr.(interface {
+			EnabledForKB(context.Context, string, string) bool
+		}); ok {
+			hasKBChain = checkerKB.EnabledForKB(ctx, principal.TenantID, document.KnowledgeBaseID)
+		}
+		if !hasKBChain {
+			return OCRPageRetryResult{}, apperror.Invalidf("vision_unavailable: no active vision model is configured")
+		}
 	}
 
 	rendered, err := s.renderVersionPage(ctx, document, version, pageNumber, "ocr")
@@ -293,6 +301,9 @@ func (s *Service) RetryDocumentPageOCR(ctx context.Context, principal authz.Prin
 	parts := make([]string, 0, len(rendered.Pages))
 	var usedModel string
 	for _, targetPage := range rendered.Pages {
+		if targetPage.KnowledgeBaseID == "" {
+			targetPage.KnowledgeBaseID = document.KnowledgeBaseID
+		}
 		transcript, retryErr := retryer.RetryPage(ctx, principal.TenantID, version.ContentHash, targetPage)
 		if retryErr != nil {
 			return OCRPageRetryResult{}, retryErr

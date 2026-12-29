@@ -238,3 +238,95 @@ func decodeBindingAudit(t *testing.T, reason string) map[string]any {
 	}
 	return payload
 }
+
+type fakeFallbackCatalog struct {
+	fakeModelCatalog
+	vision map[string]bool
+}
+
+func (f fakeFallbackCatalog) ValidateChatFallbacks(ctx context.Context, tenantID string, requested []string) ([]string, error) {
+	out := make([]string, 0, len(requested))
+	for _, m := range requested {
+		if _, err := f.ResolveBinding(ctx, tenantID, model.CapabilityChat, m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func (f fakeFallbackCatalog) ValidateOCRFallbacks(_ context.Context, _ string, requested []string) ([]string, error) {
+	out := make([]string, 0, len(requested))
+	for _, m := range requested {
+		if !f.vision[m] {
+			return nil, apperror.Invalidf("model %q does not support vision", m)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func TestFallbackModelsValidationAuditAndConfiguration(t *testing.T) {
+	db := openConfigurationTestDB(t)
+	if err := db.AutoMigrate(&models.ModelBudgetPolicy{}); err != nil {
+		t.Fatalf("automigrate budget policy: %v", err)
+	}
+	seedAuthorization(t, db)
+	principal := authz.Principal{SubjectID: "editor", TenantID: "tenant-1"}
+
+	// First test the legacy catalog path (does not implement FallbackModelCatalog).
+	legacySvc := NewService(db, mustAuthorizer(t, db), EmbeddingBinding{Model: "m-1024", Dimension: 1024})
+	legacySvc.SetModelCatalog(newFakeModelCatalog())
+	dups := []string{"chat-a", "chat-a"}
+	if _, err := legacySvc.Update(context.Background(), principal, "kb-1", UpdateInput{ChatFallbackModels: &dups}); err == nil {
+		t.Fatal("expected duplicate chat fallback rejection")
+	}
+	tooMany := []string{"chat-a", "chat-b", "c3", "c4", "c5", "c6"}
+	if _, err := legacySvc.Update(context.Background(), principal, "kb-1", UpdateInput{ChatFallbackModels: &tooMany}); err == nil {
+		t.Fatal("expected >5 chat fallback rejection")
+	}
+	ocrList := []string{"chat-a"}
+	if _, err := legacySvc.Update(context.Background(), principal, "kb-1", UpdateInput{OCRFallbackModels: &ocrList}); err == nil {
+		t.Fatal("expected ocr fallback rejection without FallbackModelCatalog")
+	}
+	validLegacy := []string{"chat-a", "chat-b"}
+	updated, err := legacySvc.Update(context.Background(), principal, "kb-1", UpdateInput{ChatFallbackModels: &validLegacy})
+	if err != nil {
+		t.Fatalf("update legacy chat fallbacks: %v", err)
+	}
+	if got := decodeFallbackModels(updated.ChatFallbackModels); len(got) != 2 || got[0] != "chat-a" || got[1] != "chat-b" {
+		t.Fatalf("unexpected decoded fallbacks: %v", got)
+	}
+
+	// Now test the full FallbackModelCatalog path with vision OCR fallbacks.
+	fullSvc := NewService(db, mustAuthorizer(t, db), EmbeddingBinding{Model: "m-1024", Dimension: 1024})
+	fullSvc.SetModelCatalog(fakeFallbackCatalog{
+		fakeModelCatalog: newFakeModelCatalog(),
+		vision:           map[string]bool{"chat-b": true},
+	})
+	badOCR := []string{"chat-a"}
+	if _, err := fullSvc.Update(context.Background(), principal, "kb-1", UpdateInput{OCRFallbackModels: &badOCR}); err == nil {
+		t.Fatal("expected non-vision OCR fallback rejection")
+	}
+	goodOCR := []string{"chat-b"}
+	updated, err = fullSvc.Update(context.Background(), principal, "kb-1", UpdateInput{OCRFallbackModels: &goodOCR})
+	if err != nil {
+		t.Fatalf("update ocr fallbacks: %v", err)
+	}
+	if got := decodeFallbackModels(updated.OCRFallbackModels); len(got) != 1 || got[0] != "chat-b" {
+		t.Fatalf("unexpected ocr fallbacks: %v", got)
+	}
+	// Clear fallbacks cleanly.
+	empty := []string{}
+	updated, err = fullSvc.Update(context.Background(), principal, "kb-1", UpdateInput{ChatFallbackModels: &empty, OCRFallbackModels: &empty})
+	if err != nil {
+		t.Fatalf("clear fallbacks: %v", err)
+	}
+	if len(decodeFallbackModels(updated.ChatFallbackModels)) != 0 || len(decodeFallbackModels(updated.OCRFallbackModels)) != 0 {
+		t.Fatalf("expected cleared fallbacks, got chat=%s ocr=%s", updated.ChatFallbackModels, updated.OCRFallbackModels)
+	}
+	// Verify invalid JSON degrades safely.
+	if len(decodeFallbackModels("{bad")) != 0 || encodeFallbackModels(nil) != "[]" {
+		t.Fatal("decode/encode fallback helpers did not handle edge cases")
+	}
+}

@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 157
+const businessRouteCount = 161
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -185,6 +185,7 @@ func TestOpenAPIDocumentsMigratedRequestBodies(t *testing.T) {
 		"POST /api/v1/knowledge-bases/{id}/members":                    "KnowledgeBaseMemberCreateRequest",
 		"PUT /api/v1/knowledge-bases/{id}/retrieval-config":            "RetrievalConfigUpdateRequest",
 		"PUT /api/v1/models/vision":                                    "VisionModelSettingUpdateRequest",
+		"PUT /api/v1/ops/model-budgets":                                "ModelBudgetPolicyUpsertRequest",
 		"POST /api/v1/search":                                          "SearchRequest",
 		"POST /api/v1/sessions":                                        "ConversationCreateRequest",
 		"POST /api/v1/sessions/{id}/messages":                          "MessageCreateRequest",
@@ -256,6 +257,7 @@ func TestOpenAPIRequestSchemasMatchContractDTOs(t *testing.T) {
 		{"POST /api/v1/tenant/members", "TenantMemberCreateRequest", contract.TenantMemberCreateRequest{}},
 		{"PATCH /api/v1/tenant/members/{userID}", "TenantMemberUpdateRequest", contract.TenantMemberUpdateRequest{}},
 		{"PATCH /api/v1/tenant/quota", "TenantQuotaUpdateRequest", contract.TenantQuotaUpdateRequest{}},
+		{"PUT /api/v1/ops/model-budgets", "ModelBudgetPolicyUpsertRequest", contract.ModelBudgetPolicyUpsertRequest{}},
 		{"POST /api/v1/wiki/pages/{pageId}/rollback", "WikiRollbackRequest", contract.WikiRollbackRequest{}},
 		{"POST /api/v1/wiki/pages/{pageId}/versions/{versionId}/review", "WikiReviewRequest", contract.WikiReviewRequest{}},
 	}
@@ -338,6 +340,9 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 		{"GET /api/v1/ops/dead-letters", "DeadLetterList", contract.DeadLetterList{}},
 		{"GET /api/v1/ops/mcp/connections", "MCPConnectionsResponse", contract.MCPConnectionsResponse{}},
 		{"GET /api/v1/ops/mcp/invocations", "MCPInvocationPage", contract.MCPInvocationPage{}},
+		{"GET /api/v1/ops/model-usage", "ModelUsageSummaryResponse", contract.ModelUsageSummaryResponse{}},
+		{"GET /api/v1/ops/model-budgets", "ModelBudgetPolicyList", contract.ModelBudgetPolicyList{}},
+		{"PUT /api/v1/ops/model-budgets", "ModelBudgetPolicy", contract.ModelBudgetPolicy{}},
 		{"POST /api/v1/ops/reconcile", "ReconcileReport", contract.ReconcileReport{}},
 		{"GET /api/v1/ops/tasks/{key}", "TaskInspection", contract.TaskInspection{}},
 		{"POST /api/v1/search", "EvidenceSet", contract.EvidenceSet{}},

@@ -45,6 +45,8 @@ type ModelBindingV1 struct {
 	EmbeddingDimension  int                 `json:"embeddingDimension"`
 	EmbeddingLocked     bool                `json:"embeddingLocked"`
 	EmbeddingLockReason string              `json:"embeddingLockReason,omitempty"`
+	ChatFallbacks       []string            `json:"chatFallbacks"`
+	OCRFallbacks        []string            `json:"ocrFallbacks"`
 }
 
 // RetrievalParamsV1 is the wire shape for resolved retrieval parameters. The
@@ -205,6 +207,8 @@ func BuildKnowledgeBaseConfigurationWithTenant(knowledgeBase models.KnowledgeBas
 		Rerank:             modelBindingEntry(knowledgeBase.RerankModel, knowledgeBase.RerankModelVersion, readOnly.Rerank.Model),
 		Embedding:          modelBindingEntry(knowledgeBase.EmbeddingModel, "", readOnly.Embedding.Model),
 		EmbeddingDimension: knowledgeBase.EmbeddingDimension,
+		ChatFallbacks:      decodeFallbackModels(knowledgeBase.ChatFallbackModels),
+		OCRFallbacks:       decodeFallbackModels(knowledgeBase.OCRFallbackModels),
 	}
 	if knowledgeBase.EmbeddingModel != "" {
 		binding.EmbeddingLocked = true

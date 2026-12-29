@@ -23,6 +23,11 @@ var TenancyAllowlist = []TenancyAllowlistEntry{
 		Reason: "retention sweep: deletes one bounded batch of expired MCP telemetry rows across all tenants",
 	},
 	{
+		File:   "internal/modelregistry/budgets.go",
+		Tables: []string{"model_usage_events"},
+		Reason: "retention sweep: deletes one bounded batch of expired model usage ledger rows across all tenants",
+	},
+	{
 		File:   "internal/conversation/event_store.go",
 		Tables: []string{"stream_events"},
 		Reason: "retention sweep: deletes one bounded batch of expired replay buffers across all tenants",

@@ -33,11 +33,15 @@ type preparedAnswer struct {
 	query        string
 	// sessionOverride is the request-tier retrieval parameter payload. It is
 	// configuration, not identity, so the async job may carry it.
-	sessionOverride string
-	history         []model.Turn
-	chatModel       string
-	answerModel     string
-	started         time.Time
+	sessionOverride  string
+	history          []model.Turn
+	chatModel        string
+	chatCandidates   []string
+	primaryChatModel string
+	preFlightFrom    string
+	preFlightReason  string
+	answerModel      string
+	started          time.Time
 }
 
 // prepare runs the pre-flight half of an answer. It returns an existing answer
@@ -76,13 +80,16 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	if err := s.checkDailyQuota(ctx, principal.TenantID); err != nil {
 		return preparedAnswer{}, nil, err
 	}
+	if err := s.checkModelBudget(ctx, principal, conversation.KnowledgeBaseID, requestID); err != nil {
+		return preparedAnswer{}, nil, err
+	}
+	plan, err := s.resolveChatRoute(ctx, principal.TenantID, conversation.KnowledgeBaseID)
+	if err != nil {
+		return preparedAnswer{}, nil, err
+	}
 	chatModel := ""
-	if s.models != nil {
-		resolved, err := s.models.ChatModel(ctx, principal.TenantID, conversation.KnowledgeBaseID)
-		if err != nil {
-			return preparedAnswer{}, nil, err
-		}
-		chatModel = resolved
+	if len(plan.Candidates) > 0 {
+		chatModel = plan.Candidates[0]
 	}
 	// Record the effective model on every terminal path, not the adapter default:
 	// a knowledge base may be bound to another model than the deployment one.
@@ -100,7 +107,9 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	return preparedAnswer{
 		conversation: conversation, principal: principal, scope: scope,
 		requestID: requestID, query: query, sessionOverride: input.SessionOverride, history: history,
-		chatModel: chatModel, answerModel: answerModel, started: started,
+		chatModel: chatModel, chatCandidates: plan.Candidates, primaryChatModel: plan.Primary,
+		preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
+		answerModel: answerModel, started: started,
 	}, nil, nil
 }
 
@@ -146,6 +155,16 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	conversation, principal, scope := prepared.conversation, prepared.principal, prepared.scope
 	requestID, query, started := prepared.requestID, prepared.query, prepared.started
 	history, chatModel, answerModel := prepared.history, prepared.chatModel, prepared.answerModel
+
+	guard := &turnOutputGuard{}
+	rawEmit := emitEvent
+	emitEvent = func(eventType string, data map[string]any) error {
+		guard.markEvent(eventType, data)
+		return rawEmit(eventType, data)
+	}
+	if prepared.preFlightFrom != "" && chatModel != "" && prepared.preFlightFrom != chatModel {
+		s.recordFallbackAudit(ctx, principal, conversation.KnowledgeBaseID, prepared.preFlightFrom, chatModel, prepared.preFlightReason, requestID)
+	}
 
 	if err := emitEvent(EventStatus, map[string]any{"state": AnswerRetrieving}); err != nil {
 		return AnswerResult{}, err
@@ -197,11 +216,28 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		return AnswerResult{}, err
 	}
 	generateCtx, cancel := context.WithTimeout(ctx, s.timeout)
-	response, evidence, generateErr := s.generateAnswer(
+	call := chatCallContext{
+		parentCtx:          ctx,
+		principal:          principal,
+		knowledgeBaseID:    conversation.KnowledgeBaseID,
+		requestID:          requestID,
+		primaryModel:       prepared.primaryChatModel,
+		preFlightFallback:  prepared.preFlightFrom != "",
+		candidates:         prepared.chatCandidates,
+		guard:              guard,
+		allowNoToolsBackup: evidence.Relevance(),
+	}
+	if len(call.candidates) == 0 {
+		call.candidates = []string{chatModel}
+	}
+	response, evidence, generateErr := s.generateAnswerWithCall(
 		generateCtx, query, registry, evidence, history, chatModel,
-		principal, scope, conversation.KnowledgeBaseID, toolMode, emitEvent,
+		principal, scope, conversation.KnowledgeBaseID, toolMode, emitEvent, call,
 	)
 	cancel()
+	if strings.TrimSpace(response.Model) != "" {
+		answerModel = response.Model
+	}
 	if generateErr != nil {
 		code := CodeModelError
 		if errors.Is(generateErr, context.DeadlineExceeded) {
@@ -365,6 +401,10 @@ func statusForCode(code string) string {
 
 // generate calls the generation adapter with the registered evidence only.
 func (s *Service) generate(ctx context.Context, query string, registry *Registry, evidence retrieval.EvidenceSet, history []model.Turn, chatModel string) (model.ChatResponse, error) {
+	return s.generateWithCall(ctx, query, registry, evidence, history, chatModel, chatCallContext{candidates: []string{chatModel}})
+}
+
+func (s *Service) generateWithCall(ctx context.Context, query string, registry *Registry, evidence retrieval.EvidenceSet, history []model.Turn, chatModel string, call chatCallContext) (model.ChatResponse, error) {
 	if s.chat == nil {
 		return model.ChatResponse{}, fmt.Errorf("no generation adapter is configured")
 	}
@@ -381,7 +421,11 @@ func (s *Service) generate(ctx context.Context, query string, registry *Registry
 	if !ok {
 		return model.ChatResponse{}, fmt.Errorf("context template is not configured")
 	}
-	return s.chat.Complete(ctx, model.ChatRequest{SystemInstruction: systemInstruction, ContextTemplate: contextTemplate, Query: query, Evidence: items, History: history, Model: chatModel})
+	response, _, err := s.completeWithFallback(ctx, call, model.ChatRequest{
+		SystemInstruction: systemInstruction, ContextTemplate: contextTemplate,
+		Query: query, Evidence: items, History: history, Model: chatModel,
+	})
+	return response, err
 }
 
 func (s *Service) systemInstruction(evidence retrieval.EvidenceSet) (string, error) {

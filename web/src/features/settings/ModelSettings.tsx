@@ -19,22 +19,28 @@ type CapabilityKey = "chat" | "rerank";
 type SelectOption = { value: string; label: string };
 type CapabilityCatalogSummary = { options: SelectOption[]; deploymentModel: string };
 
+type ModelCatalogSummary = Record<CapabilityKey, CapabilityCatalogSummary> & {
+  visionOptions: SelectOption[];
+};
+
 const capabilities: readonly CapabilityKey[] = ["chat", "rerank"];
 
-// summarizeModelCatalog partitions enabled chat/rerank catalog models and
-// deployment defaults in a single O(n) pass.
+// summarizeModelCatalog partitions enabled chat/rerank/vision catalog models
+// and deployment defaults in a single O(n) pass.
 export function summarizeModelCatalog(
   catalog: ModelCatalogEntry[],
   deploymentLabel: string,
-): Record<CapabilityKey, CapabilityCatalogSummary> {
-  const result: Record<CapabilityKey, CapabilityCatalogSummary> = {
+): ModelCatalogSummary {
+  const result: ModelCatalogSummary = {
     chat: { options: [], deploymentModel: "" },
     rerank: { options: [], deploymentModel: "" },
+    visionOptions: [],
   };
   const seen: Record<CapabilityKey, Set<string>> = {
     chat: new Set<string>(),
     rerank: new Set<string>(),
   };
+  const seenVision = new Set<string>();
 
   for (const entry of catalog) {
     if (!entry.enabled || (entry.capability !== "chat" && entry.capability !== "rerank")) continue;
@@ -42,12 +48,15 @@ export function summarizeModelCatalog(
     if (!bucket.deploymentModel && entry.source === "deployment") {
       bucket.deploymentModel = entry.model;
     }
-    if (seen[entry.capability].has(entry.model)) continue;
-    seen[entry.capability].add(entry.model);
-    bucket.options.push({
-      value: entry.model,
-      label: entry.source === "deployment" ? `${entry.model} · ${deploymentLabel}` : `${entry.model} · ${entry.provider}`,
-    });
+    const label = entry.source === "deployment" ? `${entry.model} · ${deploymentLabel}` : `${entry.model} · ${entry.provider}`;
+    if (!seen[entry.capability].has(entry.model)) {
+      seen[entry.capability].add(entry.model);
+      bucket.options.push({ value: entry.model, label });
+    }
+    if (entry.capability === "chat" && entry.supportsVision && !seenVision.has(entry.model)) {
+      seenVision.add(entry.model);
+      result.visionOptions.push({ value: entry.model, label });
+    }
   }
   return result;
 }
@@ -60,6 +69,10 @@ export function nextModelOverride(selected: string | undefined, deploymentDefaul
   return selected;
 }
 
+function sameList(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, idx) => value === right[idx]);
+}
+
 export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSaved }: Props) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -69,14 +82,23 @@ export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSave
     chat: binding.chat.source === "knowledge_base" ? binding.chat.model : "",
     rerank: binding.rerank.source === "knowledge_base" ? binding.rerank.model : "",
   };
+  const savedChatFallbacks = binding.chatFallbacks ?? [];
+  const savedOCRFallbacks = binding.ocrFallbacks ?? [];
+  const savedChatFallbacksKey = savedChatFallbacks.join("\0");
+  const savedOCRFallbacksKey = savedOCRFallbacks.join("\0");
+
   const [overrides, setOverrides] = useState<Record<CapabilityKey, string>>(savedOverrides);
+  const [chatFallbacks, setChatFallbacks] = useState<string[]>(savedChatFallbacks);
+  const [ocrFallbacks, setOcrFallbacks] = useState<string[]>(savedOCRFallbacks);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
     setOverrides({ chat: savedOverrides.chat, rerank: savedOverrides.rerank });
+    setChatFallbacks(savedChatFallbacksKey ? savedChatFallbacksKey.split("\0") : []);
+    setOcrFallbacks(savedOCRFallbacksKey ? savedOCRFallbacksKey.split("\0") : []);
     setError("");
-  }, [savedOverrides.chat, savedOverrides.rerank]);
+  }, [savedOverrides.chat, savedOverrides.rerank, savedChatFallbacksKey, savedOCRFallbacksKey]);
 
   const deploymentLabel = t("models.sourceDeployment");
   const catalogSummary = useMemo(
@@ -84,15 +106,27 @@ export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSave
     [catalog.data, deploymentLabel],
   );
 
-  const dirty = overrides.chat !== savedOverrides.chat || overrides.rerank !== savedOverrides.rerank;
+  const chatFallbacksDirty = !sameList(chatFallbacks, savedChatFallbacks);
+  const ocrFallbacksDirty = !sameList(ocrFallbacks, savedOCRFallbacks);
+  const dirty = overrides.chat !== savedOverrides.chat || overrides.rerank !== savedOverrides.rerank || chatFallbacksDirty || ocrFallbacksDirty;
 
   async function save() {
     setSaving(true);
     setError("");
     try {
+      const payload: Record<string, unknown> = {
+        chat_model: overrides.chat,
+        rerank_model: overrides.rerank,
+      };
+      if (chatFallbacksDirty) {
+        payload.chat_fallback_models = chatFallbacks;
+      }
+      if (ocrFallbacksDirty) {
+        payload.ocr_fallback_models = ocrFallbacks;
+      }
       await api(
         `/knowledge-bases/${knowledgeBaseId}`,
-        jsonInit({ chat_model: overrides.chat, rerank_model: overrides.rerank }, "PATCH"),
+        jsonInit(payload, "PATCH"),
       );
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.configuration(knowledgeBaseId) }),
@@ -151,6 +185,42 @@ export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSave
               </div>
             );
           })}
+          <div>
+            <Typography.Text strong>{t("models.chatFallbacks")}</Typography.Text>
+            <Select
+              className="settings-select"
+              mode="multiple"
+              maxCount={5}
+              aria-label={t("models.chatFallbacks")}
+              value={chatFallbacks}
+              placeholder={t("models.chatFallbacksPlaceholder")}
+              options={catalogSummary.chat.options}
+              onChange={(values: string[]) => setChatFallbacks(values)}
+              disabled={!canWrite || saving}
+              loading={catalog.isLoading}
+              showSearch
+              optionFilterProp="label"
+            />
+            <Typography.Text type="secondary">{t("models.chatFallbacksHint")}</Typography.Text>
+          </div>
+          <div>
+            <Typography.Text strong>{t("models.ocrFallbacks")}</Typography.Text>
+            <Select
+              className="settings-select"
+              mode="multiple"
+              maxCount={5}
+              aria-label={t("models.ocrFallbacks")}
+              value={ocrFallbacks}
+              placeholder={t("models.ocrFallbacksPlaceholder")}
+              options={catalogSummary.visionOptions}
+              onChange={(values: string[]) => setOcrFallbacks(values)}
+              disabled={!canWrite || saving}
+              loading={catalog.isLoading}
+              showSearch
+              optionFilterProp="label"
+            />
+            <Typography.Text type="secondary">{t("models.ocrFallbacksHint")}</Typography.Text>
+          </div>
           <EmbeddingMigration
             knowledgeBaseId={knowledgeBaseId}
             configuration={configuration}

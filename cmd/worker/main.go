@@ -20,6 +20,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection"
 	"github.com/hzc19970630/rag-platform/internal/logging"
+	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
@@ -96,8 +97,10 @@ func main() {
 	}
 	if application.Chatter != nil {
 		var resolver func(context.Context, string) (string, error)
+		var chainResolver func(context.Context, string, string) (modelregistry.VisionRoutePlan, error)
 		if application.Models != nil {
 			resolver = application.Models.ResolveVisionModel
+			chainResolver = application.Models.ResolveVisionChain
 		}
 		pipeline.SetOCR(
 			ingestion.NewVisionOCRTranscriber(ingestion.VisionOCRTranscriberOptions{
@@ -105,6 +108,8 @@ func main() {
 				Chatter:       application.Chatter,
 				Model:         strings.TrimSpace(cfg.Chat.OCRVisionModel),
 				ModelResolver: resolver,
+				ChainResolver: chainResolver,
+				Governance:    application.Models,
 				PageTimeout:   time.Duration(cfg.Chat.OCRPageTimeoutSec) * time.Second,
 			}),
 			time.Duration(cfg.Chat.OCRDocumentTimeoutSec)*time.Second,
@@ -349,6 +354,12 @@ func (m *maintenanceRunner) purgeRetentionTables(ctx context.Context) {
 	if m.lastRetentionPurge == nil {
 		m.lastRetentionPurge = map[string]time.Time{}
 	}
+	usageRetentionDays := m.cfg.Limits.AuditRetentionDays
+	if usageRetentionDays > 0 && usageRetentionDays < 90 {
+		// Retain at least 90 days of model usage rows when retention is enabled
+		// so monthly budget governance summaries are never truncated early.
+		usageRetentionDays = 90
+	}
 	groups := []retentionPurgeGroup{
 		{
 			key:  "audit",
@@ -356,6 +367,13 @@ func (m *maintenanceRunner) purgeRetentionTables(ctx context.Context) {
 			targets: []retentionPurgeTarget{
 				{logPrefix: "audit", batchSize: retentionPurgeBatchSize, purge: m.application.Authorization.PurgeAuditLogs},
 				{logPrefix: "mcp_invocation", batchSize: retentionPurgeBatchSize, purge: m.application.Ops.PurgeMCPInvocations},
+			},
+		},
+		{
+			key:  "model_usage",
+			days: usageRetentionDays,
+			targets: []retentionPurgeTarget{
+				{logPrefix: "model_usage", batchSize: retentionPurgeBatchSize, purge: m.application.Models.PurgeUsageEvents},
 			},
 		},
 		{

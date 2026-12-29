@@ -79,3 +79,32 @@ func TestGuardBulkheadIsPerTenant(t *testing.T) {
 	releaseB()
 	releaseA()
 }
+
+func TestFallbackReasonClassification(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantOK   bool
+		wantCode string
+	}{
+		{"nil", nil, false, ""},
+		{"429", ProviderStatusError(429, "too many"), true, "http_429"},
+		{"500", ProviderStatusError(500, "ise"), true, "http_500"},
+		{"503", ProviderStatusError(503, "unavail"), true, "http_503"},
+		{"circuit_open", ErrCircuitOpen, true, "circuit_open"},
+		{"transport", Retryable(errors.New("eof")), true, "transport_error"},
+		{"timeout", context.DeadlineExceeded, true, "timeout"},
+		{"400", ProviderStatusError(400, "bad req"), false, ""},
+		{"401", ProviderStatusError(401, "unauth"), false, ""},
+		{"canceled", context.Canceled, false, ""},
+		{"plain", errors.New("decode error"), false, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, ok := FallbackReason(tc.err)
+			if ok != tc.wantOK || reason != tc.wantCode {
+				t.Fatalf("FallbackReason(%v) = (%q, %v), want (%q, %v)", tc.err, reason, ok, tc.wantCode, tc.wantOK)
+			}
+		})
+	}
+}

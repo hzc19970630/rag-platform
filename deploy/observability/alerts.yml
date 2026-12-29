@@ -116,6 +116,33 @@ groups:
         annotations:
           summary: "Model errors exceeded 3 in 10 minutes"
           description: "Chat or embedding calls are failing; check provider health, quota and network from api/worker."
+      - alert: RagModelBudgetWarning
+        expr: sum(increase(model_budget_warnings_total[15m])) > 0
+        for: 1m
+        labels:
+          severity: ticket
+          service: rag-model
+        annotations:
+          summary: "Model token or cost budget warning threshold reached"
+          description: "A tenant or knowledge base crossed its daily/monthly model warning threshold. Inspect /ops Budgets & Usage."
+      - alert: RagModelBudgetExceeded
+        expr: sum(increase(model_budget_blocked_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: page
+          service: rag-model
+        annotations:
+          summary: "Model budget hard cap blocked requests"
+          description: "Requests were rejected with 429 because a tenant or knowledge base reached its configured model token/cost hard limit."
+      - alert: RagModelFallbackActive
+        expr: sum(increase(model_fallback_total[10m])) > 0
+        for: 2m
+        labels:
+          severity: ticket
+          service: rag-model
+        annotations:
+          summary: "Chat or OCR model fallback chain was triggered"
+          description: "Primary model requests failed over to a backup model due to 429, pre-first-byte 5xx, or pre-flight failure. Inspect provider health and audit logs."
       - alert: RagRetrievalQualityRegression
         expr: increase(retrieval_quality_regressions_total[1h]) > 0
         for: 1m

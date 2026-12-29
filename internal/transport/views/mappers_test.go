@@ -100,6 +100,24 @@ func TestCollectionAndInputMappers(t *testing.T) {
 	}
 	_ = ModelProviderInput(httpapi.ModelProviderUpsertRequest{Name: "p"})
 	_ = ModelProviderTestResult(modelregistry.ProviderTestResult{Healthy: true})
+	_ = VisionModelSetting(modelregistry.VisionModelSetting{Mode: "inherit"})
+	if budgets := ModelBudgetPolicies([]modelregistry.BudgetPolicy{{ID: "mbp-1", TenantID: "t1"}}); len(budgets) != 1 || budgets[0].ID != "mbp-1" {
+		t.Fatalf("model budget policies = %+v", budgets)
+	}
+	_ = ModelBudgetPolicyInput(httpapi.ModelBudgetPolicyUpsertRequest{DailyTokenWarn: 100})
+	usageView := ModelUsageSummaryResponse(modelregistry.ModelUsageSummaryReport{
+		WindowDays:      30,
+		ByKnowledgeBase: []modelregistry.KnowledgeBaseUsageSummary{{KnowledgeBaseID: "kb-1", DailyTokens: 10}},
+		ByModel:         []modelregistry.ModelUsageSummary{{Model: "m1", Operation: "chat", DailyTokens: 10}},
+		BudgetStatuses: []modelregistry.BudgetScopeStatus{{
+			Policy: modelregistry.BudgetPolicy{ID: "mbp-1"},
+			Status: "warning",
+			Alerts: []modelregistry.BudgetAlert{{Scope: "tenant", Window: "daily", Metric: "tokens", Level: "warning"}},
+		}},
+	})
+	if len(usageView.ByKnowledgeBase) != 1 || len(usageView.ByModel) != 1 || len(usageView.BudgetStatuses) != 1 || len(usageView.BudgetStatuses[0].Alerts) != 1 {
+		t.Fatalf("unexpected usage summary view: %+v", usageView)
+	}
 
 	if items := TaskDeadLetters([]models.TaskDeadLetter{{IdempotencyKey: "k"}}); len(items) != 1 {
 		t.Fatalf("dead letters = %+v", items)

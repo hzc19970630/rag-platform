@@ -29,8 +29,10 @@ import type {
   MeResponse,
   Member,
   MessageView,
+  ModelBudgetPolicyList,
   ModelCatalog,
   ModelProviderList,
+  ModelUsageSummaryResponse,
   VisionModelSetting,
   OpsMetrics,
   PresetSummary,
@@ -76,6 +78,8 @@ export const queryKeys = {
   apiKeys: ["api-keys"] as const,
   mcpConnections: (days: number) => ["ops", "mcp", "connections", days] as const,
   mcpInvocations: (filters: MCPInvocationFilters) => ["ops", "mcp", "invocations", filters] as const,
+  modelUsage: (days: number, knowledgeBaseId: string) => ["ops", "model-usage", days, knowledgeBaseId] as const,
+  modelBudgets: ["ops", "model-budgets"] as const,
   deadLetters: ["ops", "dead-letters"] as const,
   metrics: ["ops", "metrics"] as const,
   quality: ["ops", "quality"] as const,
@@ -465,6 +469,28 @@ export function useMCPConnections(days = 30, enabled = true) {
   return useQuery({
     queryKey: queryKeys.mcpConnections(days),
     queryFn: () => api<MCPConnectionsResponse>(`/ops/mcp/connections?days=${days}`),
+    enabled,
+  });
+}
+
+export function useModelUsageSummary(days = 30, knowledgeBaseId = "", enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.modelUsage(days, knowledgeBaseId),
+    queryFn: () => {
+      const params = new URLSearchParams();
+      params.set("days", String(days));
+      if (knowledgeBaseId) params.set("knowledgeBaseId", knowledgeBaseId);
+      return api<ModelUsageSummaryResponse>(`/ops/model-usage?${params.toString()}`);
+    },
+    enabled,
+  });
+}
+
+export function useModelBudgets(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.modelBudgets,
+    queryFn: () => api<ModelBudgetPolicyList>("/ops/model-budgets"),
+    select: (data) => data.items ?? [],
     enabled,
   });
 }

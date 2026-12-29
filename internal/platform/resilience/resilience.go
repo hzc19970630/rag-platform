@@ -164,12 +164,56 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+// StatusError preserves the upstream HTTP status code so callers can decide
+// whether an error is eligible for model fallback (429 / 5xx) without parsing
+// error strings.
+type StatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("model provider returned %d: %s", e.StatusCode, e.Message)
+}
+
 // ProviderStatusError classifies an HTTP status for the adapters without
 // leaking the provider response body into the retry decision.
 func ProviderStatusError(status int, message string) error {
-	err := fmt.Errorf("model provider returned %d: %s", status, message)
+	err := &StatusError{StatusCode: status, Message: message}
 	if status == 429 || status >= 500 {
 		return Retryable(err)
 	}
 	return err
+}
+
+// FallbackReason reports whether a provider failure that occurred BEFORE any
+// answer content bytes or tool-call events were emitted is eligible to switch
+// to the next ordered fallback model, returning a low-cardinality reason label.
+func FallbackReason(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	if errors.Is(err, context.Canceled) {
+		return "", false
+	}
+	if errors.Is(err, ErrCircuitOpen) {
+		return "circuit_open", true
+	}
+	var statusErr *StatusError
+	if errors.As(err, &statusErr) {
+		if statusErr.StatusCode == 429 {
+			return "http_429", true
+		}
+		if statusErr.StatusCode >= 500 && statusErr.StatusCode < 600 {
+			return fmt.Sprintf("http_%d", statusErr.StatusCode), true
+		}
+		return "", false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout", true
+	}
+	if IsRetryable(err) {
+		return "transport_error", true
+	}
+	return "", false
 }

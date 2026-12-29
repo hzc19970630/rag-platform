@@ -36,14 +36,28 @@ func (s *Service) toolsEnabled(ctx context.Context, scope authz.AuthorizationSco
 // generateAnswer keeps the legacy single-pass path when tools are disabled and
 // runs the bounded tool loop otherwise.
 func (s *Service) generateAnswer(ctx context.Context, query string, registry *Registry, evidence retrieval.EvidenceSet, history []model.Turn, chatModel string, principal authz.Principal, scope authz.AuthorizationScope, knowledgeBaseID string, toolMode bool, emitEvent func(string, map[string]any) error) (model.ChatResponse, retrieval.EvidenceSet, error) {
+	return s.generateAnswerWithCall(ctx, query, registry, evidence, history, chatModel, principal, scope, knowledgeBaseID, toolMode, emitEvent, chatCallContext{
+		parentCtx: ctx, principal: principal, knowledgeBaseID: knowledgeBaseID,
+		primaryModel: chatModel, candidates: []string{chatModel},
+	})
+}
+
+func (s *Service) generateAnswerWithCall(ctx context.Context, query string, registry *Registry, evidence retrieval.EvidenceSet, history []model.Turn, chatModel string, principal authz.Principal, scope authz.AuthorizationScope, knowledgeBaseID string, toolMode bool, emitEvent func(string, map[string]any) error, call chatCallContext) (model.ChatResponse, retrieval.EvidenceSet, error) {
 	if !toolMode {
-		response, err := s.generate(ctx, query, registry, evidence, history, chatModel)
+		response, err := s.generateWithCall(ctx, query, registry, evidence, history, chatModel, call)
 		return response, evidence, err
 	}
-	return s.generateWithTools(ctx, query, registry, evidence, history, chatModel, principal, scope, knowledgeBaseID, emitEvent)
+	return s.generateWithToolsCall(ctx, query, registry, evidence, history, chatModel, principal, scope, knowledgeBaseID, emitEvent, call)
 }
 
 func (s *Service) generateWithTools(ctx context.Context, query string, registry *Registry, evidence retrieval.EvidenceSet, history []model.Turn, chatModel string, principal authz.Principal, scope authz.AuthorizationScope, knowledgeBaseID string, emitEvent func(string, map[string]any) error) (model.ChatResponse, retrieval.EvidenceSet, error) {
+	return s.generateWithToolsCall(ctx, query, registry, evidence, history, chatModel, principal, scope, knowledgeBaseID, emitEvent, chatCallContext{
+		parentCtx: ctx, principal: principal, knowledgeBaseID: knowledgeBaseID,
+		primaryModel: chatModel, candidates: []string{chatModel},
+	})
+}
+
+func (s *Service) generateWithToolsCall(ctx context.Context, query string, registry *Registry, evidence retrieval.EvidenceSet, history []model.Turn, chatModel string, principal authz.Principal, scope authz.AuthorizationScope, knowledgeBaseID string, emitEvent func(string, map[string]any) error, call chatCallContext) (model.ChatResponse, retrieval.EvidenceSet, error) {
 	runtime := s.tools
 	tools := runtime.Registry().Specs()
 	instruction, err := s.systemInstruction(evidence)
@@ -60,6 +74,10 @@ func (s *Service) generateWithTools(ctx context.Context, query string, registry 
 	calls := 0
 	toolEvidence := false
 	var last model.ChatResponse
+	activeModel := chatModel
+	activeCall := call
+	totalPromptTokens := 0
+	totalCompletionTokens := 0
 	route := tableqa.Classify(query).Route
 	for round := 0; round <= s.toolRounds; round++ {
 		toolChoice := "auto"
@@ -70,7 +88,7 @@ func (s *Service) generateWithTools(ctx context.Context, query string, registry 
 		}
 		request := model.ChatRequest{
 			SystemInstruction: instruction, Query: query, History: current,
-			Tools: tools, ToolChoice: toolChoice, Model: chatModel,
+			Tools: tools, ToolChoice: toolChoice, Model: activeModel,
 		}
 		if round == 0 {
 			request.ContextTemplate = contextTemplate
@@ -78,33 +96,38 @@ func (s *Service) generateWithTools(ctx context.Context, query string, registry 
 		} else {
 			request.ContextTemplate = "{{query}}"
 		}
-		response, err := s.chat.Complete(ctx, request)
-		if err != nil && toolChoice == "required" {
-			// Reasoning models (DeepSeek thinking mode and similar) reject a
-			// forced tool_choice with 400. Degrade once to "auto" instead of
-			// failing the answer; the prompt still asks for table_query first.
-			request.ToolChoice = "auto"
-			response, err = s.chat.Complete(ctx, request)
-		}
+		response, selectedModel, err := s.completeWithFallback(ctx, activeCall, request)
 		if err != nil {
 			return model.ChatResponse{}, evidence, err
 		}
+		if selectedModel != "" {
+			activeModel = selectedModel
+			// Keep remaining candidates attached so if a post-tool-call failure
+			// happens in a later round, completeWithFallback enforces the guard
+			// and records model_fallback_suppressed_total instead of switching.
+			activeCall.candidates = reorderCandidatesFrom(call.candidates, selectedModel)
+		}
+		totalPromptTokens += response.PromptTokens
+		totalCompletionTokens += response.CompletionTokens
 		last = response
 		if len(response.ToolCalls) == 0 {
-			return s.retryWithCitations(ctx, registry, instruction, query, chatModel, current, response, toolEvidence, evidence), evidence, nil
+			corrected := s.retryWithCitations(ctx, registry, instruction, query, activeModel, current, response, toolEvidence, evidence, activeCall, &totalPromptTokens, &totalCompletionTokens)
+			corrected.PromptTokens = totalPromptTokens
+			corrected.CompletionTokens = totalCompletionTokens
+			return corrected, evidence, nil
 		}
 		current = append(current, model.Turn{Role: "assistant", Content: response.Text, ToolCalls: response.ToolCalls})
-		for _, call := range response.ToolCalls {
+		for _, toolCall := range response.ToolCalls {
 			if calls >= s.toolCalls {
 				current = append(current, model.Turn{
-					Role: "tool", ToolCallID: call.ID, Name: call.Name,
+					Role: "tool", ToolCallID: toolCall.ID, Name: toolCall.Name,
 					Content: `{"error":"tool_call_limit","message":"tool call budget exhausted"}`,
 				})
 				continue
 			}
 			calls++
 			if err := emitEvent(EventToolCall, map[string]any{
-				"tool": call.Name, "callId": call.ID, "arguments": truncateRunes(call.Arguments, 512),
+				"tool": toolCall.Name, "callId": toolCall.ID, "arguments": truncateRunes(toolCall.Arguments, 512),
 			}); err != nil {
 				return model.ChatResponse{}, evidence, err
 			}
@@ -113,17 +136,17 @@ func (s *Service) generateWithTools(ctx context.Context, query string, registry 
 				toolTimeout = 20 * time.Second
 			}
 			toolCtx, cancel := context.WithTimeout(ctx, toolTimeout)
-			outcome := runtime.Registry().Invoke(toolCtx, call.Name, agenttools.Scope{
+			outcome := runtime.Registry().Invoke(toolCtx, toolCall.Name, agenttools.Scope{
 				Principal: principal, Authorization: scope,
 				KnowledgeBaseID: knowledgeBaseID, TenantID: principal.TenantID,
-			}, call.Arguments)
+			}, toolCall.Arguments)
 			cancel()
 			content := outcome.Content
 			if len(outcome.Evidence) > 0 {
 				toolEvidence = true
 			}
 			for _, item := range outcome.Evidence {
-				candidate := toolCandidate(principal, knowledgeBaseID, call.ID, item)
+				candidate := toolCandidate(principal, knowledgeBaseID, toolCall.ID, item)
 				index := registry.Add(candidate)
 				evidence.Items = append(evidence.Items, candidate)
 				items = append(items, model.EvidenceItem{
@@ -134,33 +157,54 @@ func (s *Service) generateWithTools(ctx context.Context, query string, registry 
 				content = appendEvidenceBlock(content, index, item)
 			}
 			if err := emitEvent(EventToolResult, map[string]any{
-				"tool": call.Name, "callId": call.ID, "isError": outcome.IsError,
+				"tool": toolCall.Name, "callId": toolCall.ID, "isError": outcome.IsError,
 				"truncated": outcome.Truncated, "evidence": len(outcome.Evidence),
 				"contentLength": len(outcome.Content),
 			}); err != nil {
 				return model.ChatResponse{}, evidence, err
 			}
-			current = append(current, model.Turn{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: content})
+			current = append(current, model.Turn{Role: "tool", ToolCallID: toolCall.ID, Name: toolCall.Name, Content: content})
 		}
 	}
 	// The tool budget ran out while the model was still calling tools. Ask once
 	// more without tools so the answer is text built from the collected rows
 	// instead of an empty tool-call response the citation validator rejects.
-	final, finalErr := s.chat.Complete(ctx, model.ChatRequest{
-		SystemInstruction: instruction, Query: query, History: current, Model: chatModel,
+	final, _, finalErr := s.completeWithFallback(ctx, activeCall, model.ChatRequest{
+		SystemInstruction: instruction, Query: query, History: current, Model: activeModel,
 		ContextTemplate: "{{query}}",
 	})
 	if finalErr != nil {
+		last.PromptTokens = totalPromptTokens
+		last.CompletionTokens = totalCompletionTokens
 		return last, evidence, nil
 	}
-	return s.retryWithCitations(ctx, registry, instruction, query, chatModel, current, final, toolEvidence, evidence), evidence, nil
+	totalPromptTokens += final.PromptTokens
+	totalCompletionTokens += final.CompletionTokens
+	corrected := s.retryWithCitations(ctx, registry, instruction, query, activeModel, current, final, toolEvidence, evidence, activeCall, &totalPromptTokens, &totalCompletionTokens)
+	corrected.PromptTokens = totalPromptTokens
+	corrected.CompletionTokens = totalCompletionTokens
+	return corrected, evidence, nil
+}
+
+func reorderCandidatesFrom(candidates []string, active string) []string {
+	if len(candidates) <= 1 {
+		return []string{active}
+	}
+	result := make([]string, 0, len(candidates))
+	result = append(result, active)
+	for _, item := range candidates {
+		if item != "" && item != active {
+			result = append(result, item)
+		}
+	}
+	return result
 }
 
 // retryWithCitations gives one bounded second chance when a tool-backed answer
 // would fail citation validation: models drop [n] markers even though the tool
 // results carry them, and refusing a correct table value over formatting is
 // worse than asking once more with the available indexes spelled out.
-func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, instruction, query, chatModel string, history []model.Turn, response model.ChatResponse, toolEvidence bool, evidence retrieval.EvidenceSet) model.ChatResponse {
+func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, instruction, query, chatModel string, history []model.Turn, response model.ChatResponse, toolEvidence bool, evidence retrieval.EvidenceSet, call chatCallContext, totalPrompt, totalCompletion *int) model.ChatResponse {
 	if !toolEvidence || !shouldRetryCitation(response.Text, evidence) {
 		return response
 	}
@@ -176,12 +220,18 @@ func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, in
 		model.Turn{Role: "assistant", Content: response.Text},
 		model.Turn{Role: "user", Content: retryNote},
 	)
-	corrected, err := s.chat.Complete(ctx, model.ChatRequest{
+	corrected, _, err := s.completeWithFallback(ctx, call, model.ChatRequest{
 		SystemInstruction: instruction, Query: query, History: turns, Model: chatModel,
 		ContextTemplate: "{{query}}",
 	})
 	if err != nil {
 		return response
+	}
+	if totalPrompt != nil {
+		*totalPrompt += corrected.PromptTokens
+	}
+	if totalCompletion != nil {
+		*totalCompletion += corrected.CompletionTokens
 	}
 	return corrected
 }

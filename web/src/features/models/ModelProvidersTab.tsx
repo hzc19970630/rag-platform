@@ -25,6 +25,8 @@ export type DraftModel = {
   enabled: boolean;
   supportsTools: boolean;
   supportsVision: boolean;
+  inputCostPerMillionUsd?: number;
+  outputCostPerMillionUsd?: number;
 };
 
 export type Draft = {
@@ -41,7 +43,7 @@ export type Draft = {
 function emptyDraft(): Draft {
   return {
     name: "", kind: "openai_compatible", baseUrl: "", apiKey: "", apiKeySet: false,
-    healthUrl: "", enabled: true, models: [{ model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false }],
+    healthUrl: "", enabled: true, models: [{ model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0 }],
   };
 }
 
@@ -56,6 +58,8 @@ function draftFrom(provider: ModelProvider): Draft {
       version: entry.version, dimension: entry.dimension, enabled: entry.enabled,
       supportsTools: entry.supportsTools ?? entry.capability === "chat",
       supportsVision: entry.supportsVision ?? false,
+      inputCostPerMillionUsd: entry.inputCostPerMillionUsd ?? 0,
+      outputCostPerMillionUsd: entry.outputCostPerMillionUsd ?? 0,
     })),
   };
 }
@@ -78,6 +82,8 @@ export function buildProviderRequest(draft: Draft): ModelProviderUpsertRequest {
         dimension: entry.capability === "embedding" ? entry.dimension : 0, enabled: entry.enabled,
         supports_tools: entry.capability === "chat" ? entry.supportsTools : false,
         supports_vision: entry.capability === "chat" ? entry.supportsVision : false,
+        ...(typeof entry.inputCostPerMillionUsd === "number" ? { input_cost_per_million_usd: entry.inputCostPerMillionUsd } : {}),
+        ...(typeof entry.outputCostPerMillionUsd === "number" ? { output_cost_per_million_usd: entry.outputCostPerMillionUsd } : {}),
       })),
   };
 }
@@ -649,6 +655,26 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
                   onChange={(checked) => patchModel(index, { supportsVision: checked })}
                 />
               </label>
+              <label className="model-field model-field-dimension">
+                <Typography.Text type="secondary">{t("admin.modelProviders.inputCostPerMillion")}</Typography.Text>
+                <InputNumber
+                  min={0}
+                  step={0.01}
+                  precision={4}
+                  value={entry.inputCostPerMillionUsd ?? 0}
+                  onChange={(value) => patchModel(index, { inputCostPerMillionUsd: value ?? 0 })}
+                />
+              </label>
+              <label className="model-field model-field-dimension">
+                <Typography.Text type="secondary">{t("admin.modelProviders.outputCostPerMillion")}</Typography.Text>
+                <InputNumber
+                  min={0}
+                  step={0.01}
+                  precision={4}
+                  value={entry.outputCostPerMillionUsd ?? 0}
+                  onChange={(value) => patchModel(index, { outputCostPerMillionUsd: value ?? 0 })}
+                />
+              </label>
               <Button
                 danger
                 disabled={draft.models.length <= 1}
@@ -658,12 +684,13 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
               </Button>
             </Flex>
           ))}
-          <Button onClick={() => patchDraft({ models: [...draft.models, { model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false }] })}>
+          <Button onClick={() => patchDraft({ models: [...draft.models, { model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0 }] })}>
             {t("admin.modelProviders.addModel")}
           </Button>
           <Typography.Text type="secondary">{t("admin.modelProviders.embeddingHint")}</Typography.Text>
           <Typography.Text type="secondary">{t("admin.modelProviders.supportsToolsHint")}</Typography.Text>
           <Typography.Text type="secondary">{t("admin.modelProviders.supportsVisionHint")}</Typography.Text>
+          <Typography.Text type="secondary">{t("admin.modelProviders.costHint")}</Typography.Text>
           {error ? <Alert type="error" showIcon message={error} /> : null}
         </Flex>
       </Drawer>
