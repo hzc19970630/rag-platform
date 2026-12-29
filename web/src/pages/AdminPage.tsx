@@ -57,6 +57,7 @@ import { PageHeader } from "../components/PageHeader";
 import { AccessReviewsTab } from "../features/admin/AccessReviewsTab";
 import { ComplianceHardeningTab } from "../features/admin/ComplianceHardeningTab";
 import { LegalHoldsTab } from "../features/admin/LegalHoldsTab";
+import { ProvenanceAuditCard } from "../features/admin/ProvenanceAuditCard";
 import { ScimTokensCard } from "../features/admin/ScimTokensCard";
 import { ModelProvidersTab } from "../features/models/ModelProvidersTab";
 import { PresetTab } from "../features/settings/PresetTab";
@@ -612,6 +613,8 @@ export function AdminPage() {
   );
 
   const auditContent = (
+    <>
+    <ProvenanceAuditCard />
     <Card
       title={t("admin.audit.title")}
       extra={(
@@ -739,6 +742,7 @@ export function AdminPage() {
         </div>
       )}
     </Card>
+    </>
   );
 
   return (

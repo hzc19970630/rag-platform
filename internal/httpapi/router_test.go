@@ -249,8 +249,8 @@ func TestDevelopmentCORSPreflight(t *testing.T) {
 	if got := response.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(strings.ToLower(got), "idempotency-key") {
 		t.Fatalf("expected idempotency-key in CORS allow headers, got %q", got)
 	}
-	if got := response.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "Content-Disposition") || !strings.Contains(got, "X-Bundle-SHA256") {
-		t.Fatalf("expected Content-Disposition and X-Bundle-SHA256 in CORS expose headers, got %q", got)
+	if got := response.Header().Get("Access-Control-Expose-Headers"); !strings.Contains(got, "Content-Disposition") || !strings.Contains(got, "X-Bundle-SHA256") || !strings.Contains(got, "X-Provenance-SHA256") || !strings.Contains(got, "X-Provenance-Signature") {
+		t.Fatalf("expected Content-Disposition, X-Bundle-SHA256, and X-Provenance-* in CORS expose headers, got %q", got)
 	}
 }
 

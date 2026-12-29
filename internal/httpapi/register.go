@@ -41,6 +41,7 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, deps RouteDeps, logge
 	RegisterComplianceHardeningRoutes(protected, ComplianceDeps{
 		Authorization: deps.Authorization, Compliance: deps.Compliance, DLP: deps.DLP, Metrics: deps.Metrics,
 	})
+	RegisterProvenanceRoutes(protected, ProvenanceDeps{Provenance: deps.Provenance})
 	RegisterMCPRemoteRoutes(api, cfg, MCPRemoteDeps{
 		Identity: deps.Identity, Authorization: deps.Authorization, KnowledgeBase: deps.KnowledgeBase,
 		Ingestion: deps.Ingestion, Retrieval: deps.Retrieval, Conversation: deps.Conversation,

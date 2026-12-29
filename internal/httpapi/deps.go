@@ -22,6 +22,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
 	"github.com/hzc19970630/rag-platform/internal/presets"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
+	"github.com/hzc19970630/rag-platform/internal/provenance"
 	"github.com/hzc19970630/rag-platform/internal/quality"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/tenant"
@@ -130,6 +131,7 @@ type RouteDeps struct {
 	LegalHold     *legalhold.Service
 	Compliance    *compliance.Service
 	DLP           *dlp.Service
+	Provenance    *provenance.Service
 	Limiter       ratelimit.Limiter
 	DB            *gorm.DB
 	KnowledgeBase *knowledgebase.Service

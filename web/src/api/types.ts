@@ -622,3 +622,8 @@ export type DLPTestResponse = Schemas["DLPTestResponse"];
 export type EgressPolicy = Schemas["EgressPolicy"];
 export type EgressPolicyUpsertRequest = Schemas["EgressPolicyUpsertRequest"];
 export type EgressCheckResponse = Schemas["EgressCheckResponse"];
+
+export type AnswerProvenance = Schemas["AnswerProvenance"];
+export type PointInTimeSnapshot = Schemas["PointInTimeSnapshot"];
+export type ProvenanceSnapshotDocument = Schemas["ProvenanceSnapshotDocument"];
+export type ProvenanceSnapshotChunk = Schemas["ProvenanceSnapshotChunk"];

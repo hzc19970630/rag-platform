@@ -48,6 +48,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/vector"
 	"github.com/hzc19970630/rag-platform/internal/presets"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
+	"github.com/hzc19970630/rag-platform/internal/provenance"
 	"github.com/hzc19970630/rag-platform/internal/quality"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/tenant"
@@ -68,6 +69,7 @@ type Application struct {
 	LegalHold     *legalhold.Service
 	Compliance    *compliance.Service
 	DLP           *dlp.Service
+	Provenance    *provenance.Service
 	KnowledgeBase *knowledgebase.Service
 	Ingestion     *ingestion.Service
 	Index         ingestion.EvidenceIndexWriter
@@ -637,6 +639,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	return &Application{
 		DB: database, MaintenanceDB: maintenance, Identity: infra.identity, Authorization: infra.authorization,
 		AccessReview: accessReviewService, LegalHold: legalHoldService, Compliance: infra.complianceService, DLP: infra.dlpService,
+		Provenance:    provenance.NewService(database, infra.authorization),
 		KnowledgeBase: knowledgeBaseService, Ingestion: ingestionService, Index: infra.indexWriter, Tablehouse: infra.tables,
 		DataSources: dataSourceService, Projection: projectionService, Secrets: infra.credentialCipher,
 		Tasks: ingestion.NewTaskInspector(database, infra.publisher), Retrieval: retrievalService,

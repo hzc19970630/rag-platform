@@ -388,6 +388,64 @@ components:
         status:
           type: string
       type: object
+    AnswerProvenance:
+      properties:
+        answer:
+          $ref: '#/components/schemas/ProvenanceAnswerNode'
+        auditAnchors:
+          items:
+            $ref: '#/components/schemas/ProvenanceAuditAnchorNode'
+          type: array
+        chunks:
+          items:
+            $ref: '#/components/schemas/ProvenanceChunkNode'
+          type: array
+        citations:
+          items:
+            $ref: '#/components/schemas/ProvenanceCitationNode'
+          type: array
+        connectorSources:
+          items:
+            $ref: '#/components/schemas/ProvenanceConnectorSourceNode'
+          type: array
+        conversationId:
+          type: string
+        documentVersions:
+          items:
+            $ref: '#/components/schemas/ProvenanceDocumentVersionNode'
+          type: array
+        documents:
+          items:
+            $ref: '#/components/schemas/ProvenanceDocumentNode'
+          type: array
+        drift:
+          $ref: '#/components/schemas/ProvenanceDriftSummary'
+        evidencePackages:
+          items:
+            $ref: '#/components/schemas/ProvenanceEvidencePackageNode'
+          type: array
+        generatedAt:
+          format: date-time
+          type: string
+        generation:
+          $ref: '#/components/schemas/ProvenanceGenerationActivity'
+        knowledgeBaseId:
+          type: string
+        pipelineRuns:
+          items:
+            $ref: '#/components/schemas/ProvenancePipelineRunNode'
+          type: array
+        question:
+          $ref: '#/components/schemas/ProvenanceQuestionNode'
+        tableSpans:
+          items:
+            $ref: '#/components/schemas/ProvenanceTableSpanNode'
+          type: array
+        tenantId:
+          type: string
+        textIncluded:
+          type: boolean
+      type: object
     AuditChainSummary:
       properties:
         algorithm:
@@ -3801,6 +3859,40 @@ components:
           format: date-time
           type: string
       type: object
+    PointInTimeSnapshot:
+      properties:
+        chunks:
+          items:
+            $ref: '#/components/schemas/ProvenanceSnapshotChunk'
+          type: array
+        documentId:
+          type: string
+        documents:
+          items:
+            $ref: '#/components/schemas/ProvenanceSnapshotDocument'
+          type: array
+        generatedAt:
+          format: date-time
+          type: string
+        knowledgeBaseId:
+          type: string
+        knowledgeBaseName:
+          type: string
+        limit:
+          type: integer
+        offset:
+          type: integer
+        snapshotAt:
+          format: date-time
+          type: string
+        tenantId:
+          type: string
+        textIncluded:
+          type: boolean
+        totalDocuments:
+          format: int64
+          type: integer
+      type: object
     Preset:
       properties:
         description:
@@ -4010,6 +4102,474 @@ components:
           type: integer
         wikiEnabled:
           type: boolean
+      type: object
+    ProvenanceAnswerNode:
+      properties:
+        authorizationScopeVersion:
+          type: string
+        content:
+          type: string
+        contentLength:
+          type: integer
+        contentSha256:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        errorCode:
+          type: string
+        messageId:
+          type: string
+        status:
+          type: string
+        userId:
+          type: string
+      type: object
+    ProvenanceAuditAnchorNode:
+      properties:
+        action:
+          type: string
+        actorId:
+          type: string
+        allowed:
+          type: boolean
+        auditId:
+          format: int64
+          type: integer
+        chainSeq:
+          format: int64
+          type: integer
+        createdAt:
+          format: date-time
+          type: string
+        entryHash:
+          type: string
+        hashAlg:
+          type: string
+        hashKid:
+          type: string
+        resourceId:
+          type: string
+        resourceType:
+          type: string
+      type: object
+    ProvenanceChunkNode:
+      properties:
+        available:
+          type: boolean
+        chunkId:
+          type: string
+        citedRevision:
+          type: integer
+        content:
+          type: string
+        contentHash:
+          type: string
+        contentPurged:
+          type: boolean
+        createdAt:
+          format: date-time
+          type: string
+        currentRevision:
+          type: integer
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        driftStatus:
+          type: string
+        editReason:
+          type: string
+        editor:
+          type: string
+        endOffset:
+          type: integer
+        headingPath:
+          type: string
+        lifecycleStatus:
+          type: string
+        ordinal:
+          type: integer
+        pageNumber:
+          type: integer
+        sourcePath:
+          type: string
+        startOffset:
+          type: integer
+      type: object
+    ProvenanceCitationNode:
+      properties:
+        chunkId:
+          type: string
+        chunkRevision:
+          type: integer
+        citationId:
+          type: string
+        citationIndex:
+          type: integer
+        contentPurged:
+          type: boolean
+        createdAt:
+          format: date-time
+          type: string
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        driftStatus:
+          type: string
+        lifecycleStatus:
+          type: string
+        quote:
+          type: string
+        quoteSha256:
+          type: string
+        rank:
+          type: integer
+        rowEnd:
+          type: integer
+        rowStart:
+          type: integer
+        score:
+          type: number
+        sheet:
+          type: string
+        tableAssetId:
+          type: string
+      type: object
+    ProvenanceConnectorSourceNode:
+      properties:
+        connectorId:
+          type: string
+        contentHash:
+          type: string
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        externalId:
+          type: string
+        lastSyncedAt:
+          format: date-time
+          type: string
+        remotePath:
+          type: string
+        remoteVersion:
+          type: string
+        status:
+          type: string
+      type: object
+    ProvenanceDocumentNode:
+      properties:
+        available:
+          type: boolean
+        createdAt:
+          format: date-time
+          type: string
+        deletedAt:
+          format: date-time
+          type: string
+        deletedBy:
+          type: string
+        documentId:
+          type: string
+        filename:
+          type: string
+        folderId:
+          type: string
+        knowledgeBaseId:
+          type: string
+        latestVersionId:
+          type: string
+        lifecycleStatus:
+          type: string
+        metadataOnly:
+          type: boolean
+        mimeType:
+          type: string
+        ownerId:
+          type: string
+        purgeAfter:
+          format: date-time
+          type: string
+        purgedContentAt:
+          format: date-time
+          type: string
+        status:
+          type: string
+      type: object
+    ProvenanceDocumentVersionNode:
+      properties:
+        aclVersion:
+          format: int64
+          type: integer
+        available:
+          type: boolean
+        contentHash:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        indexMode:
+          type: string
+        lifecycleStatus:
+          type: string
+        parseStatus:
+          type: string
+        sizeBytes:
+          format: int64
+          type: integer
+        status:
+          type: string
+        storageMode:
+          type: string
+        version:
+          type: integer
+      type: object
+    ProvenanceDriftSummary:
+      properties:
+        chunkEditedCount:
+          type: integer
+        deletedCount:
+          type: integer
+        hasDrift:
+          type: boolean
+        newVersionCount:
+          type: integer
+        purgedCount:
+          type: integer
+        totalCitations:
+          type: integer
+        unchangedCount:
+          type: integer
+      type: object
+    ProvenanceEvidencePackageNode:
+      properties:
+        aclVersion:
+          format: int64
+          type: integer
+        contentHash:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        documentVersionId:
+          type: string
+        packageId:
+          type: string
+        publishedAt:
+          format: date-time
+          type: string
+        status:
+          type: string
+      type: object
+    ProvenanceGenerationActivity:
+      properties:
+        activityId:
+          type: string
+        citationValidation: {}
+        endedAt:
+          format: date-time
+          type: string
+        latencyMs:
+          format: int64
+          type: integer
+        model:
+          type: string
+        queryPlan: {}
+        requestId:
+          type: string
+        startedAt:
+          format: date-time
+          type: string
+        status:
+          type: string
+        tokenUsage: {}
+        userId:
+          type: string
+      type: object
+    ProvenancePipelineRunNode:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        errorCode:
+          type: string
+        pipelineRunId:
+          type: string
+        pipelineType:
+          type: string
+        requestId:
+          type: string
+        stages:
+          items:
+            $ref: '#/components/schemas/ProvenanceStageRunNode'
+          type: array
+        status:
+          type: string
+        traceId:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      type: object
+    ProvenanceQuestionNode:
+      properties:
+        content:
+          type: string
+        contentLength:
+          type: integer
+        contentSha256:
+          type: string
+        createdAt:
+          format: date-time
+          type: string
+        messageId:
+          type: string
+        userId:
+          type: string
+      type: object
+    ProvenanceSnapshotChunk:
+      properties:
+        activeRevision:
+          type: integer
+        chunkId:
+          type: string
+        content:
+          type: string
+        contentHash:
+          type: string
+        contentPurged:
+          type: boolean
+        currentRevision:
+          type: integer
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        driftStatus:
+          type: string
+        editor:
+          type: string
+        headingPath:
+          type: string
+        ordinal:
+          type: integer
+        pageNumber:
+          type: integer
+        revisionCreatedAt:
+          format: date-time
+          type: string
+        sourcePath:
+          type: string
+      type: object
+    ProvenanceSnapshotDocument:
+      properties:
+        activeAclVersion:
+          format: int64
+          type: integer
+        activeContentHash:
+          type: string
+        activeSizeBytes:
+          format: int64
+          type: integer
+        activeVersionCreatedAt:
+          format: date-time
+          type: string
+        activeVersionId:
+          type: string
+        activeVersionNumber:
+          type: integer
+        createdAt:
+          format: date-time
+          type: string
+        currentLatestVersionId:
+          type: string
+        currentLifecycleStatus:
+          type: string
+        deletedAt:
+          format: date-time
+          type: string
+        documentId:
+          type: string
+        driftStatus:
+          type: string
+        evidencePackageId:
+          type: string
+        evidencePublishedAt:
+          format: date-time
+          type: string
+        filename:
+          type: string
+        folderId:
+          type: string
+        metadataOnly:
+          type: boolean
+        mimeType:
+          type: string
+        ownerId:
+          type: string
+        pipelineRunId:
+          type: string
+        pipelineStatus:
+          type: string
+        purgedContentAt:
+          format: date-time
+          type: string
+      type: object
+    ProvenanceStageRunNode:
+      properties:
+        attempts:
+          type: integer
+        completedAt:
+          format: date-time
+          type: string
+        errorCode:
+          type: string
+        stage:
+          type: string
+        startedAt:
+          format: date-time
+          type: string
+        status:
+          type: string
+      type: object
+    ProvenanceTableSpanNode:
+      properties:
+        available:
+          type: boolean
+        createdAt:
+          format: date-time
+          type: string
+        documentId:
+          type: string
+        documentVersionId:
+          type: string
+        lifecycleStatus:
+          type: string
+        rowCount:
+          format: int64
+          type: integer
+        rowEnd:
+          type: integer
+        rowStart:
+          type: integer
+        sheet:
+          type: string
+        spanId:
+          type: string
+        storageMode:
+          type: string
+        tableAssetId:
+          type: string
       type: object
     QueryPlan:
       properties:
@@ -10249,6 +10809,82 @@ paths:
       summary: POST /api/v1/presets/{name}/{version}/clone
       tags:
         - presets
+  /api/v1/provenance/answers/{messageId}:
+    get:
+      operationId: get_provenance_answer
+      parameters:
+        - in: path
+          name: messageId
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnswerProvenance'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/provenance/answers/{messageId}
+      tags:
+        - compliance
+  /api/v1/provenance/answers/{messageId}/export:
+    get:
+      operationId: get_provenance_answer_export
+      parameters:
+        - in: path
+          name: messageId
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/octet-stream:
+              schema:
+                format: binary
+                type: string
+          description: Original file bytes with the stored MIME type
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/provenance/answers/{messageId}/export
+      tags:
+        - compliance
+  /api/v1/provenance/snapshots:
+    get:
+      operationId: get_provenance_snapshots
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PointInTimeSnapshot'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/provenance/snapshots
+      tags:
+        - compliance
   /api/v1/requests/{requestID}/events:
     get:
       operationId: get_requests_requestID_events

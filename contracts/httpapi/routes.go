@@ -560,4 +560,12 @@ var Routes = []Route{
 		Request: jsonBody((*EgressPolicyUpsertRequest)(nil)), Success: ok((*EgressPolicy)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/compliance/egress/check", OperationID: "post_compliance_egress_check", Tag: "compliance",
 		Request: jsonBody((*EgressCheckRequest)(nil)), Success: ok((*EgressCheckResponse)(nil)), Errors: commonErrors},
+
+	// provenance audit enhancement (B18: W3C PROV-O export & point-in-time evidence snapshots)
+	{Method: http.MethodGet, Path: "/api/v1/provenance/answers/{messageId}", OperationID: "get_provenance_answer", Tag: "compliance",
+		Success: ok((*AnswerProvenance)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/provenance/answers/{messageId}/export", OperationID: "get_provenance_answer_export", Tag: "compliance",
+		Success: binaryBody(), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/provenance/snapshots", OperationID: "get_provenance_snapshots", Tag: "compliance",
+		Success: ok((*PointInTimeSnapshot)(nil)), Errors: commonErrors},
 }

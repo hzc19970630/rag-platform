@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-30
+
+### Added
+
+- **B18 证据链审计增强（W3C PROV-O 导出 + 按时间点证据快照查询）**:
+  - 新增零迁移、纯 Go 标准库的 [internal/provenance](internal/provenance) 领域包：在 `tenantdb.MustScoped` 下以 ≤10 次批量 `IN` 查询（无 N+1、严格 $O(n)$）重建完整谱系 `answer → generation_activity → citation → chunk(rev)/table_span → document_version → evidence_package + pipeline_run(stages) → document → connector_item + audit_log(chainSeq/entryHash)`，覆盖 B24 分块修订漂移（`chunk_edited`）、新版本发布（`new_version_published`）、软删（`document_deleted`）、B32 `metadata_only` 保留脱敏（`content_purged`，即使 `includeText=true` 亦强制脱敏分块正文、引用摘录与受影响回答正文）、硬删除桩节点（`purged`）及 M3 拒答（0 引用）场景。
+  - 新增 W3C PROV-O 双格式确定性序列化器（JSON-LD `application/ld+json` 与 RDF/Turtle `text/turtle`）与结构/引用闭合校验器；复用 B8 `AuditChainSigner` 对导出字节流签发 `X-Provenance-SHA256`、`X-Provenance-Signature`（支持 `sha256` 与 `hmac-sha256`）、`X-Provenance-Algorithm`、`X-Provenance-Key-ID`、`X-Provenance-Node-Count` 响应头，默认 `includeText=false`；提供零第三方依赖离线验签与 PROV-O 结构校验工具 [scripts/verify_provo_export.py](scripts/verify_provo_export.py)。
+  - 新增按时间点证据快照查询与双格式导出（`GET /api/v1/provenance/snapshots?knowledgeBaseId=&at=&documentId=&format=`），还原 `at` 时刻有效文档、历史 `DocumentVersion`（兼容已 `superseded`/`deleted` 历史版本，排除 `FAILED`/操作员中止版本）、`EvidencePackage`、`PipelineRun` 与单文档级 `ChunkRevision` 快照并对比当前漂移状态。
+  - 新增 3 条受控 API 路由（`GET /api/v1/provenance/answers/{messageId}`、`GET /api/v1/provenance/answers/{messageId}/export`、`GET /api/v1/provenance/snapshots`）与 `provenance_export`/`provenance_snapshot` 审计记录，执行双层 RBAC（管理员全租户可查导出、普通成员仅限本人会话且须具备 KB `read`、查快照 403、跨租户 404）；同步 OpenAPI（218 条业务路由）、`sdk/typescript` 与 `web/src/api/generated.ts`。
+  - 前端对话页新增回答级证据链抽屉 [ProvenanceDrawer](web/src/components/ProvenanceDrawer.tsx)（漂移横幅、引用→版本→流水线→连接器全链、审计链锚点、`includeText` 开关及 JSON-LD/Turtle 一键下载），管理台「审计」页新增 [ProvenanceAuditCard](web/src/features/admin/ProvenanceAuditCard.tsx)（按消息 ID 回查答案证据链 + 按知识库/时间点查询与导出历史快照），并新增隔离实栈验收脚本 [scripts/b18_acceptance.sh](scripts/b18_acceptance.sh)（`make b18-acceptance`）。
+
 ## [0.12.0] - 2026-12-30
 
 ### Added

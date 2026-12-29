@@ -1,4 +1,5 @@
 import {
+  AuditOutlined,
   DislikeOutlined,
   FileTextOutlined,
   LikeOutlined,
@@ -28,6 +29,7 @@ import { queryKeys, useMessages } from "../api/hooks";
 import type { Citation, Conversation, MessageView, StreamEvent } from "../api/types";
 import { answerFailureText, statusLabel } from "../utils/enums";
 import { formatTime } from "../utils/format";
+import { ProvenanceDrawer } from "./ProvenanceDrawer";
 import { LoadingBlock, QueryFallback } from "./QueryFallback";
 import { VirtualMessageList } from "./VirtualMessageList";
 
@@ -71,6 +73,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   const [streamError, setStreamError] = useState("");
   const [streamPhase, setStreamPhase] = useState<AnswerStreamPhase>();
   const [citationDrawer, setCitationDrawer] = useState<{ title: string; citations: Citation[] }>();
+  const [provenanceMessageId, setProvenanceMessageId] = useState<string | undefined>(undefined);
   const mounted = useRef(true);
   const activeStream = useRef<AbortController | null>(null);
 
@@ -207,6 +210,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
                   conversationId={conversation.id}
                   onOpenCitation={openCitation}
                   onShowCitations={(citations) => setCitationDrawer({ title: conversation.title || t("chat.untitled"), citations })}
+                  onShowProvenance={(messageId) => setProvenanceMessageId(messageId)}
                 />
               );
             case "pending":
@@ -317,12 +321,23 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
           </ul>
         )}
       </Drawer>
+
+      <ProvenanceDrawer
+        messageId={provenanceMessageId}
+        onClose={() => setProvenanceMessageId(undefined)}
+      />
     </div>
   );
 }
 
-function MessageBubble(props: { item: MessageView; conversationId: string; onOpenCitation: (citation: Citation) => void; onShowCitations: (citations: Citation[]) => void }) {
-  const { item, conversationId, onOpenCitation, onShowCitations } = props;
+function MessageBubble(props: {
+  item: MessageView;
+  conversationId: string;
+  onOpenCitation: (citation: Citation) => void;
+  onShowCitations: (citations: Citation[]) => void;
+  onShowProvenance: (messageId: string) => void;
+}) {
+  const { item, conversationId, onOpenCitation, onShowCitations, onShowProvenance } = props;
   const { t } = useTranslation();
   const { message: toast } = App.useApp();
   const [rating, setRating] = useState("");
@@ -400,6 +415,15 @@ function MessageBubble(props: { item: MessageView; conversationId: string; onOpe
               onClick={() => void submitRating("unhelpful")}
             >
               {t("chat.feedbackUnhelpful")}
+            </Button>
+            <Button
+              data-testid="message-provenance-btn"
+              size="small"
+              type="text"
+              icon={<AuditOutlined />}
+              onClick={() => onShowProvenance(item.message.id)}
+            >
+              {t("provenance.viewChain")}
             </Button>
           </Space>
         )}

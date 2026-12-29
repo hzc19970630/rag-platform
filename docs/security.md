@@ -22,6 +22,7 @@
 - 评估并启用 `TENANT_RLS_MODE=enforce`。
 - 启用外部 KMS 信封加密（`KMS_PROVIDER=vault|http`）与对象存储服务端加密（`S3_SSE_MODE=s3|kms`）。
 - 配置独立 `AUDIT_HMAC_KEY` 将防篡改审计链升级为 `hmac-sha256`，并定期执行 `POST /api/v1/audit/verify` 与签章归档导出。
+- 监管审计场景下通过 `GET /api/v1/provenance/answers/{messageId}/export` 与 `GET /api/v1/provenance/snapshots` 导出签章 W3C PROV-O（JSON-LD / RDF Turtle）证据链（默认 `includeText=false`，对已进入 `metadata_only`/清除状态的文档恒强制脱敏），并可用 `scripts/verify_provo_export.py` 离线验签。
 - 启用 `MODEL_EGRESS_MODE=enforce` 与 `MODEL_EGRESS_ALLOWLIST` 约束外部模型出口并阻断 SSRF / 云元数据地址。
 - 按需在管理台「合规加固」页启用 PII/DLP 脱敏或阻断策略。
 - 启用数据库备份/PITR 与对象存储版本化。

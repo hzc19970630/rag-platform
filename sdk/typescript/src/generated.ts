@@ -2246,6 +2246,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/provenance/answers/{messageId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/provenance/answers/{messageId} */
+        get: operations["get_provenance_answer"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/provenance/answers/{messageId}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/provenance/answers/{messageId}/export */
+        get: operations["get_provenance_answer_export"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/provenance/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/provenance/snapshots */
+        get: operations["get_provenance_snapshots"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/requests/{requestID}/events": {
         parameters: {
             query?: never;
@@ -3014,6 +3065,27 @@ export interface components {
             lastUsedAt?: string;
             rateLimitPerMinute?: number;
             status?: string;
+        };
+        AnswerProvenance: {
+            answer?: components["schemas"]["ProvenanceAnswerNode"];
+            auditAnchors?: components["schemas"]["ProvenanceAuditAnchorNode"][];
+            chunks?: components["schemas"]["ProvenanceChunkNode"][];
+            citations?: components["schemas"]["ProvenanceCitationNode"][];
+            connectorSources?: components["schemas"]["ProvenanceConnectorSourceNode"][];
+            conversationId?: string;
+            documentVersions?: components["schemas"]["ProvenanceDocumentVersionNode"][];
+            documents?: components["schemas"]["ProvenanceDocumentNode"][];
+            drift?: components["schemas"]["ProvenanceDriftSummary"];
+            evidencePackages?: components["schemas"]["ProvenanceEvidencePackageNode"][];
+            /** Format: date-time */
+            generatedAt?: string;
+            generation?: components["schemas"]["ProvenanceGenerationActivity"];
+            knowledgeBaseId?: string;
+            pipelineRuns?: components["schemas"]["ProvenancePipelineRunNode"][];
+            question?: components["schemas"]["ProvenanceQuestionNode"];
+            tableSpans?: components["schemas"]["ProvenanceTableSpanNode"][];
+            tenantId?: string;
+            textIncluded?: boolean;
         };
         AuditChainSummary: {
             algorithm: string;
@@ -4704,6 +4776,23 @@ export interface components {
             /** Format: date-time */
             updatedAt?: string;
         };
+        PointInTimeSnapshot: {
+            chunks?: components["schemas"]["ProvenanceSnapshotChunk"][];
+            documentId?: string;
+            documents?: components["schemas"]["ProvenanceSnapshotDocument"][];
+            /** Format: date-time */
+            generatedAt?: string;
+            knowledgeBaseId?: string;
+            knowledgeBaseName?: string;
+            limit?: number;
+            offset?: number;
+            /** Format: date-time */
+            snapshotAt?: string;
+            tenantId?: string;
+            textIncluded?: boolean;
+            /** Format: int64 */
+            totalDocuments?: number;
+        };
         Preset: {
             description?: string;
             displayName?: string;
@@ -4813,6 +4902,266 @@ export interface components {
             /** Format: int64 */
             wikiAppliedEpoch?: number;
             wikiEnabled?: boolean;
+        };
+        ProvenanceAnswerNode: {
+            authorizationScopeVersion?: string;
+            content?: string;
+            contentLength?: number;
+            contentSha256?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            errorCode?: string;
+            messageId?: string;
+            status?: string;
+            userId?: string;
+        };
+        ProvenanceAuditAnchorNode: {
+            action?: string;
+            actorId?: string;
+            allowed?: boolean;
+            /** Format: int64 */
+            auditId?: number;
+            /** Format: int64 */
+            chainSeq?: number;
+            /** Format: date-time */
+            createdAt?: string;
+            entryHash?: string;
+            hashAlg?: string;
+            hashKid?: string;
+            resourceId?: string;
+            resourceType?: string;
+        };
+        ProvenanceChunkNode: {
+            available?: boolean;
+            chunkId?: string;
+            citedRevision?: number;
+            content?: string;
+            contentHash?: string;
+            contentPurged?: boolean;
+            /** Format: date-time */
+            createdAt?: string;
+            currentRevision?: number;
+            documentId?: string;
+            documentVersionId?: string;
+            driftStatus?: string;
+            editReason?: string;
+            editor?: string;
+            endOffset?: number;
+            headingPath?: string;
+            lifecycleStatus?: string;
+            ordinal?: number;
+            pageNumber?: number;
+            sourcePath?: string;
+            startOffset?: number;
+        };
+        ProvenanceCitationNode: {
+            chunkId?: string;
+            chunkRevision?: number;
+            citationId?: string;
+            citationIndex?: number;
+            contentPurged?: boolean;
+            /** Format: date-time */
+            createdAt?: string;
+            documentId?: string;
+            documentVersionId?: string;
+            driftStatus?: string;
+            lifecycleStatus?: string;
+            quote?: string;
+            quoteSha256?: string;
+            rank?: number;
+            rowEnd?: number;
+            rowStart?: number;
+            score?: number;
+            sheet?: string;
+            tableAssetId?: string;
+        };
+        ProvenanceConnectorSourceNode: {
+            connectorId?: string;
+            contentHash?: string;
+            documentId?: string;
+            documentVersionId?: string;
+            externalId?: string;
+            /** Format: date-time */
+            lastSyncedAt?: string;
+            remotePath?: string;
+            remoteVersion?: string;
+            status?: string;
+        };
+        ProvenanceDocumentNode: {
+            available?: boolean;
+            /** Format: date-time */
+            createdAt?: string;
+            /** Format: date-time */
+            deletedAt?: string;
+            deletedBy?: string;
+            documentId?: string;
+            filename?: string;
+            folderId?: string;
+            knowledgeBaseId?: string;
+            latestVersionId?: string;
+            lifecycleStatus?: string;
+            metadataOnly?: boolean;
+            mimeType?: string;
+            ownerId?: string;
+            /** Format: date-time */
+            purgeAfter?: string;
+            /** Format: date-time */
+            purgedContentAt?: string;
+            status?: string;
+        };
+        ProvenanceDocumentVersionNode: {
+            /** Format: int64 */
+            aclVersion?: number;
+            available?: boolean;
+            contentHash?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            documentId?: string;
+            documentVersionId?: string;
+            indexMode?: string;
+            lifecycleStatus?: string;
+            parseStatus?: string;
+            /** Format: int64 */
+            sizeBytes?: number;
+            status?: string;
+            storageMode?: string;
+            version?: number;
+        };
+        ProvenanceDriftSummary: {
+            chunkEditedCount?: number;
+            deletedCount?: number;
+            hasDrift?: boolean;
+            newVersionCount?: number;
+            purgedCount?: number;
+            totalCitations?: number;
+            unchangedCount?: number;
+        };
+        ProvenanceEvidencePackageNode: {
+            /** Format: int64 */
+            aclVersion?: number;
+            contentHash?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            documentVersionId?: string;
+            packageId?: string;
+            /** Format: date-time */
+            publishedAt?: string;
+            status?: string;
+        };
+        ProvenanceGenerationActivity: {
+            activityId?: string;
+            citationValidation?: unknown;
+            /** Format: date-time */
+            endedAt?: string;
+            /** Format: int64 */
+            latencyMs?: number;
+            model?: string;
+            queryPlan?: unknown;
+            requestId?: string;
+            /** Format: date-time */
+            startedAt?: string;
+            status?: string;
+            tokenUsage?: unknown;
+            userId?: string;
+        };
+        ProvenancePipelineRunNode: {
+            /** Format: date-time */
+            createdAt?: string;
+            documentId?: string;
+            documentVersionId?: string;
+            errorCode?: string;
+            pipelineRunId?: string;
+            pipelineType?: string;
+            requestId?: string;
+            stages?: components["schemas"]["ProvenanceStageRunNode"][];
+            status?: string;
+            traceId?: string;
+            /** Format: date-time */
+            updatedAt?: string;
+        };
+        ProvenanceQuestionNode: {
+            content?: string;
+            contentLength?: number;
+            contentSha256?: string;
+            /** Format: date-time */
+            createdAt?: string;
+            messageId?: string;
+            userId?: string;
+        };
+        ProvenanceSnapshotChunk: {
+            activeRevision?: number;
+            chunkId?: string;
+            content?: string;
+            contentHash?: string;
+            contentPurged?: boolean;
+            currentRevision?: number;
+            documentId?: string;
+            documentVersionId?: string;
+            driftStatus?: string;
+            editor?: string;
+            headingPath?: string;
+            ordinal?: number;
+            pageNumber?: number;
+            /** Format: date-time */
+            revisionCreatedAt?: string;
+            sourcePath?: string;
+        };
+        ProvenanceSnapshotDocument: {
+            /** Format: int64 */
+            activeAclVersion?: number;
+            activeContentHash?: string;
+            /** Format: int64 */
+            activeSizeBytes?: number;
+            /** Format: date-time */
+            activeVersionCreatedAt?: string;
+            activeVersionId?: string;
+            activeVersionNumber?: number;
+            /** Format: date-time */
+            createdAt?: string;
+            currentLatestVersionId?: string;
+            currentLifecycleStatus?: string;
+            /** Format: date-time */
+            deletedAt?: string;
+            documentId?: string;
+            driftStatus?: string;
+            evidencePackageId?: string;
+            /** Format: date-time */
+            evidencePublishedAt?: string;
+            filename?: string;
+            folderId?: string;
+            metadataOnly?: boolean;
+            mimeType?: string;
+            ownerId?: string;
+            pipelineRunId?: string;
+            pipelineStatus?: string;
+            /** Format: date-time */
+            purgedContentAt?: string;
+        };
+        ProvenanceStageRunNode: {
+            attempts?: number;
+            /** Format: date-time */
+            completedAt?: string;
+            errorCode?: string;
+            stage?: string;
+            /** Format: date-time */
+            startedAt?: string;
+            status?: string;
+        };
+        ProvenanceTableSpanNode: {
+            available?: boolean;
+            /** Format: date-time */
+            createdAt?: string;
+            documentId?: string;
+            documentVersionId?: string;
+            lifecycleStatus?: string;
+            /** Format: int64 */
+            rowCount?: number;
+            rowEnd?: number;
+            rowStart?: number;
+            sheet?: string;
+            spanId?: string;
+            storageMode?: string;
+            tableAssetId?: string;
         };
         QueryPlan: {
             authorizationScopeVersion?: string;
@@ -10013,6 +10362,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PresetDetail"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_provenance_answer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                messageId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AnswerProvenance"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_provenance_answer_export: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                messageId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Original file bytes with the stored MIME type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_provenance_snapshots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PointInTimeSnapshot"];
                 };
             };
             400: components["responses"]["BadRequest"];
