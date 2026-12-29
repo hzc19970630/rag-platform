@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="brandBg" x1="12%" y1="0%" x2="88%" y2="100%">
+      <stop offset="0%" stop-color="#0b8a47" />
+      <stop offset="55%" stop-color="#056D37" />
+      <stop offset="100%" stop-color="#034B25" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#brandBg)" />
+  <path
+    fill="#ffffff"
+    fill-rule="evenodd"
+    d="M20 15h14.5c7.2 0 11.8 4.2 11.8 10.4 0 4.6-2.5 8.1-6.8 9.6L47 49h-7.6l-6.6-12.8H26.5V49H20V15Zm6.5 5.4v10.4h7.5c3.6 0 5.7-2 5.7-5.2s-2.1-5.2-5.7-5.2h-7.5Z"
+  />
+</svg>
