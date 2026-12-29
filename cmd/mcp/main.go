@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	configassets "github.com/hzc19970630/rag-platform/config"
 	"github.com/hzc19970630/rag-platform/internal/buildinfo"
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -60,7 +62,61 @@ func newMCPServer(client *apiClient, registry *prompts.Registry) *mcp.Server {
 	registerTools(server, client)
 	registerResources(server, client)
 	registerPrompts(server, client, registry)
+	registerToolAllowlistMiddleware(server, client)
 	return server
+}
+
+func registerToolAllowlistMiddleware(server *mcp.Server, api *apiClient) {
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch method {
+			case "tools/list":
+				res, err := next(ctx, method, req)
+				if err != nil {
+					return nil, err
+				}
+				listRes, ok := res.(*mcp.ListToolsResult)
+				if !ok {
+					return res, nil
+				}
+				allowed, err := api.allowedMCPTools(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if len(allowed) > 0 {
+					filtered := make([]*mcp.Tool, 0, len(listRes.Tools))
+					for _, tool := range listRes.Tools {
+						if mcptools.AllowsTool(allowed, tool.Name) {
+							filtered = append(filtered, tool)
+						}
+					}
+					listRes.Tools = filtered
+				}
+				return listRes, nil
+			case "tools/call":
+				callReq, ok := req.(*mcp.CallToolRequest)
+				if ok && callReq.Params != nil {
+					toolName := strings.TrimSpace(callReq.Params.Name)
+					allowed, err := api.isToolAllowed(ctx, toolName)
+					if err != nil {
+						return &mcp.CallToolResult{
+							IsError: true,
+							Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}},
+						}, nil
+					}
+					if !allowed {
+						return &mcp.CallToolResult{
+							IsError: true,
+							Content: []mcp.Content{&mcp.TextContent{
+								Text: fmt.Sprintf("rag api 403 forbidden: mcp tool %q is not allowed by this API key", toolName),
+							}},
+						}, nil
+					}
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
 }
 
 func loadPromptRegistry(dir string) (*prompts.Registry, error) {

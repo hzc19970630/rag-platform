@@ -278,16 +278,26 @@ func TestAPIKeyLifecycleAndValidation(t *testing.T) {
 	if _, _, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{Name: "bad-limit-high", RateLimitPerMinute: &badTooHigh}); err == nil {
 		t.Fatal("excessive rateLimitPerMinute must be rejected")
 	}
+	if _, _, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{Name: "bad-mcp-tool", AllowedMCPTools: []string{"search", "not_a_real_tool"}}); err == nil {
+		t.Fatal("unknown allowedMcpTools entry must be rejected")
+	}
+	if _, _, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{Name: "blank-mcp-tool", AllowedMCPTools: []string{""}}); err == nil {
+		t.Fatal("blank allowedMcpTools entry must be rejected")
+	}
 
 	limit60 := 60
 	view, token, err := service.CreateAPIKey(ctx, owner, CreateAPIKeyInput{
-		Name: "ci", Capabilities: []string{"chat"}, KnowledgeBaseIDs: []string{"kb-a"}, RateLimitPerMinute: &limit60,
+		Name: "ci", Capabilities: []string{"chat"}, KnowledgeBaseIDs: []string{"kb-a"},
+		AllowedMCPTools: []string{" search ", "get_citation", "search"}, RateLimitPerMinute: &limit60,
 	})
 	if err != nil {
 		t.Fatalf("CreateAPIKey: %v", err)
 	}
 	if !strings.HasPrefix(token, "rk_") || view.ID == "" || view.Name != "ci" {
 		t.Fatalf("api key = %+v token = %q", view, token)
+	}
+	if len(view.AllowedMCPTools) != 2 || view.AllowedMCPTools[0] != "search" || view.AllowedMCPTools[1] != "get_citation" {
+		t.Fatalf("view.AllowedMCPTools = %+v, want [search get_citation]", view.AllowedMCPTools)
 	}
 	if view.RateLimitPerMinute == nil || *view.RateLimitPerMinute != 60 {
 		t.Fatalf("view.RateLimitPerMinute = %v, want 60", view.RateLimitPerMinute)
@@ -303,6 +313,9 @@ func TestAPIKeyLifecycleAndValidation(t *testing.T) {
 	if len(principal.APIKeyKnowledgeBaseIDs) != 1 || principal.APIKeyKnowledgeBaseIDs[0] != "kb-a" {
 		t.Fatalf("api key scope = %+v", principal.APIKeyKnowledgeBaseIDs)
 	}
+	if len(principal.APIKeyAllowedMCPTools) != 2 || principal.APIKeyAllowedMCPTools[0] != "search" || principal.APIKeyAllowedMCPTools[1] != "get_citation" {
+		t.Fatalf("principal.APIKeyAllowedMCPTools = %+v, want [search get_citation]", principal.APIKeyAllowedMCPTools)
+	}
 	if principal.APIKeyRateLimitPerMinute != 60 {
 		t.Fatalf("APIKeyRateLimitPerMinute = %d, want 60", principal.APIKeyRateLimitPerMinute)
 	}
@@ -311,7 +324,7 @@ func TestAPIKeyLifecycleAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListAPIKeys: %v", err)
 	}
-	if len(keys) != 1 || keys[0].ID != view.ID {
+	if len(keys) != 1 || keys[0].ID != view.ID || len(keys[0].AllowedMCPTools) != 2 {
 		t.Fatalf("api keys = %+v", keys)
 	}
 

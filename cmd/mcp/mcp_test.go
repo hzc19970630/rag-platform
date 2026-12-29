@@ -592,3 +592,71 @@ func TestMCPPromptsListAndGet(t *testing.T) {
 		t.Fatal("evidence_review missing required args must fail")
 	}
 }
+
+func TestAllowedMCPToolsFiltersListAndRejectsDisallowedCalls(t *testing.T) {
+	log := &requestLog{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/me", func(w http.ResponseWriter, r *http.Request) {
+		log.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"principal":{"subjectId":"u1","tenantId":"t1","credentialType":"api_key","allowedMcpTools":["search","list_documents","get_citation"]},"scope":{"knowledgeBaseIds":["kb1"]}}`)
+	})
+	mux.HandleFunc("/api/v1/search", func(w http.ResponseWriter, r *http.Request) {
+		log.record(r)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"schemaVersion":"EvidenceSetV1","query":"q","items":[{"chunkId":"c1","documentId":"d1","knowledgeBaseId":"kb1","content":"hello"}]}`)
+	})
+	mux.HandleFunc("/api/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		log.record(r)
+		t.Fatalf("disallowed ask tool must not reach POST /api/v1/sessions")
+	})
+	mux.HandleFunc("/api/v1/knowledge-bases", func(w http.ResponseWriter, r *http.Request) {
+		log.record(r)
+		t.Fatalf("single-KB resolution via /me should not require GET /api/v1/knowledge-bases")
+	})
+
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	session := connectTestClient(t, newAPIClient(server.URL+"/api/v1", "test-key", 10*time.Second))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	gotNames := make([]string, 0, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		gotNames = append(gotNames, tool.Name)
+	}
+	if len(gotNames) != 3 {
+		t.Fatalf("filtered ListTools = %v, want 3 tools", gotNames)
+	}
+
+	// Single-KB search omits knowledgeBaseId and resolves kb1 from /me scope.
+	searchRes, searchOut := callTool(t, session, "search", map[string]any{"query": "hello"})
+	if searchRes.IsError || searchOut["evidence"] == nil {
+		t.Fatalf("allowed search failed: err=%v out=%v", searchRes.IsError, searchOut)
+	}
+
+	// resources/list succeeds with empty resource roots instead of failing 403 when list_knowledge_bases is disallowed.
+	resList, err := session.ListResources(ctx, nil)
+	if err != nil || len(resList.Resources) != 0 {
+		t.Fatalf("restricted ListResources = (%+v, %v), want empty nil err", resList, err)
+	}
+
+	// Calling disallowed tools returns a deterministic MCP tool error without hitting backend endpoints.
+	for _, disallowed := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "ask", args: map[string]any{"knowledgeBaseId": "kb1", "question": "hello"}},
+		{name: "table_query", args: map[string]any{"knowledgeBaseId": "kb1", "question": "sum"}},
+		{name: "list_knowledge_bases", args: map[string]any{}},
+	} {
+		res, _ := callTool(t, session, disallowed.name, disallowed.args)
+		if !res.IsError {
+			t.Fatalf("disallowed tool %q must return IsError=true", disallowed.name)
+		}
+	}
+}

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **B43 MCP 细粒度工具白名单 (`allowedMcpTools`)**:
+  - 新增迁移 `0052_b43_api_key_allowed_mcp_tools`（`api_keys.allowed_mcp_tools` 默认 `'[]'`，向后兼容旧 Key）与共享闭合工具集包 [mcptools](internal/contracts/mcptools)，并在 [identity](internal/identity/service.go) 与 [contracts/httpapi](contracts/httpapi/types.go) 校验、存储和暴露该白名单。
+  - 在 [httpapi](internal/httpapi/middleware.go) 与 [authz](internal/authz/audit.go) 为非空允许列表执行路由级 + 请求头双向拦截，拒绝未授权或伪造工具调用（403）、写入 `audit_logs`（`action=mcp_tool`）并透出至 `/ops/mcp/connections`；[cmd/mcp](cmd/mcp) 经 `/api/v1/me` 动态按白名单裁剪 `tools/list` 露出并在 `tools/call` 确定性拒绝越权调用（单库 Key 免 `list_knowledge_bases` 权限自动从 `/me` 解析 KB）。
+  - Web 工作台 [McpPage](web/src/pages/McpPage.tsx)、[OpsApiKeysTab](web/src/features/ops/OpsApiKeysTab.tsx) 与 [OpsMcpTab](web/src/features/ops/OpsMcpTab.tsx) 接入白名单配置、只读检索预设、`/me` 自检适配与运维标注；新增 [b43_acceptance.sh](scripts/b43_acceptance.sh)（`make b43-acceptance`）。
 - **B3-B1 OIDC 组/角色 Claim 映射**:
   - 新增 `OIDC_GROUP_CLAIMS`（逗号分隔路径，默认 `groups,roles,realm_access.roles`，支持 Okta `groups`、Azure AD/Entra `roles`/`groups` 与 Keycloak `realm_access.roles`/`resource_access.<client>.roles` 等嵌套及字面路径）、`OIDC_GROUP_ROLE_MAP`（分号分隔 `group=role`，取最高权限角色 `owner > admin > member > viewer`）与 `OIDC_DEFAULT_ROLE` 配置及启动校验（[internal/config](internal/config)）。
   - 抽取共享角色映射辅助 [roles.go](internal/identity/roles.go)，扩展 [oidc.go](internal/identity/oidc.go) 与 [service.go](internal/identity/service.go) / [application.go](internal/app/application.go)（接入 `authorization.BumpRevision`）：配置 `OIDC_GROUP_ROLE_MAP` 时按 claim 开通或同步更新成员角色，角色降级同事务撤销既有 `auth_sessions` 并写 `update_member` 审计、刷新授权缓存；未命中且无 `OIDC_DEFAULT_ROLE` 时 fail-closed 返回 403 并撤销该租户既有会话。未配置 `OIDC_GROUP_ROLE_MAP` 时完整保留既有手工成员角色与登录路径。

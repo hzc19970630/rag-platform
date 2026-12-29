@@ -51,6 +51,7 @@ type MCPConnectionSummary struct {
 	Status              string
 	Capabilities        []string
 	KnowledgeBaseIDs    []string
+	AllowedMCPTools     []string
 	RateLimitPerMinute  *int
 	ExpiresAt           *time.Time
 	RevokedAt           *time.Time

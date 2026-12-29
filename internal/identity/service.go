@@ -15,6 +15,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
 )
@@ -44,6 +45,7 @@ type CreateAPIKeyInput struct {
 	Name               string     `json:"name"`
 	Capabilities       []string   `json:"capabilities"`
 	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	AllowedMCPTools    []string   `json:"allowedMcpTools,omitempty"`
 	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
 	ExpiresAt          *time.Time `json:"expiresAt"`
 }
@@ -54,6 +56,7 @@ type APIKeyView struct {
 	KeyPrefix          string     `json:"keyPrefix"`
 	Capabilities       []string   `json:"capabilities"`
 	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	AllowedMCPTools    []string   `json:"allowedMcpTools,omitempty"`
 	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
 	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
 	RevokedAt          *time.Time `json:"revokedAt,omitempty"`
@@ -458,6 +461,10 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 			return APIKeyView{}, "", apperror.Invalidf("unsupported capability %q", capability)
 		}
 	}
+	allowedMCPTools, err := mcptools.NormalizeAllowlist(input.AllowedMCPTools)
+	if err != nil {
+		return APIKeyView{}, "", apperror.Invalidf("%s", err.Error())
+	}
 	if input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now()) {
 		return APIKeyView{}, "", apperror.Invalidf("expiresAt must be in the future")
 	}
@@ -490,11 +497,15 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 	}
 	capabilitiesJSON, _ := json.Marshal(capabilities)
 	knowledgeBasesJSON, _ := json.Marshal(input.KnowledgeBaseIDs)
-	row := models.APIKey{ID: id, TenantID: principal.TenantID, CreatedBy: principal.SubjectID, Name: input.Name, KeyPrefix: prefix, KeyHash: s.hashAPIKey(prefix + "_" + secret), Capabilities: string(capabilitiesJSON), KnowledgeBaseIDs: string(knowledgeBasesJSON), RateLimitPerMinute: rateLimit, ExpiresAt: input.ExpiresAt}
+	allowedMCPToolsJSON, _ := json.Marshal(allowedMCPTools)
+	row := models.APIKey{ID: id, TenantID: principal.TenantID, CreatedBy: principal.SubjectID, Name: input.Name, KeyPrefix: prefix, KeyHash: s.hashAPIKey(prefix + "_" + secret), Capabilities: string(capabilitiesJSON), KnowledgeBaseIDs: string(knowledgeBasesJSON), AllowedMCPTools: string(allowedMCPToolsJSON), RateLimitPerMinute: rateLimit, ExpiresAt: input.ExpiresAt}
 	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
 		return APIKeyView{}, "", fmt.Errorf("create api key: %w", err)
 	}
 	auditReason := "capabilities=" + strings.Join(capabilities, ",")
+	if len(allowedMCPTools) > 0 {
+		auditReason += ";allowedMcpTools=" + strings.Join(allowedMCPTools, ",")
+	}
 	if rateLimit != nil {
 		auditReason += fmt.Sprintf(";rateLimitPerMinute=%d", *rateLimit)
 	}
@@ -569,6 +580,7 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 		CredentialType:           "api_key",
 		CredentialID:             row.ID,
 		APIKeyKnowledgeBaseIDs:   decodeStringArray(row.KnowledgeBaseIDs),
+		APIKeyAllowedMCPTools:    decodeStringArray(row.AllowedMCPTools),
 		APIKeyRateLimitPerMinute: rateLimit,
 	}, nil
 }
@@ -595,9 +607,14 @@ func apiKeyView(row models.APIKey) APIKeyView {
 		value := *row.RateLimitPerMinute
 		rateLimit = &value
 	}
+	var allowedMCPTools []string
+	if decoded := decodeStringArray(row.AllowedMCPTools); len(decoded) > 0 {
+		allowedMCPTools = decoded
+	}
 	return APIKeyView{
 		ID: row.ID, Name: row.Name, KeyPrefix: row.KeyPrefix,
 		Capabilities: decodeStringArray(row.Capabilities), KnowledgeBaseIDs: decodeStringArray(row.KnowledgeBaseIDs),
+		AllowedMCPTools:    allowedMCPTools,
 		RateLimitPerMinute: rateLimit,
 		ExpiresAt:          row.ExpiresAt, RevokedAt: row.RevokedAt, LastUsedAt: row.LastUsedAt, CreatedAt: row.CreatedAt,
 	}

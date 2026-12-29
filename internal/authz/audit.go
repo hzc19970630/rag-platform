@@ -2,6 +2,7 @@ package authz
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -110,11 +111,47 @@ func (s *Service) PurgeAuditLogs(ctx context.Context, before time.Time, limit in
 }
 
 func (s *Service) recordAudit(ctx context.Context, principal Principal, action, object string, allowed bool, reason string) error {
+	if s == nil || s.auditStore == nil {
+		return nil
+	}
 	if principal.CredentialType == "api_key" {
 		reason += ";credential=api_key:" + principal.CredentialID
 	}
 	return s.auditStore.Create(ctx, models.AuditLog{
 		TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: action, ResourceType: "path", ResourceID: object, Allowed: allowed, Reason: reason,
 		RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent,
+	})
+}
+
+// RecordMCPToolDenied persists a fail-closed denial audit row when an API key
+// attempts an MCP tool outside its configured allowedMcpTools allowlist.
+func (s *Service) RecordMCPToolDenied(ctx context.Context, principal Principal, tool, targetPath string) error {
+	if s == nil || s.auditStore == nil {
+		return nil
+	}
+	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
+		return nil
+	}
+	reason := fmt.Sprintf("mcp_tool_denied:tool=%s;path=%s", strings.TrimSpace(tool), strings.TrimSpace(targetPath))
+	if principal.CredentialType == "api_key" && principal.CredentialID != "" {
+		reason += ";credential=api_key:" + principal.CredentialID
+	}
+	resourceType := "path"
+	resourceID := targetPath
+	if principal.CredentialID != "" {
+		resourceType = "api_key"
+		resourceID = principal.CredentialID
+	}
+	return s.auditStore.Create(ctx, models.AuditLog{
+		TenantID:     principal.TenantID,
+		ActorID:      principal.SubjectID,
+		Action:       "mcp_tool",
+		ResourceType: resourceType,
+		ResourceID:   resourceID,
+		Allowed:      false,
+		Reason:       reason,
+		RequestID:    principal.RequestID,
+		IPAddress:    principal.IPAddress,
+		UserAgent:    principal.UserAgent,
 	})
 }

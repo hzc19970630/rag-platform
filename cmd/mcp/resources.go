@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -33,7 +34,12 @@ func registerResources(server *mcp.Server, api *apiClient) {
 					clientInfo = init.ClientInfo
 				}
 			}
-			ctx = withMCPTelemetry(ctx, "resources:list", clientInfo)
+			ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourcesList, clientInfo)
+			if allowed, err := api.isToolAllowed(ctx, mcptools.ListKnowledgeBases); err != nil {
+				return nil, err
+			} else if !allowed {
+				return &mcp.ListResourcesResult{Resources: []*mcp.Resource{}}, nil
+			}
 			var payload struct {
 				Items []struct {
 					ID          string `json:"id"`
@@ -69,7 +75,7 @@ func registerResources(server *mcp.Server, api *apiClient) {
 		Description: "Summary metadata and accessible document count for one knowledge base.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		ctx = withMCPTelemetry(ctx, "resource:knowledge_base", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourceKnowledgeBase, req.ClientInfo())
 		kbID, ok := parseKBResourceURI(req.Params.URI)
 		if !ok {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
@@ -98,7 +104,7 @@ func registerResources(server *mcp.Server, api *apiClient) {
 		Description: "Metadata, current version and pipeline status for one authorized document inside a knowledge base.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		ctx = withMCPTelemetry(ctx, "resource:document", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourceDocument, req.ClientInfo())
 		kbID, docID, ok := parseDocMetaResourceURI(req.Params.URI)
 		if !ok {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
@@ -126,7 +132,7 @@ func registerResources(server *mcp.Server, api *apiClient) {
 		Description: "Normalized parsed content blocks for one document after its current version reaches EVIDENCE_READY.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		ctx = withMCPTelemetry(ctx, "resource:content", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourceContent, req.ClientInfo())
 		docID, ok := parseDocContentResourceURI(req.Params.URI)
 		if !ok {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)

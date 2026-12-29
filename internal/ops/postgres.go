@@ -289,6 +289,7 @@ func (s *PostgresStore) MCPConnections(ctx context.Context, tenantID string, now
 			Status:             status,
 			Capabilities:       decodeJSONStrings(key.Capabilities),
 			KnowledgeBaseIDs:   decodeJSONStrings(key.KnowledgeBaseIDs),
+			AllowedMCPTools:    decodeJSONStrings(key.AllowedMCPTools),
 			RateLimitPerMinute: rateLimit,
 			ExpiresAt:          key.ExpiresAt,
 			RevokedAt:          key.RevokedAt,

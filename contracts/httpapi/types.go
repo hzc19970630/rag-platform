@@ -17,11 +17,12 @@ type Error struct {
 
 // PrincipalView is the safe projection of an authenticated principal.
 type PrincipalView struct {
-	SubjectID      string   `json:"subjectId"`
-	TenantID       string   `json:"tenantId"`
-	Capabilities   []string `json:"capabilities,omitempty"`
-	CredentialType string   `json:"credentialType,omitempty"`
-	CredentialID   string   `json:"credentialId,omitempty"`
+	SubjectID       string   `json:"subjectId"`
+	TenantID        string   `json:"tenantId"`
+	Capabilities    []string `json:"capabilities,omitempty"`
+	CredentialType  string   `json:"credentialType,omitempty"`
+	CredentialID    string   `json:"credentialId,omitempty"`
+	AllowedMCPTools []string `json:"allowedMcpTools,omitempty"`
 }
 
 // FolderAccessView describes the folder subtree grants inside one knowledge base.
@@ -91,6 +92,7 @@ type APIKeyCreateRequest struct {
 	Name               string     `json:"name" oa:"required"`
 	Capabilities       []string   `json:"capabilities"`
 	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	AllowedMCPTools    []string   `json:"allowedMcpTools,omitempty"`
 	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
 	ExpiresAt          *time.Time `json:"expiresAt"`
 }
@@ -101,6 +103,7 @@ type APIKey struct {
 	KeyPrefix          string     `json:"keyPrefix"`
 	Capabilities       []string   `json:"capabilities"`
 	KnowledgeBaseIDs   []string   `json:"knowledgeBaseIds"`
+	AllowedMCPTools    []string   `json:"allowedMcpTools,omitempty"`
 	RateLimitPerMinute *int       `json:"rateLimitPerMinute,omitempty"`
 	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
 	RevokedAt          *time.Time `json:"revokedAt,omitempty"`
@@ -2025,6 +2028,7 @@ type MCPConnectionSummary struct {
 	Status              string           `json:"status"`
 	Capabilities        []string         `json:"capabilities"`
 	KnowledgeBaseIDs    []string         `json:"knowledgeBaseIds"`
+	AllowedMCPTools     []string         `json:"allowedMcpTools,omitempty"`
 	RateLimitPerMinute  *int             `json:"rateLimitPerMinute,omitempty"`
 	ExpiresAt           *time.Time       `json:"expiresAt,omitempty"`
 	RevokedAt           *time.Time       `json:"revokedAt,omitempty"`

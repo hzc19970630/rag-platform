@@ -68,6 +68,7 @@ describe("ops mcp connections tab", () => {
             status: "active",
             capabilities: ["knowledge_base:read", "chat"],
             knowledgeBaseIds: ["kb-1"],
+            allowedMcpTools: ["search", "list_documents"],
             rateLimitPerMinute: 60,
             createdAt: "2026-12-28T00:00:00Z",
             totalCalls: 4,
@@ -113,6 +114,7 @@ describe("ops mcp connections tab", () => {
 
     fireEvent.click(await screen.findByText(i18n.t("ops.mcpConnections")));
     expect(await screen.findByText("mcp-finance")).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("ops.mcpToolWhitelistCount", { count: 2 }))).toBeInTheDocument();
     expect(screen.getByText("Cursor/1.2")).toBeInTheDocument();
     expect(screen.getByText("42ms")).toBeInTheDocument();
 

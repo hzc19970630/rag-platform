@@ -31,6 +31,23 @@ func TestKnownCapabilityClosedSet(t *testing.T) {
 	}
 }
 
+func TestKnownMCPToolsClosedSet(t *testing.T) {
+	tools := KnownMCPTools()
+	if len(tools) != 11 {
+		t.Fatalf("KnownMCPTools count = %d, want 11 (%v)", len(tools), tools)
+	}
+	for _, tool := range tools {
+		if !KnownMCPTool(tool) {
+			t.Fatalf("KnownMCPTool(%q) = false, want true", tool)
+		}
+	}
+	for _, bad := range []string{"", "ASK", "admin_probe", "resources:list"} {
+		if KnownMCPTool(bad) {
+			t.Fatalf("KnownMCPTool(%q) = true, want false", bad)
+		}
+	}
+}
+
 func TestIntersect(t *testing.T) {
 	tests := []struct {
 		name  string

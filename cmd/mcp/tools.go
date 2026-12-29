@@ -11,6 +11,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/hzc19970630/rag-platform/internal/agenttools/builtin"
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 )
 
 const (
@@ -73,10 +74,10 @@ type tableQueryInput struct {
 
 func registerTools(server *mcp.Server, api *apiClient) {
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_knowledge_bases",
+		Name:        mcptools.ListKnowledgeBases,
 		Description: "List knowledge bases visible to the configured API key.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ listKnowledgeBasesInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "list_knowledge_bases", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.ListKnowledgeBases, req.ClientInfo())
 		var output any
 		if err := api.doJSON(ctx, http.MethodGet, "/knowledge-bases", nil, &output); err != nil {
 			return nil, nil, err
@@ -85,10 +86,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_documents",
+		Name:        mcptools.ListDocuments,
 		Description: "List documents in one knowledge base with their processing status and current version. Read-only and cursor-paginated.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in listDocumentsInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "list_documents", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.ListDocuments, req.ClientInfo())
 		kbID, err := api.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
 		if err != nil {
 			return nil, nil, err
@@ -115,10 +116,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "get_document",
+		Name:        mcptools.GetDocument,
 		Description: "Read one document's metadata, current version and pipeline stages.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "get_document", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.GetDocument, req.ClientInfo())
 		docID, ok := cleanPathSegment(in.DocumentID)
 		if !ok {
 			if strings.TrimSpace(in.DocumentID) == "" {
@@ -135,10 +136,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "get_document_content",
+		Name:        mcptools.GetDocumentContent,
 		Description: "Read the parsed content preview (normalized blocks) for one document. Only available after the current version reaches EVIDENCE_READY.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "get_document_content", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.GetDocumentContent, req.ClientInfo())
 		docID, ok := cleanPathSegment(in.DocumentID)
 		if !ok {
 			if strings.TrimSpace(in.DocumentID) == "" {
@@ -155,10 +156,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "search",
+		Name:        mcptools.Search,
 		Description: "Retrieve authorized evidence chunks from one knowledge base. Returns chunk ids, document ids, quotes and source locations.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "search", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.Search, req.ClientInfo())
 		if strings.TrimSpace(in.Query) == "" {
 			return nil, nil, fmt.Errorf("query is required")
 		}
@@ -187,10 +188,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "ask",
+		Name:        mcptools.Ask,
 		Description: "Ask a question against a knowledge base and return the final answer with validated citations. Creates a session when sessionId is absent.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in askInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "ask", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.Ask, req.ClientInfo())
 		if strings.TrimSpace(in.Question) == "" {
 			return nil, nil, fmt.Errorf("question is required")
 		}
@@ -212,10 +213,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "get_document_status",
+		Name:        mcptools.GetDocumentStatus,
 		Description: "Read a document's processing status, current version and pipeline stages.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentStatusInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "get_document_status", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.GetDocumentStatus, req.ClientInfo())
 		docID, ok := cleanPathSegment(in.DocumentID)
 		if !ok {
 			if strings.TrimSpace(in.DocumentID) == "" {
@@ -232,10 +233,10 @@ func registerTools(server *mcp.Server, api *apiClient) {
 	})
 
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "get_citation",
+		Name:        mcptools.GetCitation,
 		Description: "Read the source chunk behind a search result or answer citation. The server re-checks document authorization.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in citationInput) (*mcp.CallToolResult, any, error) {
-		ctx = withMCPTelemetry(ctx, "get_citation", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.GetCitation, req.ClientInfo())
 		chunkID, ok := cleanPathSegment(in.ChunkID)
 		if !ok {
 			if strings.TrimSpace(in.ChunkID) == "" {

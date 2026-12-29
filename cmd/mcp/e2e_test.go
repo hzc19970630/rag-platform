@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -251,5 +253,78 @@ func TestQuickstartE2E(t *testing.T) {
 		Arguments: map[string]string{"question": "What is hybrid recall?", "answer": "Combines keyword and vector search.", "citations": chunkID},
 	}); err != nil || len(gotPrompt.Messages) != 1 {
 		t.Fatalf("GetPrompt(evidence_review) failed: res=%+v err=%v", gotPrompt, err)
+	}
+}
+
+// TestRestrictedMCPAllowlistE2E validates B43 against a live stack using a
+// restricted API key (RAG_E2E_RESTRICTED_API_KEY) allowing search,
+// list_documents and get_citation while denying ask/table_query/list_knowledge_bases.
+func TestRestrictedMCPAllowlistE2E(t *testing.T) {
+	if os.Getenv("RAG_E2E") != "1" || os.Getenv("RAG_E2E_RESTRICTED_API_KEY") == "" {
+		t.Skip("set RAG_E2E=1 and RAG_E2E_RESTRICTED_API_KEY to run the B43 allowlist E2E")
+	}
+	apiURL := os.Getenv("RAG_API_URL")
+	restrictedKey := os.Getenv("RAG_E2E_RESTRICTED_API_KEY")
+	knowledgeBaseID := os.Getenv("RAG_KNOWLEDGE_BASE_ID")
+	if apiURL == "" || knowledgeBaseID == "" {
+		t.Fatal("RAG_API_URL and RAG_KNOWLEDGE_BASE_ID are required")
+	}
+	session := connectTestClient(t, newAPIClient(apiURL, restrictedKey, 60*time.Second))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	gotNames := make([]string, 0, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		gotNames = append(gotNames, tool.Name)
+	}
+	sort.Strings(gotNames)
+	wantNames := []string{"get_citation", "list_documents", "search"}
+	if len(gotNames) != len(wantNames) || strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("filtered ListTools = %v, want %v", gotNames, wantNames)
+	}
+	resList, err := session.ListResources(ctx, nil)
+	if err != nil || len(resList.Resources) != 0 {
+		t.Fatalf("restricted ListResources = (%+v, %v), want empty nil err", resList, err)
+	}
+
+	// Single-KB search omits knowledgeBaseId and works without list_knowledge_bases.
+	searchRes, searchOut := callToolE2E(t, session, "search", map[string]any{"query": "hybrid recall"})
+	if searchRes.IsError {
+		t.Fatalf("restricted search failed: %s", toolErrorText(searchRes))
+	}
+	evidence, _ := searchOut["evidence"].(map[string]any)
+	items, _ := evidence["items"].([]any)
+	if len(items) == 0 {
+		t.Fatalf("restricted search returned no evidence: %v", searchOut)
+	}
+	firstItem, _ := items[0].(map[string]any)
+	chunkID, _ := firstItem["chunkId"].(string)
+	if chunkID == "" {
+		t.Fatalf("restricted search missing chunkId: %v", firstItem)
+	}
+
+	if listRes, _ := callToolE2E(t, session, "list_documents", map[string]any{}); listRes.IsError {
+		t.Fatalf("restricted list_documents failed: %s", toolErrorText(listRes))
+	}
+	if citeRes, _ := callToolE2E(t, session, "get_citation", map[string]any{"chunkId": chunkID}); citeRes.IsError {
+		t.Fatalf("restricted get_citation failed: %s", toolErrorText(citeRes))
+	}
+
+	for _, disallowed := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "ask", args: map[string]any{"knowledgeBaseId": knowledgeBaseID, "question": "What is hybrid recall?"}},
+		{name: "table_query", args: map[string]any{"knowledgeBaseId": knowledgeBaseID, "question": "total"}},
+		{name: "list_knowledge_bases", args: map[string]any{}},
+	} {
+		res, _ := callToolE2E(t, session, disallowed.name, disallowed.args)
+		if !res.IsError || !strings.Contains(strings.ToLower(toolErrorText(res)), "not allowed") {
+			t.Fatalf("disallowed %s = (isError=%v, text=%q), want not-allowed error", disallowed.name, res.IsError, toolErrorText(res))
+		}
 	}
 }

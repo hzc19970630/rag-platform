@@ -13,6 +13,9 @@ type Principal struct {
 	// APIKeyKnowledgeBaseIDs is the key's own scope. Empty means "all knowledge
 	// bases the subject can read"; the role scope is still applied.
 	APIKeyKnowledgeBaseIDs []string `json:"-"`
+	// APIKeyAllowedMCPTools optionally restricts an API key to a closed subset
+	// of first-party MCP tools. Empty means unrestricted for backward compat.
+	APIKeyAllowedMCPTools []string `json:"-"`
 	// APIKeyRateLimitPerMinute optionally caps requests per minute for this key
 	// on top of the tenant limiter. Non-positive disables per-key limiting.
 	APIKeyRateLimitPerMinute int `json:"-"`

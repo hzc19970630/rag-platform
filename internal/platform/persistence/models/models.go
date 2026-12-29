@@ -62,6 +62,7 @@ type APIKey struct {
 	KeyHash            string     `gorm:"size:128;not null;uniqueIndex" json:"-"`
 	Capabilities       string     `gorm:"type:jsonb;not null;default:'[]'" json:"capabilities"`
 	KnowledgeBaseIDs   string     `gorm:"type:jsonb;not null;default:'[]'" json:"knowledgeBaseIds"`
+	AllowedMCPTools    string     `gorm:"column:allowed_mcp_tools;type:jsonb;not null;default:'[]'" json:"allowedMcpTools"`
 	RateLimitPerMinute *int       `gorm:"column:rate_limit_per_minute" json:"rateLimitPerMinute,omitempty"`
 	ExpiresAt          *time.Time `json:"expiresAt,omitempty"`
 	RevokedAt          *time.Time `json:"revokedAt,omitempty"`

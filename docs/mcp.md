@@ -14,17 +14,18 @@ MCP Server 不直接连接数据库，也不新增授权路径；它只是带着
 在 Web 工作台的 **MCP 接入** 页（`/mcp`，需要租户 Owner 或 Admin）可以选择知识库并一键生成最小权限密钥（`knowledge_base:read` + `chat`，绑定所选知识库），页面会给出可直接粘贴的 stdio 配置（含二进制路径或 `npx`/`uvx` 模板）、Qoder/Claude Desktop/Cursor 配置位置、核心工具说明和构建/分发/自检步骤。
 
 - 知识库支持多选；选择多个时页面会要求确认范围，默认仍是单库，且不提供“全租户”选项。
+- 支持配置可选 **MCP 工具白名单**（`allowedMcpTools`，如仅放行 `search`、`list_documents`、`get_citation` 以禁用高消耗 `ask` 或 `table_query`）；留空表示不限制，完全兼容历史 Key。设置白名单后，`cmd/mcp` 会同步裁剪 `tools/list` 露出并拒绝未授权工具调用，HTTP API 入口也会基于路由与 `X-MCP-Tool` 确定性拒绝越权调用（`403`）并写入审计日志。
 - 密钥可选 7/30/90 天或不过期（默认 30 天），并支持设置 **按 Key 每分钟限流**（`/mcp` 默认 `60 次/分钟`，可选 `60`/`120`/`300` 或 `0` 不额外限流；超出返回 HTTP `429` 与 `Retry-After`，且不影响同租户其他 Key）。
 - 生成后可直接运行分步自检：Key 有效、所选知识库可读、混合检索可用；刷新页面后需粘贴 Key 才能再次自检，页面不保存明文。
 - 密钥明文只在创建时显示一次，之后可在 **运维 → API Key** 中吊销，并在 **运维 → MCP 连接** 按 Key 查看调用次数、成功率、P95 耗时、403/429/超时计数、最近客户端与 invocation 明细；页面不会回显已保存密钥的明文，也不会托管二进制或代理 MCP 会话。
 
-也可以直接调用 API 创建同样的 Key，供脚本或 SDK 使用。Key 至少需要 `knowledge_base:read` 和 `chat`，并建议用 `knowledgeBaseIds` 与 `rateLimitPerMinute` 限定范围与频率：
+也可以直接调用 API 创建同样的 Key，供脚本或 SDK 使用。Key 至少需要 `knowledge_base:read` 和 `chat`，并建议用 `knowledgeBaseIds`、`allowedMcpTools` 与 `rateLimitPerMinute` 限定范围、可用工具面与频率：
 
 ```bash
 curl -sS http://localhost:8082/api/v1/api-keys \
   -H 'X-Dev-User-ID: dev-user' -H 'X-Dev-Tenant-ID: dev-tenant' \
   -H 'Content-Type: application/json' \
-  -d '{"name":"mcp","capabilities":["knowledge_base:read","chat"],"knowledgeBaseIds":["kb-dev"],"rateLimitPerMinute":60}'
+  -d '{"name":"mcp","capabilities":["knowledge_base:read","chat"],"knowledgeBaseIds":["kb-dev"],"allowedMcpTools":["search","list_documents","get_citation"],"rateLimitPerMinute":60}'
 ```
 
 返回的 `token`（`rk_...`）只放在环境变量或密钥管理里，不要提交到仓库。
@@ -195,6 +196,13 @@ B22-B 完整连接增强验收（含 Resources/Prompts、单库默认、显式 `
 ```bash
 ./scripts/b22b_acceptance.sh
 # 或 make b22b-acceptance
+```
+
+B43 MCP 工具白名单验收（仅放行部分工具、`cmd/mcp` `tools/list` 收敛与禁用拒绝、伪造 `X-MCP-Tool` / 直接 API 调用 `403`、`audit_logs` 与 `/ops/mcp/connections` 验证、旧 Key 向后兼容）：
+
+```bash
+./scripts/b43_acceptance.sh
+# 或 make b43-acceptance
 ```
 
 ## 5. 边界

@@ -144,6 +144,10 @@ func MCPConnectionsResponse(report ops.MCPConnectionsReport) httpapi.MCPConnecti
 		}
 		caps := append([]string{}, item.Capabilities...)
 		kbs := append([]string{}, item.KnowledgeBaseIDs...)
+		var allowedTools []string
+		if len(item.AllowedMCPTools) > 0 {
+			allowedTools = append([]string{}, item.AllowedMCPTools...)
+		}
 		connections = append(connections, httpapi.MCPConnectionSummary{
 			APIKeyID:            item.APIKeyID,
 			APIKeyName:          item.APIKeyName,
@@ -151,6 +155,7 @@ func MCPConnectionsResponse(report ops.MCPConnectionsReport) httpapi.MCPConnecti
 			Status:              item.Status,
 			Capabilities:        caps,
 			KnowledgeBaseIDs:    kbs,
+			AllowedMCPTools:     allowedTools,
 			RateLimitPerMinute:  item.RateLimitPerMinute,
 			ExpiresAt:           item.ExpiresAt,
 			RevokedAt:           item.RevokedAt,

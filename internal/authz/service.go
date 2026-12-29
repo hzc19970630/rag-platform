@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -175,6 +176,17 @@ func KnownCapability(capability string) bool {
 	default:
 		return false
 	}
+}
+
+// KnownMCPTool reports whether tool is part of the closed set of first-party
+// MCP tools assignable to API-key allowlists.
+func KnownMCPTool(tool string) bool {
+	return mcptools.IsKnownTool(tool)
+}
+
+// KnownMCPTools returns all supported first-party MCP tool names.
+func KnownMCPTools() []string {
+	return mcptools.AllTools()
 }
 
 func principalAllowsAction(principal Principal, action string) bool {

@@ -22,11 +22,12 @@ func Me(principal authz.Principal, scope authz.AuthorizationScope, developmentId
 
 func Principal(principal authz.Principal) httpapi.PrincipalView {
 	return httpapi.PrincipalView{
-		SubjectID:      principal.SubjectID,
-		TenantID:       principal.TenantID,
-		Capabilities:   cloneStrings(principal.Capabilities),
-		CredentialType: principal.CredentialType,
-		CredentialID:   principal.CredentialID,
+		SubjectID:       principal.SubjectID,
+		TenantID:        principal.TenantID,
+		Capabilities:    cloneStrings(principal.Capabilities),
+		CredentialType:  principal.CredentialType,
+		CredentialID:    principal.CredentialID,
+		AllowedMCPTools: cloneStrings(principal.APIKeyAllowedMCPTools),
 	}
 }
 
@@ -95,6 +96,7 @@ func CreateAPIKeyInput(input httpapi.APIKeyCreateRequest) identity.CreateAPIKeyI
 		Name:               input.Name,
 		Capabilities:       cloneStrings(input.Capabilities),
 		KnowledgeBaseIDs:   cloneStrings(input.KnowledgeBaseIDs),
+		AllowedMCPTools:    cloneStrings(input.AllowedMCPTools),
 		RateLimitPerMinute: input.RateLimitPerMinute,
 		ExpiresAt:          input.ExpiresAt,
 	}
@@ -107,6 +109,7 @@ func APIKey(view identity.APIKeyView) httpapi.APIKey {
 		KeyPrefix:          view.KeyPrefix,
 		Capabilities:       cloneStrings(view.Capabilities),
 		KnowledgeBaseIDs:   cloneStrings(view.KnowledgeBaseIDs),
+		AllowedMCPTools:    cloneStrings(view.AllowedMCPTools),
 		RateLimitPerMinute: view.RateLimitPerMinute,
 		ExpiresAt:          view.ExpiresAt,
 		RevokedAt:          view.RevokedAt,

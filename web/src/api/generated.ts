@@ -2198,6 +2198,7 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         APIKey: {
+            allowedMcpTools?: string[];
             capabilities?: string[];
             /** Format: date-time */
             createdAt?: string;
@@ -2214,6 +2215,7 @@ export interface components {
             revokedAt?: string;
         };
         APIKeyCreateRequest: {
+            allowedMcpTools?: string[];
             capabilities?: string[];
             /** Format: date-time */
             expiresAt?: string;
@@ -3149,6 +3151,7 @@ export interface components {
             username: string;
         };
         MCPConnectionSummary: {
+            allowedMcpTools?: string[];
             apiKeyId?: string;
             apiKeyName?: string;
             avgLatencyMs?: number;
@@ -3483,6 +3486,7 @@ export interface components {
             text?: string;
         };
         PrincipalView: {
+            allowedMcpTools?: string[];
             capabilities?: string[];
             credentialId?: string;
             credentialType?: string;

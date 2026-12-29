@@ -45,6 +45,22 @@ export const API_KEY_STATUS_VALUES = ["active", "expired", "revoked"] as const;
 
 export const MCP_OUTCOME_VALUES = ["ok", "denied", "rate_limited", "timeout", "error"] as const;
 
+export const MCP_TOOLS = [
+  { name: "list_knowledge_bases", access: "read" },
+  { name: "list_documents", access: "read" },
+  { name: "get_document", access: "read" },
+  { name: "get_document_content", access: "read" },
+  { name: "get_document_status", access: "read" },
+  { name: "search", access: "read" },
+  { name: "get_citation", access: "read" },
+  { name: "list_tables", access: "read" },
+  { name: "table_schema", access: "read" },
+  { name: "table_query", access: "read" },
+  { name: "ask", access: "generate" },
+] as const;
+
+export type McpToolSpec = (typeof MCP_TOOLS)[number];
+
 export const QUEUE_VALUES = ["ingestion", "interactive", "projection", "maintenance"] as const;
 
 export const AUDIT_ACTION_VALUES = [
@@ -55,7 +71,7 @@ export const AUDIT_ACTION_VALUES = [
   "wiki_retry", "graph_retry", "wiki_cancel", "graph_cancel",
   "embedding_migration_started", "embedding_migration_cutover",
   "embedding_migration_rolled_back", "embedding_migration_cancelled", "embedding_migration_finalized",
-  "chunk_edited", "ocr_page_retried", "update_vision_model",
+  "chunk_edited", "ocr_page_retried", "update_vision_model", "mcp_tool",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [

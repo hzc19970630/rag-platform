@@ -26,6 +26,7 @@ import type { APIKeyCreateRequest, APIKeyCreateResponse } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { QueryFallback } from "../components/QueryFallback";
 import { usePermissions } from "../session";
+import { MCP_TOOLS, type McpToolSpec } from "../utils/enums";
 import { formatTime } from "../utils/format";
 
 export const mcpCapabilities = ["knowledge_base:read", "chat"] as const;
@@ -51,21 +52,11 @@ export const mcpPrompts = [
   { name: "evidence_review", args: "question, answer, citations" },
 ] as const;
 
-export const mcpTools = [
-  { name: "list_knowledge_bases", access: "read" },
-  { name: "list_documents", access: "read" },
-  { name: "get_document", access: "read" },
-  { name: "get_document_content", access: "read" },
-  { name: "get_document_status", access: "read" },
-  { name: "search", access: "read" },
-  { name: "get_citation", access: "read" },
-  { name: "list_tables", access: "read" },
-  { name: "table_schema", access: "read" },
-  { name: "table_query", access: "read" },
-  { name: "ask", access: "generate" },
-] as const;
+export const mcpTools = MCP_TOOLS;
 
-export type McpTool = (typeof mcpTools)[number];
+export type McpTool = McpToolSpec;
+
+export const mcpReadOnlySearchPreset = ["search", "list_documents", "get_citation"] as const;
 
 type SelfCheckKey = "key" | "documents" | "search";
 type SelfCheckStatus = "running" | "ok" | "error" | "skipped";
@@ -83,6 +74,7 @@ type IssuedKey = {
   name: string;
   knowledgeBaseIds: string[];
   knowledgeBaseNames: string[];
+  allowedMcpTools: string[];
   expiresAt?: string;
   days: number;
 };
@@ -103,13 +95,16 @@ export function mcpKeyRequest(
   knowledgeBaseIds: string[],
   expiresAt?: string,
   rateLimitPerMinute?: number,
+  allowedMcpTools?: string[],
 ): APIKeyCreateRequest {
+  const cleanedTools = (allowedMcpTools ?? []).map((item) => item.trim()).filter(Boolean);
   return {
     name,
     capabilities: [...mcpCapabilities],
     knowledgeBaseIds,
     ...(expiresAt ? { expiresAt } : {}),
     ...(typeof rateLimitPerMinute === "number" && rateLimitPerMinute > 0 ? { rateLimitPerMinute } : {}),
+    ...(cleanedTools.length > 0 ? { allowedMcpTools: cleanedTools } : {}),
   };
 }
 
@@ -158,6 +153,7 @@ export function McpPage() {
   const [keyName, setKeyName] = useState("");
   const [expiryDays, setExpiryDays] = useState(30);
   const [rateLimitPerMinute, setRateLimitPerMinute] = useState<number>(60);
+  const [allowedMcpTools, setAllowedMcpTools] = useState<string[]>([]);
   const [defaultKnowledgeBaseId, setDefaultKnowledgeBaseId] = useState<string>("");
   const [creating, setCreating] = useState(false);
   const [issued, setIssued] = useState<IssuedKey>();
@@ -203,13 +199,14 @@ export function McpPage() {
     try {
       const result = await api<APIKeyCreateResponse>(
         "/api-keys",
-        jsonInit(mcpKeyRequest(effectiveName, knowledgeBaseIds, expiresAt, rateLimitPerMinute)),
+        jsonInit(mcpKeyRequest(effectiveName, knowledgeBaseIds, expiresAt, rateLimitPerMinute, allowedMcpTools)),
       );
       setIssued({
         token: result.token,
         name: effectiveName,
         knowledgeBaseIds: [...knowledgeBaseIds],
         knowledgeBaseNames: scopeNames,
+        allowedMcpTools: [...allowedMcpTools],
         expiresAt,
         days: expiryDays,
       });
@@ -287,6 +284,12 @@ export function McpPage() {
     return "";
   }
 
+  function extractAllowedTools(body: unknown): string[] {
+    const payload = body as { principal?: { allowedMcpTools?: unknown } } | undefined;
+    const raw = payload?.principal?.allowedMcpTools;
+    return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+  }
+
   async function runSelfCheck(token: string, kbIds: string[]) {
     if (kbIds.length === 0) {
       message.warning(t("mcp.selectKnowledgeBaseFirst"));
@@ -304,27 +307,37 @@ export function McpPage() {
       { key: "search", status: "running", detail: "" },
     ]);
     try {
-      const list = await probe("/knowledge-bases", trimmed);
-      updateCheck("key", { status: list.ok ? "ok" : "error", detail: list.detail, ms: list.ms });
-      if (!list.ok) {
+      const me = await probe("/me", trimmed);
+      updateCheck("key", { status: me.ok ? "ok" : "error", detail: me.detail, ms: me.ms });
+      if (!me.ok) {
         skipAfter(0);
         return;
       }
+      const allowedTools = extractAllowedTools(me.body);
 
-      let documentsOk = true;
-      let documentsDetail = t("mcp.checkDocumentsOk", { count: kbIds.length });
-      for (const id of kbIds) {
-        const result = await probe(`/knowledge-bases/${id}/documents?limit=1`, trimmed);
-        if (!result.ok) {
-          const name = knowledgeBases.data?.find((kb) => kb.id === id)?.name ?? id;
-          documentsDetail = `${name}: ${result.detail}`;
-          documentsOk = false;
-          break;
+      if (allowedTools.length > 0 && !allowedTools.includes("list_documents")) {
+        updateCheck("documents", { status: "skipped", detail: t("mcp.checkToolDisabled", { tool: "list_documents" }) });
+      } else {
+        let documentsOk = true;
+        let documentsDetail = t("mcp.checkDocumentsOk", { count: kbIds.length });
+        for (const id of kbIds) {
+          const result = await probe(`/knowledge-bases/${id}/documents?limit=1`, trimmed);
+          if (!result.ok) {
+            const name = knowledgeBases.data?.find((kb) => kb.id === id)?.name ?? id;
+            documentsDetail = `${name}: ${result.detail}`;
+            documentsOk = false;
+            break;
+          }
+        }
+        updateCheck("documents", { status: documentsOk ? "ok" : "error", detail: documentsDetail });
+        if (!documentsOk) {
+          skipAfter(1);
+          return;
         }
       }
-      updateCheck("documents", { status: documentsOk ? "ok" : "error", detail: documentsDetail });
-      if (!documentsOk) {
-        skipAfter(1);
+
+      if (allowedTools.length > 0 && !allowedTools.includes("search")) {
+        updateCheck("search", { status: "skipped", detail: t("mcp.checkToolDisabled", { tool: "search" }) });
         return;
       }
 
@@ -446,6 +459,33 @@ export function McpPage() {
                           }))}
                         />
                       </div>
+                      <div className="mcp-field-full">
+                        <Flex justify="space-between" align="center" gap={8} wrap>
+                          <Typography.Text strong className="mcp-field-label">{t("mcp.allowedTools")}</Typography.Text>
+                          <Button
+                            size="small"
+                            type="link"
+                            style={{ paddingInline: 0 }}
+                            onClick={() => setAllowedMcpTools([...mcpReadOnlySearchPreset])}
+                          >
+                            {t("mcp.allowedToolsPresetSearchOnly")}
+                          </Button>
+                        </Flex>
+                        <Select
+                          className="mcp-field"
+                          mode="multiple"
+                          allowClear
+                          showSearch
+                          optionFilterProp="label"
+                          value={allowedMcpTools}
+                          placeholder={t("mcp.allowedToolsPlaceholder")}
+                          options={mcpTools.map((tool) => ({
+                            value: tool.name,
+                            label: `${tool.name} (${t(`mcp.access.${tool.access}`)})`,
+                          }))}
+                          onChange={(values) => setAllowedMcpTools(values)}
+                        />
+                      </div>
                     </div>
                     {knowledgeBases.error && <QueryFallback error={knowledgeBases.error} retry={() => void knowledgeBases.refetch()} />}
                     {knowledgeBases.data && knowledgeBases.data.length === 0 && (
@@ -466,9 +506,20 @@ export function McpPage() {
                       type="info"
                       showIcon
                       title={t("mcp.scopeNote")}
-                      description={rateLimitPerMinute > 0
-                        ? t("mcp.rateLimitNote", { limit: rateLimitPerMinute })
-                        : t("mcp.rateLimitUnlimitedNote")}
+                      description={
+                        <Flex vertical gap={4}>
+                          <span>
+                            {rateLimitPerMinute > 0
+                              ? t("mcp.rateLimitNote", { limit: rateLimitPerMinute })
+                              : t("mcp.rateLimitUnlimitedNote")}
+                          </span>
+                          <span>
+                            {allowedMcpTools.length > 0
+                              ? t("mcp.allowedToolsScopedNote", { count: allowedMcpTools.length, tools: allowedMcpTools.join(", ") })
+                              : t("mcp.allowedToolsAllNote")}
+                          </span>
+                        </Flex>
+                      }
                     />
                   </Flex>
                 ),
@@ -511,7 +562,10 @@ export function McpPage() {
                         type="success"
                         showIcon
                         title={t("mcp.keyIssued", { name: issued.name, scope: issued.knowledgeBaseNames.join(", ") })}
-                        description={issued.expiresAt ? t("mcp.expiresAt", { days: issued.days, date: formatTime(issued.expiresAt) }) : t("mcp.neverExpires")}
+                        description={[
+                          issued.expiresAt ? t("mcp.expiresAt", { days: issued.days, date: formatTime(issued.expiresAt) }) : t("mcp.neverExpires"),
+                          issued.allowedMcpTools.length > 0 ? t("mcp.tokenToolsScope", { tools: issued.allowedMcpTools.join(", ") }) : "",
+                        ].filter(Boolean).join(" ")}
                       />
                     ) : (
                       <Alert type="warning" showIcon title={t("mcp.keyRequiredForConfig")} />
@@ -692,7 +746,10 @@ export function McpPage() {
         <Typography.Paragraph className="token-box" copyable={{ text: issued?.token ?? "" }}>
           <code>{issued?.token}</code>
         </Typography.Paragraph>
-        <Typography.Text type="secondary">{t("mcp.tokenScope", { scope: issued?.knowledgeBaseNames.join(", ") ?? "" })}</Typography.Text>
+        <Typography.Text type="secondary">
+          {t("mcp.tokenScope", { scope: issued?.knowledgeBaseNames.join(", ") ?? "" })}
+          {issued?.allowedMcpTools.length ? ` ${t("mcp.tokenToolsScope", { tools: issued.allowedMcpTools.join(", ") })}` : ""}
+        </Typography.Text>
       </Modal>
     </div>
   );

@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -28,6 +30,12 @@ type apiClient struct {
 	apiKey      string
 	defaultKBID string
 	http        *http.Client
+
+	meMu         sync.Mutex
+	meLoaded     bool
+	meAvailable  bool
+	allowedTools []string
+	scopeKBIDs   []string
 }
 
 type apiError struct {
@@ -93,6 +101,68 @@ func formatClientInfo(impl *mcp.Implementation) string {
 	return name
 }
 
+func (c *apiClient) loadIdentity(ctx context.Context) (available bool, allowedTools, scopeKBIDs []string, err error) {
+	c.meMu.Lock()
+	if c.meLoaded {
+		avail := c.meAvailable
+		tools := append([]string(nil), c.allowedTools...)
+		kbs := append([]string(nil), c.scopeKBIDs...)
+		c.meMu.Unlock()
+		return avail, tools, kbs, nil
+	}
+	c.meMu.Unlock()
+
+	var payload struct {
+		Principal struct {
+			AllowedMCPTools []string `json:"allowedMcpTools"`
+		} `json:"principal"`
+		Scope struct {
+			KnowledgeBaseIDs []string `json:"knowledgeBaseIds"`
+		} `json:"scope"`
+	}
+	if callErr := c.doJSON(withMCPTool(ctx, ""), http.MethodGet, "/me", nil, &payload); callErr != nil {
+		if apiErr, ok := callErr.(*apiError); ok && apiErr.Status == http.StatusNotFound {
+			// Lightweight unit-test servers may not mount /me; treat as absent
+			// so existing tests keep falling back to /knowledge-bases without a policy.
+			c.meMu.Lock()
+			c.meLoaded = true
+			c.meAvailable = false
+			c.meMu.Unlock()
+			return false, nil, nil, nil
+		}
+		return false, nil, nil, callErr
+	}
+
+	tools := append([]string(nil), payload.Principal.AllowedMCPTools...)
+	kbs := append([]string(nil), payload.Scope.KnowledgeBaseIDs...)
+	c.meMu.Lock()
+	c.meLoaded = true
+	c.meAvailable = true
+	c.allowedTools = tools
+	c.scopeKBIDs = kbs
+	c.meMu.Unlock()
+	return true, append([]string(nil), tools...), append([]string(nil), kbs...), nil
+}
+
+func (c *apiClient) allowedMCPTools(ctx context.Context) ([]string, error) {
+	avail, tools, _, err := c.loadIdentity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !avail {
+		return nil, nil
+	}
+	return tools, nil
+}
+
+func (c *apiClient) isToolAllowed(ctx context.Context, tool string) (bool, error) {
+	allowed, err := c.allowedMCPTools(ctx)
+	if err != nil {
+		return false, err
+	}
+	return mcptools.AllowsTool(allowed, tool), nil
+}
+
 func (c *apiClient) resolveKnowledgeBaseID(ctx context.Context, explicit string) (string, error) {
 	if id := strings.TrimSpace(explicit); id != "" {
 		clean, ok := cleanPathSegment(id)
@@ -107,6 +177,22 @@ func (c *apiClient) resolveKnowledgeBaseID(ctx context.Context, explicit string)
 			return "", fmt.Errorf("invalid RAG_DEFAULT_KNOWLEDGE_BASE_ID %q", c.defaultKBID)
 		}
 		return clean, nil
+	}
+	if avail, _, scopeKBs, err := c.loadIdentity(ctx); err != nil {
+		return "", err
+	} else if avail {
+		switch len(scopeKBs) {
+		case 0:
+			return "", fmt.Errorf("no accessible knowledge bases found for this API key")
+		case 1:
+			clean, ok := cleanPathSegment(scopeKBs[0])
+			if !ok {
+				return "", fmt.Errorf("api returned invalid knowledge base id %q", scopeKBs[0])
+			}
+			return clean, nil
+		default:
+			return "", fmt.Errorf("knowledgeBaseId is required when API key accesses multiple knowledge bases (%d available); pass knowledgeBaseId or configure RAG_DEFAULT_KNOWLEDGE_BASE_ID", len(scopeKBs))
+		}
 	}
 	var payload struct {
 		Items []struct {

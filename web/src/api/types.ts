@@ -23,7 +23,7 @@ export type Scope = Omit<
 };
 
 export type MeResponse = {
-  principal: DeepRequired<NonNullable<Schemas["MeResponse"]["principal"]>>;
+  principal: WithOptional<DeepRequired<NonNullable<Schemas["MeResponse"]["principal"]>>, "allowedMcpTools">;
   scope: Scope;
   developmentIdentity: boolean;
 };
@@ -70,7 +70,7 @@ export type Conversation = DeepRequired<Schemas["Conversation"]>;
 
 export type StreamEvent = Schemas["StreamEvent"];
 
-export type APIKeyView = WithOptional<DeepRequired<Schemas["APIKey"]>, "rateLimitPerMinute">;
+export type APIKeyView = WithOptional<DeepRequired<Schemas["APIKey"]>, "rateLimitPerMinute" | "allowedMcpTools">;
 
 export type APIKeyCreateRequest = Schemas["APIKeyCreateRequest"];
 
@@ -518,7 +518,7 @@ export type MCPConnectionTotals = DeepRequired<Schemas["MCPConnectionTotals"]>;
 
 export type MCPConnectionSummary = WithOptional<
   Omit<DeepRequired<Schemas["MCPConnectionSummary"]>, "tools">,
-  "rateLimitPerMinute" | "expiresAt" | "revokedAt" | "lastUsedAt" | "lastCallAt" | "lastErrorCode" | "lastErrorAt" | "lastClient"
+  "rateLimitPerMinute" | "allowedMcpTools" | "expiresAt" | "revokedAt" | "lastUsedAt" | "lastCallAt" | "lastErrorCode" | "lastErrorAt" | "lastClient"
 > & {
   tools: MCPToolSummary[];
 };

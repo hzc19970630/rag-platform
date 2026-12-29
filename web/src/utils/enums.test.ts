@@ -82,7 +82,7 @@ describe("enum registry", () => {
       "read", "update", "cancel", "add_member", "update_member", "remove_member",
       "model_provider_created", "model_provider_updated", "model_provider_deleted", "model_provider_tested",
       "wiki_retry", "graph_retry", "wiki_cancel", "graph_cancel",
-      "chunk_edited", "ocr_page_retried", "update_vision_model",
+      "chunk_edited", "ocr_page_retried", "update_vision_model", "mcp_tool",
     ]) {
       expect(AUDIT_ACTION_VALUES).toContain(action);
     }

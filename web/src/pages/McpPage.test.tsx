@@ -44,11 +44,13 @@ describe("mcp key request", () => {
   });
 
   it("adds expiry and per-key rate limit only when configured", () => {
-    expect(mcpKeyRequest("mcp-demo", ["kb-1"], "2026-12-12T00:00:00.000Z", 60)).toMatchObject({
+    expect(mcpKeyRequest("mcp-demo", ["kb-1"], "2026-12-12T00:00:00.000Z", 60, ["search", "list_documents", "get_citation"])).toMatchObject({
       expiresAt: "2026-12-12T00:00:00.000Z",
       rateLimitPerMinute: 60,
+      allowedMcpTools: ["search", "list_documents", "get_citation"],
     });
-    expect(mcpKeyRequest("mcp-demo", ["kb-1"], undefined, 0)).not.toHaveProperty("rateLimitPerMinute");
+    expect(mcpKeyRequest("mcp-demo", ["kb-1"], undefined, 0, [])).not.toHaveProperty("rateLimitPerMinute");
+    expect(mcpKeyRequest("mcp-demo", ["kb-1"], undefined, 0, [])).not.toHaveProperty("allowedMcpTools");
     expect(mcpKeyRequest("mcp-demo", ["kb-1"])).not.toHaveProperty("expiresAt");
   });
 });
@@ -151,13 +153,60 @@ describe("mcp page access", () => {
     renderPage(["knowledge_base:read", "tenant:admin"]);
 
     expect(await screen.findByPlaceholderText("mcp-Demo handbook")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("mcp.allowedToolsPresetSearchOnly") }));
     fireEvent.click(screen.getByRole("button", { name: new RegExp(i18n.t("mcp.createKey")) }));
 
     expect(await screen.findByText("rk_test_secret_123")).toBeInTheDocument();
+    expect(screen.getByText(new RegExp(i18n.t("mcp.tokenToolsScope", { tools: "search, list_documents, get_citation" })))).toBeInTheDocument();
+    const apiKeyPost = fetchMock.mock.calls.find(
+      ([url, init]) => String(url).endsWith("/api-keys") && init?.method === "POST",
+    );
+    expect(JSON.parse(String(apiKeyPost?.[1]?.body ?? "{}"))).toMatchObject({
+      allowedMcpTools: ["search", "list_documents", "get_citation"],
+    });
+
     fireEvent.click(screen.getByRole("button", { name: i18n.t("mcp.savedToken") }));
 
     const configTab = screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) });
     expect(configTab).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText(/"RAG_API_KEY": "rk_test_secret_123"/)).toBeInTheDocument();
+  });
+
+  it("self-checks against /me and skips document check cleanly when list_documents is disallowed", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/knowledge-bases")) {
+        return new Response(JSON.stringify({ items: [{ id: "kb-1", name: "Demo handbook" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/me")) {
+        return new Response(JSON.stringify({
+          principal: { allowedMcpTools: ["search", "get_citation"] },
+          scope: { knowledgeBaseIds: ["kb-1"] },
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/search")) {
+        return new Response(JSON.stringify({ items: [{ chunkId: "c1" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 403 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPage(["knowledge_base:read", "tenant:admin"]);
+    await screen.findByPlaceholderText("mcp-Demo handbook");
+
+    fireEvent.click(screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) }));
+    fireEvent.change(await screen.findByPlaceholderText(i18n.t("mcp.pasteKey")), {
+      target: { value: "rk_restricted_123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("mcp.runSelfCheck") }));
+
+    expect(await screen.findByText(new RegExp(i18n.t("mcp.checkToolDisabled", { tool: "list_documents" })))).toBeInTheDocument();
+    expect(await screen.findByText(new RegExp(i18n.t("mcp.checkSearchOk", { count: 1 })))).toBeInTheDocument();
   });
 });

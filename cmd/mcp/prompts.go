@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -32,7 +33,7 @@ func registerPrompts(server *mcp.Server, api *apiClient, registry *prompts.Regis
 			},
 		},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		ctx = withMCPTelemetry(ctx, "prompt:grounded_answer", req.ClientInfo())
+		ctx = withMCPTelemetry(ctx, mcptools.TelemetryPromptGroundedAnswer, req.ClientInfo())
 		args := map[string]string{}
 		if req.Params != nil && req.Params.Arguments != nil {
 			args = req.Params.Arguments

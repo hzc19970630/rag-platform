@@ -50,11 +50,16 @@ export function OpsMcpTab({ active }: OpsMcpTabProps) {
       width: 220,
       render: (_, row) => (
         <Flex vertical gap={2}>
-          <Space size={6}>
+          <Space size={6} wrap>
             <Typography.Text strong>{row.apiKeyName}</Typography.Text>
             <Tag color={row.status === "revoked" ? "red" : row.status === "expired" ? "orange" : "green"}>
               {apiKeyStatusLabel(t, row.status)}
             </Tag>
+            {row.allowedMcpTools && row.allowedMcpTools.length > 0 && (
+              <Tag color="blue" title={row.allowedMcpTools.join(", ")}>
+                {t("ops.mcpToolWhitelistCount", { count: row.allowedMcpTools.length })}
+              </Tag>
+            )}
           </Space>
           <Typography.Text type="secondary" className="mono-small">
             {row.keyPrefix}…

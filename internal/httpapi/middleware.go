@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/hzc19970630/rag-platform/internal/identity"
 	"github.com/hzc19970630/rag-platform/internal/ops"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
@@ -65,6 +67,17 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 					return
 				}
 			}
+			if principal.CredentialType == "api_key" && len(principal.APIKeyAllowedMCPTools) > 0 {
+				if deniedTool, denied := checkAPIKeyMCPToolAllowlist(c, principal.APIKeyAllowedMCPTools, mcpTool); denied {
+					if deps.Authorization != nil {
+						auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(c.Request.Context(), principal.TenantID), 2*time.Second)
+						_ = deps.Authorization.RecordMCPToolDenied(auditCtx, principal, deniedTool, routePathForAudit(c))
+						cancel()
+					}
+					writeError(c, newMCPToolDeniedError(deniedTool))
+					return
+				}
+			}
 			c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
 			runWithTenantTx(c, deps.DB, principal.TenantID)
 			return
@@ -98,31 +111,65 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 	}
 }
 
-var knownMCPToolLabels = map[string]bool{
-	"list_knowledge_bases":    true,
-	"list_documents":          true,
-	"get_document":            true,
-	"get_document_content":    true,
-	"search":                  true,
-	"ask":                     true,
-	"get_document_status":     true,
-	"get_citation":            true,
-	"list_tables":             true,
-	"table_schema":            true,
-	"table_query":             true,
-	"resources:list":          true,
-	"resource:knowledge_base": true,
-	"resource:document":       true,
-	"resource:content":        true,
-	"prompt:grounded_answer":  true,
-	"prompt:evidence_review":  true,
-}
-
 func mcpMetricToolLabel(tool string) string {
-	if knownMCPToolLabels[tool] {
+	if mcptools.IsKnownTelemetryLabel(tool) {
 		return tool
 	}
 	return "other"
+}
+
+var mcpRouteRequiredTools = map[string][]string{
+	"GET /api/v1/knowledge-bases":                            {mcptools.ListKnowledgeBases},
+	"GET /api/v1/knowledge-bases/:id":                        {mcptools.ListKnowledgeBases},
+	"GET /api/v1/knowledge-bases/:id/documents":              {mcptools.ListDocuments},
+	"GET /api/v1/documents/:id":                              {mcptools.GetDocument},
+	"GET /api/v1/documents/:id/content":                      {mcptools.GetDocumentContent},
+	"GET /api/v1/documents/:id/preview":                      {mcptools.GetDocumentContent},
+	"GET /api/v1/documents/:id/status":                       {mcptools.GetDocumentStatus},
+	"POST /api/v1/search":                                    {mcptools.Search},
+	"GET /api/v1/chunks/:chunkID":                            {mcptools.GetCitation},
+	"GET /api/v1/knowledge-bases/:id/tables":                 {mcptools.ListTables, mcptools.TableSchema},
+	"POST /api/v1/knowledge-bases/:id/tables/ask/sql":        {mcptools.TableQuery},
+	"POST /api/v1/knowledge-bases/:id/tables/ask":            {mcptools.TableQuery},
+	"POST /api/v1/knowledge-bases/:id/tables/query":          {mcptools.TableQuery},
+	"POST /api/v1/knowledge-bases/:id/tables/sql":            {mcptools.TableQuery},
+	"POST /api/v1/sessions":                                  {mcptools.Ask},
+	"GET /api/v1/sessions":                                   {mcptools.Ask},
+	"GET /api/v1/sessions/:id/messages":                      {mcptools.Ask},
+	"POST /api/v1/sessions/:id/messages":                     {mcptools.Ask},
+	"POST /api/v1/sessions/:id/messages/:messageId/feedback": {mcptools.Ask},
+	"GET /api/v1/requests/:requestID/events":                 {mcptools.Ask},
+}
+
+func checkAPIKeyMCPToolAllowlist(c *gin.Context, allowlist []string, headerTool string) (string, bool) {
+	if headerTool != "" && mcptools.IsKnownTool(headerTool) && !mcptools.AllowsTool(allowlist, headerTool) {
+		return headerTool, true
+	}
+	fullPath := c.FullPath()
+	if c.Request.Method == http.MethodGet && fullPath == "/api/v1/me" {
+		return "", false
+	}
+	required, mapped := mcpRouteRequiredTools[c.Request.Method+" "+fullPath]
+	if !mapped {
+		return "route:" + c.Request.Method + ":" + routePathForAudit(c), true
+	}
+	for _, candidate := range required {
+		if mcptools.AllowsTool(allowlist, candidate) {
+			return "", false
+		}
+	}
+	return required[0], true
+}
+
+func routePathForAudit(c *gin.Context) string {
+	if fullPath := c.FullPath(); fullPath != "" {
+		return fullPath
+	}
+	return c.Request.URL.Path
+}
+
+func newMCPToolDeniedError(tool string) error {
+	return fmt.Errorf("%w: mcp tool %q is not allowed by this API key", apperror.ErrForbidden, tool)
 }
 
 func mcpOutcome(status int) string {

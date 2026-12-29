@@ -1,5 +1,5 @@
 import { DeleteOutlined, PlusOutlined } from "@ant-design/icons";
-import { Alert, App, Button, Card, Checkbox, Flex, Input, InputNumber, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
+import { Alert, App, Button, Card, Checkbox, Flex, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -8,7 +8,7 @@ import { queryKeys, useAPIKeys } from "../../api/hooks";
 import type { APIKeyView } from "../../api/types";
 import { LoadingBlock, QueryFallback } from "../../components/QueryFallback";
 import { useRemainingTableHeight } from "../../components/useRemainingTableHeight";
-import { apiKeyStatusLabel, capabilityLabel } from "../../utils/enums";
+import { MCP_TOOLS, apiKeyStatusLabel, capabilityLabel } from "../../utils/enums";
 import { formatTime } from "../../utils/format";
 
 const capabilityOptions = [
@@ -32,6 +32,7 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
   const [keyName, setKeyName] = useState("");
   const [selectedCapabilities, setSelectedCapabilities] = useState<string[]>([]);
   const [keyRateLimit, setKeyRateLimit] = useState<number | null>(null);
+  const [selectedAllowedMcpTools, setSelectedAllowedMcpTools] = useState<string[]>([]);
   const [creatingKey, setCreatingKey] = useState(false);
   const [issuedToken, setIssuedToken] = useState("");
   const apiKeysTable = useRemainingTableHeight({ active, minHeight: 240, deps: [apiKeys.data?.length] });
@@ -43,11 +44,13 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
       const result = await api<{ apiKey: APIKeyView; token: string }>("/api-keys", jsonInit({
         name: keyName.trim(),
         capabilities: selectedCapabilities,
+        ...(selectedAllowedMcpTools.length > 0 ? { allowedMcpTools: selectedAllowedMcpTools } : {}),
         ...(typeof keyRateLimit === "number" && keyRateLimit > 0 ? { rateLimitPerMinute: keyRateLimit } : {}),
       }));
       setIssuedToken(result.token);
       setKeyName("");
       setSelectedCapabilities([]);
+      setSelectedAllowedMcpTools([]);
       setKeyRateLimit(null);
       setKeyOpen(false);
       await Promise.all([
@@ -105,6 +108,18 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
       ),
     },
     {
+      title: t("ops.allowedMcpTools"),
+      key: "allowedMcpTools",
+      width: 210,
+      render: (_, row) => row.allowedMcpTools && row.allowedMcpTools.length > 0 ? (
+        <Space size={4} wrap>
+          {row.allowedMcpTools.map((tool) => <Tag key={tool} color="blue" className="mono-small">{tool}</Tag>)}
+        </Space>
+      ) : (
+        <Tag>{t("ops.allMcpTools")}</Tag>
+      ),
+    },
+    {
       title: t("document.status"),
       key: "status",
       width: 110,
@@ -158,7 +173,7 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
               columns={keyColumns}
               dataSource={apiKeys.data}
               pagination={false}
-              scroll={{ x: 1310, y: apiKeysTable.maxHeight }}
+              scroll={{ x: 1520, y: apiKeysTable.maxHeight }}
             />
           </div>
         )}
@@ -197,6 +212,19 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
               value={keyRateLimit}
               placeholder={t("ops.rateLimitInputPlaceholder")}
               onChange={(value) => setKeyRateLimit(typeof value === "number" ? value : null)}
+            />
+          </div>
+          <div>
+            <Typography.Text strong>{t("ops.allowedMcpToolsInputLabel")}</Typography.Text>
+            <Select
+              style={{ width: "100%", marginTop: 6 }}
+              mode="multiple"
+              allowClear
+              showSearch
+              value={selectedAllowedMcpTools}
+              placeholder={t("ops.allowedMcpToolsInputPlaceholder")}
+              options={MCP_TOOLS.map((tool) => ({ value: tool.name, label: tool.name }))}
+              onChange={(values) => setSelectedAllowedMcpTools(values)}
             />
           </div>
         </Flex>
