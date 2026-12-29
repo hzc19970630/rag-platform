@@ -1,0 +1,357 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $full := include "rag-platform.fullname" . -}}
+{{- $instance := .Release.Name -}}
+{{- $appName := include "rag-platform.name" . -}}
+# ---------------------------------------------------------------------------
+# 1. docreader: strict ZERO-EGRESS read-only sandbox (replicates Compose
+#    internal: true isolation; untrusted docs & offline CPU OCR never reach
+#    the internet or internal DB/S3 endpoints).
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-docreader
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "docreader") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "docreader") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: worker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.docreader.grpcPort }}
+        - protocol: TCP
+          port: {{ .Values.docreader.healthPort }}
+  egress: []
+{{- if .Values.app.tablehouse.enabled }}
+---
+# ---------------------------------------------------------------------------
+# 2. tablehouse: accepts queries only from api/worker; egress limited to DNS
+#    and S3/MinIO object storage.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-tablehouse
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "tablehouse") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "tablehouse") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: worker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tablehouse.port }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- if .Values.bundledDependencies.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: minio
+      ports:
+        - protocol: TCP
+          port: 9000
+    {{- end }}
+    {{- if .Values.networkPolicy.tablehouseExternalEgressCidrs }}
+    - to:
+        {{- range $cidr := .Values.networkPolicy.tablehouseExternalEgressCidrs }}
+        - ipBlock:
+            cidr: {{ $cidr }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 9000
+    {{- else if and .Values.networkPolicy.allowExternalEgress (not .Values.bundledDependencies.enabled) }}
+    - ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 9000
+    {{- end }}
+{{- end }}
+---
+# ---------------------------------------------------------------------------
+# 3. api: HTTP ingress from Ingress controller / web frontend, metrics scrape
+#    from monitoring namespace; egress to internal sidecars and backend stores.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-api
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "api") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "api") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- if .Values.networkPolicy.ingressControllerNamespaceSelector }}
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+        {{- if .Values.web.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: web
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+    {{- if .Values.api.metrics.enabled }}
+    - from:
+        - namespaceSelector:
+            {{- if .Values.networkPolicy.monitoringNamespaceSelector }}
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.monitoringNamespaceSelector | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.metrics.port }}
+    {{- end }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: docreader
+      ports:
+        - protocol: TCP
+          port: {{ .Values.docreader.grpcPort }}
+    {{- if .Values.app.tablehouse.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: tablehouse
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tablehouse.port }}
+    {{- end }}
+    {{- if .Values.bundledDependencies.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: valkey
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: minio
+      ports:
+        - protocol: TCP
+          port: 9000
+    {{- end }}
+    {{- if .Values.networkPolicy.allowExternalEgress }}
+    - {}
+    {{- end }}
+---
+# ---------------------------------------------------------------------------
+# 4. worker: ingress limited to Prometheus scrape; egress to internal sidecars,
+#    PostgreSQL/Valkey/S3, and external model/connector endpoints.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-worker
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "worker") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- if .Values.worker.metrics.enabled }}
+    - from:
+        - namespaceSelector:
+            {{- if .Values.networkPolicy.monitoringNamespaceSelector }}
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.monitoringNamespaceSelector | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.worker.metrics.port }}
+    {{- else }}
+    []
+    {{- end }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: docreader
+      ports:
+        - protocol: TCP
+          port: {{ .Values.docreader.grpcPort }}
+    {{- if .Values.app.tablehouse.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: tablehouse
+      ports:
+        - protocol: TCP
+          port: {{ .Values.tablehouse.port }}
+    {{- end }}
+    {{- if .Values.bundledDependencies.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: valkey
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: minio
+      ports:
+        - protocol: TCP
+          port: 9000
+    {{- end }}
+    {{- if .Values.networkPolicy.allowExternalEgress }}
+    - {}
+    {{- end }}
+{{- if .Values.web.enabled }}
+---
+# ---------------------------------------------------------------------------
+# 5. web: ingress from Ingress controller on port 8080; egress ONLY to DNS and api.
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-web
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "web") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "web") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            {{- if .Values.networkPolicy.ingressControllerNamespaceSelector }}
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 14 }}
+            {{- else }}
+            {}
+            {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.web.port }}
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $appName }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: api
+      ports:
+        - protocol: TCP
+          port: {{ .Values.api.port }}
+{{- end }}
+{{- end }}

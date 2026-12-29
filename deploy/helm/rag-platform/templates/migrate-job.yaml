@@ -1,0 +1,47 @@
+{{- if .Values.hooks.migrate.enabled }}
+{{- $hookEvents := ternary "pre-upgrade" "pre-install,pre-upgrade" .Values.bundledDependencies.enabled -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "rag-platform.fullname" . }}-migrate
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": {{ $hookEvents | quote }}
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: {{ .Values.hooks.migrate.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.hooks.migrate.ttlSecondsAfterFinished }}
+  activeDeadlineSeconds: {{ .Values.hooks.migrate.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- include "rag-platform.appPodSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.api) }}
+          imagePullPolicy: {{ .Values.images.api.pullPolicy }}
+          command: ["/usr/local/bin/migrate"]
+          securityContext:
+            {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: APP_ENV
+              value: {{ .Values.app.env | quote }}
+            - name: CONFIG_PROFILE
+              value: {{ .Values.app.configProfile | quote }}
+            - name: APP_LOG_LEVEL
+              value: {{ .Values.app.logLevel | quote }}
+            - name: TENANT_RLS_MODE
+              value: {{ .Values.app.tenantRlsMode | quote }}
+            {{- include "rag-platform.adminJobSecretEnv" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.hooks.migrate.resources | nindent 12 }}
+{{- end }}

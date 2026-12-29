@@ -1,0 +1,147 @@
+# Production HA preset for rag-platform on Kubernetes (B2).
+#
+# Usage:
+#   kubectl create secret generic rag-platform-secrets -n rag-platform \
+#     --from-literal=DATABASE_URL='postgres://rag_app:<pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
+#     --from-literal=MAINTENANCE_DATABASE_URL='postgres://rag_maintenance:<pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
+#     --from-literal=ADMIN_DATABASE_URL='postgres://rag_platform:<pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
+#     --from-literal=S3_ACCESS_KEY='<ak>' --from-literal=S3_SECRET_KEY='<sk>' \
+#     --from-literal=CONNECTOR_ENCRYPTION_KEY='<32b-base64>' \
+#     --from-literal=JWT_SIGNING_KEY='<64b-secret>' --from-literal=API_KEY_PEPPER='<64b-secret>' \
+#     --from-literal=OIDC_CLIENT_SECRET='<oidc-secret>' \
+#     --from-literal=CHAT_API_KEY='<llm-key>' --from-literal=EMBEDDING_API_KEY='<embed-key>'
+#
+#   helm upgrade --install rag-platform deploy/helm/rag-platform -n rag-platform --create-namespace \
+#     -f deploy/helm/rag-platform/values-prod.yaml
+
+app:
+  env: production
+  configProfile: on-prem
+  tenantRlsMode: enforce
+  devAuthEnabled: false
+  authCookieSecure: true
+  answerAsyncEnabled: true
+  rateLimitBackend: redis
+  webPublicUrl: "https://rag.corp.example.com"
+  apiPublicUrl: "https://rag.corp.example.com"
+  redis:
+    sentinelAddrs: "valkey-sentinel-0.valkey:26379,valkey-sentinel-1.valkey:26379,valkey-sentinel-2.valkey:26379"
+    sentinelMaster: "rag-primary"
+  s3:
+    endpoint: "s3.corp.example.com:9000"
+    region: "us-east-1"
+    bucket: "rag-platform-prod"
+    useTls: true
+    forcePathStyle: true
+  oidc:
+    enabled: true
+    issuer: "https://idp.corp.example.com/realms/rag-platform"
+    clientId: "rag-platform-web"
+    redirectUrl: "https://rag.corp.example.com/api/v1/auth/callback"
+  chat:
+    source: remote
+    model: "qwen-max"
+    baseUrl: "https://llm-gateway.corp.example.com/v1"
+    ocrOfflineMode: fallback
+    ocrOfflineEngine: auto
+  embedding:
+    source: remote
+    model: "bge-m3"
+    baseUrl: "https://llm-gateway.corp.example.com/v1"
+    dimension: 1024
+
+secrets:
+  existingSecret: "rag-platform-secrets"
+  create: false
+
+api:
+  replicaCount: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+worker:
+  replicaCount: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: 80
+
+docreader:
+  replicaCount: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+
+tablehouse:
+  replicaCount: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+  hpa:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+
+# Build and push the static workbench image from web/Dockerfile.prod,
+# or set web.enabled=false if serving rag-platform-web-<version>.tar.gz externally.
+web:
+  enabled: true
+  replicaCount: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: rag.corp.example.com
+      paths:
+        - path: /api
+          pathType: Prefix
+          service: api
+        - path: /healthz
+          pathType: Exact
+          service: api
+        - path: /readyz
+          pathType: Exact
+          service: api
+        - path: /
+          pathType: Prefix
+          service: web
+  tls:
+    - secretName: rag-platform-tls
+      hosts:
+        - rag.corp.example.com
+
+networkPolicy:
+  enabled: true
+  ingressControllerNamespaceSelector:
+    kubernetes.io/metadata.name: ingress-nginx
+  monitoringNamespaceSelector:
+    kubernetes.io/metadata.name: monitoring
+
+monitoring:
+  serviceMonitor:
+    enabled: true
+  prometheusRule:
+    enabled: true
+
+bundledDependencies:
+  enabled: false

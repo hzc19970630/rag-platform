@@ -1,0 +1,60 @@
+{{- if .Values.hooks.backfillEmbeddings.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "rag-platform.fullname" . }}-backfill-embeddings
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "backfill") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: {{ .Values.hooks.backfillEmbeddings.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.hooks.backfillEmbeddings.ttlSecondsAfterFinished }}
+  activeDeadlineSeconds: {{ .Values.hooks.backfillEmbeddings.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "backfill") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- include "rag-platform.appPodSecurityContext" . | nindent 8 }}
+      containers:
+        - name: backfill-embeddings
+          image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.api) }}
+          imagePullPolicy: {{ .Values.images.api.pullPolicy }}
+          command: ["/usr/local/bin/embedctl", "backfill-embeddings"]
+          securityContext:
+            {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: APP_ENV
+              value: {{ .Values.app.env | quote }}
+            - name: CONFIG_PROFILE
+              value: {{ .Values.app.configProfile | quote }}
+            - name: APP_LOG_LEVEL
+              value: {{ .Values.app.logLevel | quote }}
+            - name: TENANT_RLS_MODE
+              value: {{ .Values.app.tenantRlsMode | quote }}
+            - name: EMBEDDING_SOURCE
+              value: {{ .Values.app.embedding.source | quote }}
+            - name: LLM_EMBEDDING_MODEL
+              value: {{ .Values.app.embedding.model | quote }}
+            - name: EMBEDDING_BASE_URL
+              value: {{ .Values.app.embedding.baseUrl | quote }}
+            - name: EMBEDDING_DIMENSION
+              value: {{ .Values.app.embedding.dimension | quote }}
+            {{- include "rag-platform.adminJobSecretEnv" . | nindent 12 }}
+            - name: EMBEDDING_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "rag-platform.secretName" . }}
+                  key: {{ .Values.secrets.keys.embeddingApiKey }}
+                  optional: true
+          resources:
+            {{- toYaml .Values.hooks.backfillEmbeddings.resources | nindent 12 }}
+{{- end }}

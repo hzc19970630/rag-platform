@@ -1,0 +1,182 @@
+{{- $full := include "rag-platform.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-worker
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  {{- if not .Values.worker.hpa.enabled }}
+  replicas: {{ .Values.worker.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "worker") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and .Values.secrets.create (not .Values.secrets.existingSecret) }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.worker.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
+      {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- include "rag-platform.appPodSecurityContext" . | nindent 8 }}
+      {{- if .Values.bundledDependencies.enabled }}
+      initContainers:
+        - name: wait-db-migrate
+          image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.api) }}
+          imagePullPolicy: {{ .Values.images.api.pullPolicy }}
+          command: ["/bin/sh", "-c", "/usr/local/bin/migrate && /usr/local/bin/seed"]
+          securityContext:
+            {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: APP_ENV
+              value: {{ .Values.app.env | quote }}
+            - name: CONFIG_PROFILE
+              value: {{ .Values.app.configProfile | quote }}
+            - name: TENANT_RLS_MODE
+              value: {{ .Values.app.tenantRlsMode | quote }}
+            {{- include "rag-platform.adminJobSecretEnv" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.hooks.migrate.resources | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.api) }}
+          imagePullPolicy: {{ .Values.images.api.pullPolicy }}
+          command: ["/usr/local/bin/worker"]
+          securityContext:
+            {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          ports:
+            {{- if .Values.worker.health.enabled }}
+            - name: health
+              containerPort: {{ .Values.worker.health.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.worker.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.worker.metrics.port }}
+              protocol: TCP
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ $full }}-config
+            {{- with .Values.app.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- if .Values.worker.health.enabled }}
+            - name: WORKER_HEALTH_ADDR
+              value: {{ printf "$(POD_IP):%d" (int .Values.worker.health.port) | quote }}
+            {{- end }}
+            {{- if .Values.worker.metrics.enabled }}
+            - name: METRICS_ADDR
+              value: {{ printf "$(POD_IP):%d" (int .Values.worker.metrics.port) | quote }}
+            {{- end }}
+            {{- include "rag-platform.appSecretEnv" . | nindent 12 }}
+            {{- with .Values.app.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if gt (int .Values.worker.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", {{ printf "sleep %d" (int .Values.worker.preStopSleepSeconds) | quote }}]
+          {{- end }}
+          {{- if .Values.worker.health.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: {{ .Values.worker.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.worker.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.worker.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.worker.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: {{ .Values.worker.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.worker.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.worker.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.worker.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: {{ .Values.worker.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.worker.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.worker.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.worker.probes.readiness.failureThreshold }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if or .Values.worker.metrics.enabled .Values.worker.health.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-worker
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "worker") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "worker") | nindent 4 }}
+  ports:
+    {{- if .Values.worker.health.enabled }}
+    - name: health
+      port: {{ .Values.worker.health.port }}
+      targetPort: health
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.worker.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.worker.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+{{- end }}

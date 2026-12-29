@@ -1145,3 +1145,40 @@ func TestOIDCGroupRoleMappingConfigAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerHealthAddrValidation(t *testing.T) {
+	base := productionAPIEnv()
+	base["WORKER_HEALTH_ADDR"] = "10.244.0.12:8081"
+	base["METRICS_ADDR"] = "10.244.0.12:9091"
+	if err := LoadFrom(lookupFrom(base)).Validate("worker"); err != nil {
+		t.Fatalf("valid private WORKER_HEALTH_ADDR rejected: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		addr string
+	}{
+		{name: "missing port", addr: "10.244.0.12"},
+		{name: "invalid port", addr: "10.244.0.12:70000"},
+		{name: "conflicts with metrics", addr: "10.244.0.12:9091"},
+		{name: "wildcard in production", addr: "0.0.0.0:8081"},
+		{name: "public IP in production", addr: "8.8.8.8:8081"},
+	} {
+		env := productionAPIEnv()
+		env["METRICS_ADDR"] = "10.244.0.12:9091"
+		env["WORKER_HEALTH_ADDR"] = tc.addr
+		if err := LoadFrom(lookupFrom(env)).Validate("worker"); err == nil {
+			t.Fatalf("%s (%q): expected worker validation failure", tc.name, tc.addr)
+		}
+	}
+
+	devEnv := map[string]string{
+		"APP_ENV":                  "development",
+		"DATABASE_URL":             "postgres://u:p@localhost:5432/rag",
+		"CONNECTOR_ENCRYPTION_KEY": "dev-connector-key",
+		"WORKER_HEALTH_ADDR":       ":8081",
+	}
+	if err := LoadFrom(lookupFrom(devEnv)).Validate("worker"); err != nil {
+		t.Fatalf("development wildcard WORKER_HEALTH_ADDR should pass, got: %v", err)
+	}
+}

@@ -1,0 +1,46 @@
+{{- if and .Values.hooks.seed.enabled (not .Values.bundledDependencies.enabled) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "rag-platform.fullname" . }}-seed
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "seed") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: {{ .Values.hooks.seed.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.hooks.seed.ttlSecondsAfterFinished }}
+  activeDeadlineSeconds: {{ .Values.hooks.seed.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "seed") | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        {{- include "rag-platform.appPodSecurityContext" . | nindent 8 }}
+      containers:
+        - name: seed
+          image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.api) }}
+          imagePullPolicy: {{ .Values.images.api.pullPolicy }}
+          command: ["/usr/local/bin/seed"]
+          securityContext:
+            {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: APP_ENV
+              value: {{ .Values.app.env | quote }}
+            - name: CONFIG_PROFILE
+              value: {{ .Values.app.configProfile | quote }}
+            - name: APP_LOG_LEVEL
+              value: {{ .Values.app.logLevel | quote }}
+            - name: TENANT_RLS_MODE
+              value: {{ .Values.app.tenantRlsMode | quote }}
+            {{- include "rag-platform.adminJobSecretEnv" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.hooks.seed.resources | nindent 12 }}
+{{- end }}

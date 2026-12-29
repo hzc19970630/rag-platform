@@ -76,6 +76,29 @@ func main() {
 			_ = metricsServer.Shutdown(shutdownCtx)
 		}()
 	}
+	var healthServer *http.Server
+	if healthAddr := strings.TrimSpace(cfg.WorkerHealthAddr); healthAddr != "" {
+		healthServer = &http.Server{
+			Addr: healthAddr,
+			Handler: newWorkerHealthHandler(workerReadinessChecks{
+				DatabaseObjects: application.Readiness,
+				Redis:           application.RedisReady,
+			}),
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			logger.Info("worker_health_listening", slog.String("address", healthAddr))
+			if err := healthServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("worker_health_listener_stopped", "error", err)
+			}
+		}()
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.Limits.ShutdownTimeoutSeconds)*time.Second)
+			defer cancel()
+			_ = healthServer.Shutdown(shutdownCtx)
+		}()
+	}
 	embedder, err := app.NewEmbedder(cfg)
 	if err != nil {
 		logger.Error("embedding_adapter_invalid", "component", "worker", "error", err)

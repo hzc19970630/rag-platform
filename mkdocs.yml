@@ -42,6 +42,7 @@ nav:
   - API: api.md
   - MCP 与 SDK: mcp.md
   - 运维: operations.md
+  - Kubernetes 与 Helm: kubernetes.md
   - 发布与回滚: releases.md
   - 竞品对比: comparison.md
   - Demo: demo.md

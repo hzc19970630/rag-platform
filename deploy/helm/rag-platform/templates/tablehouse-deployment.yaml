@@ -1,0 +1,162 @@
+{{- if .Values.app.tablehouse.enabled }}
+{{- $full := include "rag-platform.fullname" . -}}
+{{- $secretName := include "rag-platform.secretName" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-tablehouse
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "tablehouse") | nindent 4 }}
+spec:
+  {{- if not .Values.tablehouse.hpa.enabled }}
+  replicas: {{ .Values.tablehouse.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "tablehouse") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "tablehouse") | nindent 8 }}
+      {{- with .Values.tablehouse.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.tablehouse.terminationGracePeriodSeconds }}
+      {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10002
+        runAsGroup: 10002
+        fsGroup: 10002
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tablehouse
+          image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.tablehouse) }}
+          imagePullPolicy: {{ .Values.images.tablehouse.pullPolicy }}
+          securityContext:
+            {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.tablehouse.port }}
+              protocol: TCP
+          # Least-privilege secret injection: tablehouse only receives S3 credentials
+          # for Parquet storage and never receives DB, JWT, or LLM keys.
+          env:
+            - name: TABLEHOUSE_PORT
+              value: {{ .Values.tablehouse.port | quote }}
+            - name: HOME
+              value: /tmp
+            - name: S3_ENDPOINT
+              value: {{ include "rag-platform.s3Endpoint" . | quote }}
+            - name: S3_BUCKET
+              value: {{ include "rag-platform.s3Bucket" . | quote }}
+            - name: S3_REGION
+              value: {{ .Values.app.s3.region | quote }}
+            - name: S3_USE_TLS
+              value: {{ ternary "false" (.Values.app.s3.useTls | toString) .Values.bundledDependencies.enabled | quote }}
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.secrets.keys.s3AccessKey }}
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.secrets.keys.s3SecretKey }}
+            - name: TABLEHOUSE_S3_PREFIX
+              value: {{ .Values.app.tablehouse.s3Prefix | quote }}
+            - name: TABLEHOUSE_MEMORY_MB
+              value: {{ .Values.app.tablehouse.memoryMb | quote }}
+            - name: TABLEHOUSE_QUERY_TIMEOUT_SECONDS
+              value: {{ .Values.app.tablehouse.queryTimeoutSeconds | quote }}
+            - name: TABLEHOUSE_MAX_CONCURRENCY
+              value: {{ .Values.app.tablehouse.maxConcurrency | quote }}
+            - name: TABLEHOUSE_ROW_GROUP_ROWS
+              value: {{ .Values.app.tablehouse.rowGroupRows | quote }}
+            - name: TABLEHOUSE_MAX_SHEET_ROWS
+              value: {{ .Values.app.tablehouse.maxSheetRows | quote }}
+            - name: TABLEHOUSE_SQL_MAX_ROWS
+              value: {{ .Values.app.tablehouse.sqlMaxRows | quote }}
+            - name: TABLEHOUSE_SQL_MAX_LENGTH
+              value: {{ .Values.app.tablehouse.sqlMaxLength | quote }}
+            - name: TABLEHOUSE_SQL_TIMEOUT_SECONDS
+              value: {{ .Values.app.tablehouse.sqlTimeoutSeconds | quote }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: {{ .Values.tablehouse.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.tablehouse.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.tablehouse.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.tablehouse.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: {{ .Values.tablehouse.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.tablehouse.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.tablehouse.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.tablehouse.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: {{ .Values.tablehouse.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.tablehouse.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.tablehouse.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.tablehouse.probes.readiness.failureThreshold }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.tablehouse.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
+      {{- with .Values.tablehouse.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tablehouse.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tablehouse.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tablehouse.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-tablehouse
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "tablehouse") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "tablehouse") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.tablehouse.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

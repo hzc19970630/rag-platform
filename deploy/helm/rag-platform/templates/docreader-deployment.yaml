@@ -1,0 +1,176 @@
+{{- $full := include "rag-platform.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-docreader
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "docreader") | nindent 4 }}
+spec:
+  {{- if not .Values.docreader.hpa.enabled }}
+  replicas: {{ .Values.docreader.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "docreader") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "docreader") | nindent 8 }}
+      {{- with .Values.docreader.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.docreader.terminationGracePeriodSeconds }}
+      {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: docreader
+          image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.docreader) }}
+          imagePullPolicy: {{ .Values.images.docreader.pullPolicy }}
+          securityContext:
+            {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.docreader.grpcPort }}
+              protocol: TCP
+            - name: health
+              containerPort: {{ .Values.docreader.healthPort }}
+              protocol: TCP
+          # Zero secret injection: docreader parses untrusted user documents in a
+          # read-only, zero-egress sandbox and never receives DB/S3/LLM credentials.
+          env:
+            - name: DOCREADER_GRPC_PORT
+              value: {{ .Values.docreader.grpcPort | quote }}
+            - name: DOCREADER_HEALTH_PORT
+              value: {{ .Values.docreader.healthPort | quote }}
+            - name: PARSER_VERSION
+              value: {{ .Values.app.parserVersion | quote }}
+            - name: OCR_OFFLINE_LANGUAGES
+              value: {{ .Values.app.chat.ocrOfflineLanguages | quote }}
+            - name: OCR_MAX_PAGES
+              value: {{ .Values.app.chat.ocrMaxPages | quote }}
+            - name: OCR_RENDER_DPI
+              value: {{ .Values.app.chat.ocrRenderDpi | quote }}
+            - name: OCR_PAGE_MAX_BYTES
+              value: {{ .Values.app.chat.ocrPageMaxBytes | quote }}
+            - name: DOCREADER_MAX_FILE_MB
+              value: {{ .Values.app.docreader.maxFileMb | quote }}
+            - name: DOCREADER_SPOOL_MB
+              value: {{ .Values.app.docreader.spoolMb | quote }}
+            - name: DOCREADER_SPOOL_CONCURRENCY
+              value: {{ .Values.app.docreader.spoolConcurrency | quote }}
+            - name: DOCREADER_SPOOL_WAIT_SECONDS
+              value: {{ .Values.app.docreader.spoolWaitSeconds | quote }}
+            - name: DOCREADER_BLOCK_BATCH
+              value: {{ .Values.app.docreader.blockBatch | quote }}
+            - name: DOCREADER_MAX_ARCHIVE_BYTES
+              value: {{ .Values.app.docreader.maxArchiveBytes | quote }}
+            - name: DOCREADER_MAX_PART_BYTES
+              value: {{ .Values.app.docreader.maxPartBytes | quote }}
+            - name: DOCREADER_MAX_READ_BYTES
+              value: {{ .Values.app.docreader.maxReadBytes | quote }}
+            - name: DOCREADER_MAX_TABLE_ROWS_PER_SHEET
+              value: {{ .Values.app.docreader.maxTableRowsPerSheet | quote }}
+            - name: DOCREADER_MAX_TABLE_ROWS
+              value: {{ .Values.app.docreader.maxTableRows | quote }}
+            - name: DOCREADER_TABLE_ROW_BATCH_ROWS
+              value: {{ .Values.app.docreader.tableRowBatchRows | quote }}
+            - name: DOCREADER_TABLE_WINDOW_ROWS
+              value: {{ .Values.app.docreader.tableWindowRows | quote }}
+            - name: DOCREADER_TABLE_SAMPLE_ROWS
+              value: {{ .Values.app.docreader.tableSampleRows | quote }}
+            - name: DOCREADER_MAX_TABLE_BLOCKS
+              value: {{ .Values.app.docreader.maxTableBlocks | quote }}
+            - name: DOCREADER_MAX_SHEET_BLOCKS
+              value: {{ .Values.app.docreader.maxSheetBlocks | quote }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: {{ .Values.docreader.probes.startup.initialDelaySeconds }}
+            periodSeconds: {{ .Values.docreader.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.docreader.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.docreader.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: {{ .Values.docreader.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.docreader.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.docreader.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.docreader.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: {{ .Values.docreader.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.docreader.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.docreader.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.docreader.probes.readiness.failureThreshold }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: spool
+              mountPath: /spool
+          resources:
+            {{- toYaml .Values.docreader.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi
+        - name: spool
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ printf "%dMi" (int .Values.app.docreader.spoolMb) }}
+      {{- with .Values.docreader.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.docreader.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.docreader.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.docreader.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-docreader
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "docreader") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "docreader") | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ .Values.docreader.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+    - name: health
+      port: {{ .Values.docreader.healthPort }}
+      targetPort: health
+      protocol: TCP

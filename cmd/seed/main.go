@@ -81,6 +81,20 @@ func seed(ctx context.Context, database *sql.DB, directory string, logger *slog.
 		if err != nil {
 			return fmt.Errorf("begin seed %s: %w", version, err)
 		}
+		if _, err := transaction.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", int64(0x7261675F73656564)); err != nil {
+			_ = transaction.Rollback()
+			return fmt.Errorf("lock seed %s: %w", version, err)
+		}
+		var alreadyApplied bool
+		if err := transaction.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM seed_runs WHERE version = $1)", version).Scan(&alreadyApplied); err != nil {
+			_ = transaction.Rollback()
+			return fmt.Errorf("recheck seed %s: %w", version, err)
+		}
+		if alreadyApplied {
+			_ = transaction.Rollback()
+			logger.Info("seed_skipped", "version", version)
+			continue
+		}
 		if _, err := transaction.ExecContext(ctx, string(contents)); err != nil {
 			_ = transaction.Rollback()
 			return fmt.Errorf("execute seed %s: %w", version, err)

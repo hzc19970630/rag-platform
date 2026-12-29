@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+### Added
+
+- **B2 Kubernetes / Helm 交付**:
+  - 在 `deploy/helm/rag-platform` 新增官方 Helm v3 Chart（`values.yaml`、`values.schema.json`、`values-prod.yaml`、`values-airgap.yaml`），覆盖 `api`、`worker`、`docreader`、`tablehouse` 与可选 `web` 的只读非 root 安全上下文、`startup`/`liveness`/`readiness` 探针、`preStop` 零中断滚动升级、`pre-install`/`pre-upgrade` 迁移/回填/种子 Hook、`policy/v1` PDB、`autoscaling/v2` HPA、`networking.k8s.io/v1` 最小权限 `NetworkPolicy`（`docreader` 强制 `egress: []` 零出站且零 Secret 注入）、SSE 友好 `Ingress` 及可选 `ServiceMonitor`/`PrometheusRule`；生产模式（`app.env=production`）在模板渲染期强制校验 `secrets.existingSecret` 与 `app.tenantRlsMode=enforce`。
+  - 新增 `WORKER_HEALTH_ADDR`（[config.go](internal/config/config.go)、[cmd/worker/health.go](cmd/worker/health.go)）为 `worker` 提供可选 `/healthz` 与 `/readyz` HTTP 探针；[cmd/seed/main.go](cmd/seed/main.go) 新增事务级 PostgreSQL advisory lock 保证多副本初始化并发安全；新增基于 `nginx-unprivileged` 的非 root 只读前端生产镜像 [web/Dockerfile.prod](web/Dockerfile.prod)。
+  - 新增 [scripts/helm_lint.sh](scripts/helm_lint.sh)（`make helm-lint`，接入 CI `verify`）与标准 k3s 实集群端到端验收脚本 [scripts/b2_helm_acceptance.sh](scripts/b2_helm_acceptance.sh)（`make b2-acceptance`，覆盖一键部署、探针/PDB/HPA/NetworkPolicy/业务冒烟、`helm upgrade` 与 `helm rollback`），并新增部署手册 [docs/kubernetes.md](docs/kubernetes.md)。
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

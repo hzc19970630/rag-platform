@@ -1,0 +1,72 @@
+{{- $full := include "rag-platform.fullname" . -}}
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "rag-platform.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "rag-platform.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.serviceMonitor.scrapeTimeout }}
+{{- end }}
+{{- if .Values.monitoring.prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "rag-platform.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: rag-platform.rules
+      rules:
+        - alert: RagApiHigh5xxRate
+          expr: |
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+              / clamp_min(sum(rate(http_requests_total[5m])), 1) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+            route: page
+          annotations:
+            summary: "RAG API 5xx error rate above 5%"
+        - alert: RagQueueStalled
+          expr: |
+            max(queue_depth{state="pending"}) > 0 and sum(queue_depth{state="active"}) == 0
+          for: 10m
+          labels:
+            severity: critical
+            route: page
+          annotations:
+            summary: "RAG worker queues have pending tasks with zero active consumers"
+        - alert: RagModelBudgetExceeded
+          expr: increase(model_budget_blocked_total[15m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+            route: ticket
+          annotations:
+            summary: "Tenant or knowledge base hit a hard model cost/token budget limit"
+        - alert: RagModelFallbackActive
+          expr: increase(model_fallback_total[10m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+            route: ticket
+          annotations:
+            summary: "Chat or OCR model fallback chain triggered"
+{{- end }}

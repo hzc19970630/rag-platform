@@ -41,7 +41,7 @@ for compose_file in deploy/docker-compose/*.yml; do
   done < <(sed -nE 's/^[[:space:]]+image:[[:space:]]*([^[:space:]#]+).*/\1/p' "$compose_file")
 done
 
-for dockerfile in Dockerfile Dockerfile.mcp services/*/Dockerfile web/Dockerfile; do
+for dockerfile in Dockerfile Dockerfile.mcp services/*/Dockerfile web/Dockerfile web/Dockerfile.prod; do
   [[ -f "$dockerfile" ]] || continue
   while IFS= read -r reference; do
     [[ -n "$reference" ]] || continue
@@ -54,6 +54,14 @@ while IFS= read -r reference; do
   [[ -n "$reference" ]] || continue
   require_digest "Makefile GO_IMAGE" "$reference"
 done < <(sed -nE 's/^GO_IMAGE[[:space:]]*\?=[[:space:]]*([^[:space:]]+).*/\1/p' Makefile)
+
+if [[ -f deploy/helm/rag-platform/values.yaml ]]; then
+  while IFS= read -r reference; do
+    [[ -n "$reference" ]] || continue
+    require_digest "deploy/helm/rag-platform/values.yaml" "$reference"
+    reject_restricted_redis "deploy/helm/rag-platform/values.yaml" "$reference"
+  done < <(sed -nE 's/^[[:space:]]+image:[[:space:]]*([^[:space:]#]+).*/\1/p' deploy/helm/rag-platform/values.yaml)
+fi
 
 if [[ "$failures" -ne 0 ]]; then
   printf 'image pin check failed; use tag@sha256:<multi-arch digest>\n' >&2

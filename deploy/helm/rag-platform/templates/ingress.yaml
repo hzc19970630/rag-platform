@@ -1,0 +1,42 @@
+{{- if .Values.ingress.enabled }}
+{{- $full := include "rag-platform.fullname" . -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $full }}
+  labels:
+    {{- include "rag-platform.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.ingress.className }}
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range $host := .Values.ingress.hosts }}
+    - host: {{ $host.host | quote }}
+      http:
+        paths:
+          {{- range $p := $host.paths }}
+          - path: {{ $p.path }}
+            pathType: {{ default "Prefix" $p.pathType }}
+            backend:
+              service:
+                {{- if eq (default "api" $p.service) "web" }}
+                name: {{ $full }}-web
+                port:
+                  number: {{ $.Values.web.service.port }}
+                {{- else }}
+                name: {{ $full }}-api
+                port:
+                  number: {{ $.Values.api.service.port }}
+                {{- end }}
+          {{- end }}
+    {{- end }}
+{{- end }}

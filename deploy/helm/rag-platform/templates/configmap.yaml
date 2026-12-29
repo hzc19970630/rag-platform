@@ -1,0 +1,97 @@
+{{- include "rag-platform.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "rag-platform.fullname" . }}-config
+  labels:
+    {{- include "rag-platform.labels" . | nindent 4 }}
+data:
+  APP_ENV: {{ .Values.app.env | quote }}
+  CONFIG_PROFILE: {{ .Values.app.configProfile | quote }}
+  APP_LOG_LEVEL: {{ .Values.app.logLevel | quote }}
+  TENANT_RLS_MODE: {{ .Values.app.tenantRlsMode | quote }}
+  API_ADDR: {{ printf "0.0.0.0:%d" (int .Values.api.port) | quote }}
+  PARSER_VERSION: {{ .Values.app.parserVersion | quote }}
+  PARSER_SANDBOX_ENABLED: {{ .Values.app.parserSandboxEnabled | quote }}
+  WEB_PUBLIC_URL: {{ .Values.app.webPublicUrl | quote }}
+  API_PUBLIC_URL: {{ .Values.app.apiPublicUrl | quote }}
+  HTTP_TRUSTED_PROXIES: {{ .Values.app.trustedProxies | quote }}
+  DEV_AUTH_ENABLED: {{ .Values.app.devAuthEnabled | quote }}
+  AUTH_COOKIE_SECURE: {{ .Values.app.authCookieSecure | quote }}
+  ANSWER_ASYNC_ENABLED: {{ .Values.app.answerAsyncEnabled | quote }}
+  RATE_LIMIT_BACKEND: {{ .Values.app.rateLimitBackend | quote }}
+  RATE_LIMIT_PER_MINUTE: {{ .Values.app.rateLimitPerMinute | quote }}
+  WORKER_CONCURRENCY: {{ .Values.app.workerConcurrency | quote }}
+  RECONCILE_INTERVAL_SECONDS: {{ .Values.app.reconcileIntervalSeconds | quote }}
+  SHUTDOWN_TIMEOUT_SECONDS: {{ .Values.app.shutdownTimeoutSeconds | quote }}
+  HTTP_READ_TIMEOUT_SECONDS: {{ .Values.app.httpReadTimeoutSeconds | quote }}
+  HTTP_REQUEST_TIMEOUT_SECONDS: {{ .Values.app.httpRequestTimeoutSeconds | quote }}
+  DATABASE_MAX_OPEN_CONNS: {{ .Values.app.databaseMaxOpenConns | quote }}
+  DATABASE_MAX_IDLE_CONNS: {{ .Values.app.databaseMaxIdleConns | quote }}
+  DATABASE_CONN_MAX_LIFETIME_SECONDS: {{ .Values.app.databaseConnMaxLifetimeSeconds | quote }}
+  DOCREADER_GRPC_ADDR: {{ include "rag-platform.docreaderAddr" . | quote }}
+  DOCREADER_TASK_TIMEOUT_SECONDS: {{ .Values.app.taskTimeoutSeconds | quote }}
+  DOCREADER_PARSE_TIMEOUT_SECONDS: {{ .Values.app.parseTimeoutSeconds | quote }}
+  DOCREADER_MAX_FILE_MB: {{ .Values.app.docreader.maxFileMb | quote }}
+  DOCUMENT_RETENTION_DAYS: {{ .Values.app.documentRetentionDays | quote }}
+  AUDIT_RETENTION_DAYS: {{ .Values.app.auditRetentionDays | quote }}
+  STREAM_EVENT_RETENTION_DAYS: {{ .Values.app.streamEventRetentionDays | quote }}
+  TASK_HISTORY_RETENTION_DAYS: {{ .Values.app.taskHistoryRetentionDays | quote }}
+  UPLOAD_SESSION_RETENTION_DAYS: {{ .Values.app.uploadSessionRetentionDays | quote }}
+  {{- if .Values.app.redis.sentinelAddrs }}
+  REDIS_ADDR: ""
+  REDIS_SENTINEL_ADDRS: {{ .Values.app.redis.sentinelAddrs | quote }}
+  REDIS_SENTINEL_MASTER: {{ .Values.app.redis.sentinelMaster | quote }}
+  {{- else }}
+  REDIS_ADDR: {{ include "rag-platform.redisAddr" . | quote }}
+  {{- end }}
+  S3_ENDPOINT: {{ include "rag-platform.s3Endpoint" . | quote }}
+  S3_PUBLIC_ENDPOINT: {{ .Values.app.s3.publicEndpoint | quote }}
+  S3_REGION: {{ .Values.app.s3.region | quote }}
+  S3_BUCKET: {{ include "rag-platform.s3Bucket" . | quote }}
+  S3_USE_TLS: {{ ternary "false" (.Values.app.s3.useTls | toString) .Values.bundledDependencies.enabled | quote }}
+  S3_FORCE_PATH_STYLE: {{ .Values.app.s3.forcePathStyle | quote }}
+  {{- if .Values.app.tablehouse.enabled }}
+  TABLEHOUSE_URL: {{ include "rag-platform.tablehouseUrl" . | quote }}
+  TABLEHOUSE_S3_PREFIX: {{ .Values.app.tablehouse.s3Prefix | quote }}
+  TABLEHOUSE_QUERY_TIMEOUT_SECONDS: {{ .Values.app.tablehouse.queryTimeoutSeconds | quote }}
+  {{- end }}
+  CHAT_SOURCE: {{ .Values.app.chat.source | quote }}
+  LLM_CHAT_MODEL: {{ .Values.app.chat.model | quote }}
+  CHAT_BASE_URL: {{ .Values.app.chat.baseUrl | quote }}
+  OCR_VISION_MODEL: {{ .Values.app.chat.ocrVisionModel | quote }}
+  OCR_OFFLINE_MODE: {{ .Values.app.chat.ocrOfflineMode | quote }}
+  OCR_OFFLINE_ENGINE: {{ .Values.app.chat.ocrOfflineEngine | quote }}
+  OCR_OFFLINE_LANGUAGES: {{ .Values.app.chat.ocrOfflineLanguages | quote }}
+  OCR_PAGE_TIMEOUT_SECONDS: {{ .Values.app.chat.ocrPageTimeoutSeconds | quote }}
+  OCR_DOCUMENT_TIMEOUT_SECONDS: {{ .Values.app.chat.ocrDocumentTimeoutSeconds | quote }}
+  EMBEDDING_SOURCE: {{ .Values.app.embedding.source | quote }}
+  LLM_EMBEDDING_MODEL: {{ .Values.app.embedding.model | quote }}
+  EMBEDDING_BASE_URL: {{ .Values.app.embedding.baseUrl | quote }}
+  EMBEDDING_DIMENSION: {{ .Values.app.embedding.dimension | quote }}
+  RERANK_SOURCE: {{ .Values.app.rerank.source | quote }}
+  RERANK_MODEL: {{ .Values.app.rerank.model | quote }}
+  RERANK_BASE_URL: {{ .Values.app.rerank.baseUrl | quote }}
+  OIDC_ENABLED: {{ .Values.app.oidc.enabled | quote }}
+  OIDC_ISSUER: {{ .Values.app.oidc.issuer | quote }}
+  OIDC_CLIENT_ID: {{ .Values.app.oidc.clientId | quote }}
+  OIDC_REDIRECT_URL: {{ .Values.app.oidc.redirectUrl | quote }}
+  OIDC_SCOPES: {{ .Values.app.oidc.scopes | quote }}
+  OIDC_TENANT_CLAIM: {{ .Values.app.oidc.tenantClaim | quote }}
+  OIDC_EMAIL_CLAIM: {{ .Values.app.oidc.emailClaim | quote }}
+  OIDC_NAME_CLAIM: {{ .Values.app.oidc.nameClaim | quote }}
+  OIDC_GROUP_CLAIMS: {{ .Values.app.oidc.groupClaims | quote }}
+  OIDC_GROUP_ROLE_MAP: {{ .Values.app.oidc.groupRoleMap | quote }}
+  OIDC_DEFAULT_ROLE: {{ .Values.app.oidc.defaultRole | quote }}
+  OIDC_AUTO_PROVISION: {{ .Values.app.oidc.autoProvision | quote }}
+  OIDC_DEFAULT_TENANT: {{ .Values.app.oidc.defaultTenant | quote }}
+  LDAP_ENABLED: {{ .Values.app.ldap.enabled | quote }}
+  LDAP_URL: {{ .Values.app.ldap.url | quote }}
+  LDAP_START_TLS: {{ .Values.app.ldap.startTls | quote }}
+  LDAP_BIND_DN: {{ .Values.app.ldap.bindDn | quote }}
+  LDAP_BASE_DN: {{ .Values.app.ldap.baseDn | quote }}
+  LDAP_TENANT_ID: {{ .Values.app.ldap.tenantId | quote }}
+  LDAP_GROUP_ROLE_MAP: {{ .Values.app.ldap.groupRoleMap | quote }}
+  LDAP_DEFAULT_ROLE: {{ .Values.app.ldap.defaultRole | quote }}
+  OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.app.otel.exporterEndpoint | quote }}
+  OTEL_SERVICE_NAME: {{ .Values.app.otel.serviceName | quote }}

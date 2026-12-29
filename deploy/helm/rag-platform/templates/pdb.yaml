@@ -1,0 +1,28 @@
+{{- $full := include "rag-platform.fullname" . -}}
+{{- $components := list
+  (dict "name" "api" "enabled" true "pdb" .Values.api.pdb)
+  (dict "name" "worker" "enabled" true "pdb" .Values.worker.pdb)
+  (dict "name" "docreader" "enabled" true "pdb" .Values.docreader.pdb)
+  (dict "name" "tablehouse" "enabled" .Values.app.tablehouse.enabled "pdb" .Values.tablehouse.pdb)
+  (dict "name" "web" "enabled" .Values.web.enabled "pdb" .Values.web.pdb)
+-}}
+{{- range $item := $components }}
+{{- if and $item.enabled $item.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-{{ $item.name }}
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" $ "component" $item.name) | nindent 4 }}
+spec:
+  {{- if not (kindIs "invalid" $item.pdb.maxUnavailable) }}
+  maxUnavailable: {{ $item.pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ default 1 $item.pdb.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "rag-platform.componentSelectorLabels" (dict "root" $ "component" $item.name) | nindent 6 }}
+{{- end }}
+{{- end }}

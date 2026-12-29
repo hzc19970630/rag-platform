@@ -96,6 +96,8 @@ jobs:
         run: |
           docker compose --env-file .env.example -f deploy/docker-compose/docker-compose.yml config --quiet
           docker compose --env-file .env.example -f deploy/docker-compose/ha.compose.yml config --quiet
+      - name: Helm chart lint and schema validation
+        run: ./scripts/helm_lint.sh
 
   integration:
     runs-on: ubuntu-latest

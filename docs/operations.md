@@ -707,3 +707,9 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
   - 环境变量：`OCR_OFFLINE_MODE=off|fallback|only`（默认 `off`，保持历史 VLM-only 兼容；`fallback` 在未配置 VLM、VLM 故障或命中 B41 预算硬上限时自动降级到本地 CPU OCR；`only` 强制全量走离线 CPU OCR）、`OCR_OFFLINE_ENGINE=auto|tesseract|rapidocr`、`OCR_OFFLINE_LANGUAGES=chi_sim+eng`。
   - 组织级热配置：管理员可在「组织管理 → 模型服务」（`PUT /api/v1/models/vision` 传入 `{"mode":"offline"}`）零重启切换为纯离线 CPU OCR，无需外部视觉模型即可复用 `ocr_cache`（模型名 `offline:<engine>`，prompt 版本 `b42-offline-ocr-v1`）、`page_coverage` 与 `OcrReviewDrawer` 逐页复核/单页重跑，并记 0 Token 用量明细。
   - 实栈验收命令：`make b42-acceptance`（`scripts/b42_acceptance.sh`）。
+
+## 22. Kubernetes 与 Helm 部署（B2）
+
+- 官方 Helm Chart 位于 `deploy/helm/rag-platform`（含 `values.yaml`、`values.schema.json`、`values-prod.yaml`、`values-airgap.yaml`），提供 `api`/`worker`/`docreader`/`tablehouse`/可选 `web`（`web/Dockerfile.prod`）的探针、`PodDisruptionBudget`、`HorizontalPodAutoscaler`、`NetworkPolicy`（`docreader` 强制 `egress: []` 零出站）、`Secret` 最小权限注入（生产强制 `secrets.existingSecret` + `enforce` RLS）以及 `pre-install`/`pre-upgrade` 迁移钩子。
+- `worker` 新增可选环境变量 `WORKER_HEALTH_ADDR`（默认关闭，K8s 默认通过 Downward API 绑定 `$(POD_IP):8081`）提供 `/healthz` 与 `/readyz` HTTP 探针；`METRICS_ADDR` 同样使用 `$(POD_IP):9091` 满足生产私网地址校验。
+- 详细部署、升级、回滚与验收命令见 [kubernetes.md](kubernetes.md)（静态门禁 `make helm-lint`、实集群演练 `make b2-acceptance`）。

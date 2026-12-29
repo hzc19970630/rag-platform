@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Validates the B2 Kubernetes Helm chart:
+#   1. helm lint --strict across prod, air-gapped, and bundled-deps profiles
+#   2. kubeconform -strict schema validation across all rendered manifests
+#   3. Security & fail-fast invariant checks (zero docreader egress & secrets,
+#      least-privilege tablehouse secrets, production existingSecret/enforce gates,
+#      Downward API METRICS_ADDR/WORKER_HEALTH_ADDR, SSE Ingress annotations)
+set -euo pipefail
+
+root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root_dir"
+
+CHART_DIR="deploy/helm/rag-platform"
+HELM_IMAGE="${HELM_IMAGE:-alpine/helm:3.17.3@sha256:d899e6316789fec04ee95300a18e454b7942539cbb3d89bde3e0655d6ca2e895}"
+KUBECONFORM_IMAGE="${KUBECONFORM_IMAGE:-ghcr.io/yannh/kubeconform:v0.6.7-alpine@sha256:824e0c248809e4b2da2a768b16b107cf17ada88a89ec6aa6050e566ba93ebbc6}"
+
+run_helm() {
+  if command -v helm >/dev/null 2>&1; then
+    helm "$@"
+  else
+    docker run --rm -v "${root_dir}:/work" -w /work "${HELM_IMAGE}" "$@"
+  fi
+}
+
+run_kubeconform() {
+  if command -v kubeconform >/dev/null 2>&1; then
+    kubeconform -strict -ignore-missing-schemas -summary
+  else
+    docker run --rm -i "${KUBECONFORM_IMAGE}" -strict -ignore-missing-schemas -summary
+  fi
+}
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+echo "== 1. helm lint --strict (prod, airgap, bundled profiles)"
+run_helm lint --strict "${CHART_DIR}" -f "${CHART_DIR}/values-prod.yaml"
+run_helm lint --strict "${CHART_DIR}" -f "${CHART_DIR}/values-airgap.yaml"
+run_helm lint --strict "${CHART_DIR}" \
+  --set app.env=development \
+  --set app.tenantRlsMode=shadow \
+  --set bundledDependencies.enabled=true \
+  --set secrets.create=true \
+  --set web.enabled=true
+
+echo "== 2. helm template + kubeconform -strict schema validation"
+run_helm template rag-prod "${CHART_DIR}" -f "${CHART_DIR}/values-prod.yaml" --include-crds > "${tmp_dir}/prod.yaml"
+run_kubeconform < "${tmp_dir}/prod.yaml"
+
+run_helm template rag-airgap "${CHART_DIR}" -f "${CHART_DIR}/values-airgap.yaml" > "${tmp_dir}/airgap.yaml"
+run_kubeconform < "${tmp_dir}/airgap.yaml"
+
+run_helm template rag-bundled "${CHART_DIR}" \
+  --set app.env=development \
+  --set app.tenantRlsMode=enforce \
+  --set bundledDependencies.enabled=true \
+  --set secrets.create=true \
+  --set web.enabled=true > "${tmp_dir}/bundled.yaml"
+run_kubeconform < "${tmp_dir}/bundled.yaml"
+
+echo "== 3. negative fail-fast guards (production must fail without existingSecret or enforce RLS)"
+if run_helm template rag-bad-secret "${CHART_DIR}" >/dev/null 2>&1; then
+  echo "ERROR: production render without secrets.existingSecret must fail" >&2
+  exit 1
+fi
+if run_helm template rag-bad-rls "${CHART_DIR}" -f "${CHART_DIR}/values-prod.yaml" --set app.tenantRlsMode=shadow >/dev/null 2>&1; then
+  echo "ERROR: production render with tenantRlsMode=shadow must fail" >&2
+  exit 1
+fi
+if run_helm template rag-bad-bundled "${CHART_DIR}" -f "${CHART_DIR}/values-prod.yaml" --set bundledDependencies.enabled=true >/dev/null 2>&1; then
+  echo "ERROR: production render with bundledDependencies.enabled=true must fail" >&2
+  exit 1
+fi
+echo "Fail-fast negative checks passed"
+
+echo "== 4. security & contract invariants on rendered manifests"
+python3 - "${tmp_dir}/prod.yaml" "${tmp_dir}/airgap.yaml" "${tmp_dir}/bundled.yaml" <<'PY'
+import re, sys
+
+prod_raw = open(sys.argv[1], encoding="utf-8").read()
+airgap_raw = open(sys.argv[2], encoding="utf-8").read()
+bundled_raw = open(sys.argv[3], encoding="utf-8").read()
+
+docs = [d.strip() for d in re.split(r"(?m)^---\s*$", prod_raw) if d.strip()]
+
+def find_doc(kind, name_suffix):
+    for d in docs:
+        if re.search(rf"(?m)^kind:\s*{re.escape(kind)}\s*$", d) and re.search(rf"(?m)^\s*name:\s*\S*{re.escape(name_suffix)}\s*$", d):
+            return d
+    raise AssertionError(f"missing {kind} ending with {name_suffix}")
+
+# 1) docreader Deployment: zero secretKeyRef, readOnlyRootFilesystem, non-root, drop ALL
+docreader_dep = find_doc("Deployment", "-docreader")
+assert "secretKeyRef" not in docreader_dep, "docreader must NOT mount any Secret env vars"
+assert "readOnlyRootFilesystem: true" in docreader_dep
+assert "runAsNonRoot: true" in docreader_dep
+assert "- ALL" in docreader_dep
+assert "mountPath: /spool" in docreader_dep
+
+# 2) docreader NetworkPolicy: strict zero egress
+docreader_np = find_doc("NetworkPolicy", "-docreader")
+assert re.search(r"(?m)^\s*egress:\s*\[\]\s*$", docreader_np), f"docreader NetworkPolicy must enforce egress: []\n{docreader_np}"
+
+# 3) tablehouse Deployment: least-privilege S3 secrets only
+tablehouse_dep = find_doc("Deployment", "-tablehouse")
+assert "S3_ACCESS_KEY" in tablehouse_dep and "S3_SECRET_KEY" in tablehouse_dep
+assert "DATABASE_URL" not in tablehouse_dep and "JWT_SIGNING_KEY" not in tablehouse_dep
+
+# 4) api & worker Downward API POD_IP + METRICS_ADDR + WORKER_HEALTH_ADDR + preStop
+api_dep = find_doc("Deployment", "-api")
+assert "fieldPath: status.podIP" in api_dep
+assert '$(POD_IP):9091' in api_dep
+assert "path: /readyz" in api_dep and "path: /healthz" in api_dep
+assert "preStop:" in api_dep
+
+worker_dep = find_doc("Deployment", "-worker")
+assert "fieldPath: status.podIP" in worker_dep
+assert '$(POD_IP):8081' in worker_dep
+assert '$(POD_IP):9091' in worker_dep
+assert "path: /readyz" in worker_dep and "path: /healthz" in worker_dep
+
+# 5) migrate hook, PDBs, HPAs, Ingress SSE annotations, monitoring CRDs
+migrate_job = find_doc("Job", "-migrate")
+assert '"pre-install,pre-upgrade"' in migrate_job
+assert '"-10"' in migrate_job
+
+for comp in ("-api", "-worker", "-docreader", "-tablehouse"):
+    find_doc("PodDisruptionBudget", comp)
+    find_doc("HorizontalPodAutoscaler", comp)
+
+ingress = find_doc("Ingress", "rag-prod-rag-platform")
+assert re.search(r'''proxy-buffering:\s*["']off["']''', ingress), ingress
+assert re.search(r'''proxy-body-size:\s*["']?256m["']?''', ingress), ingress
+
+find_doc("ServiceMonitor", "rag-prod-rag-platform")
+find_doc("PrometheusRule", "rag-prod-rag-platform")
+
+# 6) Airgap profile enforces private registry & offline-only OCR
+assert "registry.intranet.local/rag-platform/api:" in airgap_raw
+assert 'OCR_OFFLINE_MODE: "only"' in airgap_raw
+
+# 7) Bundled profile uses digest-pinned valkey (never redis) and init-migrate-seed
+assert "valkey/valkey:8.1-alpine@sha256:" in bundled_raw
+assert "wait-db-migrate" in bundled_raw
+print("All Helm security & contract invariants verified")
+PY
+
+echo "Helm chart lint and schema validation passed."

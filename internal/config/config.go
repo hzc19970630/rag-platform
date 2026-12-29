@@ -22,6 +22,10 @@ type Config struct {
 	// processes when non-empty. It serves only /metrics and is deliberately not
 	// tenant authenticated, so it must bind an internal or loopback address.
 	MetricsAddr string
+	// WorkerHealthAddr enables an optional HTTP /healthz and /readyz listener in
+	// cmd/worker for Kubernetes startup, liveness, and readiness probes (B2).
+	// Empty keeps the worker headless without opening a health port.
+	WorkerHealthAddr string
 	// OTELExporterEndpoint enables OTLP/HTTP trace export when non-empty, for
 	// example http://otel-collector:4318. Empty keeps tracing local/no-op.
 	OTELExporterEndpoint string
@@ -170,6 +174,7 @@ func LoadFrom(lookup Lookup) Config {
 	cfg := Config{
 		APIAddr:              value(lookup, "API_ADDR", ":8080"),
 		MetricsAddr:          value(lookup, "METRICS_ADDR", ""),
+		WorkerHealthAddr:     value(lookup, "WORKER_HEALTH_ADDR", ""),
 		OTELExporterEndpoint: value(lookup, "OTEL_EXPORTER_OTLP_ENDPOINT", ""),
 		OTELServiceName:      value(lookup, "OTEL_SERVICE_NAME", "rag-platform"),
 		AppEnv:               appEnv,
@@ -425,6 +430,9 @@ func (c Config) Validate(component string) error {
 	if err := c.validateMetricsAddr(component); err != nil {
 		return err
 	}
+	if err := c.validateWorkerHealthAddr(component); err != nil {
+		return err
+	}
 	return c.validateComponentSubsystems(component)
 }
 
@@ -601,6 +609,31 @@ func (c Config) validateMetricsAddr(component string) error {
 	}
 	if c.AppEnv == "production" && !isLoopbackOrPrivateHost(host) {
 		return fmt.Errorf("METRICS_ADDR must bind to a loopback or private address in production, got %q", host)
+	}
+	return nil
+}
+
+func (c Config) validateWorkerHealthAddr(component string) error {
+	if component != "worker" {
+		return nil
+	}
+	healthAddr := strings.TrimSpace(c.WorkerHealthAddr)
+	if healthAddr == "" {
+		return nil
+	}
+	host, port, err := net.SplitHostPort(healthAddr)
+	if err != nil {
+		return fmt.Errorf("WORKER_HEALTH_ADDR must be a host:port listen address: %w", err)
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return fmt.Errorf("WORKER_HEALTH_ADDR port must be a number between 1 and 65535")
+	}
+	if metricsAddr := strings.TrimSpace(c.MetricsAddr); metricsAddr != "" && healthAddr == metricsAddr {
+		return fmt.Errorf("WORKER_HEALTH_ADDR must differ from METRICS_ADDR")
+	}
+	if c.AppEnv == "production" && !isLoopbackOrPrivateHost(host) {
+		return fmt.Errorf("WORKER_HEALTH_ADDR must bind to a loopback or private address in production, got %q", host)
 	}
 	return nil
 }

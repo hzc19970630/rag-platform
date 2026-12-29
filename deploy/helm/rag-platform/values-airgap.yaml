@@ -1,0 +1,70 @@
+# Pure-intranet / air-gapped Kubernetes preset (B2 + B42).
+# Combines private registry overrides, domestic WPS parsing, and offline CPU OCR
+# (zero external VLM / zero docreader egress).
+
+global:
+  imageRegistry: "registry.intranet.local"
+  imagePullSecrets:
+    - name: intranet-registry-cred
+
+app:
+  env: production
+  configProfile: on-prem
+  tenantRlsMode: enforce
+  webPublicUrl: "https://rag.intranet.local"
+  apiPublicUrl: "https://rag.intranet.local"
+  redis:
+    sentinelAddrs: "valkey-sentinel-0.valkey:26379,valkey-sentinel-1.valkey:26379,valkey-sentinel-2.valkey:26379"
+    sentinelMaster: "rag-primary"
+  s3:
+    endpoint: "minio.intranet.local:9000"
+    region: "cn-intranet-1"
+    bucket: "rag-platform-airgap"
+    useTls: true
+    forcePathStyle: true
+  oidc:
+    enabled: true
+    issuer: "https://sso.intranet.local/realms/enterprise"
+    clientId: "rag-platform"
+    redirectUrl: "https://rag.intranet.local/api/v1/auth/callback"
+  chat:
+    source: remote
+    model: "qwen2.5-72b-instruct"
+    baseUrl: "https://vllm.intranet.local/v1"
+    ocrOfflineMode: only
+    ocrOfflineEngine: tesseract
+    ocrOfflineLanguages: "chi_sim+eng"
+  embedding:
+    source: remote
+    model: "bge-m3"
+    baseUrl: "https://embedding.intranet.local/v1"
+    dimension: 1024
+
+secrets:
+  existingSecret: "rag-platform-airgap-secrets"
+  create: false
+
+images:
+  api:
+    repository: rag-platform/api
+    pullPolicy: IfNotPresent
+  docreader:
+    repository: rag-platform/docreader
+    pullPolicy: IfNotPresent
+  tablehouse:
+    repository: rag-platform/tablehouse
+    pullPolicy: IfNotPresent
+  web:
+    repository: rag-platform/web
+    pullPolicy: IfNotPresent
+
+web:
+  enabled: true
+  replicaCount: 2
+
+networkPolicy:
+  enabled: true
+  allowExternalEgress: true
+
+bundledDependencies:
+  enabled: false

@@ -1,0 +1,46 @@
+{{- $full := include "rag-platform.fullname" . -}}
+{{- $components := list
+  (dict "name" "api" "enabled" true "hpa" .Values.api.hpa)
+  (dict "name" "worker" "enabled" true "hpa" .Values.worker.hpa)
+  (dict "name" "docreader" "enabled" true "hpa" .Values.docreader.hpa)
+  (dict "name" "tablehouse" "enabled" .Values.app.tablehouse.enabled "hpa" .Values.tablehouse.hpa)
+  (dict "name" "web" "enabled" .Values.web.enabled "hpa" .Values.web.hpa)
+-}}
+{{- range $item := $components }}
+{{- if and $item.enabled $item.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $full }}-{{ $item.name }}
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" $ "component" $item.name) | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $full }}-{{ $item.name }}
+  minReplicas: {{ $item.hpa.minReplicas }}
+  maxReplicas: {{ $item.hpa.maxReplicas }}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+  metrics:
+    {{- if $item.hpa.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $item.hpa.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if $item.hpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ $item.hpa.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}
+{{- end }}

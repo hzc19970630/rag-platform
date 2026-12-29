@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "rag-platform Helm values",
+  "type": "object",
+  "properties": {
+    "app": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": "string",
+          "enum": ["development", "test", "production"]
+        },
+        "configProfile": {
+          "type": "string",
+          "enum": ["dev", "eval", "on-prem", "saas"]
+        },
+        "tenantRlsMode": {
+          "type": "string",
+          "enum": ["off", "shadow", "enforce"]
+        },
+        "rateLimitBackend": {
+          "type": "string",
+          "enum": ["memory", "redis"]
+        },
+        "chat": {
+          "type": "object",
+          "properties": {
+            "source": { "type": "string", "enum": ["local", "remote"] },
+            "ocrOfflineMode": { "type": "string", "enum": ["off", "fallback", "only"] },
+            "ocrOfflineEngine": { "type": "string", "enum": ["auto", "tesseract", "rapidocr"] }
+          }
+        },
+        "embedding": {
+          "type": "object",
+          "properties": {
+            "source": { "type": "string", "enum": ["local", "remote"] },
+            "dimension": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "rerank": {
+          "type": "object",
+          "properties": {
+            "source": { "type": "string", "enum": ["none", "local", "remote"] }
+          }
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "existingSecret": { "type": "string" },
+        "create": { "type": "boolean" }
+      }
+    },
+    "api": {
+      "type": "object",
+      "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "worker": {
+      "type": "object",
+      "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "docreader": {
+      "type": "object",
+      "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "tablehouse": {
+      "type": "object",
+      "properties": {
+        "replicaCount": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "web": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "bundledDependencies": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    }
+  }
+}

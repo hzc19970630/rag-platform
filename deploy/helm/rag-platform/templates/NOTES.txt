@@ -1,0 +1,25 @@
+rag-platform ({{ .Chart.AppVersion }}) has been deployed to namespace {{ .Release.Namespace }}.
+
+1. Check rollout and readiness:
+   kubectl get pods,pdb,hpa,networkpolicy -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}
+
+2. Verify API health and readiness probes:
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+   curl -fsS https://{{ .host }}/readyz
+{{- end }}
+{{- else }}
+   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "rag-platform.fullname" . }}-api 8082:{{ .Values.api.service.port }}
+   curl -fsS http://127.0.0.1:8082/readyz
+{{- end }}
+{{- if .Values.web.enabled }}
+
+3. Access Web workbench:
+   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "rag-platform.fullname" . }}-web 8080:{{ .Values.web.service.port }}
+{{- end }}
+{{- if .Values.bundledDependencies.enabled }}
+
+WARNING: bundledDependencies.enabled=true runs single-node PostgreSQL/Valkey/MinIO
+for evaluation or acceptance drills only. For production HA, switch to values-prod.yaml
+with external PostgreSQL/Valkey Sentinel/S3 and secrets.existingSecret.
+{{- end }}

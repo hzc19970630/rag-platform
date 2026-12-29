@@ -9,6 +9,7 @@ All scripts remain at top level inside `scripts/` to keep `Makefile`, `.github/w
 ## 2. CI Gates & Security Checks
 - `coverage_gate.sh`, `coverage_tiers.txt`: Changed-package Go statement coverage gate (`make coverage-gate`).
 - `check_image_pins.sh`: Verify container base image digest pinning.
+- `helm_lint.sh`: Lint and kubeconform-validate the B2 Kubernetes Helm chart (`make helm-lint`).
 - `npm_audit_gate.mjs`, `npm_audit_allowlist.json`: Frontend/SDK npm audit gate.
 - `rls_tables.py`: Audit PostgreSQL RLS table coverage.
 - `evalkit/`: Shared evaluation harness helpers and unit tests (`make eval-validation-tests`).
@@ -17,7 +18,7 @@ All scripts remain at top level inside `scripts/` to keep `Makefile`, `.github/w
 - `backup_postgres.sh`, `backup_basebackup.sh`: PostgreSQL logical/physical backup scripts.
 - `m13_setup_rls_roles.sh`, `m13_rls_mode.sh`, `m13_rls_acceptance.sh`: RLS role bootstrap and isolation acceptance.
 - `m13_backup_drill.sh`, `m13_pitr_drill.sh`, `m13_pitr_check.sh`, `m13_object_storage_drill.sh`, `m13_object_storage_check.sh`: Recovery & replication drills.
-- `b1_ha_acceptance.sh`, `upgrade_drill.sh`: High-availability failover and v0.1.0 -> HEAD upgrade drills.
+- `b1_ha_acceptance.sh`, `b2_helm_acceptance.sh`, `upgrade_drill.sh`: High-availability failover, Kubernetes/Helm install-upgrade-rollback, and v0.1.0 -> HEAD upgrade drills.
 
 ## 4. Evaluation & Capacity Baselines
 - `eval_suite.py`, `m3_eval.py`, `m7_eval.py`, `tool_matrix_eval.py`: Retrieval, graph, and tool-calling quality evaluation suites.
