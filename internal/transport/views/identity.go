@@ -20,6 +20,12 @@ func Me(principal authz.Principal, scope authz.AuthorizationScope, developmentId
 	}
 }
 
+func MeWithMCP(principal authz.Principal, scope authz.AuthorizationScope, developmentIdentity bool, mcpFeatures httpapi.MCPFeatures) httpapi.MeResponse {
+	resp := Me(principal, scope, developmentIdentity)
+	resp.MCP = &mcpFeatures
+	return resp
+}
+
 func Principal(principal authz.Principal) httpapi.PrincipalView {
 	return httpapi.PrincipalView{
 		SubjectID:       principal.SubjectID,

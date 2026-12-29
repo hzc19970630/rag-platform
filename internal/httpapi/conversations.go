@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -9,8 +10,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/quality"
@@ -32,7 +35,39 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 			return
 		}
 		access := accessContext(c)
-		scope, err := deps.Authorization.BuildScope(c.Request.Context(), access.Principal, authz.QueryTarget{KnowledgeBaseID: input.KnowledgeBaseID})
+		singleKB := strings.TrimSpace(input.KnowledgeBaseID)
+		if singleKB != "" && len(input.KnowledgeBaseIDs) > 0 {
+			writeError(c, apperror.Invalidf("knowledgeBaseId and knowledgeBaseIds are mutually exclusive"))
+			return
+		}
+		if len(input.KnowledgeBaseIDs) > retrieval.MaxFederatedKnowledgeBases {
+			writeError(c, apperror.Invalidf("at most %d knowledge bases per federated search", retrieval.MaxFederatedKnowledgeBases))
+			return
+		}
+		isFederated := len(input.KnowledgeBaseIDs) > 1 || (singleKB == "" && len(input.KnowledgeBaseIDs) == 0)
+		if access.Principal.CredentialType == "api_key" && len(access.Principal.APIKeyAllowedMCPTools) > 0 {
+			requiredTool := mcptools.Search
+			if isFederated {
+				requiredTool = mcptools.SearchFederated
+			}
+			allowed := mcptools.AllowsTool(access.Principal.APIKeyAllowedMCPTools, requiredTool)
+			if !allowed && !isFederated {
+				allowed = mcptools.AllowsTool(access.Principal.APIKeyAllowedMCPTools, mcptools.SearchFederated)
+			}
+			if !allowed {
+				if deps.Authorization != nil {
+					auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(c.Request.Context(), access.Principal.TenantID), 2*time.Second)
+					_ = deps.Authorization.RecordMCPToolDenied(auditCtx, access.Principal, requiredTool, routePathForAudit(c))
+					cancel()
+				}
+				writeError(c, newMCPToolDeniedError(requiredTool))
+				return
+			}
+		}
+		scope, err := deps.Authorization.BuildScope(c.Request.Context(), access.Principal, authz.QueryTarget{
+			KnowledgeBaseID:  singleKB,
+			KnowledgeBaseIDs: input.KnowledgeBaseIDs,
+		})
 		if err != nil {
 			writeError(c, err)
 			return
@@ -42,9 +77,20 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 			writeError(c, err)
 			return
 		}
+		maxPerKB := 0
+		if input.MaxPerKnowledgeBase != nil {
+			maxPerKB = *input.MaxPerKnowledgeBase
+		}
+		dedupeCrossKB := input.DedupeAcrossKnowledgeBases != nil && *input.DedupeAcrossKnowledgeBases
 		evidence, err := deps.Retrieval.Retrieve(c.Request.Context(), scope, retrieval.QueryInput{
-			RequestID: requestIDFor(c), Query: input.Query, KnowledgeBaseID: input.KnowledgeBaseID, SessionOverride: sessionOverride,
-			TagIDs: input.TagIDs,
+			RequestID:                  requestIDFor(c),
+			Query:                      input.Query,
+			KnowledgeBaseID:            singleKB,
+			KnowledgeBaseIDs:           input.KnowledgeBaseIDs,
+			MaxPerKnowledgeBase:        maxPerKB,
+			DedupeAcrossKnowledgeBases: dedupeCrossKB,
+			SessionOverride:            sessionOverride,
+			TagIDs:                     input.TagIDs,
 		})
 		if err != nil {
 			writeError(c, err)

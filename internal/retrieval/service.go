@@ -20,12 +20,22 @@ import (
 	"gorm.io/gorm"
 )
 
-// QueryInput is one online query. KnowledgeBaseID is optional: when empty the
-// query runs across every knowledge base in the authorization scope.
+// QueryInput is one online query. When both KnowledgeBaseID and
+// KnowledgeBaseIDs are empty, the query runs across every knowledge base in
+// the authorization scope (up to MaxFederatedKnowledgeBases).
 type QueryInput struct {
 	RequestID       string
 	Query           string
 	KnowledgeBaseID string
+	// KnowledgeBaseIDs targets an explicit subset of authorized knowledge bases
+	// for federated search. Mutually exclusive with KnowledgeBaseID.
+	KnowledgeBaseIDs []string
+	// MaxPerKnowledgeBase optionally caps how many evidence items a single
+	// knowledge base may contribute during federated search (0 disables).
+	MaxPerKnowledgeBase int
+	// DedupeAcrossKnowledgeBases collapses identical content hashes across
+	// distinct knowledge bases when true.
+	DedupeAcrossKnowledgeBases bool
 	// SessionOverride is the third parameter tier, supplied per request.
 	SessionOverride string
 	// TagIDs narrows evidence to documents carrying every listed tag. Tags
@@ -179,30 +189,75 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		}
 	}
 
-	targetIDs := scope.KnowledgeBaseIDs
-	if input.KnowledgeBaseID != "" {
-		if !contains(targetIDs, input.KnowledgeBaseID) {
+	if input.MaxPerKnowledgeBase < 0 || input.MaxPerKnowledgeBase > 50 {
+		return EvidenceSet{}, apperror.Invalidf("maxPerKnowledgeBase must be between 0 and 50")
+	}
+	singleKBID := strings.TrimSpace(input.KnowledgeBaseID)
+	if singleKBID != "" && len(input.KnowledgeBaseIDs) > 0 {
+		return EvidenceSet{}, apperror.Invalidf("knowledgeBaseId and knowledgeBaseIds are mutually exclusive")
+	}
+	scopeSet := make(map[string]struct{}, len(scope.KnowledgeBaseIDs))
+	for _, id := range scope.KnowledgeBaseIDs {
+		scopeSet[id] = struct{}{}
+	}
+	var targetIDs []string
+	switch {
+	case singleKBID != "":
+		if _, ok := scopeSet[singleKBID]; !ok {
 			return EvidenceSet{}, apperror.ErrForbidden
 		}
-		targetIDs = []string{input.KnowledgeBaseID}
+		targetIDs = []string{singleKBID}
+	case len(input.KnowledgeBaseIDs) > 0:
+		normalized, err := normalizeKnowledgeBaseIDs(input.KnowledgeBaseIDs)
+		if err != nil {
+			return EvidenceSet{}, err
+		}
+		for _, id := range normalized {
+			if _, ok := scopeSet[id]; !ok {
+				return EvidenceSet{}, apperror.ErrForbidden
+			}
+		}
+		targetIDs = normalized
+		if len(targetIDs) == 1 {
+			singleKBID = targetIDs[0]
+		}
+	default:
+		if len(scope.KnowledgeBaseIDs) > MaxFederatedKnowledgeBases {
+			return EvidenceSet{}, apperror.Invalidf("federated search supports at most %d knowledge bases; pass knowledgeBaseIds to narrow scope", MaxFederatedKnowledgeBases)
+		}
+		targetIDs = scope.KnowledgeBaseIDs
+		if len(targetIDs) == 1 {
+			singleKBID = targetIDs[0]
+		}
 	}
 	if len(targetIDs) == 0 {
 		return EvidenceSet{}, nil
 	}
 
-	strategy, params, err := s.resolveConfig(ctx, scope, input)
+	effectiveInput := input
+	effectiveInput.KnowledgeBaseID = singleKBID
+	strategy, params, err := s.resolveConfig(ctx, scope, effectiveInput)
 	if err != nil {
 		return EvidenceSet{}, err
 	}
-	if err := s.enforceCapabilities(ctx, scope, targetIDs, strategy, input.KnowledgeBaseID); err != nil {
+	if err := s.enforceCapabilities(ctx, scope, targetIDs, strategy, singleKBID); err != nil {
 		return EvidenceSet{}, err
+	}
+	if len(targetIDs) > 1 && input.MaxPerKnowledgeBase > 0 && params.KeywordTopK > 0 {
+		oversampled := params.KeywordTopK * 2
+		if oversampled > 100 {
+			oversampled = 100
+		}
+		if oversampled > params.KeywordTopK {
+			params.KeywordTopK = oversampled
+		}
 	}
 
 	recall := RecallRequest{TenantID: scope.TenantID, KnowledgeBaseIDs: targetIDs, Scope: scope, Query: retrievalQuery, TagIDs: normalizeTagIDs(input.TagIDs)}
 	if len(recall.TagIDs) > maxRecallTagFilters {
 		return EvidenceSet{}, apperror.Invalidf("too many tag filters")
 	}
-	planQuery := input
+	planQuery := effectiveInput
 	planQuery.Query = retrievalQuery
 	plan, err := s.planner.Plan(ctx, PlanInput{
 		Scope: scope, Query: planQuery, TargetKnowledgeBaseIDs: targetIDs,
@@ -227,12 +282,12 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		_, perRequestModel := s.reranker.(ModelReranker)
 		rerankModel := ""
 		degradeReason := ""
-		if perRequestModel && s.rerankModels != nil && input.KnowledgeBaseID != "" {
-			resolved, err := s.rerankModels.RerankModel(ctx, scope.TenantID, input.KnowledgeBaseID)
+		if perRequestModel && s.rerankModels != nil && singleKBID != "" {
+			resolved, err := s.rerankModels.RerankModel(ctx, scope.TenantID, singleKBID)
 			if err != nil {
 				degradeReason = "resolve"
 				s.metrics.Inc("model_errors_total", metrics.Labels("model", "rerank", "stage", "resolve"))
-				slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", input.KnowledgeBaseID, "error", err)
+				slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", singleKBID, "error", err)
 			} else {
 				rerankModel = resolved
 			}
@@ -241,7 +296,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		// usable evidence set, so an outage only loses the reordering.
 		if degradeReason == "" && !s.rerankBreaker.Allow() {
 			degradeReason = "breaker_open"
-			slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", input.KnowledgeBaseID)
+			slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", singleKBID)
 		}
 		if degradeReason == "" {
 			reranked, err := s.rerank(ctx, rerankModel, query, deduped)
@@ -257,7 +312,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 				} else {
 					s.rerankBreaker.Failure()
 				}
-				slog.Warn("rerank_degraded", "reason", degradeReason, "model", modelLabel, "knowledge_base_id", input.KnowledgeBaseID, "error", err)
+				slog.Warn("rerank_degraded", "reason", degradeReason, "model", modelLabel, "knowledge_base_id", singleKBID, "error", err)
 			} else {
 				s.rerankBreaker.Success()
 				// rerank_threshold and rerank_top_k bound the reranked candidate set that
@@ -295,9 +350,15 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	// consume evidence slots, so collapse them before the quota and the top_k
 	// cut. Identical text in *different* documents is kept: separate files
 	// stating the same thing is a source signal, not noise.
-	var duplicates, capped int
+	var duplicates, crossKBDupes, capped, kbCapped int
 	expanded, duplicates = dedupeWithinDocument(expanded)
+	if input.DedupeAcrossKnowledgeBases && len(targetIDs) > 1 {
+		expanded, crossKBDupes = dedupeAcrossKnowledgeBases(expanded)
+	}
 	expanded, capped = capPerDocument(expanded, params.MaxPerDocument)
+	if input.MaxPerKnowledgeBase > 0 && len(targetIDs) > 1 {
+		expanded, kbCapped = capPerKnowledgeBase(expanded, input.MaxPerKnowledgeBase)
+	}
 
 	if plan.TopK >= 0 && len(expanded) > plan.TopK {
 		expanded = expanded[:plan.TopK]
@@ -308,23 +369,38 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	if err != nil {
 		return EvidenceSet{}, err
 	}
+	kbCounts := make(map[string]int, len(targetIDs))
 	for index := range authorized {
 		authorized[index].EvidenceKind = evidenceKind(authorized[index].SourcePath)
+		if authorized[index].KnowledgeBaseID != "" {
+			kbCounts[authorized[index].KnowledgeBaseID]++
+		}
 	}
-	coverage := s.coverageNotices(ctx, scope, input.KnowledgeBaseID)
+	if len(kbCounts) == 0 {
+		kbCounts = nil
+	}
+	coverage := s.coverageNotices(ctx, scope, targetIDs)
 
 	if duplicates > 0 {
 		s.metrics.Inc("evidence_dropped_total", metrics.Labels("reason", "duplicate_in_document"))
 	}
+	if crossKBDupes > 0 {
+		s.metrics.Inc("evidence_dropped_total", metrics.Labels("reason", "duplicate_cross_kb"))
+	}
 	if capped > 0 {
 		s.metrics.Inc("evidence_dropped_total", metrics.Labels("reason", "document_quota"))
+	}
+	if kbCapped > 0 {
+		s.metrics.Inc("evidence_dropped_total", metrics.Labels("reason", "knowledge_base_quota"))
 	}
 
 	span.SetAttributes(
 		attribute.Int("evidence.count", len(authorized)),
 		attribute.Int("evidence.dropped_by_authorization", dropped),
 		attribute.Int("evidence.dropped_duplicate_in_document", duplicates),
+		attribute.Int("evidence.dropped_duplicate_cross_kb", crossKBDupes),
 		attribute.Int("evidence.dropped_by_document_quota", capped),
+		attribute.Int("evidence.dropped_by_kb_quota", kbCapped),
 		attribute.Bool("rerank.applied", rerankApplied),
 		attribute.Int("context.token_estimate", tokens),
 	)
@@ -339,6 +415,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		RecallLatencyMS:           time.Since(started).Milliseconds(),
 		RerankApplied:             rerankApplied,
 		DroppedByAuthorization:    dropped,
+		KnowledgeBaseCounts:       kbCounts,
 		Coverage:                  coverage,
 	}, nil
 }
@@ -358,15 +435,15 @@ func evidenceKind(sourcePath string) string {
 
 // coverageNotices keeps the answer honest when some sheets are sampled or
 // metadata-only. It is scoped by the caller's tenant and bounded to recent
-// versions so the online query does not scan the whole knowledge base.
-func (s *Service) coverageNotices(ctx context.Context, scope authz.AuthorizationScope, knowledgeBaseID string) []CoverageNotice {
-	if s.db == nil || knowledgeBaseID == "" {
+// versions across target knowledge bases in one query.
+func (s *Service) coverageNotices(ctx context.Context, scope authz.AuthorizationScope, knowledgeBaseIDs []string) []CoverageNotice {
+	if s.db == nil || len(knowledgeBaseIDs) == 0 {
 		return nil
 	}
 	var versions []models.DocumentVersion
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
-		Where("knowledge_base_id = ? AND status = ? AND (storage_mode <> ? OR parse_truncated = ? OR skipped_images > 0 OR skipped_charts > 0 OR skipped_notes > 0)",
-			knowledgeBaseID, "EVIDENCE_READY", "full", true).
+		Where("knowledge_base_id IN ? AND status = ? AND (storage_mode <> ? OR parse_truncated = ? OR skipped_images > 0 OR skipped_charts > 0 OR skipped_notes > 0)",
+			knowledgeBaseIDs, "EVIDENCE_READY", "full", true).
 		Order("updated_at DESC").Limit(20).Find(&versions).Error; err != nil {
 		return nil
 	}
@@ -551,6 +628,26 @@ func contains(values []string, expected string) bool {
 		}
 	}
 	return false
+}
+
+func normalizeKnowledgeBaseIDs(values []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			return nil, apperror.Invalidf("knowledgeBaseIds must not contain empty ids")
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+		if len(out) > MaxFederatedKnowledgeBases {
+			return nil, apperror.Invalidf("at most %d knowledge bases per federated search", MaxFederatedKnowledgeBases)
+		}
+	}
+	return out, nil
 }
 
 const maxRecallTagFilters = 20

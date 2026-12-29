@@ -21,6 +21,7 @@ import {
   CONNECTOR_TYPE_VALUES,
   EMBEDDING_MIGRATION_STATUS_VALUES,
   MCP_OUTCOME_VALUES,
+  MCP_TOOLS,
   PROVIDER_KIND_VALUES,
   QUEUE_VALUES,
   SOURCE_VALUES,
@@ -72,6 +73,10 @@ describe("enum registry", () => {
       }
       for (const outcome of MCP_OUTCOME_VALUES) {
         expect(i18n.exists(enumLabelKey("mcp_outcome", outcome), { lng: language }), `${language} mcp_outcome.${outcome}`).toBe(true);
+      }
+      for (const tool of MCP_TOOLS) {
+        expect(i18n.exists(`mcp.tools.${tool.name}`, { lng: language }), `${language} mcp.tools.${tool.name}`).toBe(true);
+        expect(i18n.exists(`mcp.access.${tool.access}`, { lng: language }), `${language} mcp.access.${tool.access}`).toBe(true);
       }
       for (const queue of QUEUE_VALUES) {
         expect(i18n.exists(enumLabelKey("queue", queue), { lng: language }), `${language} queue.${queue}`).toBe(true);

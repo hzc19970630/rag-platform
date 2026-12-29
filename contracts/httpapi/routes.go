@@ -522,4 +522,16 @@ var Routes = []Route{
 		Success: binaryBody(), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/knowledge-bases/{id}/embedding-migration/{migrationId}/finalize", OperationID: "post_knowledge_bases_id_embedding_migration_migrationId_finalize", Tag: "embedding-migration",
 		Success: ok((*EmbeddingMigrationV1)(nil)), Errors: commonErrors},
+
+	// remote MCP (B22-C: Streamable HTTP + legacy SSE)
+	{Method: http.MethodPost, Path: "/api/v1/mcp", OperationID: "post_mcp_message", Tag: "mcp",
+		Request: jsonBody((*MCPJSONRPCMessage)(nil)), Success: ok((*MCPJSONRPCMessage)(nil)), Errors: commonErrors},
+	{Method: http.MethodGet, Path: "/api/v1/mcp", OperationID: "get_mcp_stream", Tag: "mcp",
+		Success: eventStream((*MCPJSONRPCMessage)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/mcp", OperationID: "delete_mcp_session", Tag: "mcp",
+		Success: noContent(), Errors: deleteErrors},
+	{Method: http.MethodGet, Path: "/api/v1/mcp/sse", OperationID: "get_mcp_sse", Tag: "mcp",
+		Success: eventStream((*MCPJSONRPCMessage)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/mcp/sse", OperationID: "post_mcp_sse_message", Tag: "mcp",
+		Request: jsonBody((*MCPJSONRPCMessage)(nil)), Success: accepted((*MCPJSONRPCMessage)(nil)), Errors: commonErrors},
 }

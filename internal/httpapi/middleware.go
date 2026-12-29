@@ -67,15 +67,28 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 					return
 				}
 			}
-			if principal.CredentialType == "api_key" && len(principal.APIKeyAllowedMCPTools) > 0 {
-				if deniedTool, denied := checkAPIKeyMCPToolAllowlist(c, principal.APIKeyAllowedMCPTools, mcpTool); denied {
-					if deps.Authorization != nil {
-						auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(c.Request.Context(), principal.TenantID), 2*time.Second)
-						_ = deps.Authorization.RecordMCPToolDenied(auditCtx, principal, deniedTool, routePathForAudit(c))
-						cancel()
+			if principal.CredentialType == "api_key" {
+				if mcpTool != "" && mcptools.IsWriteTool(mcpTool) {
+					if !mcptools.AllowsWriteTool(principal.APIKeyAllowedMCPTools, principal.Capabilities, principal.CredentialType, cfg.MCP.WriteToolsEnabled, mcpTool) {
+						if deps.Authorization != nil {
+							auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(c.Request.Context(), principal.TenantID), 2*time.Second)
+							_ = deps.Authorization.RecordMCPToolDenied(auditCtx, principal, mcpTool, routePathForAudit(c))
+							cancel()
+						}
+						writeError(c, newMCPToolDeniedError(mcpTool))
+						return
 					}
-					writeError(c, newMCPToolDeniedError(deniedTool))
-					return
+				}
+				if len(principal.APIKeyAllowedMCPTools) > 0 {
+					if deniedTool, denied := checkAPIKeyMCPToolAllowlist(c, cfg, principal, mcpTool); denied {
+						if deps.Authorization != nil {
+							auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(c.Request.Context(), principal.TenantID), 2*time.Second)
+							_ = deps.Authorization.RecordMCPToolDenied(auditCtx, principal, deniedTool, routePathForAudit(c))
+							cancel()
+						}
+						writeError(c, newMCPToolDeniedError(deniedTool))
+						return
+					}
 				}
 			}
 			c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
@@ -122,11 +135,19 @@ var mcpRouteRequiredTools = map[string][]string{
 	"GET /api/v1/knowledge-bases":                            {mcptools.ListKnowledgeBases},
 	"GET /api/v1/knowledge-bases/:id":                        {mcptools.ListKnowledgeBases},
 	"GET /api/v1/knowledge-bases/:id/documents":              {mcptools.ListDocuments},
+	"POST /api/v1/knowledge-bases/:id/documents":             {mcptools.UploadDocument},
+	"GET /api/v1/knowledge-bases/:id/folders":                {mcptools.ListFolders},
+	"POST /api/v1/knowledge-bases/:id/folders":               {mcptools.CreateFolder},
+	"GET /api/v1/knowledge-bases/:id/tags":                   {mcptools.ListTags},
+	"POST /api/v1/knowledge-bases/:id/tags":                  {mcptools.CreateTag},
+	"POST /api/v1/knowledge-bases/:id/documents/batch":       {mcptools.MoveDocuments, mcptools.TagDocuments, mcptools.UntagDocuments},
+	"POST /api/v1/folders/:folderID/acl":                     {mcptools.SetFolderACL},
+	"DELETE /api/v1/folders/:folderID/acl/:userID":           {mcptools.SetFolderACL},
 	"GET /api/v1/documents/:id":                              {mcptools.GetDocument},
 	"GET /api/v1/documents/:id/content":                      {mcptools.GetDocumentContent},
 	"GET /api/v1/documents/:id/preview":                      {mcptools.GetDocumentContent},
 	"GET /api/v1/documents/:id/status":                       {mcptools.GetDocumentStatus},
-	"POST /api/v1/search":                                    {mcptools.Search},
+	"POST /api/v1/search":                                    {mcptools.Search, mcptools.SearchFederated},
 	"GET /api/v1/chunks/:chunkID":                            {mcptools.GetCitation},
 	"GET /api/v1/knowledge-bases/:id/tables":                 {mcptools.ListTables, mcptools.TableSchema},
 	"POST /api/v1/knowledge-bases/:id/tables/ask/sql":        {mcptools.TableQuery},
@@ -141,9 +162,16 @@ var mcpRouteRequiredTools = map[string][]string{
 	"GET /api/v1/requests/:requestID/events":                 {mcptools.Ask},
 }
 
-func checkAPIKeyMCPToolAllowlist(c *gin.Context, allowlist []string, headerTool string) (string, bool) {
-	if headerTool != "" && mcptools.IsKnownTool(headerTool) && !mcptools.AllowsTool(allowlist, headerTool) {
-		return headerTool, true
+func checkAPIKeyMCPToolAllowlist(c *gin.Context, cfg config.Config, principal authz.Principal, headerTool string) (string, bool) {
+	allowlist := principal.APIKeyAllowedMCPTools
+	if headerTool != "" && mcptools.IsKnownTool(headerTool) {
+		if mcptools.IsWriteTool(headerTool) {
+			if !mcptools.AllowsWriteTool(allowlist, principal.Capabilities, principal.CredentialType, cfg.MCP.WriteToolsEnabled, headerTool) {
+				return headerTool, true
+			}
+		} else if !mcptools.AllowsTool(allowlist, headerTool) {
+			return headerTool, true
+		}
 	}
 	fullPath := c.FullPath()
 	if c.Request.Method == http.MethodGet && fullPath == "/api/v1/me" {
@@ -154,6 +182,12 @@ func checkAPIKeyMCPToolAllowlist(c *gin.Context, allowlist []string, headerTool 
 		return "route:" + c.Request.Method + ":" + routePathForAudit(c), true
 	}
 	for _, candidate := range required {
+		if mcptools.IsWriteTool(candidate) {
+			if mcptools.AllowsWriteTool(allowlist, principal.Capabilities, principal.CredentialType, cfg.MCP.WriteToolsEnabled, candidate) {
+				return "", false
+			}
+			continue
+		}
 		if mcptools.AllowsTool(allowlist, candidate) {
 			return "", false
 		}

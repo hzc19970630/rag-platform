@@ -7,36 +7,39 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/hzc19970630/rag-platform/internal/transport/mcpserver"
 )
 
-type mcpToolCtxKey struct{}
-type mcpClientCtxKey struct{}
+const maxResourceCountPages = 5
 
-// apiClient is a thin HTTP client for the platform API. Every call carries the
-// caller's API key; the server resolves tenant and knowledge-base scope, so the
-// MCP server never bypasses authorization.
+// apiClient is a thin HTTP client implementing mcpserver.Backend against the
+// platform API. Every call carries the caller's API key; the server resolves
+// tenant and knowledge-base scope, so the MCP server never bypasses
+// authorization.
 type apiClient struct {
 	baseURL     string
 	apiKey      string
 	defaultKBID string
 	http        *http.Client
 
-	meMu         sync.Mutex
-	meLoaded     bool
-	meAvailable  bool
-	allowedTools []string
-	scopeKBIDs   []string
+	meMu     sync.Mutex
+	meLoaded bool
+	identity mcpserver.IdentityInfo
 }
+
+var _ mcpserver.Backend = (*apiClient)(nil)
 
 type apiError struct {
 	Status  int
@@ -49,6 +52,13 @@ func (e *apiError) Error() string {
 		return fmt.Sprintf("rag api %d %s: %s", e.Status, e.Code, e.Message)
 	}
 	return fmt.Sprintf("rag api %d %s", e.Status, e.Code)
+}
+
+func (e *apiError) Unwrap() error {
+	if e.Status == http.StatusNotFound {
+		return mcpserver.ErrNotFound
+	}
+	return nil
 }
 
 func newAPIClient(baseURL, apiKey string, timeout time.Duration) *apiClient {
@@ -64,174 +74,389 @@ func newAPIClientWithDefault(baseURL, apiKey, defaultKBID string, timeout time.D
 	}
 }
 
-func withMCPTelemetry(ctx context.Context, tool string, clientInfo *mcp.Implementation) context.Context {
-	ctx = withMCPTool(ctx, tool)
-	if client := formatClientInfo(clientInfo); client != "" {
-		ctx = context.WithValue(ctx, mcpClientCtxKey{}, client)
-	}
-	return ctx
-}
-
-func withMCPTool(ctx context.Context, tool string) context.Context {
-	return context.WithValue(ctx, mcpToolCtxKey{}, strings.TrimSpace(tool))
-}
-
-func mcpToolFromContext(ctx context.Context) string {
-	value, _ := ctx.Value(mcpToolCtxKey{}).(string)
-	return value
-}
-
-func mcpClientFromContext(ctx context.Context) string {
-	value, _ := ctx.Value(mcpClientCtxKey{}).(string)
-	return value
-}
-
-func formatClientInfo(impl *mcp.Implementation) string {
-	if impl == nil {
-		return ""
-	}
-	name := strings.TrimSpace(impl.Name)
-	version := strings.TrimSpace(impl.Version)
-	if name == "" {
-		return ""
-	}
-	if version != "" {
-		return name + "/" + version
-	}
-	return name
-}
-
-func (c *apiClient) loadIdentity(ctx context.Context) (available bool, allowedTools, scopeKBIDs []string, err error) {
+func (c *apiClient) LoadIdentity(ctx context.Context) (mcpserver.IdentityInfo, error) {
 	c.meMu.Lock()
 	if c.meLoaded {
-		avail := c.meAvailable
-		tools := append([]string(nil), c.allowedTools...)
-		kbs := append([]string(nil), c.scopeKBIDs...)
+		id := cloneIdentity(c.identity)
 		c.meMu.Unlock()
-		return avail, tools, kbs, nil
+		return id, nil
 	}
 	c.meMu.Unlock()
 
 	var payload struct {
 		Principal struct {
+			CredentialType  string   `json:"credentialType"`
+			Capabilities    []string `json:"capabilities"`
 			AllowedMCPTools []string `json:"allowedMcpTools"`
 		} `json:"principal"`
 		Scope struct {
 			KnowledgeBaseIDs []string `json:"knowledgeBaseIds"`
+			Capabilities     []string `json:"capabilities"`
 		} `json:"scope"`
+		MCP *struct {
+			WriteToolsEnabled   bool  `json:"writeToolsEnabled"`
+			WriteMaxUploadBytes int64 `json:"writeMaxUploadBytes"`
+		} `json:"mcp"`
 	}
-	if callErr := c.doJSON(withMCPTool(ctx, ""), http.MethodGet, "/me", nil, &payload); callErr != nil {
-		if apiErr, ok := callErr.(*apiError); ok && apiErr.Status == http.StatusNotFound {
+	if callErr := c.doJSON(mcpserver.WithTool(ctx, ""), http.MethodGet, "/me", nil, &payload); callErr != nil {
+		var apiErr *apiError
+		if errors.As(callErr, &apiErr) && apiErr.Status == http.StatusNotFound {
 			// Lightweight unit-test servers may not mount /me; treat as absent
 			// so existing tests keep falling back to /knowledge-bases without a policy.
+			id := mcpserver.IdentityInfo{Available: false, DefaultKBID: c.defaultKBID}
 			c.meMu.Lock()
 			c.meLoaded = true
-			c.meAvailable = false
+			c.identity = id
 			c.meMu.Unlock()
-			return false, nil, nil, nil
+			return id, nil
 		}
-		return false, nil, nil, callErr
+		return mcpserver.IdentityInfo{}, callErr
 	}
 
-	tools := append([]string(nil), payload.Principal.AllowedMCPTools...)
-	kbs := append([]string(nil), payload.Scope.KnowledgeBaseIDs...)
+	caps := payload.Scope.Capabilities
+	if len(caps) == 0 {
+		caps = payload.Principal.Capabilities
+	}
+	credType := strings.TrimSpace(payload.Principal.CredentialType)
+	if credType == "" {
+		credType = "api_key"
+	}
+	id := mcpserver.IdentityInfo{
+		Available:       true,
+		CredentialType:  credType,
+		Capabilities:    append([]string(nil), caps...),
+		AllowedMCPTools: append([]string(nil), payload.Principal.AllowedMCPTools...),
+		ScopeKBIDs:      append([]string(nil), payload.Scope.KnowledgeBaseIDs...),
+		DefaultKBID:     c.defaultKBID,
+	}
+	if payload.MCP != nil {
+		id.WriteToolsEnabled = payload.MCP.WriteToolsEnabled
+		id.WriteMaxUploadBytes = payload.MCP.WriteMaxUploadBytes
+	}
 	c.meMu.Lock()
 	c.meLoaded = true
-	c.meAvailable = true
-	c.allowedTools = tools
-	c.scopeKBIDs = kbs
+	c.identity = cloneIdentity(id)
 	c.meMu.Unlock()
-	return true, append([]string(nil), tools...), append([]string(nil), kbs...), nil
+	return id, nil
 }
 
-func (c *apiClient) allowedMCPTools(ctx context.Context) ([]string, error) {
-	avail, tools, _, err := c.loadIdentity(ctx)
+func cloneIdentity(in mcpserver.IdentityInfo) mcpserver.IdentityInfo {
+	out := in
+	out.Capabilities = append([]string(nil), in.Capabilities...)
+	out.AllowedMCPTools = append([]string(nil), in.AllowedMCPTools...)
+	out.ScopeKBIDs = append([]string(nil), in.ScopeKBIDs...)
+	return out
+}
+
+func (c *apiClient) ListKnowledgeBases(ctx context.Context) (any, []mcpserver.KnowledgeBaseSummary, error) {
+	var raw any
+	if err := c.doJSON(ctx, http.MethodGet, "/knowledge-bases", nil, &raw); err != nil {
+		return nil, nil, err
+	}
+	summaries := extractKBSummaries(raw)
+	return raw, summaries, nil
+}
+
+func extractKBSummaries(raw any) []mcpserver.KnowledgeBaseSummary {
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var payload struct {
+		Items []mcpserver.KnowledgeBaseSummary `json:"items"`
+	}
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		return nil
+	}
+	return payload.Items
+}
+
+func (c *apiClient) GetKnowledgeBase(ctx context.Context, kbID string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodGet, "/knowledge-bases/"+url.PathEscape(kbID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) CountKnowledgeBaseDocuments(ctx context.Context, kbID string) (int, bool, error) {
+	total := 0
+	cursor := ""
+	for pageNum := 0; pageNum < maxResourceCountPages; pageNum++ {
+		path := "/knowledge-bases/" + url.PathEscape(kbID) + "/documents?limit=200"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var page struct {
+			Items      []any  `json:"items"`
+			NextCursor string `json:"nextCursor"`
+			HasMore    bool   `json:"hasMore"`
+		}
+		if err := c.doJSON(mcpserver.WithTool(ctx, ""), http.MethodGet, path, nil, &page); err != nil {
+			return 0, false, err
+		}
+		total += len(page.Items)
+		if !page.HasMore || page.NextCursor == "" {
+			return total, false, nil
+		}
+		cursor = page.NextCursor
+	}
+	return total, true, nil
+}
+
+func (c *apiClient) ListDocuments(ctx context.Context, kbID, cursor string, limit int) (any, error) {
+	query := url.Values{}
+	if cursor != "" {
+		query.Set("cursor", cursor)
+	}
+	if limit > 0 {
+		query.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/knowledge-bases/" + url.PathEscape(kbID) + "/documents"
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	var page any
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
+func (c *apiClient) ListFolders(ctx context.Context, kbID string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodGet, "/knowledge-bases/"+url.PathEscape(kbID)+"/folders", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) ListTags(ctx context.Context, kbID string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodGet, "/knowledge-bases/"+url.PathEscape(kbID)+"/tags", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) GetDocument(ctx context.Context, docID string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodGet, "/documents/"+url.PathEscape(docID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) GetDocumentContent(ctx context.Context, docID string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodGet, "/documents/"+url.PathEscape(docID)+"/content", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) GetDocumentStatus(ctx context.Context, docID string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodGet, "/documents/"+url.PathEscape(docID)+"/status", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) Search(ctx context.Context, req mcpserver.SearchParams) (any, error) {
+	body := map[string]any{"query": req.Query}
+	if req.KnowledgeBaseID != "" {
+		body["knowledgeBaseId"] = req.KnowledgeBaseID
+	}
+	if len(req.KnowledgeBaseIDs) > 0 {
+		body["knowledgeBaseIds"] = req.KnowledgeBaseIDs
+	}
+	if req.SessionOverride != "" {
+		body["sessionOverride"] = req.SessionOverride
+	}
+	if len(req.TagIDs) > 0 {
+		body["tagIds"] = req.TagIDs
+	}
+	if req.TopK != nil {
+		body["topK"] = *req.TopK
+	}
+	if req.ContextTokenLimit != nil {
+		body["contextTokenLimit"] = *req.ContextTokenLimit
+	}
+	if req.MaxPerKnowledgeBase != nil {
+		body["maxPerKnowledgeBase"] = *req.MaxPerKnowledgeBase
+	}
+	if req.DedupeAcrossKnowledgeBases != nil {
+		body["dedupeAcrossKnowledgeBases"] = *req.DedupeAcrossKnowledgeBases
+	}
+	var evidence any
+	if err := c.doJSON(ctx, http.MethodPost, "/search", body, &evidence); err != nil {
+		return nil, err
+	}
+	return evidence, nil
+}
+
+func (c *apiClient) GetCitation(ctx context.Context, chunkID string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodGet, "/chunks/"+url.PathEscape(chunkID), nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) ListTables(ctx context.Context, kbID string) ([]map[string]any, error) {
+	var output struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/knowledge-bases/"+url.PathEscape(kbID)+"/tables", nil, &output); err != nil {
+		return nil, err
+	}
+	return output.Items, nil
+}
+
+func (c *apiClient) QueryTable(ctx context.Context, kbID, question, assetID string) (any, error) {
+	body := map[string]any{"question": question, "assetId": assetID}
+	var output any
+	if err := c.doJSON(ctx, http.MethodPost, "/knowledge-bases/"+url.PathEscape(kbID)+"/tables/ask/sql", body, &output); err != nil {
+		return nil, err
+	}
+	return output, nil
+}
+
+func (c *apiClient) UploadDocument(ctx context.Context, req mcpserver.UploadDocumentParams) (any, error) {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	if req.FolderID != "" {
+		if err := writer.WriteField("folder_id", req.FolderID); err != nil {
+			return nil, err
+		}
+	}
+	if req.DocumentID != "" {
+		if err := writer.WriteField("document_id", req.DocumentID); err != nil {
+			return nil, err
+		}
+	}
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, strings.ReplaceAll(req.Filename, `"`, "")))
+	if req.MimeType != "" {
+		partHeader.Set("Content-Type", req.MimeType)
+	}
+	part, err := writer.CreatePart(partHeader)
 	if err != nil {
 		return nil, err
 	}
-	if !avail {
-		return nil, nil
+	if _, err := part.Write(req.Content); err != nil {
+		return nil, err
 	}
-	return tools, nil
-}
-
-func (c *apiClient) isToolAllowed(ctx context.Context, tool string) (bool, error) {
-	allowed, err := c.allowedMCPTools(ctx)
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	path := "/knowledge-bases/" + url.PathEscape(req.KnowledgeBaseID) + "/documents"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, &buf)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return mcptools.AllowsTool(allowed, tool), nil
+	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("Content-Type", writer.FormDataContentType())
+	if req.IdempotencyKey != "" {
+		httpReq.Header.Set("Idempotency-Key", req.IdempotencyKey)
+	}
+	if tool := mcpserver.ToolFromContext(ctx); tool != "" {
+		httpReq.Header.Set("X-MCP-Tool", tool)
+	}
+	if client := mcpserver.ClientFromContext(ctx); client != "" {
+		httpReq.Header.Set("X-MCP-Client", client)
+	}
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		return nil, decodeAPIError(resp)
+	}
+	defer resp.Body.Close()
+	var out any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", path, err)
+	}
+	return out, nil
 }
 
-func (c *apiClient) resolveKnowledgeBaseID(ctx context.Context, explicit string) (string, error) {
-	if id := strings.TrimSpace(explicit); id != "" {
-		clean, ok := cleanPathSegment(id)
-		if !ok {
-			return "", fmt.Errorf("invalid knowledgeBaseId %q", explicit)
-		}
-		return clean, nil
+func (c *apiClient) CreateFolder(ctx context.Context, kbID, name, parentID string) (any, error) {
+	body := map[string]any{"name": name}
+	if parentID != "" {
+		body["parentId"] = parentID
 	}
-	if c.defaultKBID != "" {
-		clean, ok := cleanPathSegment(c.defaultKBID)
-		if !ok {
-			return "", fmt.Errorf("invalid RAG_DEFAULT_KNOWLEDGE_BASE_ID %q", c.defaultKBID)
-		}
-		return clean, nil
+	var out any
+	if err := c.doJSON(ctx, http.MethodPost, "/knowledge-bases/"+url.PathEscape(kbID)+"/folders", body, &out); err != nil {
+		return nil, err
 	}
-	if avail, _, scopeKBs, err := c.loadIdentity(ctx); err != nil {
-		return "", err
-	} else if avail {
-		switch len(scopeKBs) {
-		case 0:
-			return "", fmt.Errorf("no accessible knowledge bases found for this API key")
-		case 1:
-			clean, ok := cleanPathSegment(scopeKBs[0])
-			if !ok {
-				return "", fmt.Errorf("api returned invalid knowledge base id %q", scopeKBs[0])
-			}
-			return clean, nil
-		default:
-			return "", fmt.Errorf("knowledgeBaseId is required when API key accesses multiple knowledge bases (%d available); pass knowledgeBaseId or configure RAG_DEFAULT_KNOWLEDGE_BASE_ID", len(scopeKBs))
-		}
-	}
-	var payload struct {
-		Items []struct {
-			ID string `json:"id"`
-		} `json:"items"`
-	}
-	// Do not attach the calling tool's telemetry header onto this lookup so one
-	// tool invocation maps cleanly to one primary metric/audit record.
-	if err := c.doJSON(withMCPTool(ctx, ""), http.MethodGet, "/knowledge-bases", nil, &payload); err != nil {
-		return "", err
-	}
-	switch len(payload.Items) {
-	case 0:
-		return "", fmt.Errorf("no accessible knowledge bases found for this API key")
-	case 1:
-		clean, ok := cleanPathSegment(payload.Items[0].ID)
-		if !ok {
-			return "", fmt.Errorf("api returned invalid knowledge base id %q", payload.Items[0].ID)
-		}
-		return clean, nil
-	default:
-		return "", fmt.Errorf("knowledgeBaseId is required when API key accesses multiple knowledge bases (%d available); pass knowledgeBaseId or configure RAG_DEFAULT_KNOWLEDGE_BASE_ID", len(payload.Items))
-	}
+	return out, nil
 }
 
-func cleanPathSegment(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || trimmed == "." || trimmed == ".." {
-		return "", false
+func (c *apiClient) MoveDocuments(ctx context.Context, kbID string, documentIDs []string, folderID string) (any, error) {
+	body := map[string]any{
+		"action":      "move",
+		"documentIds": documentIDs,
+		"folderId":    folderID,
 	}
-	if strings.ContainsAny(trimmed, `/\?#`) {
-		return "", false
+	var out any
+	if err := c.doJSON(ctx, http.MethodPost, "/knowledge-bases/"+url.PathEscape(kbID)+"/documents/batch", body, &out); err != nil {
+		return nil, err
 	}
-	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			return "", false
+	return out, nil
+}
+
+func (c *apiClient) CreateTag(ctx context.Context, kbID, name string) (any, error) {
+	var out any
+	if err := c.doJSON(ctx, http.MethodPost, "/knowledge-bases/"+url.PathEscape(kbID)+"/tags", map[string]any{"name": name}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) TagDocuments(ctx context.Context, kbID string, documentIDs, tagIDs []string) (any, error) {
+	body := map[string]any{
+		"action":      "tag",
+		"documentIds": documentIDs,
+		"tagIds":      tagIDs,
+	}
+	var out any
+	if err := c.doJSON(ctx, http.MethodPost, "/knowledge-bases/"+url.PathEscape(kbID)+"/documents/batch", body, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) UntagDocuments(ctx context.Context, kbID string, documentIDs, tagIDs []string) (any, error) {
+	body := map[string]any{
+		"action":      "untag",
+		"documentIds": documentIDs,
+		"tagIds":      tagIDs,
+	}
+	var out any
+	if err := c.doJSON(ctx, http.MethodPost, "/knowledge-bases/"+url.PathEscape(kbID)+"/documents/batch", body, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *apiClient) SetFolderACL(ctx context.Context, req mcpserver.SetFolderACLParams) (any, error) {
+	if req.Remove {
+		path := "/folders/" + url.PathEscape(req.FolderID) + "/acl/" + url.PathEscape(req.UserID)
+		if err := c.doJSON(ctx, http.MethodDelete, path, nil, nil); err != nil {
+			return nil, err
 		}
+		return map[string]any{"folderId": req.FolderID, "userId": req.UserID, "removed": true}, nil
 	}
-	return trimmed, true
+	path := "/folders/" + url.PathEscape(req.FolderID) + "/acl"
+	var out any
+	if err := c.doJSON(ctx, http.MethodPost, path, map[string]any{"userId": req.UserID, "role": req.Role}, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *apiClient) request(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
@@ -252,10 +477,10 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any, 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if tool := mcpToolFromContext(ctx); tool != "" {
+	if tool := mcpserver.ToolFromContext(ctx); tool != "" {
 		req.Header.Set("X-MCP-Tool", tool)
 	}
-	if client := mcpClientFromContext(ctx); client != "" {
+	if client := mcpserver.ClientFromContext(ctx); client != "" {
 		req.Header.Set("X-MCP-Client", client)
 	}
 	resp, err := c.http.Do(req)
@@ -266,6 +491,10 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any, 
 		return resp, nil
 	}
 	defer resp.Body.Close()
+	return nil, decodeAPIError(resp)
+}
+
+func decodeAPIError(resp *http.Response) error {
 	var payload struct {
 		Error   string `json:"error"`
 		Message string `json:"message"`
@@ -281,7 +510,7 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any, 
 			}
 		}
 	}
-	return nil, &apiError{Status: resp.StatusCode, Code: payload.Error, Message: msg}
+	return &apiError{Status: resp.StatusCode, Code: payload.Error, Message: msg}
 }
 
 func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any) error {
@@ -307,9 +536,6 @@ type streamEvent struct {
 	Data      map[string]any `json:"data"`
 }
 
-// streamEvents reads the SSE frames emitted by the answer endpoints. The
-// platform writes `event:`, `id:` and `data:` lines; only the data payload is
-// needed because it repeats the type and sequence.
 func (c *apiClient) streamEvents(ctx context.Context, method, path string, in any, handle func(streamEvent) error) error {
 	resp, err := c.request(ctx, method, path, in, "text/event-stream")
 	if err != nil {
@@ -358,34 +584,14 @@ func (c *apiClient) streamEvents(ctx context.Context, method, path string, in an
 	return nil
 }
 
-type askResult struct {
-	SessionID string
-	RequestID string
-	Content   string
-	Status    string
-	Code      string
-	Citations any
-}
-
-func (c *apiClient) ask(ctx context.Context, in askInput) (askResult, error) {
-	result := askResult{Citations: []any{}}
+func (c *apiClient) Ask(ctx context.Context, in mcpserver.AskParams) (mcpserver.AskResult, error) {
+	result := mcpserver.AskResult{Citations: []any{}}
 	sessionID := strings.TrimSpace(in.SessionID)
-	if sessionID != "" {
-		clean, ok := cleanPathSegment(sessionID)
-		if !ok {
-			return result, fmt.Errorf("invalid sessionId %q", in.SessionID)
-		}
-		sessionID = clean
-	}
 	if sessionID == "" {
-		kbID, err := c.resolveKnowledgeBaseID(ctx, in.KnowledgeBaseID)
-		if err != nil {
-			return result, err
-		}
 		var conversation struct {
 			ID string `json:"id"`
 		}
-		request := map[string]any{"knowledge_base_id": kbID}
+		request := map[string]any{"knowledge_base_id": in.KnowledgeBaseID}
 		if strings.TrimSpace(in.Title) != "" {
 			request["title"] = in.Title
 		}
@@ -446,7 +652,7 @@ func (c *apiClient) ask(ctx context.Context, in askInput) (askResult, error) {
 	if err := c.streamEvents(ctx, http.MethodPost, path, map[string]any{"query": in.Question, "requestId": requestID}, handle); err != nil {
 		return result, err
 	}
-	pollCtx := withMCPTool(ctx, "")
+	pollCtx := mcpserver.WithTool(ctx, "")
 	for attempt := 0; attempt < 3 && !complete; attempt++ {
 		if !tailTimeout && lastSequence == 0 {
 			break

@@ -60,7 +60,7 @@ func NewRouterWithChecks(cfg config.Config, logger *slog.Logger, registry *obser
 	r.Use(gin.CustomRecovery(func(c *gin.Context, recovered any) {
 		logger.Error("http_panic", "path", c.Request.URL.Path, "panic", recovered)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal_server_error"})
-	}), tracingMiddleware(), corsMiddleware(cfg), requestLogger(logger), metricsMiddleware(registry), csrfProtection(cfg), requestBodyLimit(maxJSONRequestBodyBytes), requestDeadline(cfg))
+	}), tracingMiddleware(), corsMiddleware(cfg), requestLogger(logger), metricsMiddleware(registry), csrfProtection(cfg), requestBodyLimitForConfig(cfg, maxJSONRequestBodyBytes), requestDeadline(cfg))
 
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -130,9 +130,9 @@ func corsMiddleware(cfg config.Config) gin.HandlerFunc {
 			c.Header("Access-Control-Allow-Credentials", "true")
 			c.Header("Vary", "Origin")
 		}
-		c.Header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, X-Dev-User-ID, X-Dev-Tenant-ID, X-Request-ID, X-Trace-ID, Authorization, X-MCP-Tool, X-MCP-Client")
+		c.Header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, X-Dev-User-ID, X-Dev-Tenant-ID, X-Request-ID, X-Trace-ID, Authorization, X-MCP-Tool, X-MCP-Client, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID")
+		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id")
 		if c.Request.Method == http.MethodOptions {
 			c.Status(http.StatusNoContent)
 			c.Abort()
@@ -159,11 +159,24 @@ const maxMultipartEnvelopeBytes = 1 << 20
 const (
 	documentUploadPath = "/knowledge-bases/:id/documents"
 	uploadPartPath     = "/uploads/:id/parts/:part"
+	mcpRemotePath      = "/mcp"
+	mcpRemoteSSEPath   = "/mcp/sse"
 )
 
 // requestBodyLimit replaces the body with a MaxBytesReader so over-limit reads
 // fail with *http.MaxBytesError, which writeError maps to 413.
 func requestBodyLimit(limit int64) gin.HandlerFunc {
+	return requestBodyLimitForConfig(config.Config{}, limit)
+}
+
+func requestBodyLimitForConfig(cfg config.Config, limit int64) gin.HandlerFunc {
+	mcpLimit := limit
+	if cfg.MCP.WriteMaxUploadBytes > 0 {
+		candidate := cfg.MCP.WriteMaxUploadBytes + (512 << 10)
+		if candidate > mcpLimit {
+			mcpLimit = candidate
+		}
+	}
 	return func(c *gin.Context) {
 		if c.Request.Body == nil ||
 			(c.Request.Method == http.MethodPost && c.FullPath() == "/api/v1"+documentUploadPath) ||
@@ -171,7 +184,11 @@ func requestBodyLimit(limit int64) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		effectiveLimit := limit
+		if c.Request.Method == http.MethodPost && (c.FullPath() == "/api/v1"+mcpRemotePath || c.FullPath() == "/api/v1"+mcpRemoteSSEPath) {
+			effectiveLimit = mcpLimit
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, effectiveLimit)
 		c.Next()
 	}
 }
@@ -200,6 +217,12 @@ func requestDeadline(cfg config.Config) gin.HandlerFunc {
 			budget = time.Duration(cfg.HTTPReadTimeoutSeconds) * time.Second
 			if budget <= 0 {
 				budget = uploadDeadline
+			}
+		}
+		if c.Request.Method == http.MethodPost && (c.FullPath() == "/api/v1"+mcpRemotePath || c.FullPath() == "/api/v1"+mcpRemoteSSEPath) {
+			budget = time.Duration(cfg.MCP.RemoteToolTimeoutSeconds) * time.Second
+			if budget <= 0 {
+				budget = 180 * time.Second
 			}
 		}
 		if budget <= 0 {
@@ -234,7 +257,9 @@ var routeDeadlines = map[string]time.Duration{
 func routeDeadline(method, path string) (time.Duration, bool) {
 	switch {
 	case method == http.MethodPost && path == "/api/v1"+conversationSessionsPath+answerMessagePath,
-		method == http.MethodGet && path == "/api/v1/requests/:requestID/events":
+		method == http.MethodGet && path == "/api/v1/requests/:requestID/events",
+		method == http.MethodGet && path == "/api/v1"+mcpRemotePath,
+		method == http.MethodGet && path == "/api/v1"+mcpRemoteSSEPath:
 		return 0, true
 	}
 	budget, ok := routeDeadlines[method+" "+path]

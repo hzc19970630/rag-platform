@@ -1,11 +1,10 @@
-package main
+package mcpserver
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 
@@ -17,10 +16,9 @@ const (
 	kbResourceTemplate      = "rag://knowledge-bases/{kbId}"
 	docMetaResourceTemplate = "rag://knowledge-bases/{kbId}/documents/{docId}"
 	docBodyResourceTemplate = "rag://documents/{docId}/content"
-	maxResourceCountPages   = 5
 )
 
-func registerResources(server *mcp.Server, api *apiClient) {
+func registerResources(server *mcp.Server, backend Backend) {
 	// List only knowledge-base roots in the caller's live scope so large
 	// document collections are never enumerated wholesale on resources/list.
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
@@ -28,30 +26,20 @@ func registerResources(server *mcp.Server, api *apiClient) {
 			if method != "resources/list" {
 				return next(ctx, method, req)
 			}
-			var clientInfo *mcp.Implementation
-			if ss, ok := req.GetSession().(*mcp.ServerSession); ok && ss != nil {
-				if init := ss.InitializeParams(); init != nil {
-					clientInfo = init.ClientInfo
-				}
-			}
-			ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourcesList, clientInfo)
-			if allowed, err := api.isToolAllowed(ctx, mcptools.ListKnowledgeBases); err != nil {
+			ctx = WithTelemetry(ctx, mcptools.TelemetryResourcesList, sessionClientInfo(req))
+			identity, err := backend.LoadIdentity(ctx)
+			if err != nil {
 				return nil, err
-			} else if !allowed {
+			}
+			if identity.Available && !mcptools.AllowsTool(identity.AllowedMCPTools, mcptools.ListKnowledgeBases) {
 				return &mcp.ListResourcesResult{Resources: []*mcp.Resource{}}, nil
 			}
-			var payload struct {
-				Items []struct {
-					ID          string `json:"id"`
-					Name        string `json:"name"`
-					Description string `json:"description"`
-				} `json:"items"`
-			}
-			if err := api.doJSON(ctx, http.MethodGet, "/knowledge-bases", nil, &payload); err != nil {
+			_, summaries, err := backend.ListKnowledgeBases(ctx)
+			if err != nil {
 				return nil, err
 			}
-			resources := make([]*mcp.Resource, 0, len(payload.Items))
-			for _, kb := range payload.Items {
+			resources := make([]*mcp.Resource, 0, len(summaries))
+			for _, kb := range summaries {
 				desc := strings.TrimSpace(kb.Description)
 				if desc == "" {
 					desc = "Authorized knowledge base root summary"
@@ -75,18 +63,18 @@ func registerResources(server *mcp.Server, api *apiClient) {
 		Description: "Summary metadata and accessible document count for one knowledge base.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourceKnowledgeBase, req.ClientInfo())
-		kbID, ok := parseKBResourceURI(req.Params.URI)
+		ctx = WithTelemetry(ctx, mcptools.TelemetryResourceKnowledgeBase, req.ClientInfo())
+		kbID, ok := ParseKBResourceURI(req.Params.URI)
 		if !ok {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
-		var kb any
-		if err := api.doJSON(ctx, http.MethodGet, "/knowledge-bases/"+url.PathEscape(kbID), nil, &kb); err != nil {
-			return nil, mapResourceAPIError(req.Params.URI, err)
-		}
-		docCount, truncated, err := countKBDocuments(ctx, api, kbID)
+		kb, err := backend.GetKnowledgeBase(ctx, kbID)
 		if err != nil {
-			return nil, mapResourceAPIError(req.Params.URI, err)
+			return nil, mapResourceError(req.Params.URI, err)
+		}
+		docCount, truncated, err := backend.CountKnowledgeBaseDocuments(WithTool(ctx, ""), kbID)
+		if err != nil {
+			return nil, mapResourceError(req.Params.URI, err)
 		}
 		return jsonResourceResult(req.Params.URI, map[string]any{
 			"schemaVersion":  "MCPKnowledgeBaseResourceV1",
@@ -104,18 +92,16 @@ func registerResources(server *mcp.Server, api *apiClient) {
 		Description: "Metadata, current version and pipeline status for one authorized document inside a knowledge base.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourceDocument, req.ClientInfo())
-		kbID, docID, ok := parseDocMetaResourceURI(req.Params.URI)
+		ctx = WithTelemetry(ctx, mcptools.TelemetryResourceDocument, req.ClientInfo())
+		kbID, docID, ok := ParseDocMetaResourceURI(req.Params.URI)
 		if !ok {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
-		var detail map[string]any
-		if err := api.doJSON(ctx, http.MethodGet, "/documents/"+url.PathEscape(docID), nil, &detail); err != nil {
-			return nil, mapResourceAPIError(req.Params.URI, err)
+		detail, err := backend.GetDocument(ctx, docID)
+		if err != nil {
+			return nil, mapResourceError(req.Params.URI, err)
 		}
-		docMap, _ := detail["document"].(map[string]any)
-		actualKB := strings.TrimSpace(fmt.Sprint(docMap["knowledgeBaseId"]))
-		if actualKB == "" || actualKB == "<nil>" || actualKB != kbID {
+		if extractDocumentKBID(detail) != kbID {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
 		return jsonResourceResult(req.Params.URI, map[string]any{
@@ -132,14 +118,14 @@ func registerResources(server *mcp.Server, api *apiClient) {
 		Description: "Normalized parsed content blocks for one document after its current version reaches EVIDENCE_READY.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		ctx = withMCPTelemetry(ctx, mcptools.TelemetryResourceContent, req.ClientInfo())
-		docID, ok := parseDocContentResourceURI(req.Params.URI)
+		ctx = WithTelemetry(ctx, mcptools.TelemetryResourceContent, req.ClientInfo())
+		docID, ok := ParseDocContentResourceURI(req.Params.URI)
 		if !ok {
 			return nil, mcp.ResourceNotFoundError(req.Params.URI)
 		}
-		var content any
-		if err := api.doJSON(ctx, http.MethodGet, "/documents/"+url.PathEscape(docID)+"/content", nil, &content); err != nil {
-			return nil, mapResourceAPIError(req.Params.URI, err)
+		content, err := backend.GetDocumentContent(ctx, docID)
+		if err != nil {
+			return nil, mapResourceError(req.Params.URI, err)
 		}
 		return jsonResourceResult(req.Params.URI, map[string]any{
 			"schemaVersion": "MCPDocumentContentResourceV1",
@@ -149,35 +135,36 @@ func registerResources(server *mcp.Server, api *apiClient) {
 	})
 }
 
-func countKBDocuments(ctx context.Context, api *apiClient, kbID string) (int, bool, error) {
-	total := 0
-	cursor := ""
-	for pageNum := 0; pageNum < maxResourceCountPages; pageNum++ {
-		path := "/knowledge-bases/" + url.PathEscape(kbID) + "/documents?limit=200"
-		if cursor != "" {
-			path += "&cursor=" + url.QueryEscape(cursor)
+func extractDocumentKBID(detail any) string {
+	if m, ok := detail.(map[string]any); ok {
+		if docMap, ok := m["document"].(map[string]any); ok {
+			val := strings.TrimSpace(fmt.Sprint(docMap["knowledgeBaseId"]))
+			if val != "" && val != "<nil>" {
+				return val
+			}
 		}
-		var page struct {
-			Items      []any  `json:"items"`
-			NextCursor string `json:"nextCursor"`
-			HasMore    bool   `json:"hasMore"`
-		}
-		// Avoid duplicating telemetry counts for pagination hops under the same read.
-		if err := api.doJSON(withMCPTool(ctx, ""), http.MethodGet, path, nil, &page); err != nil {
-			return 0, false, err
-		}
-		total += len(page.Items)
-		if !page.HasMore || page.NextCursor == "" {
-			return total, false, nil
-		}
-		cursor = page.NextCursor
 	}
-	return total, true, nil
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return ""
+	}
+	var parsed struct {
+		Document struct {
+			KnowledgeBaseID string `json:"knowledgeBaseId"`
+		} `json:"document"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(parsed.Document.KnowledgeBaseID)
 }
 
-func mapResourceAPIError(uri string, err error) error {
-	var apiErr *apiError
-	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+func mapResourceError(uri string, err error) error {
+	if errors.Is(err, ErrNotFound) {
+		return mcp.ResourceNotFoundError(uri)
+	}
+	var statusErr *StatusError
+	if errors.As(err, &statusErr) && statusErr.Status == 404 {
 		return mcp.ResourceNotFoundError(uri)
 	}
 	return err
@@ -202,7 +189,7 @@ func parseRAGSegments(rawURI string) ([]string, bool) {
 	if err != nil || parsed.Scheme != "rag" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, false
 	}
-	host, ok := cleanPathSegment(parsed.Host)
+	host, ok := CleanPathSegment(parsed.Host)
 	if !ok {
 		return nil, false
 	}
@@ -214,7 +201,7 @@ func parseRAGSegments(rawURI string) ([]string, bool) {
 			if err != nil {
 				return nil, false
 			}
-			clean, ok := cleanPathSegment(unescaped)
+			clean, ok := CleanPathSegment(unescaped)
 			if !ok {
 				return nil, false
 			}
@@ -224,7 +211,7 @@ func parseRAGSegments(rawURI string) ([]string, bool) {
 	return segments, true
 }
 
-func parseKBResourceURI(rawURI string) (string, bool) {
+func ParseKBResourceURI(rawURI string) (string, bool) {
 	segs, ok := parseRAGSegments(rawURI)
 	if !ok || len(segs) != 2 || segs[0] != "knowledge-bases" {
 		return "", false
@@ -232,7 +219,7 @@ func parseKBResourceURI(rawURI string) (string, bool) {
 	return segs[1], true
 }
 
-func parseDocMetaResourceURI(rawURI string) (string, string, bool) {
+func ParseDocMetaResourceURI(rawURI string) (string, string, bool) {
 	segs, ok := parseRAGSegments(rawURI)
 	if !ok || len(segs) != 4 || segs[0] != "knowledge-bases" || segs[2] != "documents" {
 		return "", "", false
@@ -240,7 +227,7 @@ func parseDocMetaResourceURI(rawURI string) (string, string, bool) {
 	return segs[1], segs[3], true
 }
 
-func parseDocContentResourceURI(rawURI string) (string, bool) {
+func ParseDocContentResourceURI(rawURI string) (string, bool) {
 	segs, ok := parseRAGSegments(rawURI)
 	if !ok || len(segs) != 3 || segs[0] != "documents" || segs[2] != "content" {
 		return "", false

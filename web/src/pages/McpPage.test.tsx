@@ -8,6 +8,7 @@ import { SessionProvider } from "../session";
 import { meWith } from "../test/fixtures";
 import {
   buildMcpClientConfig,
+  buildMcpRemoteConfig,
   evidenceCount,
   McpPage,
   mcpDefaultKeyName,
@@ -53,6 +54,18 @@ describe("mcp key request", () => {
     expect(mcpKeyRequest("mcp-demo", ["kb-1"], undefined, 0, [])).not.toHaveProperty("allowedMcpTools");
     expect(mcpKeyRequest("mcp-demo", ["kb-1"])).not.toHaveProperty("expiresAt");
   });
+
+  it("adds mcp:write and business capabilities only when write opt-in is enabled", () => {
+    expect(mcpKeyRequest("mcp-write", ["kb-1"], undefined, 60, ["upload_document"], { writeEnabled: true })).toEqual({
+      name: "mcp-write",
+      capabilities: ["knowledge_base:read", "chat", "knowledge_base:write", "mcp:write"],
+      knowledgeBaseIds: ["kb-1"],
+      rateLimitPerMinute: 60,
+      allowedMcpTools: ["upload_document"],
+    });
+    expect(mcpKeyRequest("mcp-acl", ["kb-1"], undefined, 0, [], { writeEnabled: true, manageFolderAcl: true }).capabilities)
+      .toContain("knowledge_base:manage_members");
+  });
 });
 
 describe("mcp key expiry", () => {
@@ -73,7 +86,7 @@ describe("mcp default key name", () => {
 });
 
 describe("mcp client configuration", () => {
-  it("passes the API URL and key through stdio environment variables", () => {
+  it("passes the API URL and key through stdio and remote HTTP/SSE configs", () => {
     const config = JSON.parse(buildMcpClientConfig({
       apiUrl: "http://localhost:8082/api/v1",
       apiKey: "rk_example",
@@ -93,6 +106,28 @@ describe("mcp client configuration", () => {
       defaultKnowledgeBaseId: "kb-1",
     }));
     expect(withDefault.mcpServers["rag-platform"].env.RAG_DEFAULT_KNOWLEDGE_BASE_ID).toBe("kb-1");
+
+    const remoteHttp = JSON.parse(buildMcpRemoteConfig({
+      apiUrl: "http://192.168.6.45:8082/api/v1",
+      apiKey: "rk_example",
+      transport: "remote_http",
+    }));
+    expect(remoteHttp.mcpServers["rag-platform"]).toEqual({
+      type: "streamable-http",
+      url: "http://192.168.6.45:8082/api/v1/mcp",
+      headers: { Authorization: "Bearer rk_example" },
+    });
+
+    const remoteSse = JSON.parse(buildMcpRemoteConfig({
+      apiUrl: "http://192.168.6.45:8082/api/v1",
+      apiKey: "rk_example",
+      transport: "remote_sse",
+    }));
+    expect(remoteSse.mcpServers["rag-platform"]).toEqual({
+      type: "sse",
+      url: "http://192.168.6.45:8082/api/v1/mcp/sse",
+      headers: { Authorization: "Bearer rk_example" },
+    });
   });
 
   it("counts evidence items defensively", () => {
@@ -172,7 +207,7 @@ describe("mcp page access", () => {
     expect(await screen.findByText(/"RAG_API_KEY": "rk_test_secret_123"/)).toBeInTheDocument();
   });
 
-  it("self-checks against /me and skips document check cleanly when list_documents is disallowed", async () => {
+  it("self-checks against /me, skips disallowed document check, and probes remote MCP", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.endsWith("/knowledge-bases")) {
@@ -193,6 +228,12 @@ describe("mcp page access", () => {
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (url.endsWith("/mcp")) {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       return new Response("{}", { status: 403 });
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -208,5 +249,6 @@ describe("mcp page access", () => {
 
     expect(await screen.findByText(new RegExp(i18n.t("mcp.checkToolDisabled", { tool: "list_documents" })))).toBeInTheDocument();
     expect(await screen.findByText(new RegExp(i18n.t("mcp.checkSearchOk", { count: 1 })))).toBeInTheDocument();
+    expect(await screen.findByText(new RegExp(i18n.t("mcp.checkRemoteOk", { protocol: "2025-03-26" })))).toBeInTheDocument();
   });
 });

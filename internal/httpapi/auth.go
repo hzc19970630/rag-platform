@@ -29,7 +29,12 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			writeError(c, err)
 			return
 		}
-		c.JSON(http.StatusOK, views.Me(access.Principal, scope, access.DevIdentity))
+		c.JSON(http.StatusOK, views.MeWithMCP(access.Principal, scope, access.DevIdentity, httpapi.MCPFeatures{
+			RemoteEnabled:       cfg.MCP.RemoteEnabled,
+			RemoteStateless:     cfg.MCP.RemoteStateless,
+			WriteToolsEnabled:   cfg.MCP.WriteToolsEnabled,
+			WriteMaxUploadBytes: cfg.MCP.WriteMaxUploadBytes,
+		}))
 	})
 	protected.GET("/audit/authorization", func(c *gin.Context) {
 		access := accessContext(c)

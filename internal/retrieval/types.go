@@ -35,6 +35,10 @@ const (
 	EvidenceKindRow      = "table_row"
 	EvidenceKindSummary  = "table_summary"
 	EvidenceKindCoverage = "coverage_notice"
+
+	// MaxFederatedKnowledgeBases bounds one federated search request so IN(...)
+	// clauses and embedding-space fan-out remain strictly O(n) and bounded.
+	MaxFederatedKnowledgeBases = 20
 )
 
 // QueryPlan is the fixed first-phase plan. It records what was searched and the
@@ -175,6 +179,7 @@ type EvidenceSet struct {
 	RecallLatencyMS           int64            `json:"recallLatencyMs"`
 	RerankApplied             bool             `json:"rerankApplied"`
 	DroppedByAuthorization    int              `json:"droppedByAuthorization"`
+	KnowledgeBaseCounts       map[string]int   `json:"knowledgeBaseCounts,omitempty"`
 	Coverage                  []CoverageNotice `json:"coverage,omitempty"`
 }
 

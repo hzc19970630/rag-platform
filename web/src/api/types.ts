@@ -26,6 +26,7 @@ export type MeResponse = {
   principal: WithOptional<DeepRequired<NonNullable<Schemas["MeResponse"]["principal"]>>, "allowedMcpTools">;
   scope: Scope;
   developmentIdentity: boolean;
+  mcp?: Schemas["MCPFeatures"];
 };
 
 export type AuthConfig = Schemas["AuthConfig"];

@@ -1,4 +1,4 @@
-package main
+package mcpserver
 
 import (
 	"context"
@@ -10,7 +10,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func registerPrompts(server *mcp.Server, api *apiClient, registry *prompts.Registry) {
+func registerPrompts(server *mcp.Server, backend Backend, registry *prompts.Registry) {
 	if registry == nil {
 		return
 	}
@@ -33,7 +33,7 @@ func registerPrompts(server *mcp.Server, api *apiClient, registry *prompts.Regis
 			},
 		},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		ctx = withMCPTelemetry(ctx, mcptools.TelemetryPromptGroundedAnswer, req.ClientInfo())
+		ctx = WithTelemetry(ctx, mcptools.TelemetryPromptGroundedAnswer, req.ClientInfo())
 		args := map[string]string{}
 		if req.Params != nil && req.Params.Arguments != nil {
 			args = req.Params.Arguments
@@ -42,7 +42,7 @@ func registerPrompts(server *mcp.Server, api *apiClient, registry *prompts.Regis
 		if question == "" {
 			return nil, fmt.Errorf("question argument is required")
 		}
-		kbID, err := api.resolveKnowledgeBaseID(ctx, args["knowledgeBaseId"])
+		kbID, err := resolveKnowledgeBaseID(ctx, backend, args["knowledgeBaseId"])
 		if err != nil {
 			return nil, err
 		}
@@ -87,6 +87,7 @@ func registerPrompts(server *mcp.Server, api *apiClient, registry *prompts.Regis
 			},
 		},
 	}, func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		ctx = WithTelemetry(ctx, mcptools.TelemetryPromptEvidenceReview, req.ClientInfo())
 		args := map[string]string{}
 		if req.Params != nil && req.Params.Arguments != nil {
 			args = req.Params.Arguments

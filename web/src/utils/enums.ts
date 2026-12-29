@@ -60,7 +60,7 @@ export const ROLE_VALUES = ["owner", "admin", "editor", "member", "viewer"] as c
 export const CAPABILITY_VALUES = [
   "evidence", "wiki", "graph", "relation", "chat", "embedding", "rerank",
   "knowledge_base:read", "knowledge_base:write", "knowledge_base:delete",
-  "knowledge_base:manage_members", "tenant:admin",
+  "knowledge_base:manage_members", "tenant:admin", "mcp:write",
 ] as const;
 
 export const SOURCE_VALUES = ["env", "yaml", "local", "remote", "lexical", "none"] as const;
@@ -74,15 +74,25 @@ export const MCP_OUTCOME_VALUES = ["ok", "denied", "rate_limited", "timeout", "e
 export const MCP_TOOLS = [
   { name: "list_knowledge_bases", access: "read" },
   { name: "list_documents", access: "read" },
+  { name: "list_folders", access: "read" },
+  { name: "list_tags", access: "read" },
   { name: "get_document", access: "read" },
   { name: "get_document_content", access: "read" },
   { name: "get_document_status", access: "read" },
   { name: "search", access: "read" },
+  { name: "search_federated", access: "read" },
   { name: "get_citation", access: "read" },
   { name: "list_tables", access: "read" },
   { name: "table_schema", access: "read" },
   { name: "table_query", access: "read" },
   { name: "ask", access: "generate" },
+  { name: "upload_document", access: "write" },
+  { name: "create_folder", access: "write" },
+  { name: "move_documents", access: "write" },
+  { name: "create_tag", access: "write" },
+  { name: "tag_documents", access: "write" },
+  { name: "untag_documents", access: "write" },
+  { name: "set_folder_acl", access: "write" },
 ] as const;
 
 export type McpToolSpec = (typeof MCP_TOOLS)[number];

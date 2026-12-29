@@ -167,11 +167,12 @@ func capabilitiesForRole(role string) []string {
 	}
 }
 
-// KnownCapability is the closed set an API key may carry. "chat" is a separate
-// capability because retrieval and generation are different risk surfaces.
+// KnownCapability is the closed set an API key may carry. "chat" and
+// "mcp:write" are separate opt-in capabilities because generation and MCP
+// workspace mutation carry distinct risk surfaces.
 func KnownCapability(capability string) bool {
 	switch capability {
-	case "knowledge_base:read", "knowledge_base:write", "knowledge_base:delete", "knowledge_base:manage_members", "chat":
+	case "knowledge_base:read", "knowledge_base:write", "knowledge_base:delete", "knowledge_base:manage_members", "chat", mcptools.CapabilityWrite:
 		return true
 	default:
 		return false

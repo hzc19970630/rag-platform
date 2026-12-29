@@ -4,12 +4,15 @@ import {
   App,
   Button,
   Card,
+  Checkbox,
   Divider,
   Flex,
   Input,
   Modal,
+  Segmented,
   Select,
   Space,
+  Switch,
   Table,
   Tabs,
   Tag,
@@ -57,10 +60,12 @@ export const mcpTools = MCP_TOOLS;
 export type McpTool = McpToolSpec;
 
 export const mcpReadOnlySearchPreset = ["search", "list_documents", "get_citation"] as const;
+export const mcpFederatedSearchPreset = ["search_federated", "list_knowledge_bases", "get_citation"] as const;
 
-type SelfCheckKey = "key" | "documents" | "search";
+type SelfCheckKey = "key" | "documents" | "search" | "remote";
 type SelfCheckStatus = "running" | "ok" | "error" | "skipped";
 type SetupTab = "key" | "config";
+export type McpTransportMode = "remote_http" | "remote_sse" | "stdio";
 
 type SelfCheckResult = {
   key: SelfCheckKey;
@@ -75,6 +80,7 @@ type IssuedKey = {
   knowledgeBaseIds: string[];
   knowledgeBaseNames: string[];
   allowedMcpTools: string[];
+  writeEnabled?: boolean;
   expiresAt?: string;
   days: number;
 };
@@ -90,22 +96,66 @@ export function mcpDefaultKeyName(knowledgeBases: { name: string }[]): string {
   return `mcp-${knowledgeBases.length}-knowledge-bases`;
 }
 
+export type McpKeyWriteOptions = {
+  writeEnabled?: boolean;
+  manageFolderAcl?: boolean;
+};
+
 export function mcpKeyRequest(
   name: string,
   knowledgeBaseIds: string[],
   expiresAt?: string,
   rateLimitPerMinute?: number,
   allowedMcpTools?: string[],
+  writeOptions?: McpKeyWriteOptions,
 ): APIKeyCreateRequest {
   const cleanedTools = (allowedMcpTools ?? []).map((item) => item.trim()).filter(Boolean);
+  const capabilities: string[] = [...mcpCapabilities];
+  if (writeOptions?.writeEnabled) {
+    capabilities.push("knowledge_base:write", "mcp:write");
+    if (writeOptions.manageFolderAcl) {
+      capabilities.push("knowledge_base:manage_members");
+    }
+  }
   return {
     name,
-    capabilities: [...mcpCapabilities],
+    capabilities,
     knowledgeBaseIds,
     ...(expiresAt ? { expiresAt } : {}),
     ...(typeof rateLimitPerMinute === "number" && rateLimitPerMinute > 0 ? { rateLimitPerMinute } : {}),
     ...(cleanedTools.length > 0 ? { allowedMcpTools: cleanedTools } : {}),
   };
+}
+
+export function mcpRemoteEndpointUrl(apiUrl: string, mode: "remote_http" | "remote_sse"): string {
+  const base = apiUrl.trim().replace(/\/+$/, "") || "/api/v1";
+  const resolved = base.startsWith("http://") || base.startsWith("https://")
+    ? base
+    : (typeof window !== "undefined" ? `${window.location.origin}${base.startsWith("/") ? "" : "/"}${base}` : base);
+  return mode === "remote_sse" ? `${resolved}/mcp/sse` : `${resolved}/mcp`;
+}
+
+export function buildMcpRemoteConfig(input: {
+  apiUrl: string;
+  apiKey: string;
+  transport: "remote_http" | "remote_sse";
+}): string {
+  const endpoint = mcpRemoteEndpointUrl(input.apiUrl, input.transport);
+  return JSON.stringify(
+    {
+      mcpServers: {
+        "rag-platform": {
+          type: input.transport === "remote_sse" ? "sse" : "streamable-http",
+          url: endpoint,
+          headers: {
+            Authorization: `Bearer ${input.apiKey}`,
+          },
+        },
+      },
+    },
+    null,
+    2,
+  );
 }
 
 export function buildMcpClientConfig(input: {
@@ -145,14 +195,18 @@ export function McpPage() {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
   const queryClient = useQueryClient();
-  const { canAdmin } = usePermissions();
+  const { canAdmin, me } = usePermissions();
   const knowledgeBases = useKnowledgeBases();
+  const serverMcp = me.mcp;
 
   const [knowledgeBaseIds, setKnowledgeBaseIds] = useState<string[]>([]);
   const [setupTab, setSetupTab] = useState<SetupTab>("key");
+  const [transportMode, setTransportMode] = useState<McpTransportMode>(serverMcp?.remoteEnabled ? "remote_http" : "stdio");
   const [keyName, setKeyName] = useState("");
   const [expiryDays, setExpiryDays] = useState(30);
   const [rateLimitPerMinute, setRateLimitPerMinute] = useState<number>(60);
+  const [enableWriteTools, setEnableWriteTools] = useState(false);
+  const [enableFolderAclWrite, setEnableFolderAclWrite] = useState(false);
   const [allowedMcpTools, setAllowedMcpTools] = useState<string[]>([]);
   const [defaultKnowledgeBaseId, setDefaultKnowledgeBaseId] = useState<string>("");
   const [creating, setCreating] = useState(false);
@@ -185,12 +239,23 @@ export function McpPage() {
   const effectiveDefaultKb = activeScopeIds.length > 1 && activeScopeIds.includes(defaultKnowledgeBaseId)
     ? defaultKnowledgeBaseId
     : "";
-  const clientConfig = buildMcpClientConfig({
-    apiUrl: apiUrl.trim() || apiBase,
-    apiKey: issued?.token ?? "${RAG_API_KEY}",
-    command: command.trim() || "rag-mcp",
-    defaultKnowledgeBaseId: effectiveDefaultKb,
-  });
+  const effectiveApiUrl = apiUrl.trim() || apiBase;
+  const effectiveToken = issued?.token ?? "${RAG_API_KEY}";
+  const remoteEndpoint = transportMode === "stdio"
+    ? ""
+    : mcpRemoteEndpointUrl(effectiveApiUrl, transportMode);
+  const clientConfig = transportMode === "stdio"
+    ? buildMcpClientConfig({
+      apiUrl: effectiveApiUrl,
+      apiKey: effectiveToken,
+      command: command.trim() || "rag-mcp",
+      defaultKnowledgeBaseId: effectiveDefaultKb,
+    })
+    : buildMcpRemoteConfig({
+      apiUrl: effectiveApiUrl,
+      apiKey: effectiveToken,
+      transport: transportMode,
+    });
 
   async function createKey() {
     if (creating) return;
@@ -199,7 +264,14 @@ export function McpPage() {
     try {
       const result = await api<APIKeyCreateResponse>(
         "/api-keys",
-        jsonInit(mcpKeyRequest(effectiveName, knowledgeBaseIds, expiresAt, rateLimitPerMinute, allowedMcpTools)),
+        jsonInit(mcpKeyRequest(
+          effectiveName,
+          knowledgeBaseIds,
+          expiresAt,
+          rateLimitPerMinute,
+          allowedMcpTools,
+          enableWriteTools ? { writeEnabled: true, manageFolderAcl: enableFolderAclWrite } : undefined,
+        )),
       );
       setIssued({
         token: result.token,
@@ -207,6 +279,7 @@ export function McpPage() {
         knowledgeBaseIds: [...knowledgeBaseIds],
         knowledgeBaseNames: scopeNames,
         allowedMcpTools: [...allowedMcpTools],
+        writeEnabled: enableWriteTools,
         expiresAt,
         days: expiryDays,
       });
@@ -224,6 +297,16 @@ export function McpPage() {
   function requestCreate() {
     if (knowledgeBaseIds.length === 0) {
       message.warning(t("mcp.selectKnowledgeBaseFirst"));
+      return;
+    }
+    if (enableWriteTools) {
+      modal.confirm({
+        title: t("mcp.writeConfirmTitle"),
+        content: t("mcp.writeConfirmBody", { count: knowledgeBaseIds.length, scope: scopeLabel }),
+        okText: t("mcp.createKey"),
+        cancelText: t("common.cancel"),
+        onOk: () => createKey(),
+      });
       return;
     }
     if (knowledgeBaseIds.length === 1) {
@@ -290,6 +373,51 @@ export function McpPage() {
     return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
   }
 
+  async function probeRemoteMcp(token: string) {
+    const started = performance.now();
+    try {
+      const response = await fetch(`${apiBase}/mcp`, {
+        method: "POST",
+        credentials: "omit",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "rag-workbench-self-check", version: "1.0" },
+          },
+        }),
+      });
+      const ms = Math.round(performance.now() - started);
+      const sessionId = response.headers.get("Mcp-Session-Id");
+      if (sessionId) {
+        void fetch(`${apiBase}/mcp`, {
+          method: "DELETE",
+          credentials: "omit",
+          headers: { Authorization: `Bearer ${token}`, "Mcp-Session-Id": sessionId },
+        }).catch(() => undefined);
+      }
+      if (response.status === 404) {
+        return { ok: true, skipped: true, ms, detail: t("mcp.checkRemoteDisabled") };
+      }
+      if (!response.ok) {
+        return { ok: false, skipped: false, ms, detail: `HTTP ${response.status} ${checkHint(response.status)}`.trim() };
+      }
+      const rawText = await response.text();
+      const match = rawText.match(/"protocolVersion"\s*:\s*"([^"]+)"/);
+      return { ok: true, skipped: false, ms, detail: t("mcp.checkRemoteOk", { protocol: match?.[1] ?? "2025-03-26" }) };
+    } catch {
+      return { ok: false, skipped: false, ms: Math.round(performance.now() - started), detail: t("mcp.checkNetworkError") };
+    }
+  }
+
   async function runSelfCheck(token: string, kbIds: string[]) {
     if (kbIds.length === 0) {
       message.warning(t("mcp.selectKnowledgeBaseFirst"));
@@ -305,6 +433,7 @@ export function McpPage() {
       { key: "key", status: "running", detail: "" },
       { key: "documents", status: "running", detail: "" },
       { key: "search", status: "running", detail: "" },
+      { key: "remote", status: "running", detail: "" },
     ]);
     try {
       const me = await probe("/me", trimmed);
@@ -336,19 +465,28 @@ export function McpPage() {
         }
       }
 
-      if (allowedTools.length > 0 && !allowedTools.includes("search")) {
+      if (allowedTools.length > 0 && !allowedTools.includes("search") && !allowedTools.includes("search_federated")) {
         updateCheck("search", { status: "skipped", detail: t("mcp.checkToolDisabled", { tool: "search" }) });
-        return;
+      } else {
+        const searchBody = kbIds.length > 1 && (allowedTools.length === 0 || allowedTools.includes("search_federated"))
+          ? { query: "hybrid recall", knowledgeBaseIds: kbIds }
+          : { query: "hybrid recall", knowledgeBaseId: kbIds[0] };
+        const search = await probe("/search", trimmed, {
+          method: "POST",
+          body: JSON.stringify(searchBody),
+        });
+        updateCheck("search", {
+          status: search.ok ? "ok" : "error",
+          ms: search.ms,
+          detail: search.ok ? t("mcp.checkSearchOk", { count: evidenceCount(search.body) }) : search.detail,
+        });
       }
 
-      const search = await probe("/search", trimmed, {
-        method: "POST",
-        body: JSON.stringify({ query: "hybrid recall", knowledgeBaseId: kbIds[0] }),
-      });
-      updateCheck("search", {
-        status: search.ok ? "ok" : "error",
-        ms: search.ms,
-        detail: search.ok ? t("mcp.checkSearchOk", { count: evidenceCount(search.body) }) : search.detail,
+      const remoteRes = await probeRemoteMcp(trimmed);
+      updateCheck("remote", {
+        status: remoteRes.skipped ? "skipped" : (remoteRes.ok ? "ok" : "error"),
+        ms: remoteRes.ms,
+        detail: remoteRes.detail,
       });
     } finally {
       setChecking(false);
@@ -369,7 +507,9 @@ export function McpPage() {
       key: "access",
       width: 120,
       render: (_, row) => (
-        <Tag color={row.access === "read" ? "green" : "gold"}>{t(`mcp.access.${row.access}`)}</Tag>
+        <Tag color={row.access === "read" ? "green" : row.access === "write" ? "volcano" : "gold"}>
+          {t(`mcp.access.${row.access}`)}
+        </Tag>
       ),
     },
     {
@@ -396,7 +536,23 @@ export function McpPage() {
       <PageHeader title={t("mcp.title")} description={t("mcp.description")} />
 
       <div className="ops-stack">
-        <Alert type="info" showIcon title={t("mcp.boundary")} />
+        <Alert
+          type="info"
+          showIcon
+          title={t("mcp.boundary")}
+          description={serverMcp ? (
+            <Space wrap style={{ marginTop: 6 }}>
+              <Tag color={serverMcp.remoteEnabled ? "green" : "default"}>
+                {serverMcp.remoteEnabled
+                  ? (serverMcp.remoteStateless ? t("mcp.statusRemoteStateless") : t("mcp.statusRemoteOn"))
+                  : t("mcp.statusRemoteOff")}
+              </Tag>
+              <Tag color={serverMcp.writeToolsEnabled ? "volcano" : "default"}>
+                {serverMcp.writeToolsEnabled ? t("mcp.statusWriteOn") : t("mcp.statusWriteOff")}
+              </Tag>
+            </Space>
+          ) : undefined}
+        />
 
         <Card className="mcp-setup-card">
           <Tabs
@@ -462,14 +618,24 @@ export function McpPage() {
                       <div className="mcp-field-full">
                         <Flex justify="space-between" align="center" gap={8} wrap>
                           <Typography.Text strong className="mcp-field-label">{t("mcp.allowedTools")}</Typography.Text>
-                          <Button
-                            size="small"
-                            type="link"
-                            style={{ paddingInline: 0 }}
-                            onClick={() => setAllowedMcpTools([...mcpReadOnlySearchPreset])}
-                          >
-                            {t("mcp.allowedToolsPresetSearchOnly")}
-                          </Button>
+                          <Space size="small" wrap>
+                            <Button
+                              size="small"
+                              type="link"
+                              style={{ paddingInline: 0 }}
+                              onClick={() => setAllowedMcpTools([...mcpReadOnlySearchPreset])}
+                            >
+                              {t("mcp.allowedToolsPresetSearchOnly")}
+                            </Button>
+                            <Button
+                              size="small"
+                              type="link"
+                              style={{ paddingInline: 0 }}
+                              onClick={() => setAllowedMcpTools([...mcpFederatedSearchPreset])}
+                            >
+                              {t("mcp.allowedToolsPresetFederated")}
+                            </Button>
+                          </Space>
                         </Flex>
                         <Select
                           className="mcp-field"
@@ -479,12 +645,56 @@ export function McpPage() {
                           optionFilterProp="label"
                           value={allowedMcpTools}
                           placeholder={t("mcp.allowedToolsPlaceholder")}
-                          options={mcpTools.map((tool) => ({
-                            value: tool.name,
-                            label: `${tool.name} (${t(`mcp.access.${tool.access}`)})`,
-                          }))}
+                          options={mcpTools
+                            .filter((tool) => {
+                              if (tool.access !== "write") return true;
+                              if (!enableWriteTools) return false;
+                              return tool.name !== "set_folder_acl" || enableFolderAclWrite;
+                            })
+                            .map((tool) => ({
+                              value: tool.name,
+                              label: `${tool.name} (${t(`mcp.access.${tool.access}`)})`,
+                            }))}
                           onChange={(values) => setAllowedMcpTools(values)}
                         />
+                      </div>
+                      <div className="mcp-field-full">
+                        <Flex vertical gap={8}>
+                          <Flex align="center" gap={10} wrap>
+                            <Switch
+                              checked={enableWriteTools}
+                              onChange={(checked) => {
+                                setEnableWriteTools(checked);
+                                if (!checked) {
+                                  setEnableFolderAclWrite(false);
+                                  setAllowedMcpTools((prev) => prev.filter((name) => {
+                                    const spec = mcpTools.find((item) => item.name === name);
+                                    return spec?.access !== "write";
+                                  }));
+                                }
+                              }}
+                            />
+                            <Typography.Text strong>{t("mcp.writeOptInLabel")}</Typography.Text>
+                          </Flex>
+                          <Typography.Text type="secondary">{t("mcp.writeOptInHint")}</Typography.Text>
+                          {enableWriteTools && (
+                            <Checkbox
+                              checked={enableFolderAclWrite}
+                              onChange={(event) => {
+                                const checked = event.target.checked;
+                                setEnableFolderAclWrite(checked);
+                                if (!checked) {
+                                  setAllowedMcpTools((prev) => prev.filter((name) => name !== "set_folder_acl"));
+                                }
+                              }}
+                            >
+                              {t("mcp.writeAclOptInLabel")}
+                            </Checkbox>
+                          )}
+                          {enableWriteTools && serverMcp && !serverMcp.writeToolsEnabled && (
+                            <Alert type="warning" showIcon title={t("mcp.writeServerDisabledWarning")} />
+                          )}
+                        </Flex>
                       </div>
                     </div>
                     {knowledgeBases.error && <QueryFallback error={knowledgeBases.error} retry={() => void knowledgeBases.refetch()} />}
@@ -530,17 +740,46 @@ export function McpPage() {
                 icon: <SettingOutlined />,
                 children: (
                   <Flex vertical gap={16} className="mcp-setup-panel">
+                    <div>
+                      <Typography.Text strong className="mcp-field-label">{t("mcp.transportMode")}</Typography.Text>
+                      <div>
+                        <Segmented
+                          value={transportMode}
+                          onChange={(value) => setTransportMode(value as McpTransportMode)}
+                          options={[
+                            { value: "remote_http", label: t("mcp.transportRemoteHttp") },
+                            { value: "remote_sse", label: t("mcp.transportRemoteSse") },
+                            { value: "stdio", label: t("mcp.transportStdio") },
+                          ]}
+                        />
+                      </div>
+                    </div>
+                    {transportMode !== "stdio" && (
+                      <Alert
+                        type="info"
+                        showIcon
+                        title={
+                          <Space wrap>
+                            <span>{t("mcp.remoteEndpointLabel")}:</span>
+                            <Typography.Text code copyable>{remoteEndpoint}</Typography.Text>
+                          </Space>
+                        }
+                        description={transportMode === "remote_sse" ? t("mcp.remoteSseNote") : t("mcp.remoteHttpNote")}
+                      />
+                    )}
                     <Flex gap={16} wrap>
                       <div className="mcp-inline-field">
                         <Typography.Text strong>{t("mcp.apiUrl")}</Typography.Text>
                         <Input value={apiUrl} onChange={(event) => setApiUrl(event.target.value)} />
                       </div>
-                      <div className="mcp-inline-field">
-                        <Typography.Text strong>{t("mcp.binaryPath")}</Typography.Text>
-                        <Input value={command} onChange={(event) => setCommand(event.target.value)} />
-                      </div>
+                      {transportMode === "stdio" && (
+                        <div className="mcp-inline-field">
+                          <Typography.Text strong>{t("mcp.binaryPath")}</Typography.Text>
+                          <Input value={command} onChange={(event) => setCommand(event.target.value)} />
+                        </div>
+                      )}
                     </Flex>
-                    {activeScopeIds.length > 1 ? (
+                    {transportMode === "stdio" && (activeScopeIds.length > 1 ? (
                       <div>
                         <Typography.Text strong className="mcp-field-label">{t("mcp.defaultKbLabel")}</Typography.Text>
                         <Select
@@ -556,7 +795,7 @@ export function McpPage() {
                       </div>
                     ) : activeScopeIds.length === 1 && (
                       <Alert type="info" showIcon title={t("mcp.defaultKbSingleHint")} />
-                    )}
+                    ))}
                     {issued ? (
                       <Alert
                         type="success"

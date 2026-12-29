@@ -18,6 +18,7 @@ func TestKnownCapabilityClosedSet(t *testing.T) {
 		"knowledge_base:delete",
 		"knowledge_base:manage_members",
 		"chat",
+		"mcp:write",
 	}
 	for _, capability := range valid {
 		if !KnownCapability(capability) {
@@ -33,8 +34,8 @@ func TestKnownCapabilityClosedSet(t *testing.T) {
 
 func TestKnownMCPToolsClosedSet(t *testing.T) {
 	tools := KnownMCPTools()
-	if len(tools) != 11 {
-		t.Fatalf("KnownMCPTools count = %d, want 11 (%v)", len(tools), tools)
+	if len(tools) != 21 {
+		t.Fatalf("KnownMCPTools count = %d, want 21 (%v)", len(tools), tools)
 	}
 	for _, tool := range tools {
 		if !KnownMCPTool(tool) {

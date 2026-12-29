@@ -2,7 +2,8 @@
 
 B16/B22 提供三个入口，全部复用现有 HTTP API、API Key 鉴权和租户/知识库 scope：
 
-- **MCP Server**（`cmd/mcp`）：stdio 传输，暴露 **11 个受权工具**（`list_knowledge_bases`、`list_documents`、`get_document`、`get_document_content`、`search`、`ask`、`get_document_status`、`get_citation`，以及 B40 表格工具 `list_tables`、`table_schema`、`table_query`）、**3 类 MCP Resources**（`rag://knowledge-bases/{kbId}`、`rag://knowledge-bases/{kbId}/documents/{docId}`、`rag://documents/{docId}/content`）与 **2 个 MCP Prompts**（`grounded_answer`、`evidence_review`）。
+- **MCP Server（本地 stdio + 服务端托管远程 HTTP/SSE）**：
+  - **本地 stdio**（`cmd/mcp`）与 **服务端托管远程端点**（Streamable HTTP `POST/GET/DELETE /api/v1/mcp`、兼容 Legacy SSE `GET/POST /api/v1/mcp/sse`）共享同一套协议与授权层（`internal/transport/mcpserver`），暴露 **14 个只读/问答工具**（含跨库联邦检索 `search_federated`、目录/标签读取 `list_folders`/`list_tags` 与 B40 表格工具）、**7 个默认关闭的受控写工具**（`upload_document`、`create_folder`、`move_documents`、`create_tag`、`tag_documents`、`untag_documents`、`set_folder_acl`）、**3 类 MCP Resources** 与 **2 个 MCP Prompts**。
 - **零依赖启动包装**：`packages/mcp-npm`（`npx -y @rag-platform/mcp`）与 `packages/mcp-python`（`uvx rag-platform-mcp`），自动下载 Release 对应二进制并校验 `SHA256SUMS`，不在磁盘或参数中持久化凭据。
 - **TypeScript SDK**（`sdk/typescript`）：从 OpenAPI 生成类型，薄客户端支持 SSE 问答、断流续传和引用回查。
 - **Python SDK**（`sdk/python`）：`httpx` 薄客户端，同样的能力与示例。
@@ -103,15 +104,54 @@ MCP 客户端配置示例：
 | --- | --- | --- |
 | `list_knowledge_bases` | 只读 | 列出 Key 可见的知识库 |
 | `list_documents` | 只读 | 列出知识库下的文档，支持 `cursor`/`limit` 游标分页；单库 Key 或配默认库时 `knowledgeBaseId` 可省略 |
+| `list_folders` | 只读 | 列出知识库下当前授权可见的文件夹树 |
+| `list_tags` | 只读 | 列出知识库内定义的手工标签 |
 | `get_document` | 只读 | 文档详情、当前版本、流水线状态与阶段 |
 | `get_document_content` | 只读 | 解析后的内容块预览；仅在当前版本达到 `EVIDENCE_READY` 后可用 |
-| `search` | 只读 | 混合检索，支持显式 `topK`（`1–50`）与 `contextTokenLimit`（`500–8000`），单库 Key 可省略 `knowledgeBaseId` |
+| `search` | 只读 | 单库混合检索，支持显式 `topK`（`1–50`）与 `contextTokenLimit`（`500–8000`），单库 Key 可省略 `knowledgeBaseId` |
+| `search_federated` | 只读 | 跨库联邦检索（一次检索 1–20 个授权知识库；省略 `knowledgeBaseIds` 检索 Key 授权全部库），支持 `maxPerKnowledgeBase` 每库配额、`dedupeAcrossKnowledgeBases` 跨库去重、`tagIds` 与目录 ACL 隔离 |
 | `ask` | 生成 | 创建/复用会话，流式读取答案与已校验引用；单库 Key 可省略 `knowledgeBaseId` |
 | `get_document_status` | 只读 | 文档处理状态、版本与阶段 |
 | `get_citation` | 只读 | 按 chunk id 回查来源内容，服务端再次校验文档权限 |
 | `list_tables` | 只读 | 列出知识库内已物化的表格资产（sheet、列名与覆盖状态）；单库 Key 可省略 `knowledgeBaseId` |
 | `table_schema` | 只读 | 查看指定表格资产的 Schema、SQL 列名（`sqlColumns`）与样本行；单库 Key 可省略 `knowledgeBaseId` |
 | `table_query` | 只读 | 对已物化的 `tablehouse` Parquet 副本执行白名单过滤或受控只读 `SELECT` SQL；单库 Key 可省略 `knowledgeBaseId` |
+| `upload_document` | 受控写入 | 上传内联 UTF-8 文档（`.md`/`.txt`/`.csv`/`.html`，默认上限 512 KiB）；需 `MCP_WRITE_TOOLS_ENABLED=true`、`mcp:write` + `knowledge_base:write`、`confirm=true` |
+| `create_folder` | 受控写入 | 在知识库内创建文件夹；需 `confirm=true`（否则返回预览） |
+| `move_documents` | 受控写入 | 移动 1–20 篇文档至目标目录或根目录（不重解析）；需 `confirm=true` |
+| `create_tag` | 受控写入 | 在知识库内创建手工标签；需 `confirm=true` |
+| `tag_documents` | 受控写入 | 为 1–20 篇文档打标签；需 `confirm=true` |
+| `untag_documents` | 受控写入 | 为 1–20 篇文档移除标签；需 `confirm=true` |
+| `set_folder_acl` | 受控写入 | 授予（`viewer`/`editor`）或移除指定用户的目录 ACL；需额外 `knowledge_base:manage_members` 与 `confirm=true` |
+
+### 远程 Streamable HTTP / Legacy SSE 托管端点（B22-C）
+
+除本地 `stdio` 外，API 进程内置托管远程 MCP 端点（通过 Nginx `/api/` 或 Helm Ingress 即可直接透传，客户端无需安装本地二进制）：
+
+- **Streamable HTTP（推荐，MCP 2025-03-26/06-18）**：`POST / GET / DELETE <API_PUBLIC_URL>/api/v1/mcp`
+- **Legacy HTTP+SSE（兼容 MCP 2024-11-05）**：`GET / POST <API_PUBLIC_URL>/api/v1/mcp/sse`
+
+客户端配置示例（Cursor / Claude / Dify / n8n）：
+
+```json
+{
+  "mcpServers": {
+    "rag-platform": {
+      "type": "streamable-http",
+      "url": "http://localhost:8082/api/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer rk_..."
+      }
+    }
+  }
+}
+```
+
+安全边界与配置项：
+- **强制显式 Bearer 鉴权**：仅接受 `Authorization: Bearer <rk_... 或会话令牌>`，**拒绝 Cookie 与开发头**，并校验浏览器 `Origin`。
+- **会话归属固定与吊销即断**：有界会话表将 `Mcp-Session-Id` 与 SSE `sessionid` 绑定到创建租户与凭据（跨租户/换 Key 复用直接 `403`），每次调用均实时复核凭据（吊销后立刻 `401`）。
+- **配置项**：`MCP_REMOTE_ENABLED`（默认 `true`）、`MCP_REMOTE_STATELESS`（多副本无粘性 HA 可设 `true`，默认 `false`）、`MCP_REMOTE_SESSION_TIMEOUT_SECONDS`（默认 `1800`）、`MCP_REMOTE_MAX_SESSIONS`（默认 `256`）、`MCP_REMOTE_MAX_SESSIONS_PER_TENANT`（默认 `32`）、`MCP_REMOTE_TOOL_TIMEOUT_SECONDS`（默认 `180`）、`MCP_WRITE_TOOLS_ENABLED`（默认 `false`）、`MCP_WRITE_MAX_UPLOAD_KB`（默认 `512`，上限 `4096`）。
+- **受控写操作 5 层防线**：部署开关 `MCP_WRITE_TOOLS_ENABLED=true` + 独立能力位 `mcp:write`（老 Key 与默认创建绝不自动授予）+ 业务能力位（`knowledge_base:write` / `knowledge_base:manage_members`）+ `allowedMcpTools` 白名单 + 调用级 `confirm: true` 二次确认（未确认时仅返回影响预览不落库）；不暴露删除文档或删库工具。
 
 说明：
 - 当 Key 仅可见 1 个知识库或配置了 `RAG_DEFAULT_KNOWLEDGE_BASE_ID` 时，工具可省略 `knowledgeBaseId`；若 Key 可见多个知识库且既未传 `knowledgeBaseId` 也未配默认值，将直接报错（`multiple_knowledge_bases`）避免静默猜库。
@@ -205,8 +245,16 @@ B43 MCP 工具白名单验收（仅放行部分工具、`cmd/mcp` `tools/list` �
 # 或 make b43-acceptance
 ```
 
+B22-C 远程传输、跨库联邦检索与受控写工具实栈验收（隔离 PostgreSQL + `TENANT_RLS_MODE=enforce`，覆盖 Streamable HTTP/SSE 握手、跨租户 Session 劫持 `403`、吊销 Key 即时 `401`、跨库联邦检索与越权 `403`、受控写工具 5 层防线 + `confirm=false` 预览 / `confirm=true` 落库与审计）：
+
+```bash
+./scripts/b22c_acceptance.sh
+# 或 make b22c-acceptance
+```
+
 ## 5. 边界
 
-- MCP 传输目前只做 stdio；HTTP/SSE 传输、工具写操作（上传/删除）不在 B16 范围。
+- 受控写操作默认关闭且不暴露破坏性删除工具（删除文档/删库仍须通过 Web 工作台或受控 REST 接口并受 B32 法律保留约束）。
+- 跨库联邦检索单次最多检索 20 个授权知识库、最多跨越 4 个不同 embedding 向量空间。
 - SDK 是薄封装，不隐藏服务端的错误码、ACL 版本和引用校验。
 - 生产部署仍需按 API Key 最小权限原则发 Key；不要把租户管理员会话交给 MCP 客户端。

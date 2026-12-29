@@ -150,6 +150,16 @@ app:
     groupRoleMap: ""
     defaultRole: ""
 
+  mcp:
+    remoteEnabled: true
+    remoteStateless: false
+    remoteSessionTimeoutSeconds: 1800
+    remoteMaxSessions: 256
+    remoteMaxSessionsPerTenant: 32
+    remoteToolTimeoutSeconds: 180
+    writeToolsEnabled: false
+    writeMaxUploadKb: 512
+
   compliance:
     ediscoveryDownloadTtlSeconds: 300
     ediscoveryExportTtlHours: 24

@@ -1,14 +1,18 @@
 package httpapi
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	contract "github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
 
@@ -114,7 +118,24 @@ func RegisterKnowledgeSpaceRoutes(protected *gin.RouterGroup, cfg config.Config,
 			writeError(c, err)
 			return
 		}
-		results, err := deps.Ingestion.BatchDocuments(c.Request.Context(), accessContext(c).Principal, c.Param("id"), ingestion.BatchInput{
+		access := accessContext(c)
+		if access.Principal.CredentialType == "api_key" && len(access.Principal.APIKeyAllowedMCPTools) > 0 {
+			actionTool := batchActionToMCPTool(input.Action)
+			if actionTool == "" || !mcptools.AllowsWriteTool(access.Principal.APIKeyAllowedMCPTools, access.Principal.Capabilities, access.Principal.CredentialType, cfg.MCP.WriteToolsEnabled, actionTool) {
+				deniedName := actionTool
+				if deniedName == "" {
+					deniedName = "batch:" + strings.TrimSpace(input.Action)
+				}
+				if mw.Authorization != nil {
+					auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(c.Request.Context(), access.Principal.TenantID), 2*time.Second)
+					_ = mw.Authorization.RecordMCPToolDenied(auditCtx, access.Principal, deniedName, routePathForAudit(c))
+					cancel()
+				}
+				writeError(c, newMCPToolDeniedError(deniedName))
+				return
+			}
+		}
+		results, err := deps.Ingestion.BatchDocuments(c.Request.Context(), access.Principal, c.Param("id"), ingestion.BatchInput{
 			Action: input.Action, DocumentIDs: input.DocumentIDs, FolderID: strings.TrimSpace(input.FolderID), TagIDs: input.TagIDs,
 		})
 		if err != nil {
@@ -123,6 +144,19 @@ func RegisterKnowledgeSpaceRoutes(protected *gin.RouterGroup, cfg config.Config,
 		}
 		c.JSON(http.StatusOK, views.BatchResults(results))
 	})
+}
+
+func batchActionToMCPTool(action string) string {
+	switch strings.TrimSpace(action) {
+	case ingestion.BatchMove:
+		return mcptools.MoveDocuments
+	case ingestion.BatchTag:
+		return mcptools.TagDocuments
+	case ingestion.BatchUntag:
+		return mcptools.UntagDocuments
+	default:
+		return ""
+	}
 }
 
 func splitCSV(value string) []string {

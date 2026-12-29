@@ -51,6 +51,19 @@
             "defaultRole": { "type": "string", "enum": ["", "owner", "admin", "member", "viewer"] }
           }
         },
+        "mcp": {
+          "type": "object",
+          "properties": {
+            "remoteEnabled": { "type": "boolean" },
+            "remoteStateless": { "type": "boolean" },
+            "remoteSessionTimeoutSeconds": { "type": "integer", "minimum": 1 },
+            "remoteMaxSessions": { "type": "integer", "minimum": 1 },
+            "remoteMaxSessionsPerTenant": { "type": "integer", "minimum": 1 },
+            "remoteToolTimeoutSeconds": { "type": "integer", "minimum": 1 },
+            "writeToolsEnabled": { "type": "boolean" },
+            "writeMaxUploadKb": { "type": "integer", "minimum": 1, "maximum": 4096 }
+          }
+        },
         "compliance": {
           "type": "object",
           "properties": {

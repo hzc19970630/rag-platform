@@ -1638,6 +1638,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/mcp */
+        get: operations["get_mcp_stream"];
+        put?: never;
+        /** POST /api/v1/mcp */
+        post: operations["post_mcp_message"];
+        /** DELETE /api/v1/mcp */
+        delete: operations["delete_mcp_session"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/mcp/sse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/mcp/sse */
+        get: operations["get_mcp_sse"];
+        put?: never;
+        /** POST /api/v1/mcp/sse */
+        post: operations["post_mcp_sse_message"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -3500,6 +3537,9 @@ export interface components {
             authorizationScopeVersion?: string;
             droppedByAuthorization?: number;
             items?: components["schemas"]["EvidenceCandidate"][];
+            knowledgeBaseCounts?: {
+                [key: string]: number;
+            };
             plan?: components["schemas"]["QueryPlan"];
             query?: string;
             /** Format: int64 */
@@ -3924,6 +3964,13 @@ export interface components {
             totals: components["schemas"]["MCPConnectionTotals"];
             windowDays?: number;
         };
+        MCPFeatures: {
+            remoteEnabled?: boolean;
+            remoteStateless?: boolean;
+            /** Format: int64 */
+            writeMaxUploadBytes?: number;
+            writeToolsEnabled?: boolean;
+        };
         MCPInvocation: {
             actorId?: string;
             apiKeyId?: string;
@@ -3949,6 +3996,14 @@ export interface components {
             /** Format: int64 */
             total?: number;
         };
+        MCPJSONRPCMessage: {
+            error?: unknown;
+            id?: unknown;
+            jsonrpc: string;
+            method?: string;
+            params?: unknown;
+            result?: unknown;
+        };
         MCPToolSummary: {
             avgLatencyMs?: number;
             /** Format: int64 */
@@ -3962,6 +4017,7 @@ export interface components {
         };
         MeResponse: {
             developmentIdentity?: boolean;
+            mcp?: components["schemas"]["MCPFeatures"];
             principal?: components["schemas"]["PrincipalView"];
             scope?: components["schemas"]["ScopeView"];
         };
@@ -4787,7 +4843,10 @@ export interface components {
         };
         SearchRequest: {
             contextTokenLimit?: number;
+            dedupeAcrossKnowledgeBases?: boolean;
             knowledgeBaseId?: string;
+            knowledgeBaseIds?: string[];
+            maxPerKnowledgeBase?: number;
             query?: string;
             sessionOverride?: string;
             tagIds?: string[];
@@ -8343,6 +8402,130 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LegalHold"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_mcp_stream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["MCPJSONRPCMessage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_mcp_message: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPJSONRPCMessage"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPJSONRPCMessage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_mcp_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    get_mcp_sse: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["MCPJSONRPCMessage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_mcp_sse_message: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MCPJSONRPCMessage"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MCPJSONRPCMessage"];
                 };
             };
             400: components["responses"]["BadRequest"];

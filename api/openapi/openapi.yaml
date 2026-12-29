@@ -1755,6 +1755,10 @@ components:
           items:
             $ref: '#/components/schemas/EvidenceCandidate'
           type: array
+        knowledgeBaseCounts:
+          additionalProperties:
+            type: integer
+          type: object
         plan:
           $ref: '#/components/schemas/QueryPlan'
         query:
@@ -2619,6 +2623,18 @@ components:
         - connections
         - totals
       type: object
+    MCPFeatures:
+      properties:
+        remoteEnabled:
+          type: boolean
+        remoteStateless:
+          type: boolean
+        writeMaxUploadBytes:
+          format: int64
+          type: integer
+        writeToolsEnabled:
+          type: boolean
+      type: object
     MCPInvocation:
       properties:
         actorId:
@@ -2667,6 +2683,19 @@ components:
       required:
         - items
       type: object
+    MCPJSONRPCMessage:
+      properties:
+        error: {}
+        id: {}
+        jsonrpc:
+          type: string
+        method:
+          type: string
+        params: {}
+        result: {}
+      required:
+        - jsonrpc
+      type: object
     MCPToolSummary:
       properties:
         avgLatencyMs:
@@ -2689,6 +2718,8 @@ components:
       properties:
         developmentIdentity:
           type: boolean
+        mcp:
+          $ref: '#/components/schemas/MCPFeatures'
         principal:
           $ref: '#/components/schemas/PrincipalView'
         scope:
@@ -4423,8 +4454,16 @@ components:
       properties:
         contextTokenLimit:
           type: integer
+        dedupeAcrossKnowledgeBases:
+          type: boolean
         knowledgeBaseId:
           type: string
+        knowledgeBaseIds:
+          items:
+            type: string
+          type: array
+        maxPerKnowledgeBase:
+          type: integer
         query:
           type: string
         sessionOverride:
@@ -8546,6 +8585,112 @@ paths:
       summary: POST /api/v1/legal-holds/{id}/release
       tags:
         - compliance
+  /api/v1/mcp:
+    delete:
+      operationId: delete_mcp_session
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/mcp
+      tags:
+        - mcp
+    get:
+      operationId: get_mcp_stream
+      responses:
+        "200":
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/MCPJSONRPCMessage'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/mcp
+      tags:
+        - mcp
+    post:
+      operationId: post_mcp_message
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPJSONRPCMessage'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPJSONRPCMessage'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/mcp
+      tags:
+        - mcp
+  /api/v1/mcp/sse:
+    get:
+      operationId: get_mcp_sse
+      responses:
+        "200":
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/MCPJSONRPCMessage'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/mcp/sse
+      tags:
+        - mcp
+    post:
+      operationId: post_mcp_sse_message
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPJSONRPCMessage'
+        required: true
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPJSONRPCMessage'
+          description: Accepted
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/mcp/sse
+      tags:
+        - mcp
   /api/v1/me:
     get:
       operationId: get_me
@@ -10676,3 +10821,4 @@ tags:
   - name: models
   - name: embedding-migration
   - name: compliance
+  - name: mcp

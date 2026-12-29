@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
+### Added
+
+- **B22-C MCP 连接扩展（远程 HTTP/SSE + 跨库联邦检索 + 受控写操作工具）**:
+  - 抽离共享无 DB/Gin 依赖的 `internal/transport/mcpserver` 协议层，统一驱动本地 `cmd/mcp`（stdio）与服务端托管远程 MCP 端点（Streamable HTTP `POST/GET/DELETE /api/v1/mcp`、兼容 Legacy SSE `GET/POST /api/v1/mcp/sse`），零重复维护工具 Schema、Resources、Prompts 与策略中间件。
+  - 远程 MCP 端点强制显式 `Authorization: Bearer` 鉴权（拒绝 Cookie 与开发头）、浏览器 `Origin` 校验、有界会话表将 `Mcp-Session-Id`/SSE `sessionid` 绑定至创建租户与凭据（防跨租户/跨 Key 会话劫持 `403`）、每次调用实时复核吊销状态（吊销即 `401`）、支持 `MCP_REMOTE_STATELESS=true` 无状态 HA 模式，并复用租户/按 Key 限流与 `mcp_tool_invocations` / Prometheus 可观测链路。
+  - 跨库联邦检索：`POST /api/v1/search` 与新增 MCP 工具 `search_federated` 支持 `knowledgeBaseIds`（单次上限 20 库，缺省检索授权全库）、$O(n)$ 每库配额 `maxPerKnowledgeBase`、可选跨库内容去重 `dedupeAcrossKnowledgeBases`、`knowledgeBaseCounts` 来源计数及多库 `coverageNotices` 批量查询；逐库 fail-closed 授权且隔离 `search` / `search_federated` 白名单防旁路。
+  - 受控写操作工具（默认关闭）：新增导航只读工具 `list_folders`/`list_tags` 与 7 个受控写工具（`upload_document` 内联 UTF-8 文档上限可配、`create_folder`、`move_documents`、`create_tag`、`tag_documents`、`untag_documents`、`set_folder_acl`，明确不暴露删除工具），强制 5 层 fail-closed 防线（`MCP_WRITE_TOOLS_ENABLED` 默认 `false` + 独立能力位 `mcp:write` + 业务能力位 + `allowedMcpTools` + 协议级 `confirm=true` 二次确认，缺省仅返回预览不落库）。
+  - Web 工作台 `/mcp` 接入页新增远程 Streamable HTTP / Legacy SSE / 本地 stdio 接入模式切换、服务端 MCP 状态徽章、受控写操作显式开关与确认弹窗、远程握手自检及全部 21 个工具与 `mcp:write` 能力位双语国际化；同步 OpenAPI（203 条业务路由）、`web`/`sdk/typescript` 生成类型、`.env.example`、Helm Chart、`docs/mcp.md` 与隔离实栈验收脚本 `scripts/b22c_acceptance.sh`（`make b22c-acceptance`）。
+
 ## [0.10.0] - 2026-12-29
 
 ### Added

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -51,11 +52,29 @@ func (s *Service) BuildScope(ctx context.Context, principal Principal, target Qu
 	if target.KnowledgeBaseID != "" && !contains(ids, target.KnowledgeBaseID) {
 		return AuthorizationScope{}, apperror.ErrForbidden
 	}
+	if len(target.KnowledgeBaseIDs) > 0 {
+		allowedSet := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			allowedSet[id] = struct{}{}
+		}
+		for _, requestedKB := range target.KnowledgeBaseIDs {
+			trimmed := strings.TrimSpace(requestedKB)
+			if trimmed == "" {
+				continue
+			}
+			if _, ok := allowedSet[trimmed]; !ok {
+				return AuthorizationScope{}, apperror.ErrForbidden
+			}
+		}
+	}
 	capabilities := capabilitiesForRole(subject.Role)
 	if principal.CredentialType == "api_key" {
 		capabilities = intersect(capabilities, principal.Capabilities)
 		for _, capability := range principal.Capabilities {
 			if capability == "chat" && !contains(capabilities, capability) {
+				capabilities = append(capabilities, capability)
+			}
+			if capability == "mcp:write" && (contains(capabilities, "knowledge_base:write") || contains(capabilities, "knowledge_base:manage_members")) && !contains(capabilities, capability) {
 				capabilities = append(capabilities, capability)
 			}
 		}
@@ -98,7 +117,17 @@ func (s *Service) BuildScope(ctx context.Context, principal Principal, target Qu
 }
 
 func scopeCacheKey(principal Principal, target QueryTarget, revision int64) string {
-	return fmt.Sprintf("%s|%s|%s|%d", principal.TenantID, principal.SubjectID, target.KnowledgeBaseID, revision)
+	if len(target.KnowledgeBaseIDs) == 0 {
+		return fmt.Sprintf("%s|%s|%s|%d", principal.TenantID, principal.SubjectID, target.KnowledgeBaseID, revision)
+	}
+	normalized := make([]string, 0, len(target.KnowledgeBaseIDs))
+	for _, id := range target.KnowledgeBaseIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			normalized = append(normalized, trimmed)
+		}
+	}
+	sort.Strings(normalized)
+	return fmt.Sprintf("%s|%s|%s|%s|%d", principal.TenantID, principal.SubjectID, target.KnowledgeBaseID, strings.Join(normalized, ","), revision)
 }
 
 func redisScopeKey(key string) string {

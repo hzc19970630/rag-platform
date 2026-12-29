@@ -96,6 +96,14 @@ data:
   SCIM_ENABLED: {{ .Values.app.scim.enabled | quote }}
   SCIM_GROUP_ROLE_MAP: {{ .Values.app.scim.groupRoleMap | quote }}
   SCIM_DEFAULT_ROLE: {{ .Values.app.scim.defaultRole | quote }}
+  MCP_REMOTE_ENABLED: {{ .Values.app.mcp.remoteEnabled | quote }}
+  MCP_REMOTE_STATELESS: {{ .Values.app.mcp.remoteStateless | quote }}
+  MCP_REMOTE_SESSION_TIMEOUT_SECONDS: {{ .Values.app.mcp.remoteSessionTimeoutSeconds | quote }}
+  MCP_REMOTE_MAX_SESSIONS: {{ .Values.app.mcp.remoteMaxSessions | quote }}
+  MCP_REMOTE_MAX_SESSIONS_PER_TENANT: {{ .Values.app.mcp.remoteMaxSessionsPerTenant | quote }}
+  MCP_REMOTE_TOOL_TIMEOUT_SECONDS: {{ .Values.app.mcp.remoteToolTimeoutSeconds | quote }}
+  MCP_WRITE_TOOLS_ENABLED: {{ .Values.app.mcp.writeToolsEnabled | quote }}
+  MCP_WRITE_MAX_UPLOAD_KB: {{ .Values.app.mcp.writeMaxUploadKb | quote }}
   EDISCOVERY_DOWNLOAD_TTL_SECONDS: {{ .Values.app.compliance.ediscoveryDownloadTtlSeconds | quote }}
   EDISCOVERY_EXPORT_TTL_HOURS: {{ .Values.app.compliance.ediscoveryExportTtlHours | quote }}
   OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.app.otel.exporterEndpoint | quote }}

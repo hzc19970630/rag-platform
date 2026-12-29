@@ -19,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
 	"github.com/hzc19970630/rag-platform/internal/presets"
+	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/hzc19970630/rag-platform/internal/quality"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/tenant"
@@ -101,6 +102,23 @@ type MiddlewareDeps struct {
 	DB *gorm.DB
 }
 
+// MCPRemoteDeps bundles the existing domain services exposed through the
+// hosted Streamable HTTP (/api/v1/mcp) and legacy SSE (/api/v1/mcp/sse)
+// transports. It reuses the exact same authorization and service boundaries as
+// the REST API.
+type MCPRemoteDeps struct {
+	Identity      *identity.Service
+	Authorization *authz.Service
+	KnowledgeBase *knowledgebase.Service
+	Ingestion     *ingestion.Service
+	Retrieval     *retrieval.Service
+	Conversation  *conversation.Service
+	Ops           *ops.Service
+	Metrics       *observability.Registry
+	Limiter       ratelimit.Limiter
+	Prompts       *prompts.Registry
+}
+
 // RouteDeps is the full wiring surface passed to RegisterRoutes. It is built
 // in the composition root, not inside the transport package.
 type RouteDeps struct {
@@ -128,4 +146,5 @@ type RouteDeps struct {
 	Embeddings    *embeddingmigration.Service
 	Quality       *quality.Service
 	Presets       *presets.Resolver
+	Prompts       *prompts.Registry
 }

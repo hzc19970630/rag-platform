@@ -34,7 +34,8 @@ type AccessContext struct {
 }
 
 type QueryTarget struct {
-	KnowledgeBaseID string
+	KnowledgeBaseID  string
+	KnowledgeBaseIDs []string
 }
 
 // ResourceTarget names the object a resource action applies to. When

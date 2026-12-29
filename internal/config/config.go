@@ -102,6 +102,7 @@ type Config struct {
 	Answer           AnswerConfig
 	Rerank           RerankConfig
 	Auth             AuthConfig
+	MCP              MCPConfig
 	Limits           LimitsConfig
 	Connector        ConnectorConfig
 	Projection       ProjectionConfig
@@ -236,6 +237,16 @@ func LoadFrom(lookup Lookup) Config {
 				GroupRoleMap: value(lookup, "SCIM_GROUP_ROLE_MAP", ""),
 				DefaultRole:  strings.TrimSpace(value(lookup, "SCIM_DEFAULT_ROLE", "")),
 			},
+		},
+		MCP: MCPConfig{
+			RemoteEnabled:               reader.boolean("MCP_REMOTE_ENABLED", true),
+			RemoteStateless:             reader.boolean("MCP_REMOTE_STATELESS", false),
+			RemoteSessionTimeoutSeconds: int(reader.positive("MCP_REMOTE_SESSION_TIMEOUT_SECONDS", 1800)),
+			RemoteMaxSessions:           int(reader.positive("MCP_REMOTE_MAX_SESSIONS", 256)),
+			RemoteMaxSessionsPerTenant:  int(reader.positive("MCP_REMOTE_MAX_SESSIONS_PER_TENANT", 32)),
+			RemoteToolTimeoutSeconds:    int(reader.positive("MCP_REMOTE_TOOL_TIMEOUT_SECONDS", 180)),
+			WriteToolsEnabled:           reader.boolean("MCP_WRITE_TOOLS_ENABLED", false),
+			WriteMaxUploadBytes:         reader.positive("MCP_WRITE_MAX_UPLOAD_KB", 512) * 1024,
 		},
 		Limits: LimitsConfig{
 			// Zero disables the in-process limiter, so this is non-negative
@@ -662,6 +673,7 @@ func (c Config) validateComponentSubsystems(component string) error {
 			c.Chat.Validate(c.AppEnv),
 			c.Answer.Validate(),
 			c.Rerank.Validate(),
+			c.MCP.Validate(),
 		} {
 			if err != nil {
 				return err

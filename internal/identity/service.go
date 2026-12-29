@@ -475,6 +475,22 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 	if err != nil {
 		return APIKeyView{}, "", apperror.Invalidf("%s", err.Error())
 	}
+	capSet := make(map[string]bool, len(capabilities))
+	for _, capability := range capabilities {
+		capSet[capability] = true
+	}
+	for _, tool := range allowedMCPTools {
+		if !mcptools.IsWriteTool(tool) {
+			continue
+		}
+		if !capSet[mcptools.CapabilityWrite] {
+			return APIKeyView{}, "", apperror.Invalidf("mcp write tool %q requires capability %q", tool, mcptools.CapabilityWrite)
+		}
+		requiredBiz := mcptools.RequiredCapability(tool)
+		if !capSet[requiredBiz] {
+			return APIKeyView{}, "", apperror.Invalidf("mcp write tool %q requires capability %q", tool, requiredBiz)
+		}
+	}
 	if input.ExpiresAt != nil && !input.ExpiresAt.After(time.Now()) {
 		return APIKeyView{}, "", apperror.Invalidf("expiresAt must be in the future")
 	}

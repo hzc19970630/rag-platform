@@ -9,6 +9,18 @@ import (
 	"time"
 )
 
+// MCPJSONRPCMessage models a JSON-RPC 2.0 envelope exchanged over the hosted
+// remote MCP Streamable HTTP (/api/v1/mcp) and legacy SSE (/api/v1/mcp/sse)
+// transports.
+type MCPJSONRPCMessage struct {
+	JSONRPC string          `json:"jsonrpc" oa:"required"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
+}
+
 // Error is the shared error body. Field names match apperror responses.
 type Error struct {
 	Error   string `json:"error" oa:"required"`
@@ -43,10 +55,18 @@ type ScopeView struct {
 	WritableFolderIDs map[string][]string         `json:"writableFolderIds,omitempty"`
 }
 
+type MCPFeatures struct {
+	RemoteEnabled       bool  `json:"remoteEnabled"`
+	RemoteStateless     bool  `json:"remoteStateless"`
+	WriteToolsEnabled   bool  `json:"writeToolsEnabled"`
+	WriteMaxUploadBytes int64 `json:"writeMaxUploadBytes"`
+}
+
 type MeResponse struct {
 	Principal           PrincipalView `json:"principal"`
 	Scope               ScopeView     `json:"scope"`
 	DevelopmentIdentity bool          `json:"developmentIdentity"`
+	MCP                 *MCPFeatures  `json:"mcp,omitempty"`
 }
 
 type AuthConfig struct {
@@ -1263,15 +1283,19 @@ type EvidenceSet struct {
 	RecallLatencyMS           int64               `json:"recallLatencyMs"`
 	RerankApplied             bool                `json:"rerankApplied"`
 	DroppedByAuthorization    int                 `json:"droppedByAuthorization"`
+	KnowledgeBaseCounts       map[string]int      `json:"knowledgeBaseCounts,omitempty"`
 }
 
 type SearchRequest struct {
-	Query             string   `json:"query"`
-	KnowledgeBaseID   string   `json:"knowledgeBaseId"`
-	SessionOverride   string   `json:"sessionOverride"`
-	TagIDs            []string `json:"tagIds"`
-	TopK              *int     `json:"topK,omitempty"`
-	ContextTokenLimit *int     `json:"contextTokenLimit,omitempty"`
+	Query                      string   `json:"query"`
+	KnowledgeBaseID            string   `json:"knowledgeBaseId"`
+	KnowledgeBaseIDs           []string `json:"knowledgeBaseIds,omitempty"`
+	SessionOverride            string   `json:"sessionOverride"`
+	TagIDs                     []string `json:"tagIds"`
+	TopK                       *int     `json:"topK,omitempty"`
+	ContextTokenLimit          *int     `json:"contextTokenLimit,omitempty"`
+	MaxPerKnowledgeBase        *int     `json:"maxPerKnowledgeBase,omitempty"`
+	DedupeAcrossKnowledgeBases *bool    `json:"dedupeAcrossKnowledgeBases,omitempty"`
 }
 
 type ConversationCreateRequest struct {

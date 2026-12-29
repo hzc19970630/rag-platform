@@ -10,6 +10,13 @@ func EvidenceSet(view retrieval.EvidenceSet) httpapi.EvidenceSet {
 	for _, item := range view.Items {
 		items = append(items, EvidenceCandidate(item))
 	}
+	var kbCounts map[string]int
+	if len(view.KnowledgeBaseCounts) > 0 {
+		kbCounts = make(map[string]int, len(view.KnowledgeBaseCounts))
+		for kbID, count := range view.KnowledgeBaseCounts {
+			kbCounts[kbID] = count
+		}
+	}
 	return httpapi.EvidenceSet{
 		SchemaVersion:             view.SchemaVersion,
 		RequestID:                 view.RequestID,
@@ -21,6 +28,7 @@ func EvidenceSet(view retrieval.EvidenceSet) httpapi.EvidenceSet {
 		RecallLatencyMS:           view.RecallLatencyMS,
 		RerankApplied:             view.RerankApplied,
 		DroppedByAuthorization:    view.DroppedByAuthorization,
+		KnowledgeBaseCounts:       kbCounts,
 	}
 }
 
