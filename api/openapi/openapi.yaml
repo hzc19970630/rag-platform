@@ -1047,12 +1047,20 @@ components:
       properties:
         aclMode:
           type: string
+        enterpriseDms:
+          $ref: '#/components/schemas/EnterpriseDMSConfig'
         manifestUrl:
           type: string
         maxItemsPerRun:
           type: integer
         requestsPerSecond:
           type: number
+        s3:
+          $ref: '#/components/schemas/S3ConnectorConfig'
+        targetFolderId:
+          type: string
+        webdav:
+          $ref: '#/components/schemas/WebDAVConfig'
       type: object
     ConnectorCreateRequest:
       properties:
@@ -1157,6 +1165,21 @@ components:
       required:
         - runs
       type: object
+    ConnectorTestResult:
+      properties:
+        checkedAt:
+          format: date-time
+          type: string
+        latencyMs:
+          format: int64
+          type: integer
+        message:
+          type: string
+        ok:
+          type: boolean
+        sampleCount:
+          type: integer
+      type: object
     ConnectorUpdateRequest:
       properties:
         config:
@@ -1207,7 +1230,15 @@ components:
       type: object
     CredentialInput:
       properties:
+        accessKey:
+          type: string
+        headerName:
+          type: string
         password:
+          type: string
+        secretKey:
+          type: string
+        sessionToken:
           type: string
         token:
           type: string
@@ -1372,6 +1403,29 @@ components:
         - modified
         - text
         - total
+      type: object
+    DMSFieldMap:
+      properties:
+        checksumField:
+          type: string
+        deletedField:
+          type: string
+        downloadUrlField:
+          type: string
+        hasMoreField:
+          type: string
+        idField:
+          type: string
+        itemsPath:
+          type: string
+        nameField:
+          type: string
+        nextCursorField:
+          type: string
+        pathField:
+          type: string
+        versionField:
+          type: string
       type: object
     DeadLetterList:
       properties:
@@ -2076,6 +2130,39 @@ components:
         updatedAt:
           format: date-time
           type: string
+      type: object
+    EnterpriseDMSConfig:
+      properties:
+        baseUrl:
+          type: string
+        cursorParam:
+          type: string
+        downloadUrlTemplate:
+          type: string
+        extraHeaders:
+          additionalProperties:
+            type: string
+          type: object
+        fieldMap:
+          $ref: '#/components/schemas/DMSFieldMap'
+        listPath:
+          type: string
+        maxPages:
+          type: integer
+        offsetParam:
+          type: string
+        pageParam:
+          type: string
+        pageSize:
+          type: integer
+        pageSizeParam:
+          type: string
+        paginationMode:
+          type: string
+        preset:
+          type: string
+        skipUnsupportedFiles:
+          type: boolean
       type: object
     Error:
       properties:
@@ -4343,6 +4430,31 @@ components:
           format: int64
           type: integer
       type: object
+    S3ConnectorConfig:
+      properties:
+        bucket:
+          type: string
+        endpoint:
+          type: string
+        excludePrefixes:
+          items:
+            type: string
+          type: array
+        forcePathStyle:
+          type: boolean
+        includeExtensions:
+          items:
+            type: string
+          type: array
+        prefix:
+          type: string
+        region:
+          type: string
+        skipUnsupportedFiles:
+          type: boolean
+        useTls:
+          type: boolean
+      type: object
     SCIMAuthScheme:
       properties:
         description:
@@ -5661,6 +5773,25 @@ components:
           type: string
       required:
         - mode
+      type: object
+    WebDAVConfig:
+      properties:
+        baseUrl:
+          type: string
+        excludePrefixes:
+          items:
+            type: string
+          type: array
+        includeExtensions:
+          items:
+            type: string
+          type: array
+        maxDepth:
+          type: integer
+        rootPath:
+          type: string
+        skipUnsupportedFiles:
+          type: boolean
       type: object
     WikiBlock:
       properties:
@@ -7016,6 +7147,33 @@ paths:
         "500":
           $ref: '#/components/responses/InternalError'
       summary: POST /api/v1/connectors/{id}/sync
+      tags:
+        - connectors
+  /api/v1/connectors/{id}/test:
+    post:
+      operationId: post_connectors_id_test
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorTestResult'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/connectors/{id}/test
       tags:
         - connectors
   /api/v1/documents/{id}:

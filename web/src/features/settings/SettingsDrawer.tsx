@@ -78,7 +78,7 @@ export function SettingsDrawer(props: Props) {
           ? <ProjectionPanel knowledgeBaseId={knowledgeBase.id} canWrite={canWrite} embedded />
           : null;
       case "dataSource":
-        return <DataSourceSettings knowledgeBaseId={knowledgeBase.id} canOperate={canOperate} />;
+        return <DataSourceSettings knowledgeBaseId={knowledgeBase.id} knowledgeBaseName={knowledgeBase.name} canOperate={canOperate} />;
       case "system":
         return <SystemInfoSection configuration={configuration} />;
       case "danger":

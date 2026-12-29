@@ -52,7 +52,7 @@ flowchart LR
 - 扫描件、PNG/JPEG/WEBP/BMP 单图、文档嵌图与混合 PDF 支持通过「组织管理 -> 模型服务」选择视觉模型（或部署 `OCR_VISION_MODEL` 兜底）按页转录并缓存；未配置时记录跳过，尚无内置离线本地 OCR 引擎与独立人工复核工作台。
 - 一个知识库同一时刻绑定一个生效的 Embedding 模型与维度；支持受管的在线迁移（建变体表 → 回填 → 切换 → 回滚）。
 - Rerank 默认关闭，需要基于评估集显式开启；内置表工具问答按 `table_qa_enabled=auto` 在有表资产的库中触发。
-- 外部连接器目前只有 `http_manifest`；文件夹树与标签已可用，文件夹级 ACL 待后续接入。
+- 外部连接器支持 `http_manifest`、`s3`（MinIO/Ceph/OSS/OBS）、`enterprise_dms`（通用 REST + 泛微/蓝凌 OA/Documentum 预设）与 `webdav`（RFC 4918 网盘），支持增量同步、连接测试、目标目录 ACL 继承与 B32 法律保留容错 tombstone；源端逐条 ACL 同步（`D4`）与部门主体（`B6-d`）待后续接入。
 - Compose 是当前唯一官方部署方式；高可用集群与 Kubernetes/Helm 尚未交付。
 
 ## 参与

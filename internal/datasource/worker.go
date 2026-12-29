@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -65,26 +64,21 @@ func (w *Worker) SetFormatRegistry(registry formats.Registry) {
 }
 
 type syncExecution struct {
-	connector   models.Connector
-	run         models.SyncRun
-	state       cursorState
-	counters    syncCounters
-	summary     string
-	config      ConnectorConfig
-	manifestURL *url.URL
-	credential  *Credentials
+	connector  models.Connector
+	run        models.SyncRun
+	state      cursorState
+	counters   syncCounters
+	summary    string
+	config     ConnectorConfig
+	credential *Credentials
 }
 
 func (w *Worker) Process(ctx context.Context, task SyncTask) error {
-	exec, ready, err := w.prepareExecution(ctx, task)
+	exec, port, ready, err := w.prepareExecution(ctx, task)
 	if err != nil || !ready {
 		return err
 	}
-	port, ok := ConnectorFor(exec.connector.Type)
-	if !ok {
-		return w.failTerminal(ctx, exec.connector, exec.run, exec.state, exec.counters, "unsupported connector type: "+exec.connector.Type)
-	}
-	manifest, hash, err := port.FetchManifest(ctx, w.fetcher, exec.connector.ID, exec.manifestURL, exec.credential, exec.config.RequestsPerSecond)
+	manifest, hash, err := port.FetchManifest(ctx, w.fetcher, exec.connector.ID, exec.config, exec.credential)
 	if err != nil {
 		if IsRetryable(err) {
 			return err
@@ -120,27 +114,27 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 	return w.finishRun(ctx, exec.connector, exec.run, finalSyncStatus(exec.counters), exec.state, exec.counters, exec.summary, true)
 }
 
-func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExecution, bool, error) {
+func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExecution, Connector, bool, error) {
 	if strings.TrimSpace(task.SyncRunID) == "" || strings.TrimSpace(task.TenantID) == "" || strings.TrimSpace(task.ConnectorID) == "" {
-		return nil, false, fmt.Errorf("sync task is missing its run identity")
+		return nil, nil, false, fmt.Errorf("sync task is missing its run identity")
 	}
 	var run models.SyncRun
 	if err := w.db.WithContext(ctx).Where("id = ? AND tenant_id = ? AND connector_id = ?", task.SyncRunID, task.TenantID, task.ConnectorID).First(&run).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
-		return nil, false, fmt.Errorf("load sync run: %w", err)
+		return nil, nil, false, fmt.Errorf("load sync run: %w", err)
 	}
 	if !runActive(run.Status) {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	var connector models.Connector
 	if err := w.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", task.TenantID, task.ConnectorID).First(&connector).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// The connector and its runs are gone; nothing left to do.
-			return nil, false, nil
+			return nil, nil, false, nil
 		}
-		return nil, false, fmt.Errorf("load connector: %w", err)
+		return nil, nil, false, fmt.Errorf("load connector: %w", err)
 	}
 	exec := &syncExecution{
 		connector: connector,
@@ -151,29 +145,48 @@ func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExec
 		config:    decodeConfig(connector.Config),
 	}
 	if !connector.Enabled {
-		return nil, false, w.finishRun(ctx, connector, run, StatusCancelled, exec.state, exec.counters, appendSummary(run.ErrorSummary, "", "connector is disabled"), false)
+		return nil, nil, false, w.finishRun(ctx, connector, run, StatusCancelled, exec.state, exec.counters, appendSummary(run.ErrorSummary, "", "connector is disabled"), false)
 	}
-	manifestURL, err := ParseManifestURL(exec.config.ManifestURL)
+	port, ok := ConnectorFor(connector.Type)
+	if !ok {
+		return nil, nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, "unsupported connector type: "+connector.Type)
+	}
+	normalizedConfig, err := port.NormalizeConfig(exec.config, hardMaxItemsPerRun)
 	if err != nil {
-		return nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, "invalid connector config: "+err.Error())
+		return nil, nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, "invalid connector config: "+err.Error())
 	}
-	exec.manifestURL = manifestURL
+	exec.config = normalizedConfig
+	if exec.config.TargetFolderID != "" {
+		var folderCount int64
+		if err := tenantdb.MustScoped(w.db.WithContext(ctx), connector.TenantID).
+			Model(&models.Folder{}).
+			Where("knowledge_base_id = ? AND id = ?", connector.KnowledgeBaseID, exec.config.TargetFolderID).
+			Count(&folderCount).Error; err != nil {
+			return nil, nil, false, fmt.Errorf("verify connector target folder: %w", err)
+		}
+		if folderCount == 0 {
+			return nil, nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, "target folder no longer exists: "+exec.config.TargetFolderID)
+		}
+	}
 	credential, err := w.decryptCredential(connector.CredentialRef)
 	if err != nil {
-		return nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, err.Error())
+		return nil, nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, err.Error())
+	}
+	if err := port.ValidateCredential(credential); err != nil {
+		return nil, nil, false, w.failTerminal(ctx, connector, run, exec.state, exec.counters, err.Error())
 	}
 	exec.credential = credential
 
 	claimed, err := w.claimSyncRun(ctx, &exec.run)
 	if err != nil || !claimed {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if cancelled, err := w.cancelRequested(ctx, exec.run.ID); err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	} else if cancelled {
-		return nil, false, w.finishRun(ctx, connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
+		return nil, nil, false, w.finishRun(ctx, connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
 	}
-	return exec, true, nil
+	return exec, port, true, nil
 }
 
 func (w *Worker) claimSyncRun(ctx context.Context, run *models.SyncRun) (bool, error) {
@@ -220,6 +233,11 @@ func (w *Worker) syncManifestItems(ctx context.Context, exec *syncExecution, por
 
 func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port Connector, item ManifestItem, index int, mappings map[string]*models.ConnectorItem) error {
 	exec.state.Phase = cursorPhaseItems
+	if item.Deleted {
+		// Explicit tombstones are reconciled in reconcileTombstones so the
+		// soft-delete + mapping transition remains atomic and idempotent.
+		return w.advanceCursor(ctx, exec, index)
+	}
 	mapping := mappings[item.ExternalID]
 	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && unchangedByMetadata(*mapping, item) {
 		exec.counters.skipped++
@@ -229,7 +247,7 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	if !w.supportedFilename(filename) {
 		return w.recordItemFailure(ctx, exec, index, item.ExternalID, fmt.Errorf("unsupported file type"))
 	}
-	file, err := port.FetchFile(ctx, w.fetcher, exec.connector.ID, item, exec.manifestURL, exec.credential, exec.config.RequestsPerSecond)
+	file, err := port.FetchFile(ctx, w.fetcher, exec.connector.ID, exec.config, item, exec.credential)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			_ = w.saveProgress(context.Background(), exec.run.ID, exec.state, exec.counters, exec.summary)
@@ -249,7 +267,8 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	}
 	result, err := w.ingestion.IngestExternal(ctx, ingestion.ExternalUploadInput{
 		TenantID: exec.connector.TenantID, KnowledgeBaseID: exec.connector.KnowledgeBaseID,
-		DocumentID: stableDocumentID(exec.connector.ID, item.ExternalID), Filename: filename, Content: file.Content,
+		DocumentID: stableDocumentID(exec.connector.ID, item.ExternalID), FolderID: strings.TrimSpace(exec.config.TargetFolderID),
+		Filename: filename, Content: file.Content,
 		IdempotencyKey: stableSyncKey(exec.connector.ID, item.ExternalID, file.ContentHash),
 		RequestID:      exec.run.ID, TraceID: exec.run.ID, ActorID: exec.connector.CreatedBy,
 	})
@@ -319,7 +338,9 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, manifest Manifest, mappings map[string]*models.ConnectorItem) error {
 	present := make(map[string]struct{}, len(manifest.Items))
 	for _, item := range manifest.Items {
-		present[item.ExternalID] = struct{}{}
+		if !item.Deleted {
+			present[item.ExternalID] = struct{}{}
+		}
 	}
 	exec.state.Phase = cursorPhaseTombstones
 	exec.state.Position = len(manifest.Items)
@@ -339,7 +360,6 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			return w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
 		}
 		itemNow := time.Now()
-		exec.counters.deleted++
 		// The document soft-delete and the mapping transition share one
 		// transaction: a crash can leave neither or both, never a tombstoned
 		// document with an ACTIVE mapping (or the reverse). The cursor is already
@@ -356,11 +376,25 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 				Updates(map[string]any{"status": ItemTombstoned, "tombstoned_at": &itemNow, "updated_at": itemNow}).Error; err != nil {
 				return err
 			}
-			return w.saveProgressTx(tx, exec.run.ID, exec.state, exec.counters, exec.summary)
+			nextCounters := exec.counters
+			nextCounters.deleted++
+			return w.saveProgressTx(tx, exec.run.ID, exec.state, nextCounters, exec.summary)
 		})
 		if err != nil {
+			// B32 legal hold protects the document from external deletion; record
+			// an item-level failure and keep the mapping active without aborting
+			// the rest of the sync run.
+			if errors.Is(err, apperror.ErrLegalHoldActive) {
+				exec.counters.failed++
+				exec.summary = appendSummary(exec.summary, mapping.ExternalID, apperror.CodeLegalHoldActive)
+				if saveErr := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
+					return saveErr
+				}
+				continue
+			}
 			return fmt.Errorf("tombstone connector item %q: %w", mapping.ExternalID, err)
 		}
+		exec.counters.deleted++
 		mapping.Status = ItemTombstoned
 	}
 	return nil
@@ -446,13 +480,21 @@ func (w *Worker) decryptCredential(envelope string) (*Credentials, error) {
 		return nil, fmt.Errorf("decode connector credential: %w", err)
 	}
 	switch credential.Type {
-	case "bearer":
+	case CredBearer:
 		if credential.Token == "" {
 			return nil, fmt.Errorf("stored bearer credential is empty")
 		}
-	case "basic":
+	case CredBasic:
 		if credential.Username == "" || credential.Password == "" {
 			return nil, fmt.Errorf("stored basic credential is incomplete")
+		}
+	case CredHeader:
+		if credential.HeaderName == "" || credential.Token == "" {
+			return nil, fmt.Errorf("stored header credential is incomplete")
+		}
+	case CredS3Static:
+		if credential.AccessKey == "" || credential.SecretKey == "" {
+			return nil, fmt.Errorf("stored s3_static credential is incomplete")
 		}
 	default:
 		return nil, fmt.Errorf("stored connector credential type is unsupported")

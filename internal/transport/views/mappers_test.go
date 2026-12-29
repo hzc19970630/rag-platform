@@ -38,6 +38,46 @@ func TestCollectionAndInputMappers(t *testing.T) {
 		t.Fatalf("update connector input = %+v", update)
 	}
 	_ = ConnectorPermissions(datasource.PermissionMappingView{})
+	skipUnsup := true
+	fullCfg := httpapi.ConnectorConfig{
+		TargetFolderID: "fld-1",
+		S3: &httpapi.S3ConnectorConfig{
+			Endpoint: "https://minio:9000", Region: "us-east-1", Bucket: "archive", Prefix: "docs/",
+			UseTLS: true, ForcePathStyle: true, SkipUnsupportedFiles: &skipUnsup,
+			IncludeExtensions: []string{".pdf"}, ExcludePrefixes: []string{"tmp/"},
+		},
+		EnterpriseDMS: &httpapi.EnterpriseDMSConfig{
+			Preset: "weaver_oa", BaseURL: "https://oa.local", ListPath: "/api/docs",
+			PaginationMode: "cursor", CursorParam: "cursor", PageParam: "page", OffsetParam: "offset",
+			PageSizeParam: "limit", PageSize: 50, MaxPages: 10, DownloadURLTemplate: "/dl/{id}",
+			ExtraHeaders: map[string]string{"X-App": "rag"},
+			FieldMap: httpapi.DMSFieldMap{
+				ItemsPath: "data.list", NextCursorField: "data.next", IDField: "id", NameField: "title",
+				PathField: "path", DownloadURLField: "url", VersionField: "ver",
+				ChecksumField: "sha", DeletedField: "deleted", HasMoreField: "hasMore",
+			},
+		},
+		WebDAV: &httpapi.WebDAVConfig{
+			BaseURL: "https://dav.local", RootPath: "/shared", MaxDepth: 4,
+			IncludeExtensions: []string{".md"}, ExcludePrefixes: []string{"trash/"}, SkipUnsupportedFiles: &skipUnsup,
+		},
+	}
+	s3Cred := httpapi.CredentialInput{Type: "s3_static", AccessKey: "ak", SecretKey: "sk", SessionToken: "st", HeaderName: "X-Key"}
+	createdFull := CreateConnectorInput(httpapi.ConnectorCreateRequest{Name: "full", Type: "s3", Config: fullCfg, Credential: &s3Cred})
+	if createdFull.Config.TargetFolderID != "fld-1" || createdFull.Config.S3 == nil || createdFull.Config.EnterpriseDMS == nil || createdFull.Config.EnterpriseDMS.FieldMap.ItemsPath != "data.list" || createdFull.Config.WebDAV == nil {
+		t.Fatalf("full connector config mapping failed: %+v", createdFull.Config)
+	}
+	if createdFull.Credential == nil || createdFull.Credential.AccessKey != "ak" || createdFull.Credential.HeaderName != "X-Key" {
+		t.Fatalf("full credential mapping failed: %+v", createdFull.Credential)
+	}
+	roundTripView := Connector(datasource.ConnectorView{ID: "conn-full", Type: "s3", Config: createdFull.Config})
+	if roundTripView.Config.S3 == nil || roundTripView.Config.EnterpriseDMS == nil || roundTripView.Config.WebDAV == nil || roundTripView.Config.TargetFolderID != "fld-1" {
+		t.Fatalf("connector view round-trip failed: %+v", roundTripView.Config)
+	}
+	testView := ConnectorTestResult(datasource.TestResult{OK: true, LatencyMS: 12, SampleCount: 3, Message: "ok"})
+	if !testView.OK || testView.SampleCount != 3 || testView.LatencyMS != 12 {
+		t.Fatalf("connector test result view = %+v", testView)
+	}
 
 	if items := Conversations([]models.Conversation{{ID: "conv-1"}}); len(items) != 1 || items[0].ID != "conv-1" {
 		t.Fatalf("conversations = %+v", items)

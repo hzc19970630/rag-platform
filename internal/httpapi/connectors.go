@@ -79,6 +79,14 @@ func RegisterConnectorRoutes(protected *gin.RouterGroup, cfg config.Config, deps
 		}
 		c.JSON(http.StatusAccepted, views.ConnectorRun(run))
 	})
+	connectors.POST("/test", func(c *gin.Context) {
+		result, err := deps.DataSources.Connectors().Test(c.Request.Context(), accessContext(c).Principal, c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.ConnectorTestResult(result))
+	})
 	connectors.POST("/cancel", func(c *gin.Context) {
 		cancelled, err := deps.DataSources.Runs().CancelConnector(c.Request.Context(), accessContext(c).Principal, c.Param("id"))
 		if err != nil {

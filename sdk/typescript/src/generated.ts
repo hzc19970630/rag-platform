@@ -674,6 +674,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/connectors/{id}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/connectors/{id}/test */
+        post: operations["post_connectors_id_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/documents/{id}": {
         parameters: {
             query?: never;
@@ -3318,9 +3335,13 @@ export interface components {
         };
         ConnectorConfig: {
             aclMode?: string;
+            enterpriseDms?: components["schemas"]["EnterpriseDMSConfig"];
             manifestUrl?: string;
             maxItemsPerRun?: number;
             requestsPerSecond?: number;
+            s3?: components["schemas"]["S3ConnectorConfig"];
+            targetFolderId?: string;
+            webdav?: components["schemas"]["WebDAVConfig"];
         };
         ConnectorCreateRequest: {
             config?: components["schemas"]["ConnectorConfig"];
@@ -3372,6 +3393,15 @@ export interface components {
         ConnectorRunList: {
             runs: components["schemas"]["ConnectorRun"][];
         };
+        ConnectorTestResult: {
+            /** Format: date-time */
+            checkedAt?: string;
+            /** Format: int64 */
+            latencyMs?: number;
+            message?: string;
+            ok?: boolean;
+            sampleCount?: number;
+        };
         ConnectorUpdateRequest: {
             config?: components["schemas"]["ConnectorConfig"];
             credential?: components["schemas"]["CredentialInput"];
@@ -3398,7 +3428,11 @@ export interface components {
             items?: components["schemas"]["Conversation"][];
         };
         CredentialInput: {
+            accessKey?: string;
+            headerName?: string;
             password?: string;
+            secretKey?: string;
+            sessionToken?: string;
             token?: string;
             type?: string;
             username?: string;
@@ -3461,6 +3495,18 @@ export interface components {
             modified: boolean;
             text: string;
             total: number;
+        };
+        DMSFieldMap: {
+            checksumField?: string;
+            deletedField?: string;
+            downloadUrlField?: string;
+            hasMoreField?: string;
+            idField?: string;
+            itemsPath?: string;
+            nameField?: string;
+            nextCursorField?: string;
+            pathField?: string;
+            versionField?: string;
         };
         DeadLetterList: {
             items: components["schemas"]["TaskDeadLetter"][];
@@ -3814,6 +3860,24 @@ export interface components {
             totalChunks?: number;
             /** Format: date-time */
             updatedAt?: string;
+        };
+        EnterpriseDMSConfig: {
+            baseUrl?: string;
+            cursorParam?: string;
+            downloadUrlTemplate?: string;
+            extraHeaders?: {
+                [key: string]: string;
+            };
+            fieldMap?: components["schemas"]["DMSFieldMap"];
+            listPath?: string;
+            maxPages?: number;
+            offsetParam?: string;
+            pageParam?: string;
+            pageSize?: number;
+            pageSizeParam?: string;
+            paginationMode?: string;
+            preset?: string;
+            skipUnsupportedFiles?: boolean;
         };
         Error: {
             error: string;
@@ -4963,6 +5027,17 @@ export interface components {
             /** Format: int64 */
             unhelpful?: number;
         };
+        S3ConnectorConfig: {
+            bucket?: string;
+            endpoint?: string;
+            excludePrefixes?: string[];
+            forcePathStyle?: boolean;
+            includeExtensions?: string[];
+            prefix?: string;
+            region?: string;
+            skipUnsupportedFiles?: boolean;
+            useTls?: boolean;
+        };
         SCIMAuthScheme: {
             description: string;
             name: string;
@@ -5568,6 +5643,14 @@ export interface components {
         VisionModelSettingUpdateRequest: {
             mode: string;
             model?: string;
+        };
+        WebDAVConfig: {
+            baseUrl?: string;
+            excludePrefixes?: string[];
+            includeExtensions?: string[];
+            maxDepth?: number;
+            rootPath?: string;
+            skipUnsupportedFiles?: boolean;
         };
         WikiBlock: {
             content?: string;
@@ -6878,6 +6961,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConnectorRun"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_connectors_id_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorTestResult"];
                 };
             };
             400: components["responses"]["BadRequest"];

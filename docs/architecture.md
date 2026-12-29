@@ -220,7 +220,7 @@ Upgrade order is migrate → docreader → worker → api. See
 - Vision OCR (configured in Organization Model Services or via deployment `OCR_VISION_MODEL` fallback) supports scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, embedded media images, and image-slide PPTX with page budgets and `ocr_cache`; no bundled offline local OCR engine or standalone review workbench yet.
 - One active embedding model/dimension per knowledge base at a time; switching uses a managed migration (build → verify → cutover → rollback).
 - Rerank is opt-in and off by default; built-in table tools auto-trigger when table assets exist.
-- Only the `http_manifest` connector is implemented; folder trees, tags, and additive subtree-inherited folder-level ACLs (`viewer`/`editor`) exist, while deny semantics and department/org principals (B6-d) remain out of scope.
+- Four built-in connectors (`http_manifest`, `s3`, `enterprise_dms` with Weaver OA / Landray OA / Documentum REST presets, and `webdav`) support incremental sync, optional `targetFolderId` (inheriting B6-c additive subtree folder ACLs), encrypted credentials, and B32 legal-hold-resilient tombstones; per-document source ACL sync (`D4`), deny semantics, and department/org principals (`B6-d`) remain out of scope.
 - Kafka, OpenSearch, Neo4j, and Kubernetes are not part of the current runtime.
 
 These boundaries are intentional: the platform prefers a small, testable core over

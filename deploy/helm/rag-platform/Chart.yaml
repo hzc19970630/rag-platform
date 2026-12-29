@@ -2,8 +2,8 @@ apiVersion: v2
 name: rag-platform
 description: Enterprise multi-tenant, evidence-grounded RAG knowledge platform (B2 Kubernetes/Helm delivery)
 type: application
-version: 0.10.0
-appVersion: "v0.10.0"
+version: 0.12.0
+appVersion: "v0.12.0"
 kubeVersion: ">=1.28.0-0"
 home: https://github.com/hzc19970630/rag-platform
 sources:

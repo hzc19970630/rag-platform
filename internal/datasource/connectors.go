@@ -44,10 +44,13 @@ func (s *ConnectorManager) Create(ctx context.Context, principal authz.Principal
 	if err != nil {
 		return ConnectorView{}, err
 	}
+	if err := s.validateTargetFolder(ctx, principal.TenantID, knowledgeBaseID, config.TargetFolderID); err != nil {
+		return ConnectorView{}, err
+	}
 	if input.SyncIntervalSeconds < 0 || input.SyncIntervalSeconds > 30*24*60*60 {
 		return ConnectorView{}, apperror.Invalidf("sync interval must be between 0 and 30 days")
 	}
-	credentialRef, err := s.sealCredential(input.Credential)
+	credentialRef, err := s.sealCredential(port, input.Credential)
 	if err != nil {
 		return ConnectorView{}, err
 	}
@@ -127,13 +130,16 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 		}
 		updates["name"] = name
 	}
+	port, ok := ConnectorFor(connector.Type)
+	if !ok {
+		return ConnectorView{}, apperror.Invalidf("unsupported connector type")
+	}
 	if input.Config != nil {
-		port, ok := ConnectorFor(connector.Type)
-		if !ok {
-			return ConnectorView{}, apperror.Invalidf("unsupported connector type")
-		}
 		config, err := port.NormalizeConfig(*input.Config, s.maxItemsLimit)
 		if err != nil {
+			return ConnectorView{}, err
+		}
+		if err := s.validateTargetFolder(ctx, principal.TenantID, connector.KnowledgeBaseID, config.TargetFolderID); err != nil {
 			return ConnectorView{}, err
 		}
 		encoded, err := json.Marshal(config)
@@ -143,7 +149,7 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 		updates["config"] = string(encoded)
 	}
 	if input.Credential != nil {
-		credentialRef, err := s.sealCredential(input.Credential)
+		credentialRef, err := s.sealCredential(port, input.Credential)
 		if err != nil {
 			return ConnectorView{}, err
 		}
@@ -231,4 +237,54 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 		SourceACL: "none", EffectiveACL: "knowledge_base_members", ACLMode: config.ACLMode,
 		ACLVersion: knowledgeBase.ACLVersion, Members: views,
 	}, nil
+}
+
+// Test probes connectivity and basic listing permissions for an existing
+// connector using its stored encrypted credential without modifying any data.
+func (s *ConnectorManager) Test(ctx context.Context, principal authz.Principal, connectorID string) (TestResult, error) {
+	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
+		return TestResult{}, err
+	}
+	connector, err := s.authorizedConnector(ctx, principal, connectorID, "write")
+	if err != nil {
+		return TestResult{}, err
+	}
+	port, ok := ConnectorFor(connector.Type)
+	if !ok {
+		return TestResult{}, apperror.Invalidf("unsupported connector type")
+	}
+	config, err := port.NormalizeConfig(decodeConfig(connector.Config), s.maxItemsLimit)
+	if err != nil {
+		return TestResult{}, err
+	}
+	credential, err := s.worker.decryptCredential(connector.CredentialRef)
+	if err != nil {
+		return TestResult{}, fmt.Errorf("decrypt connector credential: %w", err)
+	}
+	if err := port.ValidateCredential(credential); err != nil {
+		return TestResult{}, err
+	}
+	result, err := port.TestConnection(ctx, s.fetcher, connector.ID, config, credential)
+	if err != nil {
+		return TestResult{}, err
+	}
+	_ = s.audit(ctx, principal, "test", connector.ID, fmt.Sprintf("connector_tested:ok=%t;samples=%d", result.OK, result.SampleCount))
+	return result, nil
+}
+
+func (s *ConnectorManager) validateTargetFolder(ctx context.Context, tenantID, knowledgeBaseID, folderID string) error {
+	if strings.TrimSpace(folderID) == "" {
+		return nil
+	}
+	var count int64
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Model(&models.Folder{}).
+		Where("knowledge_base_id = ? AND id = ?", knowledgeBaseID, folderID).
+		Count(&count).Error; err != nil {
+		return fmt.Errorf("verify target folder: %w", err)
+	}
+	if count == 0 {
+		return apperror.Invalidf("targetFolderId %q does not exist in this knowledge base", folderID)
+	}
+	return nil
 }

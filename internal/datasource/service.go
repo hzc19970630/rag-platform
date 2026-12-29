@@ -23,7 +23,16 @@ import (
 )
 
 const (
-	TypeHTTPManifest = "http_manifest"
+	TypeHTTPManifest  = "http_manifest"
+	TypeS3            = "s3"
+	TypeEnterpriseDMS = "enterprise_dms"
+	TypeWebDAV        = "webdav"
+
+	CredNone     = "none"
+	CredBearer   = "bearer"
+	CredBasic    = "basic"
+	CredHeader   = "header"
+	CredS3Static = "s3_static"
 
 	StatusPending   = status.Pending
 	StatusRunning   = status.Running
@@ -48,20 +57,28 @@ const (
 // ConnectorConfig is the tenant-editable, non-secret half of a connector.
 // Resolved settings (defaults applied) are what the API returns.
 type ConnectorConfig struct {
-	ManifestURL       string  `json:"manifestUrl"`
+	ManifestURL       string  `json:"manifestUrl,omitempty"`
 	RequestsPerSecond float64 `json:"requestsPerSecond,omitempty"`
 	MaxItemsPerRun    int     `json:"maxItemsPerRun"`
-	// ACLMode is the source-to-platform permission mapping. The HTTP manifest
-	// connector does not carry per-item identities, so the only supported mode
-	// is inheriting the knowledge-base ACL.
-	ACLMode string `json:"aclMode"`
+	// ACLMode is the source-to-platform permission mapping. Synced documents
+	// inherit the knowledge-base ACL (and optional target folder ACL when
+	// TargetFolderID is set).
+	ACLMode        string               `json:"aclMode"`
+	TargetFolderID string               `json:"targetFolderId,omitempty"`
+	S3             *S3ConnectorConfig   `json:"s3,omitempty"`
+	EnterpriseDMS  *EnterpriseDMSConfig `json:"enterpriseDms,omitempty"`
+	WebDAV         *WebDAVConfig        `json:"webdav,omitempty"`
 }
 
 type CredentialInput struct {
-	Type     string `json:"type"`
-	Token    string `json:"token"`
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Type         string `json:"type"`
+	Token        string `json:"token,omitempty"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	HeaderName   string `json:"headerName,omitempty"`
+	AccessKey    string `json:"accessKey,omitempty"`
+	SecretKey    string `json:"secretKey,omitempty"`
+	SessionToken string `json:"sessionToken,omitempty"`
 }
 
 type CreateConnectorInput struct {
@@ -262,27 +279,48 @@ func (s *Service) cancelActiveRuns(ctx context.Context, tenantID string, connect
 	return int(result.RowsAffected + running.RowsAffected), nil
 }
 
-func (s *Service) sealCredential(input *CredentialInput) (string, error) {
+func (s *Service) sealCredential(port Connector, input *CredentialInput) (string, error) {
 	if input == nil {
 		return "", nil
 	}
 	credential := Credentials{Type: strings.ToLower(strings.TrimSpace(input.Type))}
 	switch credential.Type {
-	case "", "none":
+	case "", CredNone:
 		return "", nil
-	case "bearer":
+	case CredBearer:
 		credential.Token = strings.TrimSpace(input.Token)
 		if credential.Token == "" {
 			return "", apperror.Invalidf("bearer credential token is required")
 		}
-	case "basic":
+	case CredBasic:
 		credential.Username = strings.TrimSpace(input.Username)
 		if credential.Username == "" || input.Password == "" {
 			return "", apperror.Invalidf("basic credential username and password are required")
 		}
 		credential.Password = input.Password
+	case CredHeader:
+		credential.HeaderName = strings.TrimSpace(input.HeaderName)
+		credential.Token = strings.TrimSpace(input.Token)
+		if err := validateHeaderName(credential.HeaderName); err != nil {
+			return "", err
+		}
+		if credential.Token == "" {
+			return "", apperror.Invalidf("header credential token is required")
+		}
+	case CredS3Static:
+		credential.AccessKey = strings.TrimSpace(input.AccessKey)
+		credential.SecretKey = strings.TrimSpace(input.SecretKey)
+		credential.SessionToken = strings.TrimSpace(input.SessionToken)
+		if credential.AccessKey == "" || credential.SecretKey == "" {
+			return "", apperror.Invalidf("s3_static credential accessKey and secretKey are required")
+		}
 	default:
 		return "", apperror.Invalidf("unsupported credential type")
+	}
+	if port != nil {
+		if err := port.ValidateCredential(&credential); err != nil {
+			return "", err
+		}
 	}
 	encoded, err := json.Marshal(credential)
 	if err != nil {
@@ -293,6 +331,25 @@ func (s *Service) sealCredential(input *CredentialInput) (string, error) {
 		return "", fmt.Errorf("encrypt connector credential: %w", err)
 	}
 	return encrypted, nil
+}
+
+func validateHeaderName(name string) error {
+	if name == "" || len(name) > 128 {
+		return apperror.Invalidf("headerName must be 1-128 characters")
+	}
+	lower := strings.ToLower(name)
+	switch lower {
+	case "host", "content-length", "transfer-encoding", "connection", "upgrade":
+		return apperror.Invalidf("headerName %q is reserved", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' {
+			return apperror.Invalidf("headerName %q contains invalid characters", name)
+		}
+	}
+	return nil
 }
 
 func (s *Service) authorizedKnowledgeBase(ctx context.Context, principal authz.Principal, id, action string) (models.KnowledgeBase, error) {

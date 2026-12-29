@@ -1379,18 +1379,85 @@ type StreamEvent struct {
 	Data      map[string]any `json:"data,omitempty"`
 }
 
+type S3ConnectorConfig struct {
+	Endpoint             string   `json:"endpoint"`
+	Bucket               string   `json:"bucket"`
+	Prefix               string   `json:"prefix,omitempty"`
+	Region               string   `json:"region,omitempty"`
+	UseTLS               bool     `json:"useTls"`
+	ForcePathStyle       bool     `json:"forcePathStyle"`
+	IncludeExtensions    []string `json:"includeExtensions,omitempty"`
+	ExcludePrefixes      []string `json:"excludePrefixes,omitempty"`
+	SkipUnsupportedFiles *bool    `json:"skipUnsupportedFiles,omitempty"`
+}
+
+type DMSFieldMap struct {
+	ItemsPath        string `json:"itemsPath,omitempty"`
+	IDField          string `json:"idField,omitempty"`
+	NameField        string `json:"nameField,omitempty"`
+	PathField        string `json:"pathField,omitempty"`
+	VersionField     string `json:"versionField,omitempty"`
+	ChecksumField    string `json:"checksumField,omitempty"`
+	DownloadURLField string `json:"downloadUrlField,omitempty"`
+	DeletedField     string `json:"deletedField,omitempty"`
+	NextCursorField  string `json:"nextCursorField,omitempty"`
+	HasMoreField     string `json:"hasMoreField,omitempty"`
+}
+
+type EnterpriseDMSConfig struct {
+	Preset               string            `json:"preset,omitempty"`
+	BaseURL              string            `json:"baseUrl"`
+	ListPath             string            `json:"listPath"`
+	DownloadURLTemplate  string            `json:"downloadUrlTemplate,omitempty"`
+	PaginationMode       string            `json:"paginationMode,omitempty"`
+	PageSize             int               `json:"pageSize,omitempty"`
+	MaxPages             int               `json:"maxPages,omitempty"`
+	PageParam            string            `json:"pageParam,omitempty"`
+	PageSizeParam        string            `json:"pageSizeParam,omitempty"`
+	CursorParam          string            `json:"cursorParam,omitempty"`
+	OffsetParam          string            `json:"offsetParam,omitempty"`
+	ExtraHeaders         map[string]string `json:"extraHeaders,omitempty"`
+	FieldMap             DMSFieldMap       `json:"fieldMap,omitempty"`
+	SkipUnsupportedFiles *bool             `json:"skipUnsupportedFiles,omitempty"`
+}
+
+type WebDAVConfig struct {
+	BaseURL              string   `json:"baseUrl"`
+	RootPath             string   `json:"rootPath,omitempty"`
+	MaxDepth             int      `json:"maxDepth,omitempty"`
+	IncludeExtensions    []string `json:"includeExtensions,omitempty"`
+	ExcludePrefixes      []string `json:"excludePrefixes,omitempty"`
+	SkipUnsupportedFiles *bool    `json:"skipUnsupportedFiles,omitempty"`
+}
+
+type ConnectorTestResult struct {
+	OK          bool      `json:"ok"`
+	Message     string    `json:"message"`
+	SampleCount int       `json:"sampleCount"`
+	LatencyMS   int64     `json:"latencyMs"`
+	CheckedAt   time.Time `json:"checkedAt"`
+}
+
 type ConnectorConfig struct {
-	ManifestURL       string  `json:"manifestUrl"`
-	RequestsPerSecond float64 `json:"requestsPerSecond,omitempty"`
-	MaxItemsPerRun    int     `json:"maxItemsPerRun"`
-	ACLMode           string  `json:"aclMode"`
+	ManifestURL       string               `json:"manifestUrl,omitempty"`
+	RequestsPerSecond float64              `json:"requestsPerSecond,omitempty"`
+	MaxItemsPerRun    int                  `json:"maxItemsPerRun"`
+	ACLMode           string               `json:"aclMode"`
+	TargetFolderID    string               `json:"targetFolderId,omitempty"`
+	S3                *S3ConnectorConfig   `json:"s3,omitempty"`
+	EnterpriseDMS     *EnterpriseDMSConfig `json:"enterpriseDms,omitempty"`
+	WebDAV            *WebDAVConfig        `json:"webdav,omitempty"`
 }
 
 type CredentialInput struct {
-	Type     string `json:"type"`
-	Token    string `json:"token"`
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Type         string `json:"type"`
+	Token        string `json:"token,omitempty"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	HeaderName   string `json:"headerName,omitempty"`
+	AccessKey    string `json:"accessKey,omitempty"`
+	SecretKey    string `json:"secretKey,omitempty"`
+	SessionToken string `json:"sessionToken,omitempty"`
 }
 
 type ConnectorCreateRequest struct {

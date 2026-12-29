@@ -256,6 +256,7 @@ type ExternalUploadInput struct {
 	TenantID        string
 	KnowledgeBaseID string
 	DocumentID      string
+	FolderID        string
 	Filename        string
 	MimeType        string
 	Content         []byte
@@ -429,7 +430,7 @@ func (s *Service) IngestExternal(ctx context.Context, input ExternalUploadInput)
 		return UploadResult{}, apperror.Invalidf("connector tenant, knowledge base, document and actor are required")
 	}
 	upload := UploadInput{
-		KnowledgeBaseID: input.KnowledgeBaseID, DocumentID: input.DocumentID, Filename: input.Filename,
+		KnowledgeBaseID: input.KnowledgeBaseID, DocumentID: input.DocumentID, FolderID: input.FolderID, Filename: input.Filename,
 		MimeType: input.MimeType, Content: input.Content, IdempotencyKey: input.IdempotencyKey,
 		RequestID: input.RequestID, TraceID: input.TraceID, ActorID: input.ActorID,
 	}
@@ -520,7 +521,7 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 			if errors.Is(err, gorm.ErrRecordNotFound) && createMissing {
 				document = models.Document{
 					ID: documentID, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID,
-					OwnerID: principal.SubjectID, Filename: input.Filename, MimeType: mimeType, Status: StatusReceived,
+					OwnerID: principal.SubjectID, Filename: input.Filename, MimeType: mimeType, Status: StatusReceived, FolderID: input.FolderID,
 				}
 				isNewDocument = true
 			} else if errors.Is(err, gorm.ErrRecordNotFound) {

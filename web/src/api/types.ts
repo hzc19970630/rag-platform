@@ -86,7 +86,19 @@ export type SCIMTokenCreateRequest = Schemas["SCIMTokenCreateRequest"];
 
 export type SCIMTokenCreateResponse = Schemas["SCIMTokenCreateResponse"];
 
-export type Connector = DeepRequired<Schemas["Connector"]>;
+export type ConnectorConfig = Schemas["ConnectorConfig"];
+export type S3ConnectorConfig = Schemas["S3ConnectorConfig"];
+export type EnterpriseDMSConfig = Schemas["EnterpriseDMSConfig"];
+export type DMSFieldMap = Schemas["DMSFieldMap"];
+export type WebDAVConfig = Schemas["WebDAVConfig"];
+export type CredentialInput = Schemas["CredentialInput"];
+export type ConnectorCreateRequest = Schemas["ConnectorCreateRequest"];
+export type ConnectorUpdateRequest = Schemas["ConnectorUpdateRequest"];
+export type ConnectorTestResult = WithOptional<DeepRequired<Schemas["ConnectorTestResult"]>, "message">;
+
+export type Connector = Omit<DeepRequired<Schemas["Connector"]>, "config"> & {
+  config: ConnectorConfig;
+};
 
 export type ConnectorRun = DeepRequired<Schemas["ConnectorRun"]>;
 

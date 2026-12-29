@@ -3,22 +3,34 @@ package datasource
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 )
 
+// TestResult reports the outcome of a read-only connector connectivity probe.
+type TestResult struct {
+	OK          bool      `json:"ok"`
+	Message     string    `json:"message"`
+	SampleCount int       `json:"sampleCount"`
+	LatencyMS   int64     `json:"latencyMs"`
+	CheckedAt   time.Time `json:"checkedAt"`
+}
+
 // Connector is the source-specific half of a sync run. The worker owns run,
-// cursor and item bookkeeping; the connector owns configuration validation and
-// how a manifest and its files are fetched. New source types register a
-// factory instead of changing the worker.
+// cursor, tombstone and item bookkeeping; the connector owns configuration
+// validation, credential validation, connectivity probing, and how a manifest
+// and its files are fetched. New source types register a factory instead of
+// modifying the worker.
 type Connector interface {
 	Type() string
 	NormalizeConfig(input ConnectorConfig, maxItemsPerRun int) (ConnectorConfig, error)
-	FetchManifest(ctx context.Context, fetcher *Fetcher, connectorID string, manifestURL *url.URL, credential *Credentials, requestsPerSecond float64) (Manifest, string, error)
-	FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, item ManifestItem, manifestURL *url.URL, credential *Credentials, requestsPerSecond float64) (RemoteFile, error)
+	ValidateCredential(credential *Credentials) error
+	FetchManifest(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error)
+	FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, item ManifestItem, credential *Credentials) (RemoteFile, error)
+	TestConnection(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (TestResult, error)
 }
 
 type ConnectorFactory func() Connector
@@ -74,8 +86,35 @@ func ConnectorTypes() []string {
 	return types
 }
 
+// normalizeCommonConfig validates the source-agnostic fields shared across all
+// connector types in O(1).
+func normalizeCommonConfig(input ConnectorConfig, maxItemsPerRun int) (float64, int, string, string, error) {
+	if input.RequestsPerSecond < 0 || input.RequestsPerSecond > 50 {
+		return 0, 0, "", "", apperror.Invalidf("requests per second must be between 0 and 50")
+	}
+	maxItems := input.MaxItemsPerRun
+	if maxItems == 0 {
+		maxItems = min(maxItemsPerRun, defaultMaxItemsPerRun)
+	}
+	if maxItems < 1 || maxItems > maxItemsPerRun {
+		return 0, 0, "", "", apperror.Invalidf("max items per run must be between 1 and %d", maxItemsPerRun)
+	}
+	aclMode := strings.TrimSpace(input.ACLMode)
+	if aclMode == "" {
+		aclMode = ACLModeKnowledgeBase
+	}
+	if aclMode != ACLModeKnowledgeBase {
+		return 0, 0, "", "", apperror.Invalidf("unsupported ACL mode")
+	}
+	targetFolderID := strings.TrimSpace(input.TargetFolderID)
+	if len(targetFolderID) > 64 {
+		return 0, 0, "", "", apperror.Invalidf("targetFolderId must be at most 64 characters")
+	}
+	return input.RequestsPerSecond, maxItems, aclMode, targetFolderID, nil
+}
+
 // HTTPManifestConnector fetches an allow-listed HTTP JSON manifest and its
-// linked files. It is the only source type the first phase ships.
+// linked files.
 type HTTPManifestConnector struct{}
 
 func (HTTPManifestConnector) Type() string { return TypeHTTPManifest }
@@ -84,35 +123,67 @@ func (HTTPManifestConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerR
 	if _, err := ParseManifestURL(input.ManifestURL); err != nil {
 		return ConnectorConfig{}, err
 	}
-	if input.RequestsPerSecond < 0 || input.RequestsPerSecond > 50 {
-		return ConnectorConfig{}, apperror.Invalidf("requests per second must be between 0 and 50")
-	}
-	maxItems := input.MaxItemsPerRun
-	if maxItems == 0 {
-		maxItems = min(maxItemsPerRun, defaultMaxItemsPerRun)
-	}
-	if maxItems < 1 || maxItems > maxItemsPerRun {
-		return ConnectorConfig{}, apperror.Invalidf("max items per run must be between 1 and %d", maxItemsPerRun)
-	}
-	aclMode := strings.TrimSpace(input.ACLMode)
-	if aclMode == "" {
-		aclMode = ACLModeKnowledgeBase
-	}
-	if aclMode != ACLModeKnowledgeBase {
-		return ConnectorConfig{}, apperror.Invalidf("unsupported ACL mode")
+	rps, maxItems, aclMode, targetFolderID, err := normalizeCommonConfig(input, maxItemsPerRun)
+	if err != nil {
+		return ConnectorConfig{}, err
 	}
 	return ConnectorConfig{
-		ManifestURL: strings.TrimSpace(input.ManifestURL), RequestsPerSecond: input.RequestsPerSecond,
-		MaxItemsPerRun: maxItems, ACLMode: aclMode,
+		ManifestURL:       strings.TrimSpace(input.ManifestURL),
+		RequestsPerSecond: rps,
+		MaxItemsPerRun:    maxItems,
+		ACLMode:           aclMode,
+		TargetFolderID:    targetFolderID,
 	}, nil
 }
 
-func (HTTPManifestConnector) FetchManifest(ctx context.Context, fetcher *Fetcher, connectorID string, manifestURL *url.URL, credential *Credentials, requestsPerSecond float64) (Manifest, string, error) {
-	return fetcher.FetchManifest(ctx, connectorID, manifestURL, credential, requestsPerSecond)
+func (HTTPManifestConnector) ValidateCredential(credential *Credentials) error {
+	return validateHTTPConnectorCredential(TypeHTTPManifest, credential)
 }
 
-func (HTTPManifestConnector) FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, item ManifestItem, manifestURL *url.URL, credential *Credentials, requestsPerSecond float64) (RemoteFile, error) {
-	return fetcher.FetchFile(ctx, connectorID, item, manifestURL, credential, requestsPerSecond)
+func validateHTTPConnectorCredential(connectorType string, credential *Credentials) error {
+	if credential == nil || credential.Type == "" || credential.Type == CredNone {
+		return nil
+	}
+	switch credential.Type {
+	case CredBearer, CredBasic:
+		return nil
+	case CredHeader:
+		return validateHeaderName(credential.HeaderName)
+	default:
+		return apperror.Invalidf("%s connector does not support credential type %q", connectorType, credential.Type)
+	}
+}
+
+func (HTTPManifestConnector) FetchManifest(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error) {
+	manifestURL, err := ParseManifestURL(config.ManifestURL)
+	if err != nil {
+		return Manifest{}, "", err
+	}
+	return fetcher.FetchManifest(ctx, connectorID, manifestURL, credential, config.RequestsPerSecond)
+}
+
+func (HTTPManifestConnector) FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, item ManifestItem, credential *Credentials) (RemoteFile, error) {
+	manifestURL, err := ParseManifestURL(config.ManifestURL)
+	if err != nil {
+		return RemoteFile{}, err
+	}
+	return fetcher.FetchFile(ctx, connectorID, item, manifestURL, credential, config.RequestsPerSecond)
+}
+
+func (c HTTPManifestConnector) TestConnection(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (TestResult, error) {
+	started := time.Now()
+	manifest, _, err := c.FetchManifest(ctx, fetcher, connectorID, config, credential)
+	checkedAt := time.Now().UTC()
+	if err != nil {
+		return TestResult{OK: false, Message: err.Error(), LatencyMS: time.Since(started).Milliseconds(), CheckedAt: checkedAt}, nil
+	}
+	return TestResult{
+		OK:          true,
+		Message:     fmt.Sprintf("manifest reachable (%d items)", len(manifest.Items)),
+		SampleCount: len(manifest.Items),
+		LatencyMS:   time.Since(started).Milliseconds(),
+		CheckedAt:   checkedAt,
+	}, nil
 }
 
 func init() {

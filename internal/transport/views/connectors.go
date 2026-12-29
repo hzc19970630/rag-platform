@@ -33,11 +33,75 @@ func Connectors(rows []datasource.ConnectorView) []httpapi.Connector {
 }
 
 func ConnectorConfig(view datasource.ConnectorConfig) httpapi.ConnectorConfig {
-	return httpapi.ConnectorConfig{
+	out := httpapi.ConnectorConfig{
 		ManifestURL:       view.ManifestURL,
 		RequestsPerSecond: view.RequestsPerSecond,
 		MaxItemsPerRun:    view.MaxItemsPerRun,
 		ACLMode:           view.ACLMode,
+		TargetFolderID:    view.TargetFolderID,
+	}
+	if view.S3 != nil {
+		out.S3 = &httpapi.S3ConnectorConfig{
+			Endpoint:             view.S3.Endpoint,
+			Bucket:               view.S3.Bucket,
+			Prefix:               view.S3.Prefix,
+			Region:               view.S3.Region,
+			UseTLS:               view.S3.UseTLS,
+			ForcePathStyle:       view.S3.ForcePathStyle,
+			IncludeExtensions:    append([]string(nil), view.S3.IncludeExtensions...),
+			ExcludePrefixes:      append([]string(nil), view.S3.ExcludePrefixes...),
+			SkipUnsupportedFiles: view.S3.SkipUnsupportedFiles,
+		}
+	}
+	if view.EnterpriseDMS != nil {
+		out.EnterpriseDMS = &httpapi.EnterpriseDMSConfig{
+			Preset:              view.EnterpriseDMS.Preset,
+			BaseURL:             view.EnterpriseDMS.BaseURL,
+			ListPath:            view.EnterpriseDMS.ListPath,
+			DownloadURLTemplate: view.EnterpriseDMS.DownloadURLTemplate,
+			PaginationMode:      view.EnterpriseDMS.PaginationMode,
+			PageSize:            view.EnterpriseDMS.PageSize,
+			MaxPages:            view.EnterpriseDMS.MaxPages,
+			PageParam:           view.EnterpriseDMS.PageParam,
+			PageSizeParam:       view.EnterpriseDMS.PageSizeParam,
+			CursorParam:         view.EnterpriseDMS.CursorParam,
+			OffsetParam:         view.EnterpriseDMS.OffsetParam,
+			ExtraHeaders:        cloneStringMap(view.EnterpriseDMS.ExtraHeaders),
+			FieldMap: httpapi.DMSFieldMap{
+				ItemsPath:        view.EnterpriseDMS.FieldMap.ItemsPath,
+				IDField:          view.EnterpriseDMS.FieldMap.IDField,
+				NameField:        view.EnterpriseDMS.FieldMap.NameField,
+				PathField:        view.EnterpriseDMS.FieldMap.PathField,
+				VersionField:     view.EnterpriseDMS.FieldMap.VersionField,
+				ChecksumField:    view.EnterpriseDMS.FieldMap.ChecksumField,
+				DownloadURLField: view.EnterpriseDMS.FieldMap.DownloadURLField,
+				DeletedField:     view.EnterpriseDMS.FieldMap.DeletedField,
+				NextCursorField:  view.EnterpriseDMS.FieldMap.NextCursorField,
+				HasMoreField:     view.EnterpriseDMS.FieldMap.HasMoreField,
+			},
+			SkipUnsupportedFiles: view.EnterpriseDMS.SkipUnsupportedFiles,
+		}
+	}
+	if view.WebDAV != nil {
+		out.WebDAV = &httpapi.WebDAVConfig{
+			BaseURL:              view.WebDAV.BaseURL,
+			RootPath:             view.WebDAV.RootPath,
+			MaxDepth:             view.WebDAV.MaxDepth,
+			IncludeExtensions:    append([]string(nil), view.WebDAV.IncludeExtensions...),
+			ExcludePrefixes:      append([]string(nil), view.WebDAV.ExcludePrefixes...),
+			SkipUnsupportedFiles: view.WebDAV.SkipUnsupportedFiles,
+		}
+	}
+	return out
+}
+
+func ConnectorTestResult(view datasource.TestResult) httpapi.ConnectorTestResult {
+	return httpapi.ConnectorTestResult{
+		OK:          view.OK,
+		Message:     view.Message,
+		SampleCount: view.SampleCount,
+		LatencyMS:   view.LatencyMS,
+		CheckedAt:   view.CheckedAt,
 	}
 }
 
@@ -117,12 +181,66 @@ func UpdateConnectorInput(input httpapi.ConnectorUpdateRequest) datasource.Updat
 }
 
 func connectorConfig(view httpapi.ConnectorConfig) datasource.ConnectorConfig {
-	return datasource.ConnectorConfig{
+	out := datasource.ConnectorConfig{
 		ManifestURL:       view.ManifestURL,
 		RequestsPerSecond: view.RequestsPerSecond,
 		MaxItemsPerRun:    view.MaxItemsPerRun,
 		ACLMode:           view.ACLMode,
+		TargetFolderID:    view.TargetFolderID,
 	}
+	if view.S3 != nil {
+		out.S3 = &datasource.S3ConnectorConfig{
+			Endpoint:             view.S3.Endpoint,
+			Bucket:               view.S3.Bucket,
+			Prefix:               view.S3.Prefix,
+			Region:               view.S3.Region,
+			UseTLS:               view.S3.UseTLS,
+			ForcePathStyle:       view.S3.ForcePathStyle,
+			IncludeExtensions:    append([]string(nil), view.S3.IncludeExtensions...),
+			ExcludePrefixes:      append([]string(nil), view.S3.ExcludePrefixes...),
+			SkipUnsupportedFiles: view.S3.SkipUnsupportedFiles,
+		}
+	}
+	if view.EnterpriseDMS != nil {
+		out.EnterpriseDMS = &datasource.EnterpriseDMSConfig{
+			Preset:              view.EnterpriseDMS.Preset,
+			BaseURL:             view.EnterpriseDMS.BaseURL,
+			ListPath:            view.EnterpriseDMS.ListPath,
+			DownloadURLTemplate: view.EnterpriseDMS.DownloadURLTemplate,
+			PaginationMode:      view.EnterpriseDMS.PaginationMode,
+			PageSize:            view.EnterpriseDMS.PageSize,
+			MaxPages:            view.EnterpriseDMS.MaxPages,
+			PageParam:           view.EnterpriseDMS.PageParam,
+			PageSizeParam:       view.EnterpriseDMS.PageSizeParam,
+			CursorParam:         view.EnterpriseDMS.CursorParam,
+			OffsetParam:         view.EnterpriseDMS.OffsetParam,
+			ExtraHeaders:        cloneStringMap(view.EnterpriseDMS.ExtraHeaders),
+			FieldMap: datasource.DMSFieldMap{
+				ItemsPath:        view.EnterpriseDMS.FieldMap.ItemsPath,
+				IDField:          view.EnterpriseDMS.FieldMap.IDField,
+				NameField:        view.EnterpriseDMS.FieldMap.NameField,
+				PathField:        view.EnterpriseDMS.FieldMap.PathField,
+				VersionField:     view.EnterpriseDMS.FieldMap.VersionField,
+				ChecksumField:    view.EnterpriseDMS.FieldMap.ChecksumField,
+				DownloadURLField: view.EnterpriseDMS.FieldMap.DownloadURLField,
+				DeletedField:     view.EnterpriseDMS.FieldMap.DeletedField,
+				NextCursorField:  view.EnterpriseDMS.FieldMap.NextCursorField,
+				HasMoreField:     view.EnterpriseDMS.FieldMap.HasMoreField,
+			},
+			SkipUnsupportedFiles: view.EnterpriseDMS.SkipUnsupportedFiles,
+		}
+	}
+	if view.WebDAV != nil {
+		out.WebDAV = &datasource.WebDAVConfig{
+			BaseURL:              view.WebDAV.BaseURL,
+			RootPath:             view.WebDAV.RootPath,
+			MaxDepth:             view.WebDAV.MaxDepth,
+			IncludeExtensions:    append([]string(nil), view.WebDAV.IncludeExtensions...),
+			ExcludePrefixes:      append([]string(nil), view.WebDAV.ExcludePrefixes...),
+			SkipUnsupportedFiles: view.WebDAV.SkipUnsupportedFiles,
+		}
+	}
+	return out
 }
 
 func credential(view *httpapi.CredentialInput) *datasource.CredentialInput {
@@ -130,9 +248,24 @@ func credential(view *httpapi.CredentialInput) *datasource.CredentialInput {
 		return nil
 	}
 	return &datasource.CredentialInput{
-		Type:     view.Type,
-		Token:    view.Token,
-		Username: view.Username,
-		Password: view.Password,
+		Type:         view.Type,
+		Token:        view.Token,
+		Username:     view.Username,
+		Password:     view.Password,
+		HeaderName:   view.HeaderName,
+		AccessKey:    view.AccessKey,
+		SecretKey:    view.SecretKey,
+		SessionToken: view.SessionToken,
 	}
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }

@@ -64,7 +64,7 @@ export const CAPABILITY_VALUES = [
 ] as const;
 
 export const SOURCE_VALUES = ["env", "yaml", "local", "remote", "lexical", "none"] as const;
-export const CONNECTOR_TYPE_VALUES = ["http_manifest"] as const;
+export const CONNECTOR_TYPE_VALUES = ["http_manifest", "s3", "enterprise_dms", "webdav"] as const;
 export const PROVIDER_KIND_VALUES = ["openai_compatible", "ollama"] as const;
 
 export const API_KEY_STATUS_VALUES = ["active", "expired", "revoked"] as const;
@@ -118,7 +118,7 @@ export const AUDIT_ACTION_VALUES = [
   "ediscovery_export_link_issued", "ediscovery_export_downloaded", "delete_object",
   "audit_verify", "audit_export", "kms_rotate",
   "dlp_policy_updated", "dlp_policy_deleted", "dlp_masked", "dlp_blocked",
-  "egress_policy_updated", "model_egress_blocked", "model_egress_audited",
+  "egress_policy_updated", "model_egress_blocked", "model_egress_audited", "test",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [

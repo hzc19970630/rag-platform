@@ -71,13 +71,14 @@ func TestNormalizeConfigTrimsValues(t *testing.T) {
 
 func TestSealCredentialRoundTrip(t *testing.T) {
 	service := testService(t)
-	if sealed, err := service.sealCredential(nil); err != nil || sealed != "" {
+	port := HTTPManifestConnector{}
+	if sealed, err := service.sealCredential(port, nil); err != nil || sealed != "" {
 		t.Fatalf("nil credential must stay unset: %q %v", sealed, err)
 	}
-	if sealed, err := service.sealCredential(&CredentialInput{Type: "none"}); err != nil || sealed != "" {
+	if sealed, err := service.sealCredential(port, &CredentialInput{Type: "none"}); err != nil || sealed != "" {
 		t.Fatalf("none credential must stay unset: %q %v", sealed, err)
 	}
-	sealed, err := service.sealCredential(&CredentialInput{Type: "Bearer", Token: "secret-token"})
+	sealed, err := service.sealCredential(port, &CredentialInput{Type: "Bearer", Token: "secret-token"})
 	if err != nil {
 		t.Fatalf("seal bearer: %v", err)
 	}
@@ -99,6 +100,7 @@ func TestSealCredentialRoundTrip(t *testing.T) {
 
 func TestSealCredentialValidatesShape(t *testing.T) {
 	service := testService(t)
+	port := HTTPManifestConnector{}
 	cases := []CredentialInput{
 		{Type: "bearer"},
 		{Type: "basic", Username: "user"},
@@ -106,11 +108,11 @@ func TestSealCredentialValidatesShape(t *testing.T) {
 		{Type: "oauth"},
 	}
 	for _, input := range cases {
-		if _, err := service.sealCredential(&input); err == nil {
+		if _, err := service.sealCredential(port, &input); err == nil {
 			t.Fatalf("expected %+v to be rejected", input)
 		}
 	}
-	sealed, err := service.sealCredential(&CredentialInput{Type: "basic", Username: "user", Password: "pass"})
+	sealed, err := service.sealCredential(port, &CredentialInput{Type: "basic", Username: "user", Password: "pass"})
 	if err != nil || sealed == "" {
 		t.Fatalf("seal basic credential: %q %v", sealed, err)
 	}

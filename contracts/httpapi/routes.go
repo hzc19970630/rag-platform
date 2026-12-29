@@ -354,6 +354,8 @@ var Routes = []Route{
 		Success: noContent(), Errors: deleteErrors},
 	{Method: http.MethodPost, Path: "/api/v1/connectors/{id}/sync", OperationID: "post_connectors_id_sync", Tag: "connectors",
 		Success: accepted((*ConnectorRun)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/connectors/{id}/test", OperationID: "post_connectors_id_test", Tag: "connectors",
+		Success: ok((*ConnectorTestResult)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/connectors/{id}/cancel", OperationID: "post_connectors_id_cancel", Tag: "connectors",
 		Success: accepted((*CancelResult)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/connectors/{id}/permissions", OperationID: "get_connectors_id_permissions", Tag: "connectors",

@@ -1,6 +1,7 @@
 package datasource
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"sort"
@@ -29,12 +31,16 @@ const (
 
 // Credentials is the plaintext shape of a connector credential. It only ever
 // exists inside the API process (while sealing) and the worker process (while
-// fetching). The database stores an AES-GCM envelope instead.
+// fetching). The database stores an AES-GCM / KMS envelope instead.
 type Credentials struct {
-	Type     string `json:"type"`
-	Token    string `json:"token,omitempty"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
+	Type         string `json:"type"`
+	Token        string `json:"token,omitempty"`
+	Username     string `json:"username,omitempty"`
+	Password     string `json:"password,omitempty"`
+	HeaderName   string `json:"headerName,omitempty"`
+	AccessKey    string `json:"accessKey,omitempty"`
+	SecretKey    string `json:"secretKey,omitempty"`
+	SessionToken string `json:"sessionToken,omitempty"`
 }
 
 type ManifestItem struct {
@@ -49,6 +55,9 @@ type ManifestItem struct {
 	// SHA256 is an optional expected content digest. It is verified after
 	// download and also serves as a change token.
 	SHA256 string `json:"sha256,omitempty"`
+	// Deleted signals an explicit remote tombstone returned by OA/DMS feeds so
+	// the worker tombstones the item immediately without downloading it.
+	Deleted bool `json:"deleted,omitempty"`
 }
 
 type Manifest struct {
@@ -93,10 +102,12 @@ type FetchOptions struct {
 // third-party host cannot exfiltrate the connector secret.
 type Fetcher struct {
 	client       *http.Client
+	transport    *http.Transport
 	allowPrivate bool
 	maxManifest  int64
 	maxFile      int64
 	defaultRate  float64
+	timeout      time.Duration
 
 	mu       sync.Mutex
 	limiters map[string]*rateLimiter
@@ -149,7 +160,37 @@ func NewFetcher(options FetchOptions) *Fetcher {
 			return nil
 		},
 	}
-	return &Fetcher{client: client, allowPrivate: options.AllowPrivateNetworks, maxManifest: maxManifest, maxFile: maxFile, defaultRate: defaultRate, limiters: map[string]*rateLimiter{}}
+	return &Fetcher{
+		client:       client,
+		transport:    transport,
+		allowPrivate: options.AllowPrivateNetworks,
+		maxManifest:  maxManifest,
+		maxFile:      maxFile,
+		defaultRate:  defaultRate,
+		timeout:      timeout,
+		limiters:     map[string]*rateLimiter{},
+	}
+}
+
+// Transport returns the shared SSRF-guarded HTTP transport so source adapters
+// such as S3 inherit the exact same DNS-rebinding and metadata IP defenses.
+func (f *Fetcher) Transport() *http.Transport {
+	if f == nil {
+		return nil
+	}
+	return f.transport
+}
+
+func (f *Fetcher) MaxManifestBytes() int64 { return f.maxManifest }
+func (f *Fetcher) MaxFileBytes() int64     { return f.maxFile }
+func (f *Fetcher) Timeout() time.Duration  { return f.timeout }
+
+// WaitRateLimit blocks until connectorID's rate limiter permits the next call.
+func (f *Fetcher) WaitRateLimit(ctx context.Context, connectorID string, requestsPerSecond float64) error {
+	if f == nil {
+		return nil
+	}
+	return f.limiter(connectorID, requestsPerSecond).wait(ctx)
 }
 
 // ParseManifestURL validates the configured entry point. Item URLs may be
@@ -256,31 +297,63 @@ func ItemFilename(item ManifestItem) string {
 }
 
 func (f *Fetcher) get(ctx context.Context, connectorID, rawURL string, credentialOrigin *url.URL, credential *Credentials, requestsPerSecond float64, accept string, maxBytes int64) ([]byte, string, error) {
+	headers := map[string]string{"Accept": accept}
+	body, contentType, _, err := f.DoRequest(ctx, connectorID, http.MethodGet, rawURL, credentialOrigin, credential, headers, nil, requestsPerSecond, maxBytes, http.StatusOK)
+	return body, contentType, err
+}
+
+// DoRequest executes an HTTP method (GET, PROPFIND, etc.) behind the Fetcher's
+// SSRF guard, per-connector rate limiter, same-origin credential scoping,
+// bounded body reader, and 429/5xx exponential backoff retries.
+func (f *Fetcher) DoRequest(ctx context.Context, connectorID, method, rawURL string, credentialOrigin *url.URL, credential *Credentials, extraHeaders map[string]string, reqBody []byte, requestsPerSecond float64, maxBytes int64, okStatuses ...int) ([]byte, string, int, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
-		return nil, "", fmt.Errorf("remote URL is invalid")
+		return nil, "", 0, fmt.Errorf("remote URL is invalid")
 	}
 	if maxBytes <= 0 {
 		maxBytes = f.maxManifest
+	}
+	if len(okStatuses) == 0 {
+		okStatuses = []int{http.StatusOK}
+	}
+	isOK := func(code int) bool {
+		for _, allowed := range okStatuses {
+			if code == allowed {
+				return true
+			}
+		}
+		return false
 	}
 	limiter := f.limiter(connectorID, requestsPerSecond)
 	var lastErr error
 	for attempt := 0; attempt < maxRetry; attempt++ {
 		if err := limiter.wait(ctx); err != nil {
-			return nil, "", err
+			return nil, "", 0, err
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+		var bodyReader io.Reader
+		if len(reqBody) > 0 {
+			bodyReader = bytes.NewReader(reqBody)
+		}
+		request, err := http.NewRequestWithContext(ctx, method, parsed.String(), bodyReader)
 		if err != nil {
-			return nil, "", fmt.Errorf("build remote request: %w", err)
+			return nil, "", 0, fmt.Errorf("build remote request: %w", err)
 		}
-		request.Header.Set("Accept", accept)
 		request.Header.Set("User-Agent", "rag-platform-connector/1.0")
+		for k, v := range extraHeaders {
+			if strings.TrimSpace(k) != "" {
+				request.Header.Set(k, v)
+			}
+		}
 		if credential != nil && credential.Type != "" && sameOrigin(credentialOrigin, parsed) {
 			switch credential.Type {
-			case "bearer":
+			case CredBearer:
 				request.Header.Set("Authorization", "Bearer "+credential.Token)
-			case "basic":
+			case CredBasic:
 				request.SetBasicAuth(credential.Username, credential.Password)
+			case CredHeader:
+				if credential.HeaderName != "" {
+					request.Header.Set(credential.HeaderName, credential.Token)
+				}
 			}
 		}
 		response, err := f.client.Do(request)
@@ -288,7 +361,7 @@ func (f *Fetcher) get(ctx context.Context, connectorID, rawURL string, credentia
 			lastErr = fmt.Errorf("remote request failed: %w", err)
 			if attempt+1 < maxRetry {
 				if err := sleepContext(ctx, retryDelay(attempt, "")); err != nil {
-					return nil, "", err
+					return nil, "", 0, err
 				}
 				continue
 			}
@@ -297,22 +370,22 @@ func (f *Fetcher) get(ctx context.Context, connectorID, rawURL string, credentia
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
 		closeErr := response.Body.Close()
 		if readErr != nil {
-			return nil, "", &RetryableError{Err: fmt.Errorf("read remote response: %w", readErr)}
+			return nil, "", response.StatusCode, &RetryableError{Err: fmt.Errorf("read remote response: %w", readErr)}
 		}
 		if closeErr != nil {
-			return nil, "", &RetryableError{Err: fmt.Errorf("close remote response: %w", closeErr)}
+			return nil, "", response.StatusCode, &RetryableError{Err: fmt.Errorf("close remote response: %w", closeErr)}
 		}
 		if int64(len(body)) > maxBytes {
-			return nil, "", fmt.Errorf("remote response exceeds the configured size limit")
+			return nil, "", response.StatusCode, fmt.Errorf("remote response exceeds the configured size limit")
 		}
-		if response.StatusCode == http.StatusOK {
-			return body, response.Header.Get("Content-Type"), nil
+		if isOK(response.StatusCode) {
+			return body, response.Header.Get("Content-Type"), response.StatusCode, nil
 		}
 		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
 			lastErr = fmt.Errorf("remote returned HTTP %d", response.StatusCode)
 			if attempt+1 < maxRetry {
 				if err := sleepContext(ctx, retryDelay(attempt, response.Header.Get("Retry-After"))); err != nil {
-					return nil, "", err
+					return nil, "", response.StatusCode, err
 				}
 				continue
 			}
@@ -320,9 +393,9 @@ func (f *Fetcher) get(ctx context.Context, connectorID, rawURL string, credentia
 		}
 		// Client errors are final and the body may contain provider details, so
 		// only the status is reported.
-		return nil, "", fmt.Errorf("remote returned HTTP %d", response.StatusCode)
+		return nil, "", response.StatusCode, fmt.Errorf("remote returned HTTP %d", response.StatusCode)
 	}
-	return nil, "", &RetryableError{Err: lastErr}
+	return nil, "", 0, &RetryableError{Err: lastErr}
 }
 
 func retryDelay(attempt int, retryAfter string) time.Duration {
@@ -398,6 +471,26 @@ type ssrfGuard struct {
 	allowPrivate bool
 }
 
+var connectorMetadataPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("169.254.169.254/32"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+	netip.MustParsePrefix("fd00:ec2::254/128"),
+}
+
+func isConnectorMetadataIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range connectorMetadataPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *ssrfGuard) dialContext(dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
@@ -413,6 +506,10 @@ func (g *ssrfGuard) dialContext(dialer *net.Dialer) func(context.Context, string
 		}
 		var lastErr error
 		for _, candidate := range addresses {
+			if isConnectorMetadataIP(candidate.IP) {
+				lastErr = fmt.Errorf("remote host resolves to a blocked cloud metadata address")
+				continue
+			}
 			if !g.allowPrivate && blockedIP(candidate.IP) {
 				lastErr = fmt.Errorf("remote host resolves to a private or reserved address")
 				continue

@@ -7,7 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-30
+
 ### Added
+
+- **B7b 连接器广度（金融/企业数据源优先）**:
+  - 解耦 `internal/datasource` 连接器端口并支持零迁移扩展：新增只读连通性测试接口 `POST /api/v1/connectors/{id}/test`（审计 `test` 动作）、可选目标目录 `targetFolderId`（同步文档自动归入目标文件夹并继承 B6-c 目录 ACL）、新增凭据类型 `header`（防保留头注入 + 严格同源隔离）与 `s3_static`（沿用 B8 KMS/AES-GCM 加密，永不回显）、SSRF 拨号层恒阻断云元数据地址、支持显式 `deleted: true` 与 B32 法律保留容错 tombstone（受保留文档保持 `ACTIVE` 并记录单条失败，其余文档正常 tombstone 并将同步运行标记为 `PARTIAL`）。
+  - 新增 3 类面向金融/企业内网的连接器（严格 $O(n)$ 单遍/有界遍历，无新增重第三方 SDK）：
+    - `s3`（`S3Connector`）：兼容 MinIO / Ceph / 阿里云 OSS / 华为云 OBS，支持流式有界 `ListObjects`、`ETag` 增量跳过、`includeExtensions`/`excludePrefixes` 与 `skipUnsupportedFiles`。
+    - `enterprise_dms`（`EnterpriseDMSConnector`）：内置 `generic_rest`、泛微 Ecology OA（`weaver_oa`）、蓝凌 EKP OA（`landray_oa`）、Documentum REST（`documentum_rest`）4 套字段映射预设，支持 `cursor`/`page`/`offset` 分页、游标防环、去重、`downloadUrlTemplate` 与显式删除标志。
+    - `webdav`（`WebDAVConnector`）：纯标准库 RFC 4918 `PROPFIND Depth: 1` + `GET`，有界迭代 BFS、防符号链接循环、目录级排除剪枝与 `ETag|LastModified` 增量同步。
+  - 前端 `DataSourceSettings` 升级为完整数据源管理工作台（4 类连接器新建/编辑表单、OA/ECM 预设、只写凭据配置、`FolderTreeSelect` 目标目录选择、连接测试、启停/删除与运行明细标签）；同步 OpenAPI（215 条业务路由）、`sdk/typescript` 与 `web/src/api/generated.ts`、双语国际化与隔离实栈验收脚本 `scripts/b7b_acceptance.sh`（`make b7b-acceptance`）。
 
 - **B8 合规加固（金融最小合规集）**:
   - **静态加密与 KMS 信封封装**：新增 `internal/platform/secrets/kms.go`（支持 `local` / HashiCorp Vault Transit / 通用 HTTP KMS Proxy），在 `secrets.Cipher` 实现 `v3:` 信封加密（有界 DEK 缓存、兼容读取历史 `v1`/`v2` 密文、$O(1)$ `NeedsRotation`、探活检查）与租户 `owner` 专属批量凭据重封装接口 `POST /api/v1/compliance/kms/rotate-credentials`；`internal/platform/storage/s3.go` 与 `services/tablehouse/main.py` 接入 `S3_SSE_MODE=none|s3|kms`（`SSE-S3`/`SSE-KMS`，不破坏浏览器预签名分片直传）。
