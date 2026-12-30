@@ -52,7 +52,7 @@ func (WebDAVConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int
 	if input.WebDAV == nil {
 		return ConnectorConfig{}, apperror.Invalidf("webdav configuration is required for webdav connector")
 	}
-	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
+	common, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
@@ -79,11 +79,12 @@ func (WebDAVConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int
 		skipUnsupported = *input.WebDAV.SkipUnsupportedFiles
 	}
 	return ConnectorConfig{
-		RequestsPerSecond: rps,
-		MaxItemsPerRun:    maxItems,
-		ACLMode:           aclMode,
-		TargetFolderID:    targetFolderID,
-		TargetTagNames:    targetTagNames,
+		RequestsPerSecond: common.requestsPerSecond,
+		MaxItemsPerRun:    common.maxItemsPerRun,
+		ACLMode:           common.aclMode,
+		ACLMapping:        common.aclMapping,
+		TargetFolderID:    common.targetFolderID,
+		TargetTagNames:    common.targetTagNames,
 		WebDAV: &WebDAVConfig{
 			BaseURL:              strings.TrimRight(baseURL.String(), "/"),
 			RootPath:             rootPath,
@@ -350,5 +351,12 @@ func canonicalWebDAVPath(p string) string {
 }
 
 func init() {
-	_ = RegisterConnectorFactory(func() Connector { return WebDAVConnector{} })
+	_ = RegisterConnectorDescriptor(func() Connector { return WebDAVConnector{} }, ConnectorDescriptor{
+		Type:                     TypeWebDAV,
+		DisplayName:              "WebDAV",
+		Description:              "Sync files from RFC 4918 WebDAV drives (Nextcloud, OwnCloud, NAS) with optional path-prefix ACL mapping.",
+		Builtin:                  true,
+		SupportedCredentialTypes: []string{CredNone, CredBearer, CredBasic, CredHeader},
+		SupportsSourceACL:        true,
+	})
 }

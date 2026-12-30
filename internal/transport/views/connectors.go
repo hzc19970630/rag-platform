@@ -38,8 +38,10 @@ func ConnectorConfig(view datasource.ConnectorConfig) httpapi.ConnectorConfig {
 		RequestsPerSecond: view.RequestsPerSecond,
 		MaxItemsPerRun:    view.MaxItemsPerRun,
 		ACLMode:           view.ACLMode,
+		ACLMapping:        aclMappingView(view.ACLMapping),
 		TargetFolderID:    view.TargetFolderID,
 		TargetTagNames:    cloneStrings(view.TargetTagNames),
+		PluginConfig:      cloneAnyMap(view.PluginConfig),
 	}
 	if view.S3 != nil {
 		out.S3 = &httpapi.S3ConnectorConfig{
@@ -69,16 +71,20 @@ func ConnectorConfig(view datasource.ConnectorConfig) httpapi.ConnectorConfig {
 			OffsetParam:         view.EnterpriseDMS.OffsetParam,
 			ExtraHeaders:        cloneStringMap(view.EnterpriseDMS.ExtraHeaders),
 			FieldMap: httpapi.DMSFieldMap{
-				ItemsPath:        view.EnterpriseDMS.FieldMap.ItemsPath,
-				IDField:          view.EnterpriseDMS.FieldMap.IDField,
-				NameField:        view.EnterpriseDMS.FieldMap.NameField,
-				PathField:        view.EnterpriseDMS.FieldMap.PathField,
-				VersionField:     view.EnterpriseDMS.FieldMap.VersionField,
-				ChecksumField:    view.EnterpriseDMS.FieldMap.ChecksumField,
-				DownloadURLField: view.EnterpriseDMS.FieldMap.DownloadURLField,
-				DeletedField:     view.EnterpriseDMS.FieldMap.DeletedField,
-				NextCursorField:  view.EnterpriseDMS.FieldMap.NextCursorField,
-				HasMoreField:     view.EnterpriseDMS.FieldMap.HasMoreField,
+				ItemsPath:           view.EnterpriseDMS.FieldMap.ItemsPath,
+				IDField:             view.EnterpriseDMS.FieldMap.IDField,
+				NameField:           view.EnterpriseDMS.FieldMap.NameField,
+				PathField:           view.EnterpriseDMS.FieldMap.PathField,
+				VersionField:        view.EnterpriseDMS.FieldMap.VersionField,
+				ChecksumField:       view.EnterpriseDMS.FieldMap.ChecksumField,
+				DownloadURLField:    view.EnterpriseDMS.FieldMap.DownloadURLField,
+				DeletedField:        view.EnterpriseDMS.FieldMap.DeletedField,
+				NextCursorField:     view.EnterpriseDMS.FieldMap.NextCursorField,
+				HasMoreField:        view.EnterpriseDMS.FieldMap.HasMoreField,
+				ACLGroupsField:      view.EnterpriseDMS.FieldMap.ACLGroupsField,
+				ACLDepartmentsField: view.EnterpriseDMS.FieldMap.ACLDepartmentsField,
+				ACLUsersField:       view.EnterpriseDMS.FieldMap.ACLUsersField,
+				ACLPrincipalsField:  view.EnterpriseDMS.FieldMap.ACLPrincipalsField,
 			},
 			SkipUnsupportedFiles: view.EnterpriseDMS.SkipUnsupportedFiles,
 		}
@@ -140,20 +146,60 @@ func ConnectorRuns(rows []datasource.RunView) []httpapi.ConnectorRun {
 	return items
 }
 
+func ConnectorTypes(rows []datasource.ConnectorDescriptor) []httpapi.ConnectorTypeInfo {
+	items := make([]httpapi.ConnectorTypeInfo, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, httpapi.ConnectorTypeInfo{
+			Type:                     row.Type,
+			DisplayName:              row.DisplayName,
+			Description:              row.Description,
+			Builtin:                  row.Builtin,
+			SupportedCredentialTypes: cloneStrings(row.SupportedCredentialTypes),
+			SupportsSourceACL:        row.SupportsSourceACL,
+		})
+	}
+	return items
+}
+
 func ConnectorPermissions(view datasource.PermissionMappingView) httpapi.ConnectorPermissions {
 	members := make([]httpapi.PermissionMember, 0, len(view.Members))
 	for _, member := range view.Members {
 		members = append(members, httpapi.PermissionMember{UserID: member.UserID, Role: member.Role})
 	}
-	return httpapi.ConnectorPermissions{
+	out := httpapi.ConnectorPermissions{
 		ConnectorID:     view.ConnectorID,
 		KnowledgeBaseID: view.KnowledgeBaseID,
 		SourceACL:       view.SourceACL,
 		EffectiveACL:    view.EffectiveACL,
 		ACLMode:         view.ACLMode,
 		ACLVersion:      view.ACLVersion,
+		TargetFolderID:  view.TargetFolderID,
 		Members:         members,
+		UnmappedKeys:    cloneStrings(view.UnmappedKeys),
 	}
+	if len(view.ManagedFolderGrants) > 0 {
+		grants := make([]httpapi.ManagedFolderGrant, 0, len(view.ManagedFolderGrants))
+		for _, g := range view.ManagedFolderGrants {
+			grants = append(grants, httpapi.ManagedFolderGrant{
+				FolderID:      g.FolderID,
+				PrincipalType: g.PrincipalType,
+				PrincipalID:   g.PrincipalID,
+				PrincipalName: g.PrincipalName,
+				Role:          g.Role,
+				ExternalKey:   g.ExternalKey,
+			})
+		}
+		out.ManagedFolderGrants = grants
+	}
+	if view.ItemACLSummary != nil {
+		out.ItemACLSummary = &httpapi.ItemACLSummary{
+			EnforcedDocuments:  view.ItemACLSummary.EnforcedDocuments,
+			TotalGrants:        view.ItemACLSummary.TotalGrants,
+			UnmappedDocuments:  view.ItemACLSummary.UnmappedDocuments,
+			DistinctPrincipals: view.ItemACLSummary.DistinctPrincipals,
+		}
+	}
+	return out
 }
 
 func CreateConnectorInput(input httpapi.ConnectorCreateRequest) datasource.CreateConnectorInput {
@@ -187,8 +233,10 @@ func connectorConfig(view httpapi.ConnectorConfig) datasource.ConnectorConfig {
 		RequestsPerSecond: view.RequestsPerSecond,
 		MaxItemsPerRun:    view.MaxItemsPerRun,
 		ACLMode:           view.ACLMode,
+		ACLMapping:        aclMappingInput(view.ACLMapping),
 		TargetFolderID:    view.TargetFolderID,
 		TargetTagNames:    cloneStrings(view.TargetTagNames),
+		PluginConfig:      cloneAnyMap(view.PluginConfig),
 	}
 	if view.S3 != nil {
 		out.S3 = &datasource.S3ConnectorConfig{
@@ -218,16 +266,20 @@ func connectorConfig(view httpapi.ConnectorConfig) datasource.ConnectorConfig {
 			OffsetParam:         view.EnterpriseDMS.OffsetParam,
 			ExtraHeaders:        cloneStringMap(view.EnterpriseDMS.ExtraHeaders),
 			FieldMap: datasource.DMSFieldMap{
-				ItemsPath:        view.EnterpriseDMS.FieldMap.ItemsPath,
-				IDField:          view.EnterpriseDMS.FieldMap.IDField,
-				NameField:        view.EnterpriseDMS.FieldMap.NameField,
-				PathField:        view.EnterpriseDMS.FieldMap.PathField,
-				VersionField:     view.EnterpriseDMS.FieldMap.VersionField,
-				ChecksumField:    view.EnterpriseDMS.FieldMap.ChecksumField,
-				DownloadURLField: view.EnterpriseDMS.FieldMap.DownloadURLField,
-				DeletedField:     view.EnterpriseDMS.FieldMap.DeletedField,
-				NextCursorField:  view.EnterpriseDMS.FieldMap.NextCursorField,
-				HasMoreField:     view.EnterpriseDMS.FieldMap.HasMoreField,
+				ItemsPath:           view.EnterpriseDMS.FieldMap.ItemsPath,
+				IDField:             view.EnterpriseDMS.FieldMap.IDField,
+				NameField:           view.EnterpriseDMS.FieldMap.NameField,
+				PathField:           view.EnterpriseDMS.FieldMap.PathField,
+				VersionField:        view.EnterpriseDMS.FieldMap.VersionField,
+				ChecksumField:       view.EnterpriseDMS.FieldMap.ChecksumField,
+				DownloadURLField:    view.EnterpriseDMS.FieldMap.DownloadURLField,
+				DeletedField:        view.EnterpriseDMS.FieldMap.DeletedField,
+				NextCursorField:     view.EnterpriseDMS.FieldMap.NextCursorField,
+				HasMoreField:        view.EnterpriseDMS.FieldMap.HasMoreField,
+				ACLGroupsField:      view.EnterpriseDMS.FieldMap.ACLGroupsField,
+				ACLDepartmentsField: view.EnterpriseDMS.FieldMap.ACLDepartmentsField,
+				ACLUsersField:       view.EnterpriseDMS.FieldMap.ACLUsersField,
+				ACLPrincipalsField:  view.EnterpriseDMS.FieldMap.ACLPrincipalsField,
 			},
 			SkipUnsupportedFiles: view.EnterpriseDMS.SkipUnsupportedFiles,
 		}
@@ -268,6 +320,97 @@ func cloneStringMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+func cloneAnyMap(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func aclMappingView(in *datasource.ACLMappingConfig) *httpapi.ACLMappingConfig {
+	if in == nil {
+		return nil
+	}
+	out := &httpapi.ACLMappingConfig{
+		DefaultRole:           in.DefaultRole,
+		AutoMatchExternalKeys: in.AutoMatchExternalKeys,
+		AllowEmailAutoMatch:   in.AllowEmailAutoMatch,
+		FallbackToDefaultACL:  in.FallbackToDefaultACL,
+	}
+	if len(in.Rules) > 0 {
+		out.Rules = make([]httpapi.ExternalACLRule, 0, len(in.Rules))
+		for _, r := range in.Rules {
+			out.Rules = append(out.Rules, httpapi.ExternalACLRule{
+				ExternalKey:   r.ExternalKey,
+				PrincipalType: r.PrincipalType,
+				PrincipalID:   r.PrincipalID,
+				Role:          r.Role,
+			})
+		}
+	}
+	if len(in.PathRules) > 0 {
+		out.PathRules = make([]httpapi.PathACLRule, 0, len(in.PathRules))
+		for _, pr := range in.PathRules {
+			item := httpapi.PathACLRule{
+				PathPrefix:   pr.PathPrefix,
+				ExternalKeys: cloneStrings(pr.ExternalKeys),
+			}
+			if len(pr.Principals) > 0 {
+				item.Principals = make([]httpapi.SourceACLPrincipal, 0, len(pr.Principals))
+				for _, p := range pr.Principals {
+					item.Principals = append(item.Principals, httpapi.SourceACLPrincipal{Type: p.Type, ID: p.ID, Role: p.Role})
+				}
+			}
+			out.PathRules = append(out.PathRules, item)
+		}
+	}
+	return out
+}
+
+func aclMappingInput(in *httpapi.ACLMappingConfig) *datasource.ACLMappingConfig {
+	if in == nil {
+		return nil
+	}
+	out := &datasource.ACLMappingConfig{
+		DefaultRole:           in.DefaultRole,
+		AutoMatchExternalKeys: in.AutoMatchExternalKeys,
+		AllowEmailAutoMatch:   in.AllowEmailAutoMatch,
+		FallbackToDefaultACL:  in.FallbackToDefaultACL,
+	}
+	if len(in.Rules) > 0 {
+		out.Rules = make([]datasource.ExternalACLRule, 0, len(in.Rules))
+		for _, r := range in.Rules {
+			out.Rules = append(out.Rules, datasource.ExternalACLRule{
+				ExternalKey:   r.ExternalKey,
+				PrincipalType: r.PrincipalType,
+				PrincipalID:   r.PrincipalID,
+				Role:          r.Role,
+			})
+		}
+	}
+	if len(in.PathRules) > 0 {
+		out.PathRules = make([]datasource.PathACLRule, 0, len(in.PathRules))
+		for _, pr := range in.PathRules {
+			item := datasource.PathACLRule{
+				PathPrefix:   pr.PathPrefix,
+				ExternalKeys: cloneStrings(pr.ExternalKeys),
+			}
+			if len(pr.Principals) > 0 {
+				item.Principals = make([]datasource.SourceACLPrincipal, 0, len(pr.Principals))
+				for _, p := range pr.Principals {
+					item.Principals = append(item.Principals, datasource.SourceACLPrincipal{Type: p.Type, ID: p.ID, Role: p.Role})
+				}
+			}
+			out.PathRules = append(out.PathRules, item)
+		}
 	}
 	return out
 }

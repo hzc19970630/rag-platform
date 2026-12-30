@@ -8,7 +8,9 @@ import type {
   ChunkRevisionPage,
   ChunkView,
   Connector,
+  ConnectorPermissions,
   ConnectorRun,
+  ConnectorTypeInfo,
   Conversation,
   DeadLetter,
   DocumentPage,
@@ -79,7 +81,9 @@ export const queryKeys = {
   configuration: (id: string) => ["knowledge-bases", id, "configuration"] as const,
   projection: (id: string) => ["knowledge-bases", id, "projection"] as const,
   connectors: (id: string) => ["knowledge-bases", id, "connectors"] as const,
+  connectorTypes: ["connector-types"] as const,
   connectorRuns: (id: string) => ["connectors", id, "runs"] as const,
+  connectorPermissions: (id: string) => ["connectors", id, "permissions"] as const,
   documentStatus: (id: string) => ["documents", id, "status"] as const,
   documentVersions: (id: string) => ["documents", id, "versions"] as const,
   documentContent: (id: string) => ["documents", id, "content"] as const,
@@ -265,12 +269,30 @@ export function useConnectors(id: string, enabled = true) {
   });
 }
 
+export function useConnectorTypes(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.connectorTypes,
+    queryFn: () => api<{ types: ConnectorTypeInfo[] }>("/connector-types"),
+    select: (data) => data.types ?? [],
+    staleTime: 60_000,
+    enabled,
+  });
+}
+
 export function useConnectorRuns(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.connectorRuns(id),
     queryFn: () => api<{ runs: ConnectorRun[] }>(`/connectors/${id}/runs?limit=10`),
     select: (data) => data.runs,
     enabled,
+  });
+}
+
+export function useConnectorPermissions(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.connectorPermissions(id ?? ""),
+    queryFn: () => api<ConnectorPermissions>(`/connectors/${id}/permissions`),
+    enabled: Boolean(id) && enabled,
   });
 }
 

@@ -171,6 +171,7 @@ risk area:
 | `compliance.s3_sse` | object storage server-side encryption posture (`S3_SSE_MODE=none\|s3\|kms`) |
 | `compliance.audit_chain` | tamper-evident audit chain algorithm (`sha256` vs `hmac-sha256`) and latest verified integrity |
 | `compliance.model_egress` | outbound model egress allowlist enforcement mode (`off\|audit\|enforce`) |
+| `connectors.plugins` | loaded external `connector-plugin/v1` HTTP connector plugins (reported when configured) |
 
 Statuses are `ok`, `warning`, `error`, `unknown` and `skipped`. High-risk
 warnings (stale backup, shadow RLS, expired license, unreachable model,
@@ -204,6 +205,8 @@ dimension with `EMBEDDING_DIMENSION`.
 | `AUDIT_HMAC_KEY` / `AUDIT_HMAC_KID` | optional HMAC secret upgrading the tamper-evident audit hash chain and export signature from `sha256` to `hmac-sha256` |
 | `MODEL_EGRESS_MODE` / `MODEL_EGRESS_ALLOWLIST` | outbound model egress allowlist mode (`off`, `audit`, `enforce`) and comma-separated host/wildcard/CIDR rules |
 | `MODEL_EGRESS_DENY_PRIVATE_IPS` / `MODEL_EGRESS_REQUIRE_HTTPS` | block loopback/RFC1918/link-local IPs after DNS resolution (cloud metadata IPs are always blocked when active) and enforce HTTPS on outbound model endpoints |
+| `CONNECTOR_PLUGIN_DIR` | read-only directory containing operator-managed `connector-plugin/v1` JSON plugin manifests loaded by both `api` and `worker` at startup |
+| `CONNECTOR_PLUGINS_JSON` | inline JSON array/object of `connector-plugin/v1` external HTTP connector plugin manifests (secrets referenced only via `authSecretEnv`) |
 
 The API container must see `BACKUP_DIR` for the backup check to be meaningful.
 Mount it read-only; the check never writes.

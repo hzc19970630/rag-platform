@@ -77,6 +77,18 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 			return TenantPolicyData{}, fmt.Errorf("load tenant scim group members: %w", err)
 		}
 	}
+	var sourceACLGrants []SourceACLDiscoveryGrant
+	if len(kbIDs) > 0 && s.db.Migrator().HasTable(&models.DocumentSourceACL{}) && s.db.Migrator().HasTable(&models.Document{}) {
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return tx.Table("document_source_acls dsa").
+				Select("DISTINCT dsa.knowledge_base_id, dsa.principal_type, dsa.principal_id").
+				Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL").
+				Where("dsa.tenant_id = ? AND dsa.knowledge_base_id IN ?", tenantID, kbIDs).
+				Scan(&sourceACLGrants).Error
+		}); err != nil {
+			return TenantPolicyData{}, fmt.Errorf("load document source acl discovery grants: %w", err)
+		}
+	}
 	return TenantPolicyData{
 		Memberships:          memberships,
 		KnowledgeBases:       knowledgeBases,
@@ -86,6 +98,7 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 		Departments:          departments,
 		DepartmentMembers:    deptMembers,
 		SCIMGroupMembers:     scimGroupMembers,
+		SourceACLGrants:      sourceACLGrants,
 	}, nil
 }
 

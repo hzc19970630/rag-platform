@@ -617,6 +617,13 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	knowledgeBaseService.SetModelCatalog(infra.modelCatalog)
 	knowledgeBaseService.SetLegalHoldChecker(legalHoldKBAdapter{holds: legalHoldService})
 
+	if _, err := datasource.LoadExternalPlugins(datasource.PluginLoadOptions{
+		PluginDir:   cfg.Connector.PluginDir,
+		PluginsJSON: cfg.Connector.PluginsJSON,
+	}); err != nil {
+		return nil, fmt.Errorf("load external connector plugins: %w", err)
+	}
+
 	dataSourceService := datasource.NewService(database, infra.authorization, infra.credentialCipher, ingestionService, datasource.FetchOptions{
 		AllowPrivateNetworks:     cfg.Connector.AllowPrivateNetworks,
 		Timeout:                  time.Duration(cfg.Connector.RequestTimeoutSec) * time.Second,
@@ -739,12 +746,13 @@ func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDe
 		IndexDimension: func(ctx context.Context) (int, bool, error) {
 			return infra.indexManager.ChunksIndexDimension(ctx)
 		},
-		CryptoProfile:          string(infra.cryptoProfile),
-		LocalAdminLoginEnabled: cfg.Auth.LocalAdmin.Enabled,
-		IDPEnabled:             cfg.Auth.OIDC.Enabled || cfg.Auth.LDAP.Enabled,
-		CredentialCipher:       infra.credentialCipher.CipherAlgorithm(),
-		ObjectCipher:           infra.objects.ObjectCipher(),
-		SM2SigningEnabled:      infra.cryptoProfile.IsSM() && infra.sm2Signer != nil && infra.sm2Signer.CanSign(),
+		CryptoProfile:            string(infra.cryptoProfile),
+		LocalAdminLoginEnabled:   cfg.Auth.LocalAdmin.Enabled,
+		IDPEnabled:               cfg.Auth.OIDC.Enabled || cfg.Auth.LDAP.Enabled,
+		ExternalConnectorPlugins: datasource.ExternalPluginTypes(),
+		CredentialCipher:         infra.credentialCipher.CipherAlgorithm(),
+		ObjectCipher:             infra.objects.ObjectCipher(),
+		SM2SigningEnabled:        infra.cryptoProfile.IsSM() && infra.sm2Signer != nil && infra.sm2Signer.CanSign(),
 		SM2KeyID: func() string {
 			if infra.sm2Signer != nil {
 				return infra.sm2Signer.KeyID()

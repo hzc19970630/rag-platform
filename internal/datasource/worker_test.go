@@ -2,6 +2,7 @@ package datasource
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -13,7 +14,7 @@ import (
 func TestCursorRoundTripAndDefaults(t *testing.T) {
 	state := cursorState{ManifestHash: "abc", Position: 7, Phase: cursorPhaseTombstones}
 	decoded := decodeCursor(encodeCursor(state))
-	if decoded != state {
+	if !reflect.DeepEqual(decoded, state) {
 		t.Fatalf("cursor round trip: %+v != %+v", decoded, state)
 	}
 	if got := decodeCursor(""); got.Phase != cursorPhaseItems || got.Position != 0 {

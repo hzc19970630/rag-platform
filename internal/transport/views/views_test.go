@@ -63,6 +63,7 @@ func TestResponseViewsPreserveWireShape(t *testing.T) {
 		{"connector", datasource.ConnectorView{}, Connector(datasource.ConnectorView{})},
 		{"connector run", datasource.RunView{}, ConnectorRun(datasource.RunView{})},
 		{"connector permissions", datasource.PermissionMappingView{}, ConnectorPermissions(datasource.PermissionMappingView{})},
+		{"connector type info", datasource.ConnectorDescriptor{}, ConnectorTypes([]datasource.ConnectorDescriptor{{}})[0]},
 		{"api key", identity.APIKeyView{}, APIKey(identity.APIKeyView{})},
 		{"tenant member", authz.TenantMemberView{}, TenantMember(authz.TenantMemberView{})},
 		{"citation", conversation.CitationView{}, Citation(conversation.CitationView{})},
@@ -209,6 +210,57 @@ func TestTaskInspectionKeepsOptionalSections(t *testing.T) {
 	}
 	if view.DeadLetter == nil || view.DeadLetter.ID != 9 {
 		t.Fatalf("dead letter = %#v", view.DeadLetter)
+	}
+}
+
+func TestConnectorD4ViewsRoundTrip(t *testing.T) {
+	autoMatch := true
+	inCfg := httpapi.ConnectorConfig{
+		ACLMode:      datasource.ACLModeSourceItemACL,
+		PluginConfig: map[string]any{"space": "risk"},
+		ACLMapping: &httpapi.ACLMappingConfig{
+			DefaultRole:           "viewer",
+			AutoMatchExternalKeys: &autoMatch,
+			AllowEmailAutoMatch:   true,
+			FallbackToDefaultACL:  true,
+			Rules: []httpapi.ExternalACLRule{{
+				ExternalKey: "dept-risk", PrincipalType: "department", PrincipalID: "dept-1", Role: "viewer",
+			}},
+			PathRules: []httpapi.PathACLRule{{
+				PathPrefix: "finance/", ExternalKeys: []string{"grp-fin"},
+				Principals: []httpapi.SourceACLPrincipal{{Type: "group", ID: "scg-1"}},
+			}},
+		},
+	}
+	domainCfg := connectorConfig(inCfg)
+	wireCfg := ConnectorConfig(domainCfg)
+	if wireCfg.ACLMode != datasource.ACLModeSourceItemACL || wireCfg.ACLMapping == nil {
+		t.Fatalf("unexpected wire config: %+v", wireCfg)
+	}
+	if len(wireCfg.ACLMapping.Rules) != 1 || len(wireCfg.ACLMapping.PathRules) != 1 || wireCfg.PluginConfig["space"] != "risk" {
+		t.Fatalf("mapping fields lost: %+v", wireCfg)
+	}
+
+	types := ConnectorTypes([]datasource.ConnectorDescriptor{{
+		Type: "his_plugin", DisplayName: "HIS Plugin", Description: "EMR", Builtin: false,
+		SupportsSourceACL: true, SupportedCredentialTypes: []string{"none", "bearer"},
+	}})
+	if len(types) != 1 || types[0].Type != "his_plugin" || types[0].Builtin {
+		t.Fatalf("connector types = %+v", types)
+	}
+
+	perm := ConnectorPermissions(datasource.PermissionMappingView{
+		ConnectorID: "c1", KnowledgeBaseID: "kb1", ACLMode: datasource.ACLModeSourceItemACL,
+		ManagedFolderGrants: []datasource.ManagedFolderGrantView{{
+			FolderID: "f1", PrincipalType: "department", PrincipalID: "d1", PrincipalName: "Risk", Role: "viewer", ExternalKey: "dept-risk",
+		}},
+		ItemACLSummary: &datasource.ItemACLSummaryView{
+			EnforcedDocuments: 5, TotalGrants: 9, UnmappedDocuments: 1, DistinctPrincipals: 3,
+		},
+		UnmappedKeys: []string{"unknown-key"},
+	})
+	if perm.ItemACLSummary == nil || perm.ItemACLSummary.EnforcedDocuments != 5 || len(perm.ManagedFolderGrants) != 1 || len(perm.UnmappedKeys) != 1 {
+		t.Fatalf("connector permissions = %+v", perm)
 	}
 }
 

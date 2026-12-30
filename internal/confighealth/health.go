@@ -147,6 +147,8 @@ type Options struct {
 	// B25 break-glass local admin login visibility.
 	LocalAdminLoginEnabled bool
 	IDPEnabled             bool
+	// D4 external connector plugin types loaded at startup.
+	ExternalConnectorPlugins []string
 }
 
 func NewService(options Options) *Service {
@@ -204,6 +206,9 @@ func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 	}
 	if s.options.LocalAdminLoginEnabled {
 		checks = append(checks, s.localAdminCheck(now))
+	}
+	if len(s.options.ExternalConnectorPlugins) > 0 {
+		checks = append(checks, s.connectorPluginsCheck(now))
 	}
 	report := Report{Checks: checks, GeneratedAt: now, Status: StatusOK}
 	for _, check := range checks {
@@ -760,4 +765,10 @@ func (s *Service) localAdminCheck(now time.Time) Check {
 		return newCheck(id, StatusWarning, severity, "已启用本地应急管理员登录（未配置 IdP）", "LOCAL_ADMIN_LOGIN_ENABLED=true 且 OIDC/LDAP 未开启", "仅在无可用 IdP 场景使用；接入 OIDC/LDAP 后请关闭 LOCAL_ADMIN_LOGIN_ENABLED", now)
 	}
 	return newCheck(id, StatusWarning, SeverityWarning, "已启用本地应急管理员登录", "LOCAL_ADMIN_LOGIN_ENABLED=true（与 IdP 并存）", "完成应急操作后建议关闭 LOCAL_ADMIN_LOGIN_ENABLED=false", now)
+}
+
+func (s *Service) connectorPluginsCheck(now time.Time) Check {
+	const id = "connectors.plugins"
+	detail := fmt.Sprintf("已加载 %d 个外部连接器插件: %s", len(s.options.ExternalConnectorPlugins), strings.Join(s.options.ExternalConnectorPlugins, ", "))
+	return newCheck(id, StatusOK, SeverityInfo, "外部连接器插件已加载", detail, "", now)
 }

@@ -59,6 +59,13 @@
             "passwordMinLength": { "type": "integer", "minimum": 12, "maximum": 128 }
           }
         },
+        "connectors": {
+          "type": "object",
+          "properties": {
+            "pluginDir": { "type": "string" },
+            "pluginsJson": { "type": "string" }
+          }
+        },
         "mcp": {
           "type": "object",
           "properties": {

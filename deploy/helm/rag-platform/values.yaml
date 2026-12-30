@@ -155,6 +155,10 @@ app:
     loginRateLimitPerMinute: 5
     passwordMinLength: 12
 
+  connectors:
+    pluginDir: ""
+    pluginsJson: ""
+
   mcp:
     remoteEnabled: true
     remoteStateless: false

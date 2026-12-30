@@ -58,10 +58,14 @@ type ManifestItem struct {
 	// Deleted signals an explicit remote tombstone returned by OA/DMS feeds so
 	// the worker tombstones the item immediately without downloading it.
 	Deleted bool `json:"deleted,omitempty"`
+	// ACL carries optional per-item source permissions (groups, departments,
+	// users, or structured principals) enforced when aclMode='source_item_acl'.
+	ACL *SourceACL `json:"acl,omitempty"`
 }
 
 type Manifest struct {
-	Items []ManifestItem `json:"items"`
+	Items      []ManifestItem `json:"items"`
+	DefaultACL *SourceACL     `json:"defaultAcl,omitempty"`
 }
 
 type RemoteFile struct {
@@ -259,7 +263,9 @@ func (f *Fetcher) FetchManifest(ctx context.Context, connectorID string, manifes
 		if len(item.Path) > 1024 {
 			return Manifest{}, "", fmt.Errorf("manifest item %q path exceeds 1024 characters", item.ExternalID)
 		}
+		item.ACL = normalizeSourceACL(item.ACL)
 	}
+	manifest.DefaultACL = normalizeSourceACL(manifest.DefaultACL)
 	return manifest, manifestHash(manifest), nil
 }
 
@@ -575,7 +581,14 @@ func manifestHash(manifest Manifest) string {
 	canonical := make([]ManifestItem, len(manifest.Items))
 	copy(canonical, manifest.Items)
 	sort.Slice(canonical, func(i, j int) bool { return canonical[i].ExternalID < canonical[j].ExternalID })
-	encoded, _ := json.Marshal(canonical)
+	payload := struct {
+		Items      []ManifestItem `json:"items"`
+		DefaultACL *SourceACL     `json:"defaultAcl,omitempty"`
+	}{
+		Items:      canonical,
+		DefaultACL: normalizeSourceACL(manifest.DefaultACL),
+	}
+	encoded, _ := json.Marshal(payload)
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:])
 }

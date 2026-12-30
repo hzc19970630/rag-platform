@@ -65,3 +65,39 @@ func TestIntersectAuthorizationScopeNarrowsFolderACL(t *testing.T) {
 		t.Fatalf("fresh restriction must survive full stored scope: %+v", narrowedFromFresh.FolderScopes)
 	}
 }
+
+func TestIntersectAuthorizationScopeSourceACL(t *testing.T) {
+	fresh := authz.AuthorizationScope{
+		SubjectID:              "u1",
+		TenantID:               "t1",
+		KnowledgeBaseIDs:       []string{"kb-a"},
+		Capabilities:           []string{"read"},
+		BypassSourceACL:        true,
+		EffectiveDepartmentIDs: []string{"dept-a", "dept-b"},
+		EffectiveGroupIDs:      []string{"grp-1", "grp-2"},
+		SourceACLRestrictedKBs: map[string]bool{"kb-a": true},
+	}
+	stored := authz.AuthorizationScope{
+		SubjectID:              "u1",
+		TenantID:               "t1",
+		KnowledgeBaseIDs:       []string{"kb-a"},
+		Capabilities:           []string{"read"},
+		BypassSourceACL:        false,
+		EffectiveDepartmentIDs: []string{"dept-b"},
+		EffectiveGroupIDs:      []string{"grp-2"},
+		SourceACLOnlyKBs:       map[string]bool{"kb-a": true},
+	}
+	got := intersectAuthorizationScope(fresh, stored)
+	if got.BypassSourceACL {
+		t.Fatal("BypassSourceACL must require both scopes to allow bypass")
+	}
+	if len(got.EffectiveDepartmentIDs) != 1 || got.EffectiveDepartmentIDs[0] != "dept-b" {
+		t.Fatalf("departments = %+v, want [dept-b]", got.EffectiveDepartmentIDs)
+	}
+	if len(got.EffectiveGroupIDs) != 1 || got.EffectiveGroupIDs[0] != "grp-2" {
+		t.Fatalf("groups = %+v, want [grp-2]", got.EffectiveGroupIDs)
+	}
+	if !got.SourceACLRestrictedKBs["kb-a"] || !got.SourceACLOnlyKBs["kb-a"] {
+		t.Fatalf("source ACL KB maps must be preserved: restricted=%+v only=%+v", got.SourceACLRestrictedKBs, got.SourceACLOnlyKBs)
+	}
+}

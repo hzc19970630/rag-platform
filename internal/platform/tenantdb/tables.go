@@ -25,6 +25,7 @@ var tenantTables = []string{
 	"department_members",
 	"departments",
 	"dlp_policies",
+	"document_source_acls",
 	"document_tags",
 	"document_versions",
 	"documents",

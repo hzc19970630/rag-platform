@@ -273,17 +273,23 @@ func (s *Service) ListDocuments(ctx context.Context, principal authz.Principal, 
 		if err != nil {
 			return DocumentPage{}, err
 		}
-		if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, folder.ID, "read"); err != nil {
-			return DocumentPage{}, err
+		if !scope.SourceACLOnlyKBs[knowledgeBaseID] {
+			if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, folder.ID, "read"); err != nil {
+				return DocumentPage{}, err
+			}
 		}
 		query = query.Where("folder_id IN (SELECT id FROM folders WHERE tenant_id = ? AND knowledge_base_id = ? AND path LIKE ?)",
 			principal.TenantID, knowledgeBaseID, folder.Path+"%")
+		if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
+			return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
+		} else if accessSQL != "" {
+			query = query.Where(accessSQL, accessArgs...)
+		}
 	default:
-		if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
-			if len(access.FolderIDs) == 0 {
-				return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
-			}
-			query = query.Where("folder_id IN ?", access.FolderIDs)
+		if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
+			return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
+		} else if accessSQL != "" {
+			query = query.Where(accessSQL, accessArgs...)
 		}
 	}
 	for _, tagID := range filter.TagIDs {
@@ -503,7 +509,7 @@ func (s *Service) authorizedCurrentVersion(ctx context.Context, principal authz.
 		}
 		return models.Document{}, models.DocumentVersion{}, fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "read"); err != nil {
+	if _, err := s.authorizedDocument(ctx, principal, document, "read"); err != nil {
 		return models.Document{}, models.DocumentVersion{}, err
 	}
 	if document.LatestVersionID == "" {

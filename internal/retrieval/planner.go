@@ -57,9 +57,10 @@ func (p AdaptivePlanner) Plan(ctx context.Context, input PlanInput) (QueryPlan, 
 		return plan, nil
 	}
 	// Derived wiki and relation projections are KB-scoped and do not carry
-	// document-tag filters; stay on evidence-only channels whenever tagIds
-	// narrows the query so untagged documents cannot bypass tag scope.
-	if len(input.Query.TagIDs) > 0 {
+	// document-tag or D4 per-document source-ACL filters; stay on evidence-only
+	// channels whenever tagIds or source ACLs narrow the query so restricted
+	// documents cannot bypass access boundaries.
+	if len(input.Query.TagIDs) > 0 || input.Scope.HasSourceACLRestriction(input.TargetKnowledgeBaseIDs) {
 		return plan, nil
 	}
 	intent := classifyQueryIntent(input.Query.Query)

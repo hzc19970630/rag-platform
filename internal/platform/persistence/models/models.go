@@ -201,24 +201,25 @@ type AuditLog struct {
 func (AuditLog) TableName() string { return "audit_logs" }
 
 type Document struct {
-	ID              string     `gorm:"primaryKey;size:64" json:"id"`
-	TenantID        string     `gorm:"size:64;not null;index" json:"tenantId"`
-	KnowledgeBaseID string     `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
-	OwnerID         string     `gorm:"size:64;not null" json:"ownerId"`
-	Filename        string     `gorm:"size:512;not null" json:"filename"`
-	MimeType        string     `gorm:"size:128;not null" json:"mimeType"`
-	Status          string     `gorm:"size:32;not null" json:"status"`
-	LatestVersionID string     `gorm:"size:64" json:"latestVersionId"`
-	IndexMode       string     `gorm:"size:16;not null;default:''" json:"indexMode"`
-	FolderID        string     `gorm:"size:64;default:null" json:"folderId"`
-	DeletedAt       *time.Time `json:"deletedAt,omitempty"`
-	DeletedBy       string     `gorm:"size:64;not null;default:''" json:"deletedBy,omitempty"`
-	PurgeAfter      *time.Time `json:"purgeAfter,omitempty"`
-	RestoredAt      *time.Time `json:"restoredAt,omitempty"`
-	MetadataOnly    bool       `gorm:"column:metadata_only;not null" json:"metadataOnly"`
-	PurgedContentAt *time.Time `gorm:"column:purged_content_at" json:"purgedContentAt,omitempty"`
-	CreatedAt       time.Time  `gorm:"not null" json:"createdAt"`
-	UpdatedAt       time.Time  `gorm:"not null" json:"updatedAt"`
+	ID                string     `gorm:"primaryKey;size:64" json:"id"`
+	TenantID          string     `gorm:"size:64;not null;index" json:"tenantId"`
+	KnowledgeBaseID   string     `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
+	OwnerID           string     `gorm:"size:64;not null" json:"ownerId"`
+	Filename          string     `gorm:"size:512;not null" json:"filename"`
+	MimeType          string     `gorm:"size:128;not null" json:"mimeType"`
+	Status            string     `gorm:"size:32;not null" json:"status"`
+	LatestVersionID   string     `gorm:"size:64" json:"latestVersionId"`
+	IndexMode         string     `gorm:"size:16;not null;default:''" json:"indexMode"`
+	FolderID          string     `gorm:"size:64;default:null" json:"folderId"`
+	DeletedAt         *time.Time `json:"deletedAt,omitempty"`
+	DeletedBy         string     `gorm:"size:64;not null;default:''" json:"deletedBy,omitempty"`
+	PurgeAfter        *time.Time `json:"purgeAfter,omitempty"`
+	RestoredAt        *time.Time `json:"restoredAt,omitempty"`
+	MetadataOnly      bool       `gorm:"column:metadata_only;not null" json:"metadataOnly"`
+	PurgedContentAt   *time.Time `gorm:"column:purged_content_at" json:"purgedContentAt,omitempty"`
+	SourceACLEnforced bool       `gorm:"column:source_acl_enforced;not null;default:false" json:"sourceAclEnforced,omitempty"`
+	CreatedAt         time.Time  `gorm:"not null" json:"createdAt"`
+	UpdatedAt         time.Time  `gorm:"not null" json:"updatedAt"`
 }
 
 func (Document) TableName() string { return "documents" }
@@ -245,15 +246,17 @@ func (Folder) TableName() string { return "folders" }
 // PrincipalType is "user" (default, B6-c compatible), "department" (subtree
 // inheritance along departments.path), or "group" (SCIM group).
 type FolderACLEntry struct {
-	TenantID        string    `gorm:"size:64;not null;index" json:"tenantId"`
-	KnowledgeBaseID string    `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
-	FolderID        string    `gorm:"primaryKey;size:64" json:"folderId"`
-	PrincipalType   string    `gorm:"primaryKey;size:32;not null;default:'user'" json:"principalType"`
-	PrincipalID     string    `gorm:"primaryKey;size:64;not null;default:''" json:"principalId"`
-	UserID          string    `gorm:"size:64;index" json:"userId,omitempty"`
-	Role            string    `gorm:"size:32;not null" json:"role"`
-	CreatedAt       time.Time `gorm:"not null" json:"createdAt"`
-	UpdatedAt       time.Time `gorm:"not null" json:"updatedAt"`
+	TenantID          string    `gorm:"size:64;not null;index" json:"tenantId"`
+	KnowledgeBaseID   string    `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
+	FolderID          string    `gorm:"primaryKey;size:64" json:"folderId"`
+	PrincipalType     string    `gorm:"primaryKey;size:32;not null;default:'user'" json:"principalType"`
+	PrincipalID       string    `gorm:"primaryKey;size:64;not null;default:''" json:"principalId"`
+	UserID            string    `gorm:"size:64;index" json:"userId,omitempty"`
+	Role              string    `gorm:"size:32;not null" json:"role"`
+	SourceConnectorID string    `gorm:"column:source_connector_id;size:64;not null;default:''" json:"sourceConnectorId,omitempty"`
+	ExternalKey       string    `gorm:"column:external_key;size:255;not null;default:''" json:"externalKey,omitempty"`
+	CreatedAt         time.Time `gorm:"not null" json:"createdAt"`
+	UpdatedAt         time.Time `gorm:"not null" json:"updatedAt"`
 }
 
 func (FolderACLEntry) TableName() string { return "folder_acl_entries" }
@@ -617,6 +620,7 @@ type ConnectorItem struct {
 	RemotePath        string     `gorm:"size:1024;not null;default:''" json:"remotePath"`
 	RemoteVersion     string     `gorm:"size:255;not null;default:''" json:"remoteVersion"`
 	ContentHash       string     `gorm:"size:64;not null;default:''" json:"contentHash"`
+	ACLHash           string     `gorm:"column:acl_hash;size:64;not null;default:''" json:"aclHash,omitempty"`
 	DocumentID        *string    `gorm:"size:64" json:"documentId,omitempty"`
 	DocumentVersionID *string    `gorm:"size:64" json:"documentVersionId,omitempty"`
 	Status            string     `gorm:"size:32;not null;default:'ACTIVE'" json:"status"`
@@ -627,6 +631,23 @@ type ConnectorItem struct {
 }
 
 func (ConnectorItem) TableName() string { return "connector_items" }
+
+// DocumentSourceACL stores one connector-managed principal grant on a
+// source-ACL-enforced document (D4). It is enforced fail-closed across
+// retrieval, conversation, ingestion, and projections without exposing a
+// manual per-document ACL editor.
+type DocumentSourceACL struct {
+	TenantID        string    `gorm:"size:64;not null;index" json:"tenantId"`
+	KnowledgeBaseID string    `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
+	DocumentID      string    `gorm:"primaryKey;size:64" json:"documentId"`
+	ConnectorID     string    `gorm:"size:64;not null;default:''" json:"connectorId,omitempty"`
+	PrincipalType   string    `gorm:"primaryKey;size:32;not null" json:"principalType"`
+	PrincipalID     string    `gorm:"primaryKey;size:64;not null" json:"principalId"`
+	ExternalKey     string    `gorm:"size:255;not null;default:''" json:"externalKey,omitempty"`
+	CreatedAt       time.Time `gorm:"not null" json:"createdAt"`
+}
+
+func (DocumentSourceACL) TableName() string { return "document_source_acls" }
 
 type SyncRun struct {
 	ID              string     `gorm:"primaryKey;size:64" json:"id"`

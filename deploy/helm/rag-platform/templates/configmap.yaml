@@ -99,6 +99,10 @@ data:
   LOCAL_ADMIN_LOGIN_ENABLED: {{ .Values.app.localAdmin.enabled | quote }}
   LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE: {{ .Values.app.localAdmin.loginRateLimitPerMinute | quote }}
   LOCAL_ADMIN_PASSWORD_MIN_LENGTH: {{ .Values.app.localAdmin.passwordMinLength | quote }}
+  {{- if .Values.app.connectors }}
+  CONNECTOR_PLUGIN_DIR: {{ .Values.app.connectors.pluginDir | default "" | quote }}
+  CONNECTOR_PLUGINS_JSON: {{ .Values.app.connectors.pluginsJson | default "" | quote }}
+  {{- end }}
   MCP_REMOTE_ENABLED: {{ .Values.app.mcp.remoteEnabled | quote }}
   MCP_REMOTE_STATELESS: {{ .Values.app.mcp.remoteStateless | quote }}
   MCP_REMOTE_SESSION_TIMEOUT_SECONDS: {{ .Values.app.mcp.remoteSessionTimeoutSeconds | quote }}

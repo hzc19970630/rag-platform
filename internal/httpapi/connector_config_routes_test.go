@@ -32,6 +32,7 @@ func TestConnectorRoutes(t *testing.T) {
 		body   string
 		want   int
 	}{
+		{http.MethodGet, "/api/v1/connector-types", "", http.StatusOK},
 		{http.MethodGet, "/api/v1/knowledge-bases/kb-a/connectors", "", http.StatusOK},
 		{http.MethodGet, "/api/v1/connectors/" + connector.ID, "", http.StatusOK},
 		{http.MethodPatch, "/api/v1/connectors/" + connector.ID, `{"name":"renamed"}`, http.StatusOK},
@@ -40,6 +41,7 @@ func TestConnectorRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/connectors/missing", "", http.StatusNotFound},
 		{http.MethodPost, "/api/v1/knowledge-bases/kb-a/connectors", "{bad", http.StatusBadRequest},
 		{http.MethodPost, "/api/v1/knowledge-bases/kb-a/connectors", `{"name":"bad","type":"ftp","config":{"manifestUrl":"https://example.com/m.json"}}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/v1/knowledge-bases/kb-a/connectors", `{"name":"bad-acl","type":"http_manifest","config":{"manifestUrl":"https://example.com/m.json","aclMode":"external_group_mapping"}}`, http.StatusBadRequest},
 		{http.MethodPatch, "/api/v1/connectors/" + connector.ID, "{bad", http.StatusBadRequest},
 	}
 	for _, testCase := range cases {

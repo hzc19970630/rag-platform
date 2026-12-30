@@ -18,6 +18,7 @@ import {
   API_KEY_STATUS_VALUES,
   AUDIT_ACTION_VALUES,
   AUDIT_RESOURCE_VALUES,
+  ACL_MODE_VALUES,
   CONNECTOR_TYPE_VALUES,
   EMBEDDING_MIGRATION_STATUS_VALUES,
   MCP_OUTCOME_VALUES,
@@ -58,6 +59,9 @@ describe("enum registry", () => {
       }
       for (const connectorType of CONNECTOR_TYPE_VALUES) {
         expect(i18n.exists(enumLabelKey("connector_type", connectorType), { lng: language }), `${language} connector_type.${connectorType}`).toBe(true);
+      }
+      for (const aclMode of ACL_MODE_VALUES) {
+        expect(i18n.exists(enumLabelKey("acl_mode", aclMode), { lng: language }), `${language} acl_mode.${aclMode}`).toBe(true);
       }
       for (const kind of PROVIDER_KIND_VALUES) {
         expect(i18n.exists(enumLabelKey("provider_kind", kind), { lng: language }), `${language} provider_kind.${kind}`).toBe(true);
@@ -139,7 +143,7 @@ describe("enum registry", () => {
       "access_review_exception", "access_review_completed", "access_review_cancelled", "access_review_exported",
       "legal_hold_created", "legal_hold_release_requested", "legal_hold_released",
       "retention_policy_updated", "ediscovery_export_requested", "ediscovery_export_completed",
-      "ediscovery_export_link_issued", "ediscovery_export_downloaded", "delete_object",
+      "ediscovery_export_link_issued", "ediscovery_export_downloaded", "delete_object", "connector_acl_synced",
     ]) {
       expect(AUDIT_ACTION_VALUES).toContain(action);
     }

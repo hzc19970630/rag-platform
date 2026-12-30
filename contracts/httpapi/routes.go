@@ -344,6 +344,8 @@ var Routes = []Route{
 		Success: eventStream((*StreamEvent)(nil)), Errors: commonErrors},
 
 	// connectors
+	{Method: http.MethodGet, Path: "/api/v1/connector-types", OperationID: "get_connector_types", Tag: "connectors",
+		Success: ok((*ConnectorTypeList)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/knowledge-bases/{id}/connectors", OperationID: "get_knowledge_bases_id_connectors", Tag: "connectors",
 		Success: ok((*ConnectorList)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/knowledge-bases/{id}/connectors", OperationID: "post_knowledge_bases_id_connectors", Tag: "connectors",

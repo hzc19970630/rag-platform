@@ -328,6 +328,40 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 			return nil, nil, fmt.Errorf("add folder acl subtree policy: %w", err)
 		}
 	}
+	// D4 per-document source ACLs grant read-only KB discovery so subjects
+	// without KB membership or folder grants can list and search their granted
+	// source-ACL documents; actual document visibility is enforced fail-closed
+	// via FilterReadable and DocumentAccessSQL.
+	sourceRoleAdded := make(map[string]struct{})
+	for _, grant := range data.SourceACLGrants {
+		if grant.KnowledgeBaseID == "" || grant.PrincipalID == "" {
+			continue
+		}
+		var subject string
+		switch grant.PrincipalType {
+		case "department":
+			if _, exists := deptByID[grant.PrincipalID]; !exists {
+				continue
+			}
+			subject = departmentPrincipal(grant.PrincipalID)
+		case "group":
+			subject = groupPrincipal(grant.PrincipalID)
+		case "user":
+			subject = grant.PrincipalID
+		default:
+			continue
+		}
+		role := "source_acl_reader:" + grant.KnowledgeBaseID
+		if _, err := next.AddGroupingPolicy(subject, role, tenantID); err != nil {
+			return nil, nil, fmt.Errorf("add source acl discovery grouping: %w", err)
+		}
+		if _, ok := sourceRoleAdded[role]; !ok {
+			sourceRoleAdded[role] = struct{}{}
+			if _, err := next.AddPolicy(role, tenantID, resourcePath(grant.KnowledgeBaseID), "read", "allow"); err != nil {
+				return nil, nil, fmt.Errorf("add source acl kb discovery policy: %w", err)
+			}
+		}
+	}
 	return next, folderPaths, nil
 }
 

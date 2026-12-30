@@ -11,8 +11,8 @@ import (
 )
 
 func TestTenantTableCatalog(t *testing.T) {
-	if len(TenantTables) != 71 {
-		t.Fatalf("expected 71 tenant tables, got %d; update the RLS migration and this test together", len(TenantTables))
+	if len(TenantTables) != 72 {
+		t.Fatalf("expected 72 tenant tables, got %d; update the RLS migration and this test together", len(TenantTables))
 	}
 	if len(tenantChildTables) != 4 {
 		t.Fatalf("expected 4 child tables, got %d", len(tenantChildTables))

@@ -3,6 +3,7 @@ package datasource
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -36,10 +37,25 @@ type Connector interface {
 
 type ConnectorFactory func() Connector
 
+// ConnectorDescriptor exposes non-secret metadata for a registered connector
+// type (built-in or independently loaded external plugin) via GET /connectors/types.
+type ConnectorDescriptor struct {
+	Type                     string   `json:"type"`
+	DisplayName              string   `json:"displayName"`
+	Description              string   `json:"description,omitempty"`
+	Builtin                  bool     `json:"builtin"`
+	SupportedCredentialTypes []string `json:"supportedCredentialTypes"`
+	SupportsSourceACL        bool     `json:"supportsSourceAcl"`
+}
+
 var connectorRegistry = struct {
 	sync.RWMutex
-	factories map[string]ConnectorFactory
-}{factories: map[string]ConnectorFactory{}}
+	factories   map[string]ConnectorFactory
+	descriptors map[string]ConnectorDescriptor
+}{
+	factories:   map[string]ConnectorFactory{},
+	descriptors: map[string]ConnectorDescriptor{},
+}
 
 // RegisterConnectorFactory adds a connector type. Registration is idempotent
 // for the same type so both init wiring and tests can call it safely.
@@ -55,10 +71,53 @@ func RegisterConnectorFactory(factory ConnectorFactory) error {
 	if connectorType == "" {
 		return fmt.Errorf("connector type is required")
 	}
+	_, isBuiltin := builtinConnectorTypeSet[connectorType]
+	return RegisterConnectorDescriptor(factory, ConnectorDescriptor{
+		Type:                     connectorType,
+		DisplayName:              connectorType,
+		Builtin:                  isBuiltin,
+		SupportedCredentialTypes: []string{CredNone, CredBearer, CredBasic, CredHeader},
+		SupportsSourceACL:        true,
+	})
+}
+
+// RegisterConnectorDescriptor registers a connector factory together with its
+// discovery metadata so UIs and operators can inspect built-in and external
+// plugin capabilities uniformly.
+func RegisterConnectorDescriptor(factory ConnectorFactory, desc ConnectorDescriptor) error {
+	if factory == nil {
+		return fmt.Errorf("connector factory is required")
+	}
+	connector := factory()
+	if connector == nil {
+		return fmt.Errorf("connector factory returned nil")
+	}
+	connectorType := strings.ToLower(strings.TrimSpace(connector.Type()))
+	if connectorType == "" {
+		return fmt.Errorf("connector type is required")
+	}
+	desc.Type = connectorType
+	if strings.TrimSpace(desc.DisplayName) == "" {
+		desc.DisplayName = connectorType
+	}
+	if len(desc.SupportedCredentialTypes) == 0 {
+		desc.SupportedCredentialTypes = []string{CredNone}
+	}
 	connectorRegistry.Lock()
 	defer connectorRegistry.Unlock()
 	connectorRegistry.factories[connectorType] = factory
+	connectorRegistry.descriptors[connectorType] = desc
 	return nil
+}
+
+// UnregisterConnectorType removes a dynamically loaded connector type. Used by
+// tests to keep registry state isolated.
+func UnregisterConnectorType(connectorType string) {
+	key := strings.ToLower(strings.TrimSpace(connectorType))
+	connectorRegistry.Lock()
+	defer connectorRegistry.Unlock()
+	delete(connectorRegistry.factories, key)
+	delete(connectorRegistry.descriptors, key)
 }
 
 // ConnectorFor resolves a registered connector type. The lookup is
@@ -84,7 +143,43 @@ func ConnectorTypes() []string {
 	for connectorType := range connectorRegistry.factories {
 		types = append(types, connectorType)
 	}
+	sort.Strings(types)
 	return types
+}
+
+// ConnectorDescriptors returns metadata for every registered built-in and
+// external connector plugin, ordered with built-ins first.
+func ConnectorDescriptors() []ConnectorDescriptor {
+	connectorRegistry.RLock()
+	defer connectorRegistry.RUnlock()
+	out := make([]ConnectorDescriptor, 0, len(connectorRegistry.descriptors))
+	for _, desc := range connectorRegistry.descriptors {
+		copied := desc
+		copied.SupportedCredentialTypes = append([]string(nil), desc.SupportedCredentialTypes...)
+		out = append(out, copied)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Builtin != out[j].Builtin {
+			return out[i].Builtin
+		}
+		return out[i].Type < out[j].Type
+	})
+	return out
+}
+
+// ExternalPluginTypes returns the sorted type names of independently loaded
+// non-builtin connector plugins.
+func ExternalPluginTypes() []string {
+	connectorRegistry.RLock()
+	defer connectorRegistry.RUnlock()
+	var out []string
+	for _, desc := range connectorRegistry.descriptors {
+		if !desc.Builtin {
+			out = append(out, desc.Type)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 const (
@@ -124,35 +219,52 @@ func normalizeTargetTagNames(values []string) ([]string, error) {
 	return out, nil
 }
 
+type commonConnectorConfig struct {
+	requestsPerSecond float64
+	maxItemsPerRun    int
+	aclMode           string
+	aclMapping        *ACLMappingConfig
+	targetFolderID    string
+	targetTagNames    []string
+}
+
 // normalizeCommonConfig validates the source-agnostic fields shared across all
-// connector types in O(1) + O(T).
-func normalizeCommonConfig(input ConnectorConfig, maxItemsPerRun int) (float64, int, string, string, []string, error) {
+// connector types (built-in and external plugins) in O(1) + O(T + R + P).
+func normalizeCommonConfig(input ConnectorConfig, maxItemsPerRun int) (commonConnectorConfig, error) {
 	if input.RequestsPerSecond < 0 || input.RequestsPerSecond > 50 {
-		return 0, 0, "", "", nil, apperror.Invalidf("requests per second must be between 0 and 50")
+		return commonConnectorConfig{}, apperror.Invalidf("requests per second must be between 0 and 50")
 	}
 	maxItems := input.MaxItemsPerRun
 	if maxItems == 0 {
 		maxItems = min(maxItemsPerRun, defaultMaxItemsPerRun)
 	}
 	if maxItems < 1 || maxItems > maxItemsPerRun {
-		return 0, 0, "", "", nil, apperror.Invalidf("max items per run must be between 1 and %d", maxItemsPerRun)
+		return commonConnectorConfig{}, apperror.Invalidf("max items per run must be between 1 and %d", maxItemsPerRun)
 	}
-	aclMode := strings.TrimSpace(input.ACLMode)
-	if aclMode == "" {
-		aclMode = ACLModeKnowledgeBase
-	}
-	if aclMode != ACLModeKnowledgeBase {
-		return 0, 0, "", "", nil, apperror.Invalidf("unsupported ACL mode")
+	aclMode, err := normalizeACLMode(input.ACLMode)
+	if err != nil {
+		return commonConnectorConfig{}, err
 	}
 	targetFolderID := strings.TrimSpace(input.TargetFolderID)
 	if len(targetFolderID) > 64 {
-		return 0, 0, "", "", nil, apperror.Invalidf("targetFolderId must be at most 64 characters")
+		return commonConnectorConfig{}, apperror.Invalidf("targetFolderId must be at most 64 characters")
+	}
+	aclMapping, err := normalizeACLMapping(aclMode, targetFolderID, input.ACLMapping)
+	if err != nil {
+		return commonConnectorConfig{}, err
 	}
 	targetTagNames, err := normalizeTargetTagNames(input.TargetTagNames)
 	if err != nil {
-		return 0, 0, "", "", nil, err
+		return commonConnectorConfig{}, err
 	}
-	return input.RequestsPerSecond, maxItems, aclMode, targetFolderID, targetTagNames, nil
+	return commonConnectorConfig{
+		requestsPerSecond: input.RequestsPerSecond,
+		maxItemsPerRun:    maxItems,
+		aclMode:           aclMode,
+		aclMapping:        aclMapping,
+		targetFolderID:    targetFolderID,
+		targetTagNames:    targetTagNames,
+	}, nil
 }
 
 // HTTPManifestConnector fetches an allow-listed HTTP JSON manifest and its
@@ -165,17 +277,18 @@ func (HTTPManifestConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerR
 	if _, err := ParseManifestURL(input.ManifestURL); err != nil {
 		return ConnectorConfig{}, err
 	}
-	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
+	common, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
 	return ConnectorConfig{
 		ManifestURL:       strings.TrimSpace(input.ManifestURL),
-		RequestsPerSecond: rps,
-		MaxItemsPerRun:    maxItems,
-		ACLMode:           aclMode,
-		TargetFolderID:    targetFolderID,
-		TargetTagNames:    targetTagNames,
+		RequestsPerSecond: common.requestsPerSecond,
+		MaxItemsPerRun:    common.maxItemsPerRun,
+		ACLMode:           common.aclMode,
+		ACLMapping:        common.aclMapping,
+		TargetFolderID:    common.targetFolderID,
+		TargetTagNames:    common.targetTagNames,
 	}, nil
 }
 
@@ -230,5 +343,12 @@ func (c HTTPManifestConnector) TestConnection(ctx context.Context, fetcher *Fetc
 }
 
 func init() {
-	_ = RegisterConnectorFactory(func() Connector { return HTTPManifestConnector{} })
+	_ = RegisterConnectorDescriptor(func() Connector { return HTTPManifestConnector{} }, ConnectorDescriptor{
+		Type:                     TypeHTTPManifest,
+		DisplayName:              "HTTP Manifest",
+		Description:              "Sync documents and optional per-item ACLs from an HTTP JSON manifest.",
+		Builtin:                  true,
+		SupportedCredentialTypes: []string{CredNone, CredBearer, CredBasic, CredHeader},
+		SupportsSourceACL:        true,
+	})
 }

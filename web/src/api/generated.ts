@@ -570,6 +570,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/connector-types": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/connector-types */
+        get: operations["get_connector_types"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/connectors/{id}": {
         parameters: {
             query?: never;
@@ -3036,6 +3053,14 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ACLMappingConfig: {
+            allowEmailAutoMatch?: boolean;
+            autoMatchExternalKeys?: boolean;
+            defaultRole?: string;
+            fallbackToDefaultAcl?: boolean;
+            pathRules?: components["schemas"]["PathACLRule"][];
+            rules?: components["schemas"]["ExternalACLRule"][];
+        };
         APIKey: {
             allowedMcpTools?: string[];
             capabilities?: string[];
@@ -3541,10 +3566,14 @@ export interface components {
             updatedAt?: string;
         };
         ConnectorConfig: {
+            aclMapping?: components["schemas"]["ACLMappingConfig"];
             aclMode?: string;
             enterpriseDms?: components["schemas"]["EnterpriseDMSConfig"];
             manifestUrl?: string;
             maxItemsPerRun?: number;
+            pluginConfig?: {
+                [key: string]: unknown;
+            };
             requestsPerSecond?: number;
             s3?: components["schemas"]["S3ConnectorConfig"];
             targetFolderId?: string;
@@ -3568,9 +3597,13 @@ export interface components {
             aclVersion?: number;
             connectorId?: string;
             effectiveAcl?: string;
+            itemAclSummary?: components["schemas"]["ItemACLSummary"];
             knowledgeBaseId?: string;
+            managedFolderGrants?: components["schemas"]["ManagedFolderGrant"][];
             members?: components["schemas"]["PermissionMember"][];
             sourceAcl?: string;
+            targetFolderId?: string;
+            unmappedKeys?: string[];
         };
         ConnectorRun: {
             attempts?: number;
@@ -3609,6 +3642,17 @@ export interface components {
             message?: string;
             ok?: boolean;
             sampleCount?: number;
+        };
+        ConnectorTypeInfo: {
+            builtin?: boolean;
+            description?: string;
+            displayName?: string;
+            supportedCredentialTypes?: string[];
+            supportsSourceAcl?: boolean;
+            type?: string;
+        };
+        ConnectorTypeList: {
+            types: components["schemas"]["ConnectorTypeInfo"][];
         };
         ConnectorUpdateRequest: {
             config?: components["schemas"]["ConnectorConfig"];
@@ -3705,6 +3749,10 @@ export interface components {
             total: number;
         };
         DMSFieldMap: {
+            aclDepartmentsField?: string;
+            aclGroupsField?: string;
+            aclPrincipalsField?: string;
+            aclUsersField?: string;
             checksumField?: string;
             deletedField?: string;
             downloadUrlField?: string;
@@ -4178,6 +4226,12 @@ export interface components {
             schemaVersion?: string;
             tokenEstimate?: number;
         };
+        ExternalACLRule: {
+            externalKey?: string;
+            principalId?: string;
+            principalType?: string;
+            role?: string;
+        };
         Folder: {
             /** Format: date-time */
             createdAt?: string;
@@ -4388,6 +4442,16 @@ export interface components {
             sourceFolderName?: string;
             sourceFolderPath?: string;
             userId?: string;
+        };
+        ItemACLSummary: {
+            /** Format: int64 */
+            distinctPrincipals?: number;
+            /** Format: int64 */
+            enforcedDocuments?: number;
+            /** Format: int64 */
+            totalGrants?: number;
+            /** Format: int64 */
+            unmappedDocuments?: number;
         };
         KMSRotationReport: {
             /** Format: date-time */
@@ -4685,6 +4749,14 @@ export interface components {
             /** Format: int64 */
             totalCalls?: number;
         };
+        ManagedFolderGrant: {
+            externalKey?: string;
+            folderId?: string;
+            principalId?: string;
+            principalName?: string;
+            principalType?: string;
+            role?: string;
+        };
         MeResponse: {
             developmentIdentity?: boolean;
             mcp?: components["schemas"]["MCPFeatures"];
@@ -4972,6 +5044,11 @@ export interface components {
             page?: number;
             reason?: string;
             source?: string;
+        };
+        PathACLRule: {
+            externalKeys?: string[];
+            pathPrefix?: string;
+            principals?: components["schemas"]["SourceACLPrincipal"][];
         };
         PermissionMember: {
             role?: string;
@@ -5832,6 +5909,11 @@ export interface components {
             /** Format: int64 */
             totalRows?: number;
             truncated?: boolean;
+        };
+        SourceACLPrincipal: {
+            id?: string;
+            role?: string;
+            type?: string;
         };
         StageRun: {
             attempts?: number;
@@ -7327,6 +7409,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConfigChangePreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_connector_types: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorTypeList"];
                 };
             };
             400: components["responses"]["BadRequest"];

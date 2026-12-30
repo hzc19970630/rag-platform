@@ -48,7 +48,7 @@ func (S3Connector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int) (C
 	if input.S3 == nil {
 		return ConnectorConfig{}, apperror.Invalidf("s3 configuration is required for s3 connector")
 	}
-	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
+	common, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
@@ -99,11 +99,12 @@ func (S3Connector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int) (C
 		skipUnsupported = *input.S3.SkipUnsupportedFiles
 	}
 	return ConnectorConfig{
-		RequestsPerSecond: rps,
-		MaxItemsPerRun:    maxItems,
-		ACLMode:           aclMode,
-		TargetFolderID:    targetFolderID,
-		TargetTagNames:    targetTagNames,
+		RequestsPerSecond: common.requestsPerSecond,
+		MaxItemsPerRun:    common.maxItemsPerRun,
+		ACLMode:           common.aclMode,
+		ACLMapping:        common.aclMapping,
+		TargetFolderID:    common.targetFolderID,
+		TargetTagNames:    common.targetTagNames,
 		S3: &S3ConnectorConfig{
 			Endpoint:             endpoint,
 			Bucket:               bucket,
@@ -393,5 +394,12 @@ func matchesAnyPrefix(key string, prefixes []string) bool {
 }
 
 func init() {
-	_ = RegisterConnectorFactory(func() Connector { return S3Connector{} })
+	_ = RegisterConnectorDescriptor(func() Connector { return S3Connector{} }, ConnectorDescriptor{
+		Type:                     TypeS3,
+		DisplayName:              "S3 / Object Storage",
+		Description:              "Sync objects from S3-compatible buckets (MinIO, Ceph, OSS, OBS, AWS S3) with optional path-prefix ACL mapping.",
+		Builtin:                  true,
+		SupportedCredentialTypes: []string{CredNone, CredS3Static},
+		SupportsSourceACL:        true,
+	})
 }

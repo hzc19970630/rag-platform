@@ -763,3 +763,19 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
   ```
 - **首登强制改密、限流与审计**：开启 `LOCAL_ADMIN_LOGIN_ENABLED=true` 后，仅 `auth_source=local` 账号允许经 `/api/v1/auth/local/login` 登录（Argon2id `64 MiB / t=3 / p=4` 恒定时间校验，双维度 IP+邮箱按 `LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE` 默认 `5/min` 限流并返回 `429` + `Retry-After`）。`must_change_password=true` 期间服务端中间件仅放行 `/api/v1/me`、`/api/v1/auth/local/change-password` 与 `/api/v1/auth/logout`，其余业务接口一律返回 `403 password_change_required`；改密后吊销全部旧会话并签发新 Cookie。登录、初始化、改密与重置均写入防篡改 `audit_logs`（`local_admin_login` / `local_admin_bootstrapped` / `local_admin_password_changed` / `local_admin_password_reset`）。
 - **实栈验收命令**：`make b25-acceptance`（`scripts/b25_acceptance.sh`，隔离 PostgreSQL + `TENANT_RLS_MODE=enforce`）。
+
+## 27. 连接器插件化与源权限 ACL 映射（D4）
+
+- **进程外 HTTP 插件协议（`connector-plugin/v1`）**：为保持主镜像 `CGO_ENABLED=0` 静态二进制与只读根文件系统安全边界，平台**不加载** Go `.so` 动态库也不通过 `os/exec` 拉起子进程，而是通过运维显式配置的 `CONNECTOR_PLUGIN_DIR`（目录内 `*.json` 清单）或 `CONNECTOR_PLUGINS_JSON` 在 `api` 与 `worker` 启动时同步注册外部 HTTP 连接器插件。
+  - **清单字段**：`schemaVersion: "connector-plugin/v1"`、`type`（不可与内置 `http_manifest`/`s3`/`enterprise_dms`/`webdav` 冲突）、`displayName`、`endpoint`（插件服务基础 URL）、可选 `authHeader` + `authSecretEnv`（仅引用环境变量名，绝不将密钥写死在清单中）、`supportedCredentialTypes`、`supportsSourceAcl`、`timeoutSeconds`。
+  - **协议端点**：插件服务实现 `POST /v1/test`、`POST /v1/manifest`（返回 `defaultAcl` 与逐条 `items[].acl`）与 `POST /v1/fetch`（返回原始文件字节流）。所有请求统一走平台 `Fetcher.DoRequest`（复用 SSRF 校验、云元数据 IP 封禁、每连接器限流与清单/文件体积上限）。
+  - **动态发现与健康检查**：`GET /api/v1/connector-types` 返回内置连接器与已加载外部插件元数据；`GET /api/v1/tenant/config/health` 自动报告 `connectors.plugins` 状态。
+- **三种 `aclMode` 权限映射模式**：
+  - `knowledge_base`（默认）：100% 沿用既有知识库及目标目录权限，零额外 SQL/检索开销。
+  - `external_group_mapping`：要求先选定 `targetFolderId`，将源端外部组/部门映射为目标目录上的连接器托管 `folder_acl_entries`（记录 `source_connector_id` 与 `external_key`）。**不覆盖**管理员手工设置的目录权限；切换模式、变更目标目录或删除连接器时自动且仅撤销该连接器托管的授权条目。
+  - `source_item_acl`：为同步文档置 `documents.source_acl_enforced = TRUE` 并在强制 RLS 表 `document_source_acls` 写入主体级（`user` / `department` / `group`）可读映射，在混合检索（向量 + BM25 + 邻块扩展）、问答、文档列表/预览、表格资产与 W3C PROV-O 证据链全链路统一强制隔离：
+    - 即使拥有普通知识库只读/编辑成员身份，也**不可**绕过 `source_acl_enforced`；仅租户 `owner`/`admin` 保留治理可见性。
+    - 外部标识未匹配任何租户主体时**默认拒绝（Fail-Closed）**，并在 `GET /api/v1/connectors/:id/permissions` 中告警 `unmappedKeys` 与 `itemAclSummary.unmappedDocuments`。
+    - 支持父部门到子部门向下继承、SCIM 2.0 组 `externalId`/名称自动匹配、显式映射规则（`rules`）与路径前缀规则（`pathRules`，适用于 S3/WebDAV）。
+    - **ACL-only 增量热更新**：源文档内容版本未变但 ACL 变化时，凭 `connector_items.acl_hash` 仅热更新 `document_source_acls` 并递增知识库 `acl_version`，**零文件重下、零重解析、零重嵌入**；删除 `source_item_acl` 连接器时刻意保留既有 `document_source_acls`，避免已同步涉密文档暴露。
+- **实栈验收命令**：`make d4-acceptance`（`scripts/d4_acceptance.sh`，隔离 PostgreSQL + Redis + MinIO + Docreader + 独立 HTTP `connector-plugin/v1` sidecar + API + Worker + `TENANT_RLS_MODE=enforce`）。

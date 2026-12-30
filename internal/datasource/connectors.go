@@ -47,6 +47,9 @@ func (s *ConnectorManager) Create(ctx context.Context, principal authz.Principal
 	if err := s.validateTargetFolder(ctx, principal.TenantID, knowledgeBaseID, config.TargetFolderID); err != nil {
 		return ConnectorView{}, err
 	}
+	if err := s.validateACLMappingTargets(ctx, principal.TenantID, config.ACLMapping); err != nil {
+		return ConnectorView{}, err
+	}
 	if input.SyncIntervalSeconds < 0 || input.SyncIntervalSeconds > 30*24*60*60 {
 		return ConnectorView{}, apperror.Invalidf("sync interval must be between 0 and 30 days")
 	}
@@ -134,6 +137,8 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 	if !ok {
 		return ConnectorView{}, apperror.Invalidf("unsupported connector type")
 	}
+	prevConfig := decodeConfig(connector.Config)
+	var revokeManagedFolderACLs bool
 	if input.Config != nil {
 		config, err := port.NormalizeConfig(*input.Config, s.maxItemsLimit)
 		if err != nil {
@@ -141,6 +146,13 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 		}
 		if err := s.validateTargetFolder(ctx, principal.TenantID, connector.KnowledgeBaseID, config.TargetFolderID); err != nil {
 			return ConnectorView{}, err
+		}
+		if err := s.validateACLMappingTargets(ctx, principal.TenantID, config.ACLMapping); err != nil {
+			return ConnectorView{}, err
+		}
+		if prevConfig.ACLMode == ACLModeExternalGroupMapping &&
+			(config.ACLMode != ACLModeExternalGroupMapping || config.TargetFolderID != prevConfig.TargetFolderID) {
+			revokeManagedFolderACLs = true
 		}
 		encoded, err := json.Marshal(config)
 		if err != nil {
@@ -180,6 +192,13 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 		}
 		return ConnectorView{}, fmt.Errorf("update connector: %w", err)
 	}
+	if revokeManagedFolderACLs {
+		if removed, revErr := revokeConnectorFolderACLs(ctx, s.db, principal.TenantID, connector.ID); revErr != nil {
+			return ConnectorView{}, revErr
+		} else if removed > 0 && s.authz != nil {
+			_ = s.authz.BumpRevision(ctx, principal.TenantID)
+		}
+	}
 	if err := s.audit(ctx, principal, "write", connector.ID, "connector_updated"); err != nil {
 		return ConnectorView{}, err
 	}
@@ -205,10 +224,31 @@ func (s *ConnectorManager) Delete(ctx context.Context, principal authz.Principal
 	if active > 0 {
 		return fmt.Errorf("%w: cancel the active sync run before deleting the connector", apperror.ErrConflict)
 	}
-	if err := s.db.WithContext(ctx).Delete(&models.Connector{}, "tenant_id = ? AND id = ?", principal.TenantID, connector.ID).Error; err != nil {
+	// Atomically revoke connector-managed folder grants and delete the
+	// connector (shrinking access, fail-closed) while intentionally preserving
+	// document_source_acls so previously synced confidential docs never become
+	// public.
+	var removed int64
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		var revErr error
+		removed, revErr = revokeConnectorFolderACLsTx(tx, principal.TenantID, connector.ID)
+		if revErr != nil {
+			return revErr
+		}
+		return tenantdb.MustScoped(tx, principal.TenantID).Delete(&models.Connector{}, "id = ?", connector.ID).Error
+	}); err != nil {
 		return fmt.Errorf("delete connector: %w", err)
 	}
+	if removed > 0 && s.authz != nil {
+		_ = s.authz.BumpRevision(ctx, principal.TenantID)
+	}
 	return s.audit(ctx, principal, "delete", connector.ID, "connector_deleted")
+}
+
+// ListTypes returns every registered built-in and independently loaded
+// external connector plugin type with capability metadata.
+func (s *ConnectorManager) ListTypes() []ConnectorDescriptor {
+	return ConnectorDescriptors()
 }
 
 func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Principal, connectorID string) (PermissionMappingView, error) {
@@ -228,15 +268,117 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 		return PermissionMappingView{}, fmt.Errorf("list knowledge base members: %w", err)
 	}
 	config := decodeConfig(connector.Config)
+	aclMode := config.ACLMode
+	if aclMode == "" {
+		aclMode = ACLModeKnowledgeBase
+	}
 	views := make([]PermissionMemberView, 0, len(members))
 	for _, member := range members {
 		views = append(views, PermissionMemberView{UserID: member.UserID, Role: member.Role})
 	}
-	return PermissionMappingView{
-		ConnectorID: connector.ID, KnowledgeBaseID: connector.KnowledgeBaseID,
-		SourceACL: "none", EffectiveACL: "knowledge_base_members", ACLMode: config.ACLMode,
-		ACLVersion: knowledgeBase.ACLVersion, Members: views,
-	}, nil
+
+	sourceACL := "none"
+	effectiveACL := "knowledge_base_members"
+	switch aclMode {
+	case ACLModeExternalGroupMapping:
+		sourceACL = ACLModeExternalGroupMapping
+		effectiveACL = "folder_acl_entries"
+	case ACLModeSourceItemACL:
+		sourceACL = ACLModeSourceItemACL
+		effectiveACL = "document_source_acls"
+	default:
+		if config.TargetFolderID != "" {
+			effectiveACL = "knowledge_base_and_folder_acl"
+		}
+	}
+
+	resp := PermissionMappingView{
+		ConnectorID:     connector.ID,
+		KnowledgeBaseID: connector.KnowledgeBaseID,
+		SourceACL:       sourceACL,
+		EffectiveACL:    effectiveACL,
+		ACLMode:         aclMode,
+		ACLVersion:      knowledgeBase.ACLVersion,
+		TargetFolderID:  config.TargetFolderID,
+		Members:         views,
+	}
+
+	if s.db.Migrator().HasTable(&models.FolderACLEntry{}) {
+		var managed []models.FolderACLEntry
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+			Where("source_connector_id = ?", connector.ID).
+			Order("folder_id, principal_type, principal_id").
+			Find(&managed).Error; err == nil && len(managed) > 0 {
+			resolver, _ := loadTenantPrincipalResolver(ctx, s.db, principal.TenantID)
+			grants := make([]ManagedFolderGrantView, 0, len(managed))
+			for _, row := range managed {
+				pType := row.EffectivePrincipalType()
+				pID := row.EffectivePrincipalID()
+				pName := ""
+				if resolver != nil {
+					switch pType {
+					case models.FolderACLPrincipalDepartment:
+						pName = resolver.deptByID[pID]
+					case models.FolderACLPrincipalGroup:
+						pName = resolver.groupByID[pID]
+					}
+				}
+				grants = append(grants, ManagedFolderGrantView{
+					FolderID:      row.FolderID,
+					PrincipalType: pType,
+					PrincipalID:   pID,
+					PrincipalName: pName,
+					Role:          row.Role,
+					ExternalKey:   row.ExternalKey,
+				})
+			}
+			resp.ManagedFolderGrants = grants
+		}
+	}
+
+	if aclMode == ACLModeSourceItemACL && s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+		summary := &ItemACLSummaryView{}
+		if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Model(&models.ConnectorItem{}).
+				Where("connector_id = ? AND status = ? AND document_id IS NOT NULL", connector.ID, ItemActive).
+				Count(&summary.EnforcedDocuments).Error; err != nil {
+				return err
+			}
+			activeACLBase := func() *gorm.DB {
+				return tx.Table("document_source_acls dsa").
+					Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL").
+					Where("dsa.tenant_id = ? AND dsa.connector_id = ?", principal.TenantID, connector.ID)
+			}
+			var grantCount int64
+			_ = activeACLBase().Count(&grantCount).Error
+			summary.TotalGrants = grantCount
+			var grantedDocs int64
+			_ = activeACLBase().Select("COUNT(DISTINCT dsa.document_id)").Scan(&grantedDocs).Error
+			if summary.EnforcedDocuments > grantedDocs {
+				summary.UnmappedDocuments = summary.EnforcedDocuments - grantedDocs
+			}
+			var distinctPrincipals int64
+			_ = activeACLBase().Select("COUNT(DISTINCT dsa.principal_type || ':' || dsa.principal_id)").Scan(&distinctPrincipals).Error
+			summary.DistinctPrincipals = distinctPrincipals
+			return nil
+		}); err == nil {
+			resp.ItemACLSummary = summary
+		}
+	}
+
+	// Surface bounded unmapped external keys from the latest sync run cursor.
+	var lastRun models.SyncRun
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+		Where("connector_id = ?", connector.ID).
+		Order("created_at DESC").
+		First(&lastRun).Error; err == nil {
+		state := decodeCursor(lastRun.Cursor)
+		if len(state.UnmappedKeys) > 0 {
+			resp.UnmappedKeys = state.UnmappedKeys
+		}
+	}
+	return resp, nil
 }
 
 // Test probes connectivity and basic listing permissions for an existing
@@ -287,4 +429,15 @@ func (s *ConnectorManager) validateTargetFolder(ctx context.Context, tenantID, k
 		return apperror.Invalidf("targetFolderId %q does not exist in this knowledge base", folderID)
 	}
 	return nil
+}
+
+func (s *ConnectorManager) validateACLMappingTargets(ctx context.Context, tenantID string, cfg *ACLMappingConfig) error {
+	if cfg == nil || len(cfg.Rules) == 0 {
+		return nil
+	}
+	resolver, err := loadTenantPrincipalResolver(ctx, s.db, tenantID)
+	if err != nil {
+		return err
+	}
+	return resolver.validateRuleTargets(cfg)
 }

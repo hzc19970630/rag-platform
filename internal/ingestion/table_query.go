@@ -207,7 +207,7 @@ func (s *Service) loadLiveTableAsset(ctx context.Context, principal authz.Princi
 		}
 		return models.TableAsset{}, fmt.Errorf("load table asset document: %w", err)
 	}
-	if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, document.FolderID, "read"); err != nil {
+	if _, err := s.authorizedDocument(ctx, principal, document, "read"); err != nil {
 		return models.TableAsset{}, err
 	}
 	if asset.MaterializeStatus == MaterializeStatusFailed {
@@ -338,11 +338,10 @@ func (s *Service) ListTableAssets(ctx context.Context, principal authz.Principal
 	query := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		Where("knowledge_base_id = ?", knowledgeBaseID).
 		Where(liveTableAsset)
-	if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
-		if len(access.FolderIDs) == 0 {
-			return []models.TableAsset{}, nil
-		}
-		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.tenant_id = table_assets.tenant_id AND d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.folder_id IN ?)", access.FolderIDs)
+	if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("d", knowledgeBaseID); denyAll {
+		return []models.TableAsset{}, nil
+	} else if accessSQL != "" {
+		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.tenant_id = table_assets.tenant_id AND d.id = table_assets.document_id AND d.deleted_at IS NULL AND "+accessSQL+")", accessArgs...)
 	}
 	var assets []models.TableAsset
 	err = query.Order("sheet, row_start, id").Find(&assets).Error

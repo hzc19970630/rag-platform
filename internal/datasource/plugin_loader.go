@@ -1,0 +1,257 @@
+package datasource
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	maxExternalPlugins         = 32
+	maxPluginManifestFileBytes = 64 * 1024
+)
+
+var builtinConnectorTypeSet = map[string]struct{}{
+	TypeHTTPManifest:  {},
+	TypeS3:            {},
+	TypeEnterpriseDMS: {},
+	TypeWebDAV:        {},
+}
+
+var knownCredentialTypeSet = map[string]struct{}{
+	CredNone:     {},
+	CredBearer:   {},
+	CredBasic:    {},
+	CredHeader:   {},
+	CredS3Static: {},
+}
+
+// PluginLoadOptions specifies operator-controlled external connector plugin
+// sources loaded at API and worker startup.
+type PluginLoadOptions struct {
+	PluginDir   string
+	PluginsJSON string
+	LookupEnv   func(string) (string, bool)
+}
+
+// LoadExternalPlugins discovers, validates, and registers external HTTP
+// connector plugins from CONNECTOR_PLUGIN_DIR (*.json) and/or
+// CONNECTOR_PLUGINS_JSON. Fails fast on malformed or conflicting manifests so
+// API and worker never diverge silently.
+func LoadExternalPlugins(opts PluginLoadOptions) ([]ConnectorDescriptor, error) {
+	lookupEnv := opts.LookupEnv
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	var manifests []PluginManifest
+	if dir := strings.TrimSpace(opts.PluginDir); dir != "" {
+		loaded, err := readPluginManifestDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		manifests = append(manifests, loaded...)
+	}
+	if raw := strings.TrimSpace(opts.PluginsJSON); raw != "" {
+		loaded, err := decodePluginManifestJSON([]byte(raw), "CONNECTOR_PLUGINS_JSON")
+		if err != nil {
+			return nil, err
+		}
+		manifests = append(manifests, loaded...)
+	}
+	if len(manifests) == 0 {
+		return nil, nil
+	}
+	if len(manifests) > maxExternalPlugins {
+		return nil, fmt.Errorf("at most %d external connector plugins are allowed, got %d", maxExternalPlugins, len(manifests))
+	}
+
+	seenTypes := make(map[string]struct{}, len(manifests))
+	connectors := make([]*HTTPPluginConnector, 0, len(manifests))
+	descriptors := make([]ConnectorDescriptor, 0, len(manifests))
+	for _, m := range manifests {
+		conn, err := buildHTTPPluginConnector(m, lookupEnv)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seenTypes[conn.descriptor.Type]; dup {
+			return nil, fmt.Errorf("duplicate external connector plugin type %q", conn.descriptor.Type)
+		}
+		seenTypes[conn.descriptor.Type] = struct{}{}
+		connectors = append(connectors, conn)
+		descriptors = append(descriptors, conn.descriptor)
+	}
+	for _, conn := range connectors {
+		captured := conn
+		if err := RegisterConnectorDescriptor(func() Connector { return captured }, captured.descriptor); err != nil {
+			return nil, err
+		}
+	}
+	return descriptors, nil
+}
+
+func readPluginManifestDir(dir string) ([]PluginManifest, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read CONNECTOR_PLUGIN_DIR %q: %w", dir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	var all []PluginManifest
+	for _, name := range names {
+		fullPath := filepath.Join(dir, name)
+		info, err := os.Stat(fullPath)
+		if err != nil {
+			return nil, fmt.Errorf("stat plugin manifest %q: %w", fullPath, err)
+		}
+		if info.Size() > maxPluginManifestFileBytes {
+			return nil, fmt.Errorf("plugin manifest %q exceeds %d bytes", fullPath, maxPluginManifestFileBytes)
+		}
+		raw, err := os.ReadFile(fullPath)
+		if err != nil {
+			return nil, fmt.Errorf("read plugin manifest %q: %w", fullPath, err)
+		}
+		loaded, err := decodePluginManifestJSON(raw, fullPath)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, loaded...)
+		if len(all) > maxExternalPlugins {
+			return nil, fmt.Errorf("at most %d external connector plugins are allowed", maxExternalPlugins)
+		}
+	}
+	return all, nil
+}
+
+func decodePluginManifestJSON(raw []byte, source string) ([]PluginManifest, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var list []PluginManifest
+		if err := json.Unmarshal(trimmed, &list); err != nil {
+			return nil, fmt.Errorf("decode plugin manifests from %s: %w", source, err)
+		}
+		return list, nil
+	}
+	var single PluginManifest
+	if err := json.Unmarshal(trimmed, &single); err != nil {
+		return nil, fmt.Errorf("decode plugin manifest from %s: %w", source, err)
+	}
+	return []PluginManifest{single}, nil
+}
+
+func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, bool)) (*HTTPPluginConnector, error) {
+	if strings.TrimSpace(m.SchemaVersion) != pluginSchemaVersionV1 {
+		return nil, fmt.Errorf("plugin %q schemaVersion must be %q", m.Type, pluginSchemaVersionV1)
+	}
+	protocol := strings.ToLower(strings.TrimSpace(m.Protocol))
+	if protocol == "" {
+		protocol = "http"
+	}
+	if protocol != "http" {
+		return nil, fmt.Errorf("plugin %q unsupported protocol %q (only http is supported)", m.Type, m.Protocol)
+	}
+	pluginType := strings.ToLower(strings.TrimSpace(m.Type))
+	if !isValidPluginType(pluginType) {
+		return nil, fmt.Errorf("plugin type %q must start with a letter and use 2-48 lowercase letters, digits, '_' or '-'", m.Type)
+	}
+	if _, isBuiltin := builtinConnectorTypeSet[pluginType]; isBuiltin {
+		return nil, fmt.Errorf("external plugin type %q cannot shadow a built-in connector", pluginType)
+	}
+	endpoint, err := ParseManifestURL(m.Endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("plugin %q invalid endpoint: %w", pluginType, err)
+	}
+	displayName := strings.TrimSpace(m.DisplayName)
+	if displayName == "" {
+		displayName = pluginType
+	}
+	authHeader := strings.TrimSpace(m.AuthHeader)
+	if authHeader != "" {
+		if err := validateHeaderName(authHeader); err != nil {
+			return nil, fmt.Errorf("plugin %q invalid authHeader: %w", pluginType, err)
+		}
+	}
+	var authSecret string
+	if envName := strings.TrimSpace(m.AuthSecretEnv); envName != "" {
+		if authHeader == "" {
+			authHeader = "Authorization"
+		}
+		val, ok := lookupEnv(envName)
+		if !ok || strings.TrimSpace(val) == "" {
+			return nil, fmt.Errorf("plugin %q requires non-empty env %q for authSecretEnv", pluginType, envName)
+		}
+		authSecret = strings.TrimSpace(val)
+	}
+	credTypes := m.SupportedCredentialTypes
+	if len(credTypes) == 0 {
+		credTypes = []string{CredNone, CredBearer, CredBasic, CredHeader}
+	}
+	allowedCred := make(map[string]struct{}, len(credTypes))
+	normCreds := make([]string, 0, len(credTypes))
+	for _, ct := range credTypes {
+		ct = strings.ToLower(strings.TrimSpace(ct))
+		if _, ok := knownCredentialTypeSet[ct]; !ok {
+			return nil, fmt.Errorf("plugin %q unsupported credential type %q", pluginType, ct)
+		}
+		if _, dup := allowedCred[ct]; dup {
+			continue
+		}
+		allowedCred[ct] = struct{}{}
+		normCreds = append(normCreds, ct)
+	}
+	timeout := defaultPluginTimeout
+	if m.TimeoutSeconds != 0 {
+		if m.TimeoutSeconds < 1 || m.TimeoutSeconds > maxPluginTimeoutSec {
+			return nil, fmt.Errorf("plugin %q timeoutSeconds must be between 1 and %d", pluginType, maxPluginTimeoutSec)
+		}
+		timeout = time.Duration(m.TimeoutSeconds) * time.Second
+	}
+	desc := ConnectorDescriptor{
+		Type:                     pluginType,
+		DisplayName:              displayName,
+		Description:              strings.TrimSpace(m.Description),
+		Builtin:                  false,
+		SupportedCredentialTypes: normCreds,
+		SupportsSourceACL:        m.SupportsSourceACL,
+	}
+	return &HTTPPluginConnector{
+		descriptor:  desc,
+		endpointURL: endpoint,
+		endpointStr: strings.TrimRight(endpoint.String(), "/"),
+		authHeader:  authHeader,
+		authSecret:  authSecret,
+		allowedCred: allowedCred,
+		timeout:     timeout,
+	}, nil
+}
+
+func isValidPluginType(s string) bool {
+	if len(s) < 2 || len(s) > 48 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isLetter := ch >= 'a' && ch <= 'z'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit && ch != '_' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}

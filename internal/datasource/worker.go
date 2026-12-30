@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/formats"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -27,9 +28,10 @@ const (
 )
 
 type cursorState struct {
-	ManifestHash string `json:"manifestHash,omitempty"`
-	Position     int    `json:"position"`
-	Phase        string `json:"phase,omitempty"`
+	ManifestHash string   `json:"manifestHash,omitempty"`
+	Position     int      `json:"position"`
+	Phase        string   `json:"phase,omitempty"`
+	UnmappedKeys []string `json:"unmappedKeys,omitempty"`
 }
 
 type syncCounters struct {
@@ -46,6 +48,7 @@ type syncCounters struct {
 // embeddings or search indexes itself.
 type Worker struct {
 	db        *gorm.DB
+	authz     *authz.Service
 	cipher    *secrets.Cipher
 	fetcher   *Fetcher
 	ingestion *ingestion.Service
@@ -56,6 +59,12 @@ func NewWorker(db *gorm.DB, cipher *secrets.Cipher, fetcher *Fetcher, ingestionS
 	return &Worker{db: db, cipher: cipher, fetcher: fetcher, ingestion: ingestionService, formats: formats.Default()}
 }
 
+// SetAuthorizer attaches the authorization service so connector ACL sync runs
+// bump the tenant authorization revision immediately on grant changes.
+func (w *Worker) SetAuthorizer(authorizer *authz.Service) {
+	w.authz = authorizer
+}
+
 // SetFormatRegistry replaces the accepted-format set.
 func (w *Worker) SetFormatRegistry(registry formats.Registry) {
 	if registry != nil {
@@ -64,13 +73,42 @@ func (w *Worker) SetFormatRegistry(registry formats.Registry) {
 }
 
 type syncExecution struct {
-	connector  models.Connector
-	run        models.SyncRun
-	state      cursorState
-	counters   syncCounters
-	summary    string
-	config     ConnectorConfig
-	credential *Credentials
+	connector    models.Connector
+	run          models.SyncRun
+	state        cursorState
+	counters     syncCounters
+	summary      string
+	config       ConnectorConfig
+	credential   *Credentials
+	resolver     *tenantPrincipalResolver
+	rulesByKey   map[string][]ExternalACLRule
+	wildcardRule []ExternalACLRule
+	aclChanged   bool
+	unmappedSeen map[string]struct{}
+}
+
+func (e *syncExecution) recordUnmapped(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	if e.unmappedSeen == nil {
+		e.unmappedSeen = make(map[string]struct{}, len(e.state.UnmappedKeys))
+		for _, k := range e.state.UnmappedKeys {
+			e.unmappedSeen[strings.ToLower(k)] = struct{}{}
+		}
+	}
+	for _, k := range keys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" || len(e.state.UnmappedKeys) >= maxUnmappedKeysReported {
+			return
+		}
+		lk := strings.ToLower(trimmed)
+		if _, dup := e.unmappedSeen[lk]; dup {
+			continue
+		}
+		e.unmappedSeen[lk] = struct{}{}
+		e.state.UnmappedKeys = append(e.state.UnmappedKeys, trimmed)
+	}
 }
 
 func (w *Worker) Process(ctx context.Context, task SyncTask) error {
@@ -97,6 +135,26 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 	}
 	exec.counters.total = len(manifest.Items)
 
+	if exec.config.ACLMode != "" && exec.config.ACLMode != ACLModeKnowledgeBase {
+		resolver, err := loadTenantPrincipalResolver(ctx, w.db, exec.connector.TenantID)
+		if err != nil {
+			return err
+		}
+		exec.resolver = resolver
+		exec.rulesByKey, exec.wildcardRule = indexRulesByKey(exec.config.ACLMapping)
+		if exec.config.ACLMode == ACLModeExternalGroupMapping && exec.config.TargetFolderID != "" {
+			grants, unmapped := resolver.resolveFolderMappingGrants(exec.config.ACLMapping, manifest.DefaultACL)
+			exec.recordUnmapped(unmapped)
+			changed, err := reconcileConnectorFolderACLs(ctx, w.db, exec.connector.TenantID, exec.connector.KnowledgeBaseID, exec.connector.ID, exec.config.TargetFolderID, grants)
+			if err != nil {
+				return err
+			}
+			if changed {
+				exec.aclChanged = true
+			}
+		}
+	}
+
 	mappings, err := w.loadMappings(ctx, exec.connector.ID)
 	if err != nil {
 		return err
@@ -106,6 +164,12 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 	}
 	if err := w.reconcileTombstones(ctx, exec, manifest, mappings); err != nil {
 		return err
+	}
+	if exec.aclChanged {
+		if w.authz != nil {
+			_ = w.authz.BumpRevision(ctx, exec.connector.TenantID)
+		}
+		_ = w.recordACLSyncAudit(ctx, exec)
 	}
 	exec.state.Phase = cursorPhaseDone
 	if err := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); err != nil {
@@ -224,22 +288,35 @@ func (w *Worker) syncManifestItems(ctx context.Context, exec *syncExecution, por
 		} else if cancelled {
 			return w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
 		}
-		if err := w.syncSingleItem(ctx, exec, port, manifest.Items[index], index, mappings); err != nil {
+		if err := w.syncSingleItem(ctx, exec, port, manifest, manifest.Items[index], index, mappings); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port Connector, item ManifestItem, index int, mappings map[string]*models.ConnectorItem) error {
+func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port Connector, manifest Manifest, item ManifestItem, index int, mappings map[string]*models.ConnectorItem) error {
 	exec.state.Phase = cursorPhaseItems
 	if item.Deleted {
 		// Explicit tombstones are reconciled in reconcileTombstones so the
 		// soft-delete + mapping transition remains atomic and idempotent.
 		return w.advanceCursor(ctx, exec, index)
 	}
+	var (
+		itemGrants []resolvedGrant
+		aclHash    string
+	)
+	if exec.config.ACLMode == ACLModeSourceItemACL && exec.resolver != nil {
+		var unmapped []string
+		itemGrants, aclHash, unmapped = exec.resolver.resolveItemGrants(exec.config.ACLMapping, item, manifest.DefaultACL, exec.rulesByKey, exec.wildcardRule)
+		exec.recordUnmapped(unmapped)
+	}
+
 	mapping := mappings[item.ExternalID]
 	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && unchangedByMetadata(*mapping, item) {
+		if exec.config.ACLMode == ACLModeSourceItemACL && mapping.ACLHash != aclHash {
+			return w.syncItemACLOnly(ctx, exec, mapping, itemGrants, aclHash, index)
+		}
 		exec.counters.skipped++
 		return w.advanceCursor(ctx, exec, index)
 	}
@@ -262,6 +339,9 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 		return w.recordItemFailure(ctx, exec, index, item.ExternalID, err)
 	}
 	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && mapping.ContentHash == file.ContentHash {
+		if exec.config.ACLMode == ACLModeSourceItemACL && mapping.ACLHash != aclHash {
+			return w.syncItemACLOnly(ctx, exec, mapping, itemGrants, aclHash, index)
+		}
 		exec.counters.skipped++
 		return w.advanceCursor(ctx, exec, index)
 	}
@@ -270,8 +350,9 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 		DocumentID: stableDocumentID(exec.connector.ID, item.ExternalID), FolderID: strings.TrimSpace(exec.config.TargetFolderID),
 		TagNames: exec.config.TargetTagNames,
 		Filename: filename, Content: file.Content,
-		IdempotencyKey: stableSyncKey(exec.connector.ID, item.ExternalID, file.ContentHash),
-		RequestID:      exec.run.ID, TraceID: exec.run.ID, ActorID: exec.connector.CreatedBy,
+		SourceACLEnforced: exec.config.ACLMode == ACLModeSourceItemACL,
+		IdempotencyKey:    stableSyncKey(exec.connector.ID, item.ExternalID, file.ContentHash),
+		RequestID:         exec.run.ID, TraceID: exec.run.ID, ActorID: exec.connector.CreatedBy,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -286,7 +367,54 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 		}
 		return w.recordItemFailure(ctx, exec, index, item.ExternalID, err)
 	}
-	return w.persistSyncedMapping(ctx, exec, item, filename, file.ContentHash, result, index, mapping, mappings)
+	return w.persistSyncedMapping(ctx, exec, item, filename, file.ContentHash, aclHash, itemGrants, result, index, mapping, mappings)
+}
+
+func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mapping *models.ConnectorItem, grants []resolvedGrant, aclHash string, index int) error {
+	now := time.Now().UTC()
+	exec.counters.updated++
+	exec.state.Position = index + 1
+	var changed bool
+	err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+		var err error
+		changed, err = reconcileDocumentSourceACLsTx(tx, exec.connector.TenantID, exec.connector.KnowledgeBaseID, exec.connector.ID, *mapping.DocumentID, grants, now)
+		if err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, exec.connector.TenantID).
+			Model(&models.ConnectorItem{}).
+			Where("id = ?", mapping.ID).
+			Updates(map[string]any{"acl_hash": aclHash, "last_synced_at": &now, "updated_at": now}).Error; err != nil {
+			return err
+		}
+		return w.saveProgressTx(tx, exec.run.ID, exec.state, exec.counters, exec.summary)
+	})
+	if err != nil {
+		return fmt.Errorf("reconcile acl-only change for %q: %w", mapping.ExternalID, err)
+	}
+	if changed {
+		exec.aclChanged = true
+	}
+	mapping.ACLHash = aclHash
+	return nil
+}
+
+func (w *Worker) recordACLSyncAudit(ctx context.Context, exec *syncExecution) error {
+	if w.db == nil || !w.db.Migrator().HasTable(&models.AuditLog{}) {
+		return nil
+	}
+	return tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+		return tx.Create(&models.AuditLog{
+			TenantID:     exec.connector.TenantID,
+			ActorID:      exec.connector.CreatedBy,
+			Action:       "connector_acl_synced",
+			ResourceType: "connector",
+			ResourceID:   exec.connector.ID,
+			Allowed:      true,
+			Reason:       fmt.Sprintf("mode=%s;run=%s;unmapped=%d", exec.config.ACLMode, exec.run.ID, len(exec.state.UnmappedKeys)),
+			RequestID:    exec.run.ID,
+		}).Error
+	})
 }
 
 func (w *Worker) advanceCursor(ctx context.Context, exec *syncExecution, index int) error {
@@ -300,14 +428,14 @@ func (w *Worker) recordItemFailure(ctx context.Context, exec *syncExecution, ind
 	return w.advanceCursor(ctx, exec, index)
 }
 
-func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, item ManifestItem, filename, contentHash string, result ingestion.UploadResult, index int, mapping *models.ConnectorItem, mappings map[string]*models.ConnectorItem) error {
+func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, item ManifestItem, filename, contentHash, aclHash string, itemGrants []resolvedGrant, result ingestion.UploadResult, index int, mapping *models.ConnectorItem, mappings map[string]*models.ConnectorItem) error {
 	created := mapping == nil || mapping.DocumentID == nil
-	itemNow := time.Now()
+	itemNow := time.Now().UTC()
 	documentID := result.Document.ID
 	versionID := result.Version.ID
 	row := models.ConnectorItem{
 		TenantID: exec.connector.TenantID, ConnectorID: exec.connector.ID, ExternalID: item.ExternalID,
-		RemotePath: filename, RemoteVersion: item.Version, ContentHash: contentHash,
+		RemotePath: filename, RemoteVersion: item.Version, ContentHash: contentHash, ACLHash: aclHash,
 		DocumentID: &documentID, DocumentVersionID: &versionID, Status: ItemActive, LastSyncedAt: &itemNow,
 	}
 	if created {
@@ -316,20 +444,31 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 		exec.counters.updated++
 	}
 	exec.state.Position = index + 1
-	err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	var aclChanged bool
+	err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "connector_id"}, {Name: "external_id"}},
 			DoUpdates: clause.AssignmentColumns([]string{
-				"remote_path", "remote_version", "content_hash", "document_id", "document_version_id",
+				"remote_path", "remote_version", "content_hash", "acl_hash", "document_id", "document_version_id",
 				"status", "last_synced_at", "tombstoned_at", "updated_at",
 			}),
 		}).Create(&row).Error; err != nil {
 			return err
 		}
+		if exec.config.ACLMode == ACLModeSourceItemACL {
+			var aclErr error
+			aclChanged, aclErr = reconcileDocumentSourceACLsTx(tx, exec.connector.TenantID, exec.connector.KnowledgeBaseID, exec.connector.ID, documentID, itemGrants, itemNow)
+			if aclErr != nil {
+				return aclErr
+			}
+		}
 		return w.saveProgressTx(tx, exec.run.ID, exec.state, exec.counters, exec.summary)
 	})
 	if err != nil {
 		return fmt.Errorf("record connector item %q: %w", item.ExternalID, err)
+	}
+	if aclChanged {
+		exec.aclChanged = true
 	}
 	stored := row
 	mappings[item.ExternalID] = &stored
@@ -397,6 +536,9 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 		}
 		exec.counters.deleted++
 		mapping.Status = ItemTombstoned
+		if exec.config.ACLMode == ACLModeSourceItemACL {
+			exec.aclChanged = true
+		}
 	}
 	return nil
 }

@@ -10,6 +10,7 @@ export type EnumGroup =
   | "capability"
   | "source"
   | "connector_type"
+  | "acl_mode"
   | "provider_kind"
   | "audit_action"
   | "audit_resource"
@@ -65,6 +66,7 @@ export const CAPABILITY_VALUES = [
 
 export const SOURCE_VALUES = ["env", "yaml", "local", "remote", "lexical", "none"] as const;
 export const CONNECTOR_TYPE_VALUES = ["http_manifest", "s3", "enterprise_dms", "webdav"] as const;
+export const ACL_MODE_VALUES = ["knowledge_base", "external_group_mapping", "source_item_acl"] as const;
 export const PROVIDER_KIND_VALUES = ["openai_compatible", "ollama"] as const;
 
 export const API_KEY_STATUS_VALUES = ["active", "expired", "revoked"] as const;
@@ -123,6 +125,7 @@ export const AUDIT_ACTION_VALUES = [
   "department_created", "department_updated", "department_deleted",
   "department_member_added", "department_member_removed",
   "local_admin_login", "local_admin_password_changed", "local_admin_bootstrapped", "local_admin_password_reset",
+  "connector_acl_synced",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [
@@ -420,6 +423,10 @@ export function sourceLabel(t: TFunction, source: string): string {
 
 export function connectorTypeLabel(t: TFunction, connectorType: string): string {
   return enumLabel(t, "connector_type", connectorType);
+}
+
+export function aclModeLabel(t: TFunction, aclMode: string): string {
+  return enumLabel(t, "acl_mode", aclMode || "knowledge_base");
 }
 
 export function providerKindLabel(t: TFunction, kind: string): string {

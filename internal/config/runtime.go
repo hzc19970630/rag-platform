@@ -48,6 +48,12 @@ type ConnectorConfig struct {
 	RequestTimeoutSec    int
 	MaxManifestBytes     int64
 	DefaultRatePerSecond float64
+	// PluginDir points to an operator-managed directory of *.json external
+	// connector plugin manifests (connector-plugin/v1). Optional.
+	PluginDir string
+	// PluginsJSON provides an inline JSON array of external connector plugin
+	// manifests for Helm/Compose environments without volume mounts. Optional.
+	PluginsJSON string
 }
 
 // ProjectionConfig controls Pipeline B generation behavior. IncrementalEnabled

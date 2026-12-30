@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **D4 连接器插件化与源权限 ACL 映射**:
+  - 进程外 HTTP 插件协议（`connector-plugin/v1`）：在 [internal/datasource/plugin_http.go](internal/datasource/plugin_http.go) 与 [internal/datasource/plugin_loader.go](internal/datasource/plugin_loader.go) 实现零新外部依赖的外部连接器独立加载（运维通过 `CONNECTOR_PLUGIN_DIR` / `CONNECTOR_PLUGINS_JSON` 在 `api` 与 `worker` 启动时加载，鉴权密钥仅经 `authSecretEnv` 引用环境变量，禁止覆盖内置类型，全量复用 `Fetcher.DoRequest` SSRF/限流/体积上限护栏）；同步 Helm Chart 与 [internal/confighealth](internal/confighealth) `connectors.plugins` 健康检查；新增 `GET /api/v1/connector-types` 动态返回内置与外部插件元数据。
+  - 源权限 ACL 映射与数据库迁移 `0061_d4_connector_acl_mapping`：新增强制 RLS 表 `document_source_acls`（严格 RLS 表总数升至 72 张租户表 + 4 张子表 = 76 张），扩展 `documents.source_acl_enforced`（附部分索引，普通 KB 零开销）、`folder_acl_entries.source_connector_id`/`external_key` 与 `connector_items.acl_hash`。
+  - 三态 `aclMode` 同步与全链路强隔离：在 [internal/datasource/acl_mapping.go](internal/datasource/acl_mapping.go) 与 [worker.go](internal/datasource/worker.go) 实现 `knowledge_base`（默认零开销兼容）、`external_group_mapping`（在 `targetFolderId` 上维护连接器托管目录 ACL 且不覆盖管理员手工授权，模式/目录变更或删除时精准回收托管条目）与 `source_item_acl`（支持父子部门继承、SCIM 组自动匹配、显式映射规则与 S3/WebDAV 路径前缀规则、ACL-only 零文件重下增量热更新、未匹配外部标识 Fail-Closed 及 `connector_acl_synced` 审计事件）；在 [internal/authz](internal/authz)、[internal/retrieval](internal/retrieval)、[internal/knowledgeprojection](internal/knowledgeprojection)、[internal/ingestion](internal/ingestion)、[internal/conversation](internal/conversation) 与 [internal/provenance](internal/provenance) 统一强制执行 `source_item_acl`（普通知识库成员不可绕过，仅租户管理员保留治理可见性）。
+  - 契约、前端与验收：扩展 `GET /api/v1/connectors/:id/permissions` 返回 `managedFolderGrants`、`itemAclSummary` 与 `unmappedKeys`，同步 OpenAPI（229 条业务路由）、`sdk/typescript` 与 `web/src/api/generated.ts`；在 [DataSourceSettings.tsx](web/src/features/settings/DataSourceSettings.tsx) 新增外部插件动态类型/JSON 配置表单、ACL 映射模式与规则配置及权限映射/未匹配标识告警弹窗；新增 [docs/operations.md](docs/operations.md) §27、更新 [docs/configuration.md](docs/configuration.md) 与 [docs/security.md](docs/security.md)，并新增隔离实栈验收脚本 [scripts/d4_acceptance.sh](scripts/d4_acceptance.sh)（`make d4-acceptance`）。
+
+### Fixed
+
+- 修复 [internal/httpapi/mcp_remote.go](internal/httpapi/mcp_remote.go) 中 Streamable HTTP 建连时在响应头刷新后才绑定 `Mcp-Session-Id` 归属导致的偶发跨租户劫持检测竞态，改为在 `WriteHeader`/`Write` 前同步落盘绑定。
+
 ## [0.16.0] - 2026-12-30
 
 ### Added

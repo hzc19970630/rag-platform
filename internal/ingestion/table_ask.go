@@ -164,35 +164,34 @@ func (s *Service) selectTableAsset(ctx context.Context, scope authz.Authorizatio
 // currentVersionAssets drops assets left behind by an earlier document version,
 // soft-deleted documents, or documents outside the caller's folder ACL scope.
 func (s *Service) currentVersionAssets(ctx context.Context, scope authz.AuthorizationScope, tenantID, knowledgeBaseID string, assets []models.TableAsset, explicitID bool) ([]models.TableAsset, error) {
+	docQuery := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("knowledge_base_id = ? AND deleted_at IS NULL", knowledgeBaseID)
+	if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
+		if explicitID {
+			return nil, apperror.ErrForbidden
+		}
+		return []models.TableAsset{}, nil
+	} else if accessSQL != "" {
+		docQuery = docQuery.Where(accessSQL, accessArgs...)
+	}
 	var documents []models.Document
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
-		Where("knowledge_base_id = ? AND deleted_at IS NULL", knowledgeBaseID).Find(&documents).Error; err != nil {
+	if err := docQuery.Find(&documents).Error; err != nil {
 		return nil, err
 	}
 	docsByID := make(map[string]models.Document, len(documents))
 	for _, document := range documents {
 		docsByID[document.ID] = document
 	}
-	access, restricted := scope.FolderScopes[knowledgeBaseID]
-	allowedFolders := make(map[string]bool, len(access.FolderIDs))
-	if restricted {
-		for _, id := range access.FolderIDs {
-			allowedFolders[id] = true
-		}
-	}
 	filtered := make([]models.TableAsset, 0, len(assets))
 	for _, asset := range assets {
 		doc, known := docsByID[asset.DocumentID]
 		if !known {
-			continue
-		}
-		if doc.LatestVersionID != "" && asset.DocumentVersionID != doc.LatestVersionID {
-			continue
-		}
-		if restricted && (doc.FolderID == "" || !allowedFolders[doc.FolderID]) {
 			if explicitID {
 				return nil, apperror.ErrForbidden
 			}
+			continue
+		}
+		if doc.LatestVersionID != "" && asset.DocumentVersionID != doc.LatestVersionID {
 			continue
 		}
 		filtered = append(filtered, asset)

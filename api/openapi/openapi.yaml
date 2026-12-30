@@ -25,6 +25,25 @@ components:
             $ref: '#/components/schemas/Error'
       description: Authentication required or invalid
   schemas:
+    ACLMappingConfig:
+      properties:
+        allowEmailAutoMatch:
+          type: boolean
+        autoMatchExternalKeys:
+          type: boolean
+        defaultRole:
+          type: string
+        fallbackToDefaultAcl:
+          type: boolean
+        pathRules:
+          items:
+            $ref: '#/components/schemas/PathACLRule'
+          type: array
+        rules:
+          items:
+            $ref: '#/components/schemas/ExternalACLRule'
+          type: array
+      type: object
     APIKey:
       properties:
         allowedMcpTools:
@@ -1134,6 +1153,8 @@ components:
       type: object
     ConnectorConfig:
       properties:
+        aclMapping:
+          $ref: '#/components/schemas/ACLMappingConfig'
         aclMode:
           type: string
         enterpriseDms:
@@ -1142,6 +1163,9 @@ components:
           type: string
         maxItemsPerRun:
           type: integer
+        pluginConfig:
+          additionalProperties: true
+          type: object
         requestsPerSecond:
           type: number
         s3:
@@ -1193,14 +1217,26 @@ components:
           type: string
         effectiveAcl:
           type: string
+        itemAclSummary:
+          $ref: '#/components/schemas/ItemACLSummary'
         knowledgeBaseId:
           type: string
+        managedFolderGrants:
+          items:
+            $ref: '#/components/schemas/ManagedFolderGrant'
+          type: array
         members:
           items:
             $ref: '#/components/schemas/PermissionMember'
           type: array
         sourceAcl:
           type: string
+        targetFolderId:
+          type: string
+        unmappedKeys:
+          items:
+            type: string
+          type: array
       type: object
     ConnectorRun:
       properties:
@@ -1272,6 +1308,32 @@ components:
           type: boolean
         sampleCount:
           type: integer
+      type: object
+    ConnectorTypeInfo:
+      properties:
+        builtin:
+          type: boolean
+        description:
+          type: string
+        displayName:
+          type: string
+        supportedCredentialTypes:
+          items:
+            type: string
+          type: array
+        supportsSourceAcl:
+          type: boolean
+        type:
+          type: string
+      type: object
+    ConnectorTypeList:
+      properties:
+        types:
+          items:
+            $ref: '#/components/schemas/ConnectorTypeInfo'
+          type: array
+      required:
+        - types
       type: object
     ConnectorUpdateRequest:
       properties:
@@ -1499,6 +1561,14 @@ components:
       type: object
     DMSFieldMap:
       properties:
+        aclDepartmentsField:
+          type: string
+        aclGroupsField:
+          type: string
+        aclPrincipalsField:
+          type: string
+        aclUsersField:
+          type: string
         checksumField:
           type: string
         deletedField:
@@ -2446,6 +2516,17 @@ components:
         tokenEstimate:
           type: integer
       type: object
+    ExternalACLRule:
+      properties:
+        externalKey:
+          type: string
+        principalId:
+          type: string
+        principalType:
+          type: string
+        role:
+          type: string
+      type: object
     Folder:
       properties:
         createdAt:
@@ -2881,6 +2962,21 @@ components:
           type: string
         userId:
           type: string
+      type: object
+    ItemACLSummary:
+      properties:
+        distinctPrincipals:
+          format: int64
+          type: integer
+        enforcedDocuments:
+          format: int64
+          type: integer
+        totalGrants:
+          format: int64
+          type: integer
+        unmappedDocuments:
+          format: int64
+          type: integer
       type: object
     KMSRotationReport:
       properties:
@@ -3477,6 +3573,21 @@ components:
           format: int64
           type: integer
       type: object
+    ManagedFolderGrant:
+      properties:
+        externalKey:
+          type: string
+        folderId:
+          type: string
+        principalId:
+          type: string
+        principalName:
+          type: string
+        principalType:
+          type: string
+        role:
+          type: string
+      type: object
     MeResponse:
       properties:
         developmentIdentity:
@@ -4033,6 +4144,19 @@ components:
           type: string
         source:
           type: string
+      type: object
+    PathACLRule:
+      properties:
+        externalKeys:
+          items:
+            type: string
+          type: array
+        pathPrefix:
+          type: string
+        principals:
+          items:
+            $ref: '#/components/schemas/SourceACLPrincipal'
+          type: array
       type: object
     PermissionMember:
       properties:
@@ -5806,6 +5930,15 @@ components:
           type: integer
         truncated:
           type: boolean
+      type: object
+    SourceACLPrincipal:
+      properties:
+        id:
+          type: string
+        role:
+          type: string
+        type:
+          type: string
       type: object
     StageRun:
       properties:
@@ -7714,6 +7847,27 @@ paths:
       summary: POST /api/v1/config/preview
       tags:
         - configuration
+  /api/v1/connector-types:
+    get:
+      operationId: get_connector_types
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorTypeList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/connector-types
+      tags:
+        - connectors
   /api/v1/connectors/{id}:
     delete:
       operationId: delete_connectors_id

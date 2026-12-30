@@ -91,3 +91,61 @@ func TestVectorChannelBumpsOversampleForRestrictedFolders(t *testing.T) {
 		t.Fatalf("expected oversample >= 4 when folder-restricted, got %+v", searcher.seen)
 	}
 }
+
+func TestFolderSQLFilterSourceACL(t *testing.T) {
+	// BypassSourceACL (tenant admin/owner) bypasses source_item_acl restrictions.
+	bypassScope := authz.AuthorizationScope{
+		TenantID:               "t1",
+		SubjectID:              "u-admin",
+		BypassSourceACL:        true,
+		SourceACLRestrictedKBs: map[string]bool{"kb-a": true},
+	}
+	clause, args, denyAll := FolderSQLFilter("d", []string{"kb-a"}, bypassScope)
+	if clause != "" || len(args) != 0 || denyAll {
+		t.Fatalf("bypass scope must emit no clause, got (%q, %v, %v)", clause, args, denyAll)
+	}
+	if HasRestrictedFolders([]string{"kb-a"}, bypassScope) {
+		t.Fatal("HasRestrictedFolders must be false when BypassSourceACL is true and no folder scopes")
+	}
+
+	// KB member on a KB with source_item_acl docs: manual docs remain visible, source_acl_enforced docs require EXISTS.
+	memberScope := authz.AuthorizationScope{
+		TenantID:               "t1",
+		SubjectID:              "u-member",
+		EffectiveDepartmentIDs: []string{"dept-1"},
+		EffectiveGroupIDs:      []string{"grp-1"},
+		SourceACLRestrictedKBs: map[string]bool{"kb-a": true},
+	}
+	clause, args, denyAll = FolderSQLFilter("d", []string{"kb-a"}, memberScope)
+	if denyAll || !strings.Contains(clause, "d.source_acl_enforced = ?") || !strings.Contains(clause, "document_source_acls") {
+		t.Fatalf("member source ACL clause = (%q, %v, %v)", clause, args, denyAll)
+	}
+	if !HasRestrictedFolders([]string{"kb-a"}, memberScope) {
+		t.Fatal("HasRestrictedFolders must be true when KB is source-ACL restricted")
+	}
+
+	// Source-ACL-only user (no KB membership or folder grant): only sees source_acl_enforced=true matched docs.
+	sourceOnlyScope := authz.AuthorizationScope{
+		TenantID:               "t1",
+		SubjectID:              "u-ext",
+		EffectiveDepartmentIDs: []string{"dept-1"},
+		SourceACLRestrictedKBs: map[string]bool{"kb-a": true},
+		SourceACLOnlyKBs:       map[string]bool{"kb-a": true},
+	}
+	clause, args, denyAll = FolderSQLFilter("d", []string{"kb-a"}, sourceOnlyScope)
+	if denyAll || !strings.Contains(clause, "d.source_acl_enforced = ? AND EXISTS") || strings.Contains(clause, "OR EXISTS") {
+		t.Fatalf("source-only clause = (%q, %v, %v)", clause, args, denyAll)
+	}
+
+	// Folder-restricted user on a KB that also has source_item_acl docs.
+	folderAndSourceScope := authz.AuthorizationScope{
+		TenantID:               "t1",
+		SubjectID:              "u-fld",
+		FolderScopes:           map[string]authz.FolderAccess{"kb-a": {FolderIDs: []string{"fld-1"}}},
+		SourceACLRestrictedKBs: map[string]bool{"kb-a": true},
+	}
+	clause, args, denyAll = FolderSQLFilter("d", []string{"kb-a"}, folderAndSourceScope)
+	if denyAll || !strings.Contains(clause, "d.folder_id IN ?") || !strings.Contains(clause, "document_source_acls") {
+		t.Fatalf("folder+source clause = (%q, %v, %v)", clause, args, denyAll)
+	}
+}

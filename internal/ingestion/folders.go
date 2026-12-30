@@ -36,6 +36,9 @@ func (s *Service) ListFolders(ctx context.Context, principal authz.Principal, kn
 	}
 	query := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		Where("knowledge_base_id = ?", knowledgeBaseID)
+	if scope.SourceACLOnlyKBs[knowledgeBaseID] {
+		return []models.Folder{}, nil
+	}
 	if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
 		if len(access.FolderIDs) == 0 {
 			return []models.Folder{}, nil

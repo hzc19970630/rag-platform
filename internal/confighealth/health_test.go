@@ -175,3 +175,34 @@ func TestTestConnectionRejectsUnknownCapability(t *testing.T) {
 		t.Fatal("expected capability error")
 	}
 }
+
+func TestHealthReportsExternalConnectorPlugins(t *testing.T) {
+	now := time.Now().UTC()
+	emptyReport, err := NewService(Options{Now: func() time.Time { return now }}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health empty: %v", err)
+	}
+	for _, check := range emptyReport.Checks {
+		if check.ID == "connectors.plugins" {
+			t.Fatalf("connectors.plugins check should be omitted when no plugins loaded, got %+v", check)
+		}
+	}
+
+	loadedReport, err := NewService(Options{
+		ExternalConnectorPlugins: []string{"his_emr", "seeyon_oa"},
+		Now:                      func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health loaded: %v", err)
+	}
+	var found *Check
+	for i := range loadedReport.Checks {
+		if loadedReport.Checks[i].ID == "connectors.plugins" {
+			found = &loadedReport.Checks[i]
+			break
+		}
+	}
+	if found == nil || found.Status != StatusOK || found.Severity != SeverityInfo {
+		t.Fatalf("expected connectors.plugins OK/Info check, got %+v", found)
+	}
+}

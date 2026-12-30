@@ -36,16 +36,20 @@ const (
 // DMSFieldMap defines dot-delimited JSON paths for extracting document items
 // and pagination metadata from enterprise DMS / OA / ECM REST responses.
 type DMSFieldMap struct {
-	ItemsPath        string `json:"itemsPath,omitempty"`
-	IDField          string `json:"idField,omitempty"`
-	NameField        string `json:"nameField,omitempty"`
-	PathField        string `json:"pathField,omitempty"`
-	VersionField     string `json:"versionField,omitempty"`
-	ChecksumField    string `json:"checksumField,omitempty"`
-	DownloadURLField string `json:"downloadUrlField,omitempty"`
-	DeletedField     string `json:"deletedField,omitempty"`
-	NextCursorField  string `json:"nextCursorField,omitempty"`
-	HasMoreField     string `json:"hasMoreField,omitempty"`
+	ItemsPath           string `json:"itemsPath,omitempty"`
+	IDField             string `json:"idField,omitempty"`
+	NameField           string `json:"nameField,omitempty"`
+	PathField           string `json:"pathField,omitempty"`
+	VersionField        string `json:"versionField,omitempty"`
+	ChecksumField       string `json:"checksumField,omitempty"`
+	DownloadURLField    string `json:"downloadUrlField,omitempty"`
+	DeletedField        string `json:"deletedField,omitempty"`
+	NextCursorField     string `json:"nextCursorField,omitempty"`
+	HasMoreField        string `json:"hasMoreField,omitempty"`
+	ACLGroupsField      string `json:"aclGroupsField,omitempty"`
+	ACLDepartmentsField string `json:"aclDepartmentsField,omitempty"`
+	ACLUsersField       string `json:"aclUsersField,omitempty"`
+	ACLPrincipalsField  string `json:"aclPrincipalsField,omitempty"`
 }
 
 // EnterpriseDMSConfig configures a paginated REST connector for financial/
@@ -80,57 +84,73 @@ func presetFieldMap(preset string) (DMSFieldMap, string, string, string, string,
 	case DMSPresetWeaverOA:
 		// Weaver Ecology OA typical paginated document API shape.
 		return DMSFieldMap{
-			ItemsPath:        "data.records",
-			IDField:          "docId",
-			NameField:        "fileName",
-			PathField:        "filePath",
-			VersionField:     "modifyTime",
-			ChecksumField:    "sha256",
-			DownloadURLField: "downloadUrl",
-			DeletedField:     "deleted",
-			NextCursorField:  "data.nextCursor",
-			HasMoreField:     "data.hasMore",
+			ItemsPath:           "data.records",
+			IDField:             "docId",
+			NameField:           "fileName",
+			PathField:           "filePath",
+			VersionField:        "modifyTime",
+			ChecksumField:       "sha256",
+			DownloadURLField:    "downloadUrl",
+			DeletedField:        "deleted",
+			NextCursorField:     "data.nextCursor",
+			HasMoreField:        "data.hasMore",
+			ACLGroupsField:      "acl.groups",
+			ACLDepartmentsField: "acl.departments",
+			ACLUsersField:       "acl.users",
+			ACLPrincipalsField:  "acl.principals",
 		}, DMSPaginationCursor, "pageNo", "pageSize", "cursor", "offset"
 	case DMSPresetLandrayOA:
 		// Landray EKP document API typical shape.
 		return DMSFieldMap{
-			ItemsPath:        "data.list",
-			IDField:          "fdId",
-			NameField:        "fdFileName",
-			PathField:        "fdPath",
-			VersionField:     "docAlterTime",
-			ChecksumField:    "fdSha256",
-			DownloadURLField: "downloadUrl",
-			DeletedField:     "isDeleted",
-			NextCursorField:  "data.nextCursor",
-			HasMoreField:     "data.hasNext",
+			ItemsPath:           "data.list",
+			IDField:             "fdId",
+			NameField:           "fdFileName",
+			PathField:           "fdPath",
+			VersionField:        "docAlterTime",
+			ChecksumField:       "fdSha256",
+			DownloadURLField:    "downloadUrl",
+			DeletedField:        "isDeleted",
+			NextCursorField:     "data.nextCursor",
+			HasMoreField:        "data.hasNext",
+			ACLGroupsField:      "acl.groups",
+			ACLDepartmentsField: "acl.departments",
+			ACLUsersField:       "acl.users",
+			ACLPrincipalsField:  "acl.principals",
 		}, DMSPaginationPage, "pageno", "rowsize", "cursor", "offset"
 	case DMSPresetDocumentum:
 		// OpenText Documentum REST entries shape.
 		return DMSFieldMap{
-			ItemsPath:        "entries",
-			IDField:          "id",
-			NameField:        "title",
-			PathField:        "content.properties.object_name",
-			VersionField:     "updated",
-			ChecksumField:    "content.properties.r_content_hash",
-			DownloadURLField: "content.src",
-			DeletedField:     "deleted",
-			NextCursorField:  "nextCursor",
-			HasMoreField:     "hasMore",
+			ItemsPath:           "entries",
+			IDField:             "id",
+			NameField:           "title",
+			PathField:           "content.properties.object_name",
+			VersionField:        "updated",
+			ChecksumField:       "content.properties.r_content_hash",
+			DownloadURLField:    "content.src",
+			DeletedField:        "deleted",
+			NextCursorField:     "nextCursor",
+			HasMoreField:        "hasMore",
+			ACLGroupsField:      "acl.groups",
+			ACLDepartmentsField: "acl.departments",
+			ACLUsersField:       "acl.users",
+			ACLPrincipalsField:  "acl.principals",
 		}, DMSPaginationPage, "page", "items-per-page", "cursor", "offset"
 	default:
 		return DMSFieldMap{
-			ItemsPath:        "items",
-			IDField:          "id",
-			NameField:        "name",
-			PathField:        "path",
-			VersionField:     "version",
-			ChecksumField:    "sha256",
-			DownloadURLField: "downloadUrl",
-			DeletedField:     "deleted",
-			NextCursorField:  "nextCursor",
-			HasMoreField:     "hasMore",
+			ItemsPath:           "items",
+			IDField:             "id",
+			NameField:           "name",
+			PathField:           "path",
+			VersionField:        "version",
+			ChecksumField:       "sha256",
+			DownloadURLField:    "downloadUrl",
+			DeletedField:        "deleted",
+			NextCursorField:     "nextCursor",
+			HasMoreField:        "hasMore",
+			ACLGroupsField:      "acl.groups",
+			ACLDepartmentsField: "acl.departments",
+			ACLUsersField:       "acl.users",
+			ACLPrincipalsField:  "acl.principals",
 		}, DMSPaginationCursor, "page", "pageSize", "cursor", "offset"
 	}
 }
@@ -143,16 +163,20 @@ func mergeFieldMap(base, override DMSFieldMap) DMSFieldMap {
 		return a
 	}
 	return DMSFieldMap{
-		ItemsPath:        pick(base.ItemsPath, override.ItemsPath),
-		IDField:          pick(base.IDField, override.IDField),
-		NameField:        pick(base.NameField, override.NameField),
-		PathField:        pick(base.PathField, override.PathField),
-		VersionField:     pick(base.VersionField, override.VersionField),
-		ChecksumField:    pick(base.ChecksumField, override.ChecksumField),
-		DownloadURLField: pick(base.DownloadURLField, override.DownloadURLField),
-		DeletedField:     pick(base.DeletedField, override.DeletedField),
-		NextCursorField:  pick(base.NextCursorField, override.NextCursorField),
-		HasMoreField:     pick(base.HasMoreField, override.HasMoreField),
+		ItemsPath:           pick(base.ItemsPath, override.ItemsPath),
+		IDField:             pick(base.IDField, override.IDField),
+		NameField:           pick(base.NameField, override.NameField),
+		PathField:           pick(base.PathField, override.PathField),
+		VersionField:        pick(base.VersionField, override.VersionField),
+		ChecksumField:       pick(base.ChecksumField, override.ChecksumField),
+		DownloadURLField:    pick(base.DownloadURLField, override.DownloadURLField),
+		DeletedField:        pick(base.DeletedField, override.DeletedField),
+		NextCursorField:     pick(base.NextCursorField, override.NextCursorField),
+		HasMoreField:        pick(base.HasMoreField, override.HasMoreField),
+		ACLGroupsField:      pick(base.ACLGroupsField, override.ACLGroupsField),
+		ACLDepartmentsField: pick(base.ACLDepartmentsField, override.ACLDepartmentsField),
+		ACLUsersField:       pick(base.ACLUsersField, override.ACLUsersField),
+		ACLPrincipalsField:  pick(base.ACLPrincipalsField, override.ACLPrincipalsField),
 	}
 }
 
@@ -167,7 +191,7 @@ func (EnterpriseDMSConnector) NormalizeConfig(input ConnectorConfig, maxItemsPer
 	if input.EnterpriseDMS == nil {
 		return ConnectorConfig{}, apperror.Invalidf("enterpriseDms configuration is required for enterprise_dms connector")
 	}
-	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
+	common, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
@@ -246,11 +270,12 @@ func (EnterpriseDMSConnector) NormalizeConfig(input ConnectorConfig, maxItemsPer
 		skipUnsupported = *dms.SkipUnsupportedFiles
 	}
 	return ConnectorConfig{
-		RequestsPerSecond: rps,
-		MaxItemsPerRun:    maxItems,
-		ACLMode:           aclMode,
-		TargetFolderID:    targetFolderID,
-		TargetTagNames:    targetTagNames,
+		RequestsPerSecond: common.requestsPerSecond,
+		MaxItemsPerRun:    common.maxItemsPerRun,
+		ACLMode:           common.aclMode,
+		ACLMapping:        common.aclMapping,
+		TargetFolderID:    common.targetFolderID,
+		TargetTagNames:    common.targetTagNames,
 		EnterpriseDMS: &EnterpriseDMSConfig{
 			Preset:               preset,
 			BaseURL:              strings.TrimRight(baseURL.String(), "/"),
@@ -503,6 +528,10 @@ func parseDMSItem(baseURL *url.URL, dms *EnterpriseDMSConfig, raw any, index int
 		}
 		dlURL = resolved
 	}
+	var itemACL *SourceACL
+	if rawMap, ok := raw.(map[string]any); ok {
+		itemACL = extractSourceACLFromMap(rawMap, fm.ACLGroupsField, fm.ACLDepartmentsField, fm.ACLUsersField, fm.ACLPrincipalsField)
+	}
 	return ManifestItem{
 		ExternalID: id,
 		URL:        dlURL,
@@ -510,6 +539,7 @@ func parseDMSItem(baseURL *url.URL, dms *EnterpriseDMSConfig, raw any, index int
 		Version:    version,
 		SHA256:     checksum,
 		Deleted:    deleted,
+		ACL:        itemACL,
 	}, false, nil
 }
 
@@ -602,5 +632,12 @@ func lookupJSONBool(root any, fieldPath string) (bool, bool) {
 }
 
 func init() {
-	_ = RegisterConnectorFactory(func() Connector { return EnterpriseDMSConnector{} })
+	_ = RegisterConnectorDescriptor(func() Connector { return EnterpriseDMSConnector{} }, ConnectorDescriptor{
+		Type:                     TypeEnterpriseDMS,
+		DisplayName:              "Enterprise DMS / OA / ECM",
+		Description:              "Sync paginated REST feeds from Weaver Ecology OA, Landray EKP, Documentum REST, or custom DMS with native per-item ACL extraction.",
+		Builtin:                  true,
+		SupportedCredentialTypes: []string{CredNone, CredBearer, CredBasic, CredHeader},
+		SupportsSourceACL:        true,
+	})
 }

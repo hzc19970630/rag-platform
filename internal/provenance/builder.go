@@ -209,7 +209,7 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 	folderRestrictedDocs := make(map[string]struct{})
 	if !isAdmin && s.authz != nil && len(docsByID) > 0 {
 		scope, scopeErr := s.authz.BuildScope(ctx, principal, authz.QueryTarget{KnowledgeBaseID: answer.KnowledgeBaseID})
-		if scopeErr == nil && len(scope.FolderScopes) > 0 {
+		if scopeErr == nil && (len(scope.FolderScopes) > 0 || scope.HasSourceACLRestriction([]string{answer.KnowledgeBaseID})) {
 			refs := make([]authz.ResourceRef, 0, len(docsByID))
 			for _, doc := range docsByID {
 				refs = append(refs, authz.ResourceRef{

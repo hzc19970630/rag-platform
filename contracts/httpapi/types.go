@@ -1431,9 +1431,13 @@ type DMSFieldMap struct {
 	VersionField     string `json:"versionField,omitempty"`
 	ChecksumField    string `json:"checksumField,omitempty"`
 	DownloadURLField string `json:"downloadUrlField,omitempty"`
-	DeletedField     string `json:"deletedField,omitempty"`
-	NextCursorField  string `json:"nextCursorField,omitempty"`
-	HasMoreField     string `json:"hasMoreField,omitempty"`
+	DeletedField        string `json:"deletedField,omitempty"`
+	NextCursorField     string `json:"nextCursorField,omitempty"`
+	HasMoreField        string `json:"hasMoreField,omitempty"`
+	ACLGroupsField      string `json:"aclGroupsField,omitempty"`
+	ACLDepartmentsField string `json:"aclDepartmentsField,omitempty"`
+	ACLUsersField       string `json:"aclUsersField,omitempty"`
+	ACLPrincipalsField  string `json:"aclPrincipalsField,omitempty"`
 }
 
 type EnterpriseDMSConfig struct {
@@ -1470,16 +1474,59 @@ type ConnectorTestResult struct {
 	CheckedAt   time.Time `json:"checkedAt"`
 }
 
+type SourceACLPrincipal struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+	Role string `json:"role,omitempty"`
+}
+
+type ExternalACLRule struct {
+	ExternalKey   string `json:"externalKey"`
+	PrincipalType string `json:"principalType"`
+	PrincipalID   string `json:"principalId"`
+	Role          string `json:"role,omitempty"`
+}
+
+type PathACLRule struct {
+	PathPrefix   string               `json:"pathPrefix"`
+	ExternalKeys []string             `json:"externalKeys,omitempty"`
+	Principals   []SourceACLPrincipal `json:"principals,omitempty"`
+}
+
+type ACLMappingConfig struct {
+	DefaultRole           string            `json:"defaultRole,omitempty"`
+	AutoMatchExternalKeys *bool             `json:"autoMatchExternalKeys,omitempty"`
+	AllowEmailAutoMatch   bool              `json:"allowEmailAutoMatch,omitempty"`
+	FallbackToDefaultACL  bool              `json:"fallbackToDefaultAcl,omitempty"`
+	Rules                 []ExternalACLRule `json:"rules,omitempty"`
+	PathRules             []PathACLRule     `json:"pathRules,omitempty"`
+}
+
+type ConnectorTypeInfo struct {
+	Type                     string   `json:"type"`
+	DisplayName              string   `json:"displayName"`
+	Description              string   `json:"description,omitempty"`
+	Builtin                  bool     `json:"builtin"`
+	SupportedCredentialTypes []string `json:"supportedCredentialTypes"`
+	SupportsSourceACL        bool     `json:"supportsSourceAcl"`
+}
+
+type ConnectorTypeList struct {
+	Types []ConnectorTypeInfo `json:"types" oa:"required"`
+}
+
 type ConnectorConfig struct {
 	ManifestURL       string               `json:"manifestUrl,omitempty"`
 	RequestsPerSecond float64              `json:"requestsPerSecond,omitempty"`
 	MaxItemsPerRun    int                  `json:"maxItemsPerRun"`
 	ACLMode           string               `json:"aclMode"`
+	ACLMapping        *ACLMappingConfig    `json:"aclMapping,omitempty"`
 	TargetFolderID    string               `json:"targetFolderId,omitempty"`
 	TargetTagNames    []string             `json:"targetTagNames,omitempty"`
 	S3                *S3ConnectorConfig   `json:"s3,omitempty"`
 	EnterpriseDMS     *EnterpriseDMSConfig `json:"enterpriseDms,omitempty"`
 	WebDAV            *WebDAVConfig        `json:"webdav,omitempty"`
+	PluginConfig      map[string]any       `json:"pluginConfig,omitempty"`
 }
 
 type CredentialInput struct {
@@ -1564,14 +1611,34 @@ type PermissionMember struct {
 	Role   string `json:"role"`
 }
 
+type ManagedFolderGrant struct {
+	FolderID      string `json:"folderId"`
+	PrincipalType string `json:"principalType"`
+	PrincipalID   string `json:"principalId"`
+	PrincipalName string `json:"principalName,omitempty"`
+	Role          string `json:"role"`
+	ExternalKey   string `json:"externalKey,omitempty"`
+}
+
+type ItemACLSummary struct {
+	EnforcedDocuments  int64 `json:"enforcedDocuments"`
+	TotalGrants        int64 `json:"totalGrants"`
+	UnmappedDocuments  int64 `json:"unmappedDocuments"`
+	DistinctPrincipals int64 `json:"distinctPrincipals"`
+}
+
 type ConnectorPermissions struct {
-	ConnectorID     string             `json:"connectorId"`
-	KnowledgeBaseID string             `json:"knowledgeBaseId"`
-	SourceACL       string             `json:"sourceAcl"`
-	EffectiveACL    string             `json:"effectiveAcl"`
-	ACLMode         string             `json:"aclMode"`
-	ACLVersion      int64              `json:"aclVersion"`
-	Members         []PermissionMember `json:"members"`
+	ConnectorID         string               `json:"connectorId"`
+	KnowledgeBaseID     string               `json:"knowledgeBaseId"`
+	SourceACL           string               `json:"sourceAcl"`
+	EffectiveACL        string               `json:"effectiveAcl"`
+	ACLMode             string               `json:"aclMode"`
+	ACLVersion          int64                `json:"aclVersion"`
+	TargetFolderID      string               `json:"targetFolderId,omitempty"`
+	Members             []PermissionMember   `json:"members"`
+	ManagedFolderGrants []ManagedFolderGrant `json:"managedFolderGrants,omitempty"`
+	ItemACLSummary      *ItemACLSummary      `json:"itemAclSummary,omitempty"`
+	UnmappedKeys        []string             `json:"unmappedKeys,omitempty"`
 }
 
 type CancelResult struct {

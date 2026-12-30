@@ -38,7 +38,7 @@ func (s *PostgresScopeStore) Subject(ctx context.Context, tenantID, userID strin
 		for _, knowledgeBase := range knowledgeBases {
 			ids = append(ids, knowledgeBase.ID)
 		}
-		return ScopeSubject{Role: membership.Role, KnowledgeBaseIDs: ids}, true, nil
+		return ScopeSubject{Role: membership.Role, KnowledgeBaseIDs: ids, BypassSourceACL: true}, true, nil
 	}
 
 	var rows []struct {
@@ -60,7 +60,18 @@ func (s *PostgresScopeStore) Subject(ctx context.Context, tenantID, userID strin
 		ids = append(ids, row.KnowledgeBaseID)
 	}
 
-	folderScopes, writableFolders, grantedKBs, err := s.folderScopeSubject(ctx, tenantID, userID, kbRoleByID)
+	// Resolve B6-d department ancestors (downward org-tree inheritance) and
+	// SCIM group IDs once in O(M * depth + G) for both folder ACLs and D4 source ACLs.
+	deptIDs, err := s.userEffectiveDepartmentIDs(ctx, tenantID, userID)
+	if err != nil {
+		return ScopeSubject{}, false, err
+	}
+	groupIDs, err := s.userSCIMGroupIDs(ctx, tenantID, userID)
+	if err != nil {
+		return ScopeSubject{}, false, err
+	}
+
+	folderScopes, writableFolders, grantedKBs, err := s.folderScopeSubject(ctx, tenantID, userID, deptIDs, groupIDs, kbRoleByID)
 	if err != nil {
 		return ScopeSubject{}, false, err
 	}
@@ -69,27 +80,42 @@ func (s *PostgresScopeStore) Subject(ctx context.Context, tenantID, userID strin
 			ids = append(ids, kbID)
 		}
 	}
+
+	sourceACLKBs, err := s.userSourceACLKnowledgeBaseIDs(ctx, tenantID, userID, deptIDs, groupIDs)
+	if err != nil {
+		return ScopeSubject{}, false, err
+	}
+	var sourceACLOnlyKBs map[string]bool
+	for _, kbID := range sourceACLKBs {
+		if !contains(ids, kbID) {
+			ids = append(ids, kbID)
+			if sourceACLOnlyKBs == nil {
+				sourceACLOnlyKBs = make(map[string]bool)
+			}
+			sourceACLOnlyKBs[kbID] = true
+		}
+	}
+
+	sourceACLRestrictedKBs, err := s.sourceACLRestrictedKnowledgeBases(ctx, tenantID, ids)
+	if err != nil {
+		return ScopeSubject{}, false, err
+	}
+
 	return ScopeSubject{
-		Role:              membership.Role,
-		KnowledgeBaseIDs:  ids,
-		FolderScopes:      folderScopes,
-		WritableFolderIDs: writableFolders,
+		Role:                   membership.Role,
+		KnowledgeBaseIDs:       ids,
+		FolderScopes:           folderScopes,
+		WritableFolderIDs:      writableFolders,
+		EffectiveDepartmentIDs: deptIDs,
+		EffectiveGroupIDs:      groupIDs,
+		SourceACLRestrictedKBs: sourceACLRestrictedKBs,
+		SourceACLOnlyKBs:       sourceACLOnlyKBs,
 	}, true, nil
 }
 
-func (s *PostgresScopeStore) folderScopeSubject(ctx context.Context, tenantID, userID string, kbRoleByID map[string]string) (map[string]FolderAccess, map[string][]string, []string, error) {
+func (s *PostgresScopeStore) folderScopeSubject(ctx context.Context, tenantID, userID string, deptIDs, groupIDs []string, kbRoleByID map[string]string) (map[string]FolderAccess, map[string][]string, []string, error) {
 	if !s.db.Migrator().HasTable(&models.Folder{}) || !s.db.Migrator().HasTable(&models.FolderACLEntry{}) {
 		return nil, nil, nil, nil
-	}
-	// Resolve B6-d department ancestors (downward org-tree inheritance) and
-	// SCIM group IDs in O(M * depth + G) with zero recursive SQL.
-	deptIDs, err := s.userEffectiveDepartmentIDs(ctx, tenantID, userID)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	groupIDs, err := s.userSCIMGroupIDs(ctx, tenantID, userID)
-	if err != nil {
-		return nil, nil, nil, err
 	}
 
 	var entries []models.FolderACLEntry
@@ -223,11 +249,13 @@ func (s *PostgresScopeStore) ResolveResourceFolders(ctx context.Context, tenantI
 			ResourceID string `gorm:"column:resource_id"`
 			FolderID   string `gorm:"column:folder_id"`
 		}
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
-			Model(&models.Document{}).
-			Select("id AS resource_id, COALESCE(folder_id, '') AS folder_id").
-			Where("deleted_at IS NULL AND id IN ?", documentIDs).
-			Scan(&rows).Error; err != nil {
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, tenantID).
+				Model(&models.Document{}).
+				Select("id AS resource_id, COALESCE(folder_id, '') AS folder_id").
+				Where("deleted_at IS NULL AND id IN ?", documentIDs).
+				Scan(&rows).Error
+		}); err != nil {
 			return nil, nil, fmt.Errorf("resolve document folders: %w", err)
 		}
 		for _, row := range rows {
@@ -235,6 +263,167 @@ func (s *PostgresScopeStore) ResolveResourceFolders(ctx context.Context, tenantI
 		}
 	}
 	return chunkFolders, documentFolders, nil
+}
+
+func (s *PostgresScopeStore) userSourceACLKnowledgeBaseIDs(ctx context.Context, tenantID, userID string, deptIDs, groupIDs []string) ([]string, error) {
+	if !s.db.Migrator().HasTable(&models.DocumentSourceACL{}) || !s.db.Migrator().HasTable(&models.Document{}) {
+		return nil, nil
+	}
+	clauses := []string{"(dsa.principal_type = ? AND dsa.principal_id = ?)"}
+	args := []any{models.FolderACLPrincipalUser, userID}
+	if len(deptIDs) > 0 {
+		clauses = append(clauses, "(dsa.principal_type = ? AND dsa.principal_id IN ?)")
+		args = append(args, models.FolderACLPrincipalDepartment, deptIDs)
+	}
+	if len(groupIDs) > 0 {
+		clauses = append(clauses, "(dsa.principal_type = ? AND dsa.principal_id IN ?)")
+		args = append(args, models.FolderACLPrincipalGroup, groupIDs)
+	}
+	var kbIDs []string
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Table("document_source_acls dsa").
+			Select("DISTINCT dsa.knowledge_base_id").
+			Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL").
+			Where("dsa.tenant_id = ?", tenantID).
+			Where("("+strings.Join(clauses, " OR ")+")", args...).
+			Pluck("dsa.knowledge_base_id", &kbIDs).Error
+	}); err != nil {
+		return nil, fmt.Errorf("load source acl knowledge bases: %w", err)
+	}
+	sort.Strings(kbIDs)
+	return kbIDs, nil
+}
+
+func (s *PostgresScopeStore) sourceACLRestrictedKnowledgeBases(ctx context.Context, tenantID string, kbIDs []string) (map[string]bool, error) {
+	if len(kbIDs) == 0 || !s.db.Migrator().HasTable(&models.Document{}) || !s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+		return nil, nil
+	}
+	var restricted []string
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Model(&models.Document{}).
+		Distinct("knowledge_base_id").
+		Where("knowledge_base_id IN ? AND source_acl_enforced = ? AND deleted_at IS NULL", kbIDs, true).
+		Pluck("knowledge_base_id", &restricted).Error; err != nil {
+		return nil, fmt.Errorf("load source acl restricted knowledge bases: %w", err)
+	}
+	if len(restricted) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]bool, len(restricted))
+	for _, kbID := range restricted {
+		out[kbID] = true
+	}
+	return out, nil
+}
+
+// ResolveResourceAccess resolves folder ownership and D4 source-ACL
+// admissibility for chunks and documents in at most 3 batched queries (O(n),
+// zero N+1).
+func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope AuthorizationScope, chunkIDs, documentIDs []string) (map[string]ResourceAccessMeta, map[string]ResourceAccessMeta, error) {
+	chunkMeta := make(map[string]ResourceAccessMeta, len(chunkIDs))
+	docMeta := make(map[string]ResourceAccessMeta, len(documentIDs))
+	enforcedDocIDs := make([]string, 0)
+	enforcedSeen := make(map[string]struct{})
+	chunkToDoc := make(map[string]string, len(chunkIDs))
+
+	if len(chunkIDs) > 0 && s.db.Migrator().HasTable(&models.Chunk{}) && s.db.Migrator().HasTable(&models.DocumentVersion{}) && s.db.Migrator().HasTable(&models.Document{}) {
+		var rows []struct {
+			ResourceID        string `gorm:"column:resource_id"`
+			DocumentID        string `gorm:"column:document_id"`
+			FolderID          string `gorm:"column:folder_id"`
+			SourceACLEnforced bool   `gorm:"column:source_acl_enforced"`
+		}
+		if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
+			return tx.Table("chunks c").
+				Select("c.id AS resource_id, d.id AS document_id, COALESCE(d.folder_id, '') AS folder_id, d.source_acl_enforced AS source_acl_enforced").
+				Joins("JOIN document_versions dv ON dv.id = c.document_version_id").
+				Joins("JOIN documents d ON d.id = dv.document_id").
+				Where("c.tenant_id = ? AND dv.tenant_id = ? AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = c.document_version_id AND c.id IN ?",
+					scope.TenantID, scope.TenantID, scope.TenantID, chunkIDs).
+				Scan(&rows).Error
+		}); err != nil {
+			return nil, nil, fmt.Errorf("resolve chunk access: %w", err)
+		}
+		for _, row := range rows {
+			chunkMeta[row.ResourceID] = ResourceAccessMeta{
+				FolderID:          row.FolderID,
+				SourceACLEnforced: row.SourceACLEnforced,
+			}
+			chunkToDoc[row.ResourceID] = row.DocumentID
+			if row.SourceACLEnforced {
+				if _, seen := enforcedSeen[row.DocumentID]; !seen {
+					enforcedSeen[row.DocumentID] = struct{}{}
+					enforcedDocIDs = append(enforcedDocIDs, row.DocumentID)
+				}
+			}
+		}
+	}
+	if len(documentIDs) > 0 && s.db.Migrator().HasTable(&models.Document{}) {
+		var rows []struct {
+			ResourceID        string `gorm:"column:resource_id"`
+			FolderID          string `gorm:"column:folder_id"`
+			SourceACLEnforced bool   `gorm:"column:source_acl_enforced"`
+		}
+		if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, scope.TenantID).
+				Model(&models.Document{}).
+				Select("id AS resource_id, COALESCE(folder_id, '') AS folder_id, source_acl_enforced").
+				Where("deleted_at IS NULL AND id IN ?", documentIDs).
+				Scan(&rows).Error
+		}); err != nil {
+			return nil, nil, fmt.Errorf("resolve document access: %w", err)
+		}
+		for _, row := range rows {
+			docMeta[row.ResourceID] = ResourceAccessMeta{
+				FolderID:          row.FolderID,
+				SourceACLEnforced: row.SourceACLEnforced,
+			}
+			if row.SourceACLEnforced {
+				if _, seen := enforcedSeen[row.ResourceID]; !seen {
+					enforcedSeen[row.ResourceID] = struct{}{}
+					enforcedDocIDs = append(enforcedDocIDs, row.ResourceID)
+				}
+			}
+		}
+	}
+	if len(enforcedDocIDs) > 0 && !scope.BypassSourceACL && s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+		clauses := []string{"(principal_type = ? AND principal_id = ?)"}
+		args := []any{models.FolderACLPrincipalUser, scope.SubjectID}
+		if len(scope.EffectiveDepartmentIDs) > 0 {
+			clauses = append(clauses, "(principal_type = ? AND principal_id IN ?)")
+			args = append(args, models.FolderACLPrincipalDepartment, scope.EffectiveDepartmentIDs)
+		}
+		if len(scope.EffectiveGroupIDs) > 0 {
+			clauses = append(clauses, "(principal_type = ? AND principal_id IN ?)")
+			args = append(args, models.FolderACLPrincipalGroup, scope.EffectiveGroupIDs)
+		}
+		var allowedDocs []string
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
+			Model(&models.DocumentSourceACL{}).
+			Distinct("document_id").
+			Where("document_id IN ?", enforcedDocIDs).
+			Where(strings.Join(clauses, " OR "), args...).
+			Pluck("document_id", &allowedDocs).Error; err != nil {
+			return nil, nil, fmt.Errorf("resolve document source acl grants: %w", err)
+		}
+		allowedSet := make(map[string]struct{}, len(allowedDocs))
+		for _, id := range allowedDocs {
+			allowedSet[id] = struct{}{}
+		}
+		for docID, m := range docMeta {
+			if m.SourceACLEnforced {
+				_, m.SourceACLAllowed = allowedSet[docID]
+				docMeta[docID] = m
+			}
+		}
+		for chunkID, m := range chunkMeta {
+			if m.SourceACLEnforced {
+				_, m.SourceACLAllowed = allowedSet[chunkToDoc[chunkID]]
+				chunkMeta[chunkID] = m
+			}
+		}
+	}
+	return chunkMeta, docMeta, nil
 }
 
 func appendUniqueString(values []string, candidate string) []string {

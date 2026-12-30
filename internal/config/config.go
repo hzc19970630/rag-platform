@@ -297,6 +297,8 @@ func LoadFrom(lookup Lookup) Config {
 			RequestTimeoutSec:    int(reader.positive("CONNECTOR_REQUEST_TIMEOUT_SECONDS", 30)),
 			MaxManifestBytes:     reader.positive("CONNECTOR_MAX_MANIFEST_BYTES", 2*1024*1024),
 			DefaultRatePerSecond: reader.rate("CONNECTOR_REQUESTS_PER_SECOND", 2),
+			PluginDir:            strings.TrimSpace(value(lookup, "CONNECTOR_PLUGIN_DIR", "")),
+			PluginsJSON:          strings.TrimSpace(value(lookup, "CONNECTOR_PLUGINS_JSON", "")),
 		},
 		LogLevel:      value(lookup, "APP_LOG_LEVEL", "info"),
 		TenantRLSMode: value(lookup, "TENANT_RLS_MODE", profileStringDefault(profile, "TENANT_RLS_MODE", "shadow")),

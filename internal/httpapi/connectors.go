@@ -11,6 +11,12 @@ import (
 )
 
 func RegisterConnectorRoutes(protected *gin.RouterGroup, cfg config.Config, deps DataSourceDeps, mw MiddlewareDeps, logger *slog.Logger) {
+	protected.GET("/connector-types", func(c *gin.Context) {
+		c.JSON(http.StatusOK, httpapi.ConnectorTypeList{
+			Types: views.ConnectorTypes(deps.DataSources.Connectors().ListTypes()),
+		})
+	})
+
 	knowledgeBases := protected.Group("/knowledge-bases/:id")
 	knowledgeBases.POST("/connectors", func(c *gin.Context) {
 		var input httpapi.ConnectorCreateRequest

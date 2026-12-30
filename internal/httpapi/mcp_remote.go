@@ -135,16 +135,29 @@ func RegisterMCPRemoteRoutes(api *gin.RouterGroup, cfg config.Config, deps MCPRe
 					writeRateLimited(c, 5*time.Second)
 					return
 				}
-				var issuedSessionID string
+				var bound atomic.Bool
+				bindOnce := func(id string) {
+					if id == "" {
+						return
+					}
+					if bound.CompareAndSwap(false, true) {
+						guard.bindStreamableSlot(id, authInfo.Principal.TenantID, authInfo.OwnerKey)
+					}
+				}
 				defer func() {
-					if issuedSessionID != "" {
-						guard.bindStreamableSlot(issuedSessionID, authInfo.Principal.TenantID, authInfo.OwnerKey)
-					} else {
-						guard.releaseSlot(authInfo.Principal.TenantID, "")
+					if !bound.Load() {
+						if sid := strings.TrimSpace(c.Writer.Header().Get(mcpHeaderSessionID)); sid != "" {
+							bindOnce(sid)
+						} else {
+							guard.releaseSlot(authInfo.Principal.TenantID, "")
+						}
 					}
 				}()
-				streamable.ServeHTTP(c.Writer, req)
-				issuedSessionID = strings.TrimSpace(c.Writer.Header().Get(mcpHeaderSessionID))
+				capture := &streamableSessionCaptureWriter{
+					ResponseWriter: c.Writer,
+					onSessionID:    bindOnce,
+				}
+				streamable.ServeHTTP(capture, req)
 				return
 			}
 		}
@@ -431,6 +444,43 @@ func (g *remoteSessionGuard) releaseSlot(tenantID, sessionID string) {
 		g.reserved--
 	}
 	g.decrementTenantLocked(tenantID)
+}
+
+// streamableSessionCaptureWriter binds the issued Mcp-Session-Id to its owner
+// before flushing response headers to the client so an immediate follow-up
+// request can never race session ownership enforcement.
+type streamableSessionCaptureWriter struct {
+	http.ResponseWriter
+	onSessionID func(string)
+	captured    atomic.Bool
+}
+
+func (w *streamableSessionCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *streamableSessionCaptureWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *streamableSessionCaptureWriter) captureHeader() {
+	if w.captured.CompareAndSwap(false, true) {
+		if sid := strings.TrimSpace(w.ResponseWriter.Header().Get(mcpHeaderSessionID)); sid != "" && w.onSessionID != nil {
+			w.onSessionID(sid)
+		}
+	}
+}
+
+func (w *streamableSessionCaptureWriter) WriteHeader(statusCode int) {
+	w.captureHeader()
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *streamableSessionCaptureWriter) Write(p []byte) (int, error) {
+	w.captureHeader()
+	return w.ResponseWriter.Write(p)
 }
 
 // sseSessionCaptureWriter wraps Gin's ResponseWriter to capture the sessionid

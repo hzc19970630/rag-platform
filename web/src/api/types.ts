@@ -89,6 +89,13 @@ export type SCIMTokenCreateRequest = Schemas["SCIMTokenCreateRequest"];
 
 export type SCIMTokenCreateResponse = Schemas["SCIMTokenCreateResponse"];
 
+export type ACLMappingConfig = Schemas["ACLMappingConfig"];
+export type ExternalACLRule = Schemas["ExternalACLRule"];
+export type PathACLRule = Schemas["PathACLRule"];
+export type ManagedFolderGrant = WithOptional<DeepRequired<Schemas["ManagedFolderGrant"]>, "principalName" | "externalKey">;
+export type ItemACLSummary = DeepRequired<Schemas["ItemACLSummary"]>;
+export type ConnectorTypeInfo = WithOptional<DeepRequired<Schemas["ConnectorTypeInfo"]>, "description" | "supportedCredentialTypes">;
+export type ConnectorPermissions = Schemas["ConnectorPermissions"];
 export type ConnectorConfig = Schemas["ConnectorConfig"];
 export type S3ConnectorConfig = Schemas["S3ConnectorConfig"];
 export type EnterpriseDMSConfig = Schemas["EnterpriseDMSConfig"];

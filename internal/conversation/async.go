@@ -438,11 +438,42 @@ func intersectAuthorizationScope(fresh, stored authz.AuthorizationScope) authz.A
 			}
 		}
 	}
+	bypassSourceACL := fresh.BypassSourceACL && stored.BypassSourceACL
+	var sourceACLRestricted, sourceACLOnly map[string]bool
+	if !bypassSourceACL {
+		for _, kbID := range keptKnowledgeBase {
+			if fresh.SourceACLRestrictedKBs[kbID] || stored.SourceACLRestrictedKBs[kbID] {
+				if sourceACLRestricted == nil {
+					sourceACLRestricted = make(map[string]bool)
+				}
+				sourceACLRestricted[kbID] = true
+			}
+			if fresh.SourceACLOnlyKBs[kbID] || stored.SourceACLOnlyKBs[kbID] {
+				if sourceACLOnly == nil {
+					sourceACLOnly = make(map[string]bool)
+				}
+				sourceACLOnly[kbID] = true
+			}
+		}
+	}
+	effDepts := fresh.EffectiveDepartmentIDs
+	if len(stored.EffectiveDepartmentIDs) > 0 {
+		effDepts = intersectStrings(fresh.EffectiveDepartmentIDs, stored.EffectiveDepartmentIDs)
+	}
+	effGroups := fresh.EffectiveGroupIDs
+	if len(stored.EffectiveGroupIDs) > 0 {
+		effGroups = intersectStrings(fresh.EffectiveGroupIDs, stored.EffectiveGroupIDs)
+	}
 	return authz.AuthorizationScope{
 		SubjectID: fresh.SubjectID, TenantID: fresh.TenantID,
 		KnowledgeBaseIDs: keptKnowledgeBase, ResourceIDs: keptKnowledgeBase,
 		Capabilities: capabilities, ACLVersion: fresh.ACLVersion,
 		FolderScopes: folderScopes, WritableFolderIDs: writableFolders,
+		BypassSourceACL:        bypassSourceACL,
+		EffectiveDepartmentIDs: effDepts,
+		EffectiveGroupIDs:      effGroups,
+		SourceACLRestrictedKBs: sourceACLRestricted,
+		SourceACLOnlyKBs:       sourceACLOnly,
 	}
 }
 

@@ -712,7 +712,7 @@ func (s *Service) loadActiveDocument(ctx context.Context, principal authz.Princi
 		}
 		return models.Document{}, fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, action); err != nil {
+	if _, err := s.authorizedDocument(ctx, principal, document, action); err != nil {
 		return models.Document{}, err
 	}
 	if document.DeletedAt != nil {

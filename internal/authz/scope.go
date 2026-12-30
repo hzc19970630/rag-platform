@@ -102,15 +102,42 @@ func (s *Service) BuildScope(ctx context.Context, principal Principal, target Qu
 			}
 		}
 	}
+	var sourceACLRestricted map[string]bool
+	if !subject.BypassSourceACL && len(subject.SourceACLRestrictedKBs) > 0 {
+		for _, kbID := range ids {
+			if subject.SourceACLRestrictedKBs[kbID] {
+				if sourceACLRestricted == nil {
+					sourceACLRestricted = make(map[string]bool)
+				}
+				sourceACLRestricted[kbID] = true
+			}
+		}
+	}
+	var sourceACLOnly map[string]bool
+	if !subject.BypassSourceACL && len(subject.SourceACLOnlyKBs) > 0 {
+		for _, kbID := range ids {
+			if subject.SourceACLOnlyKBs[kbID] {
+				if sourceACLOnly == nil {
+					sourceACLOnly = make(map[string]bool)
+				}
+				sourceACLOnly[kbID] = true
+			}
+		}
+	}
 	scope := AuthorizationScope{
-		SubjectID:         principal.SubjectID,
-		TenantID:          principal.TenantID,
-		KnowledgeBaseIDs:  ids,
-		ResourceIDs:       ids,
-		Capabilities:      capabilities,
-		ACLVersion:        fmt.Sprintf("tenant:%s:%d", principal.TenantID, revision),
-		FolderScopes:      folderScopes,
-		WritableFolderIDs: writableFolders,
+		SubjectID:              principal.SubjectID,
+		TenantID:               principal.TenantID,
+		KnowledgeBaseIDs:       ids,
+		ResourceIDs:            ids,
+		Capabilities:           capabilities,
+		ACLVersion:             fmt.Sprintf("tenant:%s:%d", principal.TenantID, revision),
+		FolderScopes:           folderScopes,
+		WritableFolderIDs:      writableFolders,
+		BypassSourceACL:        subject.BypassSourceACL,
+		EffectiveDepartmentIDs: append([]string(nil), subject.EffectiveDepartmentIDs...),
+		EffectiveGroupIDs:      append([]string(nil), subject.EffectiveGroupIDs...),
+		SourceACLRestrictedKBs: sourceACLRestricted,
+		SourceACLOnlyKBs:       sourceACLOnly,
 	}
 	s.storeScope(ctx, principal, target, revision, scope)
 	return scope, nil
@@ -242,6 +269,20 @@ func cloneScope(scope AuthorizationScope) AuthorizationScope {
 			cloned.WritableFolderIDs[kbID] = append([]string(nil), ids...)
 		}
 	}
+	cloned.EffectiveDepartmentIDs = append([]string(nil), scope.EffectiveDepartmentIDs...)
+	cloned.EffectiveGroupIDs = append([]string(nil), scope.EffectiveGroupIDs...)
+	if scope.SourceACLRestrictedKBs != nil {
+		cloned.SourceACLRestrictedKBs = make(map[string]bool, len(scope.SourceACLRestrictedKBs))
+		for kbID, v := range scope.SourceACLRestrictedKBs {
+			cloned.SourceACLRestrictedKBs[kbID] = v
+		}
+	}
+	if scope.SourceACLOnlyKBs != nil {
+		cloned.SourceACLOnlyKBs = make(map[string]bool, len(scope.SourceACLOnlyKBs))
+		for kbID, v := range scope.SourceACLOnlyKBs {
+			cloned.SourceACLOnlyKBs[kbID] = v
+		}
+	}
 	return cloned
 }
 
@@ -260,14 +301,50 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 	if len(scope.Capabilities) > 0 && !contains(scope.Capabilities, "knowledge_base:read") {
 		return []ResourceRef{}, nil
 	}
+	// Precompute O(1) membership sets so filtering R refs across K KBs and F
+	// folders stays strict O(R + K + F).
+	kbSet := make(map[string]struct{}, len(scope.KnowledgeBaseIDs))
+	for _, kbID := range scope.KnowledgeBaseIDs {
+		kbSet[kbID] = struct{}{}
+	}
+	var folderSets map[string]map[string]struct{}
+	folderAllowed := func(kbID, folderID string) bool {
+		if folderID == "" {
+			return false
+		}
+		if folderSets == nil {
+			folderSets = make(map[string]map[string]struct{}, len(scope.FolderScopes))
+		}
+		set, built := folderSets[kbID]
+		if !built {
+			ids := scope.FolderScopes[kbID].FolderIDs
+			set = make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				set[id] = struct{}{}
+			}
+			folderSets[kbID] = set
+		}
+		_, ok := set[folderID]
+		return ok
+	}
+
 	var chunkIDs, documentIDs []string
 	chunkSeen := make(map[string]struct{})
 	docSeen := make(map[string]struct{})
+	needSourceACL := false
 	for _, ref := range refs {
-		if ref.TenantID != scope.TenantID || !contains(scope.KnowledgeBaseIDs, ref.KnowledgeBaseID) {
+		if ref.TenantID != scope.TenantID {
 			continue
 		}
-		if _, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; !restricted || ref.FolderID != "" {
+		if _, ok := kbSet[ref.KnowledgeBaseID]; !ok {
+			continue
+		}
+		kbSourceRestricted := !scope.BypassSourceACL && (scope.SourceACLRestrictedKBs[ref.KnowledgeBaseID] || scope.SourceACLOnlyKBs[ref.KnowledgeBaseID])
+		_, folderRestricted := scope.FolderScopes[ref.KnowledgeBaseID]
+		if kbSourceRestricted {
+			needSourceACL = true
+		}
+		if !kbSourceRestricted && (!folderRestricted || ref.FolderID != "") {
 			continue
 		}
 		switch ref.ResourceType {
@@ -290,9 +367,19 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 	var (
 		chunkFolders    map[string]string
 		documentFolders map[string]string
+		chunkAccess     map[string]ResourceAccessMeta
+		documentAccess  map[string]ResourceAccessMeta
 	)
 	if len(chunkIDs) > 0 || len(documentIDs) > 0 {
-		if resolver, ok := s.scopeStore.(ResourceFolderResolver); ok && s.scopeStore != nil {
+		if needSourceACL {
+			if resolver, ok := s.scopeStore.(ResourceAccessResolver); ok && s.scopeStore != nil {
+				var err error
+				chunkAccess, documentAccess, err = resolver.ResolveResourceAccess(ctx, scope, chunkIDs, documentIDs)
+				if err != nil {
+					return nil, err
+				}
+			}
+		} else if resolver, ok := s.scopeStore.(ResourceFolderResolver); ok && s.scopeStore != nil {
 			var err error
 			chunkFolders, documentFolders, err = resolver.ResolveResourceFolders(ctx, scope.TenantID, chunkIDs, documentIDs)
 			if err != nil {
@@ -302,10 +389,50 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 	}
 	result := make([]ResourceRef, 0, len(refs))
 	for _, ref := range refs {
-		if ref.TenantID != scope.TenantID || !contains(scope.KnowledgeBaseIDs, ref.KnowledgeBaseID) {
+		if ref.TenantID != scope.TenantID {
 			continue
 		}
-		if access, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; restricted {
+		if _, ok := kbSet[ref.KnowledgeBaseID]; !ok {
+			continue
+		}
+		kbSourceRestricted := !scope.BypassSourceACL && (scope.SourceACLRestrictedKBs[ref.KnowledgeBaseID] || scope.SourceACLOnlyKBs[ref.KnowledgeBaseID])
+		if kbSourceRestricted {
+			var meta ResourceAccessMeta
+			var found bool
+			switch ref.ResourceType {
+			case "chunk":
+				meta, found = chunkAccess[ref.ResourceID]
+			case "document":
+				meta, found = documentAccess[ref.ResourceID]
+			}
+			// Fail closed whenever a chunk/document cannot be resolved on a
+			// source-ACL-restricted KB (deleted, superseded, or missing resolver).
+			if (ref.ResourceType == "chunk" || ref.ResourceType == "document") && !found {
+				continue
+			}
+			if found && meta.SourceACLEnforced {
+				if !meta.SourceACLAllowed {
+					continue
+				}
+				result = append(result, ref)
+				continue
+			}
+			if scope.SourceACLOnlyKBs[ref.KnowledgeBaseID] {
+				continue
+			}
+			if _, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; restricted {
+				folderID := ref.FolderID
+				if folderID == "" && found {
+					folderID = meta.FolderID
+				}
+				if !folderAllowed(ref.KnowledgeBaseID, folderID) {
+					continue
+				}
+			}
+			result = append(result, ref)
+			continue
+		}
+		if _, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; restricted {
 			folderID := ref.FolderID
 			if folderID == "" {
 				switch ref.ResourceType {
@@ -315,7 +442,7 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 					folderID = documentFolders[ref.ResourceID]
 				}
 			}
-			if folderID == "" || !contains(access.FolderIDs, folderID) {
+			if !folderAllowed(ref.KnowledgeBaseID, folderID) {
 				continue
 			}
 		}

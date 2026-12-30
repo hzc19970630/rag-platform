@@ -233,6 +233,9 @@ type UploadInput struct {
 	PipelineID string
 	// CreateDocument creates the document row instead of requiring it to exist.
 	CreateDocument bool
+	// SourceACLEnforced marks the newly created document fail-closed under D4
+	// per-item connector ACLs from the moment the row is inserted.
+	SourceACLEnforced bool
 	// RegisterStart runs inside the registration transaction before the quota
 	// re-check. A resumable upload uses it to settle the session reservation.
 	RegisterStart  func(tx *gorm.DB) error
@@ -255,18 +258,19 @@ type UploadResult struct {
 // service, while the resulting document follows the exact same version,
 // pipeline and outbox path as a user upload.
 type ExternalUploadInput struct {
-	TenantID        string
-	KnowledgeBaseID string
-	DocumentID      string
-	FolderID        string
-	TagNames        []string
-	Filename        string
-	MimeType        string
-	Content         []byte
-	IdempotencyKey  string
-	RequestID       string
-	TraceID         string
-	ActorID         string
+	TenantID          string
+	KnowledgeBaseID   string
+	DocumentID        string
+	FolderID          string
+	TagNames          []string
+	Filename          string
+	MimeType          string
+	Content           []byte
+	SourceACLEnforced bool
+	IdempotencyKey    string
+	RequestID         string
+	TraceID           string
+	ActorID           string
 }
 
 type DocumentView struct {
@@ -447,7 +451,7 @@ func (s *Service) IngestExternal(ctx context.Context, input ExternalUploadInput)
 	}
 	upload := UploadInput{
 		KnowledgeBaseID: input.KnowledgeBaseID, DocumentID: input.DocumentID, FolderID: input.FolderID, TagNames: tagNames, Filename: input.Filename,
-		MimeType: input.MimeType, Content: input.Content, IdempotencyKey: input.IdempotencyKey,
+		MimeType: input.MimeType, Content: input.Content, SourceACLEnforced: input.SourceACLEnforced, IdempotencyKey: input.IdempotencyKey,
 		RequestID: input.RequestID, TraceID: input.TraceID, ActorID: input.ActorID,
 	}
 	if err := s.validateUpload(upload); err != nil {
@@ -530,6 +534,7 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		document = models.Document{
 			ID: documentID, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID,
 			OwnerID: principal.SubjectID, Filename: input.Filename, MimeType: mimeType, Status: StatusReceived, FolderID: input.FolderID,
+			SourceACLEnforced: input.SourceACLEnforced,
 		}
 	}
 	if !isNewDocument {
@@ -538,6 +543,7 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 				document = models.Document{
 					ID: documentID, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID,
 					OwnerID: principal.SubjectID, Filename: input.Filename, MimeType: mimeType, Status: StatusReceived, FolderID: input.FolderID,
+					SourceACLEnforced: input.SourceACLEnforced,
 				}
 				isNewDocument = true
 			} else if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -756,7 +762,7 @@ func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID
 		}
 		return DocumentView{}, fmt.Errorf("load document: %w", err)
 	}
-	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "read"); err != nil {
+	if _, err := s.authorizedDocument(ctx, principal, document, "read"); err != nil {
 		return DocumentView{}, err
 	}
 	var docTags []TagRef
@@ -795,6 +801,41 @@ func (s *Service) authorizedFolder(ctx context.Context, principal authz.Principa
 		FolderID:        folderID,
 		FolderScoped:    true,
 	}, action)
+}
+
+// authorizedDocument enforces D4 fail-closed per-document source ACLs on read
+// actions while preserving existing KB/folder write & delete rules.
+func (s *Service) authorizedDocument(ctx context.Context, principal authz.Principal, document models.Document, action string) (models.KnowledgeBase, error) {
+	if action == "read" && document.SourceACLEnforced {
+		scope, err := s.authz.BuildScope(ctx, principal, authz.QueryTarget{KnowledgeBaseID: document.KnowledgeBaseID})
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		if !scope.BypassSourceACL {
+			allowed, err := s.authz.CanRead(ctx, scope, authz.ResourceRef{
+				TenantID:        principal.TenantID,
+				KnowledgeBaseID: document.KnowledgeBaseID,
+				FolderID:        document.FolderID,
+				ResourceID:      document.ID,
+				ResourceType:    "document",
+			})
+			if err != nil {
+				return models.KnowledgeBase{}, err
+			}
+			if !allowed {
+				return models.KnowledgeBase{}, apperror.ErrForbidden
+			}
+		}
+		var knowledgeBase models.KnowledgeBase
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", document.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return models.KnowledgeBase{}, apperror.ErrNotFound
+			}
+			return models.KnowledgeBase{}, fmt.Errorf("load knowledge base: %w", err)
+		}
+		return knowledgeBase, nil
+	}
+	return s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, action)
 }
 
 func (s *Service) authorizedTarget(ctx context.Context, principal authz.Principal, target authz.ResourceTarget, action string) (models.KnowledgeBase, error) {

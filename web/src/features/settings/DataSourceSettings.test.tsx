@@ -180,4 +180,80 @@ describe("DataSourceSettings (B7b)", () => {
     await waitFor(() => expect(screen.getByText(i18n.t("dataSource.readOnlyHint"))).toBeTruthy());
     expect(screen.queryByRole("button", { name: i18n.t("dataSource.add") })).toBeNull();
   });
+
+  it("renders dynamic external plugin types, ACL mode badge, and opens permissions mapping modal (D4)", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/connector-types")) {
+        return new Response(JSON.stringify({
+          types: [
+            { type: "http_manifest", displayName: "HTTP Manifest", builtin: true, supportsSourceAcl: true, supportedCredentialTypes: ["none", "bearer"] },
+            { type: "his_emr_plugin", displayName: "HIS 病历插件", description: "Hospital EMR external plugin", builtin: false, supportsSourceAcl: true, supportedCredentialTypes: ["none", "header"] },
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/folders")) {
+        return new Response(JSON.stringify({
+          items: [
+            { id: "fld-1", tenantId: "t1", knowledgeBaseId: "kb-1", parentId: "", name: "风控目录", path: "/风控目录", createdAt: "2026-12-01T00:00:00Z", updatedAt: "2026-12-01T00:00:00Z" },
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/connectors")) {
+        return new Response(JSON.stringify({
+          connectors: [
+            {
+              id: "conn-plugin",
+              tenantId: "t1",
+              knowledgeBaseId: "kb-1",
+              name: "院内 HIS 知识库",
+              type: "his_emr_plugin",
+              enabled: true,
+              hasCredential: false,
+              syncIntervalSeconds: 900,
+              config: {
+                aclMode: "source_item_acl",
+                pluginConfig: { departmentCode: "cardiology" },
+              },
+              createdAt: "2026-12-01T00:00:00Z",
+              updatedAt: "2026-12-01T00:00:00Z",
+            },
+          ],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/runs")) {
+        return new Response(JSON.stringify({ runs: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/connectors/conn-plugin/permissions")) {
+        return new Response(JSON.stringify({
+          connectorId: "conn-plugin",
+          knowledgeBaseId: "kb-1",
+          aclMode: "source_item_acl",
+          aclVersion: 3,
+          effectiveAcl: "Enforced per-document source ACLs",
+          itemAclSummary: {
+            enforcedDocuments: 12,
+            totalGrants: 28,
+            distinctPrincipals: 4,
+            unmappedDocuments: 1,
+          },
+          unmappedKeys: ["legacy-unknown-grp"],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderPanel(<DataSourceSettings knowledgeBaseId="kb-1" knowledgeBaseName="临床库" canOperate />);
+
+    await waitFor(() => expect(screen.getByText("院内 HIS 知识库")).toBeTruthy());
+    expect(screen.getByText("HIS 病历插件")).toBeTruthy();
+    expect(screen.getByText(i18n.t("dataSource.externalPluginBadge"))).toBeTruthy();
+    expect(screen.getByText(i18n.t("enum.acl_mode.source_item_acl"))).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("dataSource.permissions") }));
+    await waitFor(() => expect(screen.getByText("legacy-unknown-grp")).toBeTruthy());
+    expect(screen.getByText("12")).toBeTruthy();
+    expect(screen.getByText("28")).toBeTruthy();
+  });
 });

@@ -48,8 +48,6 @@ const (
 	ModeScheduled = "scheduled"
 	ModeResume    = "resume"
 
-	ACLModeKnowledgeBase = "knowledge_base"
-
 	defaultMaxItemsPerRun = 500
 	hardMaxItemsPerRun    = 5000
 )
@@ -60,15 +58,18 @@ type ConnectorConfig struct {
 	ManifestURL       string  `json:"manifestUrl,omitempty"`
 	RequestsPerSecond float64 `json:"requestsPerSecond,omitempty"`
 	MaxItemsPerRun    int     `json:"maxItemsPerRun"`
-	// ACLMode is the source-to-platform permission mapping. Synced documents
-	// inherit the knowledge-base ACL (and optional target folder ACL when
-	// TargetFolderID is set).
+	// ACLMode controls source-to-platform permission mapping:
+	//   - knowledge_base: inherit KB / target folder ACL (default)
+	//   - external_group_mapping: sync external groups/departments onto targetFolderId
+	//   - source_item_acl: enforce per-document source ACLs fail-closed
 	ACLMode        string               `json:"aclMode"`
+	ACLMapping     *ACLMappingConfig    `json:"aclMapping,omitempty"`
 	TargetFolderID string               `json:"targetFolderId,omitempty"`
 	TargetTagNames []string             `json:"targetTagNames,omitempty"`
 	S3             *S3ConnectorConfig   `json:"s3,omitempty"`
 	EnterpriseDMS  *EnterpriseDMSConfig `json:"enterpriseDms,omitempty"`
 	WebDAV         *WebDAVConfig        `json:"webdav,omitempty"`
+	PluginConfig   map[string]any       `json:"pluginConfig,omitempty"`
 }
 
 type CredentialInput struct {
@@ -145,17 +146,20 @@ type PermissionMemberView struct {
 	Role   string `json:"role"`
 }
 
-// PermissionMappingView states explicitly that the source has no per-item ACL
-// and that synced documents are governed by the knowledge-base membership. It
-// is the contract operators see instead of an invented document-level ACL.
+// PermissionMappingView reports the effective authorization boundary and D4
+// connector-managed ACL sync state for one connector.
 type PermissionMappingView struct {
-	ConnectorID     string                 `json:"connectorId"`
-	KnowledgeBaseID string                 `json:"knowledgeBaseId"`
-	SourceACL       string                 `json:"sourceAcl"`
-	EffectiveACL    string                 `json:"effectiveAcl"`
-	ACLMode         string                 `json:"aclMode"`
-	ACLVersion      int64                  `json:"aclVersion"`
-	Members         []PermissionMemberView `json:"members"`
+	ConnectorID         string                   `json:"connectorId"`
+	KnowledgeBaseID     string                   `json:"knowledgeBaseId"`
+	SourceACL           string                   `json:"sourceAcl"`
+	EffectiveACL        string                   `json:"effectiveAcl"`
+	ACLMode             string                   `json:"aclMode"`
+	ACLVersion          int64                    `json:"aclVersion"`
+	TargetFolderID      string                   `json:"targetFolderId,omitempty"`
+	Members             []PermissionMemberView   `json:"members"`
+	ManagedFolderGrants []ManagedFolderGrantView `json:"managedFolderGrants,omitempty"`
+	ItemACLSummary      *ItemACLSummaryView      `json:"itemAclSummary,omitempty"`
+	UnmappedKeys        []string                 `json:"unmappedKeys,omitempty"`
 }
 
 // Service is the dependency container shared by the datasource managers.
@@ -182,6 +186,7 @@ func NewService(db *gorm.DB, authorizer *authz.Service, cipher *secrets.Cipher, 
 	fetcher := NewFetcher(fetchOptions)
 	service := &Service{db: db, authz: authorizer, cipher: cipher, fetcher: fetcher, ingestion: ingestionService, maxItemsLimit: maxItemsPerRun}
 	service.worker = NewWorker(db, cipher, fetcher, ingestionService)
+	service.worker.SetAuthorizer(authorizer)
 	service.connectors = &ConnectorManager{Service: service}
 	service.runs = &SyncRunManager{Service: service}
 	service.maintenance = &MaintenanceManager{Service: service}
