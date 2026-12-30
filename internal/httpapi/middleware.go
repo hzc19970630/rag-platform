@@ -91,6 +91,10 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 					}
 				}
 			}
+			if principal.MustChangePassword && !allowedWhilePasswordChangeRequired(c) {
+				writeError(c, apperror.ErrPasswordChangeRequired)
+				return
+			}
 			c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
 			runWithTenantTx(c, deps.DB, principal.TenantID)
 			return
@@ -122,6 +126,17 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 		c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID, DevIdentity: true})
 		runWithTenantTx(c, deps.DB, principal.TenantID)
 	}
+}
+
+func allowedWhilePasswordChangeRequired(c *gin.Context) bool {
+	fullPath := c.FullPath()
+	if c.Request.Method == http.MethodGet && fullPath == "/api/v1/me" {
+		return true
+	}
+	if c.Request.Method == http.MethodPost && fullPath == "/api/v1/auth/local/change-password" {
+		return true
+	}
+	return false
 }
 
 func mcpMetricToolLabel(tool string) string {

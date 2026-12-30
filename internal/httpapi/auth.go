@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/identity"
+	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
 
@@ -46,6 +47,15 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.JSON(http.StatusOK, httpapi.AuditEventList{Items: views.AuditEvents(rows)})
 	})
 
+	localLoginLimit := cfg.Auth.LocalAdmin.RateLimitPerMinute
+	if localLoginLimit <= 0 {
+		localLoginLimit = 5
+	}
+	localAuthLimiter := mw.Limiter
+	if localAuthLimiter == nil {
+		localAuthLimiter = ratelimit.New(localLoginLimit)
+	}
+
 	auth := api.Group("/auth")
 	auth.GET("/config", func(c *gin.Context) {
 		c.JSON(http.StatusOK, views.AuthConfig(
@@ -53,6 +63,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			deps.Identity.OIDCIssuer(),
 			deps.Identity.LDAPEnabled(),
 			deps.Identity.SCIMEnabled(),
+			deps.Identity.LocalAdminEnabled(),
 			cfg.Auth.DevAuthEnabled && (cfg.AppEnv == "development" || cfg.AppEnv == "test"),
 			cfg.Auth.CookieName,
 			cfg.Auth.SessionTTLSeconds,
@@ -116,6 +127,79 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
 		c.JSON(http.StatusOK, views.DevLogin(result))
 	})
+	auth.POST("/local/login", func(c *gin.Context) {
+		if !deps.Identity.LocalAdminEnabled() {
+			writeError(c, apperror.ErrNotFound)
+			return
+		}
+		var input httpapi.LocalLoginRequest
+		if err := c.ShouldBindJSON(&input); err != nil {
+			writeError(c, err)
+			return
+		}
+		ip := clientIP(c)
+		emailKey := strings.ToLower(strings.TrimSpace(input.Email))
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("local_login:ip:"+ip, localLoginLimit); !allowed {
+			logger.Warn("local_admin_login_rate_limited", "scope", "ip", "ip", ip)
+			writeRateLimited(c, retryAfter)
+			return
+		}
+		if len(emailKey) > 255 {
+			writeError(c, apperror.ErrUnauthenticated)
+			return
+		}
+		if emailKey != "" {
+			if allowed, retryAfter := localAuthLimiter.AllowWithLimit("local_login:email:"+emailKey, localLoginLimit); !allowed {
+				logger.Warn("local_admin_login_rate_limited", "scope", "email", "ip", ip)
+				writeRateLimited(c, retryAfter)
+				return
+			}
+		}
+		result, err := deps.Identity.LoginLocal(c.Request.Context(), input.Email, input.Password, input.TenantID, c.Request.UserAgent(), ip)
+		if err != nil {
+			logger.Warn("local_admin_login_failed", "ip", ip, "error", err)
+			writeError(c, err)
+			return
+		}
+		setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
+		c.JSON(http.StatusOK, views.DevLogin(result))
+	})
+	auth.POST("/local/change-password",
+		func(c *gin.Context) {
+			if !deps.Identity.LocalAdminEnabled() {
+				writeError(c, apperror.ErrNotFound)
+				return
+			}
+			c.Next()
+		},
+		authenticationMiddleware(cfg, mw),
+		func(c *gin.Context) {
+			if !requireSessionCredential(c) {
+				return
+			}
+			access := accessContext(c)
+			if access.DevIdentity {
+				writeError(c, apperror.ErrForbidden)
+				return
+			}
+			if allowed, retryAfter := localAuthLimiter.AllowWithLimit("local_pwchange:user:"+access.Principal.SubjectID, localLoginLimit); !allowed {
+				writeRateLimited(c, retryAfter)
+				return
+			}
+			var input httpapi.LocalPasswordChangeRequest
+			if err := c.ShouldBindJSON(&input); err != nil {
+				writeError(c, err)
+				return
+			}
+			result, err := deps.Identity.ChangeLocalPassword(c.Request.Context(), access.Principal, input.CurrentPassword, input.NewPassword, c.Request.UserAgent(), clientIP(c))
+			if err != nil {
+				writeError(c, err)
+				return
+			}
+			setSessionCookie(c, cfg, result.Token, result.ExpiresAt)
+			c.JSON(http.StatusOK, views.DevLogin(result))
+		},
+	)
 	auth.POST("/dev-login", func(c *gin.Context) {
 		if !cfg.Auth.DevAuthEnabled || (cfg.AppEnv != "development" && cfg.AppEnv != "test") {
 			writeError(c, apperror.ErrNotFound)

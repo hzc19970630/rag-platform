@@ -238,6 +238,11 @@ func LoadFrom(lookup Lookup) Config {
 				GroupRoleMap: value(lookup, "SCIM_GROUP_ROLE_MAP", ""),
 				DefaultRole:  strings.TrimSpace(value(lookup, "SCIM_DEFAULT_ROLE", "")),
 			},
+			LocalAdmin: LocalAdminConfig{
+				Enabled:            reader.boolean("LOCAL_ADMIN_LOGIN_ENABLED", false),
+				RateLimitPerMinute: int(reader.positive("LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE", 5)),
+				PasswordMinLength:  int(reader.positive("LOCAL_ADMIN_PASSWORD_MIN_LENGTH", 12)),
+			},
 		},
 		MCP: MCPConfig{
 			RemoteEnabled:               reader.boolean("MCP_REMOTE_ENABLED", true),
@@ -532,7 +537,7 @@ func (c Config) validateComponentRequired(component string) error {
 			"DATABASE_URL": c.DatabaseURL, "DOCREADER_GRPC_ADDR": c.DocreaderAddr,
 			"S3_ENDPOINT": c.S3Endpoint, "S3_BUCKET": c.S3Bucket, "S3_ACCESS_KEY": c.S3AccessKey, "S3_SECRET_KEY": c.S3SecretKey,
 		}
-	case "migrate", "seed", "embedctl":
+	case "migrate", "seed", "embedctl", "adminctl":
 		required = map[string]string{"DATABASE_URL": c.DatabaseURL}
 	default:
 		return fmt.Errorf("unknown configuration component %q", component)
@@ -611,7 +616,7 @@ func (c Config) validateTenantRLS(component string) error {
 		if maintenanceRole == role {
 			return fmt.Errorf("MAINTENANCE_DATABASE_URL must use a different role than DATABASE_URL when TENANT_RLS_MODE=enforce")
 		}
-	case "migrate", "seed", "embedctl":
+	case "migrate", "seed", "embedctl", "adminctl":
 		if strings.TrimSpace(c.AdminDatabaseURL) == "" {
 			return fmt.Errorf("ADMIN_DATABASE_URL is required for %s when TENANT_RLS_MODE=enforce", component)
 		}

@@ -1260,7 +1260,7 @@ func syncGlobalUserFromSCIMTx(tx *gorm.DB, tenantID string, current models.SCIMU
 		return nil
 	}
 	if err := tx.Model(&models.User{}).
-		Where("id = ?", current.UserID).
+		Where("id = ? AND auth_source <> ?", current.UserID, models.AuthSourceLocal).
 		Updates(map[string]any{
 			"email":        current.Email,
 			"display_name": firstNonEmpty(current.DisplayName, current.UserName, current.Email),
@@ -1273,7 +1273,7 @@ func syncGlobalUserFromSCIMTx(tx *gorm.DB, tenantID string, current models.SCIMU
 
 func findOrCreateGlobalUserForSCIMTx(tx *gorm.DB, input SCIMUserInput, now time.Time) (models.User, error) {
 	var existing models.User
-	err := tx.Where("LOWER(email) = ?", strings.ToLower(input.Email)).First(&existing).Error
+	err := tx.Where("LOWER(email) = ? AND auth_source <> ?", strings.ToLower(input.Email), models.AuthSourceLocal).First(&existing).Error
 	if err == nil {
 		return existing, nil
 	}
@@ -1288,6 +1288,7 @@ func findOrCreateGlobalUserForSCIMTx(tx *gorm.DB, input SCIMUserInput, now time.
 		ID:          id,
 		Email:       input.Email,
 		DisplayName: firstNonEmpty(input.DisplayName, input.UserName, input.Email),
+		AuthSource:  models.AuthSourceExternal,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}

@@ -28,12 +28,14 @@ func MeWithMCP(principal authz.Principal, scope authz.AuthorizationScope, develo
 
 func Principal(principal authz.Principal) httpapi.PrincipalView {
 	return httpapi.PrincipalView{
-		SubjectID:       principal.SubjectID,
-		TenantID:        principal.TenantID,
-		Capabilities:    cloneStrings(principal.Capabilities),
-		CredentialType:  principal.CredentialType,
-		CredentialID:    principal.CredentialID,
-		AllowedMCPTools: cloneStrings(principal.APIKeyAllowedMCPTools),
+		SubjectID:          principal.SubjectID,
+		TenantID:           principal.TenantID,
+		Capabilities:       cloneStrings(principal.Capabilities),
+		CredentialType:     principal.CredentialType,
+		CredentialID:       principal.CredentialID,
+		AllowedMCPTools:    cloneStrings(principal.APIKeyAllowedMCPTools),
+		AuthSource:         principal.AuthSource,
+		MustChangePassword: principal.MustChangePassword,
 	}
 }
 
@@ -67,15 +69,16 @@ func Scope(scope authz.AuthorizationScope) httpapi.ScopeView {
 	}
 }
 
-func AuthConfig(oidcEnabled bool, oidcIssuer string, ldapEnabled bool, scimEnabled bool, devAuthEnabled bool, cookieName string, sessionTTLSeconds int) httpapi.AuthConfig {
+func AuthConfig(oidcEnabled bool, oidcIssuer string, ldapEnabled bool, scimEnabled bool, localAdminEnabled bool, devAuthEnabled bool, cookieName string, sessionTTLSeconds int) httpapi.AuthConfig {
 	return httpapi.AuthConfig{
-		OIDCEnabled:     oidcEnabled,
-		OIDCIssuer:      oidcIssuer,
-		LDAPEnabled:     ldapEnabled,
-		SCIMEnabled:     scimEnabled,
-		DevAuthEnabled:  devAuthEnabled,
-		SessionCookie:   cookieName,
-		SessionTTLHours: sessionTTLSeconds / 3600,
+		OIDCEnabled:       oidcEnabled,
+		OIDCIssuer:        oidcIssuer,
+		LDAPEnabled:       ldapEnabled,
+		SCIMEnabled:       scimEnabled,
+		LocalAdminEnabled: localAdminEnabled,
+		DevAuthEnabled:    devAuthEnabled,
+		SessionCookie:     cookieName,
+		SessionTTLHours:   sessionTTLSeconds / 3600,
 	}
 }
 

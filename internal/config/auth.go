@@ -28,6 +28,16 @@ type AuthConfig struct {
 	OIDC                OIDCConfig
 	LDAP                LDAPConfig
 	SCIM                SCIMConfig
+	LocalAdmin          LocalAdminConfig
+}
+
+// LocalAdminConfig controls the B25 break-glass local bootstrap administrator
+// login path. It is disabled by default so IdP (OIDC/LDAP) remains the primary
+// authentication boundary unless a customer explicitly opts in.
+type LocalAdminConfig struct {
+	Enabled            bool
+	RateLimitPerMinute int
+	PasswordMinLength  int
 }
 
 // SCIMConfig enables RFC 7643/7644 SCIM 2.0 user and group provisioning.
@@ -100,6 +110,9 @@ func (a AuthConfig) Validate(appEnv string) error {
 		return err
 	}
 	if err := a.validateSCIM(); err != nil {
+		return err
+	}
+	if err := a.validateLocalAdmin(); err != nil {
 		return err
 	}
 	if appEnv == "production" {
@@ -181,6 +194,16 @@ func (a AuthConfig) validateSCIM() error {
 	return validateGroupRoleSettings(a.SCIM.GroupRoleMap, a.SCIM.DefaultRole, "SCIM_GROUP_ROLE_MAP", "SCIM_DEFAULT_ROLE")
 }
 
+func (a AuthConfig) validateLocalAdmin() error {
+	if a.LocalAdmin.RateLimitPerMinute != 0 && (a.LocalAdmin.RateLimitPerMinute < 1 || a.LocalAdmin.RateLimitPerMinute > 60) {
+		return fmt.Errorf("LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE must be between 1 and 60")
+	}
+	if a.LocalAdmin.PasswordMinLength != 0 && (a.LocalAdmin.PasswordMinLength < 12 || a.LocalAdmin.PasswordMinLength > 128) {
+		return fmt.Errorf("LOCAL_ADMIN_PASSWORD_MIN_LENGTH must be between 12 and 128")
+	}
+	return nil
+}
+
 func (a AuthConfig) validateProduction() error {
 	if !a.SigningKeysExplicit {
 		return fmt.Errorf("JWT_SIGNING_KEYS must be set explicitly in production")
@@ -194,8 +217,8 @@ func (a AuthConfig) validateProduction() error {
 	if isRepositoryDefaultSecret(a.APIKeyPepper) {
 		return fmt.Errorf("API_KEY_PEPPER must not use a repository default value in production")
 	}
-	if !a.OIDC.Enabled && !a.LDAP.Enabled {
-		return fmt.Errorf("OIDC_ENABLED or LDAP_ENABLED must be true in production")
+	if !a.OIDC.Enabled && !a.LDAP.Enabled && !a.LocalAdmin.Enabled {
+		return fmt.Errorf("OIDC_ENABLED, LDAP_ENABLED or LOCAL_ADMIN_LOGIN_ENABLED must be true in production")
 	}
 	if a.DevAuthEnabled {
 		return fmt.Errorf("DEV_AUTH_ENABLED must be false in production")

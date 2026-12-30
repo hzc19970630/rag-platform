@@ -96,6 +96,9 @@ data:
   SCIM_ENABLED: {{ .Values.app.scim.enabled | quote }}
   SCIM_GROUP_ROLE_MAP: {{ .Values.app.scim.groupRoleMap | quote }}
   SCIM_DEFAULT_ROLE: {{ .Values.app.scim.defaultRole | quote }}
+  LOCAL_ADMIN_LOGIN_ENABLED: {{ .Values.app.localAdmin.enabled | quote }}
+  LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE: {{ .Values.app.localAdmin.loginRateLimitPerMinute | quote }}
+  LOCAL_ADMIN_PASSWORD_MIN_LENGTH: {{ .Values.app.localAdmin.passwordMinLength | quote }}
   MCP_REMOTE_ENABLED: {{ .Values.app.mcp.remoteEnabled | quote }}
   MCP_REMOTE_STATELESS: {{ .Values.app.mcp.remoteStateless | quote }}
   MCP_REMOTE_SESSION_TIMEOUT_SECONDS: {{ .Values.app.mcp.remoteSessionTimeoutSeconds | quote }}

@@ -237,6 +237,21 @@ Two bounds keep the model calls small enough for slow gateways:
   sample questions. Model credentials and endpoints remain in Administration →
   Model providers or env/YAML.
 
+## Break-glass local administrator (B25)
+
+When an air-gapped or private deployment has no OIDC/LDAP IdP and explicitly
+declines deploying one, set `LOCAL_ADMIN_LOGIN_ENABLED=true` (defaults to
+`false` in every profile) and provision a tenant owner offline with
+`adminctl bootstrap --tenant-id ... --email ... --password-stdin`.
+
+- `LOCAL_ADMIN_LOGIN_ENABLED` (default `false`): enables `/api/v1/auth/local/*`
+  for `auth_source=local` accounts only. Setting it back to `false` returns
+  `404` on those routes and immediately invalidates active local sessions.
+- `LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE` (default `5`, range `1–60`): per-IP
+  and per-email fixed-window brute-force limit backed by `RATE_LIMIT_BACKEND`.
+- `LOCAL_ADMIN_PASSWORD_MIN_LENGTH` (default `12`, range `12–128`): minimum
+  password length (plus at least 3 of uppercase/lowercase/digit/symbol).
+
 ## Adding a field
 
 1. Add the declaration to `internal/configschema/schema.go` (default, range,

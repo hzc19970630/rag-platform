@@ -14,6 +14,13 @@ type AuthOptions struct {
 	OIDC              OIDCOptions
 	LDAP              LDAPOptions
 	SCIM              SCIMOptions
+	LocalAdmin        LocalAdminOptions
+}
+
+type LocalAdminOptions struct {
+	Enabled            bool
+	RateLimitPerMinute int
+	PasswordMinLength  int
 }
 
 type SCIMOptions struct {

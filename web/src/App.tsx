@@ -6,8 +6,9 @@ import { lazy, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ApiError } from "./api/client";
-import { useMe } from "./api/hooks";
+import { queryKeys, useMe } from "./api/hooks";
 import { AppShell } from "./components/AppShell";
+import { ForcePasswordChangeView } from "./components/ForcePasswordChangeView";
 import i18n from "./i18n";
 import { LoginPage } from "./pages/LoginPage";
 import { SessionProvider } from "./session";
@@ -56,6 +57,16 @@ function ProtectedShell() {
     );
   }
   if (!me.data) return <Navigate to="/login" replace />;
+  if (me.data.principal.mustChangePassword) {
+    return (
+      <ForcePasswordChangeView
+        onCompleted={async () => {
+          await queryClient.invalidateQueries({ queryKey: queryKeys.me });
+          await me.refetch();
+        }}
+      />
+    );
+  }
   return (
     <SessionProvider value={me.data}>
       <AppShell />

@@ -107,7 +107,7 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 		err = nil
 		if directory.Email != "" {
 			var byEmail models.User
-			if lookupErr := s.db.WithContext(ctx).Where("LOWER(email) = ?", strings.ToLower(directory.Email)).First(&byEmail).Error; lookupErr == nil {
+			if lookupErr := s.db.WithContext(ctx).Where("LOWER(email) = ? AND auth_source <> ?", strings.ToLower(directory.Email), models.AuthSourceLocal).First(&byEmail).Error; lookupErr == nil {
 				byEmail.LDAPDN = directory.DN
 				byEmail.DisplayName = firstNonEmpty(directory.Name, byEmail.DisplayName)
 				if updateErr := s.db.WithContext(ctx).Save(&byEmail).Error; updateErr != nil {

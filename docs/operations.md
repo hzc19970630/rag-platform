@@ -744,3 +744,22 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
   - **检索与问答护栏**：FAQ 证据块以 `evidenceKind=faq_pair` 作为一等证据进入 BM25 + 向量混合检索、引用校验与 M3 拒答；`ChunkExpander` 自动跳过 `faq:` 片段的相邻兄弟块扩展，避免无关问答污染上下文；`POST /api/v1/search` 与 `POST /api/v1/sessions/:id/messages` 均支持可选 `tagIds` 过滤（携带 `tagIds` 时问答禁用未按标签过滤的 `tableFallback`/工具表旁路），且始终与租户 RLS、知识库及目录/部门 ACL 取交集，绝不扩大权限。
   - **单条修订与导出**：因 `table_asset_id` 为空，每条 FAQ 天然支持 B24 不可变分块修订与单块局部重嵌入；文档详情页除原文件下载（`GET /documents/:id/preview`）外，还复用 `/documents/:id/chunks` 提供最新修订的 UTF-8 BOM CSV 与 Markdown 导出（可无损往返重导入）。
 - **实栈验收命令**：`make b26-acceptance`（`scripts/b26_acceptance.sh`）。
+
+## 26. 本地 Bootstrap 应急管理员（B25）
+
+- **适用前提与安全边界**：生产首日默认仍应接入企业 IdP（随包 `deploy/keycloak` OIDC 或现有 LDAP/AD + SCIM 2.0）；仅当客户现场无可用 IdP 且明确拒绝部署时，才启用 B25 break-glass 本地管理员。**绝不提供公开注册、邀请链接、网页找回密码或本地多管理员自助增删界面**。
+- **默认关闭**：`LOCAL_ADMIN_LOGIN_ENABLED` 默认 `false`；关闭状态下 `GET /api/v1/auth/config` 返回 `localAdminEnabled: false`，`POST /api/v1/auth/local/login` 与 `POST /api/v1/auth/local/change-password` 恒返回 `404`，前端登录页完全隐藏本地登录入口，且已有 `auth_source=local` 会话会被立即吊销失效。
+- **离线初始化与恢复（`adminctl`）**：镜像内置 `/usr/local/bin/adminctl`（刻意不提供明文 `--password` 命令行参数以防进程列表与 shell history 泄漏，仅接受 `--password-stdin` 或 `--generate-password`）：
+  ```bash
+  # 创建租户与 auth_source=local 初始 owner（must_change_password=true）
+  printf '%s\n' '<初始强密码>' | docker compose exec -T api /usr/local/bin/adminctl \
+    bootstrap --tenant-id org-01 --tenant-name "示例机构" --email admin@org.local --password-stdin
+
+  # 查看全部本地应急管理员状态（永不输出密码哈希）
+  docker compose exec -T api /usr/local/bin/adminctl status
+
+  # 密码遗忘时离线重置（吊销全部旧会话并重新强制首登改密）
+  docker compose exec -T api /usr/local/bin/adminctl reset-password --email admin@org.local --generate-password
+  ```
+- **首登强制改密、限流与审计**：开启 `LOCAL_ADMIN_LOGIN_ENABLED=true` 后，仅 `auth_source=local` 账号允许经 `/api/v1/auth/local/login` 登录（Argon2id `64 MiB / t=3 / p=4` 恒定时间校验，双维度 IP+邮箱按 `LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE` 默认 `5/min` 限流并返回 `429` + `Retry-After`）。`must_change_password=true` 期间服务端中间件仅放行 `/api/v1/me`、`/api/v1/auth/local/change-password` 与 `/api/v1/auth/logout`，其余业务接口一律返回 `403 password_change_required`；改密后吊销全部旧会话并签发新 Cookie。登录、初始化、改密与重置均写入防篡改 `audit_logs`（`local_admin_login` / `local_admin_bootstrapped` / `local_admin_password_changed` / `local_admin_password_reset`）。
+- **实栈验收命令**：`make b25-acceptance`（`scripts/b25_acceptance.sh`，隔离 PostgreSQL + `TENANT_RLS_MODE=enforce`）。

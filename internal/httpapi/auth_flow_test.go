@@ -447,3 +447,112 @@ func TestOIDCCallbackClaimRoleSyncAndAuthzInvalidation(t *testing.T) {
 		t.Fatalf("session after unmapped group denial = %d, want 401", afterDeny.Code)
 	}
 }
+
+func TestLocalAdminHTTPFlowRateLimitAndForcedPasswordChange(t *testing.T) {
+	// 1. Default-off router must return 404 for local login and hide localAdminEnabled.
+	offRouter, _ := newAuthFlowRouter(t)
+	cfgResp := authRequest(t, offRouter, http.MethodGet, "/api/v1/auth/config", "")
+	if cfgResp.Code != http.StatusOK {
+		t.Fatalf("auth/config = %d", cfgResp.Code)
+	}
+	var offCfg httpapi.AuthConfig
+	if err := json.Unmarshal(cfgResp.Body.Bytes(), &offCfg); err != nil {
+		t.Fatalf("decode auth/config: %v", err)
+	}
+	if offCfg.LocalAdminEnabled {
+		t.Fatal("localAdminEnabled must be false by default")
+	}
+	if resp := authRequest(t, offRouter, http.MethodPost, "/api/v1/auth/local/login", `{"email":"a@b.test","password":"InitPassword#2026!"}`); resp.Code != http.StatusNotFound {
+		t.Fatalf("disabled local login = %d, want 404", resp.Code)
+	}
+	if resp := authRequest(t, offRouter, http.MethodPost, "/api/v1/auth/local/change-password", `{"currentPassword":"InitPassword#2026!","newPassword":"RotatedStrong#2026!"}`); resp.Code != http.StatusNotFound {
+		t.Fatalf("disabled local change-password = %d, want 404", resp.Code)
+	}
+
+	// 2. Enabled router with rate limit = 3/min.
+	_, _, db := newTenantHTTPTest(t)
+	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.SCIMUser{}, &models.AuthorizationRevision{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if _, err := identity.BootstrapLocalAdmin(t.Context(), db, identity.BootstrapLocalAdminInput{
+		TenantID: "tenant-local", TenantName: "Break Glass Org",
+		Email: "admin@local.test", Password: "InitPassword#2026!",
+	}); err != nil {
+		t.Fatalf("BootstrapLocalAdmin: %v", err)
+	}
+	identities, err := identity.NewService(db, identity.AuthOptions{
+		SigningKeys: []string{"test:secret-key-32-chars-minimum-123456"}, ActiveKeyID: "test", SessionTTLSeconds: 3600,
+		APIKeyPepper: "test-pepper",
+		LocalAdmin:   identity.LocalAdminOptions{Enabled: true, RateLimitPerMinute: 3, PasswordMinLength: 12},
+	})
+	if err != nil {
+		t.Fatalf("identity service: %v", err)
+	}
+	authzService, err := authz.NewService(authz.NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("authz service: %v", err)
+	}
+	cfg := config.Config{
+		AppEnv: "test",
+		Auth: config.AuthConfig{
+			CookieName: "rag_session",
+			LocalAdmin: config.LocalAdminConfig{Enabled: true, RateLimitPerMinute: 3, PasswordMinLength: 12},
+		},
+	}
+	router := gin.New()
+	RegisterRoutes(router, cfg, RouteDeps{
+		Identity: identities, Authorization: authzService, Limiter: ratelimit.New(600),
+	}, slog.Default())
+
+	// Initial login succeeds with mustChangePassword=true.
+	loginResp := authRequest(t, router, http.MethodPost, "/api/v1/auth/local/login", `{"email":"admin@local.test","password":"InitPassword#2026!"}`)
+	if loginResp.Code != http.StatusOK {
+		t.Fatalf("local login = %d, want 200: %s", loginResp.Code, loginResp.Body.String())
+	}
+	var loginBody httpapi.DevLoginResponse
+	if err := json.Unmarshal(loginResp.Body.Bytes(), &loginBody); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if !loginBody.Principal.MustChangePassword || loginBody.Principal.AuthSource != models.AuthSourceLocal {
+		t.Fatalf("unexpected principal: %+v", loginBody.Principal)
+	}
+	firstCookie := responseCookie(t, loginResp, "rag_session")
+
+	// While mustChangePassword=true, /me works, but /tenant/members and /auth/refresh are blocked with 403 password_change_required.
+	if meResp := authRequest(t, router, http.MethodGet, "/api/v1/me", "", firstCookie); meResp.Code != http.StatusOK {
+		t.Fatalf("/me while mustChangePassword = %d, want 200: %s", meResp.Code, meResp.Body.String())
+	}
+	blocked := authRequest(t, router, http.MethodGet, "/api/v1/tenant/members", "", firstCookie)
+	if blocked.Code != http.StatusForbidden || !strings.Contains(blocked.Body.String(), "password_change_required") {
+		t.Fatalf("expected 403 password_change_required on protected route, got %d: %s", blocked.Code, blocked.Body.String())
+	}
+	if refResp := authRequest(t, router, http.MethodPost, "/api/v1/auth/refresh", "", firstCookie); refResp.Code != http.StatusForbidden {
+		t.Fatalf("/auth/refresh while mustChangePassword = %d, want 403", refResp.Code)
+	}
+
+	// Change password rotates cookie and unlocks protected endpoints.
+	changeResp := authRequest(t, router, http.MethodPost, "/api/v1/auth/local/change-password",
+		`{"currentPassword":"InitPassword#2026!","newPassword":"RotatedStrong#2026!"}`, firstCookie)
+	if changeResp.Code != http.StatusOK {
+		t.Fatalf("change-password = %d, want 200: %s", changeResp.Code, changeResp.Body.String())
+	}
+	rotatedCookie := responseCookie(t, changeResp, "rag_session")
+	if oldCheck := authRequest(t, router, http.MethodGet, "/api/v1/me", "", firstCookie); oldCheck.Code != http.StatusUnauthorized {
+		t.Fatalf("prior cookie must be revoked after password change, got %d", oldCheck.Code)
+	}
+	if unlocked := authRequest(t, router, http.MethodGet, "/api/v1/tenant/members", "", rotatedCookie); unlocked.Code != http.StatusOK {
+		t.Fatalf("unlocked tenant/members = %d, want 200: %s", unlocked.Code, unlocked.Body.String())
+	}
+
+	// Rate limit (3/min per IP): 1 successful login already consumed slot #1; next 2 fail 401, 4th returns 429 + Retry-After.
+	for attempt := 2; attempt <= 3; attempt++ {
+		bad := authRequest(t, router, http.MethodPost, "/api/v1/auth/local/login", `{"email":"admin@local.test","password":"BadPassword#2026!"}`)
+		if bad.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d = %d, want 401", attempt, bad.Code)
+		}
+	}
+	limited := authRequest(t, router, http.MethodPost, "/api/v1/auth/local/login", `{"email":"admin@local.test","password":"BadPassword#2026!"}`)
+	if limited.Code != http.StatusTooManyRequests || limited.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d headers=%v body=%s", limited.Code, limited.Header(), limited.Body.String())
+	}
+}

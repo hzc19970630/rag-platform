@@ -62,6 +62,39 @@ func TestHealthReportsStaleBackupAndExpiredLicense(t *testing.T) {
 	}
 }
 
+func TestHealthReportsLocalAdminBreakGlassWarning(t *testing.T) {
+	now := time.Now().UTC()
+	offReport, err := NewService(Options{AppEnv: "production", Now: func() time.Time { return now }}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health off: %v", err)
+	}
+	for _, check := range offReport.Checks {
+		if check.ID == "auth.local_admin" {
+			t.Fatalf("local admin check should be omitted when disabled, got %+v", check)
+		}
+	}
+
+	onReport, err := NewService(Options{
+		AppEnv:                 "production",
+		LocalAdminLoginEnabled: true,
+		IDPEnabled:             false,
+		Now:                    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health on: %v", err)
+	}
+	var found *Check
+	for i := range onReport.Checks {
+		if onReport.Checks[i].ID == "auth.local_admin" {
+			found = &onReport.Checks[i]
+			break
+		}
+	}
+	if found == nil || found.Status != StatusWarning || found.Severity != SeverityHigh {
+		t.Fatalf("expected high-severity warning for break-glass local admin in production without IdP, got %+v", found)
+	}
+}
+
 func TestHealthReportsFreshBackupAndValidLicense(t *testing.T) {
 	dir := t.TempDir()
 	backup := filepath.Join(dir, "rag-20261113.dump")

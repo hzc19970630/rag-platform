@@ -51,6 +51,14 @@
             "defaultRole": { "type": "string", "enum": ["", "owner", "admin", "member", "viewer"] }
           }
         },
+        "localAdmin": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "loginRateLimitPerMinute": { "type": "integer", "minimum": 1, "maximum": 60 },
+            "passwordMinLength": { "type": "integer", "minimum": 12, "maximum": 128 }
+          }
+        },
         "mcp": {
           "type": "object",
           "properties": {

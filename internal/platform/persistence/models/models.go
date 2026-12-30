@@ -6,15 +6,24 @@ import (
 	"gorm.io/gorm"
 )
 
+const (
+	AuthSourceExternal = "external"
+	AuthSourceLocal    = "local"
+)
+
 type User struct {
-	ID          string    `gorm:"primaryKey;size:64" json:"id"`
-	Email       string    `gorm:"size:255;not null" json:"email"`
-	DisplayName string    `gorm:"size:255;not null" json:"displayName"`
-	OIDCIssuer  string    `gorm:"column:oidc_issuer;size:512;not null;default:''" json:"-"`
-	OIDCSubject string    `gorm:"column:oidc_subject;size:255;not null;default:''" json:"-"`
-	LDAPDN      string    `gorm:"column:ldap_dn;size:512;not null;default:''" json:"-"`
-	CreatedAt   time.Time `gorm:"not null" json:"createdAt"`
-	UpdatedAt   time.Time `gorm:"not null" json:"updatedAt"`
+	ID                 string     `gorm:"primaryKey;size:64" json:"id"`
+	Email              string     `gorm:"size:255;not null" json:"email"`
+	DisplayName        string     `gorm:"size:255;not null" json:"displayName"`
+	OIDCIssuer         string     `gorm:"column:oidc_issuer;size:512;not null;default:''" json:"-"`
+	OIDCSubject        string     `gorm:"column:oidc_subject;size:255;not null;default:''" json:"-"`
+	LDAPDN             string     `gorm:"column:ldap_dn;size:512;not null;default:''" json:"-"`
+	AuthSource         string     `gorm:"column:auth_source;size:32;not null;default:'external'" json:"authSource,omitempty"`
+	PasswordHash       string     `gorm:"column:password_hash;type:text;not null;default:''" json:"-"`
+	MustChangePassword bool       `gorm:"column:must_change_password;not null;default:false" json:"mustChangePassword,omitempty"`
+	PasswordUpdatedAt  *time.Time `gorm:"column:password_updated_at" json:"-"`
+	CreatedAt          time.Time  `gorm:"not null" json:"createdAt"`
+	UpdatedAt          time.Time  `gorm:"not null" json:"updatedAt"`
 }
 
 func (User) TableName() string { return "users" }

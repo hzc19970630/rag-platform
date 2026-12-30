@@ -57,6 +57,9 @@ func writeError(c *gin.Context, err error) {
 	case errors.Is(err, apperror.ErrUnauthenticated):
 		status = http.StatusUnauthorized
 		code = apperror.CodeUnauthenticated
+	case errors.Is(err, apperror.ErrPasswordChangeRequired):
+		status = http.StatusForbidden
+		code = apperror.CodePasswordChangeRequired
 	case errors.Is(err, apperror.ErrForbidden):
 		status = http.StatusForbidden
 		code = apperror.CodeForbidden

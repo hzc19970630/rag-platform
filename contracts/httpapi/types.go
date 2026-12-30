@@ -29,12 +29,14 @@ type Error struct {
 
 // PrincipalView is the safe projection of an authenticated principal.
 type PrincipalView struct {
-	SubjectID       string   `json:"subjectId"`
-	TenantID        string   `json:"tenantId"`
-	Capabilities    []string `json:"capabilities,omitempty"`
-	CredentialType  string   `json:"credentialType,omitempty"`
-	CredentialID    string   `json:"credentialId,omitempty"`
-	AllowedMCPTools []string `json:"allowedMcpTools,omitempty"`
+	SubjectID          string   `json:"subjectId"`
+	TenantID           string   `json:"tenantId"`
+	Capabilities       []string `json:"capabilities,omitempty"`
+	CredentialType     string   `json:"credentialType,omitempty"`
+	CredentialID       string   `json:"credentialId,omitempty"`
+	AllowedMCPTools    []string `json:"allowedMcpTools,omitempty"`
+	AuthSource         string   `json:"authSource,omitempty"`
+	MustChangePassword bool     `json:"mustChangePassword,omitempty"`
 }
 
 // FolderAccessView describes the folder subtree grants inside one knowledge base.
@@ -70,18 +72,30 @@ type MeResponse struct {
 }
 
 type AuthConfig struct {
-	OIDCEnabled     bool   `json:"oidcEnabled" oa:"required"`
-	OIDCIssuer      string `json:"oidcIssuer"`
-	LDAPEnabled     bool   `json:"ldapEnabled" oa:"required"`
-	SCIMEnabled     bool   `json:"scimEnabled" oa:"required"`
-	DevAuthEnabled  bool   `json:"devAuthEnabled" oa:"required"`
-	SessionCookie   string `json:"sessionCookie" oa:"required"`
-	SessionTTLHours int    `json:"sessionTTLHours" oa:"required"`
+	OIDCEnabled       bool   `json:"oidcEnabled" oa:"required"`
+	OIDCIssuer        string `json:"oidcIssuer"`
+	LDAPEnabled       bool   `json:"ldapEnabled" oa:"required"`
+	SCIMEnabled       bool   `json:"scimEnabled" oa:"required"`
+	LocalAdminEnabled bool   `json:"localAdminEnabled" oa:"required"`
+	DevAuthEnabled    bool   `json:"devAuthEnabled" oa:"required"`
+	SessionCookie     string `json:"sessionCookie" oa:"required"`
+	SessionTTLHours   int    `json:"sessionTTLHours" oa:"required"`
 }
 
 type LDAPLoginRequest struct {
 	Username string `json:"username" oa:"required"`
 	Password string `json:"password" oa:"required"`
+}
+
+type LocalLoginRequest struct {
+	Email    string `json:"email" binding:"required" oa:"required"`
+	Password string `json:"password" binding:"required" oa:"required"`
+	TenantID string `json:"tenantId,omitempty"`
+}
+
+type LocalPasswordChangeRequest struct {
+	CurrentPassword string `json:"currentPassword" binding:"required" oa:"required"`
+	NewPassword     string `json:"newPassword" binding:"required" oa:"required"`
 }
 
 type DevLoginRequest struct {

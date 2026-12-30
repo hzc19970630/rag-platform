@@ -29,6 +29,10 @@ export function LoginPage() {
   const [ldapPassword, setLdapPassword] = useState("");
   const [ldapBusy, setLdapBusy] = useState(false);
   const [ldapError, setLdapError] = useState("");
+  const [localEmail, setLocalEmail] = useState("");
+  const [localPassword, setLocalPassword] = useState("");
+  const [localBusy, setLocalBusy] = useState(false);
+  const [localError, setLocalError] = useState("");
 
   async function ldapLogin(event: React.FormEvent) {
     event.preventDefault();
@@ -42,6 +46,21 @@ export function LoginPage() {
       setLdapError(cause instanceof Error ? cause.message : t("auth.ldapFailed"));
     } finally {
       setLdapBusy(false);
+    }
+  }
+
+  async function localLogin(event: React.FormEvent) {
+    event.preventDefault();
+    if (!localEmail.trim() || !localPassword || localBusy) return;
+    setLocalBusy(true);
+    setLocalError("");
+    try {
+      await api("/auth/local/login", jsonInit({ email: localEmail.trim(), password: localPassword }));
+      window.location.assign("/knowledge-bases");
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : t("auth.localFailed"));
+    } finally {
+      setLocalBusy(false);
     }
   }
 
@@ -121,7 +140,7 @@ export function LoginPage() {
             {t("auth.oidc")}
           </Button>
         )}
-        {authConfig.data && !authConfig.data.oidcEnabled && !authConfig.data.ldapEnabled && (
+        {authConfig.data && !authConfig.data.oidcEnabled && !authConfig.data.ldapEnabled && !authConfig.data.localAdminEnabled && (
           <Alert type="warning" showIcon title={t("auth.oidcDisabled")} />
         )}
         {authConfig.data?.ldapEnabled && (
@@ -159,6 +178,48 @@ export function LoginPage() {
                   disabled={!ldapUsername.trim() || !ldapPassword}
                 >
                   {t("auth.ldapLogin")}
+                </Button>
+              </Space>
+            </form>
+          </>
+        )}
+        {authConfig.data?.localAdminEnabled && (
+          <>
+            {(authConfig.data.oidcEnabled || authConfig.data.ldapEnabled) && <Divider />}
+            <Typography.Paragraph type="secondary">{t("auth.localHint")}</Typography.Paragraph>
+            <form onSubmit={(event) => void localLogin(event)} data-testid="local-admin-login-form">
+              <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+                <div className="login-form-group">
+                  <label htmlFor="local-admin-email" className="login-field-label">{t("auth.localEmail")}</label>
+                  <Input
+                    id="local-admin-email"
+                    type="email"
+                    value={localEmail}
+                    autoComplete="username"
+                    placeholder={t("auth.localEmail")}
+                    onChange={(event) => setLocalEmail(event.target.value)}
+                  />
+                </div>
+                <div className="login-form-group">
+                  <label htmlFor="local-admin-password" className="login-field-label">{t("auth.password")}</label>
+                  <Input.Password
+                    id="local-admin-password"
+                    value={localPassword}
+                    autoComplete="current-password"
+                    placeholder={t("auth.password")}
+                    onChange={(event) => setLocalPassword(event.target.value)}
+                  />
+                </div>
+                {localError && <Alert type="error" showIcon title={localError} />}
+                <Button
+                  type="primary"
+                  htmlType="submit"
+                  block
+                  loading={localBusy}
+                  disabled={!localEmail.trim() || !localPassword}
+                  data-testid="local-admin-login-submit"
+                >
+                  {t("auth.localLogin")}
                 </Button>
               </Space>
             </form>

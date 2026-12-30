@@ -23,7 +23,10 @@ export type Scope = Omit<
 };
 
 export type MeResponse = {
-  principal: WithOptional<DeepRequired<NonNullable<Schemas["MeResponse"]["principal"]>>, "allowedMcpTools">;
+  principal: WithOptional<
+    DeepRequired<NonNullable<Schemas["MeResponse"]["principal"]>>,
+    "allowedMcpTools" | "authSource" | "mustChangePassword"
+  >;
   scope: Scope;
   developmentIdentity: boolean;
   mcp?: Schemas["MCPFeatures"];

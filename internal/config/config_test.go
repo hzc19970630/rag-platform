@@ -1223,3 +1223,54 @@ func TestSCIMConfigLoadAndValidation(t *testing.T) {
 		t.Fatalf("disabled SCIM should not fail validation: %v", err)
 	}
 }
+
+func TestLocalAdminConfigLoadAndValidation(t *testing.T) {
+	// Default off everywhere.
+	def := LoadFrom(lookupFrom(map[string]string{}))
+	if def.Auth.LocalAdmin.Enabled {
+		t.Fatal("LOCAL_ADMIN_LOGIN_ENABLED must default to false")
+	}
+	if def.Auth.LocalAdmin.RateLimitPerMinute != 5 || def.Auth.LocalAdmin.PasswordMinLength != 12 {
+		t.Fatalf("unexpected local admin defaults: %+v", def.Auth.LocalAdmin)
+	}
+
+	// Production allows LOCAL_ADMIN_LOGIN_ENABLED=true when OIDC & LDAP are disabled.
+	prodLocal := productionAPIEnv()
+	prodLocal["OIDC_ENABLED"] = "false"
+	prodLocal["LDAP_ENABLED"] = "false"
+	prodLocal["LOCAL_ADMIN_LOGIN_ENABLED"] = "true"
+	if err := LoadFrom(lookupFrom(prodLocal)).Validate("api"); err != nil {
+		t.Fatalf("production with LOCAL_ADMIN_LOGIN_ENABLED=true should pass: %v", err)
+	}
+
+	// Production still fails closed when OIDC, LDAP, and LocalAdmin are all false.
+	prodNone := productionAPIEnv()
+	prodNone["OIDC_ENABLED"] = "false"
+	prodNone["LDAP_ENABLED"] = "false"
+	prodNone["LOCAL_ADMIN_LOGIN_ENABLED"] = "false"
+	if err := LoadFrom(lookupFrom(prodNone)).Validate("api"); err == nil || !strings.Contains(err.Error(), "LOCAL_ADMIN_LOGIN_ENABLED") {
+		t.Fatalf("expected production auth fail-closed error, got: %v", err)
+	}
+
+	// Invalid bounds rejected.
+	badRate := productionAPIEnv()
+	badRate["LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE"] = "61"
+	if err := LoadFrom(lookupFrom(badRate)).Validate("api"); err == nil || !strings.Contains(err.Error(), "LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE") {
+		t.Fatalf("expected rate limit error, got: %v", err)
+	}
+	badMinLen := productionAPIEnv()
+	badMinLen["LOCAL_ADMIN_PASSWORD_MIN_LENGTH"] = "8"
+	if err := LoadFrom(lookupFrom(badMinLen)).Validate("api"); err == nil || !strings.Contains(err.Error(), "LOCAL_ADMIN_PASSWORD_MIN_LENGTH") {
+		t.Fatalf("expected min length error, got: %v", err)
+	}
+
+	// adminctl component validates DB + enforce RLS admin URL.
+	adminEnv := productionAPIEnv()
+	if err := LoadFrom(lookupFrom(adminEnv)).Validate("adminctl"); err != nil {
+		t.Fatalf("valid adminctl config rejected: %v", err)
+	}
+	delete(adminEnv, "ADMIN_DATABASE_URL")
+	if err := LoadFrom(lookupFrom(adminEnv)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "ADMIN_DATABASE_URL") {
+		t.Fatalf("expected ADMIN_DATABASE_URL error for adminctl in enforce mode, got: %v", err)
+	}
+}

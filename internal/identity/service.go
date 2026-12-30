@@ -280,7 +280,7 @@ func (s *Service) lookupOIDCUser(ctx context.Context, identity OIDCIdentity) (mo
 		return models.User{}, false, nil
 	}
 	var byEmail models.User
-	if lookupErr := s.db.WithContext(ctx).Where("LOWER(email) = ?", strings.ToLower(identity.Email)).First(&byEmail).Error; lookupErr != nil {
+	if lookupErr := s.db.WithContext(ctx).Where("LOWER(email) = ? AND auth_source <> ?", strings.ToLower(identity.Email), models.AuthSourceLocal).First(&byEmail).Error; lookupErr != nil {
 		if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
 			return models.User{}, false, nil
 		}
@@ -371,6 +371,10 @@ func (s *Service) LoginDevelopment(ctx context.Context, userID, tenantID, userAg
 }
 
 func (s *Service) createSession(ctx context.Context, user models.User, membership models.Membership, userAgent, ipAddress string) (SessionResult, error) {
+	return s.createSessionWithAudit(ctx, user, membership, userAgent, ipAddress, "login", "credential_type=session")
+}
+
+func (s *Service) createSessionWithAudit(ctx context.Context, user models.User, membership models.Membership, userAgent, ipAddress, auditAction, auditReason string) (SessionResult, error) {
 	now := time.Now()
 	expiresAt := now.Add(s.signer.ttl)
 	sessionID, err := newIdentityID("ses")
@@ -389,10 +393,66 @@ func (s *Service) createSession(ctx context.Context, user models.User, membershi
 	if err := s.db.WithContext(ctx).Create(&session).Error; err != nil {
 		return SessionResult{}, fmt.Errorf("create auth session: %w", err)
 	}
-	if err := s.db.WithContext(ctx).Create(&models.AuditLog{TenantID: membership.TenantID, ActorID: user.ID, Action: "login", ResourceType: "session", ResourceID: sessionID, Allowed: true, Reason: "credential_type=session", IPAddress: truncate(ipAddress, 128), UserAgent: truncate(userAgent, 512)}).Error; err != nil {
+	if err := s.db.WithContext(ctx).Create(&models.AuditLog{TenantID: membership.TenantID, ActorID: user.ID, Action: auditAction, ResourceType: "session", ResourceID: sessionID, Allowed: true, Reason: auditReason, IPAddress: truncate(ipAddress, 128), UserAgent: truncate(userAgent, 512)}).Error; err != nil {
 		return SessionResult{}, fmt.Errorf("record login audit: %w", err)
 	}
-	return SessionResult{Token: token, ExpiresAt: expiresAt, User: user, Principal: authz.Principal{SubjectID: user.ID, TenantID: membership.TenantID, CredentialType: "session", CredentialID: sessionID}}, nil
+	authSource := user.AuthSource
+	if authSource == "" {
+		authSource = models.AuthSourceExternal
+	}
+	return SessionResult{
+		Token:     token,
+		ExpiresAt: expiresAt,
+		User:      user,
+		Principal: authz.Principal{
+			SubjectID:          user.ID,
+			TenantID:           membership.TenantID,
+			CredentialType:     "session",
+			CredentialID:       sessionID,
+			AuthSource:         authSource,
+			MustChangePassword: authSource == models.AuthSourceLocal && user.MustChangePassword,
+		},
+	}, nil
+}
+
+type sessionWithUser struct {
+	ID                 string
+	UserID             string
+	TenantID           string
+	TokenID            string
+	ExpiresAt          time.Time
+	AuthSource         string
+	MustChangePassword bool
+}
+
+func (s *Service) loadActiveSessionWithUser(ctx context.Context, tokenID string) (sessionWithUser, error) {
+	if s.db.Dialector.Name() != "postgres" && !s.db.Migrator().HasTable(&models.User{}) {
+		var session models.AuthSession
+		if err := s.db.WithContext(ctx).Where("token_id = ? AND revoked_at IS NULL", tokenID).First(&session).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return sessionWithUser{}, apperror.ErrUnauthenticated
+			}
+			return sessionWithUser{}, fmt.Errorf("load auth session: %w", err)
+		}
+		return sessionWithUser{
+			ID: session.ID, UserID: session.UserID, TenantID: session.TenantID,
+			TokenID: session.TokenID, ExpiresAt: session.ExpiresAt, AuthSource: models.AuthSourceExternal,
+		}, nil
+	}
+	var row sessionWithUser
+	tx := s.db.WithContext(ctx).Table("auth_sessions").
+		Select("auth_sessions.id, auth_sessions.user_id, auth_sessions.tenant_id, auth_sessions.token_id, auth_sessions.expires_at, COALESCE(users.auth_source, 'external') AS auth_source, COALESCE(users.must_change_password, FALSE) AS must_change_password").
+		Joins("LEFT JOIN users ON users.id = auth_sessions.user_id").
+		Where("auth_sessions.token_id = ? AND auth_sessions.revoked_at IS NULL", tokenID).
+		Limit(1).
+		Find(&row)
+	if tx.Error != nil {
+		return sessionWithUser{}, fmt.Errorf("load auth session: %w", tx.Error)
+	}
+	if tx.RowsAffected == 0 || row.ID == "" {
+		return sessionWithUser{}, apperror.ErrUnauthenticated
+	}
+	return row, nil
 }
 
 func (s *Service) Authenticate(ctx context.Context, rawToken string) (authz.Principal, error) {
@@ -400,18 +460,27 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (authz.Prin
 	if err != nil {
 		return authz.Principal{}, apperror.ErrUnauthenticated
 	}
-	var session models.AuthSession
-	if err := s.db.WithContext(ctx).Where("token_id = ? AND revoked_at IS NULL", claims.TokenID).First(&session).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return authz.Principal{}, apperror.ErrUnauthenticated
-		}
-		return authz.Principal{}, fmt.Errorf("load auth session: %w", err)
+	session, err := s.loadActiveSessionWithUser(ctx, claims.TokenID)
+	if err != nil {
+		return authz.Principal{}, err
 	}
 	if !session.ExpiresAt.After(time.Now()) || session.UserID != claims.Subject || session.TenantID != claims.TenantID {
 		return authz.Principal{}, apperror.ErrUnauthenticated
 	}
-	_ = s.db.WithContext(ctx).Model(&session).Updates(map[string]any{"last_seen_at": time.Now(), "updated_at": time.Now()}).Error
-	return authz.Principal{SubjectID: session.UserID, TenantID: session.TenantID, CredentialType: "session", CredentialID: session.ID}, nil
+	// Turning LOCAL_ADMIN_LOGIN_ENABLED=false immediately invalidates existing
+	// local break-glass sessions instead of waiting for JWT expiry.
+	if session.AuthSource == models.AuthSourceLocal && !s.LocalAdminEnabled() {
+		return authz.Principal{}, apperror.ErrUnauthenticated
+	}
+	_ = s.db.WithContext(ctx).Model(&models.AuthSession{}).Where("id = ?", session.ID).Updates(map[string]any{"last_seen_at": time.Now(), "updated_at": time.Now()}).Error
+	return authz.Principal{
+		SubjectID:          session.UserID,
+		TenantID:           session.TenantID,
+		CredentialType:     "session",
+		CredentialID:       session.ID,
+		AuthSource:         session.AuthSource,
+		MustChangePassword: session.AuthSource == models.AuthSourceLocal && session.MustChangePassword,
+	}, nil
 }
 
 func (s *Service) Refresh(ctx context.Context, rawToken string) (string, time.Time, error) {
@@ -419,15 +488,20 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (string, time.Ti
 	if err != nil {
 		return "", time.Time{}, apperror.ErrUnauthenticated
 	}
-	var session models.AuthSession
-	if err := s.db.WithContext(ctx).Where("token_id = ? AND revoked_at IS NULL", claims.TokenID).First(&session).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return "", time.Time{}, apperror.ErrUnauthenticated
-		}
-		return "", time.Time{}, fmt.Errorf("load auth session: %w", err)
+	session, err := s.loadActiveSessionWithUser(ctx, claims.TokenID)
+	if err != nil {
+		return "", time.Time{}, err
 	}
 	if !session.ExpiresAt.After(time.Now()) {
 		return "", time.Time{}, apperror.ErrUnauthenticated
+	}
+	if session.AuthSource == models.AuthSourceLocal {
+		if !s.LocalAdminEnabled() {
+			return "", time.Time{}, apperror.ErrUnauthenticated
+		}
+		if session.MustChangePassword {
+			return "", time.Time{}, apperror.ErrPasswordChangeRequired
+		}
 	}
 	// Re-sign with the currently active key while keeping the same server-side
 	// session and expiry. This is what makes key rotation observable.
@@ -435,7 +509,7 @@ func (s *Service) Refresh(ctx context.Context, rawToken string) (string, time.Ti
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	if err := s.db.WithContext(ctx).Model(&session).Updates(map[string]any{"last_seen_at": time.Now(), "updated_at": time.Now()}).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&models.AuthSession{}).Where("id = ?", session.ID).Updates(map[string]any{"last_seen_at": time.Now(), "updated_at": time.Now()}).Error; err != nil {
 		return "", time.Time{}, fmt.Errorf("refresh auth session: %w", err)
 	}
 	return token, session.ExpiresAt, nil

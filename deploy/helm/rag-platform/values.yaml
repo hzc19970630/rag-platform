@@ -150,6 +150,11 @@ app:
     groupRoleMap: ""
     defaultRole: ""
 
+  localAdmin:
+    enabled: false
+    loginRateLimitPerMinute: 5
+    passwordMinLength: 12
+
   mcp:
     remoteEnabled: true
     remoteStateless: false

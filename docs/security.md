@@ -15,7 +15,7 @@
 
 ## 加固清单
 
-- 设置 `APP_ENV=production`，关闭开发身份并配置 OIDC。
+- 设置 `APP_ENV=production`，关闭开发身份并配置 OIDC 或 LDAP/AD（仅在无可用 IdP 的离线场景才显式开启 `LOCAL_ADMIN_LOGIN_ENABLED=true`，并使用 `adminctl bootstrap` 初始化强制首登改密的 `auth_source=local` 应急管理员；接入 IdP 后立即关闭 `LOCAL_ADMIN_LOGIN_ENABLED=false` 以即时失效本地会话）。
 - 替换所有 `change-me-*` / `replace-*` 占位值，使用受管密钥。
 - PostgreSQL、Valkey（Redis 兼容）、MinIO、`tablehouse` 与指标监听器只放在私网。
 - 入口启用 TLS，设置 `AUTH_COOKIE_SECURE=true`。

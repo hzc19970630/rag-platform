@@ -59,5 +59,10 @@ func identityOptions(cfg config.AuthConfig) identity.AuthOptions {
 			GroupRoleMap: cfg.SCIM.GroupRoleMap,
 			DefaultRole:  cfg.SCIM.DefaultRole,
 		},
+		LocalAdmin: identity.LocalAdminOptions{
+			Enabled:            cfg.LocalAdmin.Enabled,
+			RateLimitPerMinute: cfg.LocalAdmin.RateLimitPerMinute,
+			PasswordMinLength:  cfg.LocalAdmin.PasswordMinLength,
+		},
 	}
 }

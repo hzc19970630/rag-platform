@@ -13,12 +13,17 @@ const MESSAGE_KEYS: Record<string, string> = {
   "unsupported knowledge base role": "errors.validation.unsupportedRole",
   "user is not a member of this organization": "errors.validation.memberNotInOrganization",
   "knowledge base scope contains an unsupported knowledge base": "errors.validation.kbScope",
+  "new password must differ from current password": "errors.validation.passwordSame",
+  "password must include at least three of uppercase, lowercase, digits, and symbols": "errors.validation.passwordComplexity",
+  "password must not contain control characters": "errors.validation.passwordControlChars",
+  "tenantId is required when administrator belongs to multiple organizations": "errors.validation.tenantIdRequired",
 };
 
 const CODE_KEYS: Record<string, string> = {
   invalid_request: "errors.codes.invalid_request",
   unauthenticated: "errors.codes.unauthenticated",
   forbidden: "errors.codes.forbidden",
+  password_change_required: "errors.codes.password_change_required",
   not_found: "errors.codes.not_found",
   conflict: "errors.codes.conflict",
   legal_hold_active: "errors.codes.legal_hold_active",

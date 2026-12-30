@@ -599,6 +599,8 @@ components:
           type: boolean
         ldapEnabled:
           type: boolean
+        localAdminEnabled:
+          type: boolean
         oidcEnabled:
           type: boolean
         oidcIssuer:
@@ -612,6 +614,7 @@ components:
       required:
         - devAuthEnabled
         - ldapEnabled
+        - localAdminEnabled
         - oidcEnabled
         - scimEnabled
         - sessionCookie
@@ -3237,6 +3240,28 @@ components:
       required:
         - reason
       type: object
+    LocalLoginRequest:
+      properties:
+        email:
+          type: string
+        password:
+          type: string
+        tenantId:
+          type: string
+      required:
+        - email
+        - password
+      type: object
+    LocalPasswordChangeRequest:
+      properties:
+        currentPassword:
+          type: string
+        newPassword:
+          type: string
+      required:
+        - currentPassword
+        - newPassword
+      type: object
     MCPConnectionSummary:
       properties:
         allowedMcpTools:
@@ -4156,6 +4181,8 @@ components:
           items:
             type: string
           type: array
+        authSource:
+          type: string
         capabilities:
           items:
             type: string
@@ -4164,6 +4191,8 @@ components:
           type: string
         credentialType:
           type: string
+        mustChangePassword:
+          type: boolean
         subjectId:
           type: string
         tenantId:
@@ -7216,6 +7245,61 @@ paths:
           $ref: '#/components/responses/InternalError'
       security: []
       summary: POST /api/v1/auth/ldap/login
+      tags:
+        - auth
+  /api/v1/auth/local/change-password:
+    post:
+      operationId: post_auth_local_change_password
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LocalPasswordChangeRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DevLoginResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/auth/local/change-password
+      tags:
+        - auth
+  /api/v1/auth/local/login:
+    post:
+      operationId: post_auth_local_login
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LocalLoginRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DevLoginResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      security: []
+      summary: POST /api/v1/auth/local/login
       tags:
         - auth
   /api/v1/auth/logout:

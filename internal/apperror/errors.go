@@ -6,10 +6,11 @@ import (
 )
 
 var (
-	ErrUnauthenticated = errors.New("unauthenticated")
-	ErrForbidden       = errors.New("forbidden")
-	ErrNotFound        = errors.New("not_found")
-	ErrConflict        = errors.New("conflict")
+	ErrUnauthenticated        = errors.New("unauthenticated")
+	ErrForbidden              = errors.New("forbidden")
+	ErrPasswordChangeRequired = errors.New("password_change_required")
+	ErrNotFound               = errors.New("not_found")
+	ErrConflict               = errors.New("conflict")
 	// ErrLegalHoldActive reports a deletion or purge blocked by an active
 	// litigation/regulatory hold (B32).
 	ErrLegalHoldActive = errors.New("legal_hold_active")

@@ -144,6 +144,9 @@ type Options struct {
 	ModelEgressMode         string
 	AuditHMACSet            bool
 	CheckAuditChain         func(ctx context.Context, tenantID string) (lastSeq int64, lastVerifiedValid *bool, err error)
+	// B25 break-glass local admin login visibility.
+	LocalAdminLoginEnabled bool
+	IDPEnabled             bool
 }
 
 func NewService(options Options) *Service {
@@ -198,6 +201,9 @@ func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 		s.storageEncryptionCheck(now),
 		s.modelEgressCheck(now),
 		s.auditChainCheck(ctx, tenantID, now),
+	}
+	if s.options.LocalAdminLoginEnabled {
+		checks = append(checks, s.localAdminCheck(now))
 	}
 	report := Report{Checks: checks, GeneratedAt: now, Status: StatusOK}
 	for _, check := range checks {
@@ -742,4 +748,16 @@ func (s *Service) auditChainCheck(ctx context.Context, tenantID string, now time
 		alg = "hmac-sha256"
 	}
 	return newCheck(id, StatusOK, SeverityInfo, "防篡改审计链正常", "alg="+alg, "", now)
+}
+
+func (s *Service) localAdminCheck(now time.Time) Check {
+	const id = "auth.local_admin"
+	if !s.options.IDPEnabled {
+		severity := SeverityWarning
+		if s.options.AppEnv == "production" {
+			severity = SeverityHigh
+		}
+		return newCheck(id, StatusWarning, severity, "已启用本地应急管理员登录（未配置 IdP）", "LOCAL_ADMIN_LOGIN_ENABLED=true 且 OIDC/LDAP 未开启", "仅在无可用 IdP 场景使用；接入 OIDC/LDAP 后请关闭 LOCAL_ADMIN_LOGIN_ENABLED", now)
+	}
+	return newCheck(id, StatusWarning, SeverityWarning, "已启用本地应急管理员登录", "LOCAL_ADMIN_LOGIN_ENABLED=true（与 IdP 并存）", "完成应急操作后建议关闭 LOCAL_ADMIN_LOGIN_ENABLED=false", now)
 }
