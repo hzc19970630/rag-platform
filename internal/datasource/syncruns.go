@@ -38,6 +38,9 @@ func (s *SyncRunManager) TriggerSync(ctx context.Context, principal authz.Princi
 }
 
 func (s *SyncRunManager) ListRuns(ctx context.Context, principal authz.Principal, connectorID string, limit int) ([]RunView, error) {
+	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
+		return nil, err
+	}
 	connector, err := s.authorizedConnector(ctx, principal, connectorID, "read")
 	if err != nil {
 		return nil, err
@@ -57,6 +60,9 @@ func (s *SyncRunManager) ListRuns(ctx context.Context, principal authz.Principal
 }
 
 func (s *SyncRunManager) GetRun(ctx context.Context, principal authz.Principal, connectorID, runID string) (RunView, error) {
+	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
+		return RunView{}, err
+	}
 	connector, err := s.authorizedConnector(ctx, principal, connectorID, "read")
 	if err != nil {
 		return RunView{}, err

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
@@ -96,6 +97,9 @@ func (s *Service) requireAuditAdmin(ctx context.Context, principal Principal) er
 	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
 		return apperror.ErrUnauthenticated
 	}
+	if principal.CredentialType == "api_key" {
+		return apperror.ErrForbidden
+	}
 	role, ok, err := s.auditStore.MemberRole(ctx, principal.TenantID, principal.SubjectID)
 	if err != nil {
 		return err
@@ -181,45 +185,73 @@ func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (Au
 	cursor := head.AnchorSeq
 	var lastSeq int64
 	var lastHash string
-	for {
-		batch, err := store.ListChainedBatch(ctx, principal.TenantID, cursor, auditVerifyBatchSize)
+	if !hasHead {
+		batch, err := store.ListChainedBatch(ctx, principal.TenantID, 0, 1)
 		if err != nil {
 			return AuditChainVerification{}, err
 		}
-		if len(batch) == 0 {
-			break
+		if len(batch) > 0 {
+			result.Valid = false
+			result.BrokenAtSeq = batch[0].ChainSeq
+			result.BrokenReason = "missing_chain_head"
 		}
-		for _, row := range batch {
-			if result.FirstSeq == 0 {
-				result.FirstSeq = row.ChainSeq
+	} else if head.LastSeq < head.AnchorSeq {
+		result.Valid = false
+		result.BrokenAtSeq = head.AnchorSeq
+		result.BrokenReason = "invalid_chain_head_bounds"
+	} else {
+		// Cap verification at the snapshot head.LastSeq so concurrent audit
+		// writes committed during scanning never trigger false tamper alerts.
+		for cursor < head.LastSeq {
+			remaining := head.LastSeq - cursor
+			batchLimit := auditVerifyBatchSize
+			if remaining < int64(batchLimit) {
+				batchLimit = int(remaining)
 			}
-			if row.ChainSeq != expectedSeq {
-				result.Valid = false
-				result.BrokenAtSeq = expectedSeq
-				result.BrokenReason = fmt.Sprintf("sequence_gap:expected=%d,got=%d", expectedSeq, row.ChainSeq)
+			batch, err := store.ListChainedBatch(ctx, principal.TenantID, cursor, batchLimit)
+			if err != nil {
+				return AuditChainVerification{}, err
+			}
+			if len(batch) == 0 {
 				break
 			}
-			if row.PrevHash != expectedPrev {
-				result.Valid = false
-				result.BrokenAtSeq = row.ChainSeq
-				result.BrokenReason = "prev_hash_mismatch"
+			reachedCap := false
+			for _, row := range batch {
+				if row.ChainSeq > head.LastSeq {
+					reachedCap = true
+					break
+				}
+				if result.FirstSeq == 0 {
+					result.FirstSeq = row.ChainSeq
+				}
+				if row.ChainSeq != expectedSeq {
+					result.Valid = false
+					result.BrokenAtSeq = expectedSeq
+					result.BrokenReason = fmt.Sprintf("sequence_gap:expected=%d,got=%d", expectedSeq, row.ChainSeq)
+					break
+				}
+				if row.PrevHash != expectedPrev {
+					result.Valid = false
+					result.BrokenAtSeq = row.ChainSeq
+					result.BrokenReason = "prev_hash_mismatch"
+					break
+				}
+				if ok, reason := signer.VerifyEntry(row); !ok {
+					result.Valid = false
+					result.BrokenAtSeq = row.ChainSeq
+					result.BrokenReason = reason
+					break
+				}
+				result.CheckedCount++
+				lastSeq = row.ChainSeq
+				lastHash = row.EntryHash
+				expectedSeq = row.ChainSeq + 1
+				expectedPrev = row.EntryHash
+				cursor = row.ChainSeq
+			}
+			if !result.Valid || reachedCap || len(batch) < batchLimit {
 				break
 			}
-			if ok, reason := signer.VerifyEntry(row); !ok {
-				result.Valid = false
-				result.BrokenAtSeq = row.ChainSeq
-				result.BrokenReason = reason
-				break
-			}
-			result.CheckedCount++
-			lastSeq = row.ChainSeq
-			lastHash = row.EntryHash
-			expectedSeq = row.ChainSeq + 1
-			expectedPrev = row.EntryHash
-			cursor = row.ChainSeq
-		}
-		if !result.Valid || len(batch) < auditVerifyBatchSize {
-			break
 		}
 	}
 
@@ -419,7 +451,10 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 
 	digest := hasher.Sum(nil)
 	digestHex := hex.EncodeToString(digest)
-	sig, signAlg, signKID := signer.SignExportPayload(digest)
+	sig, signAlg, signKID, err := signer.SignExportPayloadStrict(digest)
+	if err != nil {
+		return AuditExportResult{}, fmt.Errorf("sign audit export: %w", err)
+	}
 	sha256Val := ""
 	if !signer.Profile().IsSM() {
 		sha256Val = digestHex
@@ -460,12 +495,21 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 	}, nil
 }
 
-// csvEscape neutralizes spreadsheet formula injection (=, +, -, @, tab, CR)
-// and quotes RFC 4180 delimiters.
+// csvEscape neutralizes spreadsheet formula injection (=, +, -, @, tab, CR,
+// including after leading whitespace) and quotes RFC 4180 delimiters.
 func csvEscape(raw string) string {
 	if raw != "" {
-		switch raw[0] {
-		case '=', '+', '-', '@', '\t', '\r':
+		prefixNeeded := raw[0] == '\t' || raw[0] == '\r'
+		if !prefixNeeded {
+			trimmed := strings.TrimLeftFunc(raw, unicode.IsSpace)
+			if trimmed != "" {
+				switch trimmed[0] {
+				case '=', '+', '-', '@':
+					prefixNeeded = true
+				}
+			}
+		}
+		if prefixNeeded {
 			raw = "'" + raw
 		}
 	}

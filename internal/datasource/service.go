@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
@@ -476,10 +477,23 @@ func isUniqueViolation(err error) bool {
 }
 
 func truncate(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	if len(value) <= limit {
 		return value
 	}
-	return value[:limit]
+	if utf8.RuneCountInString(value) <= limit {
+		return value
+	}
+	count := 0
+	for idx := range value {
+		if count == limit {
+			return value[:idx]
+		}
+		count++
+	}
+	return value
 }
 
 func stableDocumentID(connectorID, externalID string) string {

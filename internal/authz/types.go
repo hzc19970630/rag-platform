@@ -68,6 +68,7 @@ type FolderAccess struct {
 type AuthorizationScope struct {
 	SubjectID              string                  `json:"subjectId"`
 	TenantID               string                  `json:"tenantId"`
+	CredentialType         string                  `json:"credentialType,omitempty"`
 	KnowledgeBaseIDs       []string                `json:"knowledgeBaseIds"`
 	ResourceIDs            []string                `json:"resourceIds"`
 	Capabilities           []string                `json:"capabilities"`
@@ -79,6 +80,18 @@ type AuthorizationScope struct {
 	EffectiveGroupIDs      []string                `json:"effectiveGroupIds,omitempty"`
 	SourceACLRestrictedKBs map[string]bool         `json:"sourceAclRestrictedKbs,omitempty"`
 	SourceACLOnlyKBs       map[string]bool         `json:"sourceAclOnlyKbs,omitempty"`
+}
+
+// IsKBNarrowed reports whether document visibility within kbID is restricted
+// by folder scopes or D4 per-document source ACLs for this scope.
+func (s AuthorizationScope) IsKBNarrowed(kbID string) bool {
+	if _, ok := s.FolderScopes[kbID]; ok {
+		return true
+	}
+	if !s.BypassSourceACL && (s.SourceACLRestrictedKBs[kbID] || s.SourceACLOnlyKBs[kbID]) {
+		return true
+	}
+	return false
 }
 
 // HasSourceACLRestriction reports whether any requested knowledge base (or any

@@ -64,7 +64,7 @@ cat >"${plugin_dir}/his_emr_mock.json" <<'JSON'
   "protocol": "http",
   "endpoint": "http://mock-plugin:8094",
   "authHeader": "X-Plugin-Token",
-  "authSecretEnv": "D4_PLUGIN_SECRET",
+  "authSecretEnv": "CONNECTOR_PLUGIN_SECRET_D4",
   "supportedCredentialTypes": ["none", "header"],
   "supportsSourceAcl": true,
   "timeoutSeconds": 15
@@ -250,7 +250,7 @@ ${docreader_override}
       TABLEHOUSE_URL: ""
       CONNECTOR_ALLOW_PRIVATE_NETWORKS: "true"
       CONNECTOR_PLUGIN_DIR: /etc/rag/connector-plugins
-      D4_PLUGIN_SECRET: ${plugin_secret}
+      CONNECTOR_PLUGIN_SECRET_D4: ${plugin_secret}
   worker:
     image: ${app_image}
     env_file: !override
@@ -284,7 +284,7 @@ ${docreader_override}
       TABLEHOUSE_URL: ""
       CONNECTOR_ALLOW_PRIVATE_NETWORKS: "true"
       CONNECTOR_PLUGIN_DIR: /etc/rag/connector-plugins
-      D4_PLUGIN_SECRET: ${plugin_secret}
+      CONNECTOR_PLUGIN_SECRET_D4: ${plugin_secret}
   migrate:
     image: ${app_image}
     env_file: !override

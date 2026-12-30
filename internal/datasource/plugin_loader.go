@@ -14,6 +14,7 @@ import (
 const (
 	maxExternalPlugins         = 32
 	maxPluginManifestFileBytes = 64 * 1024
+	pluginAuthSecretEnvPrefix  = "CONNECTOR_PLUGIN_SECRET_"
 )
 
 var builtinConnectorTypeSet = map[string]struct{}{
@@ -85,11 +86,16 @@ func LoadExternalPlugins(opts PluginLoadOptions) ([]ConnectorDescriptor, error) 
 		connectors = append(connectors, conn)
 		descriptors = append(descriptors, conn.descriptor)
 	}
+	registrations := make([]connectorRegistration, 0, len(connectors))
 	for _, conn := range connectors {
 		captured := conn
-		if err := RegisterConnectorDescriptor(func() Connector { return captured }, captured.descriptor); err != nil {
-			return nil, err
-		}
+		registrations = append(registrations, connectorRegistration{
+			factory: func() Connector { return captured },
+			desc:    captured.descriptor,
+		})
+	}
+	if err := registerConnectorDescriptors(registrations); err != nil {
+		return nil, err
 	}
 	return descriptors, nil
 }
@@ -174,6 +180,9 @@ func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, 
 	if err != nil {
 		return nil, fmt.Errorf("plugin %q invalid endpoint: %w", pluginType, err)
 	}
+	if endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return nil, fmt.Errorf("plugin %q endpoint must not contain query parameters or fragments", pluginType)
+	}
 	displayName := strings.TrimSpace(m.DisplayName)
 	if displayName == "" {
 		displayName = pluginType
@@ -186,6 +195,9 @@ func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, 
 	}
 	var authSecret string
 	if envName := strings.TrimSpace(m.AuthSecretEnv); envName != "" {
+		if !strings.HasPrefix(envName, pluginAuthSecretEnvPrefix) || len(envName) <= len(pluginAuthSecretEnvPrefix) || strings.ContainsAny(envName, " \t\r\n") {
+			return nil, fmt.Errorf("plugin %q authSecretEnv %q must start with %q", pluginType, envName, pluginAuthSecretEnvPrefix)
+		}
 		if authHeader == "" {
 			authHeader = "Authorization"
 		}

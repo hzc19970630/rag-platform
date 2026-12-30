@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -75,99 +76,176 @@ func (s *PostgresAuditStore) filtered(ctx context.Context, tenantID string, filt
 	return dbQuery
 }
 
-// Purge deletes at most one bounded batch of expired audit rows across tenants,
-// setting the retention purge guard and recording per-tenant hash chain
-// checkpoints so subsequent chain verifications remain unbroken.
+// Purge deletes at most one bounded batch of expired audit rows across tenants.
+// Each tenant executes in its own tenant-scoped transaction (setting
+// app.tenant_id for FORCE ROW LEVEL SECURITY and app.audit_retention_purge for
+// the append-only trigger), acquires the tenant's audit_chain advisory lock,
+// and deletes only a contiguous expired chain_seq prefix so subsequent
+// hash-chain verifications remain unbroken even with out-of-order timestamps or
+// concurrent writes.
 func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit int) (int64, error) {
-	type purgeRow struct {
-		ID        uint64
-		TenantID  string
-		ChainSeq  int64
-		EntryHash string
+	if limit <= 0 {
+		return 0, nil
 	}
-	var deleted int64
-	err := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: purge expired audit logs across tenants").Transaction(func(tx *gorm.DB) error {
-		var rows []purgeRow
-		if err := tx.Raw(`
-			SELECT id, tenant_id, chain_seq, entry_hash
-			FROM audit_logs
-			WHERE created_at < ?
-			ORDER BY created_at, id
-			LIMIT ?`, before, limit).Scan(&rows).Error; err != nil {
-			return fmt.Errorf("select expired audit logs: %w", err)
-		}
-		if len(rows) == 0 {
-			return nil
-		}
-		ids := make([]uint64, 0, len(rows))
-		type tenantAnchor struct {
-			maxSeq int64
-			hash   string
-			count  int64
-		}
-		anchors := make(map[string]*tenantAnchor)
-		for _, r := range rows {
-			ids = append(ids, r.ID)
-			if r.ChainSeq > 0 {
-				a, ok := anchors[r.TenantID]
-				if !ok {
-					a = &tenantAnchor{}
-					anchors[r.TenantID] = a
-				}
-				a.count++
-				if r.ChainSeq > a.maxSeq {
-					a.maxSeq = r.ChainSeq
-					a.hash = r.EntryHash
-				}
-			}
-		}
-		if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
-			if err := tx.Exec("SELECT set_config('app.audit_retention_purge', 'on', true)").Error; err != nil {
-				return fmt.Errorf("set audit retention purge guard: %w", err)
-			}
-		}
-		res := tx.Exec("DELETE FROM audit_logs WHERE id IN ?", ids)
-		if res.Error != nil {
-			return fmt.Errorf("purge audit logs: %w", res.Error)
-		}
-		deleted = res.RowsAffected
+	cutoff := before.UTC()
+	var tenantIDs []string
+	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "retention: list tenants with expired audit logs").
+		Model(&models.AuditLog{}).
+		Distinct("tenant_id").
+		Where("created_at < ?", cutoff).
+		Order("tenant_id ASC").
+		Pluck("tenant_id", &tenantIDs).Error; err != nil {
+		return 0, fmt.Errorf("select expired audit tenants: %w", err)
+	}
+	if len(tenantIDs) == 0 {
+		return 0, nil
+	}
 
-		now := time.Now().UTC()
-		hasCheckpoints := tx.Migrator().HasTable(&models.AuditChainCheckpoint{})
-		for tenantID, a := range anchors {
-			if !hasCheckpoints || a.maxSeq <= 0 {
-				continue
-			}
-			cpID, err := newCheckpointID()
-			if err != nil {
-				return err
-			}
-			cp := models.AuditChainCheckpoint{
-				ID:          cpID,
-				TenantID:    tenantID,
-				PurgedUpTo:  a.maxSeq,
-				AnchorHash:  a.hash,
-				PurgedCount: a.count,
-				CreatedAt:   now,
-			}
-			if err := tx.Create(&cp).Error; err != nil {
-				return fmt.Errorf("record audit chain checkpoint: %w", err)
-			}
-			if err := tenantdb.MustScoped(tx, tenantID).
-				Model(&models.AuditChainHead{}).
-				Where("anchor_seq < ?", a.maxSeq).
-				Updates(map[string]any{
-					"anchor_seq":  a.maxSeq,
-					"anchor_hash": a.hash,
-					"updated_at":  now,
-				}).Error; err != nil {
-				return fmt.Errorf("advance audit chain anchor: %w", err)
-			}
+	hasHeads := s.db.Migrator().HasTable(&models.AuditChainHead{})
+	hasCheckpoints := s.db.Migrator().HasTable(&models.AuditChainCheckpoint{})
+	remaining := limit
+	var deleted int64
+
+	for _, tenantID := range tenantIDs {
+		if remaining <= 0 {
+			break
 		}
-		return nil
-	})
-	if err != nil {
-		return 0, err
+		var tenantDeleted int64
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec("SELECT set_config('app.audit_retention_purge', 'on', true)").Error; err != nil {
+					return fmt.Errorf("set audit retention purge guard: %w", err)
+				}
+			}
+			if err := persistence.LockResourceXact(tx, "audit_chain:"+tenantID, persistence.DefaultXactLockTimeout); err != nil {
+				return fmt.Errorf("lock audit chain for purge: %w", err)
+			}
+
+			budget := remaining
+			ids := make([]uint64, 0, min(budget, 500))
+
+			// 1. Delete expired legacy (unchained) rows first.
+			var legacyIDs []uint64
+			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.AuditLog{}).
+				Where("chain_seq = 0 AND created_at < ?", cutoff).
+				Order("created_at ASC, id ASC").
+				Limit(budget).
+				Pluck("id", &legacyIDs).Error; err != nil {
+				return fmt.Errorf("select expired legacy audit logs: %w", err)
+			}
+			ids = append(ids, legacyIDs...)
+			budget -= len(legacyIDs)
+
+			// 2. Delete ONLY a contiguous expired prefix of chained rows
+			// starting right after anchor_seq so the chain never develops gaps.
+			var (
+				maxSeq       int64
+				anchorHash   string
+				chainedCount int64
+			)
+			if budget > 0 {
+				var (
+					expectedSeq   int64 = 1
+					startAfterSeq int64 = 0
+					hasHead       bool
+				)
+				if hasHeads {
+					var head models.AuditChainHead
+					headErr := tenantdb.MustScoped(tx, tenantID).First(&head).Error
+					if headErr == nil {
+						hasHead = true
+						startAfterSeq = head.AnchorSeq
+						expectedSeq = head.AnchorSeq + 1
+					} else if !errors.Is(headErr, gorm.ErrRecordNotFound) {
+						return fmt.Errorf("load audit chain head for purge: %w", headErr)
+					}
+				}
+				var chainedRows []models.AuditLog
+				if err := tenantdb.MustScoped(tx, tenantID).Model(&models.AuditLog{}).
+					Select("id, chain_seq, entry_hash, created_at").
+					Where("chain_seq > ?", startAfterSeq).
+					Order("chain_seq ASC").
+					Limit(budget).
+					Find(&chainedRows).Error; err != nil {
+					return fmt.Errorf("select chained audit prefix for purge: %w", err)
+				}
+				for idx, row := range chainedRows {
+					if !row.CreatedAt.UTC().Before(cutoff) {
+						break
+					}
+					if hasHead {
+						if row.ChainSeq != expectedSeq {
+							break
+						}
+					} else if idx == 0 {
+						expectedSeq = row.ChainSeq
+					} else if row.ChainSeq != expectedSeq {
+						break
+					}
+					ids = append(ids, row.ID)
+					maxSeq = row.ChainSeq
+					anchorHash = row.EntryHash
+					chainedCount++
+					expectedSeq = row.ChainSeq + 1
+				}
+			}
+
+			if len(ids) == 0 {
+				return nil
+			}
+			const deleteBatchSize = 500
+			for start := 0; start < len(ids); start += deleteBatchSize {
+				end := start + deleteBatchSize
+				if end > len(ids) {
+					end = len(ids)
+				}
+				res := tenantdb.MustScoped(tx, tenantID).
+					Where("id IN ?", ids[start:end]).
+					Delete(&models.AuditLog{})
+				if res.Error != nil {
+					return fmt.Errorf("purge audit logs: %w", res.Error)
+				}
+				tenantDeleted += res.RowsAffected
+			}
+
+			now := time.Now().UTC()
+			if chainedCount > 0 && maxSeq > 0 {
+				if hasCheckpoints {
+					cpID, err := newCheckpointID()
+					if err != nil {
+						return err
+					}
+					cp := models.AuditChainCheckpoint{
+						ID:          cpID,
+						TenantID:    tenantID,
+						PurgedUpTo:  maxSeq,
+						AnchorHash:  anchorHash,
+						PurgedCount: chainedCount,
+						CreatedAt:   now,
+					}
+					if err := tx.Create(&cp).Error; err != nil {
+						return fmt.Errorf("record audit chain checkpoint: %w", err)
+					}
+				}
+				if hasHeads {
+					if err := tenantdb.MustScoped(tx, tenantID).
+						Model(&models.AuditChainHead{}).
+						Where("anchor_seq < ?", maxSeq).
+						Updates(map[string]any{
+							"anchor_seq":  maxSeq,
+							"anchor_hash": anchorHash,
+							"updated_at":  now,
+						}).Error; err != nil {
+						return fmt.Errorf("advance audit chain anchor: %w", err)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return deleted, err
+		}
+		deleted += tenantDeleted
+		remaining -= int(tenantDeleted)
 	}
 	return deleted, nil
 }

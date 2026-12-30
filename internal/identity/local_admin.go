@@ -499,6 +499,14 @@ func ResetLocalAdminPassword(ctx context.Context, db *gorm.DB, rawEmail, newPass
 				return fmt.Errorf("revoke local admin sessions: %w", err)
 			}
 		}
+		if tx.Migrator().HasTable(&models.APIKey{}) {
+			if err := tenantdb.Unscoped(tx, "local_admin_password_reset_revoke_api_keys").
+				Model(&models.APIKey{}).
+				Where("created_by = ? AND revoked_at IS NULL", user.ID).
+				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("revoke local admin api keys: %w", err)
+			}
+		}
 		for _, m := range memberships {
 			if tx.Migrator().HasTable(&models.AuditLog{}) {
 				if err := tx.Create(&models.AuditLog{
@@ -820,6 +828,14 @@ func (s *Service) ChangeLocalPassword(ctx context.Context, principal authz.Princ
 			Where("tenant_id IN ? AND user_id = ? AND revoked_at IS NULL", memberTenantIDs, user.ID).
 			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
 			return fmt.Errorf("revoke prior sessions: %w", err)
+		}
+		if tx.Migrator().HasTable(&models.APIKey{}) {
+			if err := tenantdb.Unscoped(tx, "local_admin_password_change_revoke_all_tenants").
+				Model(&models.APIKey{}).
+				Where("created_by = ? AND revoked_at IS NULL", user.ID).
+				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("revoke prior api keys: %w", err)
+			}
 		}
 		newSession := models.AuthSession{
 			ID:         sessionID,

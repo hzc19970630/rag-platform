@@ -137,7 +137,7 @@ func NewFetcher(options FetchOptions) *Fetcher {
 	guard := &ssrfGuard{allowPrivate: options.AllowPrivateNetworks}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil,
 		DialContext:           guard.dialContext(dialer),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: timeout,
@@ -478,9 +478,20 @@ type ssrfGuard struct {
 }
 
 var connectorMetadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.169.254/32"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("100.100.100.200/32"),
 	netip.MustParsePrefix("fd00:ec2::254/128"),
+}
+
+var extraBlockedPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("240.0.0.0/4"),
 }
 
 func isConnectorMetadataIP(ip net.IP) bool {
@@ -537,8 +548,21 @@ func blockedIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified() || ip.IsInterfaceLocalMulticast()
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, prefix := range extraBlockedPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveItemURL(manifestURL *url.URL, raw string) (string, error) {
@@ -579,14 +603,17 @@ func sameOrigin(origin, target *url.URL) bool {
 
 func manifestHash(manifest Manifest) string {
 	canonical := make([]ManifestItem, len(manifest.Items))
-	copy(canonical, manifest.Items)
+	for i, item := range manifest.Items {
+		item.ACL = canonicalizeSourceACL(item.ACL)
+		canonical[i] = item
+	}
 	sort.Slice(canonical, func(i, j int) bool { return canonical[i].ExternalID < canonical[j].ExternalID })
 	payload := struct {
 		Items      []ManifestItem `json:"items"`
 		DefaultACL *SourceACL     `json:"defaultAcl,omitempty"`
 	}{
 		Items:      canonical,
-		DefaultACL: normalizeSourceACL(manifest.DefaultACL),
+		DefaultACL: canonicalizeSourceACL(manifest.DefaultACL),
 	}
 	encoded, _ := json.Marshal(payload)
 	digest := sha256.Sum256(encoded)

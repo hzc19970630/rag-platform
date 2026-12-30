@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -158,9 +159,13 @@ func normalizeACLRole(raw, fallback string) (string, error) {
 
 func normalizeACLPathPrefix(raw string) string {
 	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
-	cleaned = strings.TrimLeft(cleaned, "/")
-	for strings.Contains(cleaned, "//") {
-		cleaned = strings.ReplaceAll(cleaned, "//", "/")
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = path.Clean("/" + cleaned)
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	if cleaned == "." {
+		return ""
 	}
 	return cleaned
 }
@@ -368,6 +373,41 @@ func normalizeSourceACL(raw *SourceACL) *SourceACL {
 	}
 }
 
+// canonicalizeSourceACL returns a normalized SourceACL with all slices sorted
+// canonically so manifest hashing never drifts due to upstream ordering changes.
+func canonicalizeSourceACL(raw *SourceACL) *SourceACL {
+	norm := normalizeSourceACL(raw)
+	if norm == nil {
+		return nil
+	}
+	sortStringsCaseInsensitive := func(values []string) {
+		sort.Slice(values, func(i, j int) bool {
+			li, lj := strings.ToLower(values[i]), strings.ToLower(values[j])
+			if li != lj {
+				return li < lj
+			}
+			return values[i] < values[j]
+		})
+	}
+	sortStringsCaseInsensitive(norm.Groups)
+	sortStringsCaseInsensitive(norm.Departments)
+	sortStringsCaseInsensitive(norm.Users)
+	sort.Slice(norm.Principals, func(i, j int) bool {
+		if norm.Principals[i].Type != norm.Principals[j].Type {
+			return norm.Principals[i].Type < norm.Principals[j].Type
+		}
+		li, lj := strings.ToLower(norm.Principals[i].ID), strings.ToLower(norm.Principals[j].ID)
+		if li != lj {
+			return li < lj
+		}
+		if norm.Principals[i].ID != norm.Principals[j].ID {
+			return norm.Principals[i].ID < norm.Principals[j].ID
+		}
+		return norm.Principals[i].Role < norm.Principals[j].Role
+	})
+	return norm
+}
+
 func sourceACLCanonicalDigest(acl *SourceACL) string {
 	norm := normalizeSourceACL(acl)
 	if norm == nil {
@@ -417,6 +457,7 @@ type tenantPrincipalResolver struct {
 	groupByName       map[string]string
 	memberUserIDs     map[string]struct{}
 	userByEmail       map[string]string
+	userNameByID      map[string]string
 }
 
 func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID string) (*tenantPrincipalResolver, error) {
@@ -428,6 +469,7 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 		groupByName:       make(map[string]string),
 		memberUserIDs:     make(map[string]struct{}),
 		userByEmail:       make(map[string]string),
+		userNameByID:      make(map[string]string),
 	}
 	if db == nil || strings.TrimSpace(tenantID) == "" {
 		return res, nil
@@ -484,12 +526,19 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 		}
 		if len(userIDs) > 0 && db.Migrator().HasTable(&models.User{}) {
 			var users []models.User
-			if err := db.WithContext(ctx).Select("id, email").Where("id IN ?", userIDs).Find(&users).Error; err != nil {
+			if err := db.WithContext(ctx).Select("id, email, display_name").Where("id IN ?", userIDs).Find(&users).Error; err != nil {
 				return nil, fmt.Errorf("load tenant user emails for acl resolver: %w", err)
 			}
 			for _, u := range users {
 				if email := strings.ToLower(strings.TrimSpace(u.Email)); email != "" {
 					res.userByEmail[email] = u.ID
+				}
+				name := strings.TrimSpace(u.DisplayName)
+				if name == "" {
+					name = strings.TrimSpace(u.Email)
+				}
+				if name != "" {
+					res.userNameByID[u.ID] = name
 				}
 			}
 		}
@@ -523,6 +572,13 @@ func (r *tenantPrincipalResolver) validateRuleTargets(cfg *ACLMappingConfig) err
 	for _, rule := range cfg.Rules {
 		if !r.hasPrincipal(rule.PrincipalType, rule.PrincipalID) {
 			return apperror.Invalidf("aclMapping rule target %s:%s does not exist in this organization", rule.PrincipalType, rule.PrincipalID)
+		}
+	}
+	for _, pr := range cfg.PathRules {
+		for _, p := range pr.Principals {
+			if !r.hasPrincipal(p.Type, p.ID) {
+				return apperror.Invalidf("aclMapping pathRule %q principal %s:%s does not exist in this organization", pr.PathPrefix, p.Type, p.ID)
+			}
 		}
 	}
 	return nil
@@ -582,6 +638,8 @@ func (r *tenantPrincipalResolver) resolveOneExternalKey(extKey, hintType, role s
 	lower := strings.ToLower(trimmed)
 	matched := false
 	// 1. Explicit rules always win (and can map one external key to multiple principals).
+	// When an explicit rule exists for this external key, never fall through to
+	// auto-match even if all configured target principals were deleted.
 	if rules, ok := byKey[lower]; ok {
 		for _, rule := range rules {
 			if !r.hasPrincipal(rule.PrincipalType, rule.PrincipalID) {
@@ -599,9 +657,7 @@ func (r *tenantPrincipalResolver) resolveOneExternalKey(extKey, hintType, role s
 			})
 			matched = true
 		}
-		if matched {
-			return true
-		}
+		return matched
 	}
 	if cfg != nil && !cfg.autoMatch() {
 		return false
@@ -755,23 +811,6 @@ func (r *tenantPrincipalResolver) resolveFolderMappingGrants(cfg *ACLMappingConf
 			mergeGrant(acc, g)
 		}
 		unmapped = append(unmapped, missing...)
-	} else if cfg != nil {
-		// When the source feed does not emit defaultAcl (e.g., S3/WebDAV),
-		// operator-configured rules act as static external-group bindings.
-		for _, rule := range cfg.Rules {
-			if strings.TrimSpace(rule.ExternalKey) == "*" {
-				continue
-			}
-			if !r.hasPrincipal(rule.PrincipalType, rule.PrincipalID) {
-				continue
-			}
-			mergeGrant(acc, resolvedGrant{
-				PrincipalType: rule.PrincipalType,
-				PrincipalID:   rule.PrincipalID,
-				Role:          rule.Role,
-				ExternalKey:   rule.ExternalKey,
-			})
-		}
 	}
 	return sortedGrants(acc), unmapped
 }
@@ -811,7 +850,11 @@ func (r *tenantPrincipalResolver) resolveItemGrants(cfg *ACLMappingConfig, item 
 			matchTarget = normalizeACLPathPrefix(item.ExternalID)
 		}
 		for _, pr := range cfg.PathRules {
-			if matchTarget == pr.PathPrefix || strings.HasPrefix(matchTarget, strings.TrimRight(pr.PathPrefix, "/")+"/") {
+			prefix := normalizeACLPathPrefix(pr.PathPrefix)
+			if prefix == "" {
+				continue
+			}
+			if matchTarget == prefix || strings.HasPrefix(matchTarget, prefix+"/") {
 				hasAnySourceInput = true
 				for _, extKey := range pr.ExternalKeys {
 					if !r.resolveOneExternalKey(extKey, "", "viewer", cfg, byKey, acc) {
@@ -895,7 +938,7 @@ func reconcileConnectorFolderACLs(ctx context.Context, db *gorm.DB, tenantID, kn
 				if row.SourceConnectorID != connectorID {
 					continue
 				}
-				if row.Role == g.Role && row.ExternalKey == g.ExternalKey {
+				if row.Role == g.Role && row.ExternalKey == truncate(g.ExternalKey, 255) {
 					continue
 				}
 				if err := tenantdb.MustScoped(tx, tenantID).
@@ -956,6 +999,92 @@ func revokeConnectorFolderACLsTx(tx *gorm.DB, tenantID, connectorID string) (int
 		return 0, fmt.Errorf("revoke connector folder acls: %w", res.Error)
 	}
 	return res.RowsAffected, nil
+}
+
+// clearConnectorSourceACLsTx removes document_source_acls owned by connectorID,
+// clears documents.source_acl_enforced for affected documents that do not retain
+// grants from another connector, and resets connector_items.acl_hash.
+func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now time.Time) (bool, error) {
+	if tx == nil {
+		return false, nil
+	}
+	changed := false
+	docIDSet := map[string]struct{}{}
+	if tx.Migrator().HasTable(&models.ConnectorItem{}) {
+		var itemDocIDs []string
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Model(&models.ConnectorItem{}).
+			Where("connector_id = ? AND document_id IS NOT NULL AND document_id <> ''", connectorID).
+			Distinct().
+			Pluck("document_id", &itemDocIDs).Error; err != nil {
+			return false, fmt.Errorf("load connector item document ids: %w", err)
+		}
+		for _, id := range itemDocIDs {
+			if id != "" {
+				docIDSet[id] = struct{}{}
+			}
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Model(&models.ConnectorItem{}).
+			Where("connector_id = ? AND acl_hash <> ''", connectorID).
+			Updates(map[string]any{"acl_hash": "", "updated_at": now}).Error; err != nil {
+			return false, fmt.Errorf("clear connector item acl hashes: %w", err)
+		}
+	}
+	hasSourceACL := tx.Migrator().HasTable(&models.DocumentSourceACL{})
+	if hasSourceACL {
+		var aclDocIDs []string
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Model(&models.DocumentSourceACL{}).
+			Where("connector_id = ?", connectorID).
+			Distinct().
+			Pluck("document_id", &aclDocIDs).Error; err != nil {
+			return false, fmt.Errorf("load connector source acl document ids: %w", err)
+		}
+		for _, id := range aclDocIDs {
+			if id != "" {
+				docIDSet[id] = struct{}{}
+			}
+		}
+		del := tenantdb.MustScoped(tx, tenantID).
+			Where("connector_id = ?", connectorID).
+			Delete(&models.DocumentSourceACL{})
+		if del.Error != nil {
+			return false, fmt.Errorf("delete connector document source acls: %w", del.Error)
+		}
+		if del.RowsAffected > 0 {
+			changed = true
+		}
+	}
+	if len(docIDSet) > 0 && tx.Migrator().HasTable(&models.Document{}) {
+		docIDs := make([]string, 0, len(docIDSet))
+		for id := range docIDSet {
+			docIDs = append(docIDs, id)
+		}
+		sort.Strings(docIDs)
+		const batchSize = 500
+		for start := 0; start < len(docIDs); start += batchSize {
+			end := start + batchSize
+			if end > len(docIDs) {
+				end = len(docIDs)
+			}
+			batch := docIDs[start:end]
+			query := tenantdb.MustScoped(tx, tenantID).
+				Model(&models.Document{}).
+				Where("id IN ? AND source_acl_enforced = ?", batch, true)
+			if hasSourceACL {
+				query = query.Where("NOT EXISTS (SELECT 1 FROM document_source_acls dsa WHERE dsa.tenant_id = ? AND dsa.document_id = documents.id)", tenantID)
+			}
+			upd := query.Updates(map[string]any{"source_acl_enforced": false, "updated_at": now})
+			if upd.Error != nil {
+				return false, fmt.Errorf("clear document source_acl_enforced: %w", upd.Error)
+			}
+			if upd.RowsAffected > 0 {
+				changed = true
+			}
+		}
+	}
+	return changed, nil
 }
 
 // reconcileDocumentSourceACLsTx atomically enables source_acl_enforced on the

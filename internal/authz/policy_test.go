@@ -115,8 +115,12 @@ func TestRefreshPoliciesClearsCaches(t *testing.T) {
 		t.Fatalf("new authz service: %v", err)
 	}
 	ctx := context.Background()
-	if _, err := service.BuildScope(ctx, Principal{TenantID: "tenant-a", SubjectID: "owner-a"}, QueryTarget{}); err != nil {
+	owner := Principal{TenantID: "tenant-a", SubjectID: "owner-a"}
+	if _, err := service.BuildScope(ctx, owner, QueryTarget{}); err != nil {
 		t.Fatalf("BuildScope: %v", err)
+	}
+	if allowed, err := service.Authorize(ctx, owner, "read", "/knowledge-bases/kb-a"); err != nil || !allowed {
+		t.Fatalf("Authorize = %v, %v", allowed, err)
 	}
 	service.mu.RLock()
 	tenants := len(service.tenants)
@@ -144,7 +148,7 @@ func TestPrincipalAllowsActionForAPIKeys(t *testing.T) {
 		want      bool
 	}{
 		{"session credentials always pass", Principal{CredentialType: "session"}, "delete", true},
-		{"api key without capabilities", Principal{CredentialType: "api_key"}, "write", true},
+		{"api key without capabilities is denied", Principal{CredentialType: "api_key"}, "write", false},
 		{"api key with read", Principal{CredentialType: "api_key", Capabilities: []string{"knowledge_base:read"}}, "read", true},
 		{"api key missing read", Principal{CredentialType: "api_key", Capabilities: []string{"knowledge_base:write"}}, "read", false},
 		{"api key with write", Principal{CredentialType: "api_key", Capabilities: []string{"knowledge_base:write"}}, "write", true},

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -26,6 +27,8 @@ const (
 
 	syncLease = 10 * time.Minute
 )
+
+var errSyncCancelled = errors.New("sync run cancelled")
 
 type cursorState struct {
 	ManifestHash string   `json:"manifestHash,omitempty"`
@@ -111,11 +114,51 @@ func (e *syncExecution) recordUnmapped(keys []string) {
 	}
 }
 
-func (w *Worker) Process(ctx context.Context, task SyncTask) error {
+func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 	exec, port, ready, err := w.prepareExecution(ctx, task)
 	if err != nil || !ready {
 		return err
 	}
+	defer func() {
+		if retErr != nil {
+			// Release our active lease so Asynq retries can reclaim the run
+			// immediately without waiting for syncLease to expire, while keeping
+			// lease_until non-null so ExpireStaleRuns still reaps abandoned runs.
+			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer releaseCancel()
+			now := time.Now().UTC()
+			if relErr := tenantdb.MustScoped(w.db.WithContext(releaseCtx), exec.connector.TenantID).
+				Model(&models.SyncRun{}).
+				Where("id = ? AND status = ? AND attempts = ?", exec.run.ID, StatusRunning, exec.run.Attempts).
+				Updates(map[string]any{"lease_until": &now, "updated_at": now}).Error; relErr != nil {
+				slog.Warn("datasource worker failed to release sync lease on retryable error",
+					"tenant_id", exec.connector.TenantID,
+					"run_id", exec.run.ID,
+					"error", relErr)
+			}
+		}
+		if !exec.aclChanged {
+			return
+		}
+		bumpCtx, bumpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer bumpCancel()
+		if w.authz != nil {
+			if bumpErr := w.authz.BumpRevision(bumpCtx, exec.connector.TenantID); bumpErr != nil {
+				slog.Warn("datasource worker failed to bump authz revision after ACL changes",
+					"tenant_id", exec.connector.TenantID,
+					"connector_id", exec.connector.ID,
+					"run_id", exec.run.ID,
+					"error", bumpErr)
+			}
+		}
+		if auditErr := w.recordACLSyncAudit(bumpCtx, exec); auditErr != nil {
+			slog.Warn("datasource worker failed to record ACL sync audit",
+				"tenant_id", exec.connector.TenantID,
+				"connector_id", exec.connector.ID,
+				"run_id", exec.run.ID,
+				"error", auditErr)
+		}
+	}()
 	manifest, hash, err := port.FetchManifest(ctx, w.fetcher, exec.connector.ID, exec.config, exec.credential)
 	if err != nil {
 		if IsRetryable(err) {
@@ -155,24 +198,24 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) error {
 		}
 	}
 
-	mappings, err := w.loadMappings(ctx, exec.connector.ID)
+	mappings, err := w.loadMappings(ctx, exec.connector.TenantID, exec.connector.ID)
 	if err != nil {
 		return err
 	}
 	if err := w.syncManifestItems(ctx, exec, port, manifest, mappings); err != nil {
+		if errors.Is(err, errSyncCancelled) {
+			return nil
+		}
 		return err
 	}
 	if err := w.reconcileTombstones(ctx, exec, manifest, mappings); err != nil {
+		if errors.Is(err, errSyncCancelled) {
+			return nil
+		}
 		return err
 	}
-	if exec.aclChanged {
-		if w.authz != nil {
-			_ = w.authz.BumpRevision(ctx, exec.connector.TenantID)
-		}
-		_ = w.recordACLSyncAudit(ctx, exec)
-	}
 	exec.state.Phase = cursorPhaseDone
-	if err := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); err != nil {
+	if err := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary); err != nil {
 		return err
 	}
 	return w.finishRun(ctx, exec.connector, exec.run, finalSyncStatus(exec.counters), exec.state, exec.counters, exec.summary, true)
@@ -245,7 +288,7 @@ func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExec
 	if err != nil || !claimed {
 		return nil, nil, false, err
 	}
-	if cancelled, err := w.cancelRequested(ctx, exec.run.ID); err != nil {
+	if cancelled, err := w.cancelRequested(ctx, connector.TenantID, exec.run.ID); err != nil {
 		return nil, nil, false, err
 	} else if cancelled {
 		return nil, nil, false, w.finishRun(ctx, connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
@@ -254,10 +297,11 @@ func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExec
 }
 
 func (w *Worker) claimSyncRun(ctx context.Context, run *models.SyncRun) (bool, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	lease := now.Add(syncLease)
-	claim := w.db.WithContext(ctx).Model(&models.SyncRun{}).
-		Where("id = ? AND status IN ?", run.ID, []string{StatusPending, StatusRunning}).
+	claim := tenantdb.MustScoped(w.db.WithContext(ctx), run.TenantID).Model(&models.SyncRun{}).
+		Where("id = ? AND (status = ? OR (status = ? AND (lease_until IS NULL OR lease_until <= ?)))",
+			run.ID, StatusPending, StatusRunning, now).
 		Updates(map[string]any{
 			"status": StatusRunning, "lease_until": &lease, "attempts": gorm.Expr("attempts + 1"), "updated_at": now,
 		})
@@ -268,11 +312,15 @@ func (w *Worker) claimSyncRun(ctx context.Context, run *models.SyncRun) (bool, e
 		return false, nil
 	}
 	if run.StartedAt == nil {
-		if err := w.db.WithContext(ctx).Model(&models.SyncRun{}).Where("id = ?", run.ID).Update("started_at", &now).Error; err != nil {
+		if err := tenantdb.MustScoped(w.db.WithContext(ctx), run.TenantID).Model(&models.SyncRun{}).
+			Where("id = ? AND started_at IS NULL", run.ID).
+			Update("started_at", &now).Error; err != nil {
 			return false, fmt.Errorf("record sync start: %w", err)
 		}
+		run.StartedAt = &now
 	}
 	run.Status = StatusRunning
+	run.LeaseUntil = &lease
 	run.Attempts++
 	return true, nil
 }
@@ -280,13 +328,16 @@ func (w *Worker) claimSyncRun(ctx context.Context, run *models.SyncRun) (bool, e
 func (w *Worker) syncManifestItems(ctx context.Context, exec *syncExecution, port Connector, manifest Manifest, mappings map[string]*models.ConnectorItem) error {
 	for index := exec.state.Position; index < len(manifest.Items); index++ {
 		if err := ctx.Err(); err != nil {
-			_ = w.saveProgress(context.Background(), exec.run.ID, exec.state, exec.counters, exec.summary)
+			_ = w.saveProgress(context.Background(), exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary)
 			return err
 		}
-		if cancelled, err := w.cancelRequested(ctx, exec.run.ID); err != nil {
+		if cancelled, err := w.cancelRequested(ctx, exec.connector.TenantID, exec.run.ID); err != nil {
 			return err
 		} else if cancelled {
-			return w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
+			if err := w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false); err != nil {
+				return err
+			}
+			return errSyncCancelled
 		}
 		if err := w.syncSingleItem(ctx, exec, port, manifest, manifest.Items[index], index, mappings); err != nil {
 			return err
@@ -327,11 +378,11 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	file, err := port.FetchFile(ctx, w.fetcher, exec.connector.ID, exec.config, item, exec.credential)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			_ = w.saveProgress(context.Background(), exec.run.ID, exec.state, exec.counters, exec.summary)
+			_ = w.saveProgress(context.Background(), exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary)
 			return err
 		}
 		if IsRetryable(err) {
-			if saveErr := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
+			if saveErr := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
 				return saveErr
 			}
 			return err
@@ -356,11 +407,11 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			_ = w.saveProgress(context.Background(), exec.run.ID, exec.state, exec.counters, exec.summary)
+			_ = w.saveProgress(context.Background(), exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary)
 			return err
 		}
 		if !terminalIngestError(err) {
-			if saveErr := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
+			if saveErr := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
 				return saveErr
 			}
 			return fmt.Errorf("ingest manifest item %q: %w", item.ExternalID, err)
@@ -387,7 +438,7 @@ func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mappi
 			Updates(map[string]any{"acl_hash": aclHash, "last_synced_at": &now, "updated_at": now}).Error; err != nil {
 			return err
 		}
-		return w.saveProgressTx(tx, exec.run.ID, exec.state, exec.counters, exec.summary)
+		return w.saveProgressTx(tx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary)
 	})
 	if err != nil {
 		return fmt.Errorf("reconcile acl-only change for %q: %w", mapping.ExternalID, err)
@@ -419,7 +470,7 @@ func (w *Worker) recordACLSyncAudit(ctx context.Context, exec *syncExecution) er
 
 func (w *Worker) advanceCursor(ctx context.Context, exec *syncExecution, index int) error {
 	exec.state.Position = index + 1
-	return w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary)
+	return w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary)
 }
 
 func (w *Worker) recordItemFailure(ctx context.Context, exec *syncExecution, index int, externalID string, err error) error {
@@ -462,7 +513,7 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 				return aclErr
 			}
 		}
-		return w.saveProgressTx(tx, exec.run.ID, exec.state, exec.counters, exec.summary)
+		return w.saveProgressTx(tx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary)
 	})
 	if err != nil {
 		return fmt.Errorf("record connector item %q: %w", item.ExternalID, err)
@@ -484,9 +535,10 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 	}
 	exec.state.Phase = cursorPhaseTombstones
 	exec.state.Position = len(manifest.Items)
-	if err := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); err != nil {
+	if err := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary); err != nil {
 		return err
 	}
+	hasSourceACLTable := w.db.Migrator().HasTable(&models.DocumentSourceACL{})
 	for _, mapping := range mappings {
 		if mapping == nil || mapping.Status != ItemActive {
 			continue
@@ -494,31 +546,47 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 		if _, exists := present[mapping.ExternalID]; exists {
 			continue
 		}
-		if cancelled, err := w.cancelRequested(ctx, exec.run.ID); err != nil {
+		if cancelled, err := w.cancelRequested(ctx, exec.connector.TenantID, exec.run.ID); err != nil {
 			return err
 		} else if cancelled {
-			return w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false)
+			if err := w.finishRun(ctx, exec.connector, exec.run, StatusCancelled, exec.state, exec.counters, appendSummary(exec.summary, "", "cancelled by operator"), false); err != nil {
+				return err
+			}
+			return errSyncCancelled
 		}
-		itemNow := time.Now()
-		// The document soft-delete and the mapping transition share one
-		// transaction: a crash can leave neither or both, never a tombstoned
-		// document with an ACTIVE mapping (or the reverse). The cursor is already
-		// in the tombstone phase, so a retry re-scans remaining ACTIVE mappings
-		// without double-counting this one.
-		err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		itemNow := time.Now().UTC()
+		var sourceACLDeleted bool
+		// The document soft-delete, source ACL cleanup, and mapping transition
+		// share one tenant-scoped transaction: a crash can leave neither or
+		// both, never a tombstoned document with an ACTIVE mapping or stale
+		// source ACL rows.
+		err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
 			if mapping.DocumentID != nil && *mapping.DocumentID != "" {
 				txCtx := tenantdb.WithTx(ctx, tx)
 				if err := w.ingestion.TombstoneExternal(txCtx, exec.connector.TenantID, *mapping.DocumentID, exec.connector.CreatedBy); err != nil && !errors.Is(err, apperror.ErrNotFound) {
 					return fmt.Errorf("tombstone document for %q: %w", mapping.ExternalID, err)
 				}
+				if hasSourceACLTable {
+					del := tenantdb.MustScoped(tx, exec.connector.TenantID).
+						Where("document_id = ? AND connector_id = ?", *mapping.DocumentID, exec.connector.ID).
+						Delete(&models.DocumentSourceACL{})
+					if del.Error != nil {
+						return fmt.Errorf("delete tombstoned document source acls for %q: %w", mapping.ExternalID, del.Error)
+					}
+					if del.RowsAffected > 0 {
+						sourceACLDeleted = true
+					}
+				}
 			}
-			if err := tx.Model(&models.ConnectorItem{}).Where("id = ? AND status = ?", mapping.ID, ItemActive).
+			if err := tenantdb.MustScoped(tx, exec.connector.TenantID).
+				Model(&models.ConnectorItem{}).
+				Where("id = ? AND status = ?", mapping.ID, ItemActive).
 				Updates(map[string]any{"status": ItemTombstoned, "tombstoned_at": &itemNow, "updated_at": itemNow}).Error; err != nil {
 				return err
 			}
 			nextCounters := exec.counters
 			nextCounters.deleted++
-			return w.saveProgressTx(tx, exec.run.ID, exec.state, nextCounters, exec.summary)
+			return w.saveProgressTx(tx, exec.connector.TenantID, exec.run.ID, exec.state, nextCounters, exec.summary)
 		})
 		if err != nil {
 			// B32 legal hold protects the document from external deletion; record
@@ -527,7 +595,7 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			if errors.Is(err, apperror.ErrLegalHoldActive) {
 				exec.counters.failed++
 				exec.summary = appendSummary(exec.summary, mapping.ExternalID, apperror.CodeLegalHoldActive)
-				if saveErr := w.saveProgress(ctx, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
+				if saveErr := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.state, exec.counters, exec.summary); saveErr != nil {
 					return saveErr
 				}
 				continue
@@ -536,7 +604,7 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 		}
 		exec.counters.deleted++
 		mapping.Status = ItemTombstoned
-		if exec.config.ACLMode == ACLModeSourceItemACL {
+		if sourceACLDeleted || exec.config.ACLMode == ACLModeSourceItemACL {
 			exec.aclChanged = true
 		}
 	}
@@ -576,11 +644,17 @@ func (w *Worker) finishRun(ctx context.Context, connector models.Connector, run 
 	if touchedSource {
 		connectorUpdates["last_sync_at"] = &now
 	}
-	err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.SyncRun{}).Where("id = ? AND status IN ?", run.ID, []string{StatusPending, StatusRunning}).Updates(updates).Error; err != nil {
+	err := tenantdb.InTx(ctx, w.db, connector.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, connector.TenantID).
+			Model(&models.SyncRun{}).
+			Where("id = ? AND status IN ?", run.ID, []string{StatusPending, StatusRunning}).
+			Updates(updates).Error; err != nil {
 			return err
 		}
-		return tx.Model(&models.Connector{}).Where("id = ?", connector.ID).Updates(connectorUpdates).Error
+		return tenantdb.MustScoped(tx, connector.TenantID).
+			Model(&models.Connector{}).
+			Where("id = ?", connector.ID).
+			Updates(connectorUpdates).Error
 	})
 	if err != nil {
 		return fmt.Errorf("finish sync run: %w", err)
@@ -588,23 +662,23 @@ func (w *Worker) finishRun(ctx context.Context, connector models.Connector, run 
 	return nil
 }
 
-func (w *Worker) saveProgress(ctx context.Context, runID string, state cursorState, counters syncCounters, summary string) error {
-	return w.saveProgressTx(w.db.WithContext(ctx), runID, state, counters, summary)
+func (w *Worker) saveProgress(ctx context.Context, tenantID, runID string, state cursorState, counters syncCounters, summary string) error {
+	return w.saveProgressTx(w.db.WithContext(ctx), tenantID, runID, state, counters, summary)
 }
 
-func (w *Worker) saveProgressTx(tx *gorm.DB, runID string, state cursorState, counters syncCounters, summary string) error {
-	now := time.Now()
+func (w *Worker) saveProgressTx(tx *gorm.DB, tenantID, runID string, state cursorState, counters syncCounters, summary string) error {
+	now := time.Now().UTC()
 	lease := now.Add(syncLease)
-	return tx.Model(&models.SyncRun{}).Where("id = ?", runID).Updates(map[string]any{
+	return tenantdb.MustScoped(tx, tenantID).Model(&models.SyncRun{}).Where("id = ?", runID).Updates(map[string]any{
 		"items_total": counters.total, "items_created": counters.created, "items_updated": counters.updated,
 		"items_deleted": counters.deleted, "items_skipped": counters.skipped, "items_failed": counters.failed,
 		"error_summary": truncate(summary, 4000), "cursor": encodeCursor(state), "lease_until": &lease, "updated_at": now,
 	}).Error
 }
 
-func (w *Worker) cancelRequested(ctx context.Context, runID string) (bool, error) {
+func (w *Worker) cancelRequested(ctx context.Context, tenantID, runID string) (bool, error) {
 	var requested bool
-	if err := w.db.WithContext(ctx).Model(&models.SyncRun{}).Select("cancel_requested").Where("id = ?", runID).Scan(&requested).Error; err != nil {
+	if err := tenantdb.MustScoped(w.db.WithContext(ctx), tenantID).Model(&models.SyncRun{}).Select("cancel_requested").Where("id = ?", runID).Scan(&requested).Error; err != nil {
 		return false, fmt.Errorf("check sync cancellation: %w", err)
 	}
 	return requested, nil
@@ -645,9 +719,9 @@ func (w *Worker) decryptCredential(envelope string) (*Credentials, error) {
 	return &credential, nil
 }
 
-func (w *Worker) loadMappings(ctx context.Context, connectorID string) (map[string]*models.ConnectorItem, error) {
+func (w *Worker) loadMappings(ctx context.Context, tenantID, connectorID string) (map[string]*models.ConnectorItem, error) {
 	var rows []models.ConnectorItem
-	if err := w.db.WithContext(ctx).Where("connector_id = ?", connectorID).Find(&rows).Error; err != nil {
+	if err := tenantdb.MustScoped(w.db.WithContext(ctx), tenantID).Where("connector_id = ?", connectorID).Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("load connector items: %w", err)
 	}
 	mappings := make(map[string]*models.ConnectorItem, len(rows))

@@ -24,13 +24,14 @@ func (s *Service) ListTenantMembers(ctx context.Context, principal Principal) ([
 }
 
 func (s *Service) AddTenantMember(ctx context.Context, principal Principal, userID, role string) (TenantMemberView, error) {
-	if err := s.requireTenantAdmin(ctx, principal); err != nil {
+	if err := s.RequireTenantOperator(ctx, principal); err != nil {
 		return TenantMemberView{}, err
 	}
 	if !validTenantRole(role) {
 		return TenantMemberView{}, apperror.Invalidf("unsupported tenant role")
 	}
-	if role == "owner" && !s.isOwner(ctx, principal) {
+	actorIsOwner := s.isOwner(ctx, principal)
+	if role == "owner" && !actorIsOwner {
 		return TenantMemberView{}, apperror.ErrForbidden
 	}
 	user, ok, err := s.membershipStore.FindUser(ctx, userID)
@@ -40,8 +41,31 @@ func (s *Service) AddTenantMember(ctx context.Context, principal Principal, user
 	if !ok {
 		return TenantMemberView{}, apperror.ErrNotFound
 	}
+	if existing, exists, err := s.membershipStore.Find(ctx, principal.TenantID, userID); err != nil {
+		return TenantMemberView{}, err
+	} else if exists {
+		if existing.Role == "owner" && !actorIsOwner {
+			return TenantMemberView{}, apperror.ErrForbidden
+		}
+		if existing.Role == "owner" && role != "owner" {
+			owners, err := s.membershipStore.CountOwners(ctx, principal.TenantID)
+			if err != nil {
+				return TenantMemberView{}, err
+			}
+			if owners <= 1 {
+				return TenantMemberView{}, errLastOwnerDemote
+			}
+		}
+	}
 	membership := models.Membership{TenantID: principal.TenantID, UserID: userID, Role: role}
-	if err := s.membershipStore.Save(ctx, membership); err != nil {
+	if saver, ok := s.membershipStore.(atomicMembershipSaver); ok {
+		if err := saver.SaveMember(ctx, membership, actorIsOwner); err != nil {
+			if err == apperror.ErrForbidden || err == errLastOwnerDemote {
+				return TenantMemberView{}, err
+			}
+			return TenantMemberView{}, fmt.Errorf("add tenant member: %w", err)
+		}
+	} else if err := s.membershipStore.Save(ctx, membership); err != nil {
 		return TenantMemberView{}, fmt.Errorf("add tenant member: %w", err)
 	}
 	if err := s.BumpRevision(ctx, principal.TenantID); err != nil {
@@ -52,7 +76,7 @@ func (s *Service) AddTenantMember(ctx context.Context, principal Principal, user
 }
 
 func (s *Service) UpdateTenantMember(ctx context.Context, principal Principal, userID, role string) error {
-	if err := s.requireTenantAdmin(ctx, principal); err != nil {
+	if err := s.RequireTenantOperator(ctx, principal); err != nil {
 		return err
 	}
 	if !validTenantRole(role) {
@@ -67,6 +91,9 @@ func (s *Service) UpdateTenantMember(ctx context.Context, principal Principal, u
 	}
 	if !ok {
 		return apperror.ErrNotFound
+	}
+	if membership.Role == "owner" && !s.isOwner(ctx, principal) {
+		return apperror.ErrForbidden
 	}
 	if membership.Role == "owner" && role != "owner" {
 		owners, err := s.membershipStore.CountOwners(ctx, principal.TenantID)
@@ -89,7 +116,7 @@ func (s *Service) UpdateTenantMember(ctx context.Context, principal Principal, u
 }
 
 func (s *Service) RemoveTenantMember(ctx context.Context, principal Principal, userID string) error {
-	if err := s.requireTenantAdmin(ctx, principal); err != nil {
+	if err := s.RequireTenantOperator(ctx, principal); err != nil {
 		return err
 	}
 	membership, ok, err := s.membershipStore.Find(ctx, principal.TenantID, userID)
@@ -100,6 +127,9 @@ func (s *Service) RemoveTenantMember(ctx context.Context, principal Principal, u
 		return apperror.ErrNotFound
 	}
 	if membership.Role == "owner" {
+		if !s.isOwner(ctx, principal) {
+			return apperror.ErrForbidden
+		}
 		owners, err := s.membershipStore.CountOwners(ctx, principal.TenantID)
 		if err != nil {
 			return err
@@ -132,8 +162,13 @@ func (s *Service) RequireTenantOperator(ctx context.Context, principal Principal
 }
 
 func (s *Service) requireTenantAdmin(ctx context.Context, principal Principal) error {
-	if principal.CredentialType == "api_key" && !contains(principal.Capabilities, "knowledge_base:manage_members") {
-		return apperror.ErrForbidden
+	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
+		return apperror.ErrUnauthenticated
+	}
+	if principal.CredentialType == "api_key" {
+		if len(principal.APIKeyKnowledgeBaseIDs) > 0 || !contains(principal.Capabilities, "knowledge_base:manage_members") {
+			return apperror.ErrForbidden
+		}
 	}
 	membership, ok, err := s.membershipStore.Find(ctx, principal.TenantID, principal.SubjectID)
 	if err != nil || !ok {
@@ -160,12 +195,16 @@ func (s *Service) recordAdminAudit(ctx context.Context, principal Principal, act
 	})
 }
 
-func tenantRole(role string) string { return "tenant_" + role }
+func tenantRole(role string) string { return "role:tenant:" + role }
 
-func kbRole(role, id string) string { return "kb_" + role + ":" + id }
+func kbRole(role, id string) string { return "role:kb:" + role + ":" + id }
 
 func folderACLRole(role, kbID, folderID string) string {
-	return "fld_" + role + ":" + kbID + ":" + folderID
+	return "role:fld:" + role + ":" + kbID + ":" + folderID
+}
+
+func sourceACLRole(kbID string) string {
+	return "role:source_acl_reader:" + kbID
 }
 
 func validTenantRole(role string) bool {

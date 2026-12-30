@@ -25,10 +25,19 @@ type Service struct {
 	scopes map[string]map[string]scopeCacheEntry
 	// revisionByTenant records the last revision observed for each tenant so a
 	// tenant policy can be reused without a rebuild.
-	revisionByTenant map[string]int64
-	refreshMu        sync.Mutex
-	redis            redis.UniversalClient
-	now              func() time.Time
+	revisionByTenant   map[string]int64
+	tenantRefreshLocks sync.Map // map[string]*sync.Mutex
+	redis              redis.UniversalClient
+	now                func() time.Time
+}
+
+func (s *Service) tenantLock(tenantID string) *sync.Mutex {
+	if v, ok := s.tenantRefreshLocks.Load(tenantID); ok {
+		return v.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := s.tenantRefreshLocks.LoadOrStore(tenantID, mu)
+	return actual.(*sync.Mutex)
 }
 
 func NewService(stores Stores) (*Service, error) {
@@ -61,7 +70,7 @@ func (s *Service) Authorize(ctx context.Context, principal Principal, action, ob
 		}
 		return false, nil
 	}
-	allowed, err := enforcer.Enforce(principal.SubjectID, principal.TenantID, object, action)
+	allowed, err := enforcer.Enforce(userPrincipal(principal.SubjectID), principal.TenantID, object, action)
 	reason := "allowed"
 	if err != nil {
 		reason = err.Error()
@@ -191,8 +200,11 @@ func KnownMCPTools() []string {
 }
 
 func principalAllowsAction(principal Principal, action string) bool {
-	if principal.CredentialType != "api_key" || len(principal.Capabilities) == 0 {
+	if principal.CredentialType != "api_key" {
 		return true
+	}
+	if len(principal.Capabilities) == 0 {
+		return false
 	}
 	required := ""
 	switch action {

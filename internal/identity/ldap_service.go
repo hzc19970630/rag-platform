@@ -9,6 +9,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 )
 
@@ -193,34 +194,77 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 
 func (s *Service) removeDeprovisionedLDAPUsers(ctx context.Context, tenantID string, keepUserIDs []string) (int, error) {
 	var userIDs []string
-	query := s.db.WithContext(ctx).Table("memberships m").
-		Select("m.user_id").
-		Joins("JOIN users u ON u.id = m.user_id").
-		Where("m.tenant_id = ? AND u.ldap_dn <> ''", tenantID)
-	if len(keepUserIDs) > 0 {
-		query = query.Where("m.user_id NOT IN ?", keepUserIDs)
-	}
-	if err := query.Scan(&userIDs).Error; err != nil {
-		return 0, fmt.Errorf("list deprovisioned ldap users: %w", err)
-	}
-	if len(userIDs) == 0 {
-		return 0, nil
-	}
-	now := time.Now()
-	if err := s.db.WithContext(ctx).Model(&models.AuthSession{}).
-		Where("tenant_id = ? AND user_id IN ? AND revoked_at IS NULL", tenantID, userIDs).
-		Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-		return 0, fmt.Errorf("revoke deprovisioned ldap sessions: %w", err)
-	}
-	if s.db.Migrator().HasTable(&models.DepartmentMember{}) {
-		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND user_id IN ?", tenantID, userIDs).
-			Delete(&models.DepartmentMember{}).Error; err != nil {
-			return 0, fmt.Errorf("remove deprovisioned ldap department memberships: %w", err)
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		query := tx.Table("memberships m").
+			Select("m.user_id").
+			Joins("JOIN users u ON u.id = m.user_id").
+			Where("m.tenant_id = ? AND u.ldap_dn <> ''", tenantID)
+		if len(keepUserIDs) > 0 {
+			query = query.Where("m.user_id NOT IN ?", keepUserIDs)
 		}
+		if err := query.Scan(&userIDs).Error; err != nil {
+			return fmt.Errorf("list deprovisioned ldap users: %w", err)
+		}
+		if len(userIDs) == 0 {
+			return nil
+		}
+		now := time.Now().UTC()
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.AuthSession{}).
+			Where("user_id IN ? AND revoked_at IS NULL", userIDs).
+			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("revoke deprovisioned ldap sessions: %w", err)
+		}
+		if tx.Migrator().HasTable(&models.APIKey{}) {
+			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.APIKey{}).
+				Where("created_by IN ? AND revoked_at IS NULL", userIDs).
+				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("revoke deprovisioned ldap api keys: %w", err)
+			}
+		}
+		if tx.Migrator().HasTable(&models.KnowledgeBaseMember{}) && tx.Migrator().HasTable(&models.KnowledgeBase{}) {
+			if err := tx.Where("user_id IN ? AND knowledge_base_id IN (SELECT id FROM knowledge_bases WHERE tenant_id = ?)", userIDs, tenantID).
+				Delete(&models.KnowledgeBaseMember{}).Error; err != nil {
+				return fmt.Errorf("remove deprovisioned ldap kb memberships: %w", err)
+			}
+		}
+		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Where("(principal_type = ? OR principal_type = '') AND (principal_id IN ? OR user_id IN ?)", models.FolderACLPrincipalUser, userIDs, userIDs).
+				Delete(&models.FolderACLEntry{}).Error; err != nil {
+				return fmt.Errorf("remove deprovisioned ldap folder acls: %w", err)
+			}
+		}
+		if tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Where("principal_type = ? AND principal_id IN ?", models.FolderACLPrincipalUser, userIDs).
+				Delete(&models.DocumentSourceACL{}).Error; err != nil {
+				return fmt.Errorf("remove deprovisioned ldap document source acls: %w", err)
+			}
+		}
+		if tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
+			if err := tenantdb.MustScoped(tx, tenantID).Where("user_id IN ?", userIDs).
+				Delete(&models.SCIMGroupMember{}).Error; err != nil {
+				return fmt.Errorf("remove deprovisioned ldap scim group memberships: %w", err)
+			}
+		}
+		if tx.Migrator().HasTable(&models.DepartmentMember{}) {
+			if err := tenantdb.MustScoped(tx, tenantID).Where("user_id IN ?", userIDs).
+				Delete(&models.DepartmentMember{}).Error; err != nil {
+				return fmt.Errorf("remove deprovisioned ldap department memberships: %w", err)
+			}
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Where("user_id IN ?", userIDs).
+			Delete(&models.Membership{}).Error; err != nil {
+			return fmt.Errorf("remove deprovisioned ldap memberships: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND user_id IN ?", tenantID, userIDs).
-		Delete(&models.Membership{}).Error; err != nil {
-		return 0, fmt.Errorf("remove deprovisioned ldap memberships: %w", err)
+	if len(userIDs) > 0 {
+		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
+			return 0, err
+		}
 	}
 	return len(userIDs), nil
 }

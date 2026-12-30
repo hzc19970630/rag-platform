@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
-	"strings"
-	"time"
 )
 
 // ConnectorManager owns one slice of the datasource use cases and shares the
@@ -43,6 +45,11 @@ func (s *ConnectorManager) Create(ctx context.Context, principal authz.Principal
 	config, err := port.NormalizeConfig(input.Config, s.maxItemsLimit)
 	if err != nil {
 		return ConnectorView{}, err
+	}
+	if config.ACLMode == ACLModeSourceItemACL {
+		if desc, ok := connectorDescriptorFor(connectorType); ok && !desc.SupportsSourceACL {
+			return ConnectorView{}, apperror.Invalidf("connector type %q does not support source_item_acl mode", connectorType)
+		}
 	}
 	if err := s.validateTargetFolder(ctx, principal.TenantID, knowledgeBaseID, config.TargetFolderID); err != nil {
 		return ConnectorView{}, err
@@ -92,6 +99,9 @@ func (s *ConnectorManager) Create(ctx context.Context, principal authz.Principal
 }
 
 func (s *ConnectorManager) List(ctx context.Context, principal authz.Principal, knowledgeBaseID string) ([]ConnectorView, error) {
+	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
+		return nil, err
+	}
 	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
 		return nil, err
 	}
@@ -107,6 +117,9 @@ func (s *ConnectorManager) List(ctx context.Context, principal authz.Principal, 
 }
 
 func (s *ConnectorManager) Get(ctx context.Context, principal authz.Principal, connectorID string) (ConnectorView, error) {
+	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
+		return ConnectorView{}, err
+	}
 	connector, err := s.authorizedConnector(ctx, principal, connectorID, "read")
 	if err != nil {
 		return ConnectorView{}, err
@@ -139,10 +152,16 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 	}
 	prevConfig := decodeConfig(connector.Config)
 	var revokeManagedFolderACLs bool
+	var clearSourceItemACLs bool
 	if input.Config != nil {
 		config, err := port.NormalizeConfig(*input.Config, s.maxItemsLimit)
 		if err != nil {
 			return ConnectorView{}, err
+		}
+		if config.ACLMode == ACLModeSourceItemACL {
+			if desc, ok := connectorDescriptorFor(connector.Type); ok && !desc.SupportsSourceACL {
+				return ConnectorView{}, apperror.Invalidf("connector type %q does not support source_item_acl mode", connector.Type)
+			}
 		}
 		if err := s.validateTargetFolder(ctx, principal.TenantID, connector.KnowledgeBaseID, config.TargetFolderID); err != nil {
 			return ConnectorView{}, err
@@ -153,6 +172,9 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 		if prevConfig.ACLMode == ACLModeExternalGroupMapping &&
 			(config.ACLMode != ACLModeExternalGroupMapping || config.TargetFolderID != prevConfig.TargetFolderID) {
 			revokeManagedFolderACLs = true
+		}
+		if prevConfig.ACLMode == ACLModeSourceItemACL && config.ACLMode != ACLModeSourceItemACL {
+			clearSourceItemACLs = true
 		}
 		encoded, err := json.Marshal(config)
 		if err != nil {
@@ -186,17 +208,61 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 			updates["next_sync_at"] = nil
 		}
 	}
-	if err := s.db.WithContext(ctx).Model(&models.Connector{}).Where("tenant_id = ? AND id = ?", principal.TenantID, connector.ID).Updates(updates).Error; err != nil {
+	var aclChanged bool
+	now := time.Now().UTC()
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if revokeManagedFolderACLs || clearSourceItemACLs {
+			var active int64
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Model(&models.SyncRun{}).
+				Where("connector_id = ? AND status IN ?", connector.ID, []string{StatusPending, StatusRunning}).
+				Count(&active).Error; err != nil {
+				return fmt.Errorf("check active sync runs: %w", err)
+			}
+			if active > 0 {
+				return fmt.Errorf("%w: cancel the active sync run before changing connector ACL settings", apperror.ErrConflict)
+			}
+		}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Model(&models.Connector{}).
+			Where("id = ?", connector.ID).
+			Updates(updates).Error; err != nil {
+			return err
+		}
+		if revokeManagedFolderACLs {
+			removed, revErr := revokeConnectorFolderACLsTx(tx, principal.TenantID, connector.ID)
+			if revErr != nil {
+				return revErr
+			}
+			if removed > 0 {
+				aclChanged = true
+			}
+		}
+		if clearSourceItemACLs {
+			cleared, clearErr := clearConnectorSourceACLsTx(tx, principal.TenantID, connector.ID, now)
+			if clearErr != nil {
+				return clearErr
+			}
+			if cleared {
+				aclChanged = true
+			}
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, apperror.ErrConflict) {
+			return ConnectorView{}, err
+		}
 		if isUniqueViolation(err) {
 			return ConnectorView{}, fmt.Errorf("%w: a connector with this name already exists", apperror.ErrConflict)
 		}
 		return ConnectorView{}, fmt.Errorf("update connector: %w", err)
 	}
-	if revokeManagedFolderACLs {
-		if removed, revErr := revokeConnectorFolderACLs(ctx, s.db, principal.TenantID, connector.ID); revErr != nil {
-			return ConnectorView{}, revErr
-		} else if removed > 0 && s.authz != nil {
-			_ = s.authz.BumpRevision(ctx, principal.TenantID)
+	if aclChanged && s.authz != nil {
+		if bumpErr := s.authz.BumpRevision(ctx, principal.TenantID); bumpErr != nil {
+			slog.Warn("datasource connector update failed to bump authz revision",
+				"tenant_id", principal.TenantID,
+				"connector_id", connector.ID,
+				"error", bumpErr)
 		}
 	}
 	if err := s.audit(ctx, principal, "write", connector.ID, "connector_updated"); err != nil {
@@ -240,7 +306,12 @@ func (s *ConnectorManager) Delete(ctx context.Context, principal authz.Principal
 		return fmt.Errorf("delete connector: %w", err)
 	}
 	if removed > 0 && s.authz != nil {
-		_ = s.authz.BumpRevision(ctx, principal.TenantID)
+		if bumpErr := s.authz.BumpRevision(ctx, principal.TenantID); bumpErr != nil {
+			slog.Warn("datasource connector delete failed to bump authz revision",
+				"tenant_id", principal.TenantID,
+				"connector_id", connector.ID,
+				"error", bumpErr)
+		}
 	}
 	return s.audit(ctx, principal, "delete", connector.ID, "connector_deleted")
 }
@@ -252,6 +323,9 @@ func (s *ConnectorManager) ListTypes() []ConnectorDescriptor {
 }
 
 func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Principal, connectorID string) (PermissionMappingView, error) {
+	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
+		return PermissionMappingView{}, err
+	}
 	connector, err := s.authorizedConnector(ctx, principal, connectorID, "read")
 	if err != nil {
 		return PermissionMappingView{}, err
@@ -317,6 +391,8 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 				pName := ""
 				if resolver != nil {
 					switch pType {
+					case models.FolderACLPrincipalUser:
+						pName = resolver.userNameByID[pID]
 					case models.FolderACLPrincipalDepartment:
 						pName = resolver.deptByID[pID]
 					case models.FolderACLPrincipalGroup:
@@ -339,15 +415,15 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 	if aclMode == ACLModeSourceItemACL && s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
 		summary := &ItemACLSummaryView{}
 		if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Model(&models.ConnectorItem{}).
-				Where("connector_id = ? AND status = ? AND document_id IS NOT NULL", connector.ID, ItemActive).
+			if err := tx.Table("connector_items ci").
+				Joins("JOIN documents d ON d.id = ci.document_id AND d.tenant_id = ci.tenant_id AND d.deleted_at IS NULL AND d.source_acl_enforced = ?", true).
+				Where("ci.tenant_id = ? AND ci.connector_id = ? AND ci.status = ? AND ci.document_id IS NOT NULL", principal.TenantID, connector.ID, ItemActive).
 				Count(&summary.EnforcedDocuments).Error; err != nil {
 				return err
 			}
 			activeACLBase := func() *gorm.DB {
 				return tx.Table("document_source_acls dsa").
-					Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL").
+					Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL AND d.source_acl_enforced = ?", true).
 					Where("dsa.tenant_id = ? AND dsa.connector_id = ?", principal.TenantID, connector.ID)
 			}
 			var grantCount int64
@@ -432,7 +508,7 @@ func (s *ConnectorManager) validateTargetFolder(ctx context.Context, tenantID, k
 }
 
 func (s *ConnectorManager) validateACLMappingTargets(ctx context.Context, tenantID string, cfg *ACLMappingConfig) error {
-	if cfg == nil || len(cfg.Rules) == 0 {
+	if cfg == nil || (len(cfg.Rules) == 0 && len(cfg.PathRules) == 0) {
 		return nil
 	}
 	resolver, err := loadTenantPrincipalResolver(ctx, s.db, tenantID)

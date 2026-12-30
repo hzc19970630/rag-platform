@@ -14,6 +14,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -27,6 +28,8 @@ type Service struct {
 	now               func() time.Time
 	hasFolderACLTable atomic.Bool
 	hasSCIMTokenTable atomic.Bool
+	hasSourceACLTable atomic.Bool
+	hasSCIMGroupTable atomic.Bool
 }
 
 const sqlInBatchSize = 500
@@ -511,6 +514,19 @@ func (s *Service) CancelCampaign(ctx context.Context, principal authz.Principal,
 	return toCampaignView(campaign, summary), nil
 }
 
+func actorTenantRoleTx(tx *gorm.DB, principal authz.Principal) (string, error) {
+	var actor models.Membership
+	if err := tenantdb.MustScoped(tx, principal.TenantID).
+		Where("user_id = ?", principal.SubjectID).
+		First(&actor).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", apperror.ErrForbidden
+		}
+		return "", fmt.Errorf("load actor membership: %w", err)
+	}
+	return strings.ToLower(strings.TrimSpace(actor.Role)), nil
+}
+
 func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principal authz.Principal, item models.AccessReviewItem, now time.Time) error {
 	switch item.SubjectType {
 	case SubjectTenantMember:
@@ -521,17 +537,28 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 			}
 			return fmt.Errorf("load membership for revocation: %w", err)
 		}
-		if target.Role == "owner" {
-			var actor models.Membership
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("user_id = ?", principal.SubjectID).First(&actor).Error; err != nil || actor.Role != "owner" {
-				return apperror.ErrForbidden
-			}
-			var ownerCount int64
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Membership{}).Where("role = ?", "owner").Count(&ownerCount).Error; err != nil {
+		targetRole := strings.ToLower(strings.TrimSpace(target.Role))
+		if targetRole == "owner" || targetRole == "admin" {
+			actorRole, err := actorTenantRoleTx(tx, principal)
+			if err != nil {
 				return err
 			}
-			if ownerCount <= 1 {
-				return fmt.Errorf("%w: the last tenant owner cannot be revoked", apperror.ErrConflict)
+			if targetRole == "owner" {
+				if actorRole != "owner" {
+					return apperror.ErrForbidden
+				}
+				if err := persistence.LockResourceXact(tx, "membership:"+principal.TenantID, persistence.DefaultXactLockTimeout); err != nil {
+					return fmt.Errorf("lock tenant memberships: %w", err)
+				}
+				var ownerCount int64
+				if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Membership{}).Where("role = ?", "owner").Count(&ownerCount).Error; err != nil {
+					return err
+				}
+				if ownerCount <= 1 {
+					return fmt.Errorf("%w: the last tenant owner cannot be revoked", apperror.ErrConflict)
+				}
+			} else if actorRole != "owner" && actorRole != "admin" {
+				return apperror.ErrForbidden
 			}
 		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("user_id = ?", item.SubjectID).Delete(&models.Membership{}).Error; err != nil {
@@ -546,11 +573,23 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 				return fmt.Errorf("revoke department memberships: %w", err)
 			}
 		}
+		if s.hasTable(tx, &s.hasSCIMGroupTable, &models.SCIMGroupMember{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("user_id = ?", item.SubjectID).Delete(&models.SCIMGroupMember{}).Error; err != nil {
+				return fmt.Errorf("revoke scim group memberships: %w", err)
+			}
+		}
 		if s.hasTable(tx, &s.hasFolderACLTable, &models.FolderACLEntry{}) {
 			if err := tenantdb.MustScoped(tx, principal.TenantID).
 				Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", models.FolderACLPrincipalUser, item.SubjectID, item.SubjectID).
 				Delete(&models.FolderACLEntry{}).Error; err != nil {
 				return fmt.Errorf("revoke folder acls: %w", err)
+			}
+		}
+		if s.hasTable(tx, &s.hasSourceACLTable, &models.DocumentSourceACL{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("principal_type = ? AND principal_id = ?", models.FolderACLPrincipalUser, item.SubjectID).
+				Delete(&models.DocumentSourceACL{}).Error; err != nil {
+				return fmt.Errorf("revoke document source acls: %w", err)
 			}
 		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.AuthSession{}).
@@ -607,11 +646,25 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 		return nil
 
 	case SubjectAPIKey:
+		actorRole, err := actorTenantRoleTx(tx, principal)
+		if err != nil {
+			return err
+		}
+		if actorRole != "owner" && actorRole != "admin" {
+			return apperror.ErrForbidden
+		}
 		return tenantdb.MustScoped(tx, principal.TenantID).Model(&models.APIKey{}).
 			Where("id = ? AND revoked_at IS NULL", item.SubjectID).
 			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error
 
 	case SubjectSCIMToken:
+		actorRole, err := actorTenantRoleTx(tx, principal)
+		if err != nil {
+			return err
+		}
+		if actorRole != "owner" && actorRole != "admin" {
+			return apperror.ErrForbidden
+		}
 		if !s.hasTable(tx, &s.hasSCIMTokenTable, &models.SCIMToken{}) {
 			return nil
 		}

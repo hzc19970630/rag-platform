@@ -135,11 +135,19 @@ func TestBumpRevisionOnlyInvalidatesOneTenant(t *testing.T) {
 		t.Fatalf("new authz service: %v", err)
 	}
 	ctx := context.Background()
-	if _, err := service.BuildScope(ctx, Principal{SubjectID: "owner-a", TenantID: "tenant-a"}, QueryTarget{}); err != nil {
+	ownerA := Principal{SubjectID: "owner-a", TenantID: "tenant-a"}
+	ownerB := Principal{SubjectID: "owner-b", TenantID: "tenant-b"}
+	if _, err := service.BuildScope(ctx, ownerA, QueryTarget{}); err != nil {
 		t.Fatalf("tenant a scope: %v", err)
 	}
-	if _, err := service.BuildScope(ctx, Principal{SubjectID: "owner-b", TenantID: "tenant-b"}, QueryTarget{}); err != nil {
+	if _, err := service.BuildScope(ctx, ownerB, QueryTarget{}); err != nil {
 		t.Fatalf("tenant b scope: %v", err)
+	}
+	if allowed, err := service.Authorize(ctx, ownerA, "read", "/knowledge-bases/kb-a"); err != nil || !allowed {
+		t.Fatalf("tenant a authorize = %v, %v", allowed, err)
+	}
+	if allowed, err := service.Authorize(ctx, ownerB, "read", "/knowledge-bases/kb-b"); err != nil || !allowed {
+		t.Fatalf("tenant b authorize = %v, %v", allowed, err)
 	}
 	service.mu.RLock()
 	before := len(service.tenants)

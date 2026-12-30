@@ -72,6 +72,9 @@ func (s *Service) QueryAuditPage(ctx context.Context, principal Principal, query
 }
 
 func (s *Service) auditFilter(ctx context.Context, principal Principal, query AuditQuery) (AuditFilter, error) {
+	if principal.CredentialType == "api_key" {
+		return AuditFilter{}, apperror.ErrForbidden
+	}
 	role, ok, err := s.auditStore.MemberRole(ctx, principal.TenantID, principal.SubjectID)
 	if err != nil {
 		return AuditFilter{}, err

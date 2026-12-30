@@ -28,7 +28,7 @@ func (s *Service) BuildScope(ctx context.Context, principal Principal, target Qu
 	if strings.TrimSpace(principal.SubjectID) == "" || strings.TrimSpace(principal.TenantID) == "" {
 		return AuthorizationScope{}, apperror.ErrUnauthenticated
 	}
-	revision, _, err := s.authorizeState(ctx, principal.TenantID)
+	revision, err := s.currentRevision(ctx, principal.TenantID)
 	if err != nil {
 		return AuthorizationScope{}, err
 	}
@@ -91,7 +91,7 @@ func (s *Service) BuildScope(ctx context.Context, principal Principal, target Qu
 		}
 	}
 	var writableFolders map[string][]string
-	allowFolderWrite := principal.CredentialType != "api_key" || len(principal.Capabilities) == 0 || contains(principal.Capabilities, "knowledge_base:write")
+	allowFolderWrite := principal.CredentialType != "api_key" || contains(principal.Capabilities, "knowledge_base:write")
 	if allowFolderWrite && len(subject.WritableFolderIDs) > 0 {
 		for _, kbID := range ids {
 			if folderIDs := subject.WritableFolderIDs[kbID]; len(folderIDs) > 0 {
@@ -127,6 +127,7 @@ func (s *Service) BuildScope(ctx context.Context, principal Principal, target Qu
 	scope := AuthorizationScope{
 		SubjectID:              principal.SubjectID,
 		TenantID:               principal.TenantID,
+		CredentialType:         principal.CredentialType,
 		KnowledgeBaseIDs:       ids,
 		ResourceIDs:            ids,
 		Capabilities:           capabilities,
@@ -298,7 +299,7 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 	if len(refs) == 0 {
 		return []ResourceRef{}, nil
 	}
-	if len(scope.Capabilities) > 0 && !contains(scope.Capabilities, "knowledge_base:read") {
+	if (scope.CredentialType == "api_key" || len(scope.Capabilities) > 0) && !contains(scope.Capabilities, "knowledge_base:read") {
 		return []ResourceRef{}, nil
 	}
 	// Precompute O(1) membership sets so filtering R refs across K KBs and F
@@ -378,6 +379,12 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 				if err != nil {
 					return nil, err
 				}
+			} else if resolver, ok := s.scopeStore.(ResourceFolderResolver); ok && s.scopeStore != nil {
+				var err error
+				chunkFolders, documentFolders, err = resolver.ResolveResourceFolders(ctx, scope.TenantID, chunkIDs, documentIDs)
+				if err != nil {
+					return nil, err
+				}
 			}
 		} else if resolver, ok := s.scopeStore.(ResourceFolderResolver); ok && s.scopeStore != nil {
 			var err error
@@ -404,13 +411,17 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 				meta, found = chunkAccess[ref.ResourceID]
 			case "document":
 				meta, found = documentAccess[ref.ResourceID]
+			default:
+				// Fail closed for any unknown or unsupported resource type on a
+				// source-ACL-restricted knowledge base.
+				continue
 			}
 			// Fail closed whenever a chunk/document cannot be resolved on a
 			// source-ACL-restricted KB (deleted, superseded, or missing resolver).
-			if (ref.ResourceType == "chunk" || ref.ResourceType == "document") && !found {
+			if !found {
 				continue
 			}
-			if found && meta.SourceACLEnforced {
+			if meta.SourceACLEnforced {
 				if !meta.SourceACLAllowed {
 					continue
 				}
@@ -422,7 +433,7 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 			}
 			if _, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; restricted {
 				folderID := ref.FolderID
-				if folderID == "" && found {
+				if folderID == "" {
 					folderID = meta.FolderID
 				}
 				if !folderAllowed(ref.KnowledgeBaseID, folderID) {
@@ -437,9 +448,17 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 			if folderID == "" {
 				switch ref.ResourceType {
 				case "chunk":
-					folderID = chunkFolders[ref.ResourceID]
+					if meta, ok := chunkAccess[ref.ResourceID]; ok {
+						folderID = meta.FolderID
+					} else {
+						folderID = chunkFolders[ref.ResourceID]
+					}
 				case "document":
-					folderID = documentFolders[ref.ResourceID]
+					if meta, ok := documentAccess[ref.ResourceID]; ok {
+						folderID = meta.FolderID
+					} else {
+						folderID = documentFolders[ref.ResourceID]
+					}
 				}
 			}
 			if !folderAllowed(ref.KnowledgeBaseID, folderID) {

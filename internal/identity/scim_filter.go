@@ -7,6 +7,7 @@ import (
 )
 
 const (
+	scimMaxFilterLength = 4096
 	scimMaxFilterTokens = 64
 	scimMaxFilterDepth  = 8
 )
@@ -52,6 +53,9 @@ type scimToken struct {
 // buildSCIMFilterSQL parses an RFC 7644 §3.4.2.2 filter into a strictly
 // parameterized SQL clause using a closed column allowlist.
 func buildSCIMFilterSQL(raw string, allowed map[string]scimColumnSpec) (string, []any, error) {
+	if len(raw) > scimMaxFilterLength {
+		return "", nil, newSCIMError(http.StatusBadRequest, "invalidFilter", "filter expression exceeds maximum length")
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil, nil
@@ -75,6 +79,9 @@ func buildSCIMFilterSQL(raw string, allowed map[string]scimColumnSpec) (string, 
 }
 
 func tokenizeSCIMFilter(input string) ([]scimToken, error) {
+	if len(input) > scimMaxFilterLength {
+		return nil, newSCIMError(http.StatusBadRequest, "invalidFilter", "filter expression exceeds maximum length")
+	}
 	var tokens []scimToken
 	for i := 0; i < len(input); {
 		ch := input[i]

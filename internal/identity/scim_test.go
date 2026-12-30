@@ -277,7 +277,13 @@ func TestSCIMUserAndGroupRoleSyncDeactivationAndOffboarding(t *testing.T) {
 		t.Fatalf("LDAP login for SCIM-deactivated user = %v, want forbidden", err)
 	}
 
-	// 6. Reactivate Alice via Entra-style string "True" PATCH -> automatically regains viewer role from Auditors group!
+	// 6. Deactivation cleared SCIM group memberships fail-closed. Reactivate Alice via
+	//    Entra-style string "True" PATCH and re-assign Auditors -> regains viewer role!
+	var groupMemberCount int64
+	db.Model(&models.SCIMGroupMember{}).Where("tenant_id = ? AND user_id = ?", "tenant-a", alice.ID).Count(&groupMemberCount)
+	if groupMemberCount != 0 {
+		t.Fatalf("expected 0 scim_group_members after deactivation, got %d", groupMemberCount)
+	}
 	reactivated, err := service.PatchSCIMUser(ctx, scimP, alice.ID, []SCIMPatchOp{
 		{Op: "Replace", Path: "active", Value: json.RawMessage(`"True"`)},
 	})
@@ -287,8 +293,13 @@ func TestSCIMUserAndGroupRoleSyncDeactivationAndOffboarding(t *testing.T) {
 	if !reactivated.Active {
 		t.Fatal("expected alice active=true after reactivation")
 	}
+	if _, err := service.PatchSCIMGroup(ctx, scimP, auditors.ID, []SCIMPatchOp{
+		{Op: "add", Path: "members", Value: json.RawMessage(`[{"value":"` + alice.ID + `"}]`)},
+	}); err != nil {
+		t.Fatalf("re-add alice to Auditors after reactivation: %v", err)
+	}
 	if err := db.Where("tenant_id = ? AND user_id = ?", "tenant-a", alice.ID).First(&membership).Error; err != nil {
-		t.Fatalf("expected restored membership after reactivation: %v", err)
+		t.Fatalf("expected restored membership after reactivation and group assignment: %v", err)
 	}
 	if membership.Role != "viewer" {
 		t.Fatalf("restored role = %q, want viewer", membership.Role)

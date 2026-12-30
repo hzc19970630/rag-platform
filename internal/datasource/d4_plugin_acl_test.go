@@ -135,7 +135,7 @@ func TestExternalHTTPPluginLoadTestSyncAndACLReconciliation(t *testing.T) {
 		Description:              "Test external HTTP connector plugin",
 		Endpoint:                 pluginServer.URL,
 		AuthHeader:               "X-Plugin-Auth",
-		AuthSecretEnv:            "MOCK_PLUGIN_SECRET",
+		AuthSecretEnv:            "CONNECTOR_PLUGIN_SECRET_MOCK",
 		SupportedCredentialTypes: []string{CredNone, CredBearer},
 		SupportsSourceACL:        true,
 		TimeoutSeconds:           10,
@@ -146,7 +146,7 @@ func TestExternalHTTPPluginLoadTestSyncAndACLReconciliation(t *testing.T) {
 	loaded, err := LoadExternalPlugins(PluginLoadOptions{
 		PluginDir: dir,
 		LookupEnv: func(k string) (string, bool) {
-			if k == "MOCK_PLUGIN_SECRET" {
+			if k == "CONNECTOR_PLUGIN_SECRET_MOCK" {
 				return "secret-plugin-tok", true
 			}
 			return "", false
@@ -342,9 +342,9 @@ func TestPluginLoaderRejectsBuiltinShadowAndMissingSecretEnv(t *testing.T) {
 		t.Fatalf("expected builtin shadow error, got %v", err)
 	}
 	if _, err := LoadExternalPlugins(PluginLoadOptions{
-		PluginsJSON: `[{"schemaVersion":"connector-plugin/v1","type":"custom_ext","endpoint":"https://plugin.local","authSecretEnv":"MISSING_ENV"}]`,
+		PluginsJSON: `[{"schemaVersion":"connector-plugin/v1","type":"custom_ext","endpoint":"https://plugin.local","authSecretEnv":"CONNECTOR_PLUGIN_SECRET_MISSING"}]`,
 		LookupEnv:   func(string) (string, bool) { return "", false },
-	}); err == nil || !strings.Contains(err.Error(), "MISSING_ENV") {
+	}); err == nil || !strings.Contains(err.Error(), "CONNECTOR_PLUGIN_SECRET_MISSING") {
 		t.Fatalf("expected missing secret env error, got %v", err)
 	}
 }

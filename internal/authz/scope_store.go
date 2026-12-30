@@ -13,11 +13,16 @@ import (
 )
 
 type PostgresScopeStore struct {
-	db *gorm.DB
+	db     *gorm.DB
+	tables tablePresenceCache
 }
 
 func NewPostgresScopeStore(db *gorm.DB) *PostgresScopeStore {
 	return &PostgresScopeStore{db: db}
+}
+
+func (s *PostgresScopeStore) hasTable(name string, model any) bool {
+	return s.tables.hasTable(s.db, name, model)
 }
 
 func (s *PostgresScopeStore) Subject(ctx context.Context, tenantID, userID string) (ScopeSubject, bool, error) {
@@ -114,7 +119,7 @@ func (s *PostgresScopeStore) Subject(ctx context.Context, tenantID, userID strin
 }
 
 func (s *PostgresScopeStore) folderScopeSubject(ctx context.Context, tenantID, userID string, deptIDs, groupIDs []string, kbRoleByID map[string]string) (map[string]FolderAccess, map[string][]string, []string, error) {
-	if !s.db.Migrator().HasTable(&models.Folder{}) || !s.db.Migrator().HasTable(&models.FolderACLEntry{}) {
+	if !s.hasTable("folders", &models.Folder{}) || !s.hasTable("folder_acl_entries", &models.FolderACLEntry{}) {
 		return nil, nil, nil, nil
 	}
 
@@ -224,7 +229,7 @@ func (s *PostgresScopeStore) folderScopeSubject(ctx context.Context, tenantID, u
 func (s *PostgresScopeStore) ResolveResourceFolders(ctx context.Context, tenantID string, chunkIDs, documentIDs []string) (map[string]string, map[string]string, error) {
 	chunkFolders := make(map[string]string, len(chunkIDs))
 	documentFolders := make(map[string]string, len(documentIDs))
-	if len(chunkIDs) > 0 && s.db.Migrator().HasTable(&models.Chunk{}) && s.db.Migrator().HasTable(&models.DocumentVersion{}) && s.db.Migrator().HasTable(&models.Document{}) {
+	if len(chunkIDs) > 0 && s.hasTable("chunks", &models.Chunk{}) && s.hasTable("document_versions", &models.DocumentVersion{}) && s.hasTable("documents", &models.Document{}) {
 		var rows []struct {
 			ResourceID string `gorm:"column:resource_id"`
 			FolderID   string `gorm:"column:folder_id"`
@@ -244,7 +249,7 @@ func (s *PostgresScopeStore) ResolveResourceFolders(ctx context.Context, tenantI
 			chunkFolders[row.ResourceID] = row.FolderID
 		}
 	}
-	if len(documentIDs) > 0 && s.db.Migrator().HasTable(&models.Document{}) {
+	if len(documentIDs) > 0 && s.hasTable("documents", &models.Document{}) {
 		var rows []struct {
 			ResourceID string `gorm:"column:resource_id"`
 			FolderID   string `gorm:"column:folder_id"`
@@ -266,7 +271,7 @@ func (s *PostgresScopeStore) ResolveResourceFolders(ctx context.Context, tenantI
 }
 
 func (s *PostgresScopeStore) userSourceACLKnowledgeBaseIDs(ctx context.Context, tenantID, userID string, deptIDs, groupIDs []string) ([]string, error) {
-	if !s.db.Migrator().HasTable(&models.DocumentSourceACL{}) || !s.db.Migrator().HasTable(&models.Document{}) {
+	if !s.hasTable("document_source_acls", &models.DocumentSourceACL{}) || !s.hasTable("documents", &models.Document{}) {
 		return nil, nil
 	}
 	clauses := []string{"(dsa.principal_type = ? AND dsa.principal_id = ?)"}
@@ -283,7 +288,7 @@ func (s *PostgresScopeStore) userSourceACLKnowledgeBaseIDs(ctx context.Context, 
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		return tx.Table("document_source_acls dsa").
 			Select("DISTINCT dsa.knowledge_base_id").
-			Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL").
+			Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL AND d.source_acl_enforced = ?", true).
 			Where("dsa.tenant_id = ?", tenantID).
 			Where("("+strings.Join(clauses, " OR ")+")", args...).
 			Pluck("dsa.knowledge_base_id", &kbIDs).Error
@@ -295,7 +300,7 @@ func (s *PostgresScopeStore) userSourceACLKnowledgeBaseIDs(ctx context.Context, 
 }
 
 func (s *PostgresScopeStore) sourceACLRestrictedKnowledgeBases(ctx context.Context, tenantID string, kbIDs []string) (map[string]bool, error) {
-	if len(kbIDs) == 0 || !s.db.Migrator().HasTable(&models.Document{}) || !s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+	if len(kbIDs) == 0 || !s.hasTable("documents", &models.Document{}) || !s.hasTable("document_source_acls", &models.DocumentSourceACL{}) {
 		return nil, nil
 	}
 	var restricted []string
@@ -326,7 +331,7 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 	enforcedSeen := make(map[string]struct{})
 	chunkToDoc := make(map[string]string, len(chunkIDs))
 
-	if len(chunkIDs) > 0 && s.db.Migrator().HasTable(&models.Chunk{}) && s.db.Migrator().HasTable(&models.DocumentVersion{}) && s.db.Migrator().HasTable(&models.Document{}) {
+	if len(chunkIDs) > 0 && s.hasTable("chunks", &models.Chunk{}) && s.hasTable("document_versions", &models.DocumentVersion{}) && s.hasTable("documents", &models.Document{}) {
 		var rows []struct {
 			ResourceID        string `gorm:"column:resource_id"`
 			DocumentID        string `gorm:"column:document_id"`
@@ -358,7 +363,7 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 			}
 		}
 	}
-	if len(documentIDs) > 0 && s.db.Migrator().HasTable(&models.Document{}) {
+	if len(documentIDs) > 0 && s.hasTable("documents", &models.Document{}) {
 		var rows []struct {
 			ResourceID        string `gorm:"column:resource_id"`
 			FolderID          string `gorm:"column:folder_id"`
@@ -386,7 +391,7 @@ func (s *PostgresScopeStore) ResolveResourceAccess(ctx context.Context, scope Au
 			}
 		}
 	}
-	if len(enforcedDocIDs) > 0 && !scope.BypassSourceACL && s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+	if len(enforcedDocIDs) > 0 && !scope.BypassSourceACL && s.hasTable("document_source_acls", &models.DocumentSourceACL{}) {
 		clauses := []string{"(principal_type = ? AND principal_id = ?)"}
 		args := []any{models.FolderACLPrincipalUser, scope.SubjectID}
 		if len(scope.EffectiveDepartmentIDs) > 0 {
@@ -437,7 +442,7 @@ func appendUniqueString(values []string, candidate string) []string {
 // their ancestor departments (derived by splitting each department's
 // materialized path in memory, O(M * depth) with zero recursive SQL).
 func (s *PostgresScopeStore) userEffectiveDepartmentIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
-	if !s.db.Migrator().HasTable(&models.Department{}) || !s.db.Migrator().HasTable(&models.DepartmentMember{}) {
+	if !s.hasTable("departments", &models.Department{}) || !s.hasTable("department_members", &models.DepartmentMember{}) {
 		return nil, nil
 	}
 	var memberships []models.DepartmentMember
@@ -487,7 +492,7 @@ func (s *PostgresScopeStore) userEffectiveDepartmentIDs(ctx context.Context, ten
 }
 
 func (s *PostgresScopeStore) userSCIMGroupIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
-	if !s.db.Migrator().HasTable(&models.SCIMGroupMember{}) {
+	if !s.hasTable("scim_group_members", &models.SCIMGroupMember{}) {
 		return nil, nil
 	}
 	var rows []models.SCIMGroupMember

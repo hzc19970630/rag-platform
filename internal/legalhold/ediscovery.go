@@ -548,7 +548,11 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 	if bundle.profile.IsSM() {
 		signer := persistence.DefaultAuditChainSigner()
 		if signer.SM2SigningEnabled() {
-			sigHex, sigAlg, sigKID := signer.SignExportPayload(manifestDigestBytes)
+			sigHex, sigAlg, sigKID, err := signer.SignExportPayloadStrict(manifestDigestBytes)
+			if err != nil {
+				_ = bundle.close()
+				return fmt.Errorf("sign ediscovery manifest: %w", err)
+			}
 			sigDoc, _ := json.MarshalIndent(map[string]string{
 				"target":    manifestDigestName,
 				"digestAlg": digestAlg,

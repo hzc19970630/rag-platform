@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -35,6 +36,7 @@ type Service struct {
 	hasRetentionTable   atomic.Bool
 	hasExportsTable     atomic.Bool
 	hasDocVersionsTable atomic.Bool
+	hasDocumentsTable   atomic.Bool
 }
 
 const sqlInBatchSize = 500
@@ -904,10 +906,7 @@ func (s *Service) RecordBlockedDeletions(ctx context.Context, tenantID string, e
 	for _, entry := range entries {
 		actor := strings.TrimSpace(entry.ActorID)
 		if actor == "" {
-			actor = entry.Match.CreatedBy
-		}
-		if actor == "" {
-			continue
+			actor = "system"
 		}
 		reason := fmt.Sprintf("legal_hold_active:hold=%s;case=%s;scope=%s", entry.Match.HoldID, entry.Match.CaseNumber, entry.Match.ScopeType)
 		if entry.Source != "" {
@@ -940,7 +939,9 @@ func (s *Service) RecordBlockedDeletions(ctx context.Context, tenantID string, e
 	if len(prepared) == 0 {
 		return
 	}
-	_ = tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+	auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), tenantID), 5*time.Second)
+	defer cancel()
+	if err := tenantdb.InTx(auditCtx, s.db, tenantID, func(tx *gorm.DB) error {
 		recentKeys := map[string]struct{}{}
 		if len(workerResourceIDs) > 0 {
 			cutoff := s.currentTime().Add(-10 * time.Minute)
@@ -972,7 +973,12 @@ func (s *Service) RecordBlockedDeletions(ctx context.Context, tenantID string, e
 			return nil
 		}
 		return tx.CreateInBatches(&toInsert, 200).Error
-	})
+	}); err != nil {
+		slog.Warn("legalhold failed to persist blocked deletion audit",
+			"tenant_id", tenantID,
+			"count", len(prepared),
+			"error", err)
+	}
 }
 
 func activeHoldsOn(tx *gorm.DB, tenantID string, now time.Time) *gorm.DB {

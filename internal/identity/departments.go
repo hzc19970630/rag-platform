@@ -482,6 +482,13 @@ func (s *Service) DeleteDepartment(ctx context.Context, principal authz.Principa
 				return fmt.Errorf("delete department folder acls: %w", err)
 			}
 		}
+		if tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("principal_type = ? AND principal_id = ?", models.FolderACLPrincipalDepartment, current.ID).
+				Delete(&models.DocumentSourceACL{}).Error; err != nil {
+				return fmt.Errorf("delete department document source acls: %w", err)
+			}
+		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).
 			Where("id = ?", current.ID).Delete(&models.Department{}).Error; err != nil {
 			return fmt.Errorf("delete department: %w", err)
@@ -659,6 +666,28 @@ func syncSCIMGroupToDepartmentsTx(tx *gorm.DB, tenantID string, group models.SCI
 				Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
 				Count(&aclCount).Error; err != nil {
 				return false, fmt.Errorf("count scim group folder acls: %w", err)
+			}
+			if aclCount > 0 {
+				changed = true
+			}
+		}
+	}
+	if tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
+		if deleted {
+			res := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
+				Delete(&models.DocumentSourceACL{})
+			if res.Error != nil {
+				return false, fmt.Errorf("delete scim group document source acls: %w", res.Error)
+			}
+			if res.RowsAffected > 0 {
+				changed = true
+			}
+		} else {
+			var aclCount int64
+			if err := tx.Model(&models.DocumentSourceACL{}).
+				Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
+				Count(&aclCount).Error; err != nil {
+				return false, fmt.Errorf("count scim group document source acls: %w", err)
 			}
 			if aclCount > 0 {
 				changed = true

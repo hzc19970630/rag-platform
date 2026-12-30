@@ -205,8 +205,10 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		}
 	}
 
+	activeMembers := make(map[string]struct{}, len(data.Memberships))
 	for _, membership := range data.Memberships {
-		if _, err := next.AddGroupingPolicy(membership.UserID, tenantRole(membership.Role), tenantID); err != nil {
+		activeMembers[membership.UserID] = struct{}{}
+		if _, err := next.AddGroupingPolicy(userPrincipal(membership.UserID), tenantRole(membership.Role), tenantID); err != nil {
 			return nil, nil, fmt.Errorf("add tenant policy: %w", err)
 		}
 		if membership.Role == "owner" || membership.Role == "admin" {
@@ -229,8 +231,11 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		if _, ok := kbByID[member.KnowledgeBaseID]; !ok {
 			continue
 		}
+		if _, active := activeMembers[member.UserID]; !active {
+			continue
+		}
 		role := kbRole(member.Role, member.KnowledgeBaseID)
-		if _, err := next.AddGroupingPolicy(member.UserID, role, tenantID); err != nil {
+		if _, err := next.AddGroupingPolicy(userPrincipal(member.UserID), role, tenantID); err != nil {
 			return nil, nil, fmt.Errorf("add knowledge base grouping policy: %w", err)
 		}
 		object := resourcePath(member.KnowledgeBaseID)
@@ -276,12 +281,18 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		if _, ok := deptByID[dm.DepartmentID]; !ok {
 			continue
 		}
-		if _, err := next.AddGroupingPolicy(dm.UserID, departmentPrincipal(dm.DepartmentID), tenantID); err != nil {
+		if _, active := activeMembers[dm.UserID]; !active {
+			continue
+		}
+		if _, err := next.AddGroupingPolicy(userPrincipal(dm.UserID), departmentPrincipal(dm.DepartmentID), tenantID); err != nil {
 			return nil, nil, fmt.Errorf("add department member grouping policy: %w", err)
 		}
 	}
 	for _, gm := range data.SCIMGroupMembers {
-		if _, err := next.AddGroupingPolicy(gm.UserID, groupPrincipal(gm.GroupID), tenantID); err != nil {
+		if _, active := activeMembers[gm.UserID]; !active {
+			continue
+		}
+		if _, err := next.AddGroupingPolicy(userPrincipal(gm.UserID), groupPrincipal(gm.GroupID), tenantID); err != nil {
 			return nil, nil, fmt.Errorf("add scim group member grouping policy: %w", err)
 		}
 	}
@@ -299,7 +310,7 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		if pID == "" {
 			continue
 		}
-		subject := pID
+		var subject string
 		switch pType {
 		case "department":
 			if _, exists := deptByID[pID]; !exists {
@@ -309,7 +320,10 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		case "group":
 			subject = groupPrincipal(pID)
 		case "user":
-			subject = pID
+			if _, active := activeMembers[pID]; !active {
+				continue
+			}
+			subject = userPrincipal(pID)
 		default:
 			continue
 		}
@@ -337,6 +351,9 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		if grant.KnowledgeBaseID == "" || grant.PrincipalID == "" {
 			continue
 		}
+		if _, ok := kbByID[grant.KnowledgeBaseID]; !ok {
+			continue
+		}
 		var subject string
 		switch grant.PrincipalType {
 		case "department":
@@ -347,11 +364,14 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		case "group":
 			subject = groupPrincipal(grant.PrincipalID)
 		case "user":
-			subject = grant.PrincipalID
+			if _, active := activeMembers[grant.PrincipalID]; !active {
+				continue
+			}
+			subject = userPrincipal(grant.PrincipalID)
 		default:
 			continue
 		}
-		role := "source_acl_reader:" + grant.KnowledgeBaseID
+		role := sourceACLRole(grant.KnowledgeBaseID)
 		if _, err := next.AddGroupingPolicy(subject, role, tenantID); err != nil {
 			return nil, nil, fmt.Errorf("add source acl discovery grouping: %w", err)
 		}
@@ -365,12 +385,39 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 	return next, folderPaths, nil
 }
 
+func userPrincipal(userID string) string {
+	return "user:" + userID
+}
+
 func departmentPrincipal(departmentID string) string {
 	return "dept:" + departmentID
 }
 
 func groupPrincipal(groupID string) string {
 	return "group:" + groupID
+}
+
+// currentRevision reads the tenant's latest authorization revision directly
+// without building the Casbin policy projection (used by BuildScope so
+// retrieval scopes avoid unnecessary 9-table Casbin rebuilds).
+func (s *Service) currentRevision(ctx context.Context, tenantID string) (int64, error) {
+	revision, err := s.policyStore.CurrentRevision(ctx, tenantID)
+	if err != nil {
+		return 0, err
+	}
+	s.mu.RLock()
+	cur, ok := s.revisionByTenant[tenantID]
+	s.mu.RUnlock()
+	if ok && cur == revision {
+		return revision, nil
+	}
+	s.mu.Lock()
+	if s.revisionByTenant == nil {
+		s.revisionByTenant = map[string]int64{}
+	}
+	s.revisionByTenant[tenantID] = revision
+	s.mu.Unlock()
+	return revision, nil
 }
 
 // authorizeState returns the current revision and that tenant's policy. The
@@ -396,8 +443,9 @@ func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*t
 		return policy, revision, nil
 	}
 
-	s.refreshMu.Lock()
-	defer s.refreshMu.Unlock()
+	tmu := s.tenantLock(tenantID)
+	tmu.Lock()
+	defer tmu.Unlock()
 	// Another request may have built this tenant while we waited.
 	s.mu.RLock()
 	policy = s.tenants[tenantID]

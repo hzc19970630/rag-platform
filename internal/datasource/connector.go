@@ -81,33 +81,77 @@ func RegisterConnectorFactory(factory ConnectorFactory) error {
 	})
 }
 
-// RegisterConnectorDescriptor registers a connector factory together with its
-// discovery metadata so UIs and operators can inspect built-in and external
-// plugin capabilities uniformly.
-func RegisterConnectorDescriptor(factory ConnectorFactory, desc ConnectorDescriptor) error {
-	if factory == nil {
-		return fmt.Errorf("connector factory is required")
+type connectorRegistration struct {
+	factory ConnectorFactory
+	desc    ConnectorDescriptor
+}
+
+func validateConnectorRegistration(entry connectorRegistration) (string, connectorRegistration, error) {
+	if entry.factory == nil {
+		return "", connectorRegistration{}, fmt.Errorf("connector factory is required")
 	}
-	connector := factory()
+	connector := entry.factory()
 	if connector == nil {
-		return fmt.Errorf("connector factory returned nil")
+		return "", connectorRegistration{}, fmt.Errorf("connector factory returned nil")
 	}
 	connectorType := strings.ToLower(strings.TrimSpace(connector.Type()))
 	if connectorType == "" {
-		return fmt.Errorf("connector type is required")
+		return "", connectorRegistration{}, fmt.Errorf("connector type is required")
 	}
+	desc := entry.desc
 	desc.Type = connectorType
 	if strings.TrimSpace(desc.DisplayName) == "" {
 		desc.DisplayName = connectorType
 	}
 	if len(desc.SupportedCredentialTypes) == 0 {
 		desc.SupportedCredentialTypes = []string{CredNone}
+	} else {
+		desc.SupportedCredentialTypes = append([]string(nil), desc.SupportedCredentialTypes...)
+	}
+	return connectorType, connectorRegistration{factory: entry.factory, desc: desc}, nil
+}
+
+// RegisterConnectorDescriptor registers a connector factory together with its
+// discovery metadata so UIs and operators can inspect built-in and external
+// plugin capabilities uniformly.
+func RegisterConnectorDescriptor(factory ConnectorFactory, desc ConnectorDescriptor) error {
+	return registerConnectorDescriptors([]connectorRegistration{{factory: factory, desc: desc}})
+}
+
+// registerConnectorDescriptors validates every entry before acquiring the
+// global registry lock so a malformed batch never leaves partial state.
+func registerConnectorDescriptors(entries []connectorRegistration) error {
+	validated := make([]connectorRegistration, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		connectorType, normalized, err := validateConnectorRegistration(entry)
+		if err != nil {
+			return err
+		}
+		if _, dup := seen[connectorType]; dup {
+			return fmt.Errorf("duplicate connector type %q", connectorType)
+		}
+		seen[connectorType] = struct{}{}
+		validated = append(validated, normalized)
 	}
 	connectorRegistry.Lock()
 	defer connectorRegistry.Unlock()
-	connectorRegistry.factories[connectorType] = factory
-	connectorRegistry.descriptors[connectorType] = desc
+	for _, item := range validated {
+		connectorRegistry.factories[item.desc.Type] = item.factory
+		connectorRegistry.descriptors[item.desc.Type] = item.desc
+	}
 	return nil
+}
+
+func connectorDescriptorFor(connectorType string) (ConnectorDescriptor, bool) {
+	connectorRegistry.RLock()
+	desc, ok := connectorRegistry.descriptors[strings.ToLower(strings.TrimSpace(connectorType))]
+	connectorRegistry.RUnlock()
+	if !ok {
+		return ConnectorDescriptor{}, false
+	}
+	desc.SupportedCredentialTypes = append([]string(nil), desc.SupportedCredentialTypes...)
+	return desc, true
 }
 
 // UnregisterConnectorType removes a dynamically loaded connector type. Used by

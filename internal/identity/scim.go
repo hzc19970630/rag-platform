@@ -432,14 +432,12 @@ func (s *Service) applySCIMUserMutation(
 		if err != nil {
 			return err
 		}
-		if !nextActive {
+		if !nextActive && !changed {
 			// Even when the user had no active membership row, ensure any
-			// lingering sessions or API keys in this tenant are revoked.
-			if err := revokeUserTenantSessions(tx, principal.TenantID, current.UserID, now); err != nil {
-				return fmt.Errorf("revoke deactivated scim user sessions: %w", err)
-			}
-			if err := revokeUserTenantAPIKeys(tx, principal.TenantID, current.UserID, now); err != nil {
-				return fmt.Errorf("revoke deactivated scim user api keys: %w", err)
+			// lingering group memberships, ACLs, sessions, or API keys in this
+			// tenant are revoked/cleaned fail-closed.
+			if err := deprovisionTenantMemberTx(tx, principal.TenantID, current.UserID, now); err != nil {
+				return fmt.Errorf("deprovision deactivated scim user: %w", err)
 			}
 		}
 		authzChanged = changed || (wasActive != nextActive)
@@ -1089,10 +1087,24 @@ func deprovisionTenantMemberTx(tx *gorm.DB, tenantID, userID string, now time.Ti
 			return fmt.Errorf("delete department memberships: %w", err)
 		}
 	}
+	if tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
+		if err := tx.Where("tenant_id = ? AND user_id = ?", tenantID, userID).
+			Delete(&models.SCIMGroupMember{}).Error; err != nil {
+			return fmt.Errorf("delete scim group memberships: %w", err)
+		}
+	}
 	if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-		if err := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalUser, userID).
+		if err := tx.Where("tenant_id = ? AND (principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)",
+			tenantID, models.FolderACLPrincipalUser, userID, userID).
 			Delete(&models.FolderACLEntry{}).Error; err != nil {
 			return fmt.Errorf("delete folder acl entries: %w", err)
+		}
+	}
+	if tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
+		if err := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?",
+			tenantID, models.FolderACLPrincipalUser, userID).
+			Delete(&models.DocumentSourceACL{}).Error; err != nil {
+			return fmt.Errorf("delete document source acls: %w", err)
 		}
 	}
 	if err := revokeUserTenantSessions(tx, tenantID, userID, now); err != nil {

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -32,6 +33,21 @@ type Service struct {
 	oidc           *OIDCClient
 	ldap           LDAPDirectory
 	onAuthzChanged func(context.Context, string) error
+	hasUsersTable  atomic.Bool
+}
+
+func (s *Service) hasUsers(ctx context.Context) bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	if s.hasUsersTable.Load() {
+		return true
+	}
+	if s.db.WithContext(ctx).Migrator().HasTable(&models.User{}) {
+		s.hasUsersTable.Store(true)
+		return true
+	}
+	return false
 }
 
 type SessionResult struct {
@@ -532,6 +548,9 @@ func (s *Service) RevokeSession(ctx context.Context, rawToken string) error {
 }
 
 func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, input CreateAPIKeyInput) (APIKeyView, string, error) {
+	if principal.CredentialType == "api_key" {
+		return APIKeyView{}, "", apperror.ErrForbidden
+	}
 	if strings.TrimSpace(input.Name) == "" {
 		return APIKeyView{}, "", apperror.Invalidf("name is required")
 	}
@@ -622,6 +641,16 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 }
 
 func (s *Service) ListAPIKeys(ctx context.Context, principal authz.Principal) ([]APIKeyView, error) {
+	if principal.CredentialType == "api_key" {
+		return nil, apperror.ErrForbidden
+	}
+	var membership models.Membership
+	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", principal.TenantID, principal.SubjectID).Error; err != nil {
+		return nil, apperror.ErrForbidden
+	}
+	if membership.Role != "owner" && membership.Role != "admin" {
+		return nil, apperror.ErrForbidden
+	}
 	var rows []models.APIKey
 	if err := s.db.WithContext(ctx).Where("tenant_id = ?", principal.TenantID).Order("created_at DESC").Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list api keys: %w", err)
@@ -634,6 +663,9 @@ func (s *Service) ListAPIKeys(ctx context.Context, principal authz.Principal) ([
 }
 
 func (s *Service) RevokeAPIKey(ctx context.Context, principal authz.Principal, id string) error {
+	if principal.CredentialType == "api_key" {
+		return apperror.ErrForbidden
+	}
 	var membership models.Membership
 	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", principal.TenantID, principal.SubjectID).Error; err != nil {
 		return apperror.ErrForbidden
@@ -674,6 +706,31 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", row.TenantID, row.CreatedBy).Error; err != nil {
 		return authz.Principal{}, apperror.ErrUnauthenticated
 	}
+	deactivated, err := s.scimUserDeactivated(ctx, row.TenantID, row.CreatedBy)
+	if err != nil {
+		return authz.Principal{}, err
+	}
+	if deactivated {
+		return authz.Principal{}, apperror.ErrUnauthenticated
+	}
+	authSource := models.AuthSourceExternal
+	mustChangePassword := false
+	if s.hasUsers(ctx) {
+		var user models.User
+		if err := s.db.WithContext(ctx).Select("id, auth_source, must_change_password").First(&user, "id = ?", row.CreatedBy).Error; err == nil {
+			if user.AuthSource != "" {
+				authSource = user.AuthSource
+			}
+			if authSource == models.AuthSourceLocal {
+				if !s.LocalAdminEnabled() {
+					return authz.Principal{}, apperror.ErrUnauthenticated
+				}
+				mustChangePassword = user.MustChangePassword
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return authz.Principal{}, fmt.Errorf("load api key owner: %w", err)
+		}
+	}
 	now := time.Now()
 	_ = s.db.WithContext(ctx).Model(&row).Updates(map[string]any{"last_used_at": &now, "updated_at": now}).Error
 	rateLimit := 0
@@ -685,6 +742,8 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 		Capabilities:             decodeStringArray(row.Capabilities),
 		CredentialType:           "api_key",
 		CredentialID:             row.ID,
+		AuthSource:               authSource,
+		MustChangePassword:       mustChangePassword,
 		APIKeyKnowledgeBaseIDs:   decodeStringArray(row.KnowledgeBaseIDs),
 		APIKeyAllowedMCPTools:    decodeStringArray(row.AllowedMCPTools),
 		APIKeyRateLimitPerMinute: rateLimit,

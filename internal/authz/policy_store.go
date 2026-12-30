@@ -11,11 +11,16 @@ import (
 )
 
 type PostgresPolicyStore struct {
-	db *gorm.DB
+	db     *gorm.DB
+	tables tablePresenceCache
 }
 
 func NewPostgresPolicyStore(db *gorm.DB) *PostgresPolicyStore {
 	return &PostgresPolicyStore{db: db}
+}
+
+func (s *PostgresPolicyStore) hasTable(name string, model any) bool {
+	return s.tables.hasTable(s.db, name, model)
 }
 
 func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID string) (TenantPolicyData, error) {
@@ -39,7 +44,7 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 		if err := s.db.WithContext(ctx).Where("knowledge_base_id IN ?", kbIDs).Find(&kbMembers).Error; err != nil {
 			return TenantPolicyData{}, fmt.Errorf("load knowledge base memberships: %w", err)
 		}
-		if s.db.Migrator().HasTable(&models.Folder{}) {
+		if s.hasTable("folders", &models.Folder{}) {
 			if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 				Where("knowledge_base_id IN ?", kbIDs).
 				Order("path").
@@ -47,7 +52,7 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 				return TenantPolicyData{}, fmt.Errorf("load tenant folders: %w", err)
 			}
 		}
-		if s.db.Migrator().HasTable(&models.FolderACLEntry{}) {
+		if s.hasTable("folder_acl_entries", &models.FolderACLEntry{}) {
 			if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 				Where("knowledge_base_id IN ?", kbIDs).
 				Find(&folderACLEntries).Error; err != nil {
@@ -56,7 +61,7 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 		}
 	}
 	var departments []models.Department
-	if s.db.Migrator().HasTable(&models.Department{}) {
+	if s.hasTable("departments", &models.Department{}) {
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 			Order("depth ASC, path ASC").
 			Find(&departments).Error; err != nil {
@@ -64,25 +69,25 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 		}
 	}
 	var deptMembers []models.DepartmentMember
-	if s.db.Migrator().HasTable(&models.DepartmentMember{}) {
+	if s.hasTable("department_members", &models.DepartmentMember{}) {
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 			Find(&deptMembers).Error; err != nil {
 			return TenantPolicyData{}, fmt.Errorf("load tenant department members: %w", err)
 		}
 	}
 	var scimGroupMembers []models.SCIMGroupMember
-	if s.db.Migrator().HasTable(&models.SCIMGroupMember{}) {
+	if s.hasTable("scim_group_members", &models.SCIMGroupMember{}) {
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 			Find(&scimGroupMembers).Error; err != nil {
 			return TenantPolicyData{}, fmt.Errorf("load tenant scim group members: %w", err)
 		}
 	}
 	var sourceACLGrants []SourceACLDiscoveryGrant
-	if len(kbIDs) > 0 && s.db.Migrator().HasTable(&models.DocumentSourceACL{}) && s.db.Migrator().HasTable(&models.Document{}) {
+	if len(kbIDs) > 0 && s.hasTable("document_source_acls", &models.DocumentSourceACL{}) && s.hasTable("documents", &models.Document{}) {
 		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 			return tx.Table("document_source_acls dsa").
 				Select("DISTINCT dsa.knowledge_base_id, dsa.principal_type, dsa.principal_id").
-				Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL").
+				Joins("JOIN documents d ON d.id = dsa.document_id AND d.tenant_id = dsa.tenant_id AND d.deleted_at IS NULL AND d.source_acl_enforced = ?", true).
 				Where("dsa.tenant_id = ? AND dsa.knowledge_base_id IN ?", tenantID, kbIDs).
 				Scan(&sourceACLGrants).Error
 		}); err != nil {
@@ -103,7 +108,7 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 }
 
 func (s *PostgresPolicyStore) LoadFolderPath(ctx context.Context, tenantID, knowledgeBaseID, folderID string) (string, bool, error) {
-	if !s.db.Migrator().HasTable(&models.Folder{}) {
+	if !s.hasTable("folders", &models.Folder{}) {
 		return "", false, nil
 	}
 	var folder models.Folder
