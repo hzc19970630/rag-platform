@@ -411,4 +411,78 @@ describe("streamAnswer", () => {
       }),
     ).rejects.toMatchObject({ name: "AbortError" });
   });
+
+  it("resets reconnect attempt budget whenever forward progress advances lastSequence", async () => {
+    // 5 reconnects with only 2 delay slots: every reconnect advances sequence, so generation finishes cleanly.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(sseResponse([eventBlock(1, "status", { state: "RETRIEVING" })]))
+      .mockResolvedValueOnce(sseResponse([eventBlock(2, "delta", { delta: "A" })]))
+      .mockResolvedValueOnce(sseResponse([eventBlock(3, "delta", { delta: "B" })]))
+      .mockResolvedValueOnce(sseResponse([eventBlock(4, "delta", { delta: "C" })]))
+      .mockResolvedValueOnce(sseResponse([eventBlock(5, "delta", { delta: "D" })]))
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(6, "answer", { content: "ABCD", citations: [], status: "COMPLETED" }),
+          eventBlock(7, "complete", { status: "COMPLETED" }),
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "long generation",
+      requestId: "req-long",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0, 0],
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(events.map((e) => e.sequence)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  it("terminates after consecutive reconnect failures without progress and honors outer safety cap", async () => {
+    // 1) No progress across reconnectDelaysMs.length consecutive reconnects -> stops after 2 retries.
+    const stalledFetch = vi
+      .fn()
+      .mockResolvedValueOnce(sseResponse([eventBlock(1, "status", { state: "RETRIEVING" })]))
+      .mockResolvedValueOnce(sseResponse([]))
+      .mockResolvedValueOnce(sseResponse([]));
+    vi.stubGlobal("fetch", stalledFetch);
+
+    await expect(
+      streamAnswer({
+        conversationId: "conv-1",
+        query: "stalled",
+        requestId: "req-stalled",
+        signal: new AbortController().signal,
+        reconnectDelaysMs: [0, 0],
+        onEvent: () => undefined,
+      }),
+    ).rejects.toThrow("answer stream ended before a terminal event");
+    expect(stalledFetch).toHaveBeenCalledTimes(3);
+
+    // 2) Infinite non-terminal stream -> bounded by maxTotalReconnects outer safety cap.
+    let seq = 1;
+    const endlessFetch = vi.fn().mockImplementation(async () =>
+      sseResponse([eventBlock(seq++, "status", { state: "GENERATING" })]),
+    );
+    vi.stubGlobal("fetch", endlessFetch);
+
+    await expect(
+      streamAnswer({
+        conversationId: "conv-1",
+        query: "endless",
+        requestId: "req-endless",
+        signal: new AbortController().signal,
+        reconnectDelaysMs: [0, 0],
+        maxTotalReconnects: 4,
+        onEvent: () => undefined,
+      }),
+    ).rejects.toThrow("answer stream ended before a terminal event");
+    // 1 POST + 4 reconnect GETs
+    expect(endlessFetch).toHaveBeenCalledTimes(5);
+  });
 });

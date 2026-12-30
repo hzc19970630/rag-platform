@@ -474,4 +474,74 @@ describe("chat citation navigation", () => {
     streamController!.close();
     await waitFor(() => expect(screen.queryByTestId("message-streaming")).toBeNull());
   });
+
+  it("immediately clears provisional streamed deltas on thinking revoked: true before refusal answer arrives", async () => {
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const encoder = new TextEncoder();
+    const sseFrame = (seq: number, type: string, data: Record<string, unknown>) =>
+      encoder.encode(`id: req-revoke:${seq}\nevent: ${type}\ndata: ${JSON.stringify({ event_id: `req-revoke:${seq}`, request_id: "req-revoke", sequence: seq, type, data })}\n\n`);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-revoke/messages") && init?.method === "POST") {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(sseFrame(1, "delta", { delta: "待撤销的错误草稿 [99]" }));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url.includes("/sessions/conv-revoke/messages")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-revoke",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Delta Revoke Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "触发引用撤销" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    expect(await screen.findByText(/待撤销的错误草稿/)).toBeInTheDocument();
+
+    // Wave 1-C revocation signal clears provisional text immediately BEFORE answer arrives.
+    streamController!.enqueue(sseFrame(2, "thinking", { revoked: true, reason: "citation_rejected" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/待撤销的错误草稿/)).toBeNull();
+    });
+    expect(screen.getByTestId("message-streaming")).toBeInTheDocument();
+
+    // Refused replacement answer then arrives cleanly.
+    streamController!.enqueue(sseFrame(3, "answer", {
+      content: "引用未通过校验，已拒绝回答。",
+      citations: [],
+      status: "REFUSED",
+    }));
+    expect(await screen.findByText("引用未通过校验，已拒绝回答。")).toBeInTheDocument();
+
+    streamController!.enqueue(sseFrame(4, "complete", { status: "REFUSED", code: "citation_rejected" }));
+    streamController!.close();
+    await waitFor(() => expect(screen.queryByTestId("message-streaming")).toBeNull());
+  });
 });

@@ -102,7 +102,7 @@ export function SchemaConfigForm({ domain, override, titleKey, hintKey, canWrite
           {hintKey && <Typography.Text type="secondary">{t(hintKey)}</Typography.Text>}
         </div>
       </header>
-      {!canWrite && <Alert type="info" showIcon message={t("settings.readOnlyHint")} className="settings-alert" />}
+      {!canWrite && <Alert type="info" showIcon title={t("settings.readOnlyHint")} className="settings-alert" />}
       {groups.map((group) => (
         <div className="setting-group" key={group}>
           <Typography.Title level={5}>{t(groupLabelKey(group))}</Typography.Title>
@@ -121,7 +121,7 @@ export function SchemaConfigForm({ domain, override, titleKey, hintKey, canWrite
           ))}
         </div>
       ))}
-      {formError && <Alert type="error" showIcon message={formError} className="settings-alert" />}
+      {formError && <Alert type="error" showIcon title={formError} className="settings-alert" />}
       <Flex justify="space-between" gap={8} className="settings-actions" wrap="wrap">
         <div>
           {canWrite && hasOverride && (

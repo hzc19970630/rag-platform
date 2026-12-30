@@ -154,7 +154,7 @@ export function PresetTab({ active = true }: { active?: boolean } = {}) {
       extra={<Space><Button size="small" onClick={() => void reload()}>{t("common.refresh")}</Button><Button type="primary" size="small" onClick={openCreate}>{t("presets.import")}</Button></Space>}
     >
       <Flex vertical gap={12}>
-        <Alert type="info" showIcon message={t("presets.hint")} />
+        <Alert type="info" showIcon title={t("presets.hint")} />
         <div ref={presetTable.ref} className="capped-table capped-table-presets">
           <Table
             data-testid="preset-table"

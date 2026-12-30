@@ -79,7 +79,7 @@ export function ACLMappingFields({
         type={selectedACLMode === "source_item_acl" ? "warning" : "info"}
         showIcon
         style={{ marginBottom: 12 }}
-        message={
+        title={
           selectedACLMode === "source_item_acl"
             ? t("dataSource.aclModeHintItem")
             : selectedACLMode === "external_group_mapping"

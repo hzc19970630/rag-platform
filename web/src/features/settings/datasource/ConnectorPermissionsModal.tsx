@@ -64,7 +64,7 @@ export function ConnectorPermissionsModal({ connector, folderNameById, onClose }
             <Alert
               type="warning"
               showIcon
-              message={t("dataSource.permissionsUnmappedKeysTitle")}
+              title={t("dataSource.permissionsUnmappedKeysTitle")}
               description={
                 <Flex vertical gap={8}>
                   <span>{t("dataSource.permissionsUnmappedKeysHint")}</span>
@@ -79,7 +79,7 @@ export function ConnectorPermissionsModal({ connector, folderNameById, onClose }
           )}
 
           {aclMode !== "knowledge_base" && unmappedKeys.length === 0 && (
-            <Alert type="success" showIcon message={t("dataSource.permissionsNoUnmappedKeys")} />
+            <Alert type="success" showIcon title={t("dataSource.permissionsNoUnmappedKeys")} />
           )}
 
           {(aclMode === "external_group_mapping" || managedGrants.length > 0) && (

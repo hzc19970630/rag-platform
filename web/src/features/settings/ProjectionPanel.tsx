@@ -196,9 +196,9 @@ export function ProjectionPanel({ knowledgeBaseId, canWrite, embedded = false }:
       </Flex>
 
       {data.invalidated
-        ? <Alert type="error" showIcon message={t("projection.invalidated")} description={t("projection.invalidatedHint")} />
+        ? <Alert type="error" showIcon title={t("projection.invalidated")} description={t("projection.invalidatedHint")} />
         : (data.pendingChanges ?? 0) > 0
-          ? <Alert type="warning" showIcon message={t("projection.pendingChanges", { count: data.pendingChanges })} description={t("projection.pendingChangesHint", { target: data.targetEpoch ?? 0, applied: Math.min(data.wikiAppliedEpoch ?? 0, data.relationAppliedEpoch ?? 0) })} />
+          ? <Alert type="warning" showIcon title={t("projection.pendingChanges", { count: data.pendingChanges })} description={t("projection.pendingChangesHint", { target: data.targetEpoch ?? 0, applied: Math.min(data.wikiAppliedEpoch ?? 0, data.relationAppliedEpoch ?? 0) })} />
           : null}
 
       <Row gutter={[12, 12]}>

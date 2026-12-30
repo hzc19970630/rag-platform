@@ -16,8 +16,9 @@ import {
   useConnectors,
   useConversations,
   useDeadLetters,
-  useDocuments,
   useDocumentContent,
+  useDocumentIndexEstimate,
+  useDocuments,
   useDocumentStatus,
   useDocumentVersions,
   useKnowledgeBase,
@@ -60,6 +61,23 @@ describe("queryKeys", () => {
     expect(queryKeys.documents("kb-1", { folderId: "fld-1", tagIds: ["tag-1"] })).toEqual(["knowledge-bases", "kb-1", "documents", "fld-1", "tag-1"]);
     expect(queryKeys.audit({ action: "write" })).toEqual(["audit", { action: "write" }]);
     expect(queryKeys.messages("conv-1")).toEqual(["conversations", "conv-1", "messages"]);
+    expect(queryKeys.documentIndexEstimate("doc-1")).toEqual(["document-index-estimate", "doc-1"]);
+  });
+
+  it("URL-encodes path parameters in hooks", async () => {
+    const fetchMock = stubFetch(() => ({ items: [] }));
+    const kb = renderHook(() => useKnowledgeBase("kb/a?b#c"), { wrapper });
+    const est = renderHook(() => useDocumentIndexEstimate("doc/1#x", true), { wrapper });
+    const msg = renderHook(() => useMessages("conv/2?y=1"), { wrapper });
+
+    await waitFor(() => expect(kb.result.current.isSuccess).toBe(true));
+    await waitFor(() => expect(est.result.current.isSuccess).toBe(true));
+    await waitFor(() => expect(msg.result.current.isSuccess).toBe(true));
+
+    const urls = fetchMock.mock.calls.map(([input]) => String(input));
+    expect(urls.some((u) => u.endsWith("/knowledge-bases/kb%2Fa%3Fb%23c"))).toBe(true);
+    expect(urls.some((u) => u.endsWith("/documents/doc%2F1%23x/index-estimate"))).toBe(true);
+    expect(urls.some((u) => u.endsWith("/sessions/conv%2F2%3Fy%3D1/messages"))).toBe(true);
   });
 });
 

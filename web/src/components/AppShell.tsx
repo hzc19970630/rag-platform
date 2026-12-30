@@ -205,12 +205,20 @@ export function AppShell() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState("");
   const dragging = useRef(false);
+  const prevLg = useRef<boolean | undefined>(undefined);
   const compact = screens.md === false;
   const knowledgeBases = useKnowledgeBases();
 
   useEffect(() => {
-    if (screens.lg === false && screens.md !== false && !collapsed) setCollapsed(true);
-  }, [screens.lg, screens.md, collapsed, setCollapsed]);
+    if (typeof screens.lg !== "boolean") return;
+    const enteredTablet = (prevLg.current === undefined || prevLg.current === true)
+      && screens.lg === false
+      && screens.md !== false;
+    prevLg.current = screens.lg;
+    if (enteredTablet) {
+      setCollapsed(true);
+    }
+  }, [screens.lg, screens.md, setCollapsed]);
 
   useEffect(() => {
     const listener = (event: KeyboardEvent) => {
@@ -231,9 +239,13 @@ export function AppShell() {
     const stop = () => { dragging.current = false; document.body.classList.remove("resizing"); };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
     return () => {
+      dragging.current = false;
+      document.body.classList.remove("resizing");
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", stop);
+      window.removeEventListener("pointercancel", stop);
     };
   }, [setWidth]);
 

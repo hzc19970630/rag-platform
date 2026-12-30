@@ -171,7 +171,7 @@ export function ConnectorSourceFields({
   return (
     <>
       {selectedTypeInfo?.description && (
-        <Alert type="info" showIcon message={selectedTypeInfo.description} style={{ marginBottom: 12 }} />
+        <Alert type="info" showIcon title={selectedTypeInfo.description} style={{ marginBottom: 12 }} />
       )}
       <Form.Item
         name="pluginConfigJson"
@@ -197,7 +197,7 @@ export function ConnectorSourceFields({
           type="warning"
           showIcon
           style={{ marginBottom: 12 }}
-          message={t("dataSource.pluginConfigSecretWarning", { keys: suspiciousSecretKeys.join(", ") })}
+          title={t("dataSource.pluginConfigSecretWarning", { keys: suspiciousSecretKeys.join(", ") })}
         />
       )}
     </>

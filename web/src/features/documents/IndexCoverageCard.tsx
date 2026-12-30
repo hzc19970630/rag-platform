@@ -78,7 +78,7 @@ export function IndexCoverageCard({
     return Promise.all([
       queryClient.invalidateQueries({ queryKey: queryKeys.documentStatus(documentId) }),
       queryClient.invalidateQueries({ queryKey: queryKeys.documentVersions(documentId) }),
-      queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.documentIndexEstimate(documentId) }),
     ]);
   }
 
@@ -318,7 +318,7 @@ export function IndexCoverageCard({
           style={{ marginTop: 12 }}
           type="warning"
           showIcon
-          message={t("indexCoverage.coverageGapTitle")}
+          title={t("indexCoverage.coverageGapTitle")}
           description={t("indexCoverage.coverageGapBody", {
             storageMode: tableStorageLabel(t, data.storageMode || "full"),
           })}
@@ -329,7 +329,7 @@ export function IndexCoverageCard({
           style={{ marginTop: 12 }}
           type="info"
           showIcon
-          message={t("indexCoverage.columnarQueryHint")}
+          title={t("indexCoverage.columnarQueryHint")}
         />
       )}
       {ocrSkippedRows.length > 0 && (
@@ -337,7 +337,7 @@ export function IndexCoverageCard({
           style={{ marginTop: 12 }}
           type="warning"
           showIcon
-          message={t("indexCoverage.ocrSkippedTitle", { count: ocrSkippedRows.length })}
+          title={t("indexCoverage.ocrSkippedTitle", { count: ocrSkippedRows.length })}
           description={t("indexCoverage.ocrSkippedBody", { details: ocrSkippedSummary })}
           action={canWrite || onOpenPageReview ? (
             <Space size={6} wrap>
@@ -360,7 +360,7 @@ export function IndexCoverageCard({
           style={{ marginTop: 12 }}
           type="info"
           showIcon
-          message={t("indexCoverage.skippedMediaTitle")}
+          title={t("indexCoverage.skippedMediaTitle")}
           description={t("indexCoverage.skippedMediaBody")}
         />
       )}
@@ -369,7 +369,7 @@ export function IndexCoverageCard({
           style={{ marginTop: 12 }}
           type="error"
           showIcon
-          message={t("indexCoverage.materializeFailedTitle")}
+          title={t("indexCoverage.materializeFailedTitle")}
           description={
             <Space orientation="vertical" size={2}>
               <Typography.Text>{t("indexCoverage.materializeFailedBody")}</Typography.Text>
@@ -387,7 +387,7 @@ export function IndexCoverageCard({
           style={{ marginTop: 12 }}
           type="warning"
           showIcon
-          message={t("indexCoverage.materializeMissingTitle")}
+          title={t("indexCoverage.materializeMissingTitle")}
           description={t("indexCoverage.materializeMissingBody")}
         />
       )}
@@ -471,7 +471,7 @@ export function IndexCoverageCard({
         </Space>
       )}
       {fullStorage && data.tpmBudget === 0 && (
-        <Alert style={{ marginTop: 12 }} type="info" showIcon message={t("indexCoverage.noTPM")} />
+        <Alert style={{ marginTop: 12 }} type="info" showIcon title={t("indexCoverage.noTPM")} />
       )}
       <TableQaDrawer open={qaOpen} onClose={() => setQaOpen(false)} knowledgeBaseId={knowledgeBaseId} />
     </Card>

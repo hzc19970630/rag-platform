@@ -160,12 +160,12 @@ export function TableQaDrawer({
             {t("tableQa.previewSql")}
           </Button>
         </Space>
-        {error && <Alert type="error" showIcon message={error} />}
+        {error && <Alert type="error" showIcon title={error} />}
         {fallbackReason && (
           <Alert
             type="warning"
             showIcon
-            message={t("tableQa.fallbackTitle")}
+            title={t("tableQa.fallbackTitle")}
             description={t("tableQa.fallbackBody", { reason: fallbackReason })}
           />
         )}

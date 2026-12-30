@@ -271,7 +271,7 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
                       </Space>
                     )}
                     description={(
-                      <Space direction="vertical" size={2}>
+                      <Space orientation="vertical" size={2}>
                         <span>{displayPath}</span>
                         <FolderGrantOverlapNote overlap={overlap} />
                       </Space>

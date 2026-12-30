@@ -74,7 +74,7 @@ export function SetupWizard({ open, onClose }: Props) {
 
   return (
     <Modal open={open} onCancel={close} footer={null} width={760} title={t("setup.title")} destroyOnHidden>
-      <Space direction="vertical" size={20} style={{ width: "100%" }}>
+      <Space orientation="vertical" size={20} style={{ width: "100%" }}>
         <Steps
           current={step}
           items={[
@@ -84,16 +84,16 @@ export function SetupWizard({ open, onClose }: Props) {
           ]}
         />
         {step === 0 && (
-          <Space direction="vertical" size={12} style={{ width: "100%" }}>
+          <Space orientation="vertical" size={12} style={{ width: "100%" }}>
             <Typography.Text type="secondary">{t("setup.modelHint")}</Typography.Text>
-            {catalog.error && <Alert type="error" showIcon message={t("setup.modelLoadFailed")} description={catalog.error.message} />}
+            {catalog.error && <Alert type="error" showIcon title={t("setup.modelLoadFailed")} description={catalog.error.message} />}
             {!catalog.error && (
               <Alert
                 type={modelReady ? "success" : "warning"}
                 showIcon
-                message={modelReady ? t("setup.modelReady") : t("setup.modelMissing")}
+                title={modelReady ? t("setup.modelReady") : t("setup.modelMissing")}
                 description={
-                  <Space direction="vertical" size={4}>
+                  <Space orientation="vertical" size={4}>
                     <span>{capabilityLabel(t, "chat")}: {chatModels.map((item) => item.model).join(", ") || "—"}</span>
                     <span>{capabilityLabel(t, "embedding")}: {embeddingModels.map((item) => item.model).join(", ") || "—"}</span>
                   </Space>
@@ -107,7 +107,7 @@ export function SetupWizard({ open, onClose }: Props) {
           </Space>
         )}
         {step === 1 && (
-          <Space direction="vertical" size={12} style={{ width: "100%" }}>
+          <Space orientation="vertical" size={12} style={{ width: "100%" }}>
             <Typography.Text type="secondary">{t("setup.knowledgeBaseHint")}</Typography.Text>
             <Form form={form} layout="vertical">
               <Form.Item name="name" label={t("knowledgeBase.name")} rules={[{ required: true, max: 255 }]}>
@@ -117,7 +117,7 @@ export function SetupWizard({ open, onClose }: Props) {
                 <Input.TextArea rows={3} />
               </Form.Item>
             </Form>
-            {error && <Alert type="error" showIcon message={error} />}
+            {error && <Alert type="error" showIcon title={error} />}
             <Space>
               <Button onClick={() => setStep(0)}>{t("common.back")}</Button>
               <Button type="primary" loading={creating} onClick={() => void createKnowledgeBase()}>{t("setup.createAndContinue")}</Button>
@@ -125,8 +125,8 @@ export function SetupWizard({ open, onClose }: Props) {
           </Space>
         )}
         {step === 2 && (
-          <Space direction="vertical" size={12} style={{ width: "100%" }}>
-            <Alert type="success" showIcon message={t("setup.created", { name: created?.name ?? "" })} description={t("setup.questionHint")} />
+          <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+            <Alert type="success" showIcon title={t("setup.created", { name: created?.name ?? "" })} description={t("setup.questionHint")} />
             <List
               size="small"
               header={<Typography.Text strong>{t("setup.sampleQuestions")}</Typography.Text>}

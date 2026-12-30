@@ -58,7 +58,7 @@ export function BasicSettings({ knowledgeBase, canWrite, onSaved }: Props) {
 
   return (
     <div className="settings-section">
-      {!canWrite && <Alert type="info" showIcon message={t("settings.readOnlyHint")} className="settings-alert" />}
+      {!canWrite && <Alert type="info" showIcon title={t("settings.readOnlyHint")} className="settings-alert" />}
       <section className="settings-block">
         <header className="settings-block-heading">
           <div>
@@ -99,7 +99,7 @@ export function BasicSettings({ knowledgeBase, canWrite, onSaved }: Props) {
             />
           </Form.Item>
         </Form>
-        {error && <Alert type="error" showIcon message={error} className="settings-alert" />}
+        {error && <Alert type="error" showIcon title={error} className="settings-alert" />}
         {canWrite && (
           <Flex justify="flex-end" gap={8} className="settings-actions">
             <Button type="primary" onClick={() => void save()} loading={saving} disabled={!dirty}>

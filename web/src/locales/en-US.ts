@@ -38,6 +38,7 @@ export const enUS = {
     unexpectedError: "Something went wrong",
     unexpectedErrorHint: "The page encountered an unexpected rendering error. Reload to recover.",
     reload: "Reload page",
+    requestFailed: "Request failed. Please try again.",
   },
   errors: {
     fallback: "Something went wrong. Please try again.",
@@ -337,6 +338,7 @@ export const enUS = {
     aclConvertedToFolderOnly: "Switched {{user}} to folder-only access.",
     aclMemberOverlapWarning: "{{user}} already has space-wide {{kbRole}} access. Adding a folder-level {{folderRole}} grant has no extra effect and does not narrow visibility; to restrict access to this folder only, remove them from Knowledge Base Members first.",
     aclMemberElevatesWriteInfo: "{{user}} is a space-wide viewer; granting folder editor adds write access for this subtree while keeping full-space read access.",
+    aclElevatesWriteInfo: "{{user}} is a space-wide viewer; granting folder editor adds write access for this subtree while keeping full-space read access.",
     aclUpgradeToKbInfo: "{{user}} already has {{count}} folder-level grant(s). Adding them as a space member expands access to the entire knowledge base; folder grants will not restrict other folders.",
     selectWritableFolderToUpload: "Select a writable folder on the left before uploading.",
   },
@@ -463,6 +465,7 @@ export const enUS = {
     useStandard: "Standard summary index",
     useDeep: "Deep index all rows",
     useLexical: "Keyword only",
+    mode: "Index mode",
     modeStandard: "Standard",
     modeDeep: "Deep",
     modeLexical: "Keyword only",
@@ -718,6 +721,8 @@ export const enUS = {
     feedbackUnhelpful: "Not helpful",
     feedbackThanks: "Thanks for the feedback",
     feedbackFailed: "Could not submit feedback",
+    copyCode: "Copy code",
+    codeCopied: "Copied",
   },
   settings: {
     title: "Knowledge base settings",

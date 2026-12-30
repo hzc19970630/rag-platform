@@ -38,6 +38,7 @@ export const zhCN = {
     unexpectedError: "页面渲染出现异常",
     unexpectedErrorHint: "界面遇到了未预期错误，请刷新页面后重试。",
     reload: "刷新页面",
+    requestFailed: "请求失败，请稍后重试。",
   },
   errors: {
     fallback: "操作失败，请稍后重试。",
@@ -341,6 +342,7 @@ export const zhCN = {
     aclConvertedToFolderOnly: "已将 {{user}} 转为仅按文件夹权限访问。",
     aclMemberOverlapWarning: "{{user}} 当前已是整库「{{kbRole}}」，再授目录级「{{folderRole}}」不会产生额外效果，也不会收窄其整库可见范围；如只需开放此目录，请先在「成员管理」中将其移出。",
     aclMemberElevatesWriteInfo: "{{user}} 当前为整库只读成员，授予此目录编辑权限后将获得该目录及其子目录写入能力，同时保留整库只读访问。",
+    aclElevatesWriteInfo: "{{user}} 当前为整库只读成员，授予此目录编辑权限后将获得该目录及其子目录写入能力，同时保留整库只读访问。",
     aclUpgradeToKbInfo: "{{user}} 当前已配置 {{count}} 条文件夹细粒度权限；加入整库成员后将升级为全库可见，原目录授权不会限制其他目录访问。",
     selectWritableFolderToUpload: "请先在左侧选择有编辑权限的文件夹后再上传。",
   },
@@ -467,6 +469,7 @@ export const zhCN = {
     useStandard: "标准摘要索引",
     useDeep: "深度索引全部",
     useLexical: "仅全文索引",
+    mode: "索引模式",
     modeStandard: "标准",
     modeDeep: "深度",
     modeLexical: "仅全文",
@@ -722,6 +725,8 @@ export const zhCN = {
     feedbackUnhelpful: "没帮助",
     feedbackThanks: "感谢反馈",
     feedbackFailed: "反馈提交失败",
+    copyCode: "复制代码",
+    codeCopied: "已复制",
   },
   settings: {
     title: "知识库设置",

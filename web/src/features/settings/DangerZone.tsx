@@ -63,7 +63,7 @@ export function DangerZone({ knowledgeBase, canDelete }: Props) {
         <Alert
           type="error"
           showIcon
-          message={t("settings.deleteTitle", { name: knowledgeBase.name })}
+          title={t("settings.deleteTitle", { name: knowledgeBase.name })}
           description={t("knowledgeBase.deleteConfirm")}
         />
         {canDelete
@@ -72,7 +72,7 @@ export function DangerZone({ knowledgeBase, canDelete }: Props) {
               <Button danger type="primary" loading={deleting} onClick={() => void remove()}>{t("settings.deleteKnowledgeBase")}</Button>
             </Flex>
           )
-          : <Alert type="info" showIcon message={t("settings.deleteForbidden")} />}
+          : <Alert type="info" showIcon title={t("settings.deleteForbidden")} />}
       </section>
     </div>
   );

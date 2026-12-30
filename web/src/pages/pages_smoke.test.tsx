@@ -578,4 +578,73 @@ describe("App routing", () => {
     fireEvent.click(screen.getByText("WritableSub"));
     await waitFor(() => expect(screen.getByRole("button", { name: /上传文档/ })).not.toBeDisabled());
   });
+
+  it("blocks /admin, /ops, and /mcp at the route guard for non-admin users", async () => {
+    stubFetch((url) => {
+      if (url.endsWith("/me")) return { body: meWith(["knowledge_base:read"]) };
+      return { body: pageData(url) };
+    });
+
+    for (const [path, descKey] of [
+      ["/admin", "admin.noPermission"],
+      ["/ops", "ops.noPermission"],
+      ["/mcp", "mcp.noPermission"],
+    ] as const) {
+      window.history.pushState({}, "", path);
+      const view = render(<App />);
+      expect(await screen.findByText(i18n.t(descKey))).toBeInTheDocument();
+      view.unmount();
+    }
+  });
+
+  it("aborts in-flight exportFaq requests when DocumentPage unmounts", async () => {
+    let exportSignal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/documents/doc-1/chunks?cursor=0&limit=200")) {
+        exportSignal = init?.signal ?? undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      }
+      if (url.includes("/documents/doc-1/chunks")) {
+        return new Response(JSON.stringify({
+          items: [{
+            chunkId: "faq-1",
+            content: "问题：测试问题？\n答案：测试回答。",
+            contentHash: "h1",
+            documentId: "doc-1",
+            documentVersionId: "ver-1",
+            endOffset: 20,
+            headingPath: "FAQ",
+            knowledgeBaseId: "kb-1",
+            ordinal: 0,
+            pageNumber: 1,
+            parentId: "p-1",
+            sourcePath: "faq:row-1",
+            startOffset: 0,
+            status: "EVIDENCE_READY",
+            currentRevision: 1,
+            chunkRevision: 1,
+            editable: true,
+          }],
+          hasMore: false,
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify(pageData(url)), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }));
+
+    const view = renderPage(<DocumentPage />, "/documents/doc-1");
+    const exportBtn = await screen.findByTestId("export-faq-csv-btn");
+    fireEvent.click(exportBtn);
+
+    await waitFor(() => expect(exportSignal).toBeDefined());
+    expect(exportSignal?.aborted).toBe(false);
+
+    view.unmount();
+    expect(exportSignal?.aborted).toBe(true);
+  });
 });

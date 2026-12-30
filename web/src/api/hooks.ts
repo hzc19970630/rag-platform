@@ -86,6 +86,7 @@ export const queryKeys = {
   connectorPermissions: (id: string) => ["connectors", id, "permissions"] as const,
   documentStatus: (id: string) => ["documents", id, "status"] as const,
   documentVersions: (id: string) => ["documents", id, "versions"] as const,
+  documentIndexEstimate: (id: string) => ["document-index-estimate", id] as const,
   documentContent: (id: string) => ["documents", id, "content"] as const,
   documentOCRReview: (id: string) => ["documents", id, "ocr-review"] as const,
   chunks: (id: string) => ["documents", id, "chunks"] as const,
@@ -164,7 +165,7 @@ export function useKnowledgeBases(enabled = true) {
 export function useKnowledgeBase(id: string | undefined) {
   return useQuery({
     queryKey: queryKeys.knowledgeBase(id ?? ""),
-    queryFn: () => api<KnowledgeBase>(`/knowledge-bases/${id}`),
+    queryFn: () => api<KnowledgeBase>(`/knowledge-bases/${encodeURIComponent(id ?? "")}`),
     enabled: Boolean(id),
   });
 }
@@ -172,7 +173,7 @@ export function useKnowledgeBase(id: string | undefined) {
 export function useMembers(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.members(id),
-    queryFn: () => api<{ items: Member[] }>(`/knowledge-bases/${id}/members`),
+    queryFn: () => api<{ items: Member[] }>(`/knowledge-bases/${encodeURIComponent(id)}/members`),
     select: (data) => data.items ?? [],
     enabled,
   });
@@ -181,7 +182,7 @@ export function useMembers(id: string, enabled = true) {
 export function useKnowledgeBaseFolderACLs(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.kbFolderACLs(id),
-    queryFn: () => api<KnowledgeBaseFolderACLList>(`/knowledge-bases/${id}/folder-acls`),
+    queryFn: () => api<KnowledgeBaseFolderACLList>(`/knowledge-bases/${encodeURIComponent(id)}/folder-acls`),
     select: (data) => data.items ?? [],
     enabled: Boolean(id) && enabled,
   });
@@ -190,7 +191,7 @@ export function useKnowledgeBaseFolderACLs(id: string, enabled = true) {
 export function useFolderACL(folderId: string | undefined, enabled = true) {
   return useQuery({
     queryKey: queryKeys.folderACL(folderId ?? ""),
-    queryFn: () => api<FolderACLView>(`/folders/${folderId}/acl`),
+    queryFn: () => api<FolderACLView>(`/folders/${encodeURIComponent(folderId ?? "")}/acl`),
     select: (data) => ({
       ...data,
       items: data.items ?? [],
@@ -230,7 +231,7 @@ export function useIdentityGroups(enabled = true) {
 export function useTableAssets(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.tables(id),
-    queryFn: () => api<{ items: TableAssetItem[] }>(`/knowledge-bases/${id}/tables`),
+    queryFn: () => api<{ items: TableAssetItem[] }>(`/knowledge-bases/${encodeURIComponent(id)}/tables`),
     select: (data) => data.items,
     enabled: Boolean(id) && enabled,
   });
@@ -239,7 +240,7 @@ export function useTableAssets(id: string, enabled = true) {
 export function useConfiguration(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.configuration(id),
-    queryFn: () => api<KnowledgeBaseConfigurationV1>(`/knowledge-bases/${id}/configuration`),
+    queryFn: () => api<KnowledgeBaseConfigurationV1>(`/knowledge-bases/${encodeURIComponent(id)}/configuration`),
     enabled,
   });
 }
@@ -247,7 +248,7 @@ export function useConfiguration(id: string, enabled = true) {
 export function useProjectionStatus(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.projection(id),
-    queryFn: () => api<ProjectionStatus>(`/knowledge-bases/${id}/projection`),
+    queryFn: () => api<ProjectionStatus>(`/knowledge-bases/${encodeURIComponent(id)}/projection`),
     enabled,
     refetchInterval: (query) => {
       const status = query.state.data;
@@ -306,7 +307,7 @@ export function useDocuments(knowledgeBaseId: string, filter?: DocumentFilter) {
       if (folderId) params.set("folder_id", folderId);
       if (tagIds.length > 0) params.set("tag_ids", tagIds.join(","));
       if (pageParam) params.set("cursor", pageParam);
-      return api<DocumentPage>(`/knowledge-bases/${knowledgeBaseId}/documents?${params.toString()}`);
+      return api<DocumentPage>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents?${params.toString()}`);
     },
     initialPageParam: "",
     getNextPageParam: (last) => (last.hasMore ? last.nextCursor : undefined),
@@ -320,7 +321,7 @@ export function useDocuments(knowledgeBaseId: string, filter?: DocumentFilter) {
 export function useFolders(knowledgeBaseId: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.folders(knowledgeBaseId),
-    queryFn: () => api<FolderList>(`/knowledge-bases/${knowledgeBaseId}/folders`),
+    queryFn: () => api<FolderList>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/folders`),
     select: (data) => data.items ?? [],
     enabled: Boolean(knowledgeBaseId) && enabled,
   });
@@ -329,7 +330,7 @@ export function useFolders(knowledgeBaseId: string, enabled = true) {
 export function useTags(knowledgeBaseId: string) {
   return useQuery({
     queryKey: queryKeys.tags(knowledgeBaseId),
-    queryFn: () => api<TagList>(`/knowledge-bases/${knowledgeBaseId}/tags`),
+    queryFn: () => api<TagList>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tags`),
     select: (data) => data.items,
     enabled: Boolean(knowledgeBaseId),
   });
@@ -338,7 +339,7 @@ export function useTags(knowledgeBaseId: string) {
 export function useDocumentStatus(documentId: string | undefined) {
   return useQuery({
     queryKey: queryKeys.documentStatus(documentId ?? ""),
-    queryFn: () => api<DocumentStatus>(`/documents/${documentId}/status`),
+    queryFn: () => api<DocumentStatus>(`/documents/${encodeURIComponent(documentId ?? "")}/status`),
     enabled: Boolean(documentId),
     refetchInterval: (query) => {
       const status = query.state.data;
@@ -351,15 +352,15 @@ export function useDocumentStatus(documentId: string | undefined) {
 export function useDocumentVersions(documentId: string | undefined) {
   return useQuery({
     queryKey: queryKeys.documentVersions(documentId ?? ""),
-    queryFn: () => api<DocumentVersionPage>(`/documents/${documentId}/versions`),
+    queryFn: () => api<DocumentVersionPage>(`/documents/${encodeURIComponent(documentId ?? "")}/versions`),
     enabled: Boolean(documentId),
   });
 }
 
 export function useDocumentIndexEstimate(documentId: string | undefined, enabled: boolean) {
   return useQuery({
-    queryKey: ["document-index-estimate", documentId ?? ""],
-    queryFn: () => api<DocumentIndexEstimate>(`/documents/${documentId}/index-estimate`),
+    queryKey: queryKeys.documentIndexEstimate(documentId ?? ""),
+    queryFn: () => api<DocumentIndexEstimate>(`/documents/${encodeURIComponent(documentId ?? "")}/index-estimate`),
     enabled: Boolean(documentId) && enabled,
   });
 }
@@ -367,7 +368,7 @@ export function useDocumentIndexEstimate(documentId: string | undefined, enabled
 export function useDocumentOCRReview(documentId: string | undefined, enabled: boolean) {
   return useQuery({
     queryKey: queryKeys.documentOCRReview(documentId ?? ""),
-    queryFn: () => api<DocumentOCRReview>(`/documents/${documentId}/ocr-review`),
+    queryFn: () => api<DocumentOCRReview>(`/documents/${encodeURIComponent(documentId ?? "")}/ocr-review`),
     enabled: Boolean(documentId) && enabled,
   });
 }
@@ -375,7 +376,7 @@ export function useDocumentOCRReview(documentId: string | undefined, enabled: bo
 export function useDocumentContent(documentId: string | undefined, enabled: boolean) {
   return useQuery({
     queryKey: queryKeys.documentContent(documentId ?? ""),
-    queryFn: () => api<DocumentPreview>(`/documents/${documentId}/content`),
+    queryFn: () => api<DocumentPreview>(`/documents/${encodeURIComponent(documentId ?? "")}/content`),
     enabled: Boolean(documentId) && enabled,
   });
 }
@@ -383,7 +384,7 @@ export function useDocumentContent(documentId: string | undefined, enabled: bool
 export function useChunks(documentId: string | undefined, enabled: boolean) {
   return useInfiniteQuery({
     queryKey: queryKeys.chunks(documentId ?? ""),
-    queryFn: ({ pageParam }) => api<ChunkPage>(`/documents/${documentId}/chunks?limit=50${pageParam > 0 ? `&cursor=${pageParam}` : ""}`),
+    queryFn: ({ pageParam }) => api<ChunkPage>(`/documents/${encodeURIComponent(documentId ?? "")}/chunks?limit=50${pageParam > 0 ? `&cursor=${encodeURIComponent(String(pageParam))}` : ""}`),
     initialPageParam: 0,
     getNextPageParam: (last) => (last.hasMore ? last.nextCursor : undefined),
     enabled: Boolean(documentId) && enabled,
@@ -394,7 +395,7 @@ export function useChunk(chunkId: string | undefined, revision?: number) {
   const rev = revision && revision > 0 ? revision : undefined;
   return useQuery({
     queryKey: queryKeys.chunk(chunkId ?? "", rev),
-    queryFn: () => api<ChunkView>(`/chunks/${chunkId}${rev ? `?revision=${rev}` : ""}`),
+    queryFn: () => api<ChunkView>(`/chunks/${encodeURIComponent(chunkId ?? "")}${rev ? `?revision=${encodeURIComponent(String(rev))}` : ""}`),
     enabled: Boolean(chunkId),
   });
 }
@@ -402,7 +403,7 @@ export function useChunk(chunkId: string | undefined, revision?: number) {
 export function useChunkRevisions(chunkId: string | undefined, enabled: boolean) {
   return useQuery({
     queryKey: queryKeys.chunkRevisions(chunkId ?? ""),
-    queryFn: () => api<ChunkRevisionPage>(`/chunks/${chunkId}/revisions`),
+    queryFn: () => api<ChunkRevisionPage>(`/chunks/${encodeURIComponent(chunkId ?? "")}/revisions`),
     enabled: Boolean(chunkId) && enabled,
   });
 }
@@ -418,7 +419,7 @@ export function useConversations() {
 export function useMessages(conversationId: string | undefined) {
   return useQuery({
     queryKey: queryKeys.messages(conversationId ?? ""),
-    queryFn: () => api<{ items: MessageView[] }>(`/sessions/${conversationId}/messages`),
+    queryFn: () => api<{ items: MessageView[] }>(`/sessions/${encodeURIComponent(conversationId ?? "")}/messages`),
     select: (data) => data.items,
     enabled: Boolean(conversationId),
   });
@@ -553,7 +554,7 @@ export function useSCIMTokens(enabled = true) {
 export function useMCPConnections(days = 30, enabled = true) {
   return useQuery({
     queryKey: queryKeys.mcpConnections(days),
-    queryFn: () => api<MCPConnectionsResponse>(`/ops/mcp/connections?days=${days}`),
+    queryFn: () => api<MCPConnectionsResponse>(`/ops/mcp/connections?days=${encodeURIComponent(String(days))}`),
     enabled,
   });
 }
@@ -599,7 +600,7 @@ export function useMCPInvocations(filters: MCPInvocationFilters, enabled = true)
 export function useAccessReviewFindings(inactiveDays = 90, enabled = true) {
   return useQuery({
     queryKey: queryKeys.accessReviewFindings(inactiveDays),
-    queryFn: () => api<AccessReviewFindingsResponse>(`/access-reviews/findings?inactiveDays=${inactiveDays}`),
+    queryFn: () => api<AccessReviewFindingsResponse>(`/access-reviews/findings?inactiveDays=${encodeURIComponent(String(inactiveDays))}`),
     enabled,
   });
 }

@@ -22,7 +22,7 @@ import {
   Typography,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, jsonInit } from "../../api/client";
 import {
@@ -91,12 +91,21 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
   const [checkingEgress, setCheckingEgress] = useState(false);
   const [egressCheckResult, setEgressCheckResult] = useState<EgressCheckResponse | null>(null);
 
+  const dlpDirtyRef = useRef(false);
+  const lastSyncedDlpKbId = useRef<string | null>(null);
+  const egressDirtyRef = useRef(false);
+
   const selectedPolicy = useMemo<DLPPolicy | undefined>(
     () => (dlpQuery.data ?? []).find((p) => p.knowledgeBaseId === selectedKbId),
     [dlpQuery.data, selectedKbId],
   );
 
   useEffect(() => {
+    const scopeChanged = lastSyncedDlpKbId.current !== selectedKbId;
+    if (!scopeChanged && dlpDirtyRef.current) return;
+    if (!dlpQuery.data && !scopeChanged) return;
+    lastSyncedDlpKbId.current = selectedKbId;
+    dlpDirtyRef.current = false;
     if (selectedPolicy) {
       setDlpEnabled(selectedPolicy.enabled);
       setDlpMode((selectedPolicy.mode as "audit_only" | "mask" | "block") || "mask");
@@ -112,10 +121,10 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
       setApplyOnOutput(true);
       setBuiltinRules(DEFAULT_BUILTIN_RULES);
     }
-  }, [selectedPolicy]);
+  }, [dlpQuery.data, selectedPolicy, selectedKbId]);
 
   useEffect(() => {
-    if (egressQuery.data) {
+    if (egressQuery.data && !egressDirtyRef.current) {
       setEgressEnabled(egressQuery.data.tenantEnabled);
       setEgressHostsText((egressQuery.data.tenantAllowedHosts ?? []).join("\n"));
       setEgressDenyPrivate(egressQuery.data.tenantDenyPrivate);
@@ -176,6 +185,7 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
           "PUT",
         ),
       );
+      dlpDirtyRef.current = false;
       message.success(t("admin.compliance.dlpSaved"));
       await refreshAll();
     } catch (cause) {
@@ -231,6 +241,7 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
           "PUT",
         ),
       );
+      egressDirtyRef.current = false;
       message.success(t("admin.compliance.egressSaved"));
       await refreshAll();
     } catch (cause) {
@@ -370,15 +381,32 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
         <Typography.Paragraph type="secondary">{t("admin.compliance.dlpDescription")}</Typography.Paragraph>
         <Flex vertical gap={12}>
           <Space wrap size={16}>
-            <Select style={{ minWidth: 220 }} value={selectedKbId} options={kbOptions} onChange={setSelectedKbId} />
+            <Select
+              style={{ minWidth: 220 }}
+              value={selectedKbId}
+              options={kbOptions}
+              onChange={(nextKbId) => {
+                dlpDirtyRef.current = false;
+                setSelectedKbId(nextKbId);
+              }}
+            />
             <Space>
-              <Switch checked={dlpEnabled} onChange={setDlpEnabled} />
+              <Switch
+                checked={dlpEnabled}
+                onChange={(checked) => {
+                  dlpDirtyRef.current = true;
+                  setDlpEnabled(checked);
+                }}
+              />
               <Typography.Text>{t("admin.compliance.dlpEnableSwitch")}</Typography.Text>
             </Space>
             <Select
               style={{ width: 160 }}
               value={dlpMode}
-              onChange={(v) => setDlpMode(v)}
+              onChange={(v) => {
+                dlpDirtyRef.current = true;
+                setDlpMode(v);
+              }}
               options={[
                 { value: "mask", label: t("admin.compliance.dlpModeMask") },
                 { value: "block", label: t("admin.compliance.dlpModeBlock") },
@@ -387,18 +415,19 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
             />
           </Space>
           <Space wrap size={16}>
-            <Space><Switch size="small" checked={applyOnIngest} onChange={setApplyOnIngest} /><Typography.Text>{t("admin.compliance.dlpStageIngest")}</Typography.Text></Space>
-            <Space><Switch size="small" checked={applyOnQuery} onChange={setApplyOnQuery} /><Typography.Text>{t("admin.compliance.dlpStageQuery")}</Typography.Text></Space>
-            <Space><Switch size="small" checked={applyOnOutput} onChange={setApplyOnOutput} /><Typography.Text>{t("admin.compliance.dlpStageOutput")}</Typography.Text></Space>
+            <Space><Switch size="small" checked={applyOnIngest} onChange={(checked) => { dlpDirtyRef.current = true; setApplyOnIngest(checked); }} /><Typography.Text>{t("admin.compliance.dlpStageIngest")}</Typography.Text></Space>
+            <Space><Switch size="small" checked={applyOnQuery} onChange={(checked) => { dlpDirtyRef.current = true; setApplyOnQuery(checked); }} /><Typography.Text>{t("admin.compliance.dlpStageQuery")}</Typography.Text></Space>
+            <Space><Switch size="small" checked={applyOnOutput} onChange={(checked) => { dlpDirtyRef.current = true; setApplyOnOutput(checked); }} /><Typography.Text>{t("admin.compliance.dlpStageOutput")}</Typography.Text></Space>
           </Space>
           <Flex wrap="wrap" gap={8}>
             {builtinRules.map((rule) => (
               <Tag.CheckableTag
                 key={rule.id}
                 checked={rule.enabled}
-                onChange={(checked) =>
-                  setBuiltinRules((prev) => prev.map((item) => (item.id === rule.id ? { ...item, enabled: checked } : item)))
-                }
+                onChange={(checked) => {
+                  dlpDirtyRef.current = true;
+                  setBuiltinRules((prev) => prev.map((item) => (item.id === rule.id ? { ...item, enabled: checked } : item)));
+                }}
               >
                 {t(`admin.compliance.dlpRules.${rule.id}`, { defaultValue: rule.id })}
               </Tag.CheckableTag>
@@ -454,14 +483,17 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
               </Descriptions.Item>
             </Descriptions>
             <Space wrap size={16}>
-              <Space><Switch checked={egressEnabled} onChange={setEgressEnabled} /><Typography.Text>{t("admin.compliance.egressTenantEnable")}</Typography.Text></Space>
-              <Space><Switch size="small" checked={egressRequireTls} onChange={setEgressRequireTls} /><Typography.Text>{t("admin.compliance.egressRequireHttps")}</Typography.Text></Space>
-              <Space><Switch size="small" checked={egressDenyPrivate} onChange={setEgressDenyPrivate} /><Typography.Text>{t("admin.compliance.egressDenyPrivate")}</Typography.Text></Space>
+              <Space><Switch checked={egressEnabled} onChange={(checked) => { egressDirtyRef.current = true; setEgressEnabled(checked); }} /><Typography.Text>{t("admin.compliance.egressTenantEnable")}</Typography.Text></Space>
+              <Space><Switch size="small" checked={egressRequireTls} onChange={(checked) => { egressDirtyRef.current = true; setEgressRequireTls(checked); }} /><Typography.Text>{t("admin.compliance.egressRequireHttps")}</Typography.Text></Space>
+              <Space><Switch size="small" checked={egressDenyPrivate} onChange={(checked) => { egressDirtyRef.current = true; setEgressDenyPrivate(checked); }} /><Typography.Text>{t("admin.compliance.egressDenyPrivate")}</Typography.Text></Space>
             </Space>
             <Input.TextArea
               rows={3}
               value={egressHostsText}
-              onChange={(e) => setEgressHostsText(e.target.value)}
+              onChange={(e) => {
+                egressDirtyRef.current = true;
+                setEgressHostsText(e.target.value);
+              }}
               placeholder={t("admin.compliance.egressHostsPlaceholder")}
             />
             <Space.Compact style={{ maxWidth: 560 }}>

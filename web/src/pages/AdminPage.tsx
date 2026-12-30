@@ -36,7 +36,7 @@ import {
   type TableColumnsType,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LONG_REQUEST_TIMEOUT_MS, api, apiBlob, jsonInit, triggerBlobDownload } from "../api/client";
 import {
@@ -106,12 +106,13 @@ export function AdminPage() {
   const queryClient = useQueryClient();
   const { me, canAdmin } = usePermissions();
   const screens = Grid.useBreakpoint();
-  const overview = useTenantOverview(canAdmin);
-  const quota = useTenantQuota(canAdmin);
-  const members = useTenantMembers(canAdmin);
-
   const [tab, setTab] = useState("overview");
+  const overview = useTenantOverview(canAdmin && tab === "overview");
+  const quota = useTenantQuota(canAdmin && tab === "overview");
+  const members = useTenantMembers(canAdmin && tab === "members");
+
   const [draft, setDraft] = useState<QuotaDraft>({ maxDocuments: null, maxStorageMb: null, chatRequestsPerDay: null });
+  const quotaDirtyRef = useRef(false);
   const [savingQuota, setSavingQuota] = useState(false);
   const [busyMember, setBusyMember] = useState("");
   const [memberOpen, setMemberOpen] = useState(false);
@@ -135,7 +136,7 @@ export function AdminPage() {
     limit: auditPageSize,
     offset: (auditPage - 1) * auditPageSize,
   }), [auditFilters, auditPage, auditPageSize]);
-  const audit = useAuditEvents(appliedAuditFilters, canAdmin);
+  const audit = useAuditEvents(appliedAuditFilters, canAdmin && tab === "audit");
   const auditRows = audit.data?.items ?? [];
   const auditTotal = audit.data?.total ?? 0;
   const membersTable = useRemainingTableHeight({ active: canAdmin && tab === "members", minHeight: 220, deps: [members.data?.length] });
@@ -146,7 +147,9 @@ export function AdminPage() {
   });
 
   useEffect(() => {
-    if (quota.data) setDraft(quotaDraftFrom(quota.data));
+    if (quota.data && !quotaDirtyRef.current) {
+      setDraft(quotaDraftFrom(quota.data));
+    }
   }, [quota.data]);
 
   if (!canAdmin) {
@@ -168,7 +171,9 @@ export function AdminPage() {
   async function saveQuota() {
     setSavingQuota(true);
     try {
-      await api<TenantQuota>("/tenant/quota", jsonInit(quotaPatchFrom(draft), "PATCH"));
+      const saved = await api<TenantQuota>("/tenant/quota", jsonInit(quotaPatchFrom(draft), "PATCH"));
+      quotaDirtyRef.current = false;
+      if (saved) setDraft(quotaDraftFrom(saved));
       message.success(t("admin.quota.saved"));
       await refreshOverview();
       await queryClient.invalidateQueries({ queryKey: ["audit"] });
@@ -188,7 +193,9 @@ export function AdminPage() {
       okButtonProps: { danger: true },
       onOk: async () => {
         try {
-          await api<TenantQuota>("/tenant/quota", jsonInit({}, "PATCH"));
+          const reset = await api<TenantQuota>("/tenant/quota", jsonInit({}, "PATCH"));
+          quotaDirtyRef.current = false;
+          if (reset) setDraft(quotaDraftFrom(reset));
           message.success(t("admin.quota.resetDone"));
           await refreshOverview();
           await queryClient.invalidateQueries({ queryKey: ["audit"] });
@@ -430,7 +437,10 @@ export function AdminPage() {
               controls={false}
               value={draft.maxDocuments}
               placeholder={t("admin.quota.inheritPlaceholder")}
-              onChange={(value) => setDraft((current) => ({ ...current, maxDocuments: typeof value === "number" ? value : null }))}
+              onChange={(value) => {
+                quotaDirtyRef.current = true;
+                setDraft((current) => ({ ...current, maxDocuments: typeof value === "number" ? value : null }));
+              }}
             />
           ),
           effective: formatQuotaValue(quota.data.maxDocuments.value, t("admin.quota.unlimited"), String),
@@ -448,7 +458,10 @@ export function AdminPage() {
               controls={false}
               value={draft.maxStorageMb}
               placeholder={t("admin.quota.inheritPlaceholder")}
-              onChange={(value) => setDraft((current) => ({ ...current, maxStorageMb: typeof value === "number" ? value : null }))}
+              onChange={(value) => {
+                quotaDirtyRef.current = true;
+                setDraft((current) => ({ ...current, maxStorageMb: typeof value === "number" ? value : null }));
+              }}
             />
           ),
           effective: formatQuotaValue(quota.data.maxStorageBytes.value, t("admin.quota.unlimited"), formatSize),
@@ -466,7 +479,10 @@ export function AdminPage() {
               controls={false}
               value={draft.chatRequestsPerDay}
               placeholder={t("admin.quota.inheritPlaceholder")}
-              onChange={(value) => setDraft((current) => ({ ...current, chatRequestsPerDay: typeof value === "number" ? value : null }))}
+              onChange={(value) => {
+                quotaDirtyRef.current = true;
+                setDraft((current) => ({ ...current, chatRequestsPerDay: typeof value === "number" ? value : null }));
+              }}
             />
           ),
           effective: formatQuotaValue(quota.data.chatRequestsPerDay.value, t("admin.quota.unlimited"), String),
@@ -510,7 +526,7 @@ export function AdminPage() {
         title={t("admin.quota.title")}
         extra={(
           <Space wrap>
-            <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => void quota.refetch()}>{t("common.refresh")}</Button>
+            <Button size="small" shape="round" icon={<ReloadOutlined />} onClick={() => { quotaDirtyRef.current = false; void quota.refetch(); }}>{t("common.refresh")}</Button>
             <Button size="small" shape="round" danger onClick={resetQuota}>{t("admin.quota.reset")}</Button>
             <Button size="small" shape="round" type="primary" loading={savingQuota} onClick={() => void saveQuota()}>{t("common.save")}</Button>
           </Space>

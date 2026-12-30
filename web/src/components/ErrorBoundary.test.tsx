@@ -38,7 +38,8 @@ describe("ErrorBoundary", () => {
 
     expect(screen.getByRole("alert")).toBeTruthy();
     expect(screen.getByText(i18n.t("common.unexpectedError"))).toBeTruthy();
-    expect(screen.getByText("boom-render-failure")).toBeTruthy();
+    expect(screen.getByText(i18n.t("common.unexpectedErrorHint"))).toBeTruthy();
+    expect(screen.queryByText("boom-render-failure")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: i18n.t("common.reload") }));
     expect(onReload).toHaveBeenCalledTimes(1);

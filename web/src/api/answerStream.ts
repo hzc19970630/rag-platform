@@ -12,12 +12,14 @@ export type AnswerStreamOptions = {
   onEvent: (event: StreamEvent) => void;
   onStatus?: (phase: AnswerStreamPhase) => void;
   reconnectDelaysMs?: number[];
+  maxTotalReconnects?: number;
 };
 
 // The POST stream can end at the tail timeout without reaching a terminal
 // event. Reconnect against the persisted replay endpoint from the last sequence
 // the client saw; the server keeps polling until the answer is terminal.
 const defaultReconnectDelays = [250, 500, 1000, 2000, 4000];
+const DEFAULT_MAX_TOTAL_RECONNECTS = 60;
 
 export async function streamAnswer(options: AnswerStreamOptions): Promise<void> {
   let lastSequence = 0;
@@ -34,6 +36,12 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     if (!isError && event.sequence <= lastSequence) return;
     if (event.sequence > lastSequence) {
       lastSequence = event.sequence;
+    }
+    if (event.type === "thinking" && event.data?.revoked === true) {
+      accumulatedDelta = "";
+      options.onStatus?.("streaming");
+      options.onEvent(event);
+      return;
     }
     if (event.type === "delta") {
       const rawDelta = event.data?.delta ?? event.data?.content ?? event.data?.text;
@@ -86,9 +94,14 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   if (options.signal.aborted) throw abortError();
 
   const delays = options.reconnectDelaysMs ?? defaultReconnectDelays;
+  const maxTotalReconnects = options.maxTotalReconnects ?? DEFAULT_MAX_TOTAL_RECONNECTS;
   let lastError: unknown;
-  for (const delay of delays) {
+  let attempt = 0;
+  let totalReconnects = 0;
+  while (attempt < delays.length && totalReconnects < maxTotalReconnects) {
     if (options.signal.aborted) throw abortError();
+    const delay = delays[attempt];
+    totalReconnects += 1;
     options.onStatus?.("reconnecting");
     await sleep(delay, options.signal);
     const after = lastSequence;
@@ -107,6 +120,14 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
       lastError = cause;
     }
     if (complete) return;
+    // Reset backoff & consecutive-failure budget whenever forward progress arrived
+    // so long healthy generations across multiple server tail windows never terminate early.
+    if (lastSequence > after) {
+      attempt = 0;
+      lastError = undefined;
+    } else {
+      attempt += 1;
+    }
   }
   if (lastError !== undefined) throw lastError;
   if (postError !== undefined) throw postError;

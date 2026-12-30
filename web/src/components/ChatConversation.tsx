@@ -31,6 +31,7 @@ import { queryKeys, useMessages, useTags } from "../api/hooks";
 import type { Citation, Conversation, MessageView, StreamEvent } from "../api/types";
 import { answerFailureText, statusLabel } from "../utils/enums";
 import { formatTime } from "../utils/format";
+import { MarkdownAnswer } from "./MarkdownAnswer";
 import { ProvenanceDrawer } from "./ProvenanceDrawer";
 import { LoadingBlock, QueryFallback } from "./QueryFallback";
 import { VirtualMessageList } from "./VirtualMessageList";
@@ -204,6 +205,10 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
                 truncated: Boolean(event.data?.truncated),
               }
               : call));
+          } else if (event.type === "thinking") {
+            if (event.data?.revoked === true) {
+              setStreamed(undefined);
+            }
           } else if (event.type === "delta") {
             const rawDelta = event.data?.delta ?? event.data?.content ?? event.data?.text;
             const delta = typeof rawDelta === "string" ? rawDelta : "";
@@ -586,34 +591,8 @@ export function CitationList(props: { citations: Citation[]; onOpen: (citation: 
   );
 }
 
-// Answer markers such as [1] become the same navigation target as the
-// citation list, so a citation always opens its chunk in document detail.
+// Answer markers such as [1] and [1, 2] become the same navigation target as
+// the citation list, rendered inside safe Markdown without raw HTML injection.
 export function AnswerText(props: { content: string; citations: Citation[]; onOpen: (citation: Citation) => void }) {
-  const { t } = useTranslation();
-  const byIndex = useMemo(() => {
-    const map = new Map<number, Citation>();
-    for (const citation of props.citations) map.set(citation.index, citation);
-    return map;
-  }, [props.citations]);
-  const parts = props.content.split(/(\[\d{1,3}\])/g);
-  return (
-    <Typography.Paragraph className="answer">
-      {parts.map((part, index) => {
-        const match = /^\[(\d{1,3})\]$/.exec(part);
-        const citation = match ? byIndex.get(Number(match[1])) : undefined;
-        if (!citation) return <span key={index}>{part}</span>;
-        return (
-          <Button
-            key={index}
-            size="small"
-            className="citation-chip"
-            title={citation.headingPath || t("chat.citationFallback")}
-            onClick={() => props.onOpen(citation)}
-          >
-            {part}
-          </Button>
-        );
-      })}
-    </Typography.Paragraph>
-  );
+  return <MarkdownAnswer content={props.content} citations={props.citations} onOpen={props.onOpen} />;
 }

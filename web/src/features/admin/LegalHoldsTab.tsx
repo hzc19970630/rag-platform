@@ -23,7 +23,7 @@ import {
   type TableColumnsType,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, apiBlob, jsonInit, triggerBlobDownload } from "../../api/client";
 import {
@@ -93,6 +93,8 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
   const [expiryAction, setExpiryAction] = useState<"delete" | "keep_metadata_only">("delete");
   const [policyDualControl, setPolicyDualControl] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
+  const policyDirtyRef = useRef(false);
+  const lastSyncedPolicyKbId = useRef<string | null>(null);
 
   // eDiscovery export modal state.
   const [exportOpen, setExportOpen] = useState(false);
@@ -105,6 +107,11 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
   const [downloadingId, setDownloadingId] = useState("");
 
   useEffect(() => {
+    const scopeChanged = lastSyncedPolicyKbId.current !== policyKbId;
+    if (!scopeChanged && policyDirtyRef.current) return;
+    if (!policies.data && !scopeChanged) return;
+    lastSyncedPolicyKbId.current = policyKbId;
+    policyDirtyRef.current = false;
     const matched = (policies.data ?? []).find((p) => p.knowledgeBaseId === policyKbId);
     if (matched) {
       setRetentionDays(matched.retentionDays);
@@ -187,6 +194,7 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
         expiryAction,
         dualControlRelease: policyDualControl,
       }, "PUT"));
+      policyDirtyRef.current = false;
       message.success(t("admin.legalHolds.policySaved"));
       await refreshAll();
     } catch (err) {
@@ -403,16 +411,37 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
                 { value: "", label: t("admin.legalHolds.retentionTenantDefault") },
                 ...kbOptions,
               ]}
-              onChange={setPolicyKbId}
+              onChange={(nextKbId) => {
+                policyDirtyRef.current = false;
+                setPolicyKbId(nextKbId);
+              }}
             />
           </label>
           <label className="field-label" style={{ minWidth: 200 }}>
             {t("admin.legalHolds.retentionDaysLabel")}
-            <InputNumber style={{ width: "100%" }} min={0} max={36500} value={retentionDays} onChange={(v) => setRetentionDays(typeof v === "number" ? v : 0)} />
+            <InputNumber
+              style={{ width: "100%" }}
+              min={0}
+              max={36500}
+              value={retentionDays}
+              onChange={(v) => {
+                policyDirtyRef.current = true;
+                setRetentionDays(typeof v === "number" ? v : 0);
+              }}
+            />
           </label>
           <label className="field-label" style={{ minWidth: 200 }}>
             {t("admin.legalHolds.autoExpireDaysLabel")}
-            <InputNumber style={{ width: "100%" }} min={0} max={36500} value={autoExpireDays} onChange={(v) => setAutoExpireDays(typeof v === "number" ? v : 0)} />
+            <InputNumber
+              style={{ width: "100%" }}
+              min={0}
+              max={36500}
+              value={autoExpireDays}
+              onChange={(v) => {
+                policyDirtyRef.current = true;
+                setAutoExpireDays(typeof v === "number" ? v : 0);
+              }}
+            />
           </label>
           <label className="field-label" style={{ minWidth: 260 }}>
             {t("admin.legalHolds.expiryActionLabel")}
@@ -423,11 +452,20 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
                 { value: "delete", label: t("admin.legalHolds.expiryDelete") },
                 { value: "keep_metadata_only", label: t("admin.legalHolds.expiryKeepMetadata") },
               ]}
-              onChange={(v) => setExpiryAction(v)}
+              onChange={(v) => {
+                policyDirtyRef.current = true;
+                setExpiryAction(v);
+              }}
             />
           </label>
           <Flex align="center" gap={8} style={{ paddingTop: 22 }}>
-            <Switch checked={policyDualControl} onChange={setPolicyDualControl} />
+            <Switch
+              checked={policyDualControl}
+              onChange={(checked) => {
+                policyDirtyRef.current = true;
+                setPolicyDualControl(checked);
+              }}
+            />
             <Typography.Text>{t("admin.legalHolds.dualControlLabel")}</Typography.Text>
           </Flex>
         </Flex>

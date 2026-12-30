@@ -62,7 +62,7 @@ export function DataSourceSettings({ knowledgeBaseId, knowledgeBaseName, canOper
   if (!canOperate) {
     return (
       <div className="settings-section">
-        <Alert type="info" showIcon message={t("dataSource.readOnlyHint")} className="settings-alert" />
+        <Alert type="info" showIcon title={t("dataSource.readOnlyHint")} className="settings-alert" />
       </div>
     );
   }
@@ -147,7 +147,7 @@ export function DataSourceSettings({ knowledgeBaseId, knowledgeBaseName, canOper
 
   return (
     <div className="settings-section">
-      {!canOperate && <Alert type="info" showIcon message={t("dataSource.readOnlyHint")} className="settings-alert" />}
+      {!canOperate && <Alert type="info" showIcon title={t("dataSource.readOnlyHint")} className="settings-alert" />}
       <section className="settings-block">
         <header className="settings-block-heading">
           <div>

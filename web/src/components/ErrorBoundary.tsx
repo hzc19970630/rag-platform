@@ -12,14 +12,14 @@ type ErrorBoundaryState = {
   error: Error | null;
 };
 
-function ErrorFallback({ error, onReload, onReset }: { error: Error; onReload: () => void; onReset: () => void }) {
+function ErrorFallback({ onReload, onReset }: { onReload: () => void; onReset: () => void }) {
   const { t } = useTranslation();
   return (
     <div className="route-loading" role="alert">
       <Result
         status="error"
         title={t("common.unexpectedError")}
-        subTitle={error.message || t("common.unexpectedErrorHint")}
+        subTitle={t("common.unexpectedErrorHint")}
         extra={[
           <Button key="reload" type="primary" onClick={onReload}>
             {t("common.reload")}
@@ -66,7 +66,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     if (this.state.error) {
       return (
         <ErrorFallback
-          error={this.state.error}
           onReload={this.handleReload}
           onReset={this.handleReset}
         />

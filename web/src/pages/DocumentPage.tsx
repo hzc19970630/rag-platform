@@ -1,7 +1,7 @@
 import { ArrowLeftOutlined, CopyOutlined, DownloadOutlined, EditOutlined, EyeOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
 import { Alert, App, Button, Card, Collapse, Drawer, Flex, Input, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { startTransition, useEffect, useState } from "react";
+import { startTransition, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ApiError, api, jsonInit, openDocumentPreview } from "../api/client";
@@ -105,7 +105,7 @@ export function DocumentPage() {
     setSavingEdit(true);
     try {
       const updated = await api<ChunkView>(
-        `/chunks/${editingChunk.chunkId}/revisions`,
+        `/chunks/${encodeURIComponent(editingChunk.chunkId)}/revisions`,
         jsonInit({
           content: editContent,
           reason: editReason.trim() || undefined,
@@ -137,9 +137,29 @@ export function DocumentPage() {
   const [restoring, setRestoring] = useState("");
   const [reparsing, setReparsing] = useState(false);
   const [exportingFaq, setExportingFaq] = useState<"" | "csv" | "md">("");
+  const mounted = useRef(true);
+  const faqExportController = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      faqExportController.current?.abort();
+      faqExportController.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    faqExportController.current?.abort();
+    faqExportController.current = null;
+    setExportingFaq("");
+  }, [documentId]);
 
   async function exportFaq(format: "csv" | "md") {
     if (!documentId || exportingFaq) return;
+    faqExportController.current?.abort();
+    const controller = new AbortController();
+    faqExportController.current = controller;
     setExportingFaq(format);
     try {
       const allChunks: ChunkView[] = [];
@@ -147,12 +167,18 @@ export function DocumentPage() {
       let hasMore = true;
       let guard = 0;
       while (hasMore && guard < 100) {
+        if (controller.signal.aborted) return;
         guard += 1;
-        const page = await api<ChunkPage>(`/documents/${encodeURIComponent(documentId)}/chunks?cursor=${cursor}&limit=200`);
+        const page = await api<ChunkPage>(
+          `/documents/${encodeURIComponent(documentId)}/chunks?cursor=${cursor}&limit=200`,
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
         allChunks.push(...page.items);
         hasMore = Boolean(page.hasMore && page.nextCursor > cursor);
         cursor = page.nextCursor;
       }
+      if (controller.signal.aborted || !mounted.current) return;
       const stem = (status.data?.document.filename || "faq").replace(/\.[^.]+$/, "");
       if (format === "csv") {
         triggerTextDownload(`${stem}-faq.csv`, buildFaqCsv(allChunks), "text/csv;charset=utf-8");
@@ -161,9 +187,15 @@ export function DocumentPage() {
       }
       message.success(t("document.faqExportSuccess"));
     } catch (cause) {
-      message.error(cause instanceof Error ? cause.message : t("document.faqExportFailed"));
+      if (controller.signal.aborted || (cause instanceof DOMException && cause.name === "AbortError")) return;
+      if (mounted.current) {
+        message.error(cause instanceof Error ? cause.message : t("document.faqExportFailed"));
+      }
     } finally {
-      setExportingFaq("");
+      if (faqExportController.current === controller) {
+        faqExportController.current = null;
+        if (mounted.current) setExportingFaq("");
+      }
     }
   }
 
@@ -180,14 +212,14 @@ export function DocumentPage() {
   async function reparse() {
     setReparsing(true);
     try {
-      await api(`/documents/${documentId}/reparse`, { method: "POST" });
+      await api(`/documents/${encodeURIComponent(documentId)}/reparse`, { method: "POST" });
       message.success(t("document.reparseStarted"));
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.documentStatus(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentVersions(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentContent(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
-        queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.documentIndexEstimate(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentOCRReview(documentId) }),
       ]);
     } catch (cause) {
@@ -200,14 +232,14 @@ export function DocumentPage() {
   async function activate(version: DocumentVersionView) {
     setRestoring(version.id);
     try {
-      await api(`/documents/${documentId}/versions/${version.id}/activate`, { method: "POST" });
+      await api(`/documents/${encodeURIComponent(documentId)}/versions/${encodeURIComponent(version.id)}/activate`, { method: "POST" });
       message.success(t("document.restoreStarted", { version: version.version }));
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.documentStatus(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentVersions(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentContent(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.chunks(documentId) }),
-        queryClient.invalidateQueries({ queryKey: ["document-index-estimate", documentId] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.documentIndexEstimate(documentId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.documentOCRReview(documentId) }),
       ]);
     } catch (cause) {

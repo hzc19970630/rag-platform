@@ -57,7 +57,7 @@ export function RetrievalSettings({ knowledgeBaseId, configuration, canWrite, on
       modal.confirm({
         title: t("settings.diffTitle"),
         content: (
-          <Space direction="vertical">
+          <Space orientation="vertical">
             {noRecallChannel && <Typography.Text>{t("settings.bothChannelsOff")}</Typography.Text>}
             {projectionChanged && <Typography.Text>{t("settings.projectionChange")}</Typography.Text>}
           </Space>
@@ -108,7 +108,7 @@ export function RetrievalSettings({ knowledgeBaseId, configuration, canWrite, on
 
   return (
     <div className="settings-section">
-      {!canWrite && <Alert type="info" showIcon message={t("settings.readOnlyHint")} className="settings-alert" />}
+      {!canWrite && <Alert type="info" showIcon title={t("settings.readOnlyHint")} className="settings-alert" />}
       <section className="settings-block">
         <header className="settings-block-heading">
           <div>
@@ -143,7 +143,7 @@ export function RetrievalSettings({ knowledgeBaseId, configuration, canWrite, on
             {switches.required_capabilities.map((capability) => <Tag key={capability}>{capabilityLabel(t, capability)}</Tag>)}
           </Space>
         </div>
-        {formError && <Alert type="error" showIcon message={formError} className="settings-alert" />}
+        {formError && <Alert type="error" showIcon title={formError} className="settings-alert" />}
         <Flex justify="flex-end" gap={8} className="settings-actions">
           <Button type="primary" onClick={() => void saveStrategy()} loading={savingStrategy} disabled={!canWrite || !strategyDirty}>
             {t("retrieval.strategySave")}

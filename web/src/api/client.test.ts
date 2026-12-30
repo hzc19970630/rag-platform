@@ -396,4 +396,55 @@ describe("api client", () => {
     await streamGet("/requests/req-cancel/events", () => undefined, { signal: controller.signal });
     expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("refreshes the session once and retries proxy-mode uploadSessionPart on HTTP 401", async () => {
+    const statuses = [401, 200];
+    let xhrCalls = 0;
+    class RetryingFakeXHR {
+      status = 200;
+      withCredentials = false;
+      timeout = 0;
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      abort() {
+        this.onabort?.();
+      }
+      send() {
+        this.status = statuses[xhrCalls++] ?? 200;
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", RetryingFakeXHR as unknown as typeof XMLHttpRequest);
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ refreshed: true }, 200));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const session: UploadSession = {
+      id: "upl-401",
+      knowledgeBaseId: "kb-1",
+      documentId: "doc-1",
+      filename: "large.pdf",
+      sizeBytes: 4,
+      partSize: 4,
+      partCount: 1,
+      transport: "proxy",
+      status: "uploading",
+      expiresAt: "2026-12-31T00:00:00Z",
+    };
+
+    await uploadSessionPart(
+      session,
+      { number: 1, sizeBytes: 4, uploaded: false },
+      undefined,
+      new Blob(["part"]),
+    );
+
+    expect(xhrCalls).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/auth/refresh");
+  });
 });

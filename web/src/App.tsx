@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { App as AntdApp, Button, ConfigProvider, Result, Spin } from "antd";
+import { Alert, App as AntdApp, Button, ConfigProvider, Result, Spin } from "antd";
 import enUS from "antd/locale/en_US";
 import zhCN from "antd/locale/zh_CN";
-import { lazy, useEffect } from "react";
+import { lazy, useEffect, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { ApiError } from "./api/client";
@@ -12,7 +12,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForcePasswordChangeView } from "./components/ForcePasswordChangeView";
 import i18n from "./i18n";
 import { LoginPage } from "./pages/LoginPage";
-import { SessionProvider } from "./session";
+import { SessionProvider, usePermissions } from "./session";
 import { usePreferences } from "./store/preferences";
 import { useResolvedTheme } from "./theme";
 
@@ -79,6 +79,32 @@ function ProtectedShell() {
   );
 }
 
+export function RequireCapability({
+  capability,
+  descriptionKey,
+  children,
+}: {
+  capability: string;
+  descriptionKey?: string;
+  children: ReactNode;
+}) {
+  const { me } = usePermissions();
+  const { t } = useTranslation();
+  if (!me.scope.capabilities.includes(capability)) {
+    return (
+      <div className="page">
+        <Alert
+          type="error"
+          showIcon
+          title={t("common.noPermission")}
+          description={descriptionKey ? t(descriptionKey) : undefined}
+        />
+      </div>
+    );
+  }
+  return <>{children}</>;
+}
+
 function NotFound() {
   const { t } = useTranslation();
   return (
@@ -103,9 +129,30 @@ function AppRoutes() {
           <Route path="/documents/:documentId" element={<DocumentPage />} />
           <Route path="/chat" element={<ChatPage />} />
           <Route path="/chat/:conversationId" element={<ChatPage />} />
-          <Route path="/admin" element={<AdminPage />} />
-          <Route path="/ops" element={<OpsPage />} />
-          <Route path="/mcp" element={<McpPage />} />
+          <Route
+            path="/admin"
+            element={(
+              <RequireCapability capability="tenant:admin" descriptionKey="admin.noPermission">
+                <AdminPage />
+              </RequireCapability>
+            )}
+          />
+          <Route
+            path="/ops"
+            element={(
+              <RequireCapability capability="tenant:admin" descriptionKey="ops.noPermission">
+                <OpsPage />
+              </RequireCapability>
+            )}
+          />
+          <Route
+            path="/mcp"
+            element={(
+              <RequireCapability capability="tenant:admin" descriptionKey="mcp.noPermission">
+                <McpPage />
+              </RequireCapability>
+            )}
+          />
         </Route>
         <Route path="/" element={<Navigate to="/knowledge-bases" replace />} />
         <Route path="*" element={<NotFound />} />

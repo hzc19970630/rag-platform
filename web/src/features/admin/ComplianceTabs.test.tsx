@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App as AntdApp } from "antd";
 import { I18nextProvider } from "react-i18next";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -158,5 +158,51 @@ describe("B33 & B32 Admin Compliance Tabs", () => {
     expect(await screen.findByText("已完成")).toBeInTheDocument();
     expect(await screen.findByText("文档 2")).toBeInTheDocument();
     expect(screen.queryByText("COMPLETED")).not.toBeInTheDocument();
+  });
+
+  it("preserves unsaved retention policy edits when policies refetch in the background", async () => {
+    await i18n.changeLanguage("zh-CN");
+    let policyFetches = 0;
+    const baseImpl = apiMock.getMockImplementation()!;
+    apiMock.mockImplementation((path: string) => {
+      if (path === "/retention-policies") {
+        policyFetches += 1;
+        return Promise.resolve({
+          items: [
+            {
+              id: "rp-1",
+              tenantId: "tenant-a",
+              knowledgeBaseId: "",
+              retentionDays: policyFetches === 1 ? 14 : 30,
+              effectiveRetentionDays: policyFetches === 1 ? 14 : 30,
+              expiryAction: "keep_metadata_only",
+              autoExpireDays: 365,
+              dualControlRelease: true,
+              source: "tenant",
+            },
+          ],
+        });
+      }
+      return baseImpl(path);
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <I18nextProvider i18n={i18n}>
+          <AntdApp>
+            <LegalHoldsTab active />
+          </AntdApp>
+        </I18nextProvider>
+      </QueryClientProvider>,
+    );
+
+    const retentionInput = await screen.findByDisplayValue("14");
+    fireEvent.change(retentionInput, { target: { value: "90" } });
+    expect((retentionInput as HTMLInputElement).value).toBe("90");
+
+    await client.invalidateQueries({ queryKey: ["retention-policies"] });
+    await waitFor(() => expect(policyFetches).toBeGreaterThanOrEqual(2));
+    expect((retentionInput as HTMLInputElement).value).toBe("90");
   });
 });

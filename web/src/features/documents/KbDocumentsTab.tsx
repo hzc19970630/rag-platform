@@ -117,6 +117,7 @@ export function KbDocumentsTab({
   const uploadQueue = useUploadQueue({
     knowledgeBaseId,
     folderId: folderId && folderId !== "root" ? folderId : "",
+    scopeKey: `${me.principal.tenantId}:${me.principal.subjectId}`,
     onUploaded: async () => {
       await refresh();
       await queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeBase(knowledgeBaseId) });

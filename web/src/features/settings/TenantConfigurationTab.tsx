@@ -70,18 +70,18 @@ export function TenantConfigurationTab() {
   }
 
   if (configuration.error) {
-    return <Alert type="error" showIcon message={t("configuration.loadFailed")} description={configuration.error.message} />;
+    return <Alert type="error" showIcon title={t("configuration.loadFailed")} description={configuration.error.message} />;
   }
   if (!configuration.data) {
     return <Typography.Text type="secondary">{t("common.loading")}</Typography.Text>;
   }
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+    <Space orientation="vertical" size={16} style={{ width: "100%" }}>
       <Alert
         type="info"
         showIcon
-        message={t("configuration.title")}
+        title={t("configuration.title")}
         description={t("configuration.description")}
       />
       <ConfigHealthPanel />
@@ -140,13 +140,13 @@ function ConfigHealthPanel() {
       title={t("configuration.healthTitle")}
       extra={<Button onClick={() => void queryClient.invalidateQueries({ queryKey: queryKeys.configHealth })} loading={health.isFetching}>{t("configuration.refresh")}</Button>}
     >
-      {health.error && <Alert type="error" showIcon message={t("configuration.healthFailed")} description={health.error.message} />}
+      {health.error && <Alert type="error" showIcon title={t("configuration.healthFailed")} description={health.error.message} />}
       {health.data && (
-        <Space direction="vertical" size={12} style={{ width: "100%" }}>
+        <Space orientation="vertical" size={12} style={{ width: "100%" }}>
           <Alert
             type={alertType}
             showIcon
-            message={status === "ok" ? t("configuration.healthOK") : t("configuration.healthAttention", { count: health.data.highRisk })}
+            title={status === "ok" ? t("configuration.healthOK") : t("configuration.healthAttention", { count: health.data.highRisk })}
           />
           {health.data.checks.map((check) => <HealthRow key={check.id} check={check} />)}
           <Flex gap={8} wrap="wrap">
@@ -160,7 +160,7 @@ function ConfigHealthPanel() {
             <Alert
               type={result.healthy ? "success" : "error"}
               showIcon
-              message={result.healthy ? t("configuration.testHealthy") : t("configuration.testUnhealthy")}
+              title={result.healthy ? t("configuration.testHealthy") : t("configuration.testUnhealthy")}
               description={[result.error, result.dimension ? `dimension=${result.dimension}` : ""].filter(Boolean).join(" · ")}
             />
           )}

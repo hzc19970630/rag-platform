@@ -190,7 +190,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
                   {t("models.migrationProgress", { done: migration.doneChunks, total: migration.totalChunks })}
                 </Typography.Text>
                 {migration.errorMessage ? (
-                  <Alert type="error" showIcon message={t("models.migrationFailed", { message: migration.errorMessage })} />
+                  <Alert type="error" showIcon title={t("models.migrationFailed", { message: migration.errorMessage })} />
                 ) : null}
                 <Space wrap>
                   {activeStatuses.includes(migration.status) ? (
@@ -277,7 +277,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
         </div>
       ) : null}
 
-      {error ? <Alert type="error" showIcon message={error} style={{ marginTop: 12 }} /> : null}
+      {error ? <Alert type="error" showIcon title={error} style={{ marginTop: 12 }} /> : null}
     </div>
   );
 }

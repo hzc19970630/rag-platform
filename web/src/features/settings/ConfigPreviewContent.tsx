@@ -9,7 +9,7 @@ type ModalApi = ReturnType<typeof App.useApp>["modal"];
 export function ConfigPreviewContent({ preview }: { preview: ConfigChangePreview }) {
   const { t } = useTranslation();
   return (
-    <Space direction="vertical" size={12} style={{ width: "100%" }}>
+    <Space orientation="vertical" size={12} style={{ width: "100%" }}>
       <Descriptions size="small" column={3}>
         <Descriptions.Item label={t("configuration.previewKnowledgeBases")}>{preview.affected.knowledgeBases}</Descriptions.Item>
         <Descriptions.Item label={t("configuration.previewDocuments")}>{preview.affected.documents}</Descriptions.Item>
@@ -25,10 +25,10 @@ export function ConfigPreviewContent({ preview }: { preview: ConfigChangePreview
         </Typography.Text>
       </div>
       {preview.blockers.map((blocker) => (
-        <Alert key={blocker.code} type="error" showIcon message={blocker.message} description={blocker.remediation} />
+        <Alert key={blocker.code} type="error" showIcon title={blocker.message} description={blocker.remediation} />
       ))}
       {preview.rebuildOptional && (
-        <Alert type="warning" showIcon message={t("configuration.previewOnlyNew")} description={t("configuration.previewOptionalRebuild")} />
+        <Alert type="warning" showIcon title={t("configuration.previewOnlyNew")} description={t("configuration.previewOptionalRebuild")} />
       )}
       <List
         size="small"

@@ -179,7 +179,7 @@ export function FolderACLModal({ folder, knowledgeBaseId, ownerId, onClose, onCh
                         </Space>
                       )}
                       description={(
-                        <Space direction="vertical" size={2}>
+                        <Space orientation="vertical" size={2}>
                           <span>{t("folder.aclFromParent", { path: sourceDisplayPath })}</span>
                           <FolderGrantOverlapNote overlap={overlap} />
                         </Space>

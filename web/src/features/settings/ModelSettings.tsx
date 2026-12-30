@@ -228,13 +228,13 @@ export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSave
             canWrite={canWrite}
             onSaved={onSaved}
           />
-          {error ? <Alert type="error" showIcon message={error} /> : null}
+          {error ? <Alert type="error" showIcon title={error} /> : null}
           {canWrite ? (
             <Button type="primary" loading={saving} disabled={!dirty} onClick={() => void save()}>
               {t("settings.saveSection", { section: t("models.title") })}
             </Button>
           ) : (
-            <Alert type="info" showIcon message={t("settings.readOnlyHint")} />
+            <Alert type="info" showIcon title={t("settings.readOnlyHint")} />
           )}
         </Flex>
       </section>

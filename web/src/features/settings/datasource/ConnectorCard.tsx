@@ -106,7 +106,7 @@ export function ConnectorCard({
           style={{ marginTop: 8, marginBottom: 8 }}
           type={testResult.ok ? "success" : "error"}
           showIcon
-          message={
+          title={
             testResult.ok
               ? t("dataSource.testPassed", { latency: testResult.latencyMs, count: testResult.sampleCount })
               : t("dataSource.testFailed", { message: testResult.message || "-" })

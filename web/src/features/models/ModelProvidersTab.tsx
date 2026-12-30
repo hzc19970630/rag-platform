@@ -707,7 +707,7 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
           <Typography.Text type="secondary">{t("admin.modelProviders.supportsToolsHint")}</Typography.Text>
           <Typography.Text type="secondary">{t("admin.modelProviders.supportsVisionHint")}</Typography.Text>
           <Typography.Text type="secondary">{t("admin.modelProviders.costHint")}</Typography.Text>
-          {error ? <Alert type="error" showIcon message={error} /> : null}
+          {error ? <Alert type="error" showIcon title={error} /> : null}
         </Flex>
       </Drawer>
     </div>

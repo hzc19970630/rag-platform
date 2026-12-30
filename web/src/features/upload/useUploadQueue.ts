@@ -23,17 +23,49 @@ export type UploadJob = {
   error: string;
   uploadId: string;
   tagNames?: string[];
+  knowledgeBaseId?: string;
+  folderId?: string;
+  scopeKey?: string;
 };
 
 const CONCURRENCY = 2;
 const RESUME_PREFIX = "rag-upload-resume:";
 
-export function resumeKey(knowledgeBaseId: string, file: File, tagNames?: string[]): string {
-  const tagSuffix = tagNames && tagNames.length > 0 ? `:tags=${tagNames.join(",")}` : "";
-  return `${RESUME_PREFIX}${knowledgeBaseId}:${file.name}:${file.size}:${file.lastModified}${tagSuffix}`;
+function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
 }
 
-export function createUploadJobs(files: File[], tagNames?: string[]): UploadJob[] {
+function safeStorageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Private browsing or storage quota errors should not break uploads.
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore storage failures during cleanup.
+  }
+}
+
+export function resumeKey(knowledgeBaseId: string, file: File, tagNames?: string[], scopeKey?: string): string {
+  const scopePrefix = scopeKey ? `${scopeKey}:` : "";
+  const tagSuffix = tagNames && tagNames.length > 0 ? `:tags=${tagNames.join(",")}` : "";
+  return `${RESUME_PREFIX}${scopePrefix}${knowledgeBaseId}:${file.name}:${file.size}:${file.lastModified}${tagSuffix}`;
+}
+
+export function createUploadJobs(
+  files: File[],
+  tagNames?: string[],
+  origin?: { knowledgeBaseId?: string; folderId?: string; scopeKey?: string },
+): UploadJob[] {
   return files.map((file) => ({
     id: randomUUID(),
     file,
@@ -45,6 +77,9 @@ export function createUploadJobs(files: File[], tagNames?: string[]): UploadJob[
     error: "",
     uploadId: "",
     tagNames,
+    knowledgeBaseId: origin?.knowledgeBaseId,
+    folderId: origin?.folderId,
+    scopeKey: origin?.scopeKey,
   }));
 }
 
@@ -72,8 +107,13 @@ function errorMessage(cause: unknown): string {
 
 export type UploadQueue = ReturnType<typeof useUploadQueue>;
 
-export function useUploadQueue(options: { knowledgeBaseId: string; folderId: string; onUploaded: () => Promise<void> | void }) {
-  const { knowledgeBaseId, folderId, onUploaded } = options;
+export function useUploadQueue(options: {
+  knowledgeBaseId: string;
+  folderId: string;
+  scopeKey?: string;
+  onUploaded: () => Promise<void> | void;
+}) {
+  const { knowledgeBaseId, folderId, scopeKey, onUploaded } = options;
   const [jobs, setJobs] = useState<UploadJob[]>([]);
   const [open, setOpen] = useState(false);
   // A finished job frees a slot after its state update, so the scheduler needs
@@ -85,8 +125,8 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
   const mounted = useRef(true);
   const jobsRef = useRef<UploadJob[]>(jobs);
   jobsRef.current = jobs;
-  const callbacks = useRef({ knowledgeBaseId, folderId, onUploaded });
-  callbacks.current = { knowledgeBaseId, folderId, onUploaded };
+  const callbacks = useRef({ knowledgeBaseId, folderId, scopeKey, onUploaded });
+  callbacks.current = { knowledgeBaseId, folderId, scopeKey, onUploaded };
 
   useEffect(() => {
     mounted.current = true;
@@ -106,8 +146,11 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
   }, []);
 
   const runJob = useCallback(async (job: UploadJob) => {
-    const { knowledgeBaseId: kbId, folderId: currentFolder, onUploaded: uploaded } = callbacks.current;
-    const key = resumeKey(kbId, job.file, job.tagNames);
+    const kbId = job.knowledgeBaseId ?? callbacks.current.knowledgeBaseId;
+    const currentFolder = job.folderId ?? callbacks.current.folderId;
+    const jobScopeKey = job.scopeKey ?? callbacks.current.scopeKey;
+    const uploaded = callbacks.current.onUploaded;
+    const key = resumeKey(kbId, job.file, job.tagNames, jobScopeKey);
     const controller = new AbortController();
     controllers.current.set(job.id, controller);
     running.current.add(job.id);
@@ -115,8 +158,8 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
     patch(job.id, { status: "running", progress: 0, uploadedBytes: 0, error: "" });
     let session: UploadSession | undefined;
     try {
-      const storedId = job.uploadId || localStorage.getItem(key) || "";
-      localStorage.removeItem(key);
+      const storedId = job.uploadId || safeStorageGet(key) || "";
+      safeStorageRemove(key);
       if (storedId) {
         try {
           const resumed = await getUploadSession(storedId, controller.signal);
@@ -146,7 +189,7 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
           throw new DOMException("upload aborted", "AbortError");
         }
       }
-      localStorage.setItem(key, session.id);
+      safeStorageSet(key, session.id);
       patch(job.id, { uploadId: session.id });
       let parts = session.parts ?? (await getUploadSession(session.id, controller.signal)).parts ?? [];
       if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
@@ -172,8 +215,8 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
         try {
           await send(part.url);
         } catch (cause) {
-          if (controller.signal.aborted) throw cause;
-          // Presigned URLs expire; re-sign once and retry the same part.
+          if (controller.signal.aborted || session.transport !== "direct") throw cause;
+          // Presigned URLs expire; re-sign once and retry the same part in direct mode.
           session = await refreshUploadPartURLs(session.id, controller.signal);
           if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
           const refreshed = session.parts?.find((candidate) => candidate.number === part.number);
@@ -186,7 +229,7 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
       if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
       await completeUploadSession(session.id, controller.signal);
       if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
-      localStorage.removeItem(key);
+      safeStorageRemove(key);
       patch(job.id, { status: "done", progress: 1, uploadedBytes: job.size });
       if (isCurrent()) await uploaded();
     } catch (cause) {
@@ -216,14 +259,21 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
 
   const enqueue = useCallback((files: File[], enqueueOptions?: { tagNames?: string[] }) => {
     if (files.length === 0) return;
-    const next = createUploadJobs(files, enqueueOptions?.tagNames);
+    const { knowledgeBaseId: kbId, folderId: currentFolder, scopeKey: currentScope } = callbacks.current;
+    const next = createUploadJobs(files, enqueueOptions?.tagNames, {
+      knowledgeBaseId: kbId,
+      folderId: currentFolder,
+      scopeKey: currentScope,
+    });
     setJobs((current) => [...current, ...next]);
     setOpen(true);
   }, []);
 
   const cleanupJobSession = useCallback((job: UploadJob | undefined) => {
     if (!job) return;
-    localStorage.removeItem(resumeKey(callbacks.current.knowledgeBaseId, job.file, job.tagNames));
+    const kbId = job.knowledgeBaseId ?? callbacks.current.knowledgeBaseId;
+    const jobScopeKey = job.scopeKey ?? callbacks.current.scopeKey;
+    safeStorageRemove(resumeKey(kbId, job.file, job.tagNames, jobScopeKey));
     if (job.uploadId) {
       void abortUploadSession(job.uploadId).catch(() => undefined);
     }

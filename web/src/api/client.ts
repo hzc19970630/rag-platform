@@ -380,8 +380,9 @@ function xhrPut(
 
 // uploadSessionPart sends one part through the transport the session selected.
 // Direct parts go to the presigned storage URL with no application headers or cookies;
-// proxy parts go to the API with credentials and development identity headers.
-export function uploadSessionPart(
+// proxy parts go to the API with credentials and development identity headers,
+// refreshing the session once on HTTP 401 before retrying.
+export async function uploadSessionPart(
   session: UploadSession,
   part: UploadPart,
   url: string | undefined,
@@ -390,17 +391,22 @@ export function uploadSessionPart(
   signal?: AbortSignal,
 ): Promise<void> {
   if (session.transport === "direct") {
-    if (!url) return Promise.reject(new ApiError(0, "upload part URL is missing"));
+    if (!url) throw new ApiError(0, "upload part URL is missing");
     return xhrPut(url, blob, {}, onProgress, signal, { withCredentials: false });
   }
-  return xhrPut(
-    `${apiBase}/uploads/${encodeURIComponent(session.id)}/parts/${encodeURIComponent(String(part.number))}`,
-    blob,
-    devHeaders(),
-    onProgress,
-    signal,
-    { withCredentials: true },
-  );
+  const partUrl = `${apiBase}/uploads/${encodeURIComponent(session.id)}/parts/${encodeURIComponent(String(part.number))}`;
+  try {
+    await xhrPut(partUrl, blob, devHeaders(), onProgress, signal, { withCredentials: true });
+  } catch (cause) {
+    if (cause instanceof ApiError && cause.status === 401 && !signal?.aborted) {
+      const refreshed = await refreshSession();
+      if (refreshed && !signal?.aborted) {
+        await xhrPut(partUrl, blob, devHeaders(), onProgress, signal, { withCredentials: true });
+        return;
+      }
+    }
+    throw cause;
+  }
 }
 
 const SAFE_INLINE_PREVIEW_MIMES = new Set([
