@@ -126,7 +126,7 @@ func (e *ChunkExpander) appendParents(ctx context.Context, request ports.RecallR
 		if seen[hit.ChunkID] {
 			continue
 		}
-		anchor := bestAnchor(selected, hit.ChunkID, anchorScore)
+		anchor := bestAnchor(selected, hit.ChunkID, hit.DocumentVersionID, anchorScore)
 		appendExpanded(result, seen, hit, ports.ChannelParent, anchor, scoreFactor)
 	}
 	return nil
@@ -138,9 +138,12 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 		if candidate.DocumentVersionID == "" {
 			continue
 		}
-		// B26 FAQ entries are self-contained Q&A pairs: adjacent ordinals in the
-		// same document belong to unrelated questions and must not be pulled in.
-		if strings.HasPrefix(candidate.SourcePath, "faq:") {
+		// B26 FAQ entries and derived Wiki/Relation hits are self-contained:
+		// adjacent ordinals in the backing document belong to unrelated text
+		// and must not be pulled in as neighbours.
+		if strings.HasPrefix(candidate.SourcePath, "faq:") ||
+			strings.HasPrefix(candidate.SourcePath, "wiki:") ||
+			strings.HasPrefix(candidate.SourcePath, "relation:") {
 			continue
 		}
 		ordinalsByVersion[candidate.DocumentVersionID] = append(ordinalsByVersion[candidate.DocumentVersionID], candidate.Ordinal)
@@ -178,7 +181,7 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 			if seen[hit.ChunkID] || !withinWindow(hit.Ordinal, ordinals, options.PerSide) || strings.HasPrefix(hit.SourcePath, "faq:") {
 				continue
 			}
-			anchor := bestAnchor(selected, hit.ChunkID, anchorScore)
+			anchor := bestAnchor(selected, hit.ChunkID, hit.DocumentVersionID, anchorScore)
 			appendExpanded(result, seen, hit, ports.ChannelNeighbor, anchor, options.ScoreFactor)
 			added++
 		}
@@ -247,17 +250,28 @@ func appendExpanded(result *[]ports.Candidate, seen map[string]bool, hit ports.H
 
 // bestAnchor scores an expanded chunk against the strongest selected chunk of
 // the same document version, so adjacent context inherits a proportional rank.
-func bestAnchor(selected []ports.Candidate, chunkID string, anchorScore map[string]float64) float64 {
+func bestAnchor(selected []ports.Candidate, chunkID, documentVersionID string, anchorScore map[string]float64) float64 {
 	if score, ok := anchorScore[chunkID]; ok {
 		return score
 	}
-	best := 0.0
+	versionBest := 0.0
+	foundVersion := false
+	globalBest := 0.0
 	for _, candidate := range selected {
-		if candidate.Score > best {
-			best = candidate.Score
+		if candidate.Score > globalBest {
+			globalBest = candidate.Score
+		}
+		if documentVersionID != "" && candidate.DocumentVersionID == documentVersionID {
+			if !foundVersion || candidate.Score > versionBest {
+				versionBest = candidate.Score
+				foundVersion = true
+			}
 		}
 	}
-	return best
+	if foundVersion {
+		return versionBest
+	}
+	return globalBest
 }
 
 func withinWindow(ordinal int, selected []int, perSide int) bool {

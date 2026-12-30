@@ -8,6 +8,9 @@ type txTenantKey struct{}
 // WithTenant carries the tenant through async work (queued tasks, maintenance
 // loops) that no longer has the HTTP request context.
 func WithTenant(ctx context.Context, tenantID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return context.WithValue(ctx, tenantKey{}, tenantID)
 }
 

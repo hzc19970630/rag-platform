@@ -179,3 +179,104 @@ func TestParseBlocksStreamSurfacesEarlyRejection(t *testing.T) {
 		t.Fatalf("ErrorCode = %q, want file_too_large", result.ErrorCode)
 	}
 }
+
+type tableAndOCRStreamServer struct {
+	docreaderv1.UnimplementedDocumentReaderServer
+}
+
+func (tableAndOCRStreamServer) ParseDocumentBlocks(stream docreaderv1.DocumentReader_ParseDocumentBlocksServer) error {
+	header, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	for {
+		_, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := stream.Send(&docreaderv1.ParseDocumentEvent{
+		TableRows: []*docreaderv1.TableRowBatch{
+			{
+				Sheet: "Sheet1", Header: []string{"col1"}, RowStart: 1, ParsedRows: 1, SheetDone: true,
+				Rows: []*docreaderv1.TableRow{{Cells: []string{"val1"}}},
+			},
+		},
+		OcrPages: []*docreaderv1.OcrPage{
+			{PageNumber: 1, MimeType: "image/png", Content: []byte("img"), Reason: "scanned"},
+		},
+		Blocks: []*docreaderv1.DocumentBlock{
+			{BlockId: "b1", Kind: "paragraph", Text: "hello"},
+		},
+	}); err != nil {
+		return err
+	}
+	return stream.Send(&docreaderv1.ParseDocumentEvent{
+		Summary: &docreaderv1.ParseDocumentResponse{
+			SchemaVersion:     "NormalizedDocumentV1",
+			DocumentVersionId: header.DocumentVersionId,
+			Title:             "test.xlsx",
+		},
+	})
+}
+
+func TestParseBlocksStreamNilOnRowsAndCallbacks(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := grpc.NewServer()
+	docreaderv1.RegisterDocumentReaderServer(server, tableAndOCRStreamServer{})
+	go func() { _ = server.Serve(listener) }()
+	defer server.Stop()
+
+	client, err := New(listener.Addr().String())
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	src := ports.SourceObject{
+		Envelope: evidence.Envelope{DocumentVersionID: "ver-rows"},
+		Filename: "test.xlsx",
+		MimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	}
+
+	// Nil onRows + nil onOCR via ParseBlocksStream must NOT panic when TableRows arrive.
+	res, err := client.ParseBlocksStream(ctx, src, bytes.NewReader([]byte("xlsx")), 4, 64)
+	if err != nil {
+		t.Fatalf("ParseBlocksStream with table rows: %v", err)
+	}
+	if len(res.Blocks) != 1 || res.Blocks[0].BlockID != "b1" {
+		t.Fatalf("unexpected blocks: %+v", res.Blocks)
+	}
+
+	// Explicit nil onRows in ParseBlocksStreamRows must NOT panic.
+	if _, err := client.ParseBlocksStreamRows(ctx, src, bytes.NewReader([]byte("xlsx")), 4, 64, nil); err != nil {
+		t.Fatalf("ParseBlocksStreamRows(nil): %v", err)
+	}
+
+	// Both callbacks invoked when provided.
+	var gotRows, gotOCR int
+	res, err = client.ParseBlocksStreamOCR(ctx, src, bytes.NewReader([]byte("xlsx")), 4, 64,
+		func(batch ports.TableRowBatch) error {
+			gotRows += len(batch.Rows)
+			return nil
+		},
+		func(page ports.OCRPage) error {
+			gotOCR++
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("ParseBlocksStreamOCR: %v", err)
+	}
+	if gotRows != 1 || gotOCR != 1 || len(res.Blocks) != 1 {
+		t.Fatalf("callbacks: rows=%d ocr=%d blocks=%d", gotRows, gotOCR, len(res.Blocks))
+	}
+}

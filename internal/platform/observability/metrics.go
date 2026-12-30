@@ -15,11 +15,12 @@ import (
 )
 
 type Registry struct {
-	mu       sync.Mutex
-	counters map[string]int64
-	gauges   map[string]float64
-	timings  map[string]*Timing
-	started  time.Time
+	mu        sync.Mutex
+	counters  map[string]int64
+	gauges    map[string]float64
+	timings   map[string]*Timing
+	labelSets map[string]map[string]string
+	started   time.Time
 }
 
 type Timing struct {
@@ -37,7 +38,13 @@ var timingBucketBoundsMS = []int64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 
 var defaultRegistry = New()
 
 func New() *Registry {
-	return &Registry{counters: map[string]int64{}, gauges: map[string]float64{}, timings: map[string]*Timing{}, started: time.Now()}
+	return &Registry{
+		counters:  map[string]int64{},
+		gauges:    map[string]float64{},
+		timings:   map[string]*Timing{},
+		labelSets: map[string]map[string]string{},
+		started:   time.Now(),
+	}
 }
 
 func Default() *Registry { return defaultRegistry }
@@ -52,9 +59,24 @@ func Labels(kv ...string) map[string]string {
 	return labels
 }
 
+func (r *Registry) recordLabelsLocked(key string, labels map[string]string) {
+	if len(labels) == 0 {
+		return
+	}
+	if _, exists := r.labelSets[key]; exists {
+		return
+	}
+	copied := make(map[string]string, len(labels))
+	for k, v := range labels {
+		copied[k] = v
+	}
+	r.labelSets[key] = copied
+}
+
 func (r *Registry) Inc(name string, labels map[string]string) {
 	key := metricKey(name, labels)
 	r.mu.Lock()
+	r.recordLabelsLocked(key, labels)
 	r.counters[key]++
 	r.mu.Unlock()
 }
@@ -67,6 +89,7 @@ func (r *Registry) Add(name string, value int64, labels map[string]string) {
 	}
 	key := metricKey(name, labels)
 	r.mu.Lock()
+	r.recordLabelsLocked(key, labels)
 	r.counters[key] += value
 	r.mu.Unlock()
 }
@@ -77,6 +100,7 @@ func (r *Registry) Add(name string, value int64, labels map[string]string) {
 func (r *Registry) SetGauge(name string, labels map[string]string, value float64) {
 	key := metricKey(name, labels)
 	r.mu.Lock()
+	r.recordLabelsLocked(key, labels)
 	r.gauges[key] = value
 	r.mu.Unlock()
 }
@@ -85,6 +109,7 @@ func (r *Registry) Observe(name string, duration time.Duration, labels map[strin
 	key := metricKey(name, labels)
 	milliseconds := float64(duration.Microseconds()) / 1000.0
 	r.mu.Lock()
+	r.recordLabelsLocked(key, labels)
 	timing, ok := r.timings[key]
 	if !ok {
 		timing = &Timing{Buckets: make([]int64, len(timingBucketBoundsMS))}
@@ -174,72 +199,122 @@ func (r *Registry) WritePrometheus(writer io.Writer) error {
 		copied.Buckets = append([]int64(nil), value.Buckets...)
 		timings[key] = copied
 	}
+	labelSets := make(map[string]map[string]string, len(r.labelSets))
+	for key, labels := range r.labelSets {
+		copied := make(map[string]string, len(labels))
+		for k, v := range labels {
+			copied[k] = v
+		}
+		labelSets[key] = copied
+	}
 	r.mu.Unlock()
+
+	resolveKey := func(key string) (string, map[string]string) {
+		if labels, ok := labelSets[key]; ok {
+			return metricNameFromKey(key), labels
+		}
+		return splitMetricKey(key)
+	}
 
 	var lines []string
 	declared := map[string]bool{}
-	keys := make([]string, 0, len(gauges))
-	for key := range gauges {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		name, labels := splitMetricKey(key)
-		if !declared[name] {
-			lines = append(lines, "# TYPE "+name+" gauge")
-			declared[name] = true
+
+	for _, group := range groupKeysByMetric(gauges) {
+		if !declared[group.name] {
+			lines = append(lines, "# TYPE "+group.name+" gauge")
+			declared[group.name] = true
 		}
-		lines = append(lines, fmt.Sprintf("%s%s %v", name, renderLabels(labels), round(gauges[key])))
+		for _, key := range group.keys {
+			_, labels := resolveKey(key)
+			lines = append(lines, fmt.Sprintf("%s%s %v", group.name, renderLabels(labels), round(gauges[key])))
+		}
 	}
 
-	keys = keys[:0]
-	for key := range counters {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		name, labels := splitMetricKey(key)
-		if !declared[name] {
-			lines = append(lines, "# TYPE "+name+" counter")
-			declared[name] = true
+	for _, group := range groupKeysByMetric(counters) {
+		if !declared[group.name] {
+			lines = append(lines, "# TYPE "+group.name+" counter")
+			declared[group.name] = true
 		}
-		lines = append(lines, fmt.Sprintf("%s%s %d", name, renderLabels(labels), counters[key]))
+		for _, key := range group.keys {
+			_, labels := resolveKey(key)
+			lines = append(lines, fmt.Sprintf("%s%s %d", group.name, renderLabels(labels), counters[key]))
+		}
 	}
 
-	keys = keys[:0]
-	for key := range timings {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	declaredMax := map[string]bool{}
-	for _, key := range keys {
-		name, labels := splitMetricKey(key)
-		timing := timings[key]
-		if !declared[name] {
-			lines = append(lines, "# TYPE "+name+" histogram")
-			declared[name] = true
+	timingGroups := groupKeysByMetric(timings)
+	// Pass 1: emit all histogram families contiguously (never interleaving
+	// # TYPE <name>_max gauge mid-histogram across multiple label sets).
+	for _, group := range timingGroups {
+		if !declared[group.name] {
+			lines = append(lines, "# TYPE "+group.name+" histogram")
+			declared[group.name] = true
 		}
-		for index, bound := range timingBucketBoundsMS {
-			var count int64
-			if index < len(timing.Buckets) {
-				count = timing.Buckets[index]
+		for _, key := range group.keys {
+			_, labels := resolveKey(key)
+			timing := timings[key]
+			for index, bound := range timingBucketBoundsMS {
+				var count int64
+				if index < len(timing.Buckets) {
+					count = timing.Buckets[index]
+				}
+				lines = append(lines, fmt.Sprintf("%s_bucket%s %d", group.name,
+					renderLabels(mergeLabels(labels, "le", strconv.FormatInt(bound, 10))), count))
 			}
-			lines = append(lines, fmt.Sprintf("%s_bucket%s %d", name,
-				renderLabels(mergeLabels(labels, "le", strconv.FormatInt(bound, 10))), count))
+			lines = append(lines,
+				fmt.Sprintf("%s_bucket%s %d", group.name, renderLabels(mergeLabels(labels, "le", "+Inf")), timing.Count),
+				fmt.Sprintf("%s_count%s %d", group.name, renderLabels(labels), timing.Count),
+				fmt.Sprintf("%s_sum%s %v", group.name, renderLabels(labels), round(timing.SumMS)),
+			)
 		}
-		lines = append(lines,
-			fmt.Sprintf("%s_bucket%s %d", name, renderLabels(mergeLabels(labels, "le", "+Inf")), timing.Count),
-			fmt.Sprintf("%s_count%s %d", name, renderLabels(labels), timing.Count),
-			fmt.Sprintf("%s_sum%s %v", name, renderLabels(labels), round(timing.SumMS)),
-		)
-		if !declaredMax[name] {
-			lines = append(lines, "# TYPE "+name+"_max gauge")
-			declaredMax[name] = true
+	}
+
+	// Pass 2: emit companion <name>_max gauges in their own metric families.
+	for _, group := range timingGroups {
+		maxName := group.name + "_max"
+		if !declared[maxName] {
+			lines = append(lines, "# TYPE "+maxName+" gauge")
+			declared[maxName] = true
 		}
-		lines = append(lines, fmt.Sprintf("%s_max%s %v", name, renderLabels(labels), round(timing.MaxMS)))
+		for _, key := range group.keys {
+			_, labels := resolveKey(key)
+			timing := timings[key]
+			lines = append(lines, fmt.Sprintf("%s%s %v", maxName, renderLabels(labels), round(timing.MaxMS)))
+		}
 	}
 	_, err := io.WriteString(writer, strings.Join(lines, "\n")+"\n")
 	return err
+}
+
+type metricGroup struct {
+	name string
+	keys []string
+}
+
+func groupKeysByMetric[V any](series map[string]V) []metricGroup {
+	byName := make(map[string][]string)
+	for key := range series {
+		name := metricNameFromKey(key)
+		byName[name] = append(byName[name], key)
+	}
+	names := make([]string, 0, len(byName))
+	for name := range byName {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	groups := make([]metricGroup, 0, len(names))
+	for _, name := range names {
+		keys := byName[name]
+		sort.Strings(keys)
+		groups = append(groups, metricGroup{name: name, keys: keys})
+	}
+	return groups
+}
+
+func metricNameFromKey(key string) string {
+	if open := strings.IndexByte(key, '{'); open >= 0 && strings.HasSuffix(key, "}") {
+		return key[:open]
+	}
+	return key
 }
 
 func splitMetricKey(key string) (string, map[string]string) {
@@ -284,6 +359,8 @@ func renderLabels(labels map[string]string) string {
 }
 
 func escapeLabel(value string) string {
+	value = strings.ReplaceAll(value, "\r\n", "\n")
+	value = strings.ReplaceAll(value, "\r", " ")
 	value = strings.ReplaceAll(value, `\`, `\\`)
 	value = strings.ReplaceAll(value, `"`, `\"`)
 	return strings.ReplaceAll(value, "\n", `\n`)

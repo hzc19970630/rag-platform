@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"strings"
 	"sync/atomic"
 
@@ -141,11 +142,13 @@ func InstallRequestTxCallbacks(db *gorm.DB) {
 	db.Callback().Row().Before("gorm:row").Register("tenant:request_tx", redirect)
 	db.Callback().Raw().Before("gorm:raw").Register("tenant:request_tx", redirect)
 
-	// GORM's After() appends after already-sorted callbacks (past commit), so
-	// anchor write setup with Before(gorm:before_*) after gorm:begin_transaction.
-	db.Callback().Create().Before("gorm:before_create").Register("tenant:op_tx_write", beginWriteOperationTx)
-	db.Callback().Update().Before("gorm:before_update").Register("tenant:op_tx_write", beginWriteOperationTx)
-	db.Callback().Delete().Before("gorm:before_delete").Register("tenant:op_tx_write", beginWriteOperationTx)
+	// Anchor write setup after tenant:request_tx and before gorm:begin_transaction
+	// so standalone Create/Update/Delete writes open their operation transaction
+	// (with HA stale-connection retry + set_config) before GORM's own default
+	// transaction runs (SkipDefaultTransaction is false in persistence.Open).
+	db.Callback().Create().After("tenant:request_tx").Before("gorm:begin_transaction").Register("tenant:op_tx_write", beginWriteOperationTx)
+	db.Callback().Update().After("tenant:request_tx").Before("gorm:begin_transaction").Register("tenant:op_tx_write", beginWriteOperationTx)
+	db.Callback().Delete().After("tenant:request_tx").Before("gorm:begin_transaction").Register("tenant:op_tx_write", beginWriteOperationTx)
 	db.Callback().Create().Before("gorm:commit_or_rollback_transaction").Register("tenant:op_tx_end", endOperationTx)
 	db.Callback().Update().Before("gorm:commit_or_rollback_transaction").Register("tenant:op_tx_end", endOperationTx)
 	db.Callback().Delete().Before("gorm:commit_or_rollback_transaction").Register("tenant:op_tx_end", endOperationTx)
@@ -165,10 +168,28 @@ func InstallOperationTxCallbacks(db *gorm.DB) {
 	InstallRequestTxCallbacks(db)
 }
 
+type opTxCloser struct {
+	committer gorm.TxCommitter
+	closed    *atomic.Bool
+}
+
+type opTxHandle struct {
+	sub     *gorm.DB
+	closed  *atomic.Bool
+	cleanup runtime.Cleanup
+}
+
+func rollbackLeakedOpTx(closer opTxCloser) {
+	if closer.committer != nil && closer.closed != nil && closer.closed.CompareAndSwap(false, true) {
+		_ = closer.committer.Rollback()
+	}
+}
+
 func beginWriteOperationTx(tx *gorm.DB) {
 	if tx == nil || tx.Error != nil || tx.DryRun || tx.Statement == nil {
 		return
 	}
+	cleanupLeakedOperationTx(tx)
 	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(tx) {
 		return
 	}
@@ -194,6 +215,7 @@ func beginOperationTx(tx *gorm.DB) {
 	if tx == nil || tx.Error != nil || tx.DryRun || tx.Statement == nil {
 		return
 	}
+	cleanupLeakedOperationTx(tx)
 	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(tx) {
 		return
 	}
@@ -207,39 +229,104 @@ func beginOperationTx(tx *gorm.DB) {
 	startOperationTx(tx, tenantID)
 }
 
+func maxStaleConnAttempts(db *gorm.DB) int {
+	maxStaleConnRetries := 6
+	if db != nil {
+		if sqlDB, err := db.DB(); err == nil {
+			if candidate := sqlDB.Stats().Idle + 2; candidate > maxStaleConnRetries {
+				maxStaleConnRetries = min(candidate, 32)
+			}
+		}
+	}
+	return maxStaleConnRetries
+}
+
 func startOperationTx(tx *gorm.DB, tenantID string) {
-	sub := tx.Begin()
-	if sub.Error != nil {
-		_ = tx.AddError(fmt.Errorf("begin tenant operation transaction: %w", sub.Error))
+	cleanupLeakedOperationTx(tx)
+	ctx := tx.Statement.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var sub *gorm.DB
+	var lastErr error
+	maxRetries := maxStaleConnAttempts(tx)
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		sub = tx.Begin()
+		if sub.Error != nil {
+			lastErr = fmt.Errorf("begin tenant operation transaction: %w", sub.Error)
+			if isStalePoolConnError(sub.Error) && ctx.Err() == nil {
+				continue
+			}
+			_ = tx.AddError(lastErr)
+			return
+		}
+		if err := execTenantContext(ctx, sub.Statement.ConnPool, tenantID); err != nil {
+			_ = sub.Rollback().Error
+			lastErr = err
+			if isStalePoolConnError(err) && ctx.Err() == nil {
+				continue
+			}
+			_ = tx.AddError(err)
+			return
+		}
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		_ = tx.AddError(lastErr)
 		return
 	}
-	if err := execTenantContext(tx.Statement.Context, sub.Statement.ConnPool, tenantID); err != nil {
-		_ = sub.Rollback().Error
-		_ = tx.AddError(err)
-		return
+	closed := &atomic.Bool{}
+	handle := &opTxHandle{sub: sub, closed: closed}
+	if committer, ok := sub.Statement.ConnPool.(gorm.TxCommitter); ok && committer != nil {
+		handle.cleanup = runtime.AddCleanup(handle, rollbackLeakedOpTx, opTxCloser{committer: committer, closed: closed})
 	}
-	tx.InstanceSet("tenant:op_tx", sub)
-	tx.InstanceSet("tenant:op_tx_pool", tx.Statement.ConnPool)
+	tx.Statement.Settings.Store("tenant:op_tx", handle)
+	tx.Statement.Settings.Store("tenant:op_tx_pool", tx.Statement.ConnPool)
 	tx.Statement.ConnPool = sub.Statement.ConnPool
 }
 
-func endOperationTx(tx *gorm.DB) {
+func popOperationTx(tx *gorm.DB) *gorm.DB {
 	if tx == nil || tx.Statement == nil {
-		return
+		return nil
 	}
-	raw, ok := tx.InstanceGet("tenant:op_tx")
-	if !ok {
-		return
+	raw, ok := tx.Statement.Settings.LoadAndDelete("tenant:op_tx")
+	if !ok || raw == nil {
+		return nil
 	}
-	tx.InstanceSet("tenant:op_tx", nil)
-	if pool, hasPool := tx.InstanceGet("tenant:op_tx_pool"); hasPool {
+	if pool, hasPool := tx.Statement.Settings.LoadAndDelete("tenant:op_tx_pool"); hasPool {
 		if cp, ok := pool.(gorm.ConnPool); ok && cp != nil {
 			tx.Statement.ConnPool = cp
 		}
 	} else {
 		tx.Statement.ConnPool = tx.ConnPool
 	}
-	sub, _ := raw.(*gorm.DB)
+	switch typed := raw.(type) {
+	case *opTxHandle:
+		if typed != nil {
+			typed.cleanup.Stop()
+			if typed.closed.CompareAndSwap(false, true) {
+				return typed.sub
+			}
+		}
+	case *gorm.DB:
+		return typed
+	}
+	return nil
+}
+
+func cleanupLeakedOperationTx(tx *gorm.DB) {
+	if sub := popOperationTx(tx); sub != nil {
+		slog.Warn("tenant_operation_tx_leaked_rollback")
+		_ = sub.Rollback().Error
+	}
+}
+
+func endOperationTx(tx *gorm.DB) {
+	if tx == nil || tx.Statement == nil {
+		return
+	}
+	sub := popOperationTx(tx)
 	if sub == nil {
 		return
 	}
@@ -252,34 +339,21 @@ func endOperationTx(tx *gorm.DB) {
 	}
 }
 
-// BeginRequestTx opens the tenant transaction that spans one API request. It
-// is a no-op outside enforce mode and on non-PostgreSQL databases, which keeps
-// shadow traffic and the SQLite test suite unchanged. finish rolls the
-// transaction back on error and commits otherwise.
-func BeginRequestTx(ctx context.Context, db *gorm.DB, tenantID string) (context.Context, func(error), error) {
-	noop := func(error) {}
-	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(db) {
-		return ctx, noop, nil
-	}
-	if err := Require(tenantID); err != nil {
-		return ctx, nil, err
+func beginTenantTxWithRetry(ctx context.Context, db *gorm.DB, tenantID, errPrefix string) (*gorm.DB, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	var tx *gorm.DB
 	var lastErr error
-	maxStaleConnRetries := 6
-	if sqlDB, err := db.DB(); err == nil {
-		if candidate := sqlDB.Stats().Idle + 2; candidate > maxStaleConnRetries {
-			maxStaleConnRetries = min(candidate, 32)
-		}
-	}
+	maxStaleConnRetries := maxStaleConnAttempts(db)
 	for attempt := 0; attempt < maxStaleConnRetries; attempt++ {
 		tx = db.WithContext(ctx).Begin()
 		if tx.Error != nil {
-			lastErr = fmt.Errorf("begin tenant request transaction: %w", tx.Error)
+			lastErr = fmt.Errorf("%s: %w", errPrefix, tx.Error)
 			if isStalePoolConnError(tx.Error) && ctx.Err() == nil {
 				continue
 			}
-			return ctx, nil, lastErr
+			return nil, lastErr
 		}
 		if err := setTenantContext(tx, tenantID); err != nil {
 			_ = tx.Rollback().Error
@@ -287,13 +361,31 @@ func BeginRequestTx(ctx context.Context, db *gorm.DB, tenantID string) (context.
 			if isStalePoolConnError(err) && ctx.Err() == nil {
 				continue
 			}
-			return ctx, nil, err
+			return nil, err
 		}
-		lastErr = nil
-		break
+		return tx, nil
 	}
-	if lastErr != nil {
-		return ctx, nil, lastErr
+	return nil, lastErr
+}
+
+// BeginRequestTx opens the tenant transaction that spans one API request. It
+// is a no-op outside enforce mode and on non-PostgreSQL databases, which keeps
+// shadow traffic and the SQLite test suite unchanged. finish rolls the
+// transaction back on error and commits otherwise.
+func BeginRequestTx(ctx context.Context, db *gorm.DB, tenantID string) (context.Context, func(error), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	noop := func(error) {}
+	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(db) {
+		return ctx, noop, nil
+	}
+	if err := Require(tenantID); err != nil {
+		return ctx, nil, err
+	}
+	tx, err := beginTenantTxWithRetry(ctx, db, tenantID, "begin tenant request transaction")
+	if err != nil {
+		return ctx, nil, err
 	}
 	ctx = WithTxTenant(WithTx(ctx, tx), tenantID)
 	state := txStateFrom(ctx)
@@ -322,8 +414,18 @@ func BeginRequestTx(ctx context.Context, db *gorm.DB, tenantID string) (context.
 // it keeps the original transaction semantics so SQLite tests and shadow
 // deployments are unchanged.
 func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if requestTx := TxFrom(ctx); requestTx != nil {
+		panicked := true
+		defer func() {
+			if panicked {
+				MarkRollback(ctx)
+			}
+		}()
 		err := fn(requestTx.WithContext(ctx))
+		panicked = false
 		if err != nil {
 			MarkRollback(ctx)
 		}
@@ -335,15 +437,34 @@ func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB
 	if err := Require(tenantID); err != nil {
 		return err
 	}
-	alreadyScoped := inTransaction(db) && TxTenantFrom(ctx) == tenantID
-	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if !alreadyScoped {
-			if err := setTenantContext(tx, tenantID); err != nil {
-				return err
+	if inTransaction(db) {
+		alreadyScoped := TxTenantFrom(ctx) == tenantID
+		return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if !alreadyScoped {
+				if err := setTenantContext(tx, tenantID); err != nil {
+					return err
+				}
 			}
+			return fn(tx.WithContext(WithTxTenant(WithTenant(ctx, tenantID), tenantID)))
+		})
+	}
+	tx, err := beginTenantTxWithRetry(ctx, db, tenantID, "begin tenant transaction")
+	if err != nil {
+		return err
+	}
+	panicked := true
+	defer func() {
+		if panicked {
+			_ = tx.Rollback().Error
 		}
-		return fn(tx.WithContext(WithTxTenant(WithTenant(ctx, tenantID), tenantID)))
-	})
+	}()
+	if err := fn(tx.WithContext(WithTxTenant(WithTenant(ctx, tenantID), tenantID))); err != nil {
+		_ = tx.Rollback().Error
+		panicked = false
+		return err
+	}
+	panicked = false
+	return tx.Commit().Error
 }
 
 func setTenantContext(tx *gorm.DB, tenantID string) error {

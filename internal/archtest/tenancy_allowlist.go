@@ -52,6 +52,21 @@ var TenancyAllowlist = []TenancyAllowlistEntry{
 		Tables: []string{"task_dead_letters", "task_inbox"},
 		Reason: "reconcile resolves recovered dead letters; the tenant predicate is injected for tenant-triggered runs and omitted for the platform maintenance loop",
 	},
+	{
+		File:   "internal/platform/vector/index.go",
+		Tables: []string{"chunks"},
+		Reason: "pgvector index maintenance: inspects pg_index catalog and deployment-wide active embedding dimensions for embedctl",
+	},
+	{
+		File:   "internal/platform/vector/inspect.go",
+		Tables: []string{"chunks"},
+		Reason: "pgvector index diagnostics: reads relation size and deployment-wide embedding dimension histogram for embedctl check",
+	},
+	{
+		File:   "internal/platform/vector/variants.go",
+		Tables: []string{"chunk_embeddings"},
+		Reason: "pgvector variant index maintenance: inspects pg_index catalog, runs index DDL, and reads deployment-wide dimension histogram",
+	},
 }
 
 func tenancyAllowed(file, table string) bool {

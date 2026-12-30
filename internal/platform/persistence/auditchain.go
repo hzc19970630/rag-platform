@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"log/slog"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,10 +39,11 @@ const (
 // AuditChainSignerOptions configures profile-aware audit hash chaining and
 // export signing (standard SHA-256/HMAC-SHA256 or GM SM3/HMAC-SM3/SM2-SM3).
 type AuditChainSignerOptions struct {
-	Profile   cryptoagile.Profile
-	HMACKey   string
-	HMACKID   string
-	SM2Signer *cryptoagile.SM2Signer
+	Profile        cryptoagile.Profile
+	HMACKey        string
+	HMACKID        string
+	HMACVerifyKeys map[string][]byte
+	SM2Signer      *cryptoagile.SM2Signer
 }
 
 // AuditChainSigner computes and verifies tamper-evident audit hashes.
@@ -50,10 +53,13 @@ type AuditChainSignerOptions struct {
 // head attestations when SM2Signer is configured. Verification dispatches in
 // O(1) by row.HashAlg so mixed historical chains verify seamlessly.
 type AuditChainSigner struct {
-	profile   cryptoagile.Profile
-	hmacKey   []byte
-	hmacKID   string
-	sm2Signer *cryptoagile.SM2Signer
+	mu          sync.RWMutex
+	profile     cryptoagile.Profile
+	hmacKey     []byte
+	hmacKID     string
+	hmacKeys    map[string][]byte
+	sm2Signer   *cryptoagile.SM2Signer
+	sm2SignFunc func([]byte) (string, error)
 }
 
 // NewAuditChainSigner constructs a standard-profile signer from optional HMAC key material.
@@ -78,13 +84,65 @@ func NewAuditChainSignerWithOptions(opts AuditChainSignerOptions) *AuditChainSig
 	}
 	s := &AuditChainSigner{
 		profile:   profile,
+		hmacKeys:  map[string][]byte{},
 		sm2Signer: opts.SM2Signer,
 	}
+	if len(opts.HMACVerifyKeys) > 0 {
+		s.WithVerifyKeys(opts.HMACVerifyKeys)
+	}
 	if trimmed != "" {
-		s.hmacKey = []byte(trimmed)
+		keyCopy := []byte(trimmed)
+		s.hmacKey = keyCopy
 		s.hmacKID = kid
+		s.hmacKeys[kid] = append([]byte(nil), keyCopy...)
 	}
 	return s
+}
+
+// WithVerifyKeys registers historical HMAC verification keys indexed by HashKID
+// so VerifyEntry continues to verify pre-rotation audit entries after HMAC key
+// rotation. Keys are defensively copied; returns s for chaining.
+func (s *AuditChainSigner) WithVerifyKeys(keys map[string][]byte) *AuditChainSigner {
+	if s == nil || len(keys) == 0 {
+		return s
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hmacKeys == nil {
+		s.hmacKeys = map[string][]byte{}
+	}
+	for rawKID, key := range keys {
+		kid := strings.TrimSpace(rawKID)
+		if kid == "" || len(key) == 0 {
+			continue
+		}
+		if len(s.hmacKey) > 0 && kid == s.hmacKID {
+			continue
+		}
+		s.hmacKeys[kid] = append([]byte(nil), key...)
+	}
+	return s
+}
+
+func (s *AuditChainSigner) lookupHMACKey(kid string) ([]byte, bool) {
+	if s == nil {
+		return nil, false
+	}
+	trimmed := strings.TrimSpace(kid)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if trimmed == "" || trimmed == s.hmacKID {
+		if len(s.hmacKey) > 0 {
+			return s.hmacKey, true
+		}
+		if trimmed == "" {
+			return nil, false
+		}
+	}
+	if key, ok := s.hmacKeys[trimmed]; ok && len(key) > 0 {
+		return key, true
+	}
+	return nil, false
 }
 
 func (s *AuditChainSigner) Profile() cryptoagile.Profile {
@@ -183,21 +241,41 @@ func (s *AuditChainSigner) Sign(entry models.AuditLog) (hash, alg, kid string) {
 	return cryptoagile.DigestHex(profile, payload), cryptoagile.DigestAlgorithm(profile), ""
 }
 
-// SignExportPayload computes an export integrity signature over data:
-// - Under sm with SM2 private key: SM2-with-SM3 ASN.1 DER hex ("sm2-sm3")
-// - Under sm with HMAC key: HMAC-SM3 ("hmac-sm3"), otherwise SM3 ("sm3")
-// - Under standard: HMAC-SHA256 when HMAC key is set, otherwise SHA-256.
-func (s *AuditChainSigner) SignExportPayload(data []byte) (sig, alg, kid string) {
+// SignExportPayloadStrict computes an export integrity signature over data:
+//   - Under sm with SM2 private key: SM2-with-SM3 ASN.1 DER hex ("sm2-sm3");
+//     fails closed with an error if SM2 signing fails instead of downgrading.
+//   - Under sm with HMAC key: HMAC-SM3 ("hmac-sm3"), otherwise SM3 ("sm3")
+//   - Under standard: HMAC-SHA256 when HMAC key is set, otherwise SHA-256.
+func (s *AuditChainSigner) SignExportPayloadStrict(data []byte) (sig, alg, kid string, err error) {
 	profile := s.Profile()
 	if s.SM2SigningEnabled() {
-		if sigHex, err := s.sm2Signer.SignHex(data); err == nil {
-			return sigHex, AuditSignAlgSM2SM3, s.sm2Signer.KeyID()
+		signFn := s.sm2Signer.SignHex
+		if s.sm2SignFunc != nil {
+			signFn = s.sm2SignFunc
 		}
+		sigHex, signErr := signFn(data)
+		if signErr != nil {
+			return "", "", "", fmt.Errorf("sm2 sign export payload: %w", signErr)
+		}
+		return sigHex, AuditSignAlgSM2SM3, s.sm2Signer.KeyID(), nil
 	}
 	if s != nil && len(s.hmacKey) > 0 {
-		return cryptoagile.MACHex(profile, s.hmacKey, data), cryptoagile.HMACAlgorithm(profile), s.hmacKID
+		return cryptoagile.MACHex(profile, s.hmacKey, data), cryptoagile.HMACAlgorithm(profile), s.hmacKID, nil
 	}
-	return cryptoagile.DigestHex(profile, data), cryptoagile.DigestAlgorithm(profile), ""
+	return cryptoagile.DigestHex(profile, data), cryptoagile.DigestAlgorithm(profile), "", nil
+}
+
+// SignExportPayload computes an export integrity signature over data.
+// When SM2 signing is enabled and fails, it fails closed (returning empty
+// strings) instead of silently downgrading to HMAC or SM3. Callers that can
+// propagate signing errors should prefer SignExportPayloadStrict.
+func (s *AuditChainSigner) SignExportPayload(data []byte) (sig, alg, kid string) {
+	sig, alg, kid, err := s.SignExportPayloadStrict(data)
+	if err != nil {
+		slog.Error("audit_export_sm2_sign_failed", "error", err)
+		return "", "", ""
+	}
+	return sig, alg, kid
 }
 
 // SignChainHead produces an optional SM2-with-SM3 attestation over a tenant's
@@ -240,10 +318,11 @@ func (s *AuditChainSigner) VerifyEntry(entry models.AuditLog) (bool, string) {
 		}
 		return true, ""
 	case AuditHashAlgHMACSHA256:
-		if s == nil || len(s.hmacKey) == 0 {
+		key, ok := s.lookupHMACKey(entry.HashKID)
+		if !ok {
 			return false, "hmac_key_missing"
 		}
-		mac := hmac.New(sha256.New, s.hmacKey)
+		mac := hmac.New(sha256.New, key)
 		_, _ = mac.Write(payload)
 		expected := hex.EncodeToString(mac.Sum(nil))
 		if !hmac.Equal([]byte(expected), []byte(entry.EntryHash)) {
@@ -257,10 +336,11 @@ func (s *AuditChainSigner) VerifyEntry(entry models.AuditLog) (bool, string) {
 		}
 		return true, ""
 	case AuditHashAlgHMACSM3:
-		if s == nil || len(s.hmacKey) == 0 {
+		key, ok := s.lookupHMACKey(entry.HashKID)
+		if !ok {
 			return false, "hmac_key_missing"
 		}
-		expected := cryptoagile.MACHex(cryptoagile.ProfileSM, s.hmacKey, payload)
+		expected := cryptoagile.MACHex(cryptoagile.ProfileSM, key, payload)
 		if !hmac.Equal([]byte(expected), []byte(entry.EntryHash)) {
 			return false, "hmac_sm3_mismatch"
 		}
@@ -388,51 +468,67 @@ func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) error {
 	}
 
 	signer := DefaultAuditChainSigner()
-	// Group rows by tenant in insertion order so each tenant acquires its lock
-	// and updates audit_chain_heads only once per Create call (O(k)).
+	// Collect and sort unique tenant IDs before acquiring advisory locks or
+	// updating audit_chain_heads so concurrent multi-tenant batches always lock
+	// tenants in a deterministic global order and cannot deadlock.
+	seenTenants := make(map[string]struct{}, 1)
+	tenantIDs := make([]string, 0, 1)
+	for _, row := range rows {
+		if row == nil || strings.TrimSpace(row.TenantID) == "" {
+			continue
+		}
+		if _, dup := seenTenants[row.TenantID]; !dup {
+			seenTenants[row.TenantID] = struct{}{}
+			tenantIDs = append(tenantIDs, row.TenantID)
+		}
+	}
+	if len(tenantIDs) == 0 {
+		return nil
+	}
+	sort.Strings(tenantIDs)
+
 	type headState struct {
 		lastSeq  int64
 		lastHash string
 		exists   bool
 	}
-	heads := make(map[string]*headState, 1)
+	heads := make(map[string]*headState, len(tenantIDs))
 	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	for _, tenantID := range tenantIDs {
+		if isPG {
+			if _, err := pool.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "audit_chain:"+tenantID); err != nil {
+				return fmt.Errorf("audit chain lock: %w", err)
+			}
+		}
+		var lastSeq int64
+		var lastHash string
+		query := "SELECT last_seq, last_hash FROM audit_chain_heads WHERE tenant_id = ?"
+		if isPG {
+			query = "SELECT last_seq, last_hash FROM audit_chain_heads WHERE tenant_id = $1"
+		}
+		err := pool.QueryRowContext(ctx, query, tenantID).Scan(&lastSeq, &lastHash)
+		if err != nil {
+			if isMissingAuditChainTable(err) {
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("load audit chain head: %w", err)
+			}
+			heads[tenantID] = &headState{lastSeq: 0, lastHash: GenesisAuditHash, exists: false}
+		} else {
+			if strings.TrimSpace(lastHash) == "" {
+				lastHash = GenesisAuditHash
+			}
+			heads[tenantID] = &headState{lastSeq: lastSeq, lastHash: lastHash, exists: true}
+		}
+	}
 
 	for _, row := range rows {
 		if row == nil || strings.TrimSpace(row.TenantID) == "" {
 			continue
 		}
-		state, ok := heads[row.TenantID]
-		if !ok {
-			if isPG {
-				if _, err := pool.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "audit_chain:"+row.TenantID); err != nil {
-					return fmt.Errorf("audit chain lock: %w", err)
-				}
-			}
-			var lastSeq int64
-			var lastHash string
-			query := "SELECT last_seq, last_hash FROM audit_chain_heads WHERE tenant_id = ?"
-			if isPG {
-				query = "SELECT last_seq, last_hash FROM audit_chain_heads WHERE tenant_id = $1"
-			}
-			err := pool.QueryRowContext(ctx, query, row.TenantID).Scan(&lastSeq, &lastHash)
-			if err != nil {
-				if isMissingAuditChainTable(err) {
-					return nil
-				}
-				if !errors.Is(err, sql.ErrNoRows) {
-					return fmt.Errorf("load audit chain head: %w", err)
-				}
-				state = &headState{lastSeq: 0, lastHash: GenesisAuditHash, exists: false}
-			} else {
-				if strings.TrimSpace(lastHash) == "" {
-					lastHash = GenesisAuditHash
-				}
-				state = &headState{lastSeq: lastSeq, lastHash: lastHash, exists: true}
-			}
-			heads[row.TenantID] = state
-		}
-
+		state := heads[row.TenantID]
 		if row.CreatedAt.IsZero() {
 			row.CreatedAt = now
 		} else {
@@ -448,7 +544,8 @@ func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) error {
 		state.lastHash = entryHash
 	}
 
-	for tenantID, state := range heads {
+	for _, tenantID := range tenantIDs {
+		state := heads[tenantID]
 		if state.exists {
 			query := "UPDATE audit_chain_heads SET last_seq = ?, last_hash = ?, updated_at = ? WHERE tenant_id = ?"
 			if isPG {

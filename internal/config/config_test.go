@@ -165,7 +165,7 @@ func productionAPIEnv() map[string]string {
 		"S3_BUCKET":                "bucket",
 		"S3_ACCESS_KEY":            "prod-access-key",
 		"S3_SECRET_KEY":            "prod-secret-key",
-		"CONNECTOR_ENCRYPTION_KEY": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+		"CONNECTOR_ENCRYPTION_KEY": "cHJvZC1jb25uZWN0b3Ita2V5LTAxMjM0NTY3ODlhYmM=",
 		"EMBEDDING_SOURCE":         "remote",
 		"LLM_EMBEDDING_MODEL":      "bge-m3",
 		"EMBEDDING_BASE_URL":       "https://api.example.com/v1",
@@ -410,27 +410,59 @@ func TestValidateProductionGuards(t *testing.T) {
 
 func TestProductionRejectsRepositoryDefaultSecrets(t *testing.T) {
 	cases := []struct {
-		name  string
-		key   string
-		value string
-		want  string
+		name         string
+		key          string
+		value        string
+		extra        map[string]string
+		deleteKeys   []string
+		want         string
+		wantContains string
 	}{
-		{"jwt-example-placeholder", "JWT_SIGNING_KEYS", "prod:replace-with-a-random-secret-at-least-32-bytes", "JWT_SIGNING_KEYS"},
-		{"pepper-compiled-default", "API_KEY_PEPPER", "local-api-key-pepper-change-me", "API_KEY_PEPPER"},
-		{"pepper-example-placeholder", "API_KEY_PEPPER", "replace-with-a-random-api-key-pepper", "API_KEY_PEPPER"},
-		{"s3-access-default", "S3_ACCESS_KEY", "rag-local", "S3_ACCESS_KEY"},
-		{"s3-secret-default", "S3_SECRET_KEY", "change-me-local-only", "S3_SECRET_KEY"},
-		{"database-password-default", "DATABASE_URL", "postgres://rag_app:change-me-local-only@localhost:5432/rag", "DATABASE_URL"},
-		{"maintenance-password-default", "MAINTENANCE_DATABASE_URL", "postgres://rag_maintenance:change-me-maintenance@localhost:5432/rag", "MAINTENANCE_DATABASE_URL"},
-		{"admin-password-default", "ADMIN_DATABASE_URL", "postgres://rag_platform:change-me-local-only@localhost:5432/rag", "ADMIN_DATABASE_URL"},
+		{name: "jwt-example-placeholder", key: "JWT_SIGNING_KEYS", value: "prod:replace-with-a-random-secret-at-least-32-bytes", want: "JWT_SIGNING_KEYS"},
+		{name: "pepper-compiled-default", key: "API_KEY_PEPPER", value: "local-api-key-pepper-change-me", want: "API_KEY_PEPPER"},
+		{name: "pepper-example-placeholder", key: "API_KEY_PEPPER", value: "replace-with-a-random-api-key-pepper", want: "API_KEY_PEPPER"},
+		{name: "s3-access-default", key: "S3_ACCESS_KEY", value: "rag-local", want: "S3_ACCESS_KEY", wantContains: "repository default"},
+		{name: "s3-secret-default", key: "S3_SECRET_KEY", value: "change-me-local-only", want: "S3_SECRET_KEY", wantContains: "repository default"},
+		{name: "database-password-default", key: "DATABASE_URL", value: "postgres://rag_app:change-me-local-only@localhost:5432/rag", want: "DATABASE_URL", wantContains: "repository default"},
+		{name: "maintenance-password-default", key: "MAINTENANCE_DATABASE_URL", value: "postgres://rag_maintenance:change-me-maintenance@localhost:5432/rag", want: "MAINTENANCE_DATABASE_URL", wantContains: "repository default"},
+		{name: "admin-password-default", key: "ADMIN_DATABASE_URL", value: "postgres://rag_platform:change-me-local-only@localhost:5432/rag", want: "ADMIN_DATABASE_URL", wantContains: "repository default"},
+		{name: "connector-key-example-default", key: "CONNECTOR_ENCRYPTION_KEY", value: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", want: "CONNECTOR_ENCRYPTION_KEY", wantContains: "repository default"},
+		{name: "connector-key-example-hex-default", key: "CONNECTOR_ENCRYPTION_KEY", value: "3031323334353637383961626364656630313233343536373839616263646566", want: "CONNECTOR_ENCRYPTION_KEY", wantContains: "repository default"},
+		{
+			name:         "connector-keyring-example-default",
+			key:          "CONNECTOR_ENCRYPTION_KEYS",
+			value:        "k1:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+			extra:        map[string]string{"CONNECTOR_ENCRYPTION_ACTIVE_KID": "k1"},
+			deleteKeys:   []string{"CONNECTOR_ENCRYPTION_KEY"},
+			want:         "CONNECTOR_ENCRYPTION_KEYS",
+			wantContains: "repository default",
+		},
+		{
+			name:         "connector-keyring-example-hex-default",
+			key:          "CONNECTOR_ENCRYPTION_KEYS",
+			value:        "k1:3031323334353637383961626364656630313233343536373839616263646566",
+			extra:        map[string]string{"CONNECTOR_ENCRYPTION_ACTIVE_KID": "k1"},
+			deleteKeys:   []string{"CONNECTOR_ENCRYPTION_KEY"},
+			want:         "CONNECTOR_ENCRYPTION_KEYS",
+			wantContains: "repository default",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			env := productionAPIEnv()
+			for _, delKey := range tc.deleteKeys {
+				delete(env, delKey)
+			}
+			for extraKey, extraVal := range tc.extra {
+				env[extraKey] = extraVal
+			}
 			env[tc.key] = tc.value
 			err := LoadFrom(lookupFrom(env)).Validate("api")
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected %s rejection, got %v", tc.want, err)
+			}
+			if tc.wantContains != "" && !strings.Contains(err.Error(), tc.wantContains) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantContains, err)
 			}
 		})
 	}
@@ -750,7 +782,7 @@ func TestWorkerRejectsLocalAdaptersInProduction(t *testing.T) {
 		"S3_BUCKET":                "bucket",
 		"S3_ACCESS_KEY":            "prod-access-key",
 		"S3_SECRET_KEY":            "prod-secret-key",
-		"CONNECTOR_ENCRYPTION_KEY": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+		"CONNECTOR_ENCRYPTION_KEY": "cHJvZC1jb25uZWN0b3Ita2V5LTAxMjM0NTY3ODlhYmM=",
 		"APP_ENV":                  "production",
 		"EMBEDDING_SOURCE":         "remote",
 		"LLM_EMBEDDING_MODEL":      "bge-m3",
@@ -1272,5 +1304,51 @@ func TestLocalAdminConfigLoadAndValidation(t *testing.T) {
 	delete(adminEnv, "ADMIN_DATABASE_URL")
 	if err := LoadFrom(lookupFrom(adminEnv)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "ADMIN_DATABASE_URL") {
 		t.Fatalf("expected ADMIN_DATABASE_URL error for adminctl in enforce mode, got: %v", err)
+	}
+}
+
+func TestConnectorConfigAllowsEmptyLocalKeysWithExternalKMS(t *testing.T) {
+	noLocalKey := ConnectorConfig{
+		RequestTimeoutSec: 30, MaxManifestBytes: 1 << 20, DefaultRatePerSecond: 2,
+	}
+	for _, provider := range []string{"vault", "http", "sm2"} {
+		if err := noLocalKey.ValidateWithKMS("production", provider); err != nil {
+			t.Fatalf("ValidateWithKMS(%q) rejected empty local keys: %v", provider, err)
+		}
+	}
+	for _, provider := range []string{"", "local"} {
+		if err := noLocalKey.ValidateWithKMS("production", provider); err == nil {
+			t.Fatalf("ValidateWithKMS(%q) must still require local keys", provider)
+		}
+	}
+
+	// Full production API + worker validation with KMS-only Vault config (no CONNECTOR_ENCRYPTION_KEY).
+	vaultProd := productionAPIEnv()
+	delete(vaultProd, "CONNECTOR_ENCRYPTION_KEY")
+	vaultProd["KMS_PROVIDER"] = "vault"
+	vaultProd["KMS_VAULT_ADDR"] = "https://vault.internal:8200"
+	vaultProd["KMS_VAULT_TOKEN"] = "s.prod-token"
+	vaultProd["KMS_VAULT_KEY"] = "rag-kek"
+	if err := LoadFrom(lookupFrom(vaultProd)).Validate("api"); err != nil {
+		t.Fatalf("production vault KMS-only api config rejected: %v", err)
+	}
+	if err := LoadFrom(lookupFrom(vaultProd)).Validate("worker"); err != nil {
+		t.Fatalf("production vault KMS-only worker config rejected: %v", err)
+	}
+
+	// Full production validation with KMS-only HTTP config.
+	httpProd := productionAPIEnv()
+	delete(httpProd, "CONNECTOR_ENCRYPTION_KEY")
+	httpProd["KMS_PROVIDER"] = "http"
+	httpProd["KMS_HTTP_ENDPOINT"] = "https://kms.internal:8443"
+	if err := LoadFrom(lookupFrom(httpProd)).Validate("api"); err != nil {
+		t.Fatalf("production http KMS-only api config rejected: %v", err)
+	}
+
+	// Production worker also rejects repository default CONNECTOR_ENCRYPTION_KEY.
+	defaultWorker := productionAPIEnv()
+	defaultWorker["CONNECTOR_ENCRYPTION_KEY"] = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+	if err := LoadFrom(lookupFrom(defaultWorker)).Validate("worker"); err == nil || !strings.Contains(err.Error(), "CONNECTOR_ENCRYPTION_KEY") {
+		t.Fatalf("expected worker rejection for default connector key, got %v", err)
 	}
 }

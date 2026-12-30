@@ -26,15 +26,20 @@ func main() {
 		fmt.Fprintln(os.Stderr, "checktenancy:", err)
 		os.Exit(1)
 	}
+	authzViolations := archtest.CheckAuthorization(files)
 	for _, violation := range violations {
 		fmt.Fprintln(os.Stderr, violation)
 	}
 	for _, violation := range gormViolations {
 		fmt.Fprintln(os.Stderr, violation)
 	}
-	if len(violations) == 0 && len(gormViolations) == 0 {
+	for _, violation := range authzViolations {
+		fmt.Fprintln(os.Stderr, violation)
+	}
+	if len(violations) == 0 && len(gormViolations) == 0 && len(authzViolations) == 0 {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "checktenancy: %d raw statement(s) and %d GORM chain(s) can cross tenants\n", len(violations), len(gormViolations))
+	fmt.Fprintf(os.Stderr, "checktenancy: %d raw statement(s), %d GORM chain(s), and %d authorization bypass(es) failed\n",
+		len(violations), len(gormViolations), len(authzViolations))
 	os.Exit(1)
 }

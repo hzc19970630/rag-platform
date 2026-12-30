@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"container/list"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"encoding/base64"
@@ -14,10 +12,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 )
@@ -32,6 +33,7 @@ const (
 	envelopeV3SM4Prefix = "v3-sm4:"
 	defaultDEKTTL       = 60 * time.Second
 	maxDEKCacheSize     = 256
+	maxKMSErrorBodyLen  = 256
 )
 
 // KeyManager wraps and unwraps 32-byte data encryption keys (DEKs) using an
@@ -49,18 +51,21 @@ type KeyManager interface {
 // encryption (v3 envelopes). When Provider is "" or "local", Cipher stays on
 // the local keyring (v1/v2 envelopes).
 type KMSOptions struct {
-	Provider     string
-	VaultAddr    string
-	VaultToken   string
-	VaultMount   string
-	VaultKey     string
-	HTTPEndpoint string
-	HTTPToken    string
-	KeyID        string
-	Timeout      time.Duration
-	DEKCacheTTL  time.Duration
-	HTTPClient   *http.Client
-	SM2Signer    *cryptoagile.SM2Signer
+	Provider           string
+	VaultAddr          string
+	VaultToken         string
+	VaultMount         string
+	VaultKey           string
+	VaultDerived       bool
+	VaultAllowedKeys   []string
+	HTTPEndpoint       string
+	HTTPToken          string
+	KeyID              string
+	Timeout            time.Duration
+	DEKCacheTTL        time.Duration
+	HTTPClient         *http.Client
+	SM2Signer          *cryptoagile.SM2Signer
+	SM2PreviousSigners []*cryptoagile.SM2Signer
 }
 
 // NewKeyManager constructs a remote KeyManager from options. Provider "local"
@@ -93,13 +98,36 @@ func NewKeyManager(opts KMSOptions) (KeyManager, error) {
 		if addr == "" || token == "" || key == "" {
 			return nil, fmt.Errorf("vault kms requires KMS_VAULT_ADDR, KMS_VAULT_TOKEN and KMS_VAULT_KEY")
 		}
-		return &VaultTransitManager{
-			addr:   addr,
-			token:  token,
-			mount:  mount,
-			key:    key,
-			client: client,
-		}, nil
+		escapedMount, err := sanitizeVaultMountPath(mount)
+		if err != nil {
+			return nil, err
+		}
+		if !isValidVaultTransitKeyName(key) {
+			return nil, fmt.Errorf("invalid vault transit key name %q", key)
+		}
+		mgr := &VaultTransitManager{
+			addr:        addr,
+			token:       token,
+			mount:       escapedMount,
+			key:         key,
+			allowedKeys: map[string]struct{}{key: {}},
+			client:      client,
+		}
+		if opts.VaultDerived {
+			mgr.derived.Store(true)
+			mgr.derivedKnown.Store(true)
+		}
+		for _, allowed := range opts.VaultAllowedKeys {
+			trimmed := strings.TrimSpace(allowed)
+			if trimmed == "" {
+				continue
+			}
+			if !isValidVaultTransitKeyName(trimmed) {
+				return nil, fmt.Errorf("invalid vault transit allowed key name %q", trimmed)
+			}
+			mgr.allowedKeys[trimmed] = struct{}{}
+		}
+		return mgr, nil
 	case KMSProviderHTTP:
 		endpoint := strings.TrimRight(strings.TrimSpace(opts.HTTPEndpoint), "/")
 		keyID := strings.TrimSpace(opts.KeyID)
@@ -119,7 +147,19 @@ func NewKeyManager(opts KMSOptions) (KeyManager, error) {
 		if opts.SM2Signer == nil || !opts.SM2Signer.CanSign() {
 			return nil, fmt.Errorf("sm2 kms requires CRYPTO_SM2_PRIVATE_KEY")
 		}
-		return &SM2KeyManager{signer: opts.SM2Signer}, nil
+		mgr := &SM2KeyManager{
+			signer:    opts.SM2Signer,
+			fallbacks: map[string]*cryptoagile.SM2Signer{},
+		}
+		for _, prev := range opts.SM2PreviousSigners {
+			if prev == nil {
+				continue
+			}
+			if err := mgr.AddDecryptSigner(prev); err != nil {
+				return nil, err
+			}
+		}
+		return mgr, nil
 	default:
 		return nil, fmt.Errorf("unsupported KMS_PROVIDER %q (expected local, vault, http, or sm2)", opts.Provider)
 	}
@@ -164,6 +204,8 @@ func (c *dekCache) get(key string, now time.Time) ([]byte, bool) {
 	}
 	entry := elem.Value.(*cachedDEK)
 	if now.After(entry.expiresAt) {
+		clear(entry.dek)
+		entry.dek = nil
 		c.order.Remove(elem)
 		delete(c.entries, key)
 		return nil, false
@@ -184,6 +226,7 @@ func (c *dekCache) set(key string, dek []byte, now time.Time) {
 	copy(stored, dek)
 	if elem, exists := c.entries[key]; exists {
 		entry := elem.Value.(*cachedDEK)
+		clear(entry.dek)
 		entry.dek = stored
 		entry.expiresAt = now.Add(c.ttl)
 		c.order.MoveToBack(elem)
@@ -191,8 +234,11 @@ func (c *dekCache) set(key string, dek []byte, now time.Time) {
 	}
 	for len(c.entries) >= maxDEKCacheSize && c.order.Len() > 0 {
 		oldest := c.order.Front()
+		evicted := oldest.Value.(*cachedDEK)
+		clear(evicted.dek)
+		evicted.dek = nil
 		c.order.Remove(oldest)
-		delete(c.entries, oldest.Value.(*cachedDEK).key)
+		delete(c.entries, evicted.key)
 	}
 	elem := c.order.PushBack(&cachedDEK{
 		key:       key,
@@ -206,18 +252,24 @@ func dekCacheKey(profile cryptoagile.Profile, provider, keyID string, wrapped []
 	return string(profile) + "|" + provider + "|" + keyID + "|" + cryptoagile.DigestHex(profile, wrapped)
 }
 
-func (c *Cipher) encryptV3(ctx context.Context, plaintext []byte) (string, error) {
-	dek := make([]byte, 32)
+func v3EnvelopePrefix(profile cryptoagile.Profile) string {
+	if profile.IsSM() {
+		return envelopeV3SM4Prefix
+	}
+	return envelopeV3Prefix
+}
+
+func (c *Cipher) encryptV3WithProfile(ctx context.Context, plaintext []byte, profile cryptoagile.Profile) (string, error) {
+	if profile == "" {
+		profile = cryptoagile.ProfileStandard
+	}
+	prefix := v3EnvelopePrefix(profile)
+	dek := make([]byte, cryptoagile.AEADKeySize(profile))
 	defer clear(dek)
 	if _, err := rand.Read(dek); err != nil {
 		return "", fmt.Errorf("generate data encryption key: %w", err)
 	}
-	defer clear(dek)
-	block, err := aes.NewCipher(dek)
-	if err != nil {
-		return "", fmt.Errorf("create data cipher: %w", err)
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := cryptoagile.NewAEAD(profile, dek)
 	if err != nil {
 		return "", fmt.Errorf("create data gcm: %w", err)
 	}
@@ -226,7 +278,7 @@ func (c *Cipher) encryptV3(ctx context.Context, plaintext []byte) (string, error
 		return "", fmt.Errorf("generate envelope nonce: %w", err)
 	}
 	provider := c.kms.Provider()
-	aadHint := []byte(envelopeV3Prefix + provider)
+	aadHint := []byte(prefix + provider)
 	wrapped, keyID, err := c.kms.WrapKey(ctx, dek, aadHint)
 	if err != nil {
 		return "", fmt.Errorf("kms wrap key: %w", err)
@@ -234,57 +286,27 @@ func (c *Cipher) encryptV3(ctx context.Context, plaintext []byte) (string, error
 	if strings.TrimSpace(keyID) == "" {
 		keyID = c.kms.KeyID()
 	}
-	aad := envelopeV3Prefix + provider + ":" + keyID
+	aad := prefix + provider + ":" + keyID
 	sealed := aead.Seal(nil, nonce, plaintext, []byte(aad))
 	if c.dekCache != nil {
-		c.dekCache.set(dekCacheKey(cryptoagile.ProfileStandard, provider, keyID, wrapped), dek, time.Now())
+		c.dekCache.set(dekCacheKey(profile, provider, keyID, wrapped), dek, time.Now())
 	}
-	return envelopeV3Prefix + provider + ":" + keyID + ":" +
+	return prefix + provider + ":" + keyID + ":" +
 		base64.RawStdEncoding.EncodeToString(wrapped) + ":" +
 		base64.RawStdEncoding.EncodeToString(append(nonce, sealed...)), nil
 }
 
-func (c *Cipher) encryptV3SM4(ctx context.Context, plaintext []byte) (string, error) {
-	dek := make([]byte, cryptoagile.AEADKeySize(cryptoagile.ProfileSM))
-	defer clear(dek)
-	if _, err := rand.Read(dek); err != nil {
-		return "", fmt.Errorf("generate sm4 data encryption key: %w", err)
+func (c *Cipher) decryptV3WithProfile(ctx context.Context, envelope string, profile cryptoagile.Profile) ([]byte, error) {
+	if profile == "" {
+		profile = cryptoagile.ProfileStandard
 	}
-	defer clear(dek)
-	aead, err := cryptoagile.NewAEAD(cryptoagile.ProfileSM, dek)
-	if err != nil {
-		return "", fmt.Errorf("create sm4 data gcm: %w", err)
-	}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return "", fmt.Errorf("generate sm4 envelope nonce: %w", err)
-	}
-	provider := c.kms.Provider()
-	aadHint := []byte(envelopeV3SM4Prefix + provider)
-	wrapped, keyID, err := c.kms.WrapKey(ctx, dek, aadHint)
-	if err != nil {
-		return "", fmt.Errorf("kms wrap sm4 key: %w", err)
-	}
-	if strings.TrimSpace(keyID) == "" {
-		keyID = c.kms.KeyID()
-	}
-	aad := envelopeV3SM4Prefix + provider + ":" + keyID
-	sealed := aead.Seal(nil, nonce, plaintext, []byte(aad))
-	if c.dekCache != nil {
-		c.dekCache.set(dekCacheKey(cryptoagile.ProfileSM, provider, keyID, wrapped), dek, time.Now())
-	}
-	return envelopeV3SM4Prefix + provider + ":" + keyID + ":" +
-		base64.RawStdEncoding.EncodeToString(wrapped) + ":" +
-		base64.RawStdEncoding.EncodeToString(append(nonce, sealed...)), nil
-}
-
-func (c *Cipher) decryptV3(ctx context.Context, envelope string) ([]byte, error) {
+	prefix := v3EnvelopePrefix(profile)
 	if c.kms == nil {
-		return nil, fmt.Errorf("v3 credential envelope requires an external KMS provider")
+		return nil, fmt.Errorf("%s credential envelope requires an external KMS provider", strings.TrimSuffix(prefix, ":"))
 	}
-	parts := strings.SplitN(strings.TrimPrefix(envelope, envelopeV3Prefix), ":", 4)
+	parts := strings.SplitN(strings.TrimPrefix(envelope, prefix), ":", 4)
 	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
-		return nil, fmt.Errorf("malformed v3 credential envelope")
+		return nil, fmt.Errorf("malformed %s credential envelope", strings.TrimSuffix(prefix, ":"))
 	}
 	provider, keyID, wrappedEnc, dataEnc := parts[0], parts[1], parts[2], parts[3]
 	if provider != c.kms.Provider() {
@@ -294,87 +316,112 @@ func (c *Cipher) decryptV3(ctx context.Context, envelope string) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("decode wrapped key: %w", err)
 	}
-	cacheKey := dekCacheKey(cryptoagile.ProfileStandard, provider, keyID, wrapped)
-	dek, ok := c.dekCache.get(cacheKey, time.Now())
+	cacheKey := dekCacheKey(profile, provider, keyID, wrapped)
+	var dek []byte
+	defer func() { clear(dek) }()
+	var ok bool
+	if c.dekCache != nil {
+		dek, ok = c.dekCache.get(cacheKey, time.Now())
+	}
 	if !ok {
-		aadHint := []byte(envelopeV3Prefix + provider)
+		aadHint := []byte(prefix + provider)
 		dek, err = c.kms.UnwrapKey(ctx, wrapped, keyID, aadHint)
 		if err != nil {
 			return nil, fmt.Errorf("kms unwrap key: %w", err)
 		}
-		if len(dek) != 32 {
+		if len(dek) != cryptoagile.AEADKeySize(profile) {
 			return nil, fmt.Errorf("kms returned invalid dek length %d", len(dek))
 		}
 		if c.dekCache != nil {
 			c.dekCache.set(cacheKey, dek, time.Now())
 		}
 	}
-	defer clear(dek)
-	block, err := aes.NewCipher(dek)
-	if err != nil {
-		return nil, fmt.Errorf("create data cipher: %w", err)
-	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := cryptoagile.NewAEAD(profile, dek)
 	if err != nil {
 		return nil, fmt.Errorf("create data gcm: %w", err)
 	}
-	return openEnvelope(aead, envelopeV3Prefix+provider+":"+keyID, dataEnc)
-}
-
-func (c *Cipher) decryptV3SM4(ctx context.Context, envelope string) ([]byte, error) {
-	if c.kms == nil {
-		return nil, fmt.Errorf("v3-sm4 credential envelope requires an external or SM2 KMS provider")
-	}
-	parts := strings.SplitN(strings.TrimPrefix(envelope, envelopeV3SM4Prefix), ":", 4)
-	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
-		return nil, fmt.Errorf("malformed v3-sm4 credential envelope")
-	}
-	provider, keyID, wrappedEnc, dataEnc := parts[0], parts[1], parts[2], parts[3]
-	if provider != c.kms.Provider() {
-		return nil, fmt.Errorf("credential envelope provider %q does not match configured KMS provider %q", provider, c.kms.Provider())
-	}
-	wrapped, err := base64.RawStdEncoding.DecodeString(wrappedEnc)
-	if err != nil {
-		return nil, fmt.Errorf("decode wrapped sm4 key: %w", err)
-	}
-	cacheKey := dekCacheKey(cryptoagile.ProfileSM, provider, keyID, wrapped)
-	dek, ok := c.dekCache.get(cacheKey, time.Now())
-	if !ok {
-		aadHint := []byte(envelopeV3SM4Prefix + provider)
-		dek, err = c.kms.UnwrapKey(ctx, wrapped, keyID, aadHint)
-		if err != nil {
-			return nil, fmt.Errorf("kms unwrap sm4 key: %w", err)
-		}
-		if len(dek) != cryptoagile.AEADKeySize(cryptoagile.ProfileSM) {
-			return nil, fmt.Errorf("kms returned invalid sm4 dek length %d", len(dek))
-		}
-		if c.dekCache != nil {
-			c.dekCache.set(cacheKey, dek, time.Now())
-		}
-	}
-	defer clear(dek)
-	aead, err := cryptoagile.NewAEAD(cryptoagile.ProfileSM, dek)
-	if err != nil {
-		return nil, fmt.Errorf("create sm4 data gcm: %w", err)
-	}
-	return openEnvelope(aead, envelopeV3SM4Prefix+provider+":"+keyID, dataEnc)
+	return openEnvelope(aead, prefix+provider+":"+keyID, dataEnc)
 }
 
 // SM2KeyManager implements KeyManager using GM/T 0003 SM2 asymmetric C1C3C2
 // encapsulation for data encryption keys, binding AAD inside the ciphertext so
 // wrapped DEKs cannot be transplanted across envelope contexts.
 type SM2KeyManager struct {
-	signer *cryptoagile.SM2Signer
+	mu        sync.RWMutex
+	signer    *cryptoagile.SM2Signer
+	fallbacks map[string]*cryptoagile.SM2Signer
 }
 
 func (m *SM2KeyManager) Provider() string { return KMSProviderSM2 }
-func (m *SM2KeyManager) KeyID() string    { return m.signer.KeyID() }
+func (m *SM2KeyManager) KeyID() string {
+	if m == nil || m.signer == nil {
+		return ""
+	}
+	return m.signer.KeyID()
+}
+
+// AddDecryptSigner registers a historical SM2 private key for decrypting
+// envelopes wrapped under an older key ID during zero-downtime key rotation.
+func (m *SM2KeyManager) AddDecryptSigner(signer *cryptoagile.SM2Signer) error {
+	if m == nil {
+		return fmt.Errorf("sm2 kms manager is nil")
+	}
+	if signer == nil || !signer.CanSign() {
+		return fmt.Errorf("sm2 fallback decrypt signer requires a private key")
+	}
+	kid := strings.TrimSpace(signer.KeyID())
+	if kid == "" {
+		return fmt.Errorf("sm2 fallback decrypt signer requires a non-empty key id")
+	}
+	m.mu.Lock()
+	if m.fallbacks == nil {
+		m.fallbacks = map[string]*cryptoagile.SM2Signer{}
+	}
+	m.fallbacks[kid] = signer
+	m.mu.Unlock()
+	return nil
+}
+
+// WithPreviousSigners registers optional historical SM2 private keys for
+// decryption and returns m for chaining.
+func (m *SM2KeyManager) WithPreviousSigners(signers ...*cryptoagile.SM2Signer) *SM2KeyManager {
+	if m == nil {
+		return nil
+	}
+	for _, s := range signers {
+		if s == nil || !s.CanSign() {
+			continue
+		}
+		_ = m.AddDecryptSigner(s)
+	}
+	return m
+}
+
+func (m *SM2KeyManager) decryptSignerFor(kid string) (*cryptoagile.SM2Signer, error) {
+	if m == nil || m.signer == nil || !m.signer.CanSign() {
+		return nil, fmt.Errorf("sm2 kms private key is not configured")
+	}
+	if kid == "" || kid == m.signer.KeyID() {
+		return m.signer, nil
+	}
+	m.mu.RLock()
+	fallback := m.fallbacks[kid]
+	m.mu.RUnlock()
+	if fallback != nil && fallback.CanSign() {
+		return fallback, nil
+	}
+	return nil, fmt.Errorf("sm2 kms key id %q does not match active key id %q", kid, m.signer.KeyID())
+}
 
 func (m *SM2KeyManager) WrapKey(_ context.Context, dek []byte, aad []byte) ([]byte, string, error) {
+	if m == nil || m.signer == nil || !m.signer.CanSign() {
+		return nil, "", fmt.Errorf("sm2 kms private key is not configured")
+	}
 	if len(aad) > 65535 {
 		return nil, "", fmt.Errorf("sm2 wrap aad exceeds 65535 bytes")
 	}
 	buf := make([]byte, 2+len(aad)+len(dek))
+	defer clear(buf)
 	binary.BigEndian.PutUint16(buf[:2], uint16(len(aad)))
 	copy(buf[2:2+len(aad)], aad)
 	copy(buf[2+len(aad):], dek)
@@ -386,13 +433,15 @@ func (m *SM2KeyManager) WrapKey(_ context.Context, dek []byte, aad []byte) ([]by
 }
 
 func (m *SM2KeyManager) UnwrapKey(_ context.Context, wrapped []byte, keyID string, aad []byte) ([]byte, error) {
-	if kid := strings.TrimSpace(keyID); kid != "" && kid != m.signer.KeyID() {
-		return nil, fmt.Errorf("sm2 kms key id %q does not match active key id %q", kid, m.signer.KeyID())
-	}
-	plain, err := m.signer.Decrypt(wrapped)
+	signer, err := m.decryptSignerFor(strings.TrimSpace(keyID))
 	if err != nil {
 		return nil, err
 	}
+	plain, err := signer.Decrypt(wrapped)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(plain)
 	if len(plain) < 2 {
 		return nil, fmt.Errorf("sm2 wrapped key payload is truncated")
 	}
@@ -423,8 +472,47 @@ type VaultTransitManager struct {
 	token         string
 	mount         string
 	key           string
+	mu            sync.RWMutex
+	allowedKeys   map[string]struct{}
+	metaMu        sync.Mutex
+	derived       atomic.Bool
+	derivedKnown  atomic.Bool
 	latestVersion atomic.Int64
 	client        *http.Client
+}
+
+// AllowDecryptKeys registers additional Vault transit key names permitted for
+// UnwrapKey during key-name rotation while continuing to block arbitrary keys.
+func (v *VaultTransitManager) AllowDecryptKeys(keys ...string) error {
+	if v == nil {
+		return fmt.Errorf("vault transit manager is nil")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.allowedKeys == nil {
+		v.allowedKeys = map[string]struct{}{v.key: {}}
+	}
+	for _, raw := range keys {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if !isValidVaultTransitKeyName(trimmed) {
+			return fmt.Errorf("invalid vault transit allowed key name %q", trimmed)
+		}
+		v.allowedKeys[trimmed] = struct{}{}
+	}
+	return nil
+}
+
+func (v *VaultTransitManager) keyAllowed(keyName string) bool {
+	if keyName == v.key {
+		return true
+	}
+	v.mu.RLock()
+	_, ok := v.allowedKeys[keyName]
+	v.mu.RUnlock()
+	return ok
 }
 
 func (v *VaultTransitManager) Provider() string { return KMSProviderVault }
@@ -435,11 +523,29 @@ func (v *VaultTransitManager) KeyID() string {
 	return v.key
 }
 
+func (v *VaultTransitManager) ensureDerivedMetadata(ctx context.Context) {
+	if v.derivedKnown.Load() {
+		return
+	}
+	v.metaMu.Lock()
+	defer v.metaMu.Unlock()
+	if v.derivedKnown.Load() {
+		return
+	}
+	// Best-effort probe of key metadata so derived=true keys work even before
+	// /readyz runs; ignore errors so minimal tokens without read permission on
+	// transit/keys/<key> can still encrypt/decrypt non-derived keys.
+	_ = v.Ready(ctx)
+}
+
 func (v *VaultTransitManager) WrapKey(ctx context.Context, dek []byte, aad []byte) ([]byte, string, error) {
+	if len(aad) > 0 {
+		v.ensureDerivedMetadata(ctx)
+	}
 	body := map[string]string{
 		"plaintext": base64.StdEncoding.EncodeToString(dek),
 	}
-	if len(aad) > 0 {
+	if v.derived.Load() && len(aad) > 0 {
 		body["context"] = base64.StdEncoding.EncodeToString(aad)
 	}
 	var resp struct {
@@ -448,7 +554,7 @@ func (v *VaultTransitManager) WrapKey(ctx context.Context, dek []byte, aad []byt
 			KeyVersion int    `json:"key_version"`
 		} `json:"data"`
 	}
-	if err := v.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/%s/encrypt/%s", v.mount, v.key), body, &resp); err != nil {
+	if err := v.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/%s/encrypt/%s", v.mount, url.PathEscape(v.key)), body, &resp); err != nil {
 		return nil, "", err
 	}
 	if strings.TrimSpace(resp.Data.Ciphertext) == "" {
@@ -464,13 +570,26 @@ func (v *VaultTransitManager) WrapKey(ctx context.Context, dek []byte, aad []byt
 
 func (v *VaultTransitManager) UnwrapKey(ctx context.Context, wrapped []byte, keyID string, aad []byte) ([]byte, error) {
 	keyName := v.key
-	if base, _, ok := strings.Cut(keyID, "@"); ok && strings.TrimSpace(base) != "" {
-		keyName = strings.TrimSpace(base)
+	if trimmed := strings.TrimSpace(keyID); trimmed != "" {
+		if base, _, ok := strings.Cut(trimmed, "@"); ok {
+			keyName = strings.TrimSpace(base)
+		} else {
+			keyName = trimmed
+		}
+	}
+	if !isValidVaultTransitKeyName(keyName) {
+		return nil, fmt.Errorf("vault transit key name %q is invalid", keyName)
+	}
+	if !v.keyAllowed(keyName) {
+		return nil, fmt.Errorf("vault transit key %q does not match configured key %q", keyName, v.key)
+	}
+	if len(aad) > 0 {
+		v.ensureDerivedMetadata(ctx)
 	}
 	body := map[string]string{
 		"ciphertext": string(wrapped),
 	}
-	if len(aad) > 0 {
+	if v.derived.Load() && len(aad) > 0 {
 		body["context"] = base64.StdEncoding.EncodeToString(aad)
 	}
 	var resp struct {
@@ -478,7 +597,7 @@ func (v *VaultTransitManager) UnwrapKey(ctx context.Context, wrapped []byte, key
 			Plaintext string `json:"plaintext"`
 		} `json:"data"`
 	}
-	if err := v.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/%s/decrypt/%s", v.mount, keyName), body, &resp); err != nil {
+	if err := v.doJSON(ctx, http.MethodPost, fmt.Sprintf("/v1/%s/decrypt/%s", v.mount, url.PathEscape(keyName)), body, &resp); err != nil {
 		return nil, err
 	}
 	dek, err := base64.StdEncoding.DecodeString(resp.Data.Plaintext)
@@ -492,14 +611,19 @@ func (v *VaultTransitManager) Ready(ctx context.Context) error {
 	var resp struct {
 		Data struct {
 			LatestVersion int64 `json:"latest_version"`
+			Derived       bool  `json:"derived"`
 		} `json:"data"`
 	}
-	if err := v.doJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/%s/keys/%s", v.mount, v.key), nil, &resp); err != nil {
+	if err := v.doJSON(ctx, http.MethodGet, fmt.Sprintf("/v1/%s/keys/%s", v.mount, url.PathEscape(v.key)), nil, &resp); err != nil {
 		return err
 	}
 	if resp.Data.LatestVersion > 0 {
 		v.latestVersion.Store(resp.Data.LatestVersion)
 	}
+	if resp.Data.Derived {
+		v.derived.Store(true)
+	}
+	v.derivedKnown.Store(true)
 	return nil
 }
 
@@ -530,7 +654,7 @@ func (v *VaultTransitManager) doJSON(ctx context.Context, method, path string, r
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("vault transit %s %s returned %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("vault transit %s %s returned %d: %s", method, path, resp.StatusCode, sanitizeKMSErrorBody(raw))
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -635,7 +759,7 @@ func (h *HTTPKMSManager) doJSON(ctx context.Context, method, path string, reqBod
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("http kms %s %s returned %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return fmt.Errorf("http kms %s %s returned %d: %s", method, path, resp.StatusCode, sanitizeKMSErrorBody(raw))
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -643,4 +767,83 @@ func (h *HTTPKMSManager) doJSON(ctx context.Context, method, path string, reqBod
 		}
 	}
 	return nil
+}
+
+func isValidVaultTransitKeyName(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "..") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		switch c {
+		case '/', '\\', '?', '#', '%', '@':
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeVaultMountPath(mount string) (string, error) {
+	segments := strings.Split(mount, "/")
+	escaped := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." || !isValidVaultTransitKeyName(seg) {
+			return "", fmt.Errorf("invalid vault transit mount %q", mount)
+		}
+		escaped = append(escaped, url.PathEscape(seg))
+	}
+	if len(escaped) == 0 {
+		return "", fmt.Errorf("invalid vault transit mount %q", mount)
+	}
+	return strings.Join(escaped, "/"), nil
+}
+
+func sanitizeKMSErrorBody(raw []byte) string {
+	var b strings.Builder
+	b.Grow(min(len(raw), maxKMSErrorBodyLen+3))
+	lastSpace := true
+	truncated := false
+	for _, r := range string(raw) {
+		if r == utf8.RuneError || unicode.IsControl(r) {
+			if !lastSpace {
+				if b.Len()+1 > maxKMSErrorBodyLen {
+					truncated = true
+					break
+				}
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if lastSpace {
+				continue
+			}
+			if b.Len()+1 > maxKMSErrorBodyLen {
+				truncated = true
+				break
+			}
+			b.WriteByte(' ')
+			lastSpace = true
+			continue
+		}
+		rLen := utf8.RuneLen(r)
+		if rLen <= 0 {
+			continue
+		}
+		if b.Len()+rLen > maxKMSErrorBodyLen {
+			truncated = true
+			break
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+	out := strings.TrimSpace(b.String())
+	if truncated {
+		return out + "..."
+	}
+	return out
 }

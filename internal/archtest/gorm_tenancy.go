@@ -327,20 +327,39 @@ func gormTerminalOperation(calls []gormCall) bool {
 func gormChainScoped(calls []gormCall, source *ast.CallExpr) bool {
 	for _, call := range calls {
 		switch call.name {
-		case "Scoped", "MustScoped", "Unscoped":
+		case "Scoped", "MustScoped":
 			return true
-		case "Where", "Joins", "Select":
+		case "Unscoped":
+			if isTenantDBUnscoped(call.call) {
+				return true
+			}
+		case "Where", "Joins":
 			for _, argument := range call.call.Args {
 				if strings.Contains(strings.ToLower(literalString(argument)), "tenant_id") {
 					return true
 				}
 			}
-			if (call.name == "Where" || call.name == "First" || call.name == "Take" || call.name == "Last") && pointKeyPredicate(call.call) {
+			if call.name == "Where" && pointKeyPredicate(call.call) {
 				return true
 			}
 		}
 	}
 	return compositeHasTenantID(source) || compositeHasID(source)
+}
+
+// isTenantDBUnscoped matches only the explicit cross-tenant bypass helper
+// tenantdb.Unscoped(db, reason), never GORM's 0-arg db.Unscoped() soft-delete
+// bypass method.
+func isTenantDBUnscoped(call *ast.CallExpr) bool {
+	if call == nil || len(call.Args) != 2 {
+		return false
+	}
+	selector, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != "Unscoped" {
+		return false
+	}
+	pkg, ok := selector.X.(*ast.Ident)
+	return ok && pkg.Name == "tenantdb"
 }
 
 // pointKeyPattern matches a bare primary-key predicate such as "id = ?",

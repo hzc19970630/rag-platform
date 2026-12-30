@@ -58,6 +58,11 @@ var repositoryDefaultSecrets = map[string]struct{}{
 	"change-me-local-only":                           {},
 	"change-me-app":                                  {},
 	"change-me-maintenance":                          {},
+	// .env.example CONNECTOR_ENCRYPTION_KEY placeholder (lowercased for lookup;
+	// standard base64, unpadded base64, and 64-char hex encodings of the same 32-byte key).
+	"mdeymzq1njc4owfiy2rlzjaxmjm0nty3odlhymnkzwy=":                     {},
+	"mdeymzq1njc4owfiy2rlzjaxmjm0nty3odlhymnkzwy":                      {},
+	"3031323334353637383961626364656630313233343536373839616263646566": {},
 }
 
 func isRepositoryDefaultSecret(value string) bool {

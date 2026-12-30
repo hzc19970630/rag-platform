@@ -240,23 +240,25 @@ func (c *RemoteChatter) Complete(ctx context.Context, request model.ChatRequest)
 		messages = append(messages, turnRequestMessage(turn))
 	}
 	userText := model.ApplyContextTemplate(request.ContextTemplate, request.Query, request.Evidence)
-	user := chatRequestMessage{Role: "user"}
-	if len(request.Images) > 0 {
-		parts := make([]chatContentPart, 0, len(request.Images)+1)
-		if strings.TrimSpace(userText) != "" {
-			parts = append(parts, chatContentPart{Type: "text", Text: userText})
+	if strings.TrimSpace(userText) != "" || strings.TrimSpace(request.Query) != "" || len(request.Images) > 0 || len(request.History) == 0 {
+		user := chatRequestMessage{Role: "user"}
+		if len(request.Images) > 0 {
+			parts := make([]chatContentPart, 0, len(request.Images)+1)
+			if strings.TrimSpace(userText) != "" {
+				parts = append(parts, chatContentPart{Type: "text", Text: userText})
+			}
+			for _, image := range request.Images {
+				parts = append(parts, chatContentPart{
+					Type:     "image_url",
+					ImageURL: &chatImageURL{URL: "data:" + image.MimeType + ";base64," + base64.StdEncoding.EncodeToString(image.Content)},
+				})
+			}
+			user.Content = parts
+		} else {
+			user.Content = userText
 		}
-		for _, image := range request.Images {
-			parts = append(parts, chatContentPart{
-				Type:     "image_url",
-				ImageURL: &chatImageURL{URL: "data:" + image.MimeType + ";base64," + base64.StdEncoding.EncodeToString(image.Content)},
-			})
-		}
-		user.Content = parts
-	} else {
-		user.Content = userText
+		messages = append(messages, user)
 	}
-	messages = append(messages, user)
 	tools := make([]chatTool, 0, len(request.Tools))
 	for _, spec := range request.Tools {
 		tools = append(tools, chatTool{

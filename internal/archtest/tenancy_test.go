@@ -135,6 +135,33 @@ func run(db *gorm.DB) { load(db, neighbourQuery) }`,
 			wantTables: []string{"chunks"},
 		},
 		{
+			name: "helper ddl call site does not mask unscoped dml call site",
+			source: `package sample
+import "gorm.io/gorm"
+func execSQL(db *gorm.DB, query string) { db.Exec(query) }
+func run(db *gorm.DB) {
+	execSQL(db, "CREATE INDEX idx_chunks_id ON chunks (id)")
+	execSQL(db, "DELETE FROM chunks WHERE id = $1")
+}`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "helper tenant-scoped call site does not mask unscoped call site",
+			source: `package sample
+import "gorm.io/gorm"
+func querySQL(db *gorm.DB, query string) {
+	q := query
+	db.Raw(q)
+}
+func run(db *gorm.DB) {
+	querySQL(db, "SELECT id FROM chunks WHERE tenant_id = $1")
+	querySQL(db, "SELECT id FROM chunks")
+}`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
 			name: "child table without its parent",
 			source: `package sample
 import "gorm.io/gorm"
@@ -143,12 +170,62 @@ func load(db *gorm.DB) { db.Raw("SELECT 1 FROM stage_runs WHERE status = ?", "PE
 			wantTables: []string{"stage_runs"},
 		},
 		{
-			name: "child table joined to its parent",
+			name: "child table joined to its parent without tenant_id still fails on parent",
 			source: `package sample
 import "gorm.io/gorm"
 func load(db *gorm.DB) {
 	db.Raw("SELECT 1 FROM stage_runs sr JOIN pipeline_runs p ON p.id = sr.pipeline_run_id").Rows()
 }`,
+			wantCount:  1,
+			wantTables: []string{"pipeline_runs"},
+		},
+		{
+			name: "child table joined to its parent with tenant_id passes",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB, tenantID string) {
+	db.Raw("SELECT 1 FROM stage_runs sr JOIN pipeline_runs p ON p.id = sr.pipeline_run_id WHERE p.tenant_id = ?", tenantID).Rows()
+}`,
+		},
+		{
+			name: "ExecContext inspects arg 1 not ctx",
+			source: `package sample
+import (
+	"context"
+	"database/sql"
+)
+func wipe(ctx context.Context, db *sql.DB, id string) {
+	_, _ = db.ExecContext(ctx, "DELETE FROM chunks WHERE id = $1", id)
+}`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "QueryContext inspects arg 1 not ctx",
+			source: `package sample
+import (
+	"context"
+	"database/sql"
+)
+func list(ctx context.Context, db *sql.DB) {
+	_, _ = db.QueryContext(ctx, "SELECT id FROM documents")
+}`,
+			wantCount:  1,
+			wantTables: []string{"documents"},
+		},
+		{
+			name: "QueryRowContext inspects arg 1 and passes when tenant_id present",
+			source: `package sample
+import (
+	"context"
+	"database/sql"
+)
+func count(ctx context.Context, db *sql.DB, tenantID string) {
+	_ = db.QueryRowContext(ctx, "SELECT count(*) FROM documents WHERE tenant_id = $1", tenantID)
+	_ = db.QueryRowContext(ctx, "SELECT count(*) FROM documents")
+}`,
+			wantCount:  1,
+			wantTables: []string{"documents"},
 		},
 		{
 			name: "comment mentioning tenant_id does not count",
@@ -239,6 +316,21 @@ func TestTenancyAllowlistIsExplicit(t *testing.T) {
 			File:   "internal/ingestion/reconcile.go",
 			Tables: []string{"task_dead_letters", "task_inbox"},
 			Reason: "reconcile resolves recovered dead letters; the tenant predicate is injected for tenant-triggered runs and omitted for the platform maintenance loop",
+		},
+		{
+			File:   "internal/platform/vector/index.go",
+			Tables: []string{"chunks"},
+			Reason: "pgvector index maintenance: inspects pg_index catalog and deployment-wide active embedding dimensions for embedctl",
+		},
+		{
+			File:   "internal/platform/vector/inspect.go",
+			Tables: []string{"chunks"},
+			Reason: "pgvector index diagnostics: reads relation size and deployment-wide embedding dimension histogram for embedctl check",
+		},
+		{
+			File:   "internal/platform/vector/variants.go",
+			Tables: []string{"chunk_embeddings"},
+			Reason: "pgvector variant index maintenance: inspects pg_index catalog, runs index DDL, and reads deployment-wide dimension histogram",
 		},
 	}
 	if !reflect.DeepEqual(TenancyAllowlist, want) {

@@ -323,3 +323,40 @@ func TestLocalChatterDeclaresNoTools(t *testing.T) {
 		t.Fatalf("err = %v, want tools_not_supported", err)
 	}
 }
+
+func TestRemoteChatterOmitsTrailingEmptyUserTurnWhenHistoryCarriesToolResults(t *testing.T) {
+	var received chatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Done [1]."}}]}`))
+	}))
+	defer server.Close()
+
+	chatter, err := NewRemoteChatter(RemoteChatterOptions{
+		BaseURL: server.URL, Model: "test-tool-model", Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("construct adapter: %v", err)
+	}
+	_, err = chatter.Complete(context.Background(), model.ChatRequest{
+		SystemInstruction: "Answer using evidence.",
+		History: []model.Turn{
+			{Role: "user", Content: "<evidence>[1] alpha</evidence>\nQuestion: total?"},
+			{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "call-1", Name: "table_query", Arguments: `{"question":"total"}`}}},
+			{Role: "tool", ToolCallID: "call-1", Name: "table_query", Content: "value=42"},
+		},
+		Tools: []model.ToolSpec{toolSpec()},
+	})
+	if err != nil {
+		t.Fatalf("complete failed: %v", err)
+	}
+	if len(received.Messages) != 4 {
+		t.Fatalf("expected 4 messages [system,user,assistant,tool] without trailing empty user turn, got %d: %+v", len(received.Messages), received.Messages)
+	}
+	if received.Messages[3].Role != "tool" {
+		t.Fatalf("last message role = %q, want tool", received.Messages[3].Role)
+	}
+}

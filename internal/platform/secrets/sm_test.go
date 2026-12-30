@@ -192,3 +192,78 @@ func TestSM2KMSWrapperAndV3SM4Envelopes(t *testing.T) {
 		t.Fatalf("cold SM2 unwrap decrypt failed: err=%v got=%q", err, got)
 	}
 }
+
+func TestSM2KeyManagerSupportsFallbackPreviousSignersForRotation(t *testing.T) {
+	ctx := context.Background()
+	_, privHex1, _, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair v1: %v", err)
+	}
+	_, privHex2, _, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair v2: %v", err)
+	}
+	signerV1, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{KeyID: "sm2-v1", PrivateKey: privHex1})
+	if err != nil {
+		t.Fatalf("NewSM2Signer v1: %v", err)
+	}
+	signerV2, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{KeyID: "sm2-v2", PrivateKey: privHex2})
+	if err != nil {
+		t.Fatalf("NewSM2Signer v2: %v", err)
+	}
+
+	kmV1, err := NewKeyManager(KMSOptions{Provider: KMSProviderSM2, SM2Signer: signerV1})
+	if err != nil {
+		t.Fatalf("NewKeyManager v1: %v", err)
+	}
+	cV1, err := NewKeyringWithOptions(KeyringOptions{KMS: kmV1, Profile: cryptoagile.ProfileSM})
+	if err != nil {
+		t.Fatalf("NewKeyringWithOptions v1: %v", err)
+	}
+	secret := []byte("credential-before-sm2-rotation")
+	oldEnv, err := cV1.EncryptContext(ctx, secret)
+	if err != nil {
+		t.Fatalf("encrypt v1: %v", err)
+	}
+
+	// Rotate to v2 while retaining v1 as fallback decrypt signer.
+	kmV2, err := NewKeyManager(KMSOptions{
+		Provider:           KMSProviderSM2,
+		SM2Signer:          signerV2,
+		SM2PreviousSigners: []*cryptoagile.SM2Signer{signerV1},
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager v2: %v", err)
+	}
+	cV2, err := NewKeyringWithOptions(KeyringOptions{KMS: kmV2, Profile: cryptoagile.ProfileSM})
+	if err != nil {
+		t.Fatalf("NewKeyringWithOptions v2: %v", err)
+	}
+	if !cV2.NeedsRotation(oldEnv) {
+		t.Fatal("expected v1 envelope to need rotation under v2 active signer")
+	}
+	gotOld, err := cV2.DecryptContext(ctx, oldEnv)
+	if err != nil || !bytes.Equal(gotOld, secret) {
+		t.Fatalf("rotated SM2 manager failed to decrypt historical v1 envelope: err=%v got=%q", err, gotOld)
+	}
+
+	// Also test WithPreviousSigners chaining API.
+	kmV2Chained := (&SM2KeyManager{signer: signerV2}).WithPreviousSigners(signerV1)
+	cV2Chained, err := NewKeyringWithOptions(KeyringOptions{KMS: kmV2Chained, Profile: cryptoagile.ProfileSM})
+	if err != nil {
+		t.Fatalf("NewKeyringWithOptions v2 chained: %v", err)
+	}
+	gotChained, err := cV2Chained.DecryptContext(ctx, oldEnv)
+	if err != nil || !bytes.Equal(gotChained, secret) {
+		t.Fatalf("WithPreviousSigners failed to decrypt v1 envelope: err=%v got=%q", err, gotChained)
+	}
+
+	// New envelopes use v2 and do not need rotation.
+	newEnv, err := cV2.EncryptContext(ctx, secret)
+	if err != nil || !strings.HasPrefix(newEnv, "v3-sm4:sm2:sm2-v2:") {
+		t.Fatalf("unexpected v2 envelope: %q err=%v", newEnv, err)
+	}
+	if cV2.NeedsRotation(newEnv) {
+		t.Fatal("fresh v2 envelope should not need rotation")
+	}
+}

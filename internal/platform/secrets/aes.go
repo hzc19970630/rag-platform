@@ -309,10 +309,7 @@ func (c *Cipher) Encrypt(plaintext []byte) (string, error) {
 
 func (c *Cipher) EncryptContext(ctx context.Context, plaintext []byte) (string, error) {
 	if c != nil && c.kms != nil {
-		if c.Profile().IsSM() {
-			return c.encryptV3SM4(ctx, plaintext)
-		}
-		return c.encryptV3(ctx, plaintext)
+		return c.encryptV3WithProfile(ctx, plaintext, c.Profile())
 	}
 	aead, prefix, err := c.activeAEAD()
 	if err != nil {
@@ -336,10 +333,10 @@ func (c *Cipher) DecryptContext(ctx context.Context, envelope string) ([]byte, e
 		return nil, fmt.Errorf("connector credential cipher is not configured")
 	}
 	if strings.HasPrefix(envelope, envelopeV3SM4Prefix) {
-		return c.decryptV3SM4(ctx, envelope)
+		return c.decryptV3WithProfile(ctx, envelope, cryptoagile.ProfileSM)
 	}
 	if strings.HasPrefix(envelope, envelopeV3Prefix) {
-		return c.decryptV3(ctx, envelope)
+		return c.decryptV3WithProfile(ctx, envelope, cryptoagile.ProfileStandard)
 	}
 	switch {
 	case strings.HasPrefix(envelope, envelopeV2SM4Prefix):

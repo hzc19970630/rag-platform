@@ -284,11 +284,11 @@ type walker struct {
 	pkg    *packageInfo
 	fnName string
 	params map[string]int
-	locals map[string]string
+	locals map[string][]string
 }
 
 func newWalker(pkg *packageInfo, fnName string) *walker {
-	return &walker{pkg: pkg, fnName: fnName, params: map[string]int{}, locals: map[string]string{}}
+	return &walker{pkg: pkg, fnName: fnName, params: map[string]int{}, locals: map[string][]string{}}
 }
 
 func (w *walker) run(function *ast.FuncDecl) {
@@ -394,7 +394,7 @@ func (w *walker) clauses(block *ast.BlockStmt) {
 func (w *walker) assign(assignment *ast.AssignStmt) {
 	if assignment.Tok == token.ADD_ASSIGN && len(assignment.Lhs) == 1 && len(assignment.Rhs) == 1 {
 		if target, ok := assignment.Lhs[0].(*ast.Ident); ok {
-			w.locals[target.Name] += w.eval(assignment.Rhs[0])
+			w.locals[target.Name] = combineCandidates(w.locals[target.Name], w.evalCandidates(assignment.Rhs[0]))
 		}
 		return
 	}
@@ -409,7 +409,7 @@ func (w *walker) assign(assignment *ast.AssignStmt) {
 		if !ok {
 			continue
 		}
-		w.locals[identifier.Name] = w.eval(assignment.Rhs[index])
+		w.locals[identifier.Name] = w.evalCandidates(assignment.Rhs[index])
 	}
 }
 
@@ -425,9 +425,9 @@ func (w *walker) declStatement(declaration *ast.DeclStmt) {
 		}
 		for index, name := range values.Names {
 			if index < len(values.Values) {
-				w.locals[name.Name] = w.eval(values.Values[index])
+				w.locals[name.Name] = w.evalCandidates(values.Values[index])
 			} else {
-				w.locals[name.Name] = ""
+				w.locals[name.Name] = nil
 			}
 		}
 	}
@@ -452,7 +452,9 @@ func (w *walker) expression(expression ast.Expr) {
 func (w *walker) functionLiteral(literal *ast.FuncLit) {
 	child := newWalker(w.pkg, w.fnName)
 	for name, value := range w.locals {
-		child.locals[name] = value
+		copied := make([]string, len(value))
+		copy(copied, value)
+		child.locals[name] = copied
 	}
 	index := 0
 	if literal.Type.Params != nil {
@@ -484,20 +486,29 @@ func (w *walker) call(call *ast.CallExpr) {
 		return
 	}
 	selector, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || len(call.Args) == 0 || !rawSQLMethods[selector.Sel.Name] {
+	if !ok {
 		return
 	}
-	sql := strings.TrimSpace(w.eval(call.Args[0]))
-	if sql == "" {
-		// The statement was built from a value this gate cannot follow (for
-		// example a function parameter with no local call sites). Keeping the
-		// skip narrow is deliberate: a guessed violation would be noise.
+	sqlArgIdx, tracked := rawSQLArgIndex[selector.Sel.Name]
+	if !tracked || len(call.Args) <= sqlArgIdx {
 		return
 	}
+	// Evaluate each call-site candidate independently so a DDL or tenant-scoped
+	// call site to the same helper cannot mask an unscoped DML call site.
+	candidates := w.evalCandidates(call.Args[sqlArgIdx])
 	position := w.pkg.fset.Position(call.Pos())
-	w.pkg.statements = append(w.pkg.statements, rawStatement{
-		file: position.Filename, line: position.Line, method: selector.Sel.Name, sql: sql,
-	})
+	for _, candidate := range candidates {
+		sql := strings.TrimSpace(candidate)
+		if sql == "" {
+			// The statement was built from a value this gate cannot follow (for
+			// example a function parameter with no local call sites). Keeping the
+			// skip narrow is deliberate: a guessed violation would be noise.
+			continue
+		}
+		w.pkg.statements = append(w.pkg.statements, rawStatement{
+			file: position.Filename, line: position.Line, method: selector.Sel.Name, sql: sql,
+		})
+	}
 }
 
 // localFunctionName resolves both direct calls (load(...)) and method calls on
@@ -513,23 +524,33 @@ func localFunctionName(call *ast.CallExpr) string {
 	return ""
 }
 
-var rawSQLMethods = map[string]bool{
-	"Raw":             true,
-	"Exec":            true,
-	"ExecContext":     true,
-	"Query":           true,
-	"QueryContext":    true,
-	"QueryRow":        true,
-	"QueryRowContext": true,
+var rawSQLArgIndex = map[string]int{
+	"Raw":             0,
+	"Exec":            0,
+	"ExecContext":     1,
+	"Query":           0,
+	"QueryContext":    1,
+	"QueryRow":        0,
+	"QueryRowContext": 1,
 }
 
+const maxSQLCandidates = 64
+
 func (w *walker) eval(expression ast.Expr) string {
+	candidates := w.evalCandidates(expression)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
+}
+
+func (w *walker) evalCandidates(expression ast.Expr) []string {
 	switch value := expression.(type) {
 	case *ast.BasicLit:
 		if value.Kind == token.STRING {
 			unquoted, err := strconv.Unquote(value.Value)
 			if err == nil {
-				return unquoted
+				return []string{unquoted}
 			}
 		}
 	case *ast.Ident:
@@ -538,36 +559,75 @@ func (w *walker) eval(expression ast.Expr) string {
 		}
 		if index, ok := w.params[value.Name]; ok {
 			if w.pkg.collecting {
-				return ""
+				return nil
 			}
 			var parts []string
+			seen := map[string]struct{}{}
 			for _, site := range w.pkg.callSites[w.fnName] {
 				if index < len(site.args) && site.args[index] != "" {
+					if _, dup := seen[site.args[index]]; dup {
+						continue
+					}
+					seen[site.args[index]] = struct{}{}
 					parts = append(parts, site.args[index])
+					if len(parts) >= maxSQLCandidates {
+						break
+					}
 				}
 			}
-			return strings.Join(parts, "\n")
+			return parts
 		}
-		return w.pkg.consts[value.Name]
+		if constant, ok := w.pkg.consts[value.Name]; ok && constant != "" {
+			return []string{constant}
+		}
 	case *ast.ParenExpr:
-		return w.eval(value.X)
+		return w.evalCandidates(value.X)
 	case *ast.BinaryExpr:
 		if value.Op == token.ADD {
-			return w.eval(value.X) + w.eval(value.Y)
+			return combineCandidates(w.evalCandidates(value.X), w.evalCandidates(value.Y))
 		}
 	case *ast.CallExpr:
 		if isFmtSprintf(value) && len(value.Args) > 0 {
-			return w.eval(value.Args[0])
+			return w.evalCandidates(value.Args[0])
 		}
 		if isStringConversion(value) {
-			return w.eval(value.Args[0])
+			return w.evalCandidates(value.Args[0])
 		}
 	}
-	return ""
+	return nil
+}
+
+func combineCandidates(left, right []string) []string {
+	if len(left) == 0 && len(right) == 0 {
+		return nil
+	}
+	if len(left) == 0 {
+		left = []string{""}
+	}
+	if len(right) == 0 {
+		right = []string{""}
+	}
+	seen := make(map[string]struct{}, min(len(left)*len(right), maxSQLCandidates))
+	out := make([]string, 0, min(len(left)*len(right), maxSQLCandidates))
+	for _, l := range left {
+		for _, r := range right {
+			combined := l + r
+			if _, dup := seen[combined]; dup {
+				continue
+			}
+			seen[combined] = struct{}{}
+			out = append(out, combined)
+			if len(out) >= maxSQLCandidates {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 func (p *packageInfo) check() []TenancyViolation {
 	var violations []TenancyViolation
+	seen := map[string]struct{}{}
 	for _, statement := range p.statements {
 		// DDL names a table but does not read or write rows, so a tenant
 		// predicate has no meaning (for example CREATE INDEX ... ON chunks).
@@ -576,24 +636,9 @@ func (p *packageInfo) check() []TenancyViolation {
 		}
 		tokens := sqlIdentifiers(statement.sql)
 		hasTenantID := tokens["tenant_id"]
-		// A parent table that scopes a referenced child table is exempt from
-		// the standalone predicate: the child rule below requires the parent
-		// reference, and the EXISTS/JOIN is where the tenant filter belongs.
-		// A standalone parent scan is still reported.
-		scopingParent := map[string]bool{}
-		for child, parents := range tenantChildTables {
-			if !tokens[child] {
-				continue
-			}
-			for _, parent := range parents {
-				if tokens[parent] {
-					scopingParent[parent] = true
-				}
-			}
-		}
 		missing := map[string]bool{}
 		for _, table := range TenantTables {
-			if !tokens[table] || hasTenantID || scopingParent[table] {
+			if !tokens[table] || hasTenantID {
 				continue
 			}
 			if !tenancyAllowed(statement.file, table) {
@@ -623,6 +668,11 @@ func (p *packageInfo) check() []TenancyViolation {
 			tables = append(tables, table)
 		}
 		sort.Strings(tables)
+		key := fmt.Sprintf("%s:%d:%s:%s", statement.file, statement.line, statement.method, strings.Join(tables, ","))
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
 		violations = append(violations, TenancyViolation{
 			File: statement.file, Line: statement.line, Method: statement.method, Tables: tables,
 		})

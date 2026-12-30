@@ -244,77 +244,7 @@ func blockFromProto(item *docreaderv1.DocumentBlock) ports.DocumentBlock {
 // final summary carries stats/errors. The whole normalized document still lives
 // in memory on the worker, but no single gRPC message contains all blocks.
 func (c *Client) ParseBlocksStream(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64) (ports.ParseResult, error) {
-	if chunkBytes <= 0 {
-		chunkBytes = 2 << 20
-	}
-	stream, err := c.reader.ParseDocumentBlocks(ctx)
-	if err != nil {
-		return ports.ParseResult{}, fmt.Errorf("docreader block stream: %w", err)
-	}
-	if err := stream.Send(&docreaderv1.ParseDocumentChunk{
-		SchemaVersion:     ports.SchemaSourceObject,
-		DocumentVersionId: source.DocumentVersionID,
-		Filename:          source.Filename,
-		MimeType:          source.MimeType,
-	}); err != nil {
-		return ports.ParseResult{}, fmt.Errorf("docreader block stream metadata: %w", err)
-	}
-	buffer := make([]byte, chunkBytes)
-	var sent int64
-	for {
-		read, readErr := content.Read(buffer)
-		if read > 0 {
-			if sizeBytes > 0 && sent+int64(read) > sizeBytes {
-				return ports.ParseResult{}, fmt.Errorf("docreader block stream exceeds declared size")
-			}
-			if err := stream.Send(&docreaderv1.ParseDocumentChunk{Content: buffer[:read]}); err != nil {
-				// A server that rejects the upload early closes the receive
-				// side before yielding its summary. Drain the events so the
-				// caller sees the parser error code instead of a bare EOF.
-				result, drainErr := drainBlockStream(stream)
-				if drainErr == nil {
-					return result, nil
-				}
-				if !errors.Is(drainErr, io.EOF) {
-					return ports.ParseResult{}, fmt.Errorf("docreader block stream response: %w", drainErr)
-				}
-				return ports.ParseResult{}, fmt.Errorf("docreader block stream content: %w", err)
-			}
-			sent += int64(read)
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return ports.ParseResult{}, fmt.Errorf("read source for docreader: %w", readErr)
-		}
-	}
-	if err := stream.CloseSend(); err != nil {
-		return ports.ParseResult{}, fmt.Errorf("docreader block stream close: %w", err)
-	}
-	blocks := make([]ports.DocumentBlock, 0, 4096)
-	var summary *docreaderv1.ParseDocumentResponse
-	for {
-		event, recvErr := stream.Recv()
-		if recvErr == io.EOF {
-			break
-		}
-		if recvErr != nil {
-			return ports.ParseResult{}, fmt.Errorf("docreader block stream response: %w", recvErr)
-		}
-		for _, item := range event.Blocks {
-			blocks = append(blocks, blockFromProto(item))
-		}
-		if event.Summary != nil {
-			summary = event.Summary
-		}
-	}
-	if summary == nil {
-		return ports.ParseResult{}, fmt.Errorf("docreader block stream returned no summary")
-	}
-	result := resultFromResponse(summary)
-	result.Blocks = append(blocks, result.Blocks...)
-	return result, nil
+	return c.parseBlocksStream(ctx, source, content, sizeBytes, chunkBytes, nil, nil)
 }
 
 // ParseBlocksStreamRows forwards full-row batches to onRows as they arrive.
@@ -387,6 +317,9 @@ func (c *Client) parseBlocksStream(ctx context.Context, source ports.SourceObjec
 			return ports.ParseResult{}, fmt.Errorf("docreader block stream response: %w", recvErr)
 		}
 		for _, item := range event.TableRows {
+			if onRows == nil {
+				continue
+			}
 			if err := onRows(rowBatchFromProto(item)); err != nil {
 				return ports.ParseResult{}, err
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -169,5 +170,138 @@ func TestValidateEntriesAndDefaultGuard(t *testing.T) {
 	}
 	if _, err := guard.ValidateURL(context.Background(), "http://evil.example.com/v1"); !errors.Is(err, apperror.ErrEgressDenied) || hooked.Allowed {
 		t.Fatalf("expected ValidateURL denial and hook, got err=%v hooked=%+v", err, hooked)
+	}
+}
+
+func TestSSRFBlocksCGNATZeroReservedAndFullLinkLocal(t *testing.T) {
+	// Metadata policy with DenyPrivateIPs=false still blocks full 169.254.0.0/16.
+	metaPolicy, err := NewPolicy(Config{
+		Mode:           ModeEnforce,
+		DenyPrivateIPs: false,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy meta: %v", err)
+	}
+	for _, blocked := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://169.254.170.2/v2/credentials",
+		"http://169.254.0.1/",
+		"http://[::ffff:169.254.170.2]/v2/credentials",
+		"http://[::ffff:169.254.169.254%25lo]/latest/meta-data/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+		"http://[fd00:ec2::254%25eth0]/latest/meta-data/",
+		"http://[2001:db8::1%25eth0]/v1",
+		"http://100.100.100.200/latest/meta-data/",
+	} {
+		if d := metaPolicy.ValidateURL(blocked); d.Allowed {
+			t.Errorf("expected link-local/metadata/zoned %q to be blocked even with DenyPrivateIPs=false", blocked)
+		}
+	}
+
+	// Direct helper checks confirm IPv6 zone IDs cannot bypass prefix matching.
+	for _, rawAddr := range []string{"fd00:ec2::254%eth0", "::ffff:169.254.169.254%lo"} {
+		addr := netip.MustParseAddr(rawAddr)
+		if !isCloudMetadata(addr) {
+			t.Errorf("isCloudMetadata(%q) = false, want true", rawAddr)
+		}
+	}
+	for _, rawAddr := range []string{"fe80::1%eth0", "::ffff:100.64.0.1%lo", "::ffff:0.1.2.3%eth0"} {
+		addr := netip.MustParseAddr(rawAddr)
+		if !isPrivateOrLocalIP(addr) {
+			t.Errorf("isPrivateOrLocalIP(%q) = false, want true", rawAddr)
+		}
+	}
+
+	// DenyPrivateIPs=true additionally blocks RFC 6598 CGNAT, 0.0.0.0/8, and 240.0.0.0/4.
+	strictPolicy, err := NewPolicy(Config{
+		Mode:           ModeEnforce,
+		DenyPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy strict: %v", err)
+	}
+	for _, blocked := range []string{
+		"http://100.64.0.1/v1",
+		"http://100.127.255.254/v1",
+		"http://[::ffff:100.64.0.1]/v1",
+		"http://0.0.0.0/v1",
+		"http://0.1.2.3/v1",
+		"http://[::ffff:0.1.2.3]/v1",
+		"http://240.0.0.1/v1",
+		"http://255.255.255.255/v1",
+		"http://169.254.10.20/v1",
+	} {
+		if d := strictPolicy.ValidateURL(blocked); d.Allowed {
+			t.Errorf("expected non-public IP %q to be blocked by DenyPrivateIPs", blocked)
+		}
+	}
+
+	// Public IPs remain allowed when no allowlist restricts them.
+	if d := strictPolicy.ValidateURL("https://93.184.216.34/v1"); !d.Allowed {
+		t.Fatalf("expected public IP to be allowed, got %+v", d)
+	}
+}
+
+type customRoundTripper struct{}
+
+func (customRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("custom rt")
+}
+
+func TestHTTPClientDisablesProxyAndHandlesCustomDefaultTransport(t *testing.T) {
+	proxyHits := 0
+	trapProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trapProxy.Close()
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer target.Close()
+
+	// Set HTTP_PROXY to a trap proxy; guarded client MUST NOT use it.
+	t.Setenv("HTTP_PROXY", trapProxy.URL)
+	t.Setenv("http_proxy", trapProxy.URL)
+
+	policy, err := NewPolicy(Config{
+		Mode:      ModeEnforce,
+		Allowlist: []string{"127.0.0.1"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	client := NewGuard(policy, nil, nil).HTTPClient(2 * time.Second)
+	grt, ok := client.Transport.(*guardedRoundTripper)
+	if !ok {
+		t.Fatalf("unexpected transport type %T", client.Transport)
+	}
+	tr, ok := grt.base.(*http.Transport)
+	if !ok || tr.Proxy != nil {
+		t.Fatalf("guarded transport must have Proxy == nil, got %+v", tr)
+	}
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("direct allowlisted request failed: %v", err)
+	}
+	resp.Body.Close()
+	if proxyHits != 0 || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("request bypassed SSRF transport via HTTP_PROXY: proxyHits=%d status=%d", proxyHits, resp.StatusCode)
+	}
+
+	// Non-*http.Transport http.DefaultTransport must not panic.
+	orig := http.DefaultTransport
+	http.DefaultTransport = customRoundTripper{}
+	t.Cleanup(func() { http.DefaultTransport = orig })
+
+	fallbackClient := NewGuard(policy, nil, nil).HTTPClient(2 * time.Second)
+	if fallbackClient == nil || fallbackClient.Transport == nil {
+		t.Fatal("expected fallback client when DefaultTransport is custom RoundTripper")
+	}
+	fgrt := fallbackClient.Transport.(*guardedRoundTripper)
+	ftr := fgrt.base.(*http.Transport)
+	if ftr.Proxy != nil {
+		t.Fatal("fallback transport must also have Proxy == nil")
 	}
 }

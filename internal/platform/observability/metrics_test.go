@@ -120,3 +120,92 @@ func TestDefaultRegistryIsProcessWide(t *testing.T) {
 		t.Fatal("Default must return the shared registry")
 	}
 }
+
+func TestWritePrometheusExpositionValidWithMultiLabelHistogramsAndEscaping(t *testing.T) {
+	registry := New()
+	// Multiple label sets on the same histogram family, plus overlapping metric
+	// prefix names (api_latency_ms vs api_latency_ms_extra) and special label chars.
+	registry.Observe("api_latency_ms", 12*time.Millisecond, Labels("route", "/v1/search"))
+	registry.Observe("api_latency_ms", 45*time.Millisecond, Labels("route", "/v1/chat"))
+	registry.Observe("api_latency_ms", 80*time.Millisecond, Labels("route", "a,b\"c\\d\ne"))
+	registry.Observe("api_latency_ms_extra", 5*time.Millisecond, nil)
+	registry.Inc("req_total", nil)
+	registry.Inc("req_total", Labels("status", "200"))
+	registry.Inc("req_total_extra", nil)
+
+	var buf bytes.Buffer
+	if err := registry.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	output := buf.String()
+
+	// Validate Prometheus text exposition invariants:
+	// 1. Each # TYPE <family> appears at most once.
+	// 2. All samples for a family appear contiguously with no other # TYPE or
+	//    family interleaved between them (especially _max gauges must not
+	//    interleave mid-histogram).
+	// 3. Special characters in label values are properly escaped and never break lines.
+	seenTypes := map[string]string{}
+	closedFamilies := map[string]bool{}
+	currentFamily := ""
+
+	sampleFamily := func(metricName string) string {
+		for _, suffix := range []string{"_bucket", "_count", "_sum"} {
+			if base, ok := strings.CutSuffix(metricName, suffix); ok {
+				if seenTypes[base] == "histogram" {
+					return base
+				}
+			}
+		}
+		return metricName
+	}
+
+	for lineNo, rawLine := range strings.Split(strings.TrimRight(output, "\n"), "\n") {
+		if rawLine == "" {
+			continue
+		}
+		if strings.HasPrefix(rawLine, "# TYPE ") {
+			parts := strings.Fields(rawLine)
+			if len(parts) != 4 {
+				t.Fatalf("line %d: malformed TYPE line: %q", lineNo+1, rawLine)
+			}
+			family, typ := parts[2], parts[3]
+			if prev, dup := seenTypes[family]; dup {
+				t.Fatalf("line %d: duplicate # TYPE for %s (prev=%s):\n%s", lineNo+1, family, prev, output)
+			}
+			if currentFamily != "" && currentFamily != family {
+				closedFamilies[currentFamily] = true
+			}
+			seenTypes[family] = typ
+			currentFamily = family
+			continue
+		}
+		nameEnd := strings.IndexAny(rawLine, "{ ")
+		if nameEnd <= 0 {
+			t.Fatalf("line %d: malformed sample line: %q", lineNo+1, rawLine)
+		}
+		metricName := rawLine[:nameEnd]
+		family := sampleFamily(metricName)
+		if closedFamilies[family] {
+			t.Fatalf("line %d: sample %q interleaved after family %q was closed:\n%s", lineNo+1, rawLine, family, output)
+		}
+		if currentFamily != "" && family != currentFamily {
+			t.Fatalf("line %d: sample %q belongs to family %q while inside %q:\n%s", lineNo+1, rawLine, family, currentFamily, output)
+		}
+	}
+
+	// Verify escaped special characters rendered cleanly in one label value.
+	wantEscaped := `api_latency_ms_count{route="a,b\"c\\d\ne"} 1`
+	if !strings.Contains(output, wantEscaped) {
+		t.Fatalf("missing properly escaped label line %q in:\n%s", wantEscaped, output)
+	}
+	// Verify all three _max samples appear after the histogram family.
+	if idxHist, idxMax := strings.Index(output, "# TYPE api_latency_ms histogram"), strings.Index(output, "# TYPE api_latency_ms_max gauge"); idxHist < 0 || idxMax <= idxHist {
+		t.Fatalf("expected histogram before _max gauge, idxHist=%d idxMax=%d", idxHist, idxMax)
+	}
+	lastHistSum := strings.LastIndex(output, "api_latency_ms_sum{")
+	firstMaxType := strings.Index(output, "# TYPE api_latency_ms_max gauge")
+	if lastHistSum > firstMaxType {
+		t.Fatalf("histogram samples were interleaved after # TYPE api_latency_ms_max gauge:\n%s", output)
+	}
+}

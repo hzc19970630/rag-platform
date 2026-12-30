@@ -563,6 +563,12 @@ func (c Config) validateProductionCredentials(component string) error {
 		if isRepositoryDefaultSecret(c.S3SecretKey) {
 			return fmt.Errorf("S3_SECRET_KEY must not use a repository default value in production")
 		}
+		if strings.TrimSpace(c.Connector.EncryptionKey) != "" && isRepositoryDefaultSecret(c.Connector.EncryptionKey) {
+			return fmt.Errorf("CONNECTOR_ENCRYPTION_KEY must not use a repository default value in production")
+		}
+		if err := validateProductionConnectorKeyring(c.Connector.EncryptionKeys); err != nil {
+			return err
+		}
 	}
 	for _, candidate := range []struct {
 		name string
@@ -756,7 +762,24 @@ func (c Config) validateSharedRuntimePolicies(includeAuth bool) error {
 	if err := c.Compliance.Validate(c.AppEnv, c.Chat, c.Embedding, c.Rerank); err != nil {
 		return err
 	}
-	return c.Connector.Validate(c.AppEnv)
+	return c.Connector.ValidateWithKMS(c.AppEnv, c.Compliance.KMSProvider)
+}
+
+func validateProductionConnectorKeyring(entriesCSV string) error {
+	for _, entry := range strings.Split(entriesCSV, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		secret := entry
+		if _, value, ok := strings.Cut(entry, ":"); ok {
+			secret = value
+		}
+		if isRepositoryDefaultSecret(secret) {
+			return fmt.Errorf("CONNECTOR_ENCRYPTION_KEYS must not use a repository default value in production")
+		}
+	}
+	return nil
 }
 
 func (c Config) sentinelAddrs() []string {

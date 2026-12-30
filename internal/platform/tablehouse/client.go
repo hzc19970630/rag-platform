@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -21,8 +22,17 @@ import (
 type Client struct {
 	base         string
 	http         *http.Client
+	authToken    string
 	queryTimeout time.Duration
 	writeTimeout time.Duration
+}
+
+// WithAuthToken sets the bearer token sent to tablehouse on every request.
+func (c *Client) WithAuthToken(token string) *Client {
+	if c != nil {
+		c.authToken = strings.TrimSpace(token)
+	}
+	return c
 }
 
 // New builds a client. queryTimeout bounds /query; materialization and prefix
@@ -43,7 +53,13 @@ func New(baseURL string, queryTimeout time.Duration) (*Client, error) {
 	if queryTimeout > writeTimeout {
 		writeTimeout = queryTimeout
 	}
-	return &Client{base: base, http: &http.Client{}, queryTimeout: queryTimeout, writeTimeout: writeTimeout}, nil
+	return &Client{
+		base:         base,
+		http:         &http.Client{},
+		authToken:    strings.TrimSpace(os.Getenv("TABLEHOUSE_AUTH_TOKEN")),
+		queryTimeout: queryTimeout,
+		writeTimeout: writeTimeout,
+	}, nil
 }
 
 type targetPayload struct {
@@ -229,6 +245,9 @@ func (c *Client) post(ctx context.Context, path string, body []byte) ([]byte, er
 		return nil, err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if c.authToken != "" {
+		request.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
 	response, err := c.http.Do(request)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {

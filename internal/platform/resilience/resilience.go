@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/circuitbreaker"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
@@ -79,9 +80,17 @@ func New(cfg Config) *Guard {
 // Do runs one provider operation under the breaker, the tenant bulkhead and
 // the retry policy. Retryable errors are wrapped with Retryable by the adapter.
 func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
-	if !g.breaker.Allow() {
+	allowed, isProbe := g.breaker.AllowProbe()
+	if !allowed {
 		return ErrCircuitOpen
 	}
+	settled := false
+	defer func() {
+		if isProbe && !settled {
+			g.breaker.Release()
+		}
+	}()
+
 	release, err := g.acquire(ctx)
 	if err != nil {
 		return err
@@ -92,6 +101,7 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 	for attempt := 1; attempt <= g.cfg.MaxAttempts; attempt++ {
 		last = fn(ctx)
 		if last == nil {
+			settled = true
 			g.breaker.Success()
 			return nil
 		}
@@ -107,8 +117,40 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if !countsAsBreakerFailure(last) {
+		return last
+	}
+	settled = true
 	g.breaker.Failure()
 	return last
+}
+
+// countsAsBreakerFailure reports whether err indicates a provider health
+// problem that should count toward tripping the circuit breaker. Deterministic
+// client validation/auth/policy errors and caller cancellations do not open
+// the breaker; deferred Release() frees any in-flight half-open probe instead.
+func countsAsBreakerFailure(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var statusErr *StatusError
+	if errors.As(err, &statusErr) {
+		if statusErr.StatusCode >= 400 && statusErr.StatusCode < 500 && statusErr.StatusCode != 429 {
+			return false
+		}
+		return true
+	}
+	if _, ok := apperror.AsValidation(err); ok {
+		return false
+	}
+	if errors.Is(err, apperror.ErrUnauthenticated) ||
+		errors.Is(err, apperror.ErrForbidden) ||
+		errors.Is(err, apperror.ErrNotFound) ||
+		errors.Is(err, apperror.ErrEgressDenied) ||
+		errors.Is(err, apperror.ErrDLPBlocked) {
+		return false
+	}
+	return true
 }
 
 func (g *Guard) acquire(ctx context.Context) (func(), error) {

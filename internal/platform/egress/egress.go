@@ -35,9 +35,19 @@ const (
 // enforce) unless an operator explicitly places that exact IP/CIDR on the
 // allowlist.
 var cloudMetadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.169.254/32"), // AWS / GCP / Azure IMDS
+	netip.MustParsePrefix("169.254.0.0/16"),     // Link-local & AWS/GCP/Azure/ECS IMDS
 	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
 	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
+}
+
+// nonPublicPrefixes supplements Go's netip.Addr helpers with RFC 6598 CGNAT,
+// RFC 1122 "this network" (0.0.0.0/8), RFC 3927 link-local (169.254.0.0/16),
+// and RFC 1112 reserved/broadcast (240.0.0.0/4) ranges.
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("240.0.0.0/4"),
 }
 
 // Config describes the deployment-level model egress baseline.
@@ -189,7 +199,7 @@ func compileRuleSet(entries []string) (ruleSet, error) {
 			return ruleSet{}, apperror.Invalidf("wildcard is only allowed as leading '*.' in egress entry %q", raw)
 		}
 		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-			addr = addr.Unmap()
+			addr = normalizeIP(addr)
 			bits := addr.BitLen()
 			rs.cidrs = append(rs.cidrs, cidrRule{prefix: netip.PrefixFrom(addr, bits), port: port})
 			continue
@@ -334,13 +344,17 @@ func (rs ruleSet) matchesHostPort(host, port string) bool {
 		}
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return rs.matchesIP(addr.Unmap(), port)
+		return rs.matchesIP(normalizeIP(addr), port)
 	}
 	return false
 }
 
+func normalizeIP(addr netip.Addr) netip.Addr {
+	return addr.WithZone("").Unmap()
+}
+
 func (rs ruleSet) matchesIP(addr netip.Addr, port string) bool {
-	addr = addr.Unmap()
+	addr = normalizeIP(addr)
 	for _, c := range rs.cidrs {
 		if c.port != "" && c.port != port {
 			continue
@@ -353,7 +367,7 @@ func (rs ruleSet) matchesIP(addr netip.Addr, port string) bool {
 }
 
 func isCloudMetadata(addr netip.Addr) bool {
-	addr = addr.Unmap()
+	addr = normalizeIP(addr)
 	for _, prefix := range cloudMetadataPrefixes {
 		if prefix.Contains(addr) {
 			return true
@@ -363,13 +377,21 @@ func isCloudMetadata(addr netip.Addr) bool {
 }
 
 func isPrivateOrLocalIP(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	return addr.IsPrivate() ||
+	addr = normalizeIP(addr)
+	if addr.IsPrivate() ||
 		addr.IsLoopback() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
-		addr.IsUnspecified()
+		addr.IsUnspecified() {
+		return true
+	}
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateURL checks whether rawURL is permitted by this policy (and any
@@ -405,12 +427,16 @@ func (p *Policy) ValidateURL(rawURL string) Decision {
 		return p.decide(false, host, "outbound model endpoint must use https")
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap()
+		hasZone := addr.Zone() != ""
+		addr = normalizeIP(addr)
 		if isCloudMetadata(addr) && !p.rules.matchesIP(addr, port) {
 			return p.decide(false, host, "cloud metadata endpoint is blocked by egress policy")
 		}
 		if p.denyPrivateIPs && isPrivateOrLocalIP(addr) {
 			return p.decide(false, host, "private or loopback IP is blocked by egress policy")
+		}
+		if hasZone {
+			return p.decide(false, host, "IPv6 zone identifier is not permitted in outbound model URL")
 		}
 	}
 	if !p.rules.empty() && !p.rules.matchesHostPort(host, port) {
@@ -423,7 +449,7 @@ func (p *Policy) validateResolvedIP(host, port string, addr netip.Addr) Decision
 	if p == nil || p.mode == ModeOff {
 		return Decision{Allowed: true, Mode: ModeOff, Host: host}
 	}
-	addr = addr.Unmap()
+	addr = normalizeIP(addr)
 	if p.parent != nil && p.parent.mode != ModeOff {
 		if d := p.parent.validateResolvedIP(host, port, addr); !d.Allowed {
 			return d
@@ -529,7 +555,21 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		return &http.Client{Timeout: timeout}
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	var baseTransport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		baseTransport = dt.Clone()
+	} else {
+		baseTransport = &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	// Never inherit http.ProxyFromEnvironment: outbound proxies bypass
+	// DialContext IP validation and enable SSRF/allowlist evasion.
+	baseTransport.Proxy = nil
 	baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		policy, err := g.EffectivePolicy(ctx)
 		if err != nil {
@@ -543,11 +583,12 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 			return nil, fmt.Errorf("%w: malformed dial target %q", apperror.ErrEgressDenied, addr)
 		}
 		if parsedIP, parseErr := netip.ParseAddr(host); parseErr == nil {
-			d := policy.validateResolvedIP(host, port, parsedIP)
+			cleanIP := normalizeIP(parsedIP)
+			d := policy.validateResolvedIP(host, port, cleanIP)
 			if !d.Allowed {
 				return nil, BlockedError(d)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(parsedIP.Unmap().String(), port))
+			return dialer.DialContext(ctx, network, net.JoinHostPort(cleanIP.String(), port))
 		}
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		if err != nil {
@@ -560,7 +601,8 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		// rebinding DNS record cannot slip an internal IP through.
 		var chosen netip.Addr
 		for _, ip := range ips {
-			d := policy.validateResolvedIP(host, port, ip)
+			cleanIP := normalizeIP(ip)
+			d := policy.validateResolvedIP(host, port, cleanIP)
 			if !d.Allowed {
 				if g.hook != nil {
 					g.hook(ctx, "tcp://"+addr, d)
@@ -568,7 +610,7 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 				return nil, BlockedError(d)
 			}
 			if !chosen.IsValid() {
-				chosen = ip.Unmap()
+				chosen = cleanIP
 			}
 		}
 		return dialer.DialContext(ctx, network, net.JoinHostPort(chosen.String(), port))

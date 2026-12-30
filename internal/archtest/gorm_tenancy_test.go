@@ -74,6 +74,32 @@ func load(db *gorm.DB, rows *[]models.Chunk) {
 	}
 }
 
+func TestCheckGormTenancyRejectsGormUnscopedAndSelectTenantID(t *testing.T) {
+	source := `package sample
+import (
+	"gorm.io/gorm"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+)
+func load(db *gorm.DB, rows *[]models.Chunk) {
+	// GORM's 0-arg soft-delete Unscoped() must NOT bypass tenancy checks.
+	db.Unscoped().Model(&models.Chunk{}).Where("status = ?", "DELETED").Find(rows)
+	// Projecting tenant_id in Select() is NOT a tenant filter.
+	db.Model(&models.Chunk{}).Select("id, tenant_id").Find(rows)
+	// Explicit tenantdb.Unscoped(db, reason) remains allowed.
+	tenantdb.Unscoped(db, "maintenance sweep").Model(&models.Chunk{}).Find(rows)
+}`
+	violations := gormCheck(t, source)
+	if len(violations) != 2 {
+		t.Fatalf("expected 2 violations (db.Unscoped() and Select(tenant_id)), got %#v", violations)
+	}
+	for _, violation := range violations {
+		if violation.Table != "chunks" {
+			t.Fatalf("unexpected violation table: %#v", violation)
+		}
+	}
+}
+
 func TestGormAllowlistIsExplicit(t *testing.T) {
 	want := []GormAllowlistEntry{
 		{

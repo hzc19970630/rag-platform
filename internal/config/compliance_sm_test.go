@@ -77,4 +77,15 @@ func TestComplianceConfigSMValidationAndDefaults(t *testing.T) {
 	if strings.Contains(err.Error(), sentinel) {
 		t.Fatalf("Validate leaked private key material in error: %s", err.Error())
 	}
+
+	// Full production API config with KMS_PROVIDER=sm2 and no local CONNECTOR_ENCRYPTION_KEY passes.
+	smProd := productionAPIEnv()
+	delete(smProd, "CONNECTOR_ENCRYPTION_KEY")
+	smProd["CRYPTO_PROFILE"] = "sm"
+	smProd["CRYPTO_SM2_PRIVATE_KEY"] = privHex
+	smProd["CRYPTO_SM2_PUBLIC_KEY"] = pubHex
+	smProd["KMS_PROVIDER"] = "sm2"
+	if err := LoadFrom(lookupFrom(smProd)).Validate("api"); err != nil {
+		t.Fatalf("production SM2 KMS-only api config rejected: %v", err)
+	}
 }

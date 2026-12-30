@@ -62,29 +62,37 @@ func New(config Config) *Breaker {
 	return &Breaker{failureThreshold: threshold, cooldown: cooldown, now: now}
 }
 
-// Allow reports whether the caller may make a provider call. An open breaker
-// admits one probe once the cooldown elapsed; a half-open breaker admits
-// nothing while that probe is still in flight.
-func (b *Breaker) Allow() bool {
+// AllowProbe reports whether the caller may make a provider call and whether
+// this caller owns the exclusive half-open probe slot. Only callers that
+// received isProbe=true should call Release() when exiting without a verdict.
+func (b *Breaker) AllowProbe() (allowed bool, isProbe bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	switch b.state {
 	case stateOpen:
 		if b.now().Sub(b.openedAt) < b.cooldown {
-			return false
+			return false, false
 		}
 		b.state = stateHalfOpen
 		b.probing = true
-		return true
+		return true, true
 	case stateHalfOpen:
 		if b.probing {
-			return false
+			return false, false
 		}
 		b.probing = true
-		return true
+		return true, true
 	default:
-		return true
+		return true, false
 	}
+}
+
+// Allow reports whether the caller may make a provider call. An open breaker
+// admits one probe once the cooldown elapsed; a half-open breaker admits
+// nothing while that probe is still in flight.
+func (b *Breaker) Allow() bool {
+	allowed, _ := b.AllowProbe()
+	return allowed
 }
 
 // Success closes the breaker and clears the consecutive failure count.

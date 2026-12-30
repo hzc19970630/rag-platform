@@ -202,6 +202,7 @@ type fakePGRecorder struct {
 	setConfigs             int
 	failExecPattern        string
 	failCommit             bool
+	transientBeginErrs     []error
 	transientSetConfigErrs []error
 }
 
@@ -212,6 +213,7 @@ func (r *fakePGRecorder) reset() {
 	r.setConfigs = 0
 	r.failExecPattern = ""
 	r.failCommit = false
+	r.transientBeginErrs = nil
 	r.transientSetConfigErrs = nil
 }
 
@@ -250,10 +252,20 @@ type fakePGConn struct{ rec *fakePGRecorder }
 func (c *fakePGConn) Prepare(string) (driver.Stmt, error) { return fakePGStmt{}, nil }
 func (c *fakePGConn) Close() error                        { return nil }
 func (c *fakePGConn) Begin() (driver.Tx, error) {
+	if len(c.rec.transientBeginErrs) > 0 {
+		err := c.rec.transientBeginErrs[0]
+		c.rec.transientBeginErrs = c.rec.transientBeginErrs[1:]
+		return nil, err
+	}
 	c.rec.begins++
 	return &fakePGTx{rec: c.rec}, nil
 }
 func (c *fakePGConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	if len(c.rec.transientBeginErrs) > 0 {
+		err := c.rec.transientBeginErrs[0]
+		c.rec.transientBeginErrs = c.rec.transientBeginErrs[1:]
+		return nil, err
+	}
 	c.rec.begins++
 	return &fakePGTx{rec: c.rec}, nil
 }
@@ -332,4 +344,217 @@ func TestBeginRequestTxSweepsStalePoolConnections(t *testing.T) {
 	}
 	finish(nil)
 	_ = reqCtx
+}
+
+func TestInTxSweepsStalePoolConnectionsAndRollsBackOnPanic(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	rec := &fakePGRecorder{
+		transientBeginErrs: []error{
+			errors.New("read tcp: connection reset by peer"),
+		},
+		transientSetConfigErrs: []error{
+			errors.New("ERROR: cannot execute SELECT in a read-only transaction (SQLSTATE 25006)"),
+			io.EOF,
+		},
+	}
+	db := openFakePostgresDB(t, rec)
+	fnCalls := 0
+	err := InTx(context.Background(), db, "t-ha", func(tx *gorm.DB) error {
+		fnCalls++
+		return tx.Create(&scopedRow{ID: "r-ha", TenantID: "t-ha"}).Error
+	})
+	if err != nil {
+		t.Fatalf("InTx should recover from stale pool connections before executing fn, got: %v", err)
+	}
+	if fnCalls != 1 || rec.begins != 3 || rec.rollbacks != 2 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("unexpected InTx HA failover counters: fnCalls=%d rec=%+v", fnCalls, rec)
+	}
+
+	// Panic inside fn must roll back the transaction cleanly.
+	rec.reset()
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_ = InTx(context.Background(), db, "t-ha", func(*gorm.DB) error {
+			panic("callback boom")
+		})
+	}()
+	if !panicked {
+		t.Fatal("expected panic to propagate out of InTx")
+	}
+	if rec.begins != 1 || rec.rollbacks != 1 || rec.commits != 0 {
+		t.Fatalf("panic in InTx must roll back cleanly, got %+v", rec)
+	}
+}
+
+func TestStartOperationTxSweepsStaleConnectionsAndCleansLeakedState(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	rec := &fakePGRecorder{
+		transientBeginErrs: []error{
+			errors.New("broken pipe"),
+		},
+		transientSetConfigErrs: []error{
+			errors.New("FATAL: terminating connection due to administrator command (SQLSTATE 57P01)"),
+		},
+	}
+	db := openFakePostgresDB(t, rec)
+	InstallOperationTxCallbacks(db)
+
+	var rows []scopedRow
+	ctx := WithTenant(context.Background(), "t-op-ha")
+	if err := db.WithContext(ctx).Find(&rows).Error; err != nil {
+		t.Fatalf("standalone Find should retry stale pool conn in startOperationTx, got: %v", err)
+	}
+	if rec.begins != 2 || rec.rollbacks != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("unexpected startOperationTx failover counters: %+v", rec)
+	}
+
+	// Simulate leaked operation tx state (e.g. a panic between begin and end callbacks).
+	rec.reset()
+	leakedSession := db.WithContext(ctx)
+	startOperationTx(leakedSession, "t-op-ha")
+	if !inTransaction(leakedSession) {
+		t.Fatal("expected operation tx to be attached to statement")
+	}
+	// Starting a new op tx (or explicit cleanup) must roll back the leaked tx and restore pool.
+	startOperationTx(leakedSession, "t-op-ha")
+	if rec.rollbacks != 1 {
+		t.Fatalf("expected leaked operation tx to be rolled back, got rollbacks=%d", rec.rollbacks)
+	}
+	endOperationTx(leakedSession)
+	if rec.commits != 1 || inTransaction(leakedSession) {
+		t.Fatalf("expected second op tx to commit and restore pool, got %+v inTx=%v", rec, inTransaction(leakedSession))
+	}
+}
+
+func TestShadowModeSetConfigOnlyRunsInsideTransaction(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeShadow)); err != nil {
+		t.Fatalf("configure shadow mode: %v", err)
+	}
+	rec := &fakePGRecorder{}
+	db := openFakePostgresDB(t, rec)
+
+	// Outside a transaction, Scoped and SetContext must NOT issue autocommit set_config(..., true).
+	if _, err := Scoped(db, "t-shadow"); err != nil {
+		t.Fatalf("Scoped outside tx in shadow mode: %v", err)
+	}
+	if err := SetContext(db, "t-shadow"); err != nil {
+		t.Fatalf("SetContext outside tx in shadow mode: %v", err)
+	}
+	if rec.setConfigs != 0 {
+		t.Fatalf("shadow mode outside tx must not run set_config(..., true), got %d", rec.setConfigs)
+	}
+
+	// Inside a transaction, both Scoped and SetContext apply set_config(..., true).
+	tx := db.Begin()
+	if tx.Error != nil {
+		t.Fatalf("begin tx: %v", tx.Error)
+	}
+	if _, err := Scoped(tx, "t-shadow"); err != nil {
+		t.Fatalf("Scoped inside tx in shadow mode: %v", err)
+	}
+	if err := SetContext(tx, "t-shadow"); err != nil {
+		t.Fatalf("SetContext inside tx in shadow mode: %v", err)
+	}
+	_ = tx.Rollback().Error
+	if rec.setConfigs != 2 {
+		t.Fatalf("shadow mode inside tx must issue set_config, got %d", rec.setConfigs)
+	}
+}
+
+func TestStandaloneWritesWithDefaultTransactionsSweepStaleConnections(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	rec := &fakePGRecorder{
+		transientBeginErrs: []error{
+			errors.New("read tcp: connection reset by peer"),
+		},
+		transientSetConfigErrs: []error{
+			errors.New("ERROR: cannot execute SELECT in a read-only transaction (SQLSTATE 25006)"),
+		},
+	}
+	sqlDB := sql.OpenDB(&fakePGConnector{rec: rec})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	// Mirror production persistence.Open: SkipDefaultTransaction is FALSE.
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing:   true,
+		SkipDefaultTransaction: false,
+		Logger:                 logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake postgres default-tx db: %v", err)
+	}
+	InstallOperationTxCallbacks(db)
+
+	ctx := WithTenant(context.Background(), "t-default-tx")
+	if err := db.WithContext(ctx).Create(&scopedRow{ID: "r1", TenantID: "t-default-tx"}).Error; err != nil {
+		t.Fatalf("standalone Create with SkipDefaultTransaction=false must sweep stale conns, got: %v", err)
+	}
+	if rec.begins != 2 || rec.rollbacks != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("unexpected Create failover counters: %+v", rec)
+	}
+
+	// Update and Delete also run inside our op tx with stale-connection retry.
+	rec.reset()
+	rec.transientSetConfigErrs = []error{io.EOF}
+	if err := db.WithContext(ctx).Model(&scopedRow{}).Where("id = ?", "r1").Update("tenant_id", "t-default-tx").Error; err != nil {
+		t.Fatalf("standalone Update must sweep stale conns, got: %v", err)
+	}
+	if rec.begins != 2 || rec.rollbacks != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("unexpected Update failover counters: %+v", rec)
+	}
+
+	rec.reset()
+	rec.transientBeginErrs = []error{errors.New("broken pipe")}
+	if err := db.WithContext(ctx).Where("id = ?", "r1").Delete(&scopedRow{}).Error; err != nil {
+		t.Fatalf("standalone Delete must sweep stale conns, got: %v", err)
+	}
+	if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("unexpected Delete failover counters: %+v", rec)
+	}
+}
+
+func TestNilContextHandledSafelyInInTxAndBeginRequestTx(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	rec := &fakePGRecorder{}
+	db := openFakePostgresDB(t, rec)
+
+	if WithTenant(nil, "t-nil") == nil {
+		t.Fatal("WithTenant(nil) must return a non-nil context")
+	}
+	if err := InTx(nil, db, "t-nil", func(tx *gorm.DB) error {
+		return tx.Create(&scopedRow{ID: "r-nil", TenantID: "t-nil"}).Error
+	}); err != nil {
+		t.Fatalf("InTx(nil) failed: %v", err)
+	}
+	reqCtx, finish, err := BeginRequestTx(nil, db, "t-nil")
+	if err != nil {
+		t.Fatalf("BeginRequestTx(nil) failed: %v", err)
+	}
+	if !RequestTxActive(reqCtx) {
+		t.Fatal("expected active request tx from BeginRequestTx(nil)")
+	}
+	finish(nil)
 }

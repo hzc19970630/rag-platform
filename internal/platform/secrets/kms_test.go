@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func testKeyBase64(t *testing.T) string {
@@ -194,7 +195,7 @@ func TestVaultTransitKMSEnvelope(t *testing.T) {
 		case "/v1/transit/keys/rag-kek":
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"data": map[string]any{"name": "rag-kek", "latest_version": latestVersion},
+				"data": map[string]any{"name": "rag-kek", "latest_version": latestVersion, "derived": true},
 			})
 		case "/v1/transit/encrypt/rag-kek":
 			var req struct {
@@ -202,6 +203,10 @@ func TestVaultTransitKMSEnvelope(t *testing.T) {
 				Context   string `json:"context"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Context == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			ct := "vault:v" + string(rune('0'+latestVersion)) + ":" + req.Plaintext + ":" + req.Context
 			stored[ct] = req.Plaintext
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -213,7 +218,7 @@ func TestVaultTransitKMSEnvelope(t *testing.T) {
 				Context    string `json:"context"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			if !strings.HasSuffix(req.Ciphertext, ":"+req.Context) {
+			if req.Context == "" || !strings.HasSuffix(req.Ciphertext, ":"+req.Context) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -358,5 +363,238 @@ func TestKeyManagerValidationAndErrors(t *testing.T) {
 	}
 	if _, err := badVault.UnwrapKey(context.Background(), []byte("ct"), "k@v1", nil); err == nil {
 		t.Fatalf("expected vault UnwrapKey error on 500")
+	}
+}
+
+func TestDEKCacheZeroizesOnExpiryEvictionAndOverwrite(t *testing.T) {
+	c := newDEKCache(10 * time.Millisecond)
+	now := time.Now()
+
+	assertAllZero := func(label string, b []byte) {
+		t.Helper()
+		for i, v := range b {
+			if v != 0 {
+				t.Fatalf("%s: byte %d not zeroized (got 0x%x)", label, i, v)
+			}
+		}
+	}
+
+	// 1. Expiration zeroizes cached DEK slice in place.
+	c.set("exp-key", []byte("0123456789abcdef0123456789abcdef"), now)
+	expRef := c.entries["exp-key"].Value.(*cachedDEK).dek
+	if _, hit := c.get("exp-key", now.Add(20*time.Millisecond)); hit {
+		t.Fatal("expected expired entry miss")
+	}
+	assertAllZero("expiry", expRef)
+
+	// 2. Overwrite zeroizes previous DEK slice in place.
+	c.set("dup-key", []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), now)
+	oldRef := c.entries["dup-key"].Value.(*cachedDEK).dek
+	c.set("dup-key", []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), now)
+	assertAllZero("overwrite", oldRef)
+
+	// 3. LRU eviction zeroizes evicted DEK slice in place.
+	c.set("evict-me", []byte("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"), now)
+	evictRef := c.entries["evict-me"].Value.(*cachedDEK).dek
+	for i := 0; i < maxDEKCacheSize+10; i++ {
+		c.set("fill-"+time.Duration(i).String(), []byte("11111111111111111111111111111111"), now)
+	}
+	assertAllZero("eviction", evictRef)
+}
+
+func TestVaultTransitRejectsPathTraversalAndKeyMismatch(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	km, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  server.URL,
+		VaultToken: "tok",
+		VaultMount: "transit",
+		VaultKey:   "rag-kek",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager: %v", err)
+	}
+
+	maliciousKeys := []string{
+		"../sys/raw@v1",
+		"../../sys/mounts@v1",
+		"rag-kek/../../secret@v1",
+		"other-tenant-key@v1",
+		"other-tenant-key",
+		"rag-kek?foo=bar@v1",
+		"rag-kek#frag@v1",
+		"rag-kek%2f..@v1",
+	}
+	for _, kid := range maliciousKeys {
+		if _, err := km.UnwrapKey(context.Background(), []byte("vault:v1:abc"), kid, []byte("aad")); err == nil {
+			t.Fatalf("expected UnwrapKey(%q) to be rejected", kid)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("malicious key names must be rejected before issuing HTTP requests, saw %d requests", requests)
+	}
+
+	// Constructor also rejects traversal in VaultMount / VaultKey.
+	if _, err := NewKeyManager(KMSOptions{Provider: KMSProviderVault, VaultAddr: server.URL, VaultToken: "tok", VaultMount: "../sys", VaultKey: "rag-kek"}); err == nil {
+		t.Fatal("expected traversal VaultMount to be rejected")
+	}
+	if _, err := NewKeyManager(KMSOptions{Provider: KMSProviderVault, VaultAddr: server.URL, VaultToken: "tok", VaultMount: "transit", VaultKey: "../other"}); err == nil {
+		t.Fatal("expected traversal VaultKey to be rejected")
+	}
+}
+
+func TestVaultTransitDerivedAndNonDerivedContextHandling(t *testing.T) {
+	// Non-derived Vault key rejects any request carrying "context" (real Vault behavior).
+	nonDerivedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/transit/keys/plain-kek":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"latest_version": 1, "derived": false}})
+		case "/v1/transit/encrypt/plain-kek":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if _, hasCtx := body["context"]; hasCtx {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"errors":["context cannot be provided for non-derived keys"]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ciphertext": "vault:v1:" + body["plaintext"].(string), "key_version": 1}})
+		case "/v1/transit/decrypt/plain-kek":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if _, hasCtx := body["context"]; hasCtx {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"errors":["context cannot be provided for non-derived keys"]}`))
+				return
+			}
+			pt := strings.TrimPrefix(body["ciphertext"].(string), "vault:v1:")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"plaintext": pt}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer nonDerivedServer.Close()
+
+	km, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  nonDerivedServer.URL,
+		VaultToken: "tok",
+		VaultMount: "transit",
+		VaultKey:   "plain-kek",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager non-derived: %v", err)
+	}
+	if err := km.Ready(context.Background()); err != nil {
+		t.Fatalf("Ready non-derived: %v", err)
+	}
+	dek := []byte("0123456789abcdef0123456789abcdef")
+	wrapped, kid, err := km.WrapKey(context.Background(), dek, []byte("v3:vault"))
+	if err != nil {
+		t.Fatalf("WrapKey non-derived: %v", err)
+	}
+	got, err := km.UnwrapKey(context.Background(), wrapped, kid, []byte("v3:vault"))
+	if err != nil || string(got) != string(dek) {
+		t.Fatalf("UnwrapKey non-derived: %q %v", string(got), err)
+	}
+
+	// Derived Vault key requires "context" and auto-enables via Ready() or VaultDerived.
+	derivedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/transit/keys/derived-kek":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"latest_version": 1, "derived": true}})
+		case "/v1/transit/encrypt/derived-kek":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["context"] == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ciphertext": "vault:v1:" + body["plaintext"] + "|" + body["context"], "key_version": 1}})
+		case "/v1/transit/decrypt/derived-kek":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["context"] == "" || !strings.HasSuffix(body["ciphertext"], "|"+body["context"]) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			pt := strings.TrimSuffix(strings.TrimPrefix(body["ciphertext"], "vault:v1:"), "|"+body["context"])
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"plaintext": pt}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer derivedServer.Close()
+
+	derivedKM, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  derivedServer.URL,
+		VaultToken: "tok",
+		VaultMount: "transit",
+		VaultKey:   "derived-kek",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager derived: %v", err)
+	}
+	// Do NOT call Ready() first: WrapKey/UnwrapKey must lazily probe key metadata
+	// once and discover derived=true automatically.
+	wrapped2, kid2, err := derivedKM.WrapKey(context.Background(), dek, []byte("v3:vault"))
+	if err != nil {
+		t.Fatalf("WrapKey derived (lazy probe): %v", err)
+	}
+	got2, err := derivedKM.UnwrapKey(context.Background(), wrapped2, kid2, []byte("v3:vault"))
+	if err != nil || string(got2) != string(dek) {
+		t.Fatalf("UnwrapKey derived: %q %v", string(got2), err)
+	}
+	if _, err := derivedKM.UnwrapKey(context.Background(), wrapped2, kid2, []byte("wrong-aad")); err == nil {
+		t.Fatal("expected derived key context mismatch error")
+	}
+}
+
+func TestKMSErrorBodiesAreTruncatedAndSanitized(t *testing.T) {
+	hugeBody := "错误详情：\r\n\t" + strings.Repeat("密钥服务异常", 120) + "END_SENTINEL"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(hugeBody))
+	}))
+	defer server.Close()
+
+	vaultKM, _ := NewKeyManager(KMSOptions{Provider: KMSProviderVault, VaultAddr: server.URL, VaultToken: "tok", VaultKey: "k"})
+	err := vaultKM.Ready(context.Background())
+	if err == nil {
+		t.Fatal("expected vault error")
+	}
+	if len(err.Error()) > 400 || strings.Contains(err.Error(), "END_SENTINEL") || strings.ContainsAny(err.Error(), "\r\n\t") || !utf8.ValidString(err.Error()) {
+		t.Fatalf("vault error body was not safely sanitized/truncated as valid UTF-8: len=%d err=%q", len(err.Error()), err.Error())
+	}
+
+	httpKM, _ := NewKeyManager(KMSOptions{Provider: KMSProviderHTTP, HTTPEndpoint: server.URL, KeyID: "k"})
+	err = httpKM.Ready(context.Background())
+	if err == nil {
+		t.Fatal("expected http kms error")
+	}
+	if len(err.Error()) > 400 || strings.Contains(err.Error(), "END_SENTINEL") || strings.ContainsAny(err.Error(), "\r\n\t") || !utf8.ValidString(err.Error()) {
+		t.Fatalf("http kms error body was not safely sanitized/truncated as valid UTF-8: len=%d err=%q", len(err.Error()), err.Error())
+	}
+
+	// Nil SM2KeyManager / nil signer must return safe empty/error values without panicking.
+	var nilSM2 *SM2KeyManager
+	if nilSM2.KeyID() != "" {
+		t.Fatalf("nil SM2KeyManager KeyID = %q, want empty", nilSM2.KeyID())
+	}
+	if _, _, err := nilSM2.WrapKey(context.Background(), []byte("0123456789abcdef"), nil); err == nil {
+		t.Fatal("expected error from nil SM2KeyManager.WrapKey")
+	}
+	emptySM2 := &SM2KeyManager{}
+	if emptySM2.KeyID() != "" {
+		t.Fatalf("empty SM2KeyManager KeyID = %q, want empty", emptySM2.KeyID())
+	}
+	if _, _, err := emptySM2.WrapKey(context.Background(), []byte("0123456789abcdef"), nil); err == nil {
+		t.Fatal("expected error from empty SM2KeyManager.WrapKey")
 	}
 }

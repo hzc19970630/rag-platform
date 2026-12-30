@@ -163,3 +163,19 @@ func TestClearVersionRejectsEmptyURL(t *testing.T) {
 		t.Fatalf("empty URL must fail")
 	}
 }
+
+func TestClientSendsBearerTokenWhenConfigured(t *testing.T) {
+	var authHeader string
+	client, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		authHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"columns":[],"rows":[],"rowCount":0,"returnedRows":0,"truncated":false,"elapsedMs":1}`))
+	})
+	client.WithAuthToken("secret-tablehouse-token")
+	if _, err := client.RunTableSQL(context.Background(), ports.TableMaterializeTarget{}, "Sheet1", ports.ColumnarSQLQuery{SQL: "SELECT 1"}); err != nil {
+		t.Fatalf("RunTableSQL failed: %v", err)
+	}
+	if authHeader != "Bearer secret-tablehouse-token" {
+		t.Fatalf("Authorization = %q, want Bearer token", authHeader)
+	}
+}

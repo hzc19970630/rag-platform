@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/platform/circuitbreaker"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
 
@@ -106,5 +108,210 @@ func TestFallbackReasonClassification(t *testing.T) {
 				t.Fatalf("FallbackReason(%v) = (%q, %v), want (%q, %v)", tc.err, reason, ok, tc.wantCode, tc.wantOK)
 			}
 		})
+	}
+}
+
+func newGuardWithFakeClock(cfg Config, now func() time.Time) *Guard {
+	g := New(cfg)
+	g.breaker = circuitbreaker.New(circuitbreaker.Config{
+		FailureThreshold: g.cfg.FailureThreshold,
+		Cooldown:         g.cfg.Cooldown,
+		Now:              now,
+	})
+	g.sleep = func(context.Context, time.Duration) error { return nil }
+	return g
+}
+
+func TestGuardHalfOpenProbeReleasePreventsPermanentLockout(t *testing.T) {
+	t.Run("bulkhead timeout during half-open probe", func(t *testing.T) {
+		current := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+		guard := newGuardWithFakeClock(Config{
+			FailureThreshold:       1,
+			Cooldown:               10 * time.Second,
+			MaxConcurrentPerTenant: 1,
+			MaxAttempts:            1,
+		}, func() time.Time { return current })
+
+		// Trip the breaker open.
+		_ = guard.Do(context.Background(), func(context.Context) error {
+			return ProviderStatusError(503, "unavailable")
+		})
+		// Advance past cooldown so the next call enters half-open probe.
+		current = current.Add(15 * time.Second)
+
+		// Saturate tenant-a bulkhead so acquire() fails with DeadlineExceeded during probe.
+		ctxA := tenantdb.WithTenant(context.Background(), "tenant-a")
+		releaseA, err := guard.acquire(ctxA)
+		if err != nil {
+			t.Fatalf("acquire tenant-a: %v", err)
+		}
+		timeoutCtx, cancel := context.WithTimeout(ctxA, 10*time.Millisecond)
+		defer cancel()
+		err = guard.Do(timeoutCtx, func(context.Context) error { return nil })
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("probe bulkhead timeout = %v, want DeadlineExceeded", err)
+		}
+		releaseA()
+
+		// Breaker must have released the half-open probe slot so the next call succeeds and closes it.
+		if err := guard.Do(ctxA, func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("breaker permanently locked out after probe bulkhead timeout: %v", err)
+		}
+	})
+
+	t.Run("context canceled during half-open probe", func(t *testing.T) {
+		current := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+		guard := newGuardWithFakeClock(Config{
+			FailureThreshold: 1,
+			Cooldown:         10 * time.Second,
+			MaxAttempts:      2,
+		}, func() time.Time { return current })
+
+		_ = guard.Do(context.Background(), func(context.Context) error {
+			return ProviderStatusError(500, "down")
+		})
+		current = current.Add(15 * time.Second)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		err := guard.Do(ctx, func(context.Context) error {
+			cancel()
+			return Retryable(errors.New("aborted"))
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled probe = %v, want context.Canceled", err)
+		}
+
+		if err := guard.Do(context.Background(), func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("breaker permanently locked out after probe cancellation: %v", err)
+		}
+	})
+
+	t.Run("panic during half-open probe", func(t *testing.T) {
+		current := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+		guard := newGuardWithFakeClock(Config{
+			FailureThreshold: 1,
+			Cooldown:         10 * time.Second,
+			MaxAttempts:      1,
+		}, func() time.Time { return current })
+
+		_ = guard.Do(context.Background(), func(context.Context) error {
+			return ProviderStatusError(502, "bad gateway")
+		})
+		current = current.Add(15 * time.Second)
+
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			_ = guard.Do(context.Background(), func(context.Context) error {
+				panic("adapter bug")
+			})
+		}()
+		if !panicked {
+			t.Fatal("expected panic to propagate")
+		}
+
+		if err := guard.Do(context.Background(), func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("breaker permanently locked out after probe panic: %v", err)
+		}
+	})
+}
+
+func TestGuardDoesNotTripCircuitOnClientValidationOrAuthErrors(t *testing.T) {
+	guard := New(Config{FailureThreshold: 2, MaxAttempts: 1})
+	guard.sleep = func(context.Context, time.Duration) error { return nil }
+
+	clientErrors := []error{
+		ProviderStatusError(400, "invalid prompt"),
+		ProviderStatusError(401, "invalid api key"),
+		ProviderStatusError(403, "forbidden"),
+		ProviderStatusError(404, "model not found"),
+		ProviderStatusError(422, "unprocessable"),
+		apperror.Invalidf("bad input"),
+		apperror.ErrForbidden,
+		apperror.ErrEgressDenied,
+	}
+	for _, clientErr := range clientErrors {
+		err := guard.Do(context.Background(), func(context.Context) error { return clientErr })
+		if !errors.Is(err, clientErr) {
+			t.Fatalf("Do(%v) = %v, want original error", clientErr, err)
+		}
+	}
+
+	// Circuit must still be closed after repeated deterministic client errors.
+	if err := guard.Do(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("client errors must not open circuit breaker, got: %v", err)
+	}
+
+	// 429 and 5xx still trip the breaker as expected.
+	_ = guard.Do(context.Background(), func(context.Context) error { return ProviderStatusError(429, "rate limit") })
+	_ = guard.Do(context.Background(), func(context.Context) error { return ProviderStatusError(503, "down") })
+	if err := guard.Do(context.Background(), func(context.Context) error { return nil }); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen after 429 + 503, got %v", err)
+	}
+}
+
+func TestStaleClosedCallCancelDoesNotClearActiveHalfOpenProbe(t *testing.T) {
+	var clockNano atomic.Int64
+	baseTime := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	clockNano.Store(baseTime.UnixNano())
+	guard := newGuardWithFakeClock(Config{
+		FailureThreshold: 1,
+		Cooldown:         10 * time.Second,
+		MaxAttempts:      1,
+	}, func() time.Time { return time.Unix(0, clockNano.Load()) })
+
+	// Goroutine A enters while the breaker is CLOSED (not a half-open probe).
+	startedA := make(chan struct{})
+	releaseA := make(chan struct{})
+	doneA := make(chan error, 1)
+	ctxA, cancelA := context.WithCancel(context.Background())
+	go func() {
+		doneA <- guard.Do(ctxA, func(context.Context) error {
+			close(startedA)
+			<-releaseA
+			return ctxA.Err()
+		})
+	}()
+	<-startedA
+
+	// Another call trips the breaker open, and cooldown elapses.
+	_ = guard.Do(context.Background(), func(context.Context) error {
+		return ProviderStatusError(503, "down")
+	})
+	clockNano.Store(baseTime.Add(15 * time.Second).UnixNano())
+
+	// Goroutine C acquires the exclusive half-open probe slot.
+	startedC := make(chan struct{})
+	releaseC := make(chan struct{})
+	doneC := make(chan error, 1)
+	go func() {
+		doneC <- guard.Do(context.Background(), func(context.Context) error {
+			close(startedC)
+			<-releaseC
+			return nil
+		})
+	}()
+	<-startedC
+
+	// Goroutine A now cancels and exits. Because A was NOT the half-open probe,
+	// it must NOT clear C's exclusive probe lock.
+	cancelA()
+	close(releaseA)
+	if err := <-doneA; !errors.Is(err, context.Canceled) {
+		t.Fatalf("stale closed call = %v, want context.Canceled", err)
+	}
+
+	// Goroutine D must still see ErrCircuitOpen while C is probing.
+	if err := guard.Do(context.Background(), func(context.Context) error { return nil }); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("concurrent call during active half-open probe = %v, want ErrCircuitOpen", err)
+	}
+
+	close(releaseC)
+	if err := <-doneC; err != nil {
+		t.Fatalf("half-open probe C failed: %v", err)
 	}
 }

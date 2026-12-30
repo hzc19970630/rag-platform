@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"strings"
+
+	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 )
 
 // LimitsConfig is the operational policy surface: request and tenant limits,
@@ -77,7 +79,19 @@ type ProjectionConfig struct {
 }
 
 func (c ConnectorConfig) Validate(appEnv string) error {
-	if strings.TrimSpace(c.EncryptionKey) == "" && strings.TrimSpace(c.EncryptionKeys) == "" {
+	return c.ValidateWithKMS(appEnv, "")
+}
+
+// ValidateWithKMS validates connector settings while allowing empty local keys
+// when an external KMS provider (vault, http, or sm2) handles envelope wrapping,
+// matching secrets.NewKeyringWithOptions.
+func (c ConnectorConfig) ValidateWithKMS(appEnv, kmsProvider string) error {
+	externalKMS := false
+	switch strings.ToLower(strings.TrimSpace(kmsProvider)) {
+	case secrets.KMSProviderVault, secrets.KMSProviderHTTP, secrets.KMSProviderSM2:
+		externalKMS = true
+	}
+	if !externalKMS && strings.TrimSpace(c.EncryptionKey) == "" && strings.TrimSpace(c.EncryptionKeys) == "" {
 		return fmt.Errorf("CONNECTOR_ENCRYPTION_KEY or CONNECTOR_ENCRYPTION_KEYS is required")
 	}
 	if strings.TrimSpace(c.EncryptionKeys) != "" && strings.TrimSpace(c.ActiveKeyID) == "" {

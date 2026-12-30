@@ -108,3 +108,21 @@ func TestBreakerReleaseAllowsAnotherProbeWithoutCounting(t *testing.T) {
 		t.Fatalf("release must not leave the breaker open")
 	}
 }
+
+func TestBreakerAllowProbeDistinguishesClosedFromHalfOpenProbe(t *testing.T) {
+	breaker, clock := newTestBreaker(1, time.Minute)
+	if allowed, isProbe := breaker.AllowProbe(); !allowed || isProbe {
+		t.Fatalf("closed breaker AllowProbe = (%v, %v), want (true, false)", allowed, isProbe)
+	}
+	breaker.Failure()
+	if allowed, isProbe := breaker.AllowProbe(); allowed || isProbe {
+		t.Fatalf("open breaker AllowProbe = (%v, %v), want (false, false)", allowed, isProbe)
+	}
+	clock.Advance(time.Minute)
+	if allowed, isProbe := breaker.AllowProbe(); !allowed || !isProbe {
+		t.Fatalf("half-open probe AllowProbe = (%v, %v), want (true, true)", allowed, isProbe)
+	}
+	if allowed, isProbe := breaker.AllowProbe(); allowed || isProbe {
+		t.Fatalf("second half-open AllowProbe while probing = (%v, %v), want (false, false)", allowed, isProbe)
+	}
+}

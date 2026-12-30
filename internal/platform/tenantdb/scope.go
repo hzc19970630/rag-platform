@@ -87,12 +87,15 @@ func Scoped(db *gorm.DB, tenantID string) (*gorm.DB, error) {
 	} else {
 		db = db.WithContext(ctx)
 	}
-	// In enforce mode outside an active transaction, InstallRequestTxCallbacks
-	// opens a short operation transaction and applies app.tenant_id before the
-	// statement runs. When an outer InTx already set app.tenant_id for this
-	// tenant, skip a redundant set_config round-trip.
+	// set_config('app.tenant_id', ?, true) is transaction-local (SET LOCAL), so
+	// executing it outside an active transaction commits and discards the setting
+	// immediately while wasting a round-trip on a random pooled connection.
+	// In enforce mode outside a transaction, InstallRequestTxCallbacks opens a
+	// short operation transaction and applies app.tenant_id before the SQL runs.
+	// When an outer InTx already set app.tenant_id for this tenant, skip a
+	// redundant set_config round-trip.
 	if CurrentRLSMode() != RLSModeOff && isPostgres(db) &&
-		(inTransaction(db) || CurrentRLSMode() == RLSModeShadow) &&
+		inTransaction(db) &&
 		TxTenantFrom(ctx) != tenantID {
 		if err := setTenantContext(db, tenantID); err != nil {
 			return nil, err
@@ -121,7 +124,7 @@ func SetContext(db *gorm.DB, tenantID string) error {
 	if err := Require(tenantID); err != nil {
 		return err
 	}
-	if CurrentRLSMode() == RLSModeOff || !isPostgres(db) {
+	if CurrentRLSMode() == RLSModeOff || !isPostgres(db) || !inTransaction(db) {
 		return nil
 	}
 	return setTenantContext(db, tenantID)

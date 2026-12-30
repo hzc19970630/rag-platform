@@ -179,7 +179,7 @@ func TestValidateProductionRejectsLocalGenerationAndMissingPrompts(t *testing.T)
 		"EMBEDDING_BASE_URL":  "https://api.example.com/v1",
 		"LLM_EMBEDDING_MODEL": "bge-m3",
 		// M5 requires a connector credential key whenever the API or worker starts.
-		"CONNECTOR_ENCRYPTION_KEY": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+		"CONNECTOR_ENCRYPTION_KEY": "cHJvZC1jb25uZWN0b3Ita2V5LTAxMjM0NTY3ODlhYmM=",
 		// M4 requires OIDC in production.
 		"OIDC_ENABLED":       "true",
 		"OIDC_ISSUER":        "https://idp.example.com",
