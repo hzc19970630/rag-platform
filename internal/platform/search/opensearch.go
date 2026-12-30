@@ -1,0 +1,1022 @@
+package search
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
+	"github.com/hzc19970630/rag-platform/internal/status"
+)
+
+const (
+	defaultOpenSearchIndexPrefix = "rag_platform"
+	defaultOpenSearchTimeout     = 10 * time.Second
+	maxOpenSearchResponseBytes   = 8 << 20 // 8 MiB response ceiling
+	maxOpenSearchErrorSnippet    = 512
+	maxOpenSearchBulkBatch       = 500
+)
+
+// openSearchIndexNamePattern enforces lowercase ASCII OpenSearch/Elasticsearch
+// index naming rules and eliminates path traversal ("..", "/", "?", "#") or
+// wildcard ("*") injection in request URLs.
+var openSearchIndexNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// OpenSearchAllowedDocumentsFunc optionally resolves the exact set of D4
+// source-ACL-enforced document IDs readable by a subject from an authoritative
+// store (e.g. PostgreSQL document_source_acls) at query time. When nil, the
+// OpenSearch adapter matches indexed `allowed_principals` tokens directly and
+// fails closed whenever no caller principals are present.
+type OpenSearchAllowedDocumentsFunc func(ctx context.Context, tenantID string, kbIDs []string, subjectID string, departmentIDs, groupIDs []string) ([]string, error)
+
+// OpenSearchOptions configures OpenSearchSearcher for OpenSearch 2.x/3.x and
+// Elasticsearch 8.x REST JSON APIs.
+type OpenSearchOptions struct {
+	Endpoints   []string
+	IndexPrefix string
+	Username    string
+	Password    string
+	APIKey      string
+	Timeout     time.Duration
+	HTTPClient  *http.Client
+	Guard       *resilience.Guard
+	// AllowedDocumentIDsFunc optionally supplies live D4 allowed document IDs
+	// for source_acl_enforced filtering.
+	AllowedDocumentIDsFunc OpenSearchAllowedDocumentsFunc
+}
+
+// IndexableChunk is the denormalized chunk document mirrored into OpenSearch.
+// Scope and ACL attributes are stored as keyword/boolean fields so every
+// authorization constraint pushes down into bool.filter.
+type IndexableChunk struct {
+	ChunkID           string   `json:"chunk_id"`
+	ChunkRevision     int      `json:"chunk_revision"`
+	TenantID          string   `json:"tenant_id"`
+	KnowledgeBaseID   string   `json:"knowledge_base_id"`
+	DocumentID        string   `json:"document_id"`
+	DocumentVersionID string   `json:"document_version_id"`
+	ParentID          string   `json:"parent_id,omitempty"`
+	Ordinal           int      `json:"ordinal"`
+	Content           string   `json:"content"`
+	ContentHash       string   `json:"content_hash"`
+	HeadingPath       string   `json:"heading_path,omitempty"`
+	PageNumber        int      `json:"page_number"`
+	SourcePath        string   `json:"source_path,omitempty"`
+	Status            string   `json:"status"`
+	FolderID          string   `json:"folder_id,omitempty"`
+	FolderPath        string   `json:"folder_path,omitempty"`
+	TagIDs            []string `json:"tag_ids,omitempty"`
+	SourceACLEnforced bool     `json:"source_acl_enforced"`
+	AllowedPrincipals []string `json:"allowed_principals,omitempty"`
+}
+
+// IndexableKnowledgeRecord is one published wiki page mirrored into the
+// `<prefix>_knowledge` OpenSearch index.
+type IndexableKnowledgeRecord struct {
+	PageID          string `json:"page_id"`
+	VersionID       string `json:"version_id"`
+	TenantID        string `json:"tenant_id"`
+	KnowledgeBaseID string `json:"knowledge_base_id"`
+	Title           string `json:"title"`
+	Content         string `json:"content"`
+	ACLVersion      int64  `json:"acl_version"`
+	Status          string `json:"status"`
+}
+
+// OpenSearchSearcher implements keyword search and indexing against OpenSearch
+// 2.x/3.x and Elasticsearch 8.x REST endpoints.
+type OpenSearchSearcher struct {
+	endpoints              []string
+	chunksIndex            string
+	knowledgeIndex         string
+	username               string
+	password               string
+	apiKey                 string
+	client                 *http.Client
+	guard                  *resilience.Guard
+	allowedDocumentIDsFunc OpenSearchAllowedDocumentsFunc
+	nextEndpoint           atomic.Uint64
+}
+
+func NewOpenSearchSearcher(opts OpenSearchOptions) (*OpenSearchSearcher, error) {
+	endpoints, err := normalizeOpenSearchEndpoints(opts.Endpoints)
+	if err != nil {
+		return nil, err
+	}
+	prefix := strings.TrimSpace(opts.IndexPrefix)
+	if prefix == "" {
+		prefix = defaultOpenSearchIndexPrefix
+	}
+	if err := validateOpenSearchIndexName(prefix); err != nil {
+		return nil, fmt.Errorf("opensearch index prefix: %w", err)
+	}
+	chunksIndex := prefix + "_chunks"
+	knowledgeIndex := prefix + "_knowledge"
+	if err := validateOpenSearchIndexName(chunksIndex); err != nil {
+		return nil, fmt.Errorf("opensearch chunks index: %w", err)
+	}
+	if err := validateOpenSearchIndexName(knowledgeIndex); err != nil {
+		return nil, fmt.Errorf("opensearch knowledge index: %w", err)
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultOpenSearchTimeout
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: timeout}
+	}
+	guard := opts.Guard
+	if guard == nil {
+		guard = resilience.New(resilience.DefaultConfig())
+	}
+	return &OpenSearchSearcher{
+		endpoints:              endpoints,
+		chunksIndex:            chunksIndex,
+		knowledgeIndex:         knowledgeIndex,
+		username:               strings.TrimSpace(opts.Username),
+		password:               opts.Password,
+		apiKey:                 strings.TrimSpace(opts.APIKey),
+		client:                 httpClient,
+		guard:                  guard,
+		allowedDocumentIDsFunc: opts.AllowedDocumentIDsFunc,
+	}, nil
+}
+
+// ChunksIndex returns the validated chunk index name.
+func (s *OpenSearchSearcher) ChunksIndex() string { return s.chunksIndex }
+
+// KnowledgeIndex returns the validated knowledge index name.
+func (s *OpenSearchSearcher) KnowledgeIndex() string { return s.knowledgeIndex }
+
+func normalizeOpenSearchEndpoints(raw []string) ([]string, error) {
+	endpoints := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimRight(strings.TrimSpace(entry), "/")
+		if trimmed == "" {
+			continue
+		}
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid opensearch endpoint %q: %w", entry, err)
+		}
+		if parsed.Scheme != "http" && parsed.Scheme != "https" {
+			return nil, fmt.Errorf("invalid opensearch endpoint %q: scheme must be http or https", entry)
+		}
+		if parsed.Host == "" {
+			return nil, fmt.Errorf("invalid opensearch endpoint %q: host is required", entry)
+		}
+		if parsed.User != nil {
+			return nil, fmt.Errorf("invalid opensearch endpoint %q: embedded credentials are not allowed; use Username/Password or APIKey", parsed.Redacted())
+		}
+		if parsed.RawQuery != "" || parsed.Fragment != "" {
+			return nil, fmt.Errorf("invalid opensearch endpoint %q: query and fragment are not allowed", parsed.Redacted())
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		endpoints = append(endpoints, trimmed)
+	}
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("opensearch requires at least one endpoint")
+	}
+	return endpoints, nil
+}
+
+func validateOpenSearchIndexName(name string) error {
+	if !openSearchIndexNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid index name %q: must match %s", name, openSearchIndexNamePattern.String())
+	}
+	return nil
+}
+
+// SearchKeyword executes BM25 recall against `<prefix>_chunks` with strict
+// multi-tenant, knowledge-base, status, tag (AND), folder, and D4 source ACL
+// filters pushed down into OpenSearch bool.filter.
+func (s *OpenSearchSearcher) SearchKeyword(ctx context.Context, request ports.RecallRequest) ([]ports.Hit, error) {
+	terms := ExtractSearchTerms(request.Query)
+	if len(terms) == 0 || request.TopK <= 0 || len(request.KnowledgeBaseIDs) == 0 {
+		return nil, nil
+	}
+	if strings.TrimSpace(request.TenantID) == "" {
+		return nil, fmt.Errorf("opensearch recall: tenant id is required")
+	}
+
+	aclFilter, denyAll, err := s.buildChunkACLFilter(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if denyAll {
+		return nil, nil
+	}
+
+	filters := []map[string]any{
+		{"term": map[string]any{"tenant_id": request.TenantID}},
+		{"terms": map[string]any{"knowledge_base_id": uniqueNonEmptyStrings(request.KnowledgeBaseIDs)}},
+		{"term": map[string]any{"status": status.EvidenceReady}},
+		{"exists": map[string]any{"field": "parent_id"}},
+	}
+	for _, tagID := range uniqueNonEmptyStrings(request.TagIDs) {
+		filters = append(filters, map[string]any{
+			"term": map[string]any{"tag_ids": tagID},
+		})
+	}
+	if aclFilter != nil {
+		filters = append(filters, aclFilter)
+	}
+
+	body := map[string]any{
+		"size": request.TopK,
+		"query": map[string]any{
+			"bool": map[string]any{
+				"must": []map[string]any{
+					{
+						"multi_match": map[string]any{
+							"query":    strings.Join(terms, " "),
+							"fields":   []string{"content", "heading_path^1.5"},
+							"type":     "best_fields",
+							"operator": "or",
+						},
+					},
+				},
+				"filter": filters,
+			},
+		},
+	}
+	if request.Threshold > 0 {
+		body["min_score"] = request.Threshold
+	}
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode opensearch search request: %w", err)
+	}
+
+	respBytes, err := s.doJSON(ctx, http.MethodPost, "/"+s.chunksIndex+"/_search", "application/json", raw, false)
+	if err != nil {
+		return nil, fmt.Errorf("opensearch recall: %w", err)
+	}
+
+	var parsed openSearchChunkSearchResponse
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, fmt.Errorf("decode opensearch recall response: %w", err)
+	}
+
+	hits := make([]ports.Hit, 0, len(parsed.Hits.Hits))
+	rank := 0
+	for _, item := range parsed.Hits.Hits {
+		if request.Threshold > 0 && item.Score < request.Threshold {
+			continue
+		}
+		chunkID := item.Source.ChunkID
+		if chunkID == "" {
+			chunkID = item.ID
+		}
+		revision := item.Source.ChunkRevision
+		if revision <= 0 {
+			revision = 1
+		}
+		rank++
+		hits = append(hits, ports.Hit{
+			ChunkID:           chunkID,
+			ChunkRevision:     revision,
+			DocumentID:        item.Source.DocumentID,
+			DocumentVersionID: item.Source.DocumentVersionID,
+			KnowledgeBaseID:   item.Source.KnowledgeBaseID,
+			ParentID:          item.Source.ParentID,
+			Ordinal:           item.Source.Ordinal,
+			Content:           item.Source.Content,
+			ContentHash:       item.Source.ContentHash,
+			HeadingPath:       item.Source.HeadingPath,
+			PageNumber:        item.Source.PageNumber,
+			SourcePath:        item.Source.SourcePath,
+			Score:             item.Score,
+			Rank:              rank,
+			Channel:           ports.ChannelKeyword,
+		})
+	}
+	return hits, nil
+}
+
+// buildChunkACLFilter translates B6-c/B6-d folder grants and D4 per-document
+// source ACLs into OpenSearch bool.filter clauses with strict fail-closed
+// semantics:
+//   - Empty folder access grants deny that KB.
+//   - When !Scope.BypassSourceACL, documents with source_acl_enforced=true are
+//     excluded unless the KB is explicitly source-ACL-scoped AND the caller
+//     matches either live AllowedDocumentIDsFunc results or indexed
+//     allowed_principals tokens (user:<id>, department:<id>, group:<id>).
+//   - If no requested KB yields an allowed predicate, denyAll=true short-circuits
+//     without issuing any network request.
+func (s *OpenSearchSearcher) buildChunkACLFilter(ctx context.Context, request ports.RecallRequest) (map[string]any, bool, error) {
+	kbIDs := uniqueNonEmptyStrings(request.KnowledgeBaseIDs)
+	if len(kbIDs) == 0 {
+		return nil, true, nil
+	}
+	scope := request.Scope
+
+	var sourceRestrictedKBs []string
+	if !scope.BypassSourceACL {
+		for _, kbID := range kbIDs {
+			if scope.SourceACLRestrictedKBs[kbID] || scope.SourceACLOnlyKBs[kbID] {
+				sourceRestrictedKBs = append(sourceRestrictedKBs, kbID)
+			}
+		}
+	}
+
+	var (
+		sourceMatchClause map[string]any
+		hasSourceMatch    bool
+	)
+	if len(sourceRestrictedKBs) > 0 {
+		if s.allowedDocumentIDsFunc != nil {
+			docIDs, err := s.allowedDocumentIDsFunc(
+				ctx,
+				request.TenantID,
+				sourceRestrictedKBs,
+				scope.SubjectID,
+				scope.EffectiveDepartmentIDs,
+				scope.EffectiveGroupIDs,
+			)
+			if err != nil {
+				return nil, true, fmt.Errorf("opensearch resolve allowed documents: %w", err)
+			}
+			docIDs = uniqueNonEmptyStrings(docIDs)
+			if len(docIDs) > 0 {
+				sourceMatchClause = map[string]any{"terms": map[string]any{"document_id": docIDs}}
+				hasSourceMatch = true
+			}
+		} else {
+			principals := callerPrincipalTokens(scope.SubjectID, scope.EffectiveDepartmentIDs, scope.EffectiveGroupIDs)
+			if len(principals) > 0 {
+				sourceMatchClause = map[string]any{"terms": map[string]any{"allowed_principals": principals}}
+				hasSourceMatch = true
+			}
+		}
+	}
+
+	nonSourceEnforcedClause := map[string]any{
+		"bool": map[string]any{
+			"must_not": []map[string]any{
+				{"term": map[string]any{"source_acl_enforced": true}},
+			},
+		},
+	}
+
+	var (
+		fullKBs   []string
+		predParts []map[string]any
+	)
+	for _, kbID := range kbIDs {
+		sourceOnly := !scope.BypassSourceACL && scope.SourceACLOnlyKBs[kbID]
+		sourceRestricted := !scope.BypassSourceACL && scope.SourceACLRestrictedKBs[kbID]
+		folderAccess, folderRestricted := scope.FolderScopes[kbID]
+		folderPred, hasFolder := buildOpenSearchFolderClause(folderAccess.FolderIDs, folderAccess.FolderPaths)
+
+		switch {
+		case sourceOnly:
+			if !hasSourceMatch {
+				continue
+			}
+			predParts = append(predParts, map[string]any{
+				"bool": map[string]any{
+					"filter": []map[string]any{
+						{"term": map[string]any{"knowledge_base_id": kbID}},
+						{"term": map[string]any{"source_acl_enforced": true}},
+						sourceMatchClause,
+					},
+				},
+			})
+
+		case folderRestricted && sourceRestricted:
+			var branches []map[string]any
+			if hasFolder {
+				branches = append(branches, map[string]any{
+					"bool": map[string]any{
+						"filter":   []map[string]any{folderPred},
+						"must_not": []map[string]any{{"term": map[string]any{"source_acl_enforced": true}}},
+					},
+				})
+			}
+			if hasSourceMatch {
+				branches = append(branches, map[string]any{
+					"bool": map[string]any{
+						"filter": []map[string]any{
+							{"term": map[string]any{"source_acl_enforced": true}},
+							sourceMatchClause,
+						},
+					},
+				})
+			}
+			if len(branches) == 0 {
+				continue
+			}
+			predParts = append(predParts, map[string]any{
+				"bool": map[string]any{
+					"filter":               []map[string]any{{"term": map[string]any{"knowledge_base_id": kbID}}},
+					"should":               branches,
+					"minimum_should_match": 1,
+				},
+			})
+
+		case sourceRestricted:
+			branches := []map[string]any{nonSourceEnforcedClause}
+			if hasSourceMatch {
+				branches = append(branches, map[string]any{
+					"bool": map[string]any{
+						"filter": []map[string]any{
+							{"term": map[string]any{"source_acl_enforced": true}},
+							sourceMatchClause,
+						},
+					},
+				})
+			}
+			predParts = append(predParts, map[string]any{
+				"bool": map[string]any{
+					"filter":               []map[string]any{{"term": map[string]any{"knowledge_base_id": kbID}}},
+					"should":               branches,
+					"minimum_should_match": 1,
+				},
+			})
+
+		case folderRestricted:
+			if !hasFolder {
+				continue
+			}
+			kbBool := map[string]any{
+				"filter": []map[string]any{
+					{"term": map[string]any{"knowledge_base_id": kbID}},
+					folderPred,
+				},
+			}
+			if !scope.BypassSourceACL {
+				kbBool["must_not"] = []map[string]any{{"term": map[string]any{"source_acl_enforced": true}}}
+			}
+			predParts = append(predParts, map[string]any{"bool": kbBool})
+
+		default:
+			fullKBs = append(fullKBs, kbID)
+		}
+	}
+
+	if len(fullKBs) > 0 {
+		if scope.BypassSourceACL {
+			predParts = append([]map[string]any{
+				{"terms": map[string]any{"knowledge_base_id": fullKBs}},
+			}, predParts...)
+		} else {
+			predParts = append([]map[string]any{
+				{
+					"bool": map[string]any{
+						"filter":   []map[string]any{{"terms": map[string]any{"knowledge_base_id": fullKBs}}},
+						"must_not": []map[string]any{{"term": map[string]any{"source_acl_enforced": true}}},
+					},
+				},
+			}, predParts...)
+		}
+	}
+
+	if len(predParts) == 0 {
+		return nil, true, nil
+	}
+	if len(predParts) == 1 {
+		return predParts[0], false, nil
+	}
+	return map[string]any{
+		"bool": map[string]any{
+			"should":               predParts,
+			"minimum_should_match": 1,
+		},
+	}, false, nil
+}
+
+func buildOpenSearchFolderClause(folderIDs, folderPaths []string) (map[string]any, bool) {
+	ids := uniqueNonEmptyStrings(folderIDs)
+	if len(ids) > 0 {
+		return map[string]any{"terms": map[string]any{"folder_id": ids}}, true
+	}
+	paths := uniqueNonEmptyStrings(folderPaths)
+	if len(paths) == 0 {
+		return nil, false
+	}
+	should := make([]map[string]any, 0, len(paths))
+	for _, p := range paths {
+		if strings.HasSuffix(p, "/") {
+			should = append(should, map[string]any{
+				"prefix": map[string]any{"folder_path": p},
+			})
+			continue
+		}
+		should = append(should,
+			map[string]any{"term": map[string]any{"folder_path": p}},
+			map[string]any{"prefix": map[string]any{"folder_path": p + "/"}},
+		)
+	}
+	if len(should) == 1 {
+		return should[0], true
+	}
+	return map[string]any{
+		"bool": map[string]any{
+			"should":               should,
+			"minimum_should_match": 1,
+		},
+	}, true
+}
+
+func callerPrincipalTokens(subjectID string, deptIDs, groupIDs []string) []string {
+	var tokens []string
+	seen := make(map[string]struct{})
+	add := func(prefix, id string) {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			return
+		}
+		tok := prefix + ":" + trimmed
+		if _, dup := seen[tok]; dup {
+			return
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+	}
+	add("user", subjectID)
+	for _, id := range deptIDs {
+		add("department", id)
+	}
+	for _, id := range groupIDs {
+		add("group", id)
+	}
+	sort.Strings(tokens)
+	return tokens
+}
+
+// SearchKnowledgeKeyword executes BM25 recall against `<prefix>_knowledge`.
+func (s *OpenSearchSearcher) SearchKnowledgeKeyword(ctx context.Context, tenantID, kbID, query string, limit int) ([]KnowledgeKeywordHit, error) {
+	terms := ExtractSearchTerms(query)
+	if len(terms) == 0 || strings.TrimSpace(kbID) == "" || limit <= 0 {
+		return nil, nil
+	}
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, fmt.Errorf("knowledge opensearch recall: tenant id is required")
+	}
+
+	body := map[string]any{
+		"size": limit,
+		"query": map[string]any{
+			"bool": map[string]any{
+				"must": []map[string]any{
+					{
+						"multi_match": map[string]any{
+							"query":    strings.Join(terms, " "),
+							"fields":   []string{"title^2.0", "content"},
+							"type":     "best_fields",
+							"operator": "or",
+						},
+					},
+				},
+				"filter": []map[string]any{
+					{"term": map[string]any{"tenant_id": tenantID}},
+					{"term": map[string]any{"knowledge_base_id": kbID}},
+					{"term": map[string]any{"status": status.Active}},
+				},
+			},
+		},
+	}
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode knowledge opensearch request: %w", err)
+	}
+
+	respBytes, err := s.doJSON(ctx, http.MethodPost, "/"+s.knowledgeIndex+"/_search", "application/json", raw, false)
+	if err != nil {
+		return nil, fmt.Errorf("knowledge opensearch recall: %w", err)
+	}
+
+	var parsed openSearchKnowledgeSearchResponse
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return nil, fmt.Errorf("decode knowledge opensearch response: %w", err)
+	}
+
+	hits := make([]KnowledgeKeywordHit, 0, len(parsed.Hits.Hits))
+	for _, item := range parsed.Hits.Hits {
+		pageID := item.Source.PageID
+		if pageID == "" {
+			pageID = item.ID
+		}
+		hits = append(hits, KnowledgeKeywordHit{
+			PageID:          pageID,
+			VersionID:       item.Source.VersionID,
+			KnowledgeBaseID: item.Source.KnowledgeBaseID,
+			Title:           item.Source.Title,
+			Content:         item.Source.Content,
+			Score:           item.Score,
+		})
+	}
+	return hits, nil
+}
+
+// IndexChunks bulk-upserts chunk documents into `<prefix>_chunks` using the
+// OpenSearch NDJSON `_bulk` API in bounded batches.
+func (s *OpenSearchSearcher) IndexChunks(ctx context.Context, chunks []IndexableChunk) error {
+	if len(chunks) == 0 {
+		return nil
+	}
+	for _, chunk := range chunks {
+		if strings.TrimSpace(chunk.ChunkID) == "" {
+			return fmt.Errorf("opensearch index chunks: chunk_id is required")
+		}
+		if strings.TrimSpace(chunk.TenantID) == "" {
+			return fmt.Errorf("opensearch index chunks: chunk %s missing tenant_id", chunk.ChunkID)
+		}
+	}
+
+	for start := 0; start < len(chunks); start += maxOpenSearchBulkBatch {
+		end := min(start+maxOpenSearchBulkBatch, len(chunks))
+		var ndjson bytes.Buffer
+		for _, chunk := range chunks[start:end] {
+			action, err := json.Marshal(map[string]any{
+				"index": map[string]any{
+					"_index": s.chunksIndex,
+					"_id":    chunk.ChunkID,
+				},
+			})
+			if err != nil {
+				return fmt.Errorf("encode bulk action: %w", err)
+			}
+			doc, err := json.Marshal(chunk)
+			if err != nil {
+				return fmt.Errorf("encode chunk %s: %w", chunk.ChunkID, err)
+			}
+			ndjson.Write(action)
+			ndjson.WriteByte('\n')
+			ndjson.Write(doc)
+			ndjson.WriteByte('\n')
+		}
+		if err := s.execBulk(ctx, s.chunksIndex, ndjson.Bytes()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// IndexKnowledgeRecords bulk-upserts published wiki pages into
+// `<prefix>_knowledge`.
+func (s *OpenSearchSearcher) IndexKnowledgeRecords(ctx context.Context, records []IndexableKnowledgeRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	for _, rec := range records {
+		if strings.TrimSpace(rec.PageID) == "" {
+			return fmt.Errorf("opensearch index knowledge: page_id is required")
+		}
+		if strings.TrimSpace(rec.TenantID) == "" {
+			return fmt.Errorf("opensearch index knowledge: page %s missing tenant_id", rec.PageID)
+		}
+	}
+	for start := 0; start < len(records); start += maxOpenSearchBulkBatch {
+		end := min(start+maxOpenSearchBulkBatch, len(records))
+		var ndjson bytes.Buffer
+		for _, rec := range records[start:end] {
+			action, err := json.Marshal(map[string]any{
+				"index": map[string]any{
+					"_index": s.knowledgeIndex,
+					"_id":    rec.PageID,
+				},
+			})
+			if err != nil {
+				return fmt.Errorf("encode knowledge bulk action: %w", err)
+			}
+			doc, err := json.Marshal(rec)
+			if err != nil {
+				return fmt.Errorf("encode knowledge page %s: %w", rec.PageID, err)
+			}
+			ndjson.Write(action)
+			ndjson.WriteByte('\n')
+			ndjson.Write(doc)
+			ndjson.WriteByte('\n')
+		}
+		if err := s.execBulk(ctx, s.knowledgeIndex, ndjson.Bytes()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *OpenSearchSearcher) execBulk(ctx context.Context, indexName string, ndjson []byte) error {
+	return s.guard.Do(ctx, func(attemptCtx context.Context) error {
+		endpoint := s.pickEndpoint()
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint+"/"+indexName+"/_bulk", bytes.NewReader(ndjson))
+		if err != nil {
+			return fmt.Errorf("build opensearch bulk request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		s.applyAuth(req)
+
+		resp, err := s.client.Do(req)
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return resilience.Retryable(fmt.Errorf("opensearch bulk %s: %w", indexName, err))
+		}
+		defer resp.Body.Close()
+
+		respBytes, err := readBoundedOpenSearchBody(resp.Body)
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return fmt.Errorf("read opensearch bulk response: %w", err)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return resilience.ProviderStatusError(resp.StatusCode, truncateSnippet(respBytes))
+		}
+
+		var parsed openSearchBulkResponse
+		if err := json.Unmarshal(respBytes, &parsed); err != nil {
+			return fmt.Errorf("decode opensearch bulk response: %w", err)
+		}
+		if !parsed.Errors {
+			return nil
+		}
+		for _, entry := range parsed.Items {
+			for op, detail := range entry {
+				if detail.Error != nil {
+					msg := fmt.Sprintf("opensearch bulk %s failed for id=%s status=%d type=%s reason=%s",
+						op, detail.ID, detail.Status, detail.Error.Type, detail.Error.Reason)
+					return resilience.ProviderStatusError(detail.Status, msg)
+				}
+			}
+		}
+		return fmt.Errorf("opensearch bulk index %s reported errors without item details", indexName)
+	})
+}
+
+// DeleteDocumentVersion deletes all chunks for (tenantID, versionID) from
+// `<prefix>_chunks` using `_delete_by_query`. Both tenantID and versionID are
+// strictly required so cross-tenant deletion is impossible.
+func (s *OpenSearchSearcher) DeleteDocumentVersion(ctx context.Context, tenantID, versionID string) error {
+	if strings.TrimSpace(tenantID) == "" {
+		return fmt.Errorf("opensearch delete version: tenant id is required")
+	}
+	if strings.TrimSpace(versionID) == "" {
+		return fmt.Errorf("opensearch delete version: version id is required")
+	}
+	payload, err := json.Marshal(map[string]any{
+		"query": map[string]any{
+			"bool": map[string]any{
+				"filter": []map[string]any{
+					{"term": map[string]any{"tenant_id": tenantID}},
+					{"term": map[string]any{"document_version_id": versionID}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("encode opensearch delete_by_query: %w", err)
+	}
+	respBytes, err := s.doJSON(ctx, http.MethodPost, "/"+s.chunksIndex+"/_delete_by_query?conflicts=proceed", "application/json", payload, true)
+	if err != nil {
+		return fmt.Errorf("opensearch delete version %s: %w", versionID, err)
+	}
+	if len(respBytes) == 0 {
+		return nil
+	}
+	var parsed openSearchDeleteByQueryResponse
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return fmt.Errorf("decode opensearch delete_by_query response: %w", err)
+	}
+	if len(parsed.Failures) > 0 {
+		return fmt.Errorf("opensearch delete version %s had %d failure(s)", versionID, len(parsed.Failures))
+	}
+	return nil
+}
+
+// EnsureIndexes idempotently creates `<prefix>_chunks` and `<prefix>_knowledge`
+// with explicit keyword/text/boolean mappings.
+func (s *OpenSearchSearcher) EnsureIndexes(ctx context.Context) error {
+	chunksMapping := map[string]any{
+		"mappings": map[string]any{
+			"properties": map[string]any{
+				"chunk_id":            map[string]any{"type": "keyword"},
+				"chunk_revision":      map[string]any{"type": "integer"},
+				"tenant_id":           map[string]any{"type": "keyword"},
+				"knowledge_base_id":   map[string]any{"type": "keyword"},
+				"document_id":         map[string]any{"type": "keyword"},
+				"document_version_id": map[string]any{"type": "keyword"},
+				"parent_id":           map[string]any{"type": "keyword"},
+				"ordinal":             map[string]any{"type": "integer"},
+				"content":             map[string]any{"type": "text"},
+				"content_hash":        map[string]any{"type": "keyword"},
+				"heading_path":        map[string]any{"type": "text"},
+				"page_number":         map[string]any{"type": "integer"},
+				"source_path":         map[string]any{"type": "keyword"},
+				"status":              map[string]any{"type": "keyword"},
+				"folder_id":           map[string]any{"type": "keyword"},
+				"folder_path":         map[string]any{"type": "keyword"},
+				"tag_ids":             map[string]any{"type": "keyword"},
+				"source_acl_enforced": map[string]any{"type": "boolean"},
+				"allowed_principals":  map[string]any{"type": "keyword"},
+			},
+		},
+	}
+	knowledgeMapping := map[string]any{
+		"mappings": map[string]any{
+			"properties": map[string]any{
+				"page_id":           map[string]any{"type": "keyword"},
+				"version_id":        map[string]any{"type": "keyword"},
+				"tenant_id":         map[string]any{"type": "keyword"},
+				"knowledge_base_id": map[string]any{"type": "keyword"},
+				"title":             map[string]any{"type": "text"},
+				"content":           map[string]any{"type": "text"},
+				"acl_version":       map[string]any{"type": "long"},
+				"status":            map[string]any{"type": "keyword"},
+			},
+		},
+	}
+	if err := s.ensureSingleIndex(ctx, s.chunksIndex, chunksMapping); err != nil {
+		return err
+	}
+	return s.ensureSingleIndex(ctx, s.knowledgeIndex, knowledgeMapping)
+}
+
+func (s *OpenSearchSearcher) ensureSingleIndex(ctx context.Context, indexName string, mapping map[string]any) error {
+	payload, err := json.Marshal(mapping)
+	if err != nil {
+		return fmt.Errorf("encode mapping for %s: %w", indexName, err)
+	}
+	return s.guard.Do(ctx, func(attemptCtx context.Context) error {
+		endpoint := s.pickEndpoint()
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, endpoint+"/"+indexName, bytes.NewReader(payload))
+		if err != nil {
+			return fmt.Errorf("build ensure index request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		s.applyAuth(req)
+
+		resp, err := s.client.Do(req)
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return resilience.Retryable(fmt.Errorf("opensearch ensure index %s: %w", indexName, err))
+		}
+		defer resp.Body.Close()
+
+		body, err := readBoundedOpenSearchBody(resp.Body)
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return fmt.Errorf("read ensure index response: %w", err)
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil
+		}
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "resource_already_exists_exception") {
+			return nil
+		}
+		return resilience.ProviderStatusError(resp.StatusCode, truncateSnippet(body))
+	})
+}
+
+func (s *OpenSearchSearcher) doJSON(ctx context.Context, method, path, contentType string, payload []byte, allowNotFound bool) ([]byte, error) {
+	var result []byte
+	err := s.guard.Do(ctx, func(attemptCtx context.Context) error {
+		endpoint := s.pickEndpoint()
+		var bodyReader io.Reader
+		if len(payload) > 0 {
+			bodyReader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(attemptCtx, method, endpoint+path, bodyReader)
+		if err != nil {
+			return fmt.Errorf("build opensearch request: %w", err)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		s.applyAuth(req)
+
+		resp, err := s.client.Do(req)
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return resilience.Retryable(fmt.Errorf("opensearch http request: %w", err))
+		}
+		defer resp.Body.Close()
+
+		body, err := readBoundedOpenSearchBody(resp.Body)
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return fmt.Errorf("read opensearch response: %w", err)
+		}
+		if allowNotFound && resp.StatusCode == http.StatusNotFound {
+			result = nil
+			return nil
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return resilience.ProviderStatusError(resp.StatusCode, truncateSnippet(body))
+		}
+		result = body
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *OpenSearchSearcher) pickEndpoint() string {
+	idx := s.nextEndpoint.Add(1) - 1
+	return s.endpoints[int(idx%uint64(len(s.endpoints)))]
+}
+
+func (s *OpenSearchSearcher) applyAuth(req *http.Request) {
+	if s.apiKey != "" {
+		if strings.HasPrefix(s.apiKey, "ApiKey ") || strings.HasPrefix(s.apiKey, "Bearer ") {
+			req.Header.Set("Authorization", s.apiKey)
+		} else {
+			req.Header.Set("Authorization", "ApiKey "+s.apiKey)
+		}
+		return
+	}
+	if s.username != "" || s.password != "" {
+		req.SetBasicAuth(s.username, s.password)
+	}
+}
+
+func readBoundedOpenSearchBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxOpenSearchResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxOpenSearchResponseBytes {
+		return nil, fmt.Errorf("response exceeded %d byte limit", maxOpenSearchResponseBytes)
+	}
+	return body, nil
+}
+
+func truncateSnippet(body []byte) string {
+	s := strings.TrimSpace(string(body))
+	if len(s) > maxOpenSearchErrorSnippet {
+		return s[:maxOpenSearchErrorSnippet] + "..."
+	}
+	return s
+}
+
+type openSearchChunkSearchResponse struct {
+	Hits struct {
+		Hits []struct {
+			ID     string         `json:"_id"`
+			Score  float64        `json:"_score"`
+			Source IndexableChunk `json:"_source"`
+		} `json:"hits"`
+	} `json:"hits"`
+}
+
+type openSearchKnowledgeSearchResponse struct {
+	Hits struct {
+		Hits []struct {
+			ID     string                   `json:"_id"`
+			Score  float64                  `json:"_score"`
+			Source IndexableKnowledgeRecord `json:"_source"`
+		} `json:"hits"`
+	} `json:"hits"`
+}
+
+type openSearchBulkResponse struct {
+	Errors bool                                  `json:"errors"`
+	Items  []map[string]openSearchBulkItemResult `json:"items"`
+}
+
+type openSearchBulkItemResult struct {
+	ID     string               `json:"_id"`
+	Status int                  `json:"status"`
+	Error  *openSearchItemError `json:"error,omitempty"`
+}
+
+type openSearchItemError struct {
+	Type   string `json:"type"`
+	Reason string `json:"reason"`
+}
+
+type openSearchDeleteByQueryResponse struct {
+	Deleted  int64             `json:"deleted"`
+	Failures []json.RawMessage `json:"failures"`
+}

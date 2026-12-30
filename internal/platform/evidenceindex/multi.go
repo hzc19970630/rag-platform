@@ -1,0 +1,369 @@
+package evidenceindex
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/search"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/hzc19970630/rag-platform/internal/status"
+	"gorm.io/gorm"
+)
+
+// ExternalSearchSink receives mirrored chunk documents and version deletions
+// after PostgreSQL commits succeed (for example *search.OpenSearchSearcher).
+type ExternalSearchSink interface {
+	IndexChunks(ctx context.Context, chunks []search.IndexableChunk) error
+	DeleteDocumentVersion(ctx context.Context, tenantID, versionID string) error
+}
+
+// MultiWriter composes the primary PostgreSQL Evidence Index writer with an
+// optional ExternalSearchSink. PostgreSQL remains the source of truth: every
+// method executes against Postgres first and forwards to the external sink only
+// after Postgres succeeds.
+type MultiWriter struct {
+	pg       *Writer
+	external ExternalSearchSink
+}
+
+func NewMultiWriter(pg *Writer, external ExternalSearchSink) *MultiWriter {
+	return &MultiWriter{pg: pg, external: external}
+}
+
+var _ ports.EvidenceIndexWriter = (*MultiWriter)(nil)
+
+func (w *MultiWriter) WriteEmbeddings(ctx context.Context, versionID, model string, records []ports.EmbeddingRecord) error {
+	if w.pg == nil {
+		return fmt.Errorf("postgres evidence index writer is not configured")
+	}
+	return w.pg.WriteEmbeddings(ctx, versionID, model, records)
+}
+
+func (w *MultiWriter) WriteChunkEmbeddingsTx(tx *gorm.DB, model string, records []ports.EmbeddingRecord) error {
+	if w.pg == nil {
+		return fmt.Errorf("postgres evidence index writer is not configured")
+	}
+	return w.pg.WriteChunkEmbeddingsTx(tx, model, records)
+}
+
+func (w *MultiWriter) WriteVariants(ctx context.Context, model string, records []VariantRecord) error {
+	if w.pg == nil {
+		return fmt.Errorf("postgres evidence index writer is not configured")
+	}
+	return w.pg.WriteVariants(ctx, model, records)
+}
+
+// IndexChunks runs the PostgreSQL hook first and then mirrors child chunks
+// (enriched with tenant, KB, document, folder, tag, and D4 ACL metadata) to the
+// optional external search sink.
+func (w *MultiWriter) IndexChunks(ctx context.Context, versionID string, chunks []ports.ChunkDocument) error {
+	if w.pg != nil {
+		if err := w.pg.IndexChunks(ctx, versionID, chunks); err != nil {
+			return err
+		}
+	}
+	if w.external == nil || len(chunks) == 0 {
+		return nil
+	}
+
+	childDocs := make([]ports.ChunkDocument, 0, len(chunks))
+	for _, chunk := range chunks {
+		if chunk.ParentID == "" || chunk.Status == status.Parent {
+			continue
+		}
+		childDocs = append(childDocs, chunk)
+	}
+	if len(childDocs) == 0 {
+		return nil
+	}
+
+	meta, revisions, err := w.loadVersionMetadata(ctx, versionID, chunkDocumentIDs(childDocs))
+	if err != nil {
+		return fmt.Errorf("load metadata for external index version %s: %w", versionID, err)
+	}
+
+	indexable := make([]search.IndexableChunk, 0, len(childDocs))
+	for _, chunk := range childDocs {
+		rev := revisions[chunk.ID]
+		if rev <= 0 {
+			rev = 1
+		}
+		chunkStatus := chunk.Status
+		if chunkStatus == "" {
+			chunkStatus = meta.versionStatus
+		}
+		indexable = append(indexable, search.IndexableChunk{
+			ChunkID:           chunk.ID,
+			ChunkRevision:     rev,
+			TenantID:          meta.tenantID,
+			KnowledgeBaseID:   meta.knowledgeBaseID,
+			DocumentID:        meta.documentID,
+			DocumentVersionID: versionID,
+			ParentID:          chunk.ParentID,
+			Ordinal:           chunk.Ordinal,
+			Content:           chunk.Content,
+			ContentHash:       chunk.ContentHash,
+			HeadingPath:       chunk.HeadingPath,
+			PageNumber:        chunk.PageNumber,
+			SourcePath:        chunk.SourcePath,
+			Status:            chunkStatus,
+			FolderID:          meta.folderID,
+			FolderPath:        meta.folderPath,
+			TagIDs:            append([]string(nil), meta.tagIDs...),
+			SourceACLEnforced: meta.sourceACLEnforced,
+			AllowedPrincipals: append([]string(nil), meta.allowedPrincipals...),
+		})
+	}
+	return w.external.IndexChunks(ctx, indexable)
+}
+
+// IndexVersion verifies PostgreSQL embedded chunks and promotes the version's
+// child chunks to EVIDENCE_READY in the optional external search sink.
+func (w *MultiWriter) IndexVersion(ctx context.Context, versionID string) error {
+	if w.pg != nil {
+		if err := w.pg.IndexVersion(ctx, versionID); err != nil {
+			return err
+		}
+	}
+	if w.external == nil {
+		return nil
+	}
+
+	meta, _, err := w.loadVersionMetadata(ctx, versionID, nil)
+	if err != nil {
+		return fmt.Errorf("load metadata for publish version %s: %w", versionID, err)
+	}
+	rows, err := w.loadPublishableChunks(ctx, meta.tenantID, versionID)
+	if err != nil {
+		return fmt.Errorf("load publishable chunks for version %s: %w", versionID, err)
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+
+	indexable := make([]search.IndexableChunk, 0, len(rows))
+	for _, row := range rows {
+		rev := row.CurrentRevision
+		if rev <= 0 {
+			rev = 1
+		}
+		indexable = append(indexable, search.IndexableChunk{
+			ChunkID:           row.ID,
+			ChunkRevision:     rev,
+			TenantID:          meta.tenantID,
+			KnowledgeBaseID:   meta.knowledgeBaseID,
+			DocumentID:        meta.documentID,
+			DocumentVersionID: versionID,
+			ParentID:          row.ParentID,
+			Ordinal:           row.Ordinal,
+			Content:           row.Content,
+			ContentHash:       row.ContentHash,
+			HeadingPath:       row.HeadingPath,
+			PageNumber:        row.PageNumber,
+			SourcePath:        row.SourcePath,
+			Status:            status.EvidenceReady,
+			FolderID:          meta.folderID,
+			FolderPath:        meta.folderPath,
+			TagIDs:            append([]string(nil), meta.tagIDs...),
+			SourceACLEnforced: meta.sourceACLEnforced,
+			AllowedPrincipals: append([]string(nil), meta.allowedPrincipals...),
+		})
+	}
+	return w.external.IndexChunks(ctx, indexable)
+}
+
+// DeleteVersion removes versionID from PostgreSQL (no-op) and then removes its
+// chunks from the optional external search sink scoped by tenantID.
+func (w *MultiWriter) DeleteVersion(ctx context.Context, versionID string) error {
+	if w.pg != nil {
+		if err := w.pg.DeleteVersion(ctx, versionID); err != nil {
+			return err
+		}
+	}
+	if w.external == nil {
+		return nil
+	}
+	tenantID, err := w.resolveTenantID(ctx, versionID)
+	if err != nil {
+		return err
+	}
+	return w.external.DeleteDocumentVersion(ctx, tenantID, versionID)
+}
+
+type versionIndexMetadata struct {
+	tenantID          string
+	knowledgeBaseID   string
+	documentID        string
+	versionStatus     string
+	folderID          string
+	folderPath        string
+	tagIDs            []string
+	sourceACLEnforced bool
+	allowedPrincipals []string
+}
+
+func (w *MultiWriter) resolveTenantID(ctx context.Context, versionID string) (string, error) {
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
+		return tenantID, nil
+	}
+	if w.pg == nil || w.pg.db == nil {
+		return "", fmt.Errorf("delete external version %s: tenant id is required", versionID)
+	}
+	var version models.DocumentVersion
+	if err := w.pg.db.WithContext(ctx).Model(&models.DocumentVersion{}).
+		Select("tenant_id").
+		Where("id = ?", versionID).
+		First(&version).Error; err != nil {
+		return "", fmt.Errorf("resolve tenant for version %s: %w", versionID, err)
+	}
+	if strings.TrimSpace(version.TenantID) == "" {
+		return "", fmt.Errorf("delete external version %s: tenant id is required", versionID)
+	}
+	return version.TenantID, nil
+}
+
+func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string, chunkIDs []string) (versionIndexMetadata, map[string]int, error) {
+	if w.pg == nil || w.pg.db == nil {
+		return versionIndexMetadata{}, nil, fmt.Errorf("postgres database is not configured")
+	}
+
+	var version models.DocumentVersion
+	if ctxTenant, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(ctxTenant) != "" {
+		err := tenantdb.InTx(ctx, w.pg.db, ctxTenant, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, ctxTenant).Model(&models.DocumentVersion{}).
+				Where("id = ?", versionID).
+				First(&version).Error
+		})
+		if err != nil {
+			return versionIndexMetadata{}, nil, fmt.Errorf("load document version %s: %w", versionID, err)
+		}
+	} else {
+		if err := w.pg.db.WithContext(ctx).Model(&models.DocumentVersion{}).
+			Where("id = ?", versionID).
+			First(&version).Error; err != nil {
+			return versionIndexMetadata{}, nil, fmt.Errorf("load document version %s: %w", versionID, err)
+		}
+	}
+
+	meta := versionIndexMetadata{
+		tenantID:        version.TenantID,
+		knowledgeBaseID: version.KnowledgeBaseID,
+		documentID:      version.DocumentID,
+		versionStatus:   version.Status,
+	}
+	revisions := make(map[string]int, len(chunkIDs))
+
+	err := tenantdb.InTx(ctx, w.pg.db, version.TenantID, func(tx *gorm.DB) error {
+		if tx.Migrator().HasTable(&models.Document{}) {
+			var doc models.Document
+			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Document{}).
+				Where("id = ?", version.DocumentID).
+				First(&doc).Error; err == nil {
+				meta.folderID = doc.FolderID
+				meta.sourceACLEnforced = doc.SourceACLEnforced
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("load document %s: %w", version.DocumentID, err)
+			}
+		}
+
+		if meta.folderID != "" && tx.Migrator().HasTable(&models.Folder{}) {
+			var folder models.Folder
+			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Folder{}).
+				Where("id = ?", meta.folderID).
+				First(&folder).Error; err == nil {
+				meta.folderPath = folder.Path
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("load folder %s: %w", meta.folderID, err)
+			}
+		}
+
+		if tx.Migrator().HasTable(&models.DocumentTag{}) {
+			var tagIDs []string
+			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.DocumentTag{}).
+				Where("document_id = ?", version.DocumentID).
+				Order("tag_id").
+				Pluck("tag_id", &tagIDs).Error; err != nil {
+				return fmt.Errorf("load document tags for %s: %w", version.DocumentID, err)
+			}
+			meta.tagIDs = tagIDs
+		}
+
+		if meta.sourceACLEnforced && tx.Migrator().HasTable("document_source_acls") {
+			var aclRows []struct {
+				PrincipalType string
+				PrincipalID   string
+			}
+			if err := tenantdb.MustScoped(tx, version.TenantID).Table("document_source_acls").
+				Select("principal_type, principal_id").
+				Where("tenant_id = ? AND document_id = ?", version.TenantID, version.DocumentID).
+				Scan(&aclRows).Error; err != nil {
+				return fmt.Errorf("load source acls for %s: %w", version.DocumentID, err)
+			}
+			seen := make(map[string]struct{}, len(aclRows))
+			principals := make([]string, 0, len(aclRows))
+			for _, row := range aclRows {
+				if row.PrincipalType == "" || row.PrincipalID == "" {
+					continue
+				}
+				token := row.PrincipalType + ":" + row.PrincipalID
+				if _, dup := seen[token]; dup {
+					continue
+				}
+				seen[token] = struct{}{}
+				principals = append(principals, token)
+			}
+			sort.Strings(principals)
+			meta.allowedPrincipals = principals
+		}
+
+		if len(chunkIDs) > 0 && tx.Migrator().HasTable(&models.Chunk{}) {
+			var revRows []struct {
+				ID              string
+				CurrentRevision int
+			}
+			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Chunk{}).
+				Select("id, current_revision").
+				Where("id IN ?", chunkIDs).
+				Scan(&revRows).Error; err != nil {
+				return fmt.Errorf("load chunk revisions: %w", err)
+			}
+			for _, row := range revRows {
+				revisions[row.ID] = row.CurrentRevision
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return versionIndexMetadata{}, nil, err
+	}
+	return meta, revisions, nil
+}
+
+func (w *MultiWriter) loadPublishableChunks(ctx context.Context, tenantID, versionID string) ([]models.Chunk, error) {
+	var rows []models.Chunk
+	err := tenantdb.InTx(ctx, w.pg.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.Chunk{}).
+			Where("document_version_id = ? AND parent_id IS NOT NULL AND status IN ?", versionID, []string{ports.StatusEmbedded, status.EvidenceReady}).
+			Order("ordinal, id").
+			Find(&rows).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func chunkDocumentIDs(chunks []ports.ChunkDocument) []string {
+	ids := make([]string, 0, len(chunks))
+	for _, chunk := range chunks {
+		if chunk.ID != "" {
+			ids = append(ids, chunk.ID)
+		}
+	}
+	return ids
+}

@@ -1,0 +1,245 @@
+package evidenceindex
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/search"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/hzc19970630/rag-platform/internal/status"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+// Compile-time check that *search.OpenSearchSearcher satisfies ExternalSearchSink.
+var _ ExternalSearchSink = (*search.OpenSearchSearcher)(nil)
+
+type spyExternalSink struct {
+	indexed   [][]search.IndexableChunk
+	deleted   [][2]string
+	indexErr  error
+	deleteErr error
+}
+
+func (s *spyExternalSink) IndexChunks(_ context.Context, chunks []search.IndexableChunk) error {
+	if s.indexErr != nil {
+		return s.indexErr
+	}
+	copied := make([]search.IndexableChunk, len(chunks))
+	copy(copied, chunks)
+	s.indexed = append(s.indexed, copied)
+	return nil
+}
+
+func (s *spyExternalSink) DeleteDocumentVersion(_ context.Context, tenantID, versionID string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deleted = append(s.deleted, [2]string{tenantID, versionID})
+	return nil
+}
+
+func openFullMultiDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open("file:"+filepath.Join(t.TempDir(), "multi.db")), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, closeErr := db.DB(); closeErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	if err := db.AutoMigrate(&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.Folder{}, &models.DocumentTag{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	if err := db.Exec(`CREATE TABLE document_source_acls (
+		tenant_id TEXT NOT NULL,
+		knowledge_base_id TEXT NOT NULL,
+		document_id TEXT NOT NULL,
+		principal_type TEXT NOT NULL,
+		principal_id TEXT NOT NULL
+	)`).Error; err != nil {
+		t.Fatalf("create document_source_acls: %v", err)
+	}
+	return db
+}
+
+func seedMultiVersion(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	now := time.Now()
+	if err := db.Create(&models.Folder{
+		ID: "fld-1", TenantID: "t1", KnowledgeBaseID: "kb-1", Name: "Eng", Path: "/fld-root/fld-1/", Depth: 2, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create folder: %v", err)
+	}
+	if err := db.Create(&models.Document{
+		ID: "doc-1", TenantID: "t1", KnowledgeBaseID: "kb-1", OwnerID: "u1", Filename: "spec.md", MimeType: "text/markdown",
+		Status: status.EvidenceReady, LatestVersionID: "ver-1", FolderID: "fld-1", SourceACLEnforced: true, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create document: %v", err)
+	}
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-1", DocumentID: "doc-1", TenantID: "t1", KnowledgeBaseID: "kb-1", Version: 1,
+		ContentHash: "h1", SizeBytes: 128, SourceObjectKey: "obj/1", Status: ports.StatusEmbedded, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create version: %v", err)
+	}
+	if err := db.Create(&models.DocumentTag{
+		TenantID: "t1", KnowledgeBaseID: "kb-1", DocumentID: "doc-1", TagID: "tag-sec", CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create tag: %v", err)
+	}
+	if err := db.Exec(`INSERT INTO document_source_acls VALUES ('t1', 'kb-1', 'doc-1', 'user', 'u1'), ('t1', 'kb-1', 'doc-1', 'group', 'g-sec')`).Error; err != nil {
+		t.Fatalf("insert source acls: %v", err)
+	}
+	if err := db.Create(&models.Chunk{
+		ID: "child-1", TenantID: "t1", KnowledgeBaseID: "kb-1", DocumentVersionID: "ver-1", ParentID: "parent-1",
+		Ordinal: 1, Content: "secret spec", ContentHash: "ch1", HeadingPath: "H1", PageNumber: 1, SourcePath: "spec.md",
+		Status: ports.StatusEmbedded, CurrentRevision: 2, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create child chunk: %v", err)
+	}
+}
+
+func TestMultiWriterIndexChunksAndPublish(t *testing.T) {
+	db := openFullMultiDB(t)
+	seedMultiVersion(t, db)
+	sink := &spyExternalSink{}
+	mw := NewMultiWriter(New(db), sink)
+	ctx := tenantdb.WithTenant(context.Background(), "t1")
+
+	// IndexChunks skips parent chunks and enriches child chunks with folder/tag/ACL/revision metadata.
+	err := mw.IndexChunks(ctx, "ver-1", []ports.ChunkDocument{
+		{ID: "parent-1", ParentID: "", Ordinal: 0, Content: "parent", Status: status.Parent},
+		{ID: "child-1", ParentID: "parent-1", Ordinal: 1, Content: "secret spec", ContentHash: "ch1", HeadingPath: "H1", PageNumber: 1, SourcePath: "spec.md", Status: status.Chunked},
+	})
+	if err != nil {
+		t.Fatalf("IndexChunks: %v", err)
+	}
+	if len(sink.indexed) != 1 || len(sink.indexed[0]) != 1 {
+		t.Fatalf("expected 1 enriched child chunk, got %+v", sink.indexed)
+	}
+	got := sink.indexed[0][0]
+	if got.ChunkID != "child-1" || got.ChunkRevision != 2 || got.TenantID != "t1" || got.KnowledgeBaseID != "kb-1" || got.DocumentID != "doc-1" {
+		t.Fatalf("unexpected chunk identity: %+v", got)
+	}
+	if got.FolderID != "fld-1" || got.FolderPath != "/fld-root/fld-1/" || !got.SourceACLEnforced {
+		t.Fatalf("unexpected folder/acl metadata: %+v", got)
+	}
+	if !reflect.DeepEqual(got.TagIDs, []string{"tag-sec"}) {
+		t.Fatalf("unexpected tags: %v", got.TagIDs)
+	}
+	if !reflect.DeepEqual(got.AllowedPrincipals, []string{"group:g-sec", "user:u1"}) {
+		t.Fatalf("unexpected allowed principals: %v", got.AllowedPrincipals)
+	}
+	if got.Status != status.Chunked {
+		t.Fatalf("expected CHUNKED status before publish, got %q", got.Status)
+	}
+
+	// IndexVersion promotes embedded child chunks to EVIDENCE_READY after Postgres succeeds.
+	if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
+		t.Fatalf("IndexVersion: %v", err)
+	}
+	if len(sink.indexed) != 2 || len(sink.indexed[1]) != 1 {
+		t.Fatalf("expected publish batch, got %+v", sink.indexed)
+	}
+	if sink.indexed[1][0].Status != status.EvidenceReady {
+		t.Fatalf("published status = %q, want EVIDENCE_READY", sink.indexed[1][0].Status)
+	}
+
+	// Postgres IndexVersion failure must prevent external forwarding.
+	if err := mw.IndexVersion(ctx, "missing-ver"); err == nil || !strings.Contains(err.Error(), "no embedded chunks") {
+		t.Fatalf("missing version error = %v", err)
+	}
+	if len(sink.indexed) != 2 {
+		t.Fatalf("failed postgres IndexVersion must not call external sink")
+	}
+}
+
+func TestMultiWriterDeleteVersionAndNilExternalNoOp(t *testing.T) {
+	db := openFullMultiDB(t)
+	seedMultiVersion(t, db)
+	sink := &spyExternalSink{}
+	mw := NewMultiWriter(New(db), sink)
+
+	// 1. Resolve tenant from DB when context has no tenant.
+	if err := mw.DeleteVersion(context.Background(), "ver-1"); err != nil {
+		t.Fatalf("DeleteVersion via DB lookup: %v", err)
+	}
+	if len(sink.deleted) != 1 || sink.deleted[0] != [2]string{"t1", "ver-1"} {
+		t.Fatalf("deleted = %+v", sink.deleted)
+	}
+
+	// 2. Resolve tenant from context even after DB row is purged.
+	ctx := tenantdb.WithTenant(context.Background(), "t-purged")
+	if err := mw.DeleteVersion(ctx, "ver-already-purged"); err != nil {
+		t.Fatalf("DeleteVersion via context: %v", err)
+	}
+	if len(sink.deleted) != 2 || sink.deleted[1] != [2]string{"t-purged", "ver-already-purged"} {
+		t.Fatalf("deleted = %+v", sink.deleted)
+	}
+
+	// 3. Fail closed when tenant cannot be resolved from context or DB.
+	if err := mw.DeleteVersion(context.Background(), "ver-unknown"); err == nil {
+		t.Fatal("delete without resolvable tenant must error")
+	}
+
+	// 4. Nil external sink behaves cleanly as pure Postgres writer.
+	pgOnly := NewMultiWriter(New(db), nil)
+	if err := pgOnly.IndexChunks(context.Background(), "ver-1", []ports.ChunkDocument{{ID: "child-1", ParentID: "parent-1"}}); err != nil {
+		t.Fatalf("nil external IndexChunks: %v", err)
+	}
+	if err := pgOnly.IndexVersion(context.Background(), "ver-1"); err != nil {
+		t.Fatalf("nil external IndexVersion: %v", err)
+	}
+	if err := pgOnly.DeleteVersion(context.Background(), "ver-1"); err != nil {
+		t.Fatalf("nil external DeleteVersion: %v", err)
+	}
+
+	// 5. External sink errors propagate cleanly.
+	sink.indexErr = errors.New("opensearch down")
+	if err := mw.IndexChunks(tenantdb.WithTenant(context.Background(), "t1"), "ver-1", []ports.ChunkDocument{{ID: "child-1", ParentID: "parent-1"}}); err == nil || !strings.Contains(err.Error(), "opensearch down") {
+		t.Fatalf("expected external index error, got %v", err)
+	}
+
+	// 6. Parent-only batch does not invoke external sink.
+	sink.indexErr = nil
+	prevCalls := len(sink.indexed)
+	if err := mw.IndexChunks(tenantdb.WithTenant(context.Background(), "t1"), "ver-1", []ports.ChunkDocument{
+		{ID: "parent-only", ParentID: "", Status: status.Parent},
+	}); err != nil {
+		t.Fatalf("parent-only IndexChunks: %v", err)
+	}
+	if len(sink.indexed) != prevCalls {
+		t.Fatalf("parent-only batch must not invoke external sink")
+	}
+
+	// 7. Embedding delegation guards nil postgres writer cleanly and forwards to non-nil writer.
+	nilPG := NewMultiWriter(nil, sink)
+	if err := nilPG.WriteEmbeddings(context.Background(), "ver-1", "m", nil); err == nil {
+		t.Fatal("nil pg WriteEmbeddings must error")
+	}
+	if err := nilPG.WriteChunkEmbeddingsTx(nil, "m", nil); err == nil {
+		t.Fatal("nil pg WriteChunkEmbeddingsTx must error")
+	}
+	if err := nilPG.WriteVariants(context.Background(), "m", nil); err == nil {
+		t.Fatal("nil pg WriteVariants must error")
+	}
+	if err := mw.WriteEmbeddings(context.Background(), "ver-1", "m", nil); err == nil || !strings.Contains(err.Error(), "no records") {
+		t.Fatalf("WriteEmbeddings delegation error = %v", err)
+	}
+	if err := mw.WriteVariants(context.Background(), "m", nil); err != nil {
+		t.Fatalf("WriteVariants empty no-op delegation = %v", err)
+	}
+}

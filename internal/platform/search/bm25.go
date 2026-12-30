@@ -54,6 +54,26 @@ LIMIT ?`
 
 const bm25TagFilter = "  AND (SELECT count(*) FROM document_tags dt WHERE dt.document_id = d.id AND dt.tenant_id = ? AND dt.tag_id IN ?) = ?\n"
 
+const bm25KnowledgeRecallQuery = `
+SELECT k.wiki_page_id AS page_id,
+       k.wiki_page_version_id AS version_id,
+       k.knowledge_base_id AS knowledge_base_id,
+       k.title AS title,
+       k.content AS content,
+       pdb.score(k.id) AS score
+FROM knowledge_index_records k
+JOIN knowledge_bases kb ON kb.id = k.knowledge_base_id
+JOIN wiki_pages p ON p.id = k.wiki_page_id
+WHERE k.tenant_id = ?
+  AND k.knowledge_base_id = ?
+  AND k.status = ?
+  AND kb.acl_version = k.acl_version
+  AND p.status = ?
+  AND p.published_version_id = k.wiki_page_version_id
+  AND k.content @@@ ?
+ORDER BY score DESC
+LIMIT ?`
+
 func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRequest) ([]ports.Hit, error) {
 	expression := SanitizeBM25Query(request.Query)
 	if expression == "" || request.TopK <= 0 || len(request.KnowledgeBaseIDs) == 0 {
@@ -106,6 +126,41 @@ func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRe
 	return hits, nil
 }
 
+// SearchKnowledgeKeyword executes ParadeDB BM25 keyword recall against published
+// Knowledge Index records inside a tenant-scoped transaction.
+func (s *BM25Searcher) SearchKnowledgeKeyword(ctx context.Context, tenantID, kbID, query string, limit int) ([]KnowledgeKeywordHit, error) {
+	expression := SanitizeBM25Query(query)
+	if expression == "" || strings.TrimSpace(kbID) == "" || limit <= 0 {
+		return nil, nil
+	}
+	if strings.TrimSpace(tenantID) == "" {
+		return nil, fmt.Errorf("knowledge bm25 recall: tenant id is required")
+	}
+	if s.db == nil {
+		return nil, fmt.Errorf("knowledge bm25 recall: database is not configured")
+	}
+	var hits []KnowledgeKeywordHit
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		rows, err := tx.Raw(bm25KnowledgeRecallQuery, tenantID, kbID, status.Active, status.Published, expression, limit).Rows()
+		if err != nil {
+			return fmt.Errorf("knowledge bm25 recall: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var hit KnowledgeKeywordHit
+			if err := rows.Scan(&hit.PageID, &hit.VersionID, &hit.KnowledgeBaseID, &hit.Title, &hit.Content, &hit.Score); err != nil {
+				return fmt.Errorf("scan knowledge bm25 hit: %w", err)
+			}
+			hits = append(hits, hit)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return hits, nil
+}
+
 // bm25TokenPattern keeps only characters that are safe inside a ParadeDB query
 // string. Everything else (quotes, parentheses, colons, operators) is dropped,
 // which removes the query-injection surface of passing raw user input to @@@.
@@ -147,15 +202,11 @@ var bm25Stopwords = map[string]bool{
 	"需要": true, "应该": true, "哪些": true, "哪个": true, "多少": true,
 }
 
-// SanitizeBM25Query turns a user question into a disjunction of literal terms.
-// Each term is restricted to a safe character set, so the resulting expression
-// cannot change the query structure regardless of the input. Operator words and
-// function words are dropped.
-//
-// A long CJK run is emitted both whole and as bigrams: Chinese is written
-// without spaces, so a full-sentence token would otherwise almost never match
-// the indexed text, and keyword recall would collapse to the vector channel.
-func SanitizeBM25Query(query string) string {
+// ExtractSearchTerms extracts up to 64 unique, lowercased, injection-safe search
+// terms (Latin/numeric tokens plus whole CJK runs and CJK bigrams), dropping
+// query operators and function words. Shared across ParadeDB, postgres_fts, and
+// OpenSearch adapters so sanitization stays consistent.
+func ExtractSearchTerms(query string) []string {
 	seen := map[string]bool{}
 	var terms []string
 	add := func(term string) bool {
@@ -186,5 +237,17 @@ func SanitizeBM25Query(query string) string {
 			break
 		}
 	}
-	return strings.Join(terms, " OR ")
+	return terms
+}
+
+// SanitizeBM25Query turns a user question into a disjunction of literal terms.
+// Each term is restricted to a safe character set, so the resulting expression
+// cannot change the query structure regardless of the input. Operator words and
+// function words are dropped.
+//
+// A long CJK run is emitted both whole and as bigrams: Chinese is written
+// without spaces, so a full-sentence token would otherwise almost never match
+// the indexed text, and keyword recall would collapse to the vector channel.
+func SanitizeBM25Query(query string) string {
+	return strings.Join(ExtractSearchTerms(query), " OR ")
 }

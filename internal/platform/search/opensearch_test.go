@@ -1,0 +1,603 @@
+package search
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
+	"github.com/hzc19970630/rag-platform/internal/status"
+)
+
+func TestNewOpenSearchSearcherValidation(t *testing.T) {
+	if _, err := NewOpenSearchSearcher(OpenSearchOptions{}); err == nil {
+		t.Fatal("empty endpoints must fail")
+	}
+	badEndpoints := []string{
+		"ftp://search.local:9200",
+		"http://",
+		"https://user:pass@search.local:9200",
+		"https://search.local:9200?foo=bar",
+		"https://search.local:9200#frag",
+	}
+	for _, ep := range badEndpoints {
+		if _, err := NewOpenSearchSearcher(OpenSearchOptions{Endpoints: []string{ep}}); err == nil {
+			t.Fatalf("expected invalid endpoint %q to fail", ep)
+		}
+	}
+	badPrefixes := []string{
+		"../etc/passwd",
+		"foo/bar",
+		"foo*bar",
+		"UpperCase",
+		"-leading-dash",
+		"_leading-underscore",
+		"prefix?query=1",
+	}
+	for _, prefix := range badPrefixes {
+		if _, err := NewOpenSearchSearcher(OpenSearchOptions{
+			Endpoints:   []string{"http://localhost:9200"},
+			IndexPrefix: prefix,
+		}); err == nil {
+			t.Fatalf("expected invalid index prefix %q to fail", prefix)
+		}
+	}
+
+	s, err := NewOpenSearchSearcher(OpenSearchOptions{Endpoints: []string{"http://localhost:9200/"}})
+	if err != nil {
+		t.Fatalf("valid options failed: %v", err)
+	}
+	if s.ChunksIndex() != "rag_platform_chunks" || s.KnowledgeIndex() != "rag_platform_knowledge" {
+		t.Fatalf("unexpected default index names: %s, %s", s.ChunksIndex(), s.KnowledgeIndex())
+	}
+}
+
+func TestOpenSearchSearchKeywordFiltersAuthAndMapping(t *testing.T) {
+	var (
+		gotPath string
+		gotAuth string
+		gotBody map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"hits": {
+				"hits": [
+					{
+						"_id": "chunk-1",
+						"_score": 5.4,
+						"_source": {
+							"chunk_id": "chunk-1",
+							"chunk_revision": 3,
+							"tenant_id": "t1",
+							"knowledge_base_id": "kb-1",
+							"document_id": "doc-1",
+							"document_version_id": "dv-1",
+							"parent_id": "parent-1",
+							"ordinal": 2,
+							"content": "OpenSearch BM25 retrieval",
+							"content_hash": "hash-1",
+							"heading_path": "Architecture > Search",
+							"page_number": 7,
+							"source_path": "arch.md"
+						}
+					},
+					{
+						"_id": "chunk-low",
+						"_score": 0.4,
+						"_source": {
+							"chunk_id": "chunk-low",
+							"content": "below threshold"
+						}
+					}
+				]
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints:   []string{srv.URL},
+		IndexPrefix: "prod_rag",
+		APIKey:      "secret-api-key",
+	})
+	if err != nil {
+		t.Fatalf("new opensearch: %v", err)
+	}
+
+	hits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID:         "t1",
+		KnowledgeBaseIDs: []string{"kb-1"},
+		Query:            `what is "OpenSearch" retrieval?`,
+		TagIDs:           []string{"tag-1", "tag-2", "tag-1"},
+		TopK:             10,
+		Threshold:        1.0,
+		Scope: authz.AuthorizationScope{
+			TenantID:  "t1",
+			SubjectID: "user-1",
+			FolderScopes: map[string]authz.FolderAccess{
+				"kb-1": {FolderIDs: []string{"fld-1", "fld-2"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SearchKeyword: %v", err)
+	}
+	if gotPath != "/prod_rag_chunks/_search" {
+		t.Fatalf("path = %q, want /prod_rag_chunks/_search", gotPath)
+	}
+	if gotAuth != "ApiKey secret-api-key" {
+		t.Fatalf("Authorization = %q, want ApiKey secret-api-key", gotAuth)
+	}
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 hit above threshold, got %+v", hits)
+	}
+	if hits[0].ChunkID != "chunk-1" || hits[0].ChunkRevision != 3 || hits[0].Rank != 1 || hits[0].Channel != ports.ChannelKeyword || hits[0].Score != 5.4 {
+		t.Fatalf("unexpected hit: %+v", hits[0])
+	}
+
+	// Verify request JSON structure: tenant_id, kb, status, exists parent_id, AND tags, folder_id, non-source-acl guard.
+	encoded, _ := json.Marshal(gotBody)
+	bodyStr := string(encoded)
+	for _, needle := range []string{
+		`"min_score":1`,
+		`"query":"opensearch retrieval"`,
+		`{"term":{"tenant_id":"t1"}}`,
+		`{"terms":{"knowledge_base_id":["kb-1"]}}`,
+		`{"term":{"status":"EVIDENCE_READY"}}`,
+		`{"exists":{"field":"parent_id"}}`,
+		`{"term":{"tag_ids":"tag-1"}}`,
+		`{"term":{"tag_ids":"tag-2"}}`,
+		`{"terms":{"folder_id":["fld-1","fld-2"]}}`,
+		`"must_not":[{"term":{"source_acl_enforced":true}}]`,
+	} {
+		if !strings.Contains(bodyStr, needle) {
+			t.Fatalf("OpenSearch query JSON missing %s:\n%s", needle, bodyStr)
+		}
+	}
+}
+
+func TestOpenSearchFailClosedACLsAndD4SourceACL(t *testing.T) {
+	var calls atomic.Int32
+	var lastBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		lastBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":{"hits":[]}}`))
+	}))
+	defer srv.Close()
+
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		Username:  "elastic",
+		Password:  "changeme",
+	})
+	if err != nil {
+		t.Fatalf("new opensearch: %v", err)
+	}
+
+	// 1. Missing tenant fails closed without HTTP request.
+	if _, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+	}); err == nil {
+		t.Fatal("empty tenant must error")
+	}
+
+	// 2. Empty folder scope denies all without HTTP request.
+	hits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{
+			TenantID:     "t1",
+			FolderScopes: map[string]authz.FolderAccess{"kb-1": {}},
+		},
+	})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("empty folder grant = (%v, %v)", hits, err)
+	}
+
+	// 3. SourceACLOnlyKB with no caller principals fails closed without HTTP request.
+	hits, err = searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{
+			TenantID:         "t1",
+			SourceACLOnlyKBs: map[string]bool{"kb-1": true},
+		},
+	})
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("source-acl-only with no principals = (%v, %v)", hits, err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 HTTP calls for fail-closed cases, got %d", calls.Load())
+	}
+
+	// 4. FolderPaths-only grant builds folder_path prefix filter (and prevents sibling prefix collision when trailing slash omitted).
+	_, err = searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{
+			TenantID: "t1",
+			FolderScopes: map[string]authz.FolderAccess{
+				"kb-1": {FolderPaths: []string{"/root/eng"}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("folder path search: %v", err)
+	}
+	if !strings.Contains(lastBody, `{"term":{"folder_path":"/root/eng"}}`) || !strings.Contains(lastBody, `{"prefix":{"folder_path":"/root/eng/"}}`) {
+		t.Fatalf("expected boundary-safe folder_path filter, got %s", lastBody)
+	}
+
+	// 5. D4 SourceACLOnlyKB with user/department/group principals builds allowed_principals filter.
+	_, err = searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{
+			TenantID:               "t1",
+			SubjectID:              "u1",
+			EffectiveDepartmentIDs: []string{"d1"},
+			EffectiveGroupIDs:      []string{"g1"},
+			SourceACLOnlyKBs:       map[string]bool{"kb-1": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("d4 source acl search: %v", err)
+	}
+	if !strings.Contains(lastBody, `{"term":{"source_acl_enforced":true}}`) ||
+		!strings.Contains(lastBody, `{"terms":{"allowed_principals":["department:d1","group:g1","user:u1"]}}`) {
+		t.Fatalf("expected D4 allowed_principals filter, got %s", lastBody)
+	}
+
+	// 6. Live AllowedDocumentIDsFunc overrides principal tokens and fails closed on error or empty set.
+	liveSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		AllowedDocumentIDsFunc: func(context.Context, string, []string, string, []string, []string) ([]string, error) {
+			return []string{"doc-allowed-1", "doc-allowed-2"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("new live opensearch: %v", err)
+	}
+	_, err = liveSearcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{
+			TenantID:         "t1",
+			SubjectID:        "u1",
+			SourceACLOnlyKBs: map[string]bool{"kb-1": true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("live allowed docs search: %v", err)
+	}
+	if !strings.Contains(lastBody, `{"terms":{"document_id":["doc-allowed-1","doc-allowed-2"]}}`) {
+		t.Fatalf("expected live document_id filter, got %s", lastBody)
+	}
+
+	// Resolver error fails closed.
+	errSearcher, _ := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		AllowedDocumentIDsFunc: func(context.Context, string, []string, string, []string, []string) ([]string, error) {
+			return nil, errors.New("acl db down")
+		},
+	})
+	if _, err := errSearcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{
+			TenantID:               "t1",
+			SourceACLRestrictedKBs: map[string]bool{"kb-1": true},
+		},
+	}); err == nil || !strings.Contains(err.Error(), "acl db down") {
+		t.Fatalf("expected fail-closed resolver error, got %v", err)
+	}
+}
+
+func TestOpenSearchKnowledgeBulkDeleteAndEnsureIndexes(t *testing.T) {
+	var (
+		gotBulkNDJSON string
+		gotBulkCT     string
+		gotDeleteBody string
+		gotBasicAuth  string
+		putIndexes    []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBasicAuth = r.Header.Get("Authorization")
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/app_"):
+			putIndexes = append(putIndexes, r.URL.Path)
+			if r.URL.Path == "/app_knowledge" {
+				// Simulate idempotent already-exists response.
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"resource_already_exists_exception"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"acknowledged":true}`))
+		case r.URL.Path == "/app_chunks/_bulk":
+			gotBulkCT = r.Header.Get("Content-Type")
+			gotBulkNDJSON = string(body)
+			_, _ = w.Write([]byte(`{"errors":false,"items":[{"index":{"_id":"c1","status":201}}]}`))
+		case r.URL.Path == "/app_chunks/_delete_by_query":
+			gotDeleteBody = string(body)
+			_, _ = w.Write([]byte(`{"deleted":3,"failures":[]}`))
+		case r.URL.Path == "/app_knowledge/_search":
+			_, _ = w.Write([]byte(`{"hits":{"hits":[{"_id":"p1","_score":3.2,"_source":{"page_id":"p1","version_id":"pv1","knowledge_base_id":"kb1","title":"Ops","content":"Runbook"}}]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints:   []string{srv.URL},
+		IndexPrefix: "app",
+		Username:    "admin",
+		Password:    "s3cr3t",
+	})
+	if err != nil {
+		t.Fatalf("new opensearch: %v", err)
+	}
+
+	if err := searcher.EnsureIndexes(context.Background()); err != nil {
+		t.Fatalf("EnsureIndexes: %v", err)
+	}
+	if len(putIndexes) != 2 || putIndexes[0] != "/app_chunks" || putIndexes[1] != "/app_knowledge" {
+		t.Fatalf("putIndexes = %v", putIndexes)
+	}
+	wantBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:s3cr3t"))
+	if gotBasicAuth != wantBasic {
+		t.Fatalf("basic auth header = %q, want %q", gotBasicAuth, wantBasic)
+	}
+
+	// Bulk indexing chunks
+	if err := searcher.IndexChunks(context.Background(), []IndexableChunk{{
+		ChunkID:           "c1",
+		ChunkRevision:     1,
+		TenantID:          "t1",
+		KnowledgeBaseID:   "kb1",
+		DocumentID:        "d1",
+		DocumentVersionID: "dv1",
+		ParentID:          "p1",
+		Content:           "hello opensearch",
+		Status:            status.EvidenceReady,
+	}}); err != nil {
+		t.Fatalf("IndexChunks: %v", err)
+	}
+	if gotBulkCT != "application/x-ndjson" {
+		t.Fatalf("bulk Content-Type = %q", gotBulkCT)
+	}
+	lines := strings.Split(strings.TrimSuffix(gotBulkNDJSON, "\n"), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], `"_index":"app_chunks"`) || !strings.Contains(lines[1], `"chunk_id":"c1"`) {
+		t.Fatalf("unexpected NDJSON bulk body:\n%s", gotBulkNDJSON)
+	}
+
+	// Reject tenantless chunk
+	if err := searcher.IndexChunks(context.Background(), []IndexableChunk{{ChunkID: "c2"}}); err == nil {
+		t.Fatal("tenantless chunk must be rejected")
+	}
+
+	// DeleteDocumentVersion
+	if err := searcher.DeleteDocumentVersion(context.Background(), "t1", "dv1"); err != nil {
+		t.Fatalf("DeleteDocumentVersion: %v", err)
+	}
+	if !strings.Contains(gotDeleteBody, `{"term":{"tenant_id":"t1"}}`) || !strings.Contains(gotDeleteBody, `{"term":{"document_version_id":"dv1"}}`) {
+		t.Fatalf("delete_by_query missing scope filter: %s", gotDeleteBody)
+	}
+	if err := searcher.DeleteDocumentVersion(context.Background(), "", "dv1"); err == nil {
+		t.Fatal("delete without tenant must error")
+	}
+
+	// Knowledge search
+	khits, err := searcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb1", "runbook", 5)
+	if err != nil {
+		t.Fatalf("SearchKnowledgeKeyword: %v", err)
+	}
+	if len(khits) != 1 || khits[0].PageID != "p1" || khits[0].Title != "Ops" || khits[0].Score != 3.2 {
+		t.Fatalf("unexpected knowledge hits: %+v", khits)
+	}
+}
+
+func TestOpenSearchCircuitBreakerTripsOn5xxAndFailsOver(t *testing.T) {
+	var hits atomic.Int32
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"shard unavailable"}`))
+	}))
+	defer badSrv.Close()
+
+	guard := resilience.New(resilience.Config{
+		FailureThreshold: 2,
+		Cooldown:         time.Minute,
+		MaxAttempts:      1,
+		BaseBackoff:      time.Millisecond,
+	})
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{badSrv.URL},
+		Guard:     guard,
+	})
+	if err != nil {
+		t.Fatalf("new opensearch: %v", err)
+	}
+	req := ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := searcher.SearchKeyword(context.Background(), req); err == nil {
+			t.Fatalf("call %d expected 500 error", i+1)
+		}
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 server hits, got %d", hits.Load())
+	}
+	// 3rd call must be short-circuited by breaker without reaching server.
+	_, err = searcher.SearchKeyword(context.Background(), req)
+	if !errors.Is(err, resilience.ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen, got %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("open breaker must not call server, got %d hits", hits.Load())
+	}
+
+	// Multi-endpoint failover: endpoint 1 returns 503, retry hits endpoint 2 and succeeds.
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":{"hits":[{"_id":"c-ok","_score":2.5,"_source":{"chunk_id":"c-ok","content":"ok"}}]}}`))
+	}))
+	defer goodSrv.Close()
+
+	failoverSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{badSrv.URL, goodSrv.URL},
+		Guard: resilience.New(resilience.Config{
+			FailureThreshold: 5,
+			MaxAttempts:      2,
+			BaseBackoff:      time.Millisecond,
+		}),
+	})
+	if err != nil {
+		t.Fatalf("new failover opensearch: %v", err)
+	}
+	res, err := failoverSearcher.SearchKeyword(context.Background(), req)
+	if err != nil || len(res) != 1 || res[0].ChunkID != "c-ok" {
+		t.Fatalf("failover search = (%+v, %v)", res, err)
+	}
+}
+
+func TestOpenSearchBulkPartialErrorsDelete404AndBypassSourceACL(t *testing.T) {
+	var (
+		bulkAttempts atomic.Int32
+		lastSearch   string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/t_chunks/_bulk":
+			attempt := bulkAttempts.Add(1)
+			if attempt == 1 {
+				// Retryable 429 item error inside 200 bulk response.
+				_, _ = w.Write([]byte(`{"errors":true,"items":[{"index":{"_id":"c1","status":429,"error":{"type":"es_rejected_execution_exception","reason":"queue full"}}}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"errors":false,"items":[{"index":{"_id":"c1","status":201}}]}`))
+		case r.URL.Path == "/t_knowledge/_bulk":
+			_, _ = w.Write([]byte(`{"errors":false,"items":[{"index":{"_id":"p1","status":201}}]}`))
+		case r.URL.Path == "/t_chunks/_delete_by_query":
+			// 404 when index does not exist yet must be treated idempotently as success.
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"type":"index_not_found_exception"}}`))
+		case r.URL.Path == "/t_chunks/_search":
+			lastSearch = string(body)
+			if strings.Contains(lastSearch, "badquery") {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"bad query"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"hits":{"hits":[]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	guard := resilience.New(resilience.Config{
+		FailureThreshold: 2,
+		Cooldown:         time.Minute,
+		MaxAttempts:      2,
+		BaseBackoff:      time.Millisecond,
+	})
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints:   []string{srv.URL},
+		IndexPrefix: "t",
+		APIKey:      "Bearer custom-token",
+		Guard:       guard,
+	})
+	if err != nil {
+		t.Fatalf("new opensearch: %v", err)
+	}
+
+	// Retryable 429 item inside _bulk succeeds on attempt 2.
+	if err := searcher.IndexChunks(context.Background(), []IndexableChunk{{
+		ChunkID: "c1", TenantID: "t1", Content: "retry me",
+	}}); err != nil {
+		t.Fatalf("IndexChunks retry on 429 item: %v", err)
+	}
+	if bulkAttempts.Load() != 2 {
+		t.Fatalf("expected 2 bulk attempts, got %d", bulkAttempts.Load())
+	}
+
+	// IndexKnowledgeRecords succeeds and rejects missing tenant_id.
+	if err := searcher.IndexKnowledgeRecords(context.Background(), []IndexableKnowledgeRecord{{
+		PageID: "p1", VersionID: "pv1", TenantID: "t1", KnowledgeBaseID: "kb1", Title: "T", Content: "C", Status: status.Active,
+	}}); err != nil {
+		t.Fatalf("IndexKnowledgeRecords: %v", err)
+	}
+	if err := searcher.IndexKnowledgeRecords(context.Background(), []IndexableKnowledgeRecord{{PageID: "p1"}}); err == nil {
+		t.Fatal("tenantless knowledge record must fail")
+	}
+
+	// 404 on _delete_by_query is an idempotent no-op.
+	if err := searcher.DeleteDocumentVersion(context.Background(), "t1", "dv-missing"); err != nil {
+		t.Fatalf("DeleteDocumentVersion 404 should be no-op, got %v", err)
+	}
+
+	// Deterministic 400 errors must NOT trip the circuit breaker (3 consecutive 400s still reach server).
+	for i := 0; i < 3; i++ {
+		_, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "badquery", TopK: 5,
+			Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+		})
+		if err == nil || errors.Is(err, resilience.ErrCircuitOpen) {
+			t.Fatalf("400 call %d must fail without tripping breaker, got %v", i+1, err)
+		}
+	}
+
+	// BypassSourceACL must NOT add must_not source_acl_enforced=true.
+	_, err = searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "goodquery", TopK: 5,
+		Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+	})
+	if err != nil {
+		t.Fatalf("bypass search: %v", err)
+	}
+	if strings.Contains(lastSearch, `"source_acl_enforced":true`) {
+		t.Fatalf("BypassSourceACL must not filter out source_acl_enforced=true: %s", lastSearch)
+	}
+
+	// Federated multi-KB: kb1 full, kb2 folder+sourceACL, kb3 empty folder (denied).
+	_, err = searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1", "kb2", "kb3"}, Query: "federated", TopK: 5,
+		Scope: authz.AuthorizationScope{
+			TenantID:  "t1",
+			SubjectID: "u1",
+			FolderScopes: map[string]authz.FolderAccess{
+				"kb2": {FolderIDs: []string{"fld-2"}},
+				"kb3": {},
+			},
+			SourceACLRestrictedKBs: map[string]bool{
+				"kb2": true,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("federated search: %v", err)
+	}
+	if !strings.Contains(lastSearch, `"kb1"`) || !strings.Contains(lastSearch, `"kb2"`) || !strings.Contains(lastSearch, `"fld-2"`) {
+		t.Fatalf("unexpected federated ACL query: %s", lastSearch)
+	}
+}
