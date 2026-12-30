@@ -149,6 +149,10 @@ type Options struct {
 	IDPEnabled             bool
 	// D4 external connector plugin types loaded at startup.
 	ExternalConnectorPlugins []string
+	// Pluggable keyword search backend (Pillar B) and external layout parser
+	// provider (Pillar C) runtime posture.
+	SearchBackend          string
+	ExternalParserProvider string
 }
 
 func NewService(options Options) *Service {
@@ -209,6 +213,12 @@ func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 	}
 	if len(s.options.ExternalConnectorPlugins) > 0 {
 		checks = append(checks, s.connectorPluginsCheck(now))
+	}
+	if strings.TrimSpace(s.options.SearchBackend) != "" {
+		checks = append(checks, s.searchBackendCheck(now))
+	}
+	if strings.TrimSpace(s.options.ExternalParserProvider) != "" {
+		checks = append(checks, s.externalParserCheck(now))
 	}
 	report := Report{Checks: checks, GeneratedAt: now, Status: StatusOK}
 	for _, check := range checks {
@@ -771,4 +781,32 @@ func (s *Service) connectorPluginsCheck(now time.Time) Check {
 	const id = "connectors.plugins"
 	detail := fmt.Sprintf("已加载 %d 个外部连接器插件: %s", len(s.options.ExternalConnectorPlugins), strings.Join(s.options.ExternalConnectorPlugins, ", "))
 	return newCheck(id, StatusOK, SeverityInfo, "外部连接器插件已加载", detail, "", now)
+}
+
+func (s *Service) searchBackendCheck(now time.Time) Check {
+	const id = "search.backend"
+	backend := strings.ToLower(strings.TrimSpace(s.options.SearchBackend))
+	switch backend {
+	case "paradedb":
+		return newCheck(id, StatusOK, SeverityInfo, "关键词检索后端已就绪", "backend=paradedb", "", now)
+	case "postgres_fts":
+		return newCheck(id, StatusOK, SeverityInfo, "关键词检索后端已就绪", "backend=postgres_fts (PostgreSQL/openGauss FTS)", "", now)
+	case "opensearch":
+		return newCheck(id, StatusOK, SeverityInfo, "关键词检索后端已就绪", "backend=opensearch", "", now)
+	default:
+		return newCheck(id, StatusWarning, SeverityWarning, "关键词检索后端配置未知", "backend="+backend, "将 SEARCH_BACKEND 设置为 paradedb、postgres_fts 或 opensearch", now)
+	}
+}
+
+func (s *Service) externalParserCheck(now time.Time) Check {
+	const id = "parser.external"
+	provider := strings.ToLower(strings.TrimSpace(s.options.ExternalParserProvider))
+	switch provider {
+	case "none":
+		return newCheck(id, StatusOK, SeverityInfo, "文档解析使用内置沙箱 docreader", "provider=none", "", now)
+	case "mineru", "docling", "generic_layout":
+		return newCheck(id, StatusOK, SeverityInfo, "已启用外部版面解析路由", "provider="+provider, "", now)
+	default:
+		return newCheck(id, StatusWarning, SeverityWarning, "外部版面解析器配置未知", "provider="+provider, "将 EXTERNAL_PARSER_PROVIDER 设置为 none、mineru、docling 或 generic_layout", now)
+	}
 }

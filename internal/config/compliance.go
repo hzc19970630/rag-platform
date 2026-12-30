@@ -7,6 +7,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
+	"github.com/hzc19970630/rag-platform/internal/platform/search"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/storage"
 )
@@ -178,6 +179,48 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 			if d := policy.ValidateURL(target.url); !d.Allowed {
 				return fmt.Errorf("%s (%s) violates MODEL_EGRESS_MODE=enforce: %s", target.name, target.url, d.Reason)
 			}
+		}
+	}
+	return nil
+}
+
+// ValidateExternalEgress validates external search (OpenSearch) and external
+// layout parser endpoints against MODEL_EGRESS_MODE=enforce when those
+// optional subsystems are enabled.
+func (c ComplianceConfig) ValidateExternalEgress(searchCfg SearchConfig, parserCfg ExternalParserConfig) error {
+	policy, err := egress.NewPolicy(egress.Config{
+		Mode:           c.ModelEgressMode,
+		Allowlist:      c.ModelEgressAllowlist,
+		DenyPrivateIPs: c.ModelEgressDenyPrivateIPs,
+		RequireHTTPS:   c.ModelEgressRequireHTTPS,
+	})
+	if err != nil {
+		return err
+	}
+	if policy.Mode() != egress.ModeEnforce {
+		return nil
+	}
+	if searchCfg.NormalizedBackend() == search.BackendOpenSearch {
+		for _, raw := range searchCfg.OpenSearchEndpoints {
+			endpoint := strings.TrimSpace(raw)
+			if endpoint == "" {
+				continue
+			}
+			if err := validateStrictHTTPURL("OPENSEARCH_ENDPOINTS", endpoint); err != nil {
+				return err
+			}
+			if d := policy.ValidateURL(endpoint); !d.Allowed {
+				return fmt.Errorf("OPENSEARCH_ENDPOINTS (%s) violates MODEL_EGRESS_MODE=enforce: %s", endpoint, d.Reason)
+			}
+		}
+	}
+	if parserCfg.Enabled() && strings.TrimSpace(parserCfg.Endpoint) != "" {
+		endpoint := strings.TrimSpace(parserCfg.Endpoint)
+		if err := validateStrictHTTPURL("EXTERNAL_PARSER_ENDPOINT", endpoint); err != nil {
+			return err
+		}
+		if d := policy.ValidateURL(endpoint); !d.Allowed {
+			return fmt.Errorf("EXTERNAL_PARSER_ENDPOINT (%s) violates MODEL_EGRESS_MODE=enforce: %s", endpoint, d.Reason)
 		}
 	}
 	return nil

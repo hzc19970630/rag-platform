@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/configschema"
+	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gopkg.in/yaml.v3"
 )
 
@@ -58,59 +59,25 @@ type retrievalFileKeys struct {
 	Retrieval map[string]any `yaml:"retrieval"`
 }
 
+// Params converts the typed YAML configuration into the retrieval domain's
+// canonical parameter struct without duplicating field-by-field mappings.
+func (r RetrievalConfig) Params() retrieval.Params {
+	return retrieval.Params(r)
+}
+
 // Validate enforces the documented ranges. Every tier goes through this check,
 // so a session override cannot escape the same bounds as a knowledge-base one.
 func (r RetrievalConfig) Validate() error {
-	return configschema.ValidateNative(configschema.DomainRetrieval, map[string]any{
-		"top_k":                  r.TopK,
-		"embedding_top_k":        r.EmbeddingTopK,
-		"keyword_top_k":          r.KeywordTopK,
-		"vector_threshold":       r.VectorThreshold,
-		"keyword_threshold":      r.KeywordThreshold,
-		"rerank_enabled":         r.RerankEnabled,
-		"rerank_top_k":           r.RerankTopK,
-		"rerank_threshold":       r.RerankThreshold,
-		"vector_ef_search":       r.VectorEFSearch,
-		"vector_oversample":      r.VectorOversample,
-		"vector_iterative_scan":  r.VectorIterativeScan,
-		"context_token_limit":    r.ContextTokenLimit,
-		"adjacent_expansion":     r.AdjacentExpansion,
-		"max_adjacent_chunks":    r.MaxAdjacentChunks,
-		"max_per_document":       r.MaxPerDocument,
-		"rrf_k":                  r.RRFK,
-		"expansion_score_factor": r.ExpansionScoreFactor,
-	})
+	return configschema.ValidateNative(configschema.DomainRetrieval, RetrievalValues(r))
 }
 
 // defaultRetrievalConfig mirrors config/config.yaml. The file is the operator
 // facing tier; these values are only the fallback used when the file is absent
-// so a development stack still starts. The values come from configschema so the
-// safe defaults have one declaration.
+// so a development stack still starts. The values delegate to
+// retrieval.DefaultParams() (backed by configschema) so the safe defaults have
+// one declaration.
 func defaultRetrievalConfig() RetrievalConfig {
-	return RetrievalConfig{
-		TopK:             configschema.IntDefault("top_k"),
-		EmbeddingTopK:    configschema.IntDefault("embedding_top_k"),
-		KeywordTopK:      configschema.IntDefault("keyword_top_k"),
-		VectorThreshold:  configschema.FloatDefault("vector_threshold"),
-		KeywordThreshold: configschema.FloatDefault("keyword_threshold"),
-		RerankEnabled:    configschema.BoolDefault("rerank_enabled"),
-		RerankTopK:       configschema.IntDefault("rerank_top_k"),
-		RerankThreshold:  configschema.FloatDefault("rerank_threshold"),
-		// The recall probe (scripts/vector_recall_probe.py) measured that
-		// over-sampling alone cannot fill a small tenant's HNSW result; relaxed
-		// iterative scan can. Zero ef_search keeps pgvector's default (40).
-		VectorEFSearch:      configschema.IntDefault("vector_ef_search"),
-		VectorOversample:    configschema.IntDefault("vector_oversample"),
-		VectorIterativeScan: configschema.BoolDefault("vector_iterative_scan"),
-		ContextTokenLimit:   configschema.IntDefault("context_token_limit"),
-		AdjacentExpansion:   configschema.IntDefault("adjacent_expansion"),
-		MaxAdjacentChunks:   configschema.IntDefault("max_adjacent_chunks"),
-		MaxPerDocument:      configschema.IntDefault("max_per_document"),
-		// With rrf_k = 60 a chunk ranked first by both channels fuses to
-		// 2/(60+1) ~ 0.033, which is the band the API reports as `score`.
-		RRFK:                 configschema.IntDefault("rrf_k"),
-		ExpansionScoreFactor: configschema.FloatDefault("expansion_score_factor"),
-	}
+	return RetrievalConfig(retrieval.DefaultParams())
 }
 
 // applyRetrievalDefaults reads the global retrieval parameter file. When

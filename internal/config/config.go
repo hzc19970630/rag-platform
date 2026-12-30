@@ -107,6 +107,8 @@ type Config struct {
 	Connector        ConnectorConfig
 	Projection       ProjectionConfig
 	Compliance       ComplianceConfig
+	Search           SearchConfig
+	ExternalParser   ExternalParserConfig
 	WebPublicURL     string
 	// TrustedProxies lists the IPs or CIDRs of reverse proxies whose forwarded
 	// client-IP headers may be trusted. Empty trusts no proxy: the audit IP is
@@ -416,6 +418,25 @@ func LoadFrom(lookup Lookup) Config {
 			Overlap: int(reader.nonNegative("CHUNK_OVERLAP", int64(configschema.IntDefault("overlap")))),
 			Markers: listValue(lookup, "CHUNK_SPLIT_MARKERS", configschema.StringsDefault("split_markers")),
 			MinSize: int(reader.nonNegative("CHUNK_MIN_SIZE", int64(configschema.IntDefault("min_size")))),
+		},
+		Search: SearchConfig{
+			Backend:               strings.ToLower(strings.TrimSpace(value(lookup, "SEARCH_BACKEND", DefaultSearchBackend))),
+			OpenSearchEndpoints:   splitValue(lookup, "OPENSEARCH_ENDPOINTS", nil),
+			OpenSearchIndexPrefix: strings.TrimSpace(value(lookup, "OPENSEARCH_INDEX_PREFIX", DefaultOpenSearchIndexPrefix)),
+			OpenSearchUsername:    strings.TrimSpace(value(lookup, "OPENSEARCH_USERNAME", "")),
+			OpenSearchPassword:    value(lookup, "OPENSEARCH_PASSWORD", ""),
+			OpenSearchAPIKey:      strings.TrimSpace(value(lookup, "OPENSEARCH_API_KEY", "")),
+			OpenSearchTimeoutSec:  int(reader.positive("OPENSEARCH_TIMEOUT_SECONDS", DefaultOpenSearchTimeoutSec)),
+		},
+		ExternalParser: ExternalParserConfig{
+			Provider:        strings.ToLower(strings.TrimSpace(value(lookup, "EXTERNAL_PARSER_PROVIDER", DefaultExternalParserProvider))),
+			Endpoint:        strings.TrimSpace(value(lookup, "EXTERNAL_PARSER_ENDPOINT", "")),
+			APIKey:          strings.TrimSpace(value(lookup, "EXTERNAL_PARSER_API_KEY", "")),
+			AuthHeader:      strings.TrimSpace(value(lookup, "EXTERNAL_PARSER_AUTH_HEADER", "")),
+			Extensions:      splitValue(lookup, "EXTERNAL_PARSER_EXTENSIONS", DefaultExternalParserExtensions()),
+			TimeoutSec:      int(reader.positive("EXTERNAL_PARSER_TIMEOUT_SECONDS", DefaultExternalParserTimeoutSec)),
+			MaxResponseMB:   reader.positive("EXTERNAL_PARSER_MAX_RESPONSE_MB", DefaultExternalParserMaxResponseMB),
+			FallbackToLocal: reader.boolean("EXTERNAL_PARSER_FALLBACK_TO_LOCAL", true),
 		},
 		Compliance: func() ComplianceConfig {
 			cryptoProfile := strings.ToLower(strings.TrimSpace(value(lookup, "CRYPTO_PROFILE", "standard")))
@@ -768,7 +789,16 @@ func (c Config) validateSharedRuntimePolicies(includeAuth bool) error {
 	if strings.EqualFold(c.Limits.RateLimitBackend, "redis") && !c.RedisTargetConfigured() {
 		return fmt.Errorf("REDIS_ADDR or REDIS_SENTINEL_ADDRS/REDIS_SENTINEL_MASTER is required when RATE_LIMIT_BACKEND=redis")
 	}
+	if err := c.Search.Validate(); err != nil {
+		return err
+	}
+	if err := c.ExternalParser.Validate(); err != nil {
+		return err
+	}
 	if err := c.Compliance.Validate(c.AppEnv, c.Chat, c.Embedding, c.Rerank); err != nil {
+		return err
+	}
+	if err := c.Compliance.ValidateExternalEgress(c.Search, c.ExternalParser); err != nil {
 		return err
 	}
 	return c.Connector.ValidateWithKMS(c.AppEnv, c.Compliance.KMSProvider)

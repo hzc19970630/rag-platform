@@ -33,7 +33,6 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/docreader"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
-	"github.com/hzc19970630/rag-platform/internal/platform/evidenceindex"
 	"github.com/hzc19970630/rag-platform/internal/platform/evidencestore"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	pgprojectioncache "github.com/hzc19970630/rag-platform/internal/platform/projectioncache"
@@ -101,7 +100,7 @@ type Application struct {
 	ConfigPreview *configpreview.Service
 	Objects       *storage.S3Store
 	Queue         *queue.Publisher
-	Docreader     *docreader.Client
+	Docreader     DocumentReader
 	Limiter       ratelimit.Limiter
 	// Chatter is the deployment chat adapter with tenant-provider routing. The
 	// worker uses it for vision OCR of rendered pages.
@@ -216,31 +215,33 @@ func (a *Application) RedisReady(ctx context.Context) string {
 }
 
 type infraDeps struct {
-	authorization     *authz.Service
-	embedder          ingestion.Embedder
-	chatter           model.Chatter
-	reranker          retrieval.Reranker
-	routedChatter     model.Chatter
-	routedReranker    retrieval.Reranker
-	presetResolver    *presets.Resolver
-	identity          *identity.Service
-	objects           *storage.S3Store
-	publisher         *queue.Publisher
-	reader            *docreader.Client
-	tables            *tablehouse.Client
-	credentialCipher  *secrets.Cipher
-	prompts           *prompts.Registry
-	modelCatalog      *modelregistry.Registry
-	embeddingResolver *embeddingRouter
-	indexWriter       *evidenceindex.Writer
-	indexManager      *vector.Manager
-	quotaResolver     *tenantquota.Resolver
-	limiter           ratelimit.Limiter
-	dlpService        *dlp.Service
-	complianceService *compliance.Service
-	egressGuard       *egress.Guard
-	cryptoProfile     cryptoagile.Profile
-	sm2Signer         *cryptoagile.SM2Signer
+	authorization            *authz.Service
+	embedder                 ingestion.Embedder
+	chatter                  model.Chatter
+	reranker                 retrieval.Reranker
+	routedChatter            model.Chatter
+	routedReranker           retrieval.Reranker
+	presetResolver           *presets.Resolver
+	identity                 *identity.Service
+	objects                  *storage.S3Store
+	publisher                *queue.Publisher
+	reader                   DocumentReader
+	tables                   *tablehouse.Client
+	credentialCipher         *secrets.Cipher
+	prompts                  *prompts.Registry
+	modelCatalog             *modelregistry.Registry
+	embeddingResolver        *embeddingRouter
+	indexWriter              evidenceIndexStore
+	keywordSearcher          retrieval.KeywordSearcher
+	knowledgeKeywordSearcher knowledgeprojection.KnowledgeKeywordSearcher
+	indexManager             *vector.Manager
+	quotaResolver            *tenantquota.Resolver
+	limiter                  ratelimit.Limiter
+	dlpService               *dlp.Service
+	complianceService        *compliance.Service
+	egressGuard              *egress.Guard
+	cryptoProfile            cryptoagile.Profile
+	sm2Signer                *cryptoagile.SM2Signer
 }
 
 // Open builds the process-wide object graph. The metrics recorder is supplied
@@ -461,11 +462,20 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	}
 	publisher := queue.NewPublisherWithOptions(QueueRedisOptions(cfg))
 	stack.add(publisher.Close)
-	reader, err := docreader.New(cfg.DocreaderAddr)
+	localReader, err := docreader.New(cfg.DocreaderAddr)
 	if err != nil {
 		return nil, err
 	}
+	reader, err := buildDocumentReader(cfg, localReader, egressGuard)
+	if err != nil {
+		_ = localReader.Close()
+		return nil, err
+	}
 	stack.add(reader.Close)
+	searchDeps, err := buildKeywordSearchers(cfg.Search, database, egressGuard)
+	if err != nil {
+		return nil, err
+	}
 
 	var tables *tablehouse.Client
 	if strings.TrimSpace(cfg.TablehouseURL) != "" {
@@ -503,24 +513,26 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	}
 
 	return &infraDeps{
-		authorization:     authorization,
-		embedder:          embedder,
-		chatter:           chatter,
-		reranker:          reranker,
-		routedChatter:     newRoutingChatter(chatter, modelCatalog, time.Duration(cfg.Chat.TimeoutSec)*time.Second),
-		routedReranker:    newRoutingReranker(reranker, modelCatalog, time.Duration(cfg.Rerank.TimeoutSec)*time.Second),
-		presetResolver:    presetResolver,
-		identity:          identityService,
-		objects:           objects,
-		publisher:         publisher,
-		reader:            reader,
-		tables:            tables,
-		credentialCipher:  credentialCipher,
-		prompts:           registry,
-		modelCatalog:      modelCatalog,
-		embeddingResolver: newEmbeddingRouter(embedder, modelCatalog, cfg),
-		indexWriter:       evidenceindex.New(database),
-		indexManager:      vector.NewManager(database),
+		authorization:            authorization,
+		embedder:                 embedder,
+		chatter:                  chatter,
+		reranker:                 reranker,
+		routedChatter:            newRoutingChatter(chatter, modelCatalog, time.Duration(cfg.Chat.TimeoutSec)*time.Second),
+		routedReranker:           newRoutingReranker(reranker, modelCatalog, time.Duration(cfg.Rerank.TimeoutSec)*time.Second),
+		presetResolver:           presetResolver,
+		identity:                 identityService,
+		objects:                  objects,
+		publisher:                publisher,
+		reader:                   reader,
+		tables:                   tables,
+		credentialCipher:         credentialCipher,
+		prompts:                  registry,
+		modelCatalog:             modelCatalog,
+		embeddingResolver:        newEmbeddingRouter(embedder, modelCatalog, cfg),
+		indexWriter:              searchDeps.index,
+		keywordSearcher:          searchDeps.keyword,
+		knowledgeKeywordSearcher: searchDeps.knowledge,
+		indexManager:             vector.NewManager(database),
 		quotaResolver: tenantquota.NewResolver(database, tenantquota.Limits{
 			MaxDocuments:       int64(cfg.Limits.TenantMaxDocuments),
 			MaxStorageBytes:    cfg.Limits.TenantMaxStorageBytes,
@@ -656,6 +668,9 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	if err != nil {
 		return nil, err
 	}
+	if infra.knowledgeKeywordSearcher != nil {
+		projectionService.SetKeywordSearcher(infra.knowledgeKeywordSearcher)
+	}
 	knowledgeBaseService.SetProjectionLifecycle(projectionService)
 	ingestionService.SetProjectionInvalidator(projectionService)
 
@@ -664,7 +679,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		queryRewriter = conversation.NewQueryRewriter(infra.chatter, infra.prompts, time.Duration(cfg.Chat.QueryRewriteTimeoutSec)*time.Second, recorder)
 	}
 	retrievalService := retrieval.NewService(retrieval.Options{
-		DB: database, Keyword: search.NewBM25Searcher(database), Vector: vector.NewSearcherWithMetrics(database, recorder),
+		DB: database, Keyword: infra.keywordSearcher, Vector: vector.NewSearcherWithMetrics(database, recorder),
 		Embedder: infra.embedder, EmbeddingResolver: infra.embeddingResolver, Expander: search.NewChunkExpander(database), Reranker: infra.routedReranker,
 		Authz: infra.authorization, Defaults: retrievalDefaults(cfg.Retrieval), Join: projectionService, Planner: retrieval.AdaptivePlanner{Join: projectionService},
 		Channels: []retrieval.RecallChannel{projectionService.WikiChannel(), projectionService.RelationChannel()},
@@ -757,6 +772,8 @@ func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDe
 		LocalAdminLoginEnabled:   cfg.Auth.LocalAdmin.Enabled,
 		IDPEnabled:               cfg.Auth.OIDC.Enabled || cfg.Auth.LDAP.Enabled,
 		ExternalConnectorPlugins: datasource.ExternalPluginTypes(),
+		SearchBackend:            cfg.Search.NormalizedBackend(),
+		ExternalParserProvider:   cfg.ExternalParser.NormalizedProvider(),
 		CredentialCipher:         infra.credentialCipher.CipherAlgorithm(),
 		ObjectCipher:             infra.objects.ObjectCipher(),
 		SM2SigningEnabled:        infra.cryptoProfile.IsSM() && infra.sm2Signer != nil && infra.sm2Signer.CanSign(),

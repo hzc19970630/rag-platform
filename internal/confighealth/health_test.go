@@ -206,3 +206,54 @@ func TestHealthReportsExternalConnectorPlugins(t *testing.T) {
 		t.Fatalf("expected connectors.plugins OK/Info check, got %+v", found)
 	}
 }
+
+func TestHealthReportsSearchBackendAndExternalParser(t *testing.T) {
+	now := time.Now().UTC()
+	emptyReport, err := NewService(Options{Now: func() time.Time { return now }}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health empty: %v", err)
+	}
+	for _, check := range emptyReport.Checks {
+		if check.ID == "search.backend" || check.ID == "parser.external" {
+			t.Fatalf("optional runtime checks should be omitted when unset, got %+v", check)
+		}
+	}
+
+	report, err := NewService(Options{
+		SearchBackend:          "postgres_fts",
+		ExternalParserProvider: "mineru",
+		Now:                    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health configured: %v", err)
+	}
+	byID := map[string]Check{}
+	for _, check := range report.Checks {
+		byID[check.ID] = check
+	}
+	if c, ok := byID["search.backend"]; !ok || c.Status != StatusOK || c.Severity != SeverityInfo {
+		t.Fatalf("unexpected search.backend check: %+v (present=%v)", c, ok)
+	}
+	if c, ok := byID["parser.external"]; !ok || c.Status != StatusOK || c.Severity != SeverityInfo {
+		t.Fatalf("unexpected parser.external check: %+v (present=%v)", c, ok)
+	}
+
+	unknownReport, err := NewService(Options{
+		SearchBackend:          "unknown_search",
+		ExternalParserProvider: "unknown_parser",
+		Now:                    func() time.Time { return now },
+	}).Health(context.Background(), "")
+	if err != nil {
+		t.Fatalf("health unknown: %v", err)
+	}
+	byID = map[string]Check{}
+	for _, check := range unknownReport.Checks {
+		byID[check.ID] = check
+	}
+	if c := byID["search.backend"]; c.Status != StatusWarning || c.Severity != SeverityWarning {
+		t.Fatalf("expected warning for unknown search.backend, got %+v", c)
+	}
+	if c := byID["parser.external"]; c.Status != StatusWarning || c.Severity != SeverityWarning {
+		t.Fatalf("expected warning for unknown parser.external, got %+v", c)
+	}
+}
