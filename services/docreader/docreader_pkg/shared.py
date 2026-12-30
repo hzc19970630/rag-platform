@@ -293,9 +293,42 @@ def block(block_id, kind, text, heading_path="", page_number=0, source_path="", 
     )
 
 
+def _source_path(source):
+    """Return a filesystem path string if source is backed by a file path, else None.
+
+    Supports str, os.PathLike (e.g. pathlib.Path), and spool objects exposing `.path`.
+    """
+    if isinstance(source, (bytes, bytearray, memoryview, io.IOBase)):
+        return None
+    if isinstance(source, (str, os.PathLike)):
+        return os.fspath(source)
+    path_attr = getattr(source, "path", None)
+    if isinstance(path_attr, (str, os.PathLike)):
+        return os.fspath(path_attr)
+    return None
+
+
 def _source_bytes(source):
     if isinstance(source, (bytes, bytearray, memoryview)):
         return bytes(source)
+    if isinstance(source, io.BytesIO):
+        return source.getvalue()
+    if hasattr(source, "read"):
+        pos = source.tell() if hasattr(source, "tell") else None
+        try:
+            if hasattr(source, "seek"):
+                source.seek(0)
+            return source.read()
+        finally:
+            if pos is not None and hasattr(source, "seek"):
+                try:
+                    source.seek(pos)
+                except OSError:
+                    pass
+    path = _source_path(source)
+    if path is not None:
+        with open(path, "rb") as handle:
+            return handle.read()
     with open(source, "rb") as handle:
         return handle.read()
 
@@ -653,7 +686,10 @@ def _part_byte_limit(name, *, streaming=False):
 class _OoxmlArchive:
     def __init__(self, source):
         try:
-            if isinstance(source, (bytes, bytearray, memoryview)):
+            path = _source_path(source)
+            if path is not None:
+                self._zip = zipfile.ZipFile(path)
+            elif isinstance(source, (bytes, bytearray, memoryview)):
                 self._zip = zipfile.ZipFile(io.BytesIO(source))
             else:
                 self._zip = zipfile.ZipFile(source)

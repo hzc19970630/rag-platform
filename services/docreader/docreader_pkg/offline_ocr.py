@@ -15,9 +15,12 @@ import subprocess
 import threading
 import time
 
+from . import subprocess_worker as _subprocess_worker
 from .shared import (
     MIB,
     PIL_AVAILABLE,
+    SPOOL_DIR,
+    SPOOL_READY,
     Image,
     _env_int,
     _image_mime,
@@ -147,76 +150,12 @@ def _get_rapidocr():
         return _RAPIDOCR_INSTANCE
 
 
-def _extract_box_bounds(box):
-    """Extract (x_min, y_min, y_center, height) from a RapidOCR polygon box, or None."""
-    if not isinstance(box, (list, tuple)) or not box:
-        return None
-    xs = []
-    ys = []
-    for pt in box:
-        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-            try:
-                xs.append(float(pt[0]))
-                ys.append(float(pt[1]))
-            except (TypeError, ValueError):
-                continue
-    if not xs or not ys:
-        return None
-    x_min = min(xs)
-    y_min = min(ys)
-    y_max = max(ys)
-    return x_min, y_min, (y_min + y_max) / 2.0, max(0.0, y_max - y_min)
+_DEFAULT_GET_RAPIDOCR = _get_rapidocr
+_DEFAULT_THREAD = threading.Thread
+_sort_rapidocr_lines = _subprocess_worker.sort_rapidocr_lines
 
 
-def _sort_rapidocr_lines(result):
-    """Sort RapidOCR text entries top-to-bottom, left-to-right using box coordinates."""
-    positioned = []
-    unpositioned = []
-    for idx, item in enumerate(result):
-        if not isinstance(item, (list, tuple)) or len(item) < 2 or not isinstance(item[1], str):
-            continue
-        text = item[1].strip()
-        if not text:
-            continue
-        bounds = _extract_box_bounds(item[0])
-        if bounds is None:
-            unpositioned.append((idx, text))
-        else:
-            x_min, y_min, y_center, height = bounds
-            positioned.append((y_center, x_min, y_min, height, idx, text))
-
-    if not positioned:
-        return [text for _, text in unpositioned]
-
-    positioned.sort(key=lambda entry: (entry[0], entry[1], entry[4]))
-    line_groups = []
-    for entry in positioned:
-        y_center, x_min, y_min, height, idx, text = entry
-        if not line_groups:
-            line_groups.append([y_center, height, [entry]])
-            continue
-        group_y, group_h, items = line_groups[-1]
-        tol = 0.5 * max(group_h, height)
-        if abs(y_center - group_y) <= tol:
-            items.append(entry)
-            count = len(items)
-            line_groups[-1][0] = ((group_y * (count - 1)) + y_center) / float(count)
-            line_groups[-1][1] = max(group_h, height)
-        else:
-            line_groups.append([y_center, height, [entry]])
-
-    ordered = []
-    for _, _, items in line_groups:
-        items.sort(key=lambda entry: (entry[1], entry[2], entry[4]))
-        ordered.extend(entry[5] for entry in items)
-    ordered.extend(text for _, text in unpositioned)
-    return ordered
-
-
-def _run_rapidocr(png_bytes, timeout_sec=None):
-    if not _rapidocr_installed():
-        raise ValueError("offline_ocr_unavailable")
-    effective_timeout = float(OFFLINE_OCR_TIMEOUT_SEC) if timeout_sec is None else max(0.1, float(timeout_sec))
+def _run_rapidocr_inprocess(png_bytes, effective_timeout):
     deadline = time.monotonic() + effective_timeout
     wait_timeout = deadline - time.monotonic()
     if wait_timeout <= 0.05:
@@ -284,6 +223,20 @@ def _run_rapidocr(png_bytes, timeout_sec=None):
     return "\n".join(_sort_rapidocr_lines(result)).strip()
 
 
+def _run_rapidocr(png_bytes, timeout_sec=None):
+    if not _rapidocr_installed():
+        raise ValueError("offline_ocr_unavailable")
+    effective_timeout = float(OFFLINE_OCR_TIMEOUT_SEC) if timeout_sec is None else max(0.1, float(timeout_sec))
+    inprocess_hooked = (_get_rapidocr is not _DEFAULT_GET_RAPIDOCR) or (threading.Thread is not _DEFAULT_THREAD)
+    if _subprocess_worker.is_native_isolation_enabled() and not inprocess_hooked:
+        return _subprocess_worker.rapidocr_recognize_bytes(
+            png_bytes,
+            timeout_sec=effective_timeout,
+            spool_dir=SPOOL_DIR if SPOOL_READY else None,
+        )
+    return _run_rapidocr_inprocess(png_bytes, effective_timeout)
+
+
 def resolve_engine(requested):
     choice = (requested or "").strip().lower() or "auto"
     installed = available_engines()
@@ -303,8 +256,10 @@ def resolve_engine(requested):
 def recognize_page_offline(content, engine="auto", languages="", timeout_sec=None):
     """Run offline CPU OCR on one image payload and return (text, engine, elapsed_ms)."""
     started = time.monotonic()
-    selected = resolve_engine(engine)
-    lang = _sanitize_languages(languages) if selected == "tesseract" else ""
+    requested = (engine or "").strip().lower() or "auto"
+    selected = resolve_engine(requested)
+    has_tesseract_fallback = requested == "auto" and selected == "rapidocr" and bool(_find_tesseract_bin())
+    lang = _sanitize_languages(languages) if (selected == "tesseract" or has_tesseract_fallback) else ""
     png_bytes = _normalize_image_for_ocr(content)
     effective_timeout = float(OFFLINE_OCR_TIMEOUT_SEC) if timeout_sec is None else max(0.5, float(timeout_sec))
 
@@ -316,7 +271,19 @@ def recognize_page_offline(content, engine="auto", languages="", timeout_sec=Non
         if remaining <= 0.1:
             raise TimeoutError("ocr_timeout")
         if selected == "rapidocr":
-            text = _run_rapidocr(png_bytes, remaining)
+            # Reserve a small slice when auto-routing with Tesseract available so a
+            # crashing or hung isolated RapidOCR worker falls back cleanly in-call.
+            rapid_timeout = max(0.1, remaining * 0.7) if (has_tesseract_fallback and remaining >= 0.5) else remaining
+            try:
+                text = _run_rapidocr(png_bytes, rapid_timeout)
+            except (TimeoutError, RuntimeError):
+                if not has_tesseract_fallback:
+                    raise
+                fallback_remaining = effective_timeout - (time.monotonic() - started)
+                if fallback_remaining <= 0.1:
+                    raise
+                text = _run_tesseract(png_bytes, lang, fallback_remaining)
+                selected = "tesseract"
         else:
             text = _run_tesseract(png_bytes, lang, remaining)
     finally:

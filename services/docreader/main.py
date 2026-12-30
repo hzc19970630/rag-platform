@@ -52,6 +52,7 @@ from docreader_pkg.offline_ocr import (  # noqa: E402
 )
 from docreader_pkg.office_parsers import parse_docx, parse_pptx, render_pptx_page  # noqa: E402
 from docreader_pkg.pdf_parser import parse_pdf, render_pdf_page  # noqa: E402
+from docreader_pkg.subprocess_worker import is_native_isolation_enabled  # noqa: E402
 from docreader_pkg.table_parsers import (  # noqa: E402
     _ocr_page_message,
     _ocr_skip_message,
@@ -482,6 +483,8 @@ def _run_with_parse_timeout(filename, fn, context, *, on_release_slot, on_cleanu
         try:
             result["value"] = fn()
             result["stats"] = _stats_snapshot()
+        except TimeoutError as error:
+            result["error"] = ("parser_timeout", str(error)[:500])
         except ValueError as error:
             result["error"] = (str(error), str(error))
         except Exception as error:  # noqa: BLE001
@@ -692,6 +695,8 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                 result["blocks"] = blocks
                 result["title"] = title
                 result["stats"] = _stats_snapshot()
+            except TimeoutError as error:
+                result["error"] = ("parser_timeout", str(error)[:500])
             except ValueError as error:
                 result["error"] = (str(error), str(error))
             except Exception as error:  # noqa: BLE001 - surface parser failures to the client
@@ -866,6 +871,7 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
                 "ocr": bool(RENDER_AVAILABLE),
                 "offline_ocr": bool(offline_ocr_available()),
                 "offline_ocr_engines": offline_ocr_engines(),
+                "isolate_native_workers": bool(is_native_isolation_enabled()),
                 "spool_ok": spool_ok,
                 "spool_dir": SPOOL_DIR,
                 "max_file_mb": MAX_FILE_BYTES // MIB,

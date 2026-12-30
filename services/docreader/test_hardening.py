@@ -4,6 +4,8 @@
 import ast
 import io
 import os
+import pathlib
+import signal
 import struct
 import sys
 import tempfile
@@ -22,7 +24,32 @@ from PIL import Image  # type: ignore
 from pypdf import PdfReader, PdfWriter  # type: ignore
 
 import main as docreader_main  # noqa: E402
-from docreader_pkg import offline_ocr, shared, wps_parsers  # noqa: E402
+from docreader_pkg import offline_ocr, pdf_parser, shared, subprocess_worker, wps_parsers  # noqa: E402
+
+
+def _worker_echo_ok(payload):
+    return {"pid": os.getpid()}, payload
+
+
+def _worker_sigsegv():
+    os.kill(os.getpid(), signal.SIGSEGV)
+    return {}, b""
+
+
+def _worker_oom_exit():
+    os._exit(137)
+
+
+def _worker_hang_ignore_sigterm(pid_file):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(pid_file, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    time.sleep(60.0)
+    return {}, b""
+
+
+def _worker_oversized_payload(size):
+    return {"size": size}, b"X" * size
 
 
 def _text_pdf_from_stream(stream_bytes):
@@ -88,6 +115,8 @@ class DocreaderHardeningTests(unittest.TestCase):
                 body = _json.loads(resp.read().decode("utf-8"))
             self.assertEqual(body["status"], "ok")
             self.assertEqual(body["spool_dir"], r"C:\Temp\docreader\spool")
+            self.assertIn("isolate_native_workers", body)
+            self.assertIsInstance(body["isolate_native_workers"], bool)
         finally:
             docreader_main.SPOOL_DIR = prev_dir
             server.shutdown()
@@ -782,6 +811,197 @@ class DocreaderHardeningTests(unittest.TestCase):
             offline_ocr._get_rapidocr = orig_get
             offline_ocr._run_tesseract = orig_tess
         self.assertEqual(offline_ocr._rapidocr_stalled_count(), 0)
+
+    def test_subprocess_worker_crash_isolation_and_survival(self):
+        # 1. Isolated worker genuinely executes in a distinct child PID.
+        meta, payload = subprocess_worker.run_isolated(_worker_echo_ok, (b"ping-ok",), timeout_sec=5.0)
+        self.assertEqual(payload, b"ping-ok")
+        self.assertNotEqual(meta["pid"], os.getpid())
+
+        # 2. Native C++ SIGSEGV (-11) converts cleanly to structured RuntimeError without killing server.
+        with self.assertRaises(RuntimeError) as segv_ctx:
+            subprocess_worker.run_isolated(_worker_sigsegv, (), timeout_sec=5.0)
+        self.assertIn("isolated native worker crashed (exitcode=", str(segv_ctx.exception))
+
+        # 3. OOM-kill / non-zero abrupt exit (137) converts cleanly to RuntimeError with exitcode.
+        with self.assertRaises(RuntimeError) as oom_ctx:
+            subprocess_worker.run_isolated(_worker_oom_exit, (), timeout_sec=5.0)
+        self.assertIn("isolated native worker crashed (exitcode=137)", str(oom_ctx.exception))
+
+        # 4. Bounded IPC response rejects oversized payloads cleanly.
+        with self.assertRaises(ValueError) as cap_ctx:
+            subprocess_worker.run_isolated(_worker_oversized_payload, (64 * 1024,), timeout_sec=5.0, max_response_bytes=4096)
+        self.assertEqual(str(cap_ctx.exception), "page_too_large")
+
+        # 5. Server & concurrent healthy parses remain completely unaffected after crashes.
+        reader = docreader_main.Reader()
+        ok_resp = reader.ParseDocument(
+            shared.docreader_pb2.ParseDocumentRequest(
+                schema_version="SourceObjectV1",
+                document_version_id="v-post-crash",
+                filename="healthy.txt",
+                mime_type="text/plain",
+                content=b"still alive after sigsegv",
+            ),
+            None,
+        )
+        self.assertEqual(ok_resp.error_code, "")
+        self.assertEqual([b.text for b in ok_resp.blocks], ["still alive after sigsegv"])
+
+    def test_subprocess_worker_timeout_kills_child_without_lock_leak(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = os.path.join(tmpdir, "hung.pid")
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                subprocess_worker.run_isolated(
+                    _worker_hang_ignore_sigterm,
+                    (pid_file,),
+                    timeout_sec=1.2,
+                    grace_seconds=0.5,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 1.5, "expected timeout + 0.5s SIGTERM grace before SIGKILL")
+            self.assertLess(elapsed, 4.0, f"timeout + SIGTERM grace + SIGKILL took too long: {elapsed:.2f}s")
+            self.assertTrue(os.path.exists(pid_file), "child did not start before timeout")
+            with open(pid_file, "r", encoding="utf-8") as fh:
+                child_pid = int(fh.read().strip())
+            # Child ignoring SIGTERM must be forcibly killed (SIGKILL) and reaped cleanly.
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+        # Follow-up isolated work succeeds immediately with zero lock/semaphore leaks.
+        meta, payload = subprocess_worker.run_isolated(_worker_echo_ok, (b"recovered",), timeout_sec=5.0)
+        self.assertEqual(payload, b"recovered")
+        self.assertNotEqual(meta["pid"], os.getpid())
+
+    def test_disk_path_pdf_parsing_and_rendering_avoids_source_bytes_duplication(self):
+        # Build a 2-page PDF: page 1 digital text + page 2 blank scanned page needing PDFium render.
+        text_pdf = _text_pdf_from_stream(b"BT /F1 14 Tf 1 0 0 1 72 720 Tm (Disk Streamed Page One) Tj ET")
+        writer = PdfWriter()
+        writer.add_page(PdfReader(io.BytesIO(text_pdf)).pages[0])
+        writer.add_blank_page(width=240, height=180)
+        pdf_buf = io.BytesIO()
+        writer.write(pdf_buf)
+        pdf_bytes = pdf_buf.getvalue()
+
+        class _SpoolHandle:
+            def __init__(self, path):
+                self.path = path
+
+        prev_env = os.environ.get("DOCREADER_ISOLATE_NATIVE_WORKERS")
+        orig_source_bytes = shared._source_bytes
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                pdf_file = os.path.join(tmpdir, "sample_stream.pdf")
+                with open(pdf_file, "wb") as fh:
+                    fh.write(pdf_bytes)
+
+                def _forbid_source_bytes(_src):
+                    raise AssertionError("_source_bytes must not be called for disk-backed PDF sources")
+
+                shared._source_bytes = _forbid_source_bytes
+
+                for isolate_val in ("true", "false"):
+                    os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = isolate_val
+                    for source_obj in (pdf_file, pathlib.Path(pdf_file), _SpoolHandle(pdf_file)):
+                        shared._stats_reset()
+                        ocr_pages = []
+                        blocks, _ = pdf_parser.parse_pdf(source_obj, ocr_sink=ocr_pages.append)
+                        self.assertTrue(
+                            any("Disk Streamed Page One" in b.text for b in blocks),
+                            f"missing text block for {type(source_obj).__name__} isolate={isolate_val}",
+                        )
+                        self.assertEqual(len(ocr_pages), 1)
+                        self.assertEqual(ocr_pages[0]["page_number"], 2)
+                        self.assertEqual(ocr_pages[0]["mime_type"], "image/jpeg")
+                        self.assertTrue(ocr_pages[0]["content"].startswith(b"\xff\xd8\xff"))
+
+                        total_prev, prev_pages = pdf_parser.render_pdf_page(source_obj, 2, purpose="preview")
+                        self.assertEqual(total_prev, 2)
+                        self.assertEqual(len(prev_pages), 1)
+                        self.assertEqual(prev_pages[0]["reason"], "preview")
+                        self.assertTrue(prev_pages[0]["content"].startswith(b"\xff\xd8\xff"))
+
+                        total_ocr, retry_pages = pdf_parser.render_pdf_page(source_obj, 2, purpose="ocr")
+                        self.assertEqual(total_ocr, 2)
+                        self.assertEqual(len(retry_pages), 1)
+                        self.assertEqual(retry_pages[0]["reason"], "scanned_pdf")
+
+                # Verify in-memory bytes and BytesIO fallbacks still work cleanly.
+                shared._source_bytes = orig_source_bytes
+                os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = "true"
+                for mem_src in (pdf_bytes, io.BytesIO(pdf_bytes)):
+                    shared._stats_reset()
+                    mem_pages = []
+                    mem_blocks, _ = pdf_parser.parse_pdf(mem_src, ocr_sink=mem_pages.append)
+                    self.assertTrue(any("Disk Streamed Page One" in b.text for b in mem_blocks))
+                    self.assertEqual(len(mem_pages), 1)
+                    mem_total, mem_preview = pdf_parser.render_pdf_page(mem_src, 2, purpose="preview")
+                    self.assertEqual(mem_total, 2)
+                    self.assertEqual(len(mem_preview), 1)
+        finally:
+            shared._source_bytes = orig_source_bytes
+            if prev_env is None:
+                os.environ.pop("DOCREADER_ISOLATE_NATIVE_WORKERS", None)
+            else:
+                os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = prev_env
+
+    def test_isolated_rapidocr_crash_and_timeout_falls_back_to_tesseract(self):
+        orig_installed = offline_ocr._rapidocr_installed
+        orig_rapid_isolated = subprocess_worker.rapidocr_recognize_bytes
+        orig_tess = offline_ocr._run_tesseract
+        prev_env = os.environ.get("DOCREADER_ISOLATE_NATIVE_WORKERS")
+        buf = io.BytesIO()
+        Image.new("RGB", (96, 48), (255, 255, 255)).save(buf, format="PNG")
+        png_payload = buf.getvalue()
+
+        try:
+            os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = "true"
+            offline_ocr._rapidocr_installed = lambda: True
+            offline_ocr._run_tesseract = lambda _png, _lang, _timeout: "TESSERACT ISOLATED FALLBACK"
+
+            # 1. Isolated RapidOCR crash (SIGSEGV) -> auto mode falls back cleanly to Tesseract.
+            def _crashing_rapidocr(*_args, **_kwargs):
+                raise RuntimeError("isolated native worker crashed (exitcode=-11)")
+
+            subprocess_worker.rapidocr_recognize_bytes = _crashing_rapidocr
+            text, used_engine, _ = offline_ocr.recognize_page_offline(
+                png_payload, engine="auto", languages="eng", timeout_sec=5.0,
+            )
+            self.assertEqual(used_engine, "tesseract")
+            self.assertEqual(text, "TESSERACT ISOLATED FALLBACK")
+
+            # Explicit engine="rapidocr" must surface the crash instead of silently switching.
+            with self.assertRaises(RuntimeError) as explicit_ctx:
+                offline_ocr.recognize_page_offline(
+                    png_payload, engine="rapidocr", languages="eng", timeout_sec=5.0,
+                )
+            self.assertIn("exitcode=-11", str(explicit_ctx.exception))
+
+            # 2. Isolated RapidOCR timeout -> auto mode falls back cleanly to Tesseract.
+            def _timeout_rapidocr(*_args, **_kwargs):
+                raise TimeoutError("isolated native worker timed out")
+
+            subprocess_worker.rapidocr_recognize_bytes = _timeout_rapidocr
+            text2, used_engine2, _ = offline_ocr.recognize_page_offline(
+                png_payload, engine="auto", languages="eng", timeout_sec=5.0,
+            )
+            self.assertEqual(used_engine2, "tesseract")
+            self.assertEqual(text2, "TESSERACT ISOLATED FALLBACK")
+
+            # 3. Verify DOCREADER_ISOLATE_NATIVE_WORKERS flag parsing.
+            os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = "false"
+            self.assertFalse(subprocess_worker.is_native_isolation_enabled())
+            os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = "true"
+            self.assertTrue(subprocess_worker.is_native_isolation_enabled())
+        finally:
+            offline_ocr._rapidocr_installed = orig_installed
+            subprocess_worker.rapidocr_recognize_bytes = orig_rapid_isolated
+            offline_ocr._run_tesseract = orig_tess
+            if prev_env is None:
+                os.environ.pop("DOCREADER_ISOLATE_NATIVE_WORKERS", None)
+            else:
+                os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = prev_env
 
 
 if __name__ == "__main__":

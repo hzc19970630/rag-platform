@@ -1,5 +1,7 @@
 import io
+import os
 import re
+import tempfile
 
 from pypdf import PdfReader
 
@@ -12,7 +14,6 @@ from .shared import (
     OCR_PAGE_MAX_BYTES,
     OCR_RENDER_DPI,
     OCR_RENDER_MAX_EDGE,
-    RENDER_AVAILABLE,
     _STATS,
     _collapse,
     _emit_media_ocr,
@@ -20,10 +21,14 @@ from .shared import (
     _image_size,
     _new_ocr_budget,
     _ocr_budget_remaining,
-    _source_bytes,
+    _source_path,
     _stats_add_skipped,
     block,
-    pypdfium2,
+)
+from .subprocess_worker import (
+    inspect_pdf_page_count_from_path,
+    is_native_isolation_enabled,
+    render_pdf_page_from_path,
 )
 from .table_parsers import _emit_structured_table
 
@@ -112,6 +117,116 @@ def _is_scanned_pdf_page(page, plain_text):
     if not compact:
         return True
     return len(compact) < SCANNED_PAGE_MAX_TEXT_CHARS and _page_has_large_image(page)
+
+
+def _open_pdf_reader(source):
+    """Open a PdfReader streaming directly from disk when source is path-backed.
+
+    Passing an open binary file handle avoids both `_source_bytes()` and pypdf's
+    internal `BytesIO(fh.read())` copy when given a str/Path, while preserving
+    in-memory `bytes`/`BytesIO` support seamlessly.
+    """
+    path = _source_path(source)
+    if path is not None:
+        handle = open(path, "rb")
+        try:
+            return PdfReader(handle), handle
+        except Exception:
+            handle.close()
+            raise
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return PdfReader(io.BytesIO(source)), None
+    if isinstance(source, io.BytesIO):
+        source.seek(0)
+        return PdfReader(source), None
+    if hasattr(source, "read") and hasattr(source, "seek"):
+        source.seek(0)
+        return PdfReader(source), None
+    return PdfReader(io.BytesIO(_shared._source_bytes(source))), None
+
+
+class _PdfPageRenderer:
+    """Lazy, disk-path-first PDFium renderer with optional subprocess isolation."""
+
+    def __init__(self, source):
+        self._source = source
+        self._disk_path = _source_path(source)
+        self._temp_path = ""
+        self._document = None
+
+    def available(self):
+        return bool(_shared.RENDER_AVAILABLE and _shared.pypdfium2 is not None)
+
+    def _ensure_disk_path(self):
+        if self._disk_path is not None:
+            return self._disk_path
+        if self._temp_path:
+            return self._temp_path
+        spool_dir = _shared.SPOOL_DIR if (_shared.SPOOL_READY and os.path.isdir(_shared.SPOOL_DIR)) else None
+        fd, tmp_path = tempfile.mkstemp(prefix="docreader-pdf-", suffix=".pdf", dir=spool_dir)
+        try:
+            raw = _shared._source_bytes(self._source)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+            self._temp_path = tmp_path
+            return tmp_path
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def _ensure_inprocess_document(self):
+        if self._document is None:
+            if not self.available():
+                raise ValueError("render_failed")
+            if self._disk_path is not None:
+                self._document = _shared.pypdfium2.PdfDocument(self._disk_path)
+            else:
+                self._document = _shared.pypdfium2.PdfDocument(_shared._source_bytes(self._source))
+        return self._document
+
+    def inspect_page_count(self):
+        if not self.available():
+            raise ValueError("render_failed")
+        if is_native_isolation_enabled():
+            return inspect_pdf_page_count_from_path(self._ensure_disk_path())
+        return len(self._ensure_inprocess_document())
+
+    def render_page(self, page_index):
+        if not self.available():
+            raise ValueError("render_failed")
+        if is_native_isolation_enabled():
+            return render_pdf_page_from_path(
+                self._ensure_disk_path(),
+                page_index,
+                dpi=OCR_RENDER_DPI,
+                max_edge=OCR_RENDER_MAX_EDGE,
+                max_bytes=OCR_PAGE_MAX_BYTES,
+                jpeg_qualities=OCR_JPEG_QUALITIES,
+            )
+        return _render_ocr_page(self._ensure_inprocess_document(), page_index)
+
+    def close(self):
+        if self._document is not None:
+            try:
+                self._document.close()
+            finally:
+                self._document = None
+        if self._temp_path:
+            try:
+                os.unlink(self._temp_path)
+            except OSError:
+                pass
+            self._temp_path = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
 
 
 def _render_ocr_page(document, page_index):
@@ -284,7 +399,7 @@ def _looks_like_complex_layout(plain_text, extracted_tables):
     return False
 
 
-def _extract_page_images(page, page_number, document, page_index, ocr_sink, ocr_budget):
+def _extract_page_images(page, page_number, renderer, page_index, ocr_sink, ocr_budget):
     """Emit substantial embedded PDF images; falls back to mixed-page render if needed."""
     emitted = 0
     try:
@@ -297,9 +412,9 @@ def _extract_page_images(page, page_number, document, page_index, ocr_sink, ocr_
     if len(raw_images) > 4:
         # Pages composed of many clipped bitmap fragments render much more
         # reliably as one composite page than as dozens of sliced pieces.
-        if document is not None and ocr_sink is not None and _ocr_budget_remaining(ocr_budget):
+        if renderer is not None and renderer.available() and ocr_sink is not None and _ocr_budget_remaining(ocr_budget):
             try:
-                jpeg, width, height = _render_ocr_page(document, page_index)
+                jpeg, width, height = renderer.render_page(page_index)
                 if _emit_media_ocr(
                     ocr_sink, ocr_budget, page_number, jpeg,
                     reason="mixed_pdf_layout", vision_mode="layout",
@@ -326,11 +441,18 @@ def _extract_page_images(page, page_number, document, page_index, ocr_sink, ocr_
         )
         if status == "emitted":
             emitted += 1
-        elif status == "skipped" and ocr_sink is not None and not rendered_page_fallback and document is not None and _ocr_budget_remaining(ocr_budget):
+        elif (
+            status == "skipped"
+            and ocr_sink is not None
+            and not rendered_page_fallback
+            and renderer is not None
+            and renderer.available()
+            and _ocr_budget_remaining(ocr_budget)
+        ):
             # Rare PDF image filters (e.g. raw masked/JPX bytes) may fail direct sniff;
             # render the page cleanly once so visual content isn't lost.
             try:
-                jpeg, width, height = _render_ocr_page(document, page_index)
+                jpeg, width, height = renderer.render_page(page_index)
                 if _emit_media_ocr(
                     ocr_sink, ocr_budget, page_number, jpeg,
                     reason="mixed_pdf_layout", vision_mode="layout",
@@ -392,83 +514,84 @@ def _emit_pdf_page_text_blocks(page_number, plain_text, layout_text, row_sink, r
 
 
 def parse_pdf(source, ocr_sink=None, row_sink=None):
-    payload = _source_bytes(source)
-    reader = PdfReader(io.BytesIO(payload))
+    reader, pdf_handle = _open_pdf_reader(source)
     blocks = []
     ocr_budget = _new_ocr_budget()
     row_budget = [MAX_TABLE_ROWS]
-    document = pypdfium2.PdfDocument(payload) if RENDER_AVAILABLE and pypdfium2 is not None else None
     max_pages = max(1, int(getattr(_shared, "MAX_PDF_PAGES", 2000)))
-    total_pdf_pages = len(reader.pages)
     pages_truncated = False
     try:
-        for page_index, page in enumerate(reader.pages):
-            if page_index >= max_pages:
-                pages_truncated = True
-                break
-            if len(blocks) >= MAX_TOTAL_BLOCKS:
-                break
-            page_number = page_index + 1
-            plain_text = (page.extract_text() or "").strip()
-            if plain_text and not _is_scanned_pdf_page(page, plain_text):
-                try:
-                    layout_text = page.extract_text(extraction_mode="layout") or ""
-                except Exception:  # noqa: BLE001
-                    layout_text = ""
-                page_blocks, table_count = _emit_pdf_page_text_blocks(
-                    page_number, plain_text, layout_text,
-                    row_sink, row_budget, max(1, MAX_TOTAL_BLOCKS - len(blocks)),
-                )
-                blocks.extend(page_blocks)
-                _, did_layout_vision = _extract_page_images(
-                    page, page_number, document, page_index, ocr_sink, ocr_budget,
-                )
-                if (
-                    not did_layout_vision
-                    and ocr_sink is not None
-                    and document is not None
-                    and _ocr_budget_remaining(ocr_budget)
-                    and _looks_like_complex_layout(plain_text, table_count)
-                ):
+        total_pdf_pages = len(reader.pages)
+        with _PdfPageRenderer(source) as renderer:
+            for page_index, page in enumerate(reader.pages):
+                if page_index >= max_pages:
+                    pages_truncated = True
+                    break
+                if len(blocks) >= MAX_TOTAL_BLOCKS:
+                    break
+                page_number = page_index + 1
+                plain_text = (page.extract_text() or "").strip()
+                if plain_text and not _is_scanned_pdf_page(page, plain_text):
                     try:
-                        jpeg, width, height = _render_ocr_page(document, page_index)
-                        _emit_media_ocr(
-                            ocr_sink, ocr_budget, page_number, jpeg,
-                            reason="mixed_pdf_layout", vision_mode="layout",
-                            source_path=f"pdf:page:{page_number}:layout",
-                        )
-                    except ValueError:
-                        ocr_budget["skipped"].append({"page_number": page_number, "reason": "page_too_large"})
+                        layout_text = page.extract_text(extraction_mode="layout") or ""
                     except Exception:  # noqa: BLE001
-                        ocr_budget["skipped"].append({"page_number": page_number, "reason": "render_failed"})
-                continue
+                        layout_text = ""
+                    page_blocks, table_count = _emit_pdf_page_text_blocks(
+                        page_number, plain_text, layout_text,
+                        row_sink, row_budget, max(1, MAX_TOTAL_BLOCKS - len(blocks)),
+                    )
+                    blocks.extend(page_blocks)
+                    _, did_layout_vision = _extract_page_images(
+                        page, page_number, renderer, page_index, ocr_sink, ocr_budget,
+                    )
+                    if (
+                        not did_layout_vision
+                        and ocr_sink is not None
+                        and renderer.available()
+                        and _ocr_budget_remaining(ocr_budget)
+                        and _looks_like_complex_layout(plain_text, table_count)
+                    ):
+                        try:
+                            jpeg, width, height = renderer.render_page(page_index)
+                            _emit_media_ocr(
+                                ocr_sink, ocr_budget, page_number, jpeg,
+                                reason="mixed_pdf_layout", vision_mode="layout",
+                                source_path=f"pdf:page:{page_number}:layout",
+                            )
+                        except ValueError as err:
+                            reason = "page_too_large" if str(err) == "page_too_large" else "render_failed"
+                            ocr_budget["skipped"].append({"page_number": page_number, "reason": reason})
+                        except Exception:  # noqa: BLE001
+                            ocr_budget["skipped"].append({"page_number": page_number, "reason": "render_failed"})
+                    continue
 
-            if ocr_sink is None:
-                ocr_budget["skipped"].append({"page_number": page_number, "reason": "ocr_not_requested"})
-                continue
-            if not _ocr_budget_remaining(ocr_budget):
-                ocr_budget["skipped"].append({"page_number": page_number, "reason": "ocr_budget_exhausted"})
-                continue
-            if document is None:
-                ocr_budget["skipped"].append({"page_number": page_number, "reason": "render_failed"})
-                continue
-            try:
-                jpeg, width, height = _render_ocr_page(document, page_index)
-            except ValueError:
-                ocr_budget["skipped"].append({"page_number": page_number, "reason": "page_too_large"})
-                continue
-            except Exception:  # noqa: BLE001
-                ocr_budget["skipped"].append({"page_number": page_number, "reason": "render_failed"})
-                continue
-            ocr_sink({
-                "page_number": page_number, "mime_type": "image/jpeg", "content": jpeg,
-                "width": width, "height": height, "reason": "scanned_pdf",
-                "vision_mode": "ocr", "source_path": "", "heading_path": "",
-            })
-            ocr_budget["rendered"] += 1
+                if ocr_sink is None:
+                    ocr_budget["skipped"].append({"page_number": page_number, "reason": "ocr_not_requested"})
+                    continue
+                if not _ocr_budget_remaining(ocr_budget):
+                    ocr_budget["skipped"].append({"page_number": page_number, "reason": "ocr_budget_exhausted"})
+                    continue
+                if not renderer.available():
+                    ocr_budget["skipped"].append({"page_number": page_number, "reason": "render_failed"})
+                    continue
+                try:
+                    jpeg, width, height = renderer.render_page(page_index)
+                except ValueError as err:
+                    reason = "page_too_large" if str(err) == "page_too_large" else "render_failed"
+                    ocr_budget["skipped"].append({"page_number": page_number, "reason": reason})
+                    continue
+                except Exception:  # noqa: BLE001
+                    ocr_budget["skipped"].append({"page_number": page_number, "reason": "render_failed"})
+                    continue
+                ocr_sink({
+                    "page_number": page_number, "mime_type": "image/jpeg", "content": jpeg,
+                    "width": width, "height": height, "reason": "scanned_pdf",
+                    "vision_mode": "ocr", "source_path": "", "heading_path": "",
+                })
+                ocr_budget["rendered"] += 1
     finally:
-        if document is not None:
-            document.close()
+        if pdf_handle is not None:
+            pdf_handle.close()
     if pages_truncated:
         _STATS.truncated = True
         if blocks:
@@ -491,20 +614,35 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
 
 def render_pdf_page(source, target_page, purpose="preview"):
     """Render one 1-based PDF page for preview inspection or single-page OCR retry."""
-    payload = _source_bytes(source)
-    reader = PdfReader(io.BytesIO(payload))
-    total_pages = len(reader.pages)
-    if target_page < 1 or target_page > total_pages:
+    if target_page < 1:
         raise ValueError("page_out_of_range")
     page_index = target_page - 1
-    document = pypdfium2.PdfDocument(payload) if RENDER_AVAILABLE and pypdfium2 is not None else None
-    try:
+    with _PdfPageRenderer(source) as renderer:
         if purpose == "preview":
-            if document is None:
+            if not renderer.available():
+                reader, pdf_handle = _open_pdf_reader(source)
+                try:
+                    if target_page > len(reader.pages):
+                        raise ValueError("page_out_of_range")
+                finally:
+                    if pdf_handle is not None:
+                        pdf_handle.close()
                 raise ValueError("render_failed")
             try:
-                jpeg, width, height = _render_ocr_page(document, page_index)
+                total_pages = renderer.inspect_page_count()
             except ValueError:
+                raise
+            except TimeoutError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                raise ValueError("render_failed") from error
+            if target_page > total_pages:
+                raise ValueError("page_out_of_range")
+            try:
+                jpeg, width, height = renderer.render_page(page_index)
+            except ValueError:
+                raise
+            except TimeoutError:
                 raise
             except Exception as error:  # noqa: BLE001
                 raise ValueError("render_failed") from error
@@ -514,54 +652,63 @@ def render_pdf_page(source, target_page, purpose="preview"):
                 "vision_mode": "", "source_path": "", "heading_path": "",
             }]
 
-        page = reader.pages[page_index]
-        plain_text = (page.extract_text() or "").strip()
-        if _is_scanned_pdf_page(page, plain_text):
-            if document is None:
-                raise ValueError("render_failed")
-            try:
-                jpeg, width, height = _render_ocr_page(document, page_index)
-            except ValueError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                raise ValueError("render_failed") from error
-            return total_pages, [{
-                "page_number": target_page, "mime_type": "image/jpeg", "content": jpeg,
-                "width": width, "height": height, "reason": "scanned_pdf",
-                "vision_mode": "ocr", "source_path": "", "heading_path": "",
-            }]
-
+        reader, pdf_handle = _open_pdf_reader(source)
         try:
-            layout_text = page.extract_text(extraction_mode="layout") or ""
-        except Exception:  # noqa: BLE001
-            layout_text = ""
-        _, table_count = _emit_pdf_page_text_blocks(
-            target_page, plain_text, layout_text, None, [MAX_TABLE_ROWS], MAX_TOTAL_BLOCKS,
-        )
-        ocr_budget = _new_ocr_budget(unlimited=True)
-        collected = []
-        _, did_layout_vision = _extract_page_images(
-            page, target_page, document, page_index, collected.append, ocr_budget,
-        )
-        if (
-            not did_layout_vision
-            and document is not None
-            and _looks_like_complex_layout(plain_text, table_count)
-        ):
+            total_pages = len(reader.pages)
+            if target_page > total_pages:
+                raise ValueError("page_out_of_range")
+            page = reader.pages[page_index]
+            plain_text = (page.extract_text() or "").strip()
+            if _is_scanned_pdf_page(page, plain_text):
+                if not renderer.available():
+                    raise ValueError("render_failed")
+                try:
+                    jpeg, width, height = renderer.render_page(page_index)
+                except ValueError:
+                    raise
+                except TimeoutError:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    raise ValueError("render_failed") from error
+                return total_pages, [{
+                    "page_number": target_page, "mime_type": "image/jpeg", "content": jpeg,
+                    "width": width, "height": height, "reason": "scanned_pdf",
+                    "vision_mode": "ocr", "source_path": "", "heading_path": "",
+                }]
+
             try:
-                jpeg, _, _ = _render_ocr_page(document, page_index)
-                _emit_media_ocr(
-                    collected.append, ocr_budget, target_page, jpeg,
-                    reason="mixed_pdf_layout", vision_mode="layout",
-                    source_path=f"pdf:page:{target_page}:layout",
-                )
-            except ValueError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                raise ValueError("render_failed") from error
-        if not collected and ocr_budget["skipped"]:
-            raise ValueError(ocr_budget["skipped"][0]["reason"])
-        return total_pages, collected
-    finally:
-        if document is not None:
-            document.close()
+                layout_text = page.extract_text(extraction_mode="layout") or ""
+            except Exception:  # noqa: BLE001
+                layout_text = ""
+            _, table_count = _emit_pdf_page_text_blocks(
+                target_page, plain_text, layout_text, None, [MAX_TABLE_ROWS], MAX_TOTAL_BLOCKS,
+            )
+            ocr_budget = _new_ocr_budget(unlimited=True)
+            collected = []
+            _, did_layout_vision = _extract_page_images(
+                page, target_page, renderer, page_index, collected.append, ocr_budget,
+            )
+            if (
+                not did_layout_vision
+                and renderer.available()
+                and _looks_like_complex_layout(plain_text, table_count)
+            ):
+                try:
+                    jpeg, _, _ = renderer.render_page(page_index)
+                    _emit_media_ocr(
+                        collected.append, ocr_budget, target_page, jpeg,
+                        reason="mixed_pdf_layout", vision_mode="layout",
+                        source_path=f"pdf:page:{target_page}:layout",
+                    )
+                except ValueError:
+                    raise
+                except TimeoutError:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    raise ValueError("render_failed") from error
+            if not collected and ocr_budget["skipped"]:
+                raise ValueError(ocr_budget["skipped"][0]["reason"])
+            return total_pages, collected
+        finally:
+            if pdf_handle is not None:
+                pdf_handle.close()
