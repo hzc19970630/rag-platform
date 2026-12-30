@@ -768,15 +768,20 @@ func (s *Service) RemoveMember(ctx context.Context, principal authz.Principal, i
 	if knowledgeBase.OwnerID == userID {
 		return fmt.Errorf("knowledge base owner cannot be removed")
 	}
-	result := s.db.WithContext(ctx).Where("knowledge_base_id = ? AND user_id = ?", id, userID).Delete(&models.KnowledgeBaseMember{})
-	if result.Error != nil {
-		return fmt.Errorf("remove knowledge base member: %w", result.Error)
-	}
-	if result.RowsAffected == 0 {
-		return apperror.ErrNotFound
-	}
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.KnowledgeBase{}).Where("id = ?", knowledgeBase.ID).UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error; err != nil {
-		return fmt.Errorf("update acl version: %w", err)
+	if err := tenantdb.InTx(ctx, s.db, knowledgeBase.TenantID, func(tx *gorm.DB) error {
+		result := tx.Where("knowledge_base_id = ? AND user_id = ?", id, userID).Delete(&models.KnowledgeBaseMember{})
+		if result.Error != nil {
+			return fmt.Errorf("remove knowledge base member: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return apperror.ErrNotFound
+		}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.KnowledgeBase{}).Where("id = ?", knowledgeBase.ID).UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error; err != nil {
+			return fmt.Errorf("update acl version: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if err := s.authz.BumpRevision(ctx, principal.TenantID); err != nil {
 		return err

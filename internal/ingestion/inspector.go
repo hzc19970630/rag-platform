@@ -324,24 +324,92 @@ func (i *TaskInspector) RetryDeadLetter(ctx context.Context, principal authz.Pri
 	if err := i.publisher.RemoveArchived(ctx, task); err != nil {
 		return err
 	}
+	// Commit DB state transitions (dead letter -> retrying, inbox requeue, stage
+	// reset) BEFORE publishing so a fast worker never picks up the task while
+	// task_inbox.processed_at is still non-NULL. Snapshot prior StageRun and
+	// TaskInbox rows so a Publish failure restores all three cleanly.
+	now := time.Now()
+	var prevStage models.StageRun
+	var hasPrevStage bool
+	var prevInbox models.TaskInbox
+	var hasPrevInbox bool
+	if err := tenantdb.InTx(ctx, i.db, principal.TenantID, func(tx *gorm.DB) error {
+		updated := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.TaskDeadLetter{}).
+			Where("id = ? AND status NOT IN ?", row.ID, []string{deadLetterResolved, deadLetterRetrying}).
+			Updates(map[string]any{
+				"status": deadLetterRetrying, "resolved_by": principal.SubjectID, "updated_at": now,
+			})
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected == 0 {
+			return fmt.Errorf("%w: dead letter retry is already in progress", apperror.ErrConflict)
+		}
+		if err := tx.Where("idempotency_key = ?", row.IdempotencyKey).First(&prevInbox).Error; err == nil {
+			hasPrevInbox = true
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err := tx.Where("idempotency_key = ?", row.IdempotencyKey).First(&prevStage).Error; err == nil {
+			hasPrevStage = true
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err := pipeline.RequeueInbox(tx, row.IdempotencyKey, now); err != nil {
+			return err
+		}
+		return tx.Model(&models.StageRun{}).Where("idempotency_key = ?", row.IdempotencyKey).Updates(map[string]any{
+			"status": StagePending, "error_code": "", "error_message": "", "updated_at": now,
+		}).Error
+	}); err != nil {
+		return err
+	}
 	// Operator retries use the interactive pool: they must not queue behind a
 	// bulk ingestion backlog.
 	task.Queue = "interactive"
 	if err := i.publisher.Publish(ctx, task); err != nil {
-		return err
-	}
-	now := time.Now()
-	if err := i.db.WithContext(ctx).Model(&row).Updates(map[string]any{
-		"status": deadLetterRetrying, "resolved_by": principal.SubjectID, "updated_at": now,
-	}).Error; err != nil {
-		return err
-	}
-	if err := pipeline.RequeueInbox(i.db.WithContext(ctx), row.IdempotencyKey, now); err != nil {
-		return err
-	}
-	if err := i.db.WithContext(ctx).Model(&models.StageRun{}).Where("idempotency_key = ?", row.IdempotencyKey).Updates(map[string]any{
-		"status": StagePending, "error_code": "", "error_message": "", "updated_at": now,
-	}).Error; err != nil {
+		// Restore prior dead-letter, inbox, and stage states so the operator can
+		// retry once the queue recovers without leaving StageRun=PENDING or
+		// TaskInbox.processed_at=NULL for reconcile to silently re-dispatch.
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		rollbackNow := time.Now()
+		_ = tenantdb.InTx(rollbackCtx, i.db, principal.TenantID, func(tx *gorm.DB) error {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.TaskDeadLetter{}).
+				Where("id = ? AND status = ?", row.ID, deadLetterRetrying).
+				Updates(map[string]any{
+					"status": row.Status, "resolved_by": row.ResolvedBy, "updated_at": rollbackNow,
+				}).Error; err != nil {
+				return err
+			}
+			if hasPrevInbox {
+				if err := tx.Model(&models.TaskInbox{}).
+					Where("(tenant_id = ? OR tenant_id IS NULL) AND idempotency_key = ? AND processed_at IS NULL", principal.TenantID, row.IdempotencyKey).
+					Updates(map[string]any{
+						"status":       prevInbox.Status,
+						"processed_at": prevInbox.ProcessedAt,
+						"last_error":   prevInbox.LastError,
+						"lease_owner":  prevInbox.LeaseOwner,
+						"lease_until":  prevInbox.LeaseUntil,
+						"updated_at":   rollbackNow,
+					}).Error; err != nil {
+					return err
+				}
+			}
+			if hasPrevStage {
+				if err := tx.Model(&models.StageRun{}).
+					Where("idempotency_key = ? AND status = ?", row.IdempotencyKey, StagePending).
+					Updates(map[string]any{
+						"status":        prevStage.Status,
+						"error_code":    prevStage.ErrorCode,
+						"error_message": prevStage.ErrorMessage,
+						"updated_at":    rollbackNow,
+					}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		return err
 	}
 	return i.recordOperatorAudit(ctx, principal, "retry", "dead_letter", fmt.Sprint(row.ID), row.IdempotencyKey)
@@ -388,11 +456,22 @@ func (i *TaskInspector) CancelPipeline(ctx context.Context, principal authz.Prin
 		return fmt.Errorf("load pipeline: %w", err)
 	}
 	if err := tenantdb.InTx(ctx, i.db, principal.TenantID, func(tx *gorm.DB) error {
+		now := time.Now()
 		if err := cancelStages(tx, pipeline.ID, "cancelled by operator"); err != nil {
 			return err
 		}
-		return tenantdb.MustScoped(tx, principal.TenantID).Model(&models.PipelineRun{}).Where("id = ?", pipeline.ID).
-			Updates(map[string]any{"status": StatusCancelled, "error_code": "cancelled", "error_message": "cancelled by operator", "updated_at": time.Now()}).Error
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.PipelineRun{}).Where("id = ?", pipeline.ID).
+			Updates(map[string]any{"status": StatusCancelled, "error_code": "cancelled", "error_message": "cancelled by operator", "updated_at": now}).Error; err != nil {
+			return err
+		}
+		if pipeline.DocumentVersionID != "" {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentVersion{}).
+				Where("id = ? AND status NOT IN ?", pipeline.DocumentVersionID, []string{StatusEvidenceReady, StatusCancelled}).
+				Updates(map[string]any{"status": StatusCancelled, "error_code": "cancelled", "error_message": "cancelled by operator", "updated_at": now}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return fmt.Errorf("cancel pipeline: %w", err)
 	}

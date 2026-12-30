@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
@@ -798,7 +799,7 @@ func seedEmbeddableChunks(t *testing.T, db *gorm.DB, statuses ...string) {
 }
 
 func TestWorkerEmbedFailurePaths(t *testing.T) {
-	t.Run("active migration blocks ingestion", func(t *testing.T) {
+	t.Run("active migration returns retryable error instead of permanent failure", func(t *testing.T) {
 		worker, db, _, _, _ := newWorkerFixture(t)
 		seedEmbeddableChunks(t, db, StatusChunked)
 		if err := db.Create(&models.EmbeddingMigration{
@@ -807,7 +808,27 @@ func TestWorkerEmbedFailurePaths(t *testing.T) {
 		}).Error; err != nil {
 			t.Fatalf("seed migration: %v", err)
 		}
-		expectTerminalStageFailure(t, worker, db, StageEmbed, "embedding_migration_in_progress")
+		err := runStage(t, worker, db, StageEmbed)
+		if err == nil || !strings.Contains(err.Error(), "embedding_migration_in_progress") {
+			t.Fatalf("embed during migration = %v, want embedding_migration_in_progress error", err)
+		}
+		if apperror.IsTerminal(err) {
+			t.Fatalf("embedding_migration_in_progress must be retryable, not terminal: %v", err)
+		}
+		var stage models.StageRun
+		if err := db.First(&stage, "idempotency_key = ?", "run-1:"+StageEmbed).Error; err != nil {
+			t.Fatalf("load stage: %v", err)
+		}
+		if stage.ErrorCode != "embedding_migration_in_progress" {
+			t.Fatalf("stage error_code = %q, want embedding_migration_in_progress", stage.ErrorCode)
+		}
+		var inbox models.TaskInbox
+		if err := db.First(&inbox, "idempotency_key = ?", "run-1:"+StageEmbed).Error; err != nil {
+			t.Fatalf("load inbox: %v", err)
+		}
+		if inbox.ProcessedAt != nil {
+			t.Fatalf("retryable migration block must not permanently finish inbox: processed_at=%v", inbox.ProcessedAt)
+		}
 	})
 
 	t.Run("missing adapter", func(t *testing.T) {
@@ -881,4 +902,56 @@ func TestWorkerIndexFailurePaths(t *testing.T) {
 			t.Fatalf("index = %v", err)
 		}
 	})
+}
+
+// Regression test: StageIndex must promote embedded child chunks to
+// StatusEvidenceReady in a single bulk UPDATE (no N+1 loop) while preserving
+// StatusParent on parent chunks.
+func TestWorkerIndexBulkUpdatesChildChunksWithoutNPlusOne(t *testing.T) {
+	worker, db, _, _, _ := newWorkerFixture(t)
+	now := time.Now()
+	if err := db.Create(&models.Chunk{
+		ID: "parent-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", Ordinal: 0, Content: "parent",
+		ContentHash: "ph", Status: StatusParent, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed parent chunk: %v", err)
+	}
+	seedEmbeddableChunks(t, db, StatusEmbedded, StatusEmbedded, StatusEmbedded, StatusEmbedded, StatusEmbedded)
+
+	chunkUpdates := 0
+	const cbName = "test:count_chunk_updates"
+	if err := db.Callback().Update().After("gorm:update").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "chunks" {
+			chunkUpdates++
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() {
+		_ = db.Callback().Update().Remove(cbName)
+	}()
+
+	if err := runStage(t, worker, db, StageIndex); err != nil {
+		t.Fatalf("StageIndex: %v", err)
+	}
+	if chunkUpdates != 1 {
+		t.Fatalf("StageIndex executed %d UPDATE statements on chunks, want 1 bulk update", chunkUpdates)
+	}
+	var parent models.Chunk
+	if err := db.First(&parent, "id = ?", "parent-1").Error; err != nil {
+		t.Fatalf("reload parent: %v", err)
+	}
+	if parent.Status != StatusParent {
+		t.Fatalf("parent chunk status changed to %s, want %s", parent.Status, StatusParent)
+	}
+	var readyChildren int64
+	if err := db.Model(&models.Chunk{}).
+		Where("document_version_id = ? AND parent_id IS NOT NULL AND status = ?", "ver-1", StatusEvidenceReady).
+		Count(&readyChildren).Error; err != nil {
+		t.Fatalf("count ready children: %v", err)
+	}
+	if readyChildren != 5 {
+		t.Fatalf("ready child chunks = %d, want 5", readyChildren)
+	}
 }

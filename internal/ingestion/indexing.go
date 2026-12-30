@@ -161,9 +161,6 @@ func (s *Service) SetIndexMode(ctx context.Context, principal authz.Principal, d
 	if err != nil {
 		return UploadResult{}, err
 	}
-	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write"); err != nil {
-		return UploadResult{}, err
-	}
 	if mode == IndexModeDeep && document.LatestVersionID != "" {
 		var version models.DocumentVersion
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).

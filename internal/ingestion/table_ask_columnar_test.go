@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"gorm.io/gorm"
 )
 
 type fakeColumnarReader struct {
@@ -66,5 +68,93 @@ func TestColumnarRowsMapHeaderAndRowNumber(t *testing.T) {
 	rows := columnarRows(header, result)
 	if len(rows) != 1 || rows[0].RowNumber != 7 || rows[0].Cells["客户"] != "张三" || rows[0].Cells["数量"] != "2" {
 		t.Fatalf("rows = %+v", rows)
+	}
+}
+
+// Regression test: AskTableSQL must reuse the pre-execution estimated row count
+// instead of issuing a redundant second SELECT COUNT(*) HTTP call to tablehouse.
+func TestAskTableSQLEliminatesRedundantCountCall(t *testing.T) {
+	cases := []struct {
+		name     string
+		reply    string
+		question string
+	}{
+		{
+			name:     "sum aggregate",
+			reply:    `{"operation":"sum","column":"数量","filters":[{"column":"客户","op":"eq","value":"张三"}],"confidence":0.95}`,
+			question: "张三的数量总和是多少",
+		},
+		{
+			name:     "top ranking",
+			reply:    `{"operation":"top","column":"数量","desc":true,"limit":5,"confidence":0.95}`,
+			question: "数量最高的订单前5条",
+		},
+		{
+			name:     "count aggregate",
+			reply:    `{"operation":"count","filters":[{"column":"客户","op":"eq","value":"张三"}],"confidence":0.95}`,
+			question: "张三有多少条订单",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chatter := &scriptedChatter{reply: tc.reply}
+			service, reader := newTableSQLFixture(t, chatter)
+			res, err := service.AskTableSQL(context.Background(), ownerPrincipal(), "kb-a", TableAskSQLInput{
+				Question: tc.question, AssetID: "asset-orders",
+			})
+			if err != nil {
+				t.Fatalf("AskTableSQL(%s): %v", tc.name, err)
+			}
+			if res.Fallback || res.Result == nil || res.MatchedRows != 2 {
+				t.Fatalf("unexpected AskTableSQL result: %+v", res)
+			}
+			countCalls := 0
+			for _, sql := range reader.calls {
+				if strings.Contains(strings.ToUpper(sql), "COUNT(*)") {
+					countCalls++
+				}
+			}
+			if countCalls != 1 {
+				t.Fatalf("%s executed COUNT(*) %d times (calls=%v), want exactly 1", tc.name, countCalls, reader.calls)
+			}
+		})
+	}
+}
+
+// Regression test: currentVersionAssets must narrow its documents lookup with
+// id IN ? and Select("id, latest_version_id") instead of scanning every document
+// in the knowledge base.
+func TestCurrentVersionAssetsFiltersDocumentsByIDs(t *testing.T) {
+	service, _ := newTableAskFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	var capturedSQL string
+	const cbName = "test:capture_doc_query"
+	if err := service.db.Callback().Query().After("gorm:query").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "documents" {
+			sql := tx.Statement.SQL.String()
+			if strings.Contains(sql, "latest_version_id") {
+				capturedSQL = sql
+			}
+		}
+	}); err != nil {
+		t.Fatalf("register query callback: %v", err)
+	}
+	defer func() {
+		_ = service.db.Callback().Query().Remove(cbName)
+	}()
+
+	if _, err := service.AskTable(ctx, principal, "kb-a", TableAskInput{
+		Question: "count rows", AssetID: "asset-orders",
+	}); err != nil {
+		t.Fatalf("AskTable: %v", err)
+	}
+	upper := strings.ToUpper(capturedSQL)
+	if !strings.Contains(upper, "SELECT ID, LATEST_VERSION_ID") && !strings.Contains(upper, "SELECT `ID`, `LATEST_VERSION_ID`") && !strings.Contains(upper, `SELECT "ID", "LATEST_VERSION_ID"`) {
+		t.Fatalf("expected narrow Select(id, latest_version_id), got SQL: %s", capturedSQL)
+	}
+	if !strings.Contains(upper, "ID IN") {
+		t.Fatalf("expected documents query to filter by id IN ?, got SQL: %s", capturedSQL)
 	}
 }

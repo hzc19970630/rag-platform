@@ -567,3 +567,210 @@ func TestCreateUploadSessionRejectsOversizeAndUnsupportedFormat(t *testing.T) {
 		t.Fatalf("oversize error = %v", err)
 	}
 }
+
+// Regression test for R2: a session left in uploadStatusCompleting after an
+// earlier crash (before document registration) must recover cleanly on retry
+// instead of deadlocking inside markUploadCompleting.
+func TestCompleteUploadSessionRecoversFromStuckCompletingState(t *testing.T) {
+	service, db, _, principal := newUploadFixture(t, UploadSupport{PartSize: 4, MaxActivePerTenant: 5, MaxActivePerKB: 5})
+	ctx := context.Background()
+	created, err := service.CreateUploadSession(ctx, principal, CreateUploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "recover.txt", MimeType: "text/plain", SizeBytes: 6, IdempotencyKey: "crash-recover",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := service.PutUploadPart(ctx, principal, created.Session.ID, 1, bytes.NewReader([]byte("abcd")), 4); err != nil {
+		t.Fatalf("part 1: %v", err)
+	}
+	if _, err := service.PutUploadPart(ctx, principal, created.Session.ID, 2, bytes.NewReader([]byte("ef")), 2); err != nil {
+		t.Fatalf("part 2: %v", err)
+	}
+	// Simulate a crashed attempt whose completing lease has gone stale before registration.
+	staleAt := time.Now().UTC().Add(-uploadCompletingStaleAfter - time.Minute).Truncate(time.Microsecond)
+	if err := db.Model(&models.UploadSession{}).Where("id = ?", created.Session.ID).
+		Updates(map[string]any{"status": uploadStatusCompleting, "updated_at": staleAt}).Error; err != nil {
+		t.Fatalf("force stale completing status: %v", err)
+	}
+
+	result, err := service.CompleteUploadSession(ctx, principal, created.Session.ID, "req-recover", "trace-recover")
+	if err != nil {
+		t.Fatalf("CompleteUploadSession recovery failed: %v", err)
+	}
+	if result.Document.ID != created.Session.DocumentID || result.Version.ID != created.Session.VersionID {
+		t.Fatalf("recovered result = %+v", result)
+	}
+	var stored models.UploadSession
+	if err := db.First(&stored, "id = ?", created.Session.ID).Error; err != nil {
+		t.Fatalf("load session: %v", err)
+	}
+	if stored.Status != uploadStatusCompleted {
+		t.Fatalf("recovered session status = %s, want completed", stored.Status)
+	}
+}
+
+// Regression test for M2: an active (fresh) completing lease MUST reject a
+// concurrent CompleteUploadSession with ErrConflict without resetting the live
+// session's completing status, and a stale lease's resetUploadSession must not
+// overwrite a newer lease.
+func TestCompleteUploadSessionRejectsFreshConcurrentCompleteWithoutResettingLease(t *testing.T) {
+	service, db, _, principal := newUploadFixture(t, UploadSupport{PartSize: 4, MaxActivePerTenant: 5, MaxActivePerKB: 5})
+	ctx := context.Background()
+	created, err := service.CreateUploadSession(ctx, principal, CreateUploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "race.txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: "race-complete",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := service.PutUploadPart(ctx, principal, created.Session.ID, 1, bytes.NewReader([]byte("abcd")), 4); err != nil {
+		t.Fatalf("part 1: %v", err)
+	}
+	liveLease := time.Now().UTC().Truncate(time.Microsecond)
+	if err := db.Model(&models.UploadSession{}).Where("id = ?", created.Session.ID).
+		Updates(map[string]any{"status": uploadStatusCompleting, "updated_at": liveLease}).Error; err != nil {
+		t.Fatalf("seed live completing lease: %v", err)
+	}
+
+	if _, err := service.CompleteUploadSession(ctx, principal, created.Session.ID, "req-b", "trace-b"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("concurrent CompleteUploadSession = %v, want ErrConflict", err)
+	}
+	var stored models.UploadSession
+	if err := db.First(&stored, "id = ?", created.Session.ID).Error; err != nil {
+		t.Fatalf("load session: %v", err)
+	}
+	if stored.Status != uploadStatusCompleting {
+		t.Fatalf("concurrent CompleteUploadSession sabotaged live status to %s, want completing", stored.Status)
+	}
+
+	// A stale/losing attempt calling resetUploadSession with an older lease timestamp
+	// MUST NOT flip the live lease back to uploading.
+	if err := service.resetUploadSession(ctx, principal.TenantID, created.Session.ID, liveLease.Add(-time.Minute)); err != nil {
+		t.Fatalf("resetUploadSession(stale lease): %v", err)
+	}
+	if err := db.First(&stored, "id = ?", created.Session.ID).Error; err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if stored.Status != uploadStatusCompleting {
+		t.Fatalf("stale resetUploadSession overwrote live completing lease to %s", stored.Status)
+	}
+}
+
+type cancelOnListPartsMultipart struct {
+	*memoryMultipart
+	cancel context.CancelFunc
+}
+
+func (m *cancelOnListPartsMultipart) ListParts(ctx context.Context, key, uploadID string) ([]MultipartPart, error) {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	return nil, context.Canceled
+}
+
+// Regression test for R2: a client disconnect (context cancellation) during
+// CompleteUploadSession must still reset status from completing back to
+// uploading using a detached context so the session is never stuck.
+func TestCompleteUploadSessionResetsStatusOnClientCancel(t *testing.T) {
+	service, db, multipart, principal := newUploadFixture(t, UploadSupport{PartSize: 4, MaxActivePerTenant: 5, MaxActivePerKB: 5})
+	ctx := context.Background()
+	created, err := service.CreateUploadSession(ctx, principal, CreateUploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "cancel.txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: "cancel-reset",
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := service.PutUploadPart(ctx, principal, created.Session.ID, 1, bytes.NewReader([]byte("abcd")), 4); err != nil {
+		t.Fatalf("part 1: %v", err)
+	}
+
+	reqCtx, cancel := context.WithCancel(ctx)
+	service.uploads.Multipart = &cancelOnListPartsMultipart{memoryMultipart: multipart, cancel: cancel}
+	if _, err := service.CompleteUploadSession(reqCtx, principal, created.Session.ID, "", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	var stored models.UploadSession
+	if err := db.First(&stored, "id = ?", created.Session.ID).Error; err != nil {
+		t.Fatalf("load session: %v", err)
+	}
+	if stored.Status != uploadStatusUploading {
+		t.Fatalf("status after client disconnect = %s, want uploading (must not stay completing)", stored.Status)
+	}
+}
+
+type failingAbortMultipart struct {
+	*memoryMultipart
+	abortErr error
+}
+
+func (m *failingAbortMultipart) AbortMultipart(_ context.Context, _, _ string) error {
+	return m.abortErr
+}
+
+// Regression test for R2: ExpireUploadSessions must still expire sessions (and
+// release reservedUploadBytes quota) when AbortMultipart returns not-found /
+// already-completed errors, while still skipping on transient storage errors.
+func TestExpireUploadSessionsHandlesMissingOrCompletedAbortErrors(t *testing.T) {
+	service, db, multipart, principal := newUploadFixture(t, UploadSupport{PartSize: 4, MaxActivePerTenant: 5, MaxActivePerKB: 5})
+	ctx := context.Background()
+	past := time.Now().UTC().Add(-time.Minute)
+
+	createExpired := func(key string) models.UploadSession {
+		t.Helper()
+		service.uploads.Multipart = multipart
+		created, err := service.CreateUploadSession(ctx, principal, CreateUploadInput{
+			KnowledgeBaseID: "kb-a", Filename: key + ".txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: key,
+		})
+		if err != nil {
+			t.Fatalf("create %s: %v", key, err)
+		}
+		if err := db.Model(&models.UploadSession{}).Where("id = ?", created.Session.ID).Update("expires_at", past).Error; err != nil {
+			t.Fatalf("expire %s: %v", key, err)
+		}
+		return created.Session
+	}
+
+	// 1. NotFound / NoSuchUpload -> MUST expire and release quota.
+	s1 := createExpired("abort-not-found")
+	service.uploads.Multipart = &failingAbortMultipart{memoryMultipart: multipart, abortErr: apperror.ErrNotFound}
+	expired, err := service.ExpireUploadSessions(ctx, time.Now().UTC(), 10)
+	if err != nil || expired != 1 {
+		t.Fatalf("ExpireUploadSessions(ErrNotFound) = %d, %v (want 1)", expired, err)
+	}
+	reserved, err := reservedUploadBytes(db, "tenant-a")
+	if err != nil || reserved != 0 {
+		t.Fatalf("reserved bytes after ErrNotFound expiry = %d, %v (want 0)", reserved, err)
+	}
+
+	// 2. Already completed error -> MUST expire and release quota.
+	s2 := createExpired("abort-completed")
+	service.uploads.Multipart = &failingAbortMultipart{memoryMultipart: multipart, abortErr: errors.New("multipart upload has already been completed")}
+	expired, err = service.ExpireUploadSessions(ctx, time.Now().UTC(), 10)
+	if err != nil || expired != 1 {
+		t.Fatalf("ExpireUploadSessions(already completed) = %d, %v (want 1)", expired, err)
+	}
+	var loaded1, loaded2 models.UploadSession
+	_ = db.First(&loaded1, "id = ?", s1.ID).Error
+	_ = db.First(&loaded2, "id = ?", s2.ID).Error
+	if loaded1.Status != uploadStatusExpired || loaded2.Status != uploadStatusExpired {
+		t.Fatalf("statuses = %s/%s, want expired/expired", loaded1.Status, loaded2.Status)
+	}
+
+	// 3. Transient storage error and infrastructure errors (e.g. "bucket not found")
+	//    must NOT be swallowed as ignorable upload-not-found errors.
+	s3 := createExpired("abort-transient")
+	service.uploads.Multipart = &failingAbortMultipart{memoryMultipart: multipart, abortErr: errors.New("connection refused")}
+	expired, err = service.ExpireUploadSessions(ctx, time.Now().UTC(), 10)
+	if err != nil || expired != 0 {
+		t.Fatalf("ExpireUploadSessions(transient) = %d, %v (want 0)", expired, err)
+	}
+	service.uploads.Multipart = &failingAbortMultipart{memoryMultipart: multipart, abortErr: errors.New("bucket not found")}
+	expired, err = service.ExpireUploadSessions(ctx, time.Now().UTC(), 10)
+	if err != nil || expired != 0 {
+		t.Fatalf("ExpireUploadSessions(bucket not found) = %d, %v (want 0)", expired, err)
+	}
+	var loaded3 models.UploadSession
+	_ = db.First(&loaded3, "id = ?", s3.ID).Error
+	if loaded3.Status == uploadStatusExpired {
+		t.Fatalf("transient/infra error should not expire session prematurely: %+v", loaded3)
+	}
+}

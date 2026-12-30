@@ -307,36 +307,51 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 	// write transaction so we never acquire a second pooled DB connection while
 	// holding the KB advisory lock (which would also deadlock single-conn pools).
 	retentionWindow := s.effectiveRetentionWindow(ctx, principal.TenantID, folder.KnowledgeBaseID)
-	checkedUnheld := map[string]struct{}{}
-	checkDocsHold := func(docs []models.Document) error {
-		if len(docs) == 0 || s.legalHold == nil {
+	checkedDocs := map[string]struct{}{}
+	checkedSourceACL := map[string]struct{}{}
+	checkDocsAuthorizedAndUnheld := func(docs []models.Document) error {
+		if len(docs) == 0 {
 			return nil
 		}
-		heldMap, holdErr := s.legalHold.BatchHeldDocumentIDs(ctx, principal.TenantID, docs)
-		if holdErr != nil {
-			return holdErr
+		for _, doc := range docs {
+			if doc.SourceACLEnforced {
+				if _, ok := checkedSourceACL[doc.ID]; !ok {
+					if _, err := s.authorizedDocument(ctx, principal, doc, "delete"); err != nil {
+						return err
+					}
+					checkedSourceACL[doc.ID] = struct{}{}
+				}
+			}
+		}
+		if s.legalHold != nil {
+			heldMap, holdErr := s.legalHold.BatchHeldDocumentIDs(ctx, principal.TenantID, docs)
+			if holdErr != nil {
+				return holdErr
+			}
+			for _, doc := range docs {
+				if match, held := heldMap[doc.ID]; held {
+					s.legalHold.RecordBlockedDeletion(ctx, principal.TenantID, principal.SubjectID, "delete", "document", doc.ID, principal.RequestID, principal.IPAddress, principal.UserAgent, match, "api_folder_delete")
+					return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+				}
+			}
 		}
 		for _, doc := range docs {
-			if match, held := heldMap[doc.ID]; held {
-				s.legalHold.RecordBlockedDeletion(ctx, principal.TenantID, principal.SubjectID, "delete", "document", doc.ID, principal.RequestID, principal.IPAddress, principal.UserAgent, match, "api_folder_delete")
-				return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
-			}
-			checkedUnheld[doc.ID] = struct{}{}
+			checkedDocs[doc.ID] = struct{}{}
 		}
 		return nil
 	}
 
 	var deletedDocuments []models.Document
 	var uncheckedDocs []models.Document
-	errNeedHoldRecheck := errors.New("folder delete needs legal hold recheck")
+	errNeedDocRecheck := errors.New("folder delete needs document recheck")
 
 	for attempt := 0; attempt < 3; attempt++ {
 		if len(uncheckedDocs) > 0 {
-			if err := checkDocsHold(uncheckedDocs); err != nil {
+			if err := checkDocsAuthorizedAndUnheld(uncheckedDocs); err != nil {
 				return err
 			}
 			uncheckedDocs = nil
-		} else if attempt == 0 && s.legalHold != nil {
+		} else if attempt == 0 {
 			var preSubtree []models.Folder
 			if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 				Select("id").
@@ -355,7 +370,7 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 					Find(&preDocs).Error; err != nil {
 					return fmt.Errorf("load folder documents: %w", err)
 				}
-				if err := checkDocsHold(preDocs); err != nil {
+				if err := checkDocsAuthorizedAndUnheld(preDocs); err != nil {
 					return err
 				}
 			}
@@ -388,15 +403,15 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 				Find(&documents).Error; err != nil {
 				return fmt.Errorf("load folder documents: %w", err)
 			}
-			if s.legalHold != nil {
-				for _, doc := range documents {
-					if _, ok := checkedUnheld[doc.ID]; !ok {
-						uncheckedDocs = append(uncheckedDocs, doc)
-					}
+			for _, doc := range documents {
+				_, holdChecked := checkedDocs[doc.ID]
+				_, aclChecked := checkedSourceACL[doc.ID]
+				if (s.legalHold != nil && !holdChecked) || (doc.SourceACLEnforced && !aclChecked) {
+					uncheckedDocs = append(uncheckedDocs, doc)
 				}
-				if len(uncheckedDocs) > 0 {
-					return errNeedHoldRecheck
-				}
+			}
+			if len(uncheckedDocs) > 0 {
+				return errNeedDocRecheck
 			}
 			now := time.Now()
 			for _, document := range documents {
@@ -426,7 +441,7 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 			}
 			return nil
 		})
-		if errors.Is(err, errNeedHoldRecheck) {
+		if errors.Is(err, errNeedDocRecheck) {
 			continue
 		}
 		if err != nil {
@@ -435,7 +450,7 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 		break
 	}
 	if len(uncheckedDocs) > 0 {
-		return fmt.Errorf("%w: folder contents changed concurrently during legal hold check", apperror.ErrConflict)
+		return fmt.Errorf("%w: folder contents changed concurrently during delete authorization", apperror.ErrConflict)
 	}
 	for _, document := range deletedDocuments {
 		if err := s.invalidateDeletedDocument(ctx, document); err != nil {

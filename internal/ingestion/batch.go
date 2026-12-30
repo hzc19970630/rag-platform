@@ -108,7 +108,7 @@ func (s *Service) BatchDocuments(ctx context.Context, principal authz.Principal,
 			continue
 		}
 		if action != BatchDelete {
-			if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, document.FolderID, actionName); err != nil {
+			if _, err := s.authorizedDocument(ctx, principal, document, actionName); err != nil {
 				result.ErrorCode, result.ErrorMessage = batchFailure(err)
 				results = append(results, result)
 				continue
@@ -212,6 +212,8 @@ func batchFailure(err error) (string, string) {
 		return "not_found", ""
 	case errors.Is(err, apperror.ErrForbidden):
 		return "forbidden", ""
+	case errors.Is(err, apperror.ErrLegalHoldActive):
+		return apperror.CodeLegalHoldActive, ""
 	case errors.Is(err, apperror.ErrNotReady):
 		return "not_ready", ""
 	case errors.Is(err, apperror.ErrConflict):

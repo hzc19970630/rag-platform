@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -198,5 +199,149 @@ func TestPreviewWithNoChanges(t *testing.T) {
 	}
 	if preview.Impact != ImpactNone || len(preview.Changes) != 0 || preview.Affected.KnowledgeBases != 0 {
 		t.Fatalf("preview = %+v", preview)
+	}
+}
+
+func TestQualityBlockerRequiresPassedEvalOnlyWhenEnablingRerank(t *testing.T) {
+	db := openPreviewDB(t)
+	if err := db.AutoMigrate(&models.RetrievalEvalRun{}); err != nil {
+		t.Fatalf("migrate retrieval_eval_runs: %v", err)
+	}
+	svc := service(t, db, true)
+	ctx := context.Background()
+	principal := authz.Principal{TenantID: "tenant-1"}
+
+	// 1. Enabling rerank (false -> true) with no eval run is blocked.
+	preview, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+	})
+	if err != nil {
+		t.Fatalf("preview enable rerank without eval: %v", err)
+	}
+	if len(preview.Blockers) != 1 || preview.Blockers[0].Code != "quality_eval_required" {
+		t.Fatalf("expected quality_eval_required blocker without eval, got %+v", preview.Blockers)
+	}
+
+	// 2. A recent failed or regressed eval run MUST NOT satisfy the gate.
+	now := time.Now().UTC()
+	for _, row := range []models.RetrievalEvalRun{
+		{ID: "eval-failed", TenantID: "tenant-1", Kind: "rerank_compare", Status: "failed", Metrics: `{}`, Report: `{}`, CreatedAt: now},
+		{ID: "eval-regressed", TenantID: "tenant-1", Kind: "rerank_compare", Status: "regressed", Metrics: `{}`, Report: `{}`, CreatedAt: now},
+		{ID: "eval-stale", TenantID: "tenant-1", Kind: "rerank_compare", Status: "passed", Metrics: `{}`, Report: `{}`, CreatedAt: now.Add(-10 * 24 * time.Hour)},
+	} {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed eval %s: %v", row.ID, err)
+		}
+	}
+	preview, err = svc.Preview(ctx, principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+	})
+	if err != nil {
+		t.Fatalf("preview enable rerank with non-passed evals: %v", err)
+	}
+	if len(preview.Blockers) != 1 || preview.Blockers[0].Code != "quality_eval_required" {
+		t.Fatalf("failed/regressed/stale evals must still block, got %+v", preview.Blockers)
+	}
+
+	// 3. Disabling rerank (true -> false) MUST NOT be blocked even with zero passed evals.
+	if err := db.Model(&models.Tenant{}).Where("id = ?", "tenant-1").
+		Update("retrieval_config", `{"top_k":8,"rerank_enabled":true}`).Error; err != nil {
+		t.Fatalf("enable rerank on tenant: %v", err)
+	}
+	preview, err = svc.Preview(ctx, principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": false}),
+	})
+	if err != nil {
+		t.Fatalf("preview disable rerank: %v", err)
+	}
+	if len(preview.Blockers) != 0 {
+		t.Fatalf("disabling rerank must never be blocked, got %+v", preview.Blockers)
+	}
+
+	// 4. Enabling rerank with a recent passed eval run clears the blocker.
+	if err := db.Model(&models.Tenant{}).Where("id = ?", "tenant-1").
+		Update("retrieval_config", `{"top_k":8,"rerank_enabled":false}`).Error; err != nil {
+		t.Fatalf("disable rerank on tenant: %v", err)
+	}
+	if err := db.Create(&models.RetrievalEvalRun{
+		ID: "eval-passed", TenantID: "tenant-1", Kind: "rerank_compare", Status: "passed",
+		Metrics: `{"recallAtK":0.9}`, Report: `{}`, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed passed eval: %v", err)
+	}
+	preview, err = svc.Preview(ctx, principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+	})
+	if err != nil {
+		t.Fatalf("preview enable rerank with passed eval: %v", err)
+	}
+	if len(preview.Blockers) != 0 {
+		t.Fatalf("recent passed eval must clear blocker, got %+v", preview.Blockers)
+	}
+}
+
+func TestChunkingPreviewAlignsWithKnowledgeBaseChunkingOverrides(t *testing.T) {
+	db := openPreviewDB(t)
+	// kb-2 overrides chunking.size=600 (in addition to its retrieval override top_k=4).
+	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb-2").
+		Update("chunking_config", `{"size":600}`).Error; err != nil {
+		t.Fatalf("seed kb-2 chunking override: %v", err)
+	}
+	svc := service(t, db, true)
+	ctx := context.Background()
+	principal := authz.Principal{TenantID: "tenant-1"}
+
+	// Tenant chunking size change affects only kb-1 (kb-2 overrides chunking.size).
+	tenantPreview, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8}), Chunking: raw(t, map[string]any{"size": 512}),
+	})
+	if err != nil {
+		t.Fatalf("tenant chunking preview: %v", err)
+	}
+	if tenantPreview.Affected.KnowledgeBases != 1 || tenantPreview.Affected.Documents != 2 || tenantPreview.Affected.Chunks != 3 {
+		t.Fatalf("tenant chunking affected = %+v, want only kb-1 (1/2/3)", tenantPreview.Affected)
+	}
+
+	// KB chunking preview is supported and does not falsely report retrieval changes.
+	kbChunkingPreview, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeKnowledgeBase, KnowledgeBaseID: "kb-2", Chunking: raw(t, map[string]any{"size": 450}),
+	})
+	if err != nil {
+		t.Fatalf("kb chunking preview: %v", err)
+	}
+	if kbChunkingPreview.Impact != ImpactNextIngest || !kbChunkingPreview.RebuildOptional || kbChunkingPreview.RebuildRequired {
+		t.Fatalf("kb chunking summary = %+v", kbChunkingPreview)
+	}
+	if len(kbChunkingPreview.Changes) != 1 || kbChunkingPreview.Changes[0].Domain != configschema.DomainChunking ||
+		kbChunkingPreview.Changes[0].Key != "size" || string(kbChunkingPreview.Changes[0].OldValue) != "600" ||
+		string(kbChunkingPreview.Changes[0].NewValue) != "450" || kbChunkingPreview.Changes[0].Source != configschema.SourceKnowledgeBase {
+		t.Fatalf("kb chunking changes = %+v", kbChunkingPreview.Changes)
+	}
+	if kbChunkingPreview.Affected.KnowledgeBases != 1 || kbChunkingPreview.Affected.Documents != 1 || kbChunkingPreview.Affected.Chunks != 1 {
+		t.Fatalf("kb chunking affected = %+v", kbChunkingPreview.Affected)
+	}
+
+	// Retrieval-only KB preview on kb-2 must NOT falsely report clearing kb-2's chunking_config.
+	kbRetrievalPreview, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeKnowledgeBase, KnowledgeBaseID: "kb-2", Retrieval: raw(t, map[string]any{"top_k": 5}),
+	})
+	if err != nil {
+		t.Fatalf("kb retrieval preview: %v", err)
+	}
+	if len(kbRetrievalPreview.Changes) != 1 || kbRetrievalPreview.Changes[0].Domain != configschema.DomainRetrieval {
+		t.Fatalf("retrieval-only preview must not include chunking diff: %+v", kbRetrievalPreview.Changes)
+	}
+
+	// Regression test for S9: embedding-only KB preview on kb-2 (which has
+	// RetrievalConfig {"top_k":4}) must NOT falsely report a retrieval change.
+	dim := 1024
+	kbEmbeddingPreview, err := svc.Preview(ctx, principal, Input{
+		Scope: ScopeKnowledgeBase, KnowledgeBaseID: "kb-2", EmbeddingDimension: &dim,
+	})
+	if err != nil {
+		t.Fatalf("kb embedding preview: %v", err)
+	}
+	if len(kbEmbeddingPreview.Changes) != 1 || kbEmbeddingPreview.Changes[0].Domain != "embedding" || kbEmbeddingPreview.Changes[0].Key != "dimension" {
+		t.Fatalf("embedding-only KB preview reported spurious changes: %+v", kbEmbeddingPreview.Changes)
 	}
 }

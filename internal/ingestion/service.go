@@ -422,7 +422,7 @@ func (s *Service) Upload(ctx context.Context, principal authz.Principal, input U
 			}
 			return UploadResult{}, fmt.Errorf("load document: %w", err)
 		}
-		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, existing.FolderID, "write"); err != nil {
+		if _, err := s.authorizedDocument(ctx, principal, existing, "write"); err != nil {
 			return UploadResult{}, err
 		}
 	} else if folderID == "" {
@@ -596,7 +596,11 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		if err != nil {
 			return UploadResult{}, err
 		}
-		document = models.Document{ID: documentID, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID, OwnerID: principal.SubjectID, Filename: input.Filename, MimeType: mimeType, Status: StatusReceived, FolderID: input.FolderID}
+		document = models.Document{
+			ID: documentID, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID,
+			OwnerID: principal.SubjectID, Filename: input.Filename, MimeType: mimeType, Status: StatusReceived,
+			FolderID: input.FolderID, SourceACLEnforced: input.SourceACLEnforced,
+		}
 	}
 
 	versionID := input.VersionID
@@ -647,6 +651,26 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		if err := s.checkQuota(ctx, tx, principal.TenantID, sizeBytes); err != nil {
 			return err
 		}
+		if !isNewDocument || (createMissing && documentID != "") {
+			var lockedDoc models.Document
+			loadErr := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND id = ?", input.KnowledgeBaseID, documentID).
+				First(&lockedDoc).Error
+			switch {
+			case loadErr == nil:
+				if !restoreDeleted && lockedDoc.DeletedAt != nil {
+					return apperror.ErrNotFound
+				}
+				document = lockedDoc
+				isNewDocument = false
+			case errors.Is(loadErr, gorm.ErrRecordNotFound) && isNewDocument:
+				// Document still does not exist under lock; create it below.
+			case errors.Is(loadErr, gorm.ErrRecordNotFound):
+				return apperror.ErrNotFound
+			default:
+				return fmt.Errorf("reload document: %w", loadErr)
+			}
+		}
 		if isNewDocument {
 			if err := tx.Create(&document).Error; err != nil {
 				return err
@@ -664,9 +688,20 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 					return err
 				}
 			}
-			updates := map[string]any{"filename": input.Filename, "mime_type": mimeType, "status": StatusStored, "latest_version_id": versionID, "updated_at": time.Now()}
+			now := time.Now()
+			updates := map[string]any{"filename": input.Filename, "mime_type": mimeType, "status": StatusStored, "latest_version_id": versionID, "updated_at": now}
 			if input.FolderID != "" {
 				updates["folder_id"] = input.FolderID
+			}
+			if input.SourceACLEnforced && !document.SourceACLEnforced {
+				updates["source_acl_enforced"] = true
+				document.SourceACLEnforced = true
+			}
+			if restoreDeleted && document.DeletedAt != nil {
+				updates["deleted_at"] = nil
+				updates["deleted_by"] = ""
+				updates["purge_after"] = nil
+				updates["restored_at"] = &now
 			}
 			if err := tx.Model(&document).Where("tenant_id = ?", principal.TenantID).Updates(updates).Error; err != nil {
 				return err
@@ -803,16 +838,45 @@ func (s *Service) authorizedFolder(ctx context.Context, principal authz.Principa
 	}, action)
 }
 
-// authorizedDocument enforces D4 fail-closed per-document source ACLs on read
-// actions while preserving existing KB/folder write & delete rules.
+// authorizedDocument enforces D4 fail-closed per-document source ACLs across
+// both read and mutation actions. Non-tenant-admins lacking a source-ACL grant
+// on a source_acl_enforced document are denied even if they hold KB/folder
+// editor or delete permissions; mutations additionally require authorizedFolder.
 func (s *Service) authorizedDocument(ctx context.Context, principal authz.Principal, document models.Document, action string) (models.KnowledgeBase, error) {
-	if action == "read" && document.SourceACLEnforced {
+	if document.SourceACLEnforced {
 		scope, err := s.authz.BuildScope(ctx, principal, authz.QueryTarget{KnowledgeBaseID: document.KnowledgeBaseID})
 		if err != nil {
 			return models.KnowledgeBase{}, err
 		}
-		if !scope.BypassSourceACL {
-			allowed, err := s.authz.CanRead(ctx, scope, authz.ResourceRef{
+		if scope.BypassSourceACL {
+			// Tenant owners/admins bypass source ACLs, but still pass through
+			// authorizedFolder so API-key capabilities (including
+			// knowledge_base:read) remain enforced on every action.
+			return s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, action)
+		}
+		if document.DeletedAt != nil {
+			// authz.CanRead intentionally filters deleted_at IS NULL, so verify
+			// the caller's explicit document_source_acls grant directly for
+			// soft-deleted lifecycle actions (Restore/Purge) before falling
+			// through to authorizedFolder.
+			granted, err := s.hasDirectSourceACLGrant(ctx, scope, document)
+			if err != nil {
+				return models.KnowledgeBase{}, err
+			}
+			if !granted {
+				return models.KnowledgeBase{}, apperror.ErrForbidden
+			}
+		} else {
+			checkScope := scope
+			if !checkScope.SourceACLRestrictedKBs[document.KnowledgeBaseID] {
+				restricted := make(map[string]bool, len(scope.SourceACLRestrictedKBs)+1)
+				for k, v := range scope.SourceACLRestrictedKBs {
+					restricted[k] = v
+				}
+				restricted[document.KnowledgeBaseID] = true
+				checkScope.SourceACLRestrictedKBs = restricted
+			}
+			allowed, err := s.authz.CanRead(ctx, checkScope, authz.ResourceRef{
 				TenantID:        principal.TenantID,
 				KnowledgeBaseID: document.KnowledgeBaseID,
 				FolderID:        document.FolderID,
@@ -826,16 +890,43 @@ func (s *Service) authorizedDocument(ctx context.Context, principal authz.Princi
 				return models.KnowledgeBase{}, apperror.ErrForbidden
 			}
 		}
-		var knowledgeBase models.KnowledgeBase
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", document.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return models.KnowledgeBase{}, apperror.ErrNotFound
+		if action == "read" {
+			var knowledgeBase models.KnowledgeBase
+			if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", document.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return models.KnowledgeBase{}, apperror.ErrNotFound
+				}
+				return models.KnowledgeBase{}, fmt.Errorf("load knowledge base: %w", err)
 			}
-			return models.KnowledgeBase{}, fmt.Errorf("load knowledge base: %w", err)
+			return knowledgeBase, nil
 		}
-		return knowledgeBase, nil
 	}
 	return s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, action)
+}
+
+func (s *Service) hasDirectSourceACLGrant(ctx context.Context, scope authz.AuthorizationScope, document models.Document) (bool, error) {
+	if !s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+		return false, nil
+	}
+	clauses := []string{"(principal_type = ? AND principal_id = ?)"}
+	args := []any{models.FolderACLPrincipalUser, scope.SubjectID}
+	if len(scope.EffectiveDepartmentIDs) > 0 {
+		clauses = append(clauses, "(principal_type = ? AND principal_id IN ?)")
+		args = append(args, models.FolderACLPrincipalDepartment, scope.EffectiveDepartmentIDs)
+	}
+	if len(scope.EffectiveGroupIDs) > 0 {
+		clauses = append(clauses, "(principal_type = ? AND principal_id IN ?)")
+		args = append(args, models.FolderACLPrincipalGroup, scope.EffectiveGroupIDs)
+	}
+	var count int64
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
+		Model(&models.DocumentSourceACL{}).
+		Where("knowledge_base_id = ? AND document_id = ?", document.KnowledgeBaseID, document.ID).
+		Where(strings.Join(clauses, " OR "), args...).
+		Count(&count).Error; err != nil {
+		return false, fmt.Errorf("check source acl grant: %w", err)
+	}
+	return count > 0, nil
 }
 
 func (s *Service) authorizedTarget(ctx context.Context, principal authz.Principal, target authz.ResourceTarget, action string) (models.KnowledgeBase, error) {

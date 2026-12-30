@@ -196,7 +196,7 @@ func (s *Service) askTableColumnar(ctx context.Context, principal authz.Principa
 		Operation: plan.Operation, Column: plan.Column, Filters: input.Filters,
 		OrderBy: plan.Column, Desc: plan.Desc, Limit: plan.TopN, Confidence: 1,
 	}
-	return s.runColumnarPlan(ctx, principal, knowledgeBaseID, asset, header, columnar)
+	return s.runColumnarPlan(ctx, principal, knowledgeBaseID, asset, header, columnar, nil)
 }
 
 func (s *Service) lookupColumnar(ctx context.Context, principal authz.Principal, knowledgeBaseID string, asset models.TableAsset, header []string, input TableAskInput, plan tableqa.Classification) (TableAskResult, error) {
@@ -274,12 +274,8 @@ func (s *Service) columnarSampleRows(ctx context.Context, principal authz.Princi
 	return columnarRows(header, result), nil
 }
 
-func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal, knowledgeBaseID string, asset models.TableAsset, header []string, plan TableAskSQLPlan) (TableAskResult, error) {
+func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal, knowledgeBaseID string, asset models.TableAsset, header []string, plan TableAskSQLPlan, precomputedCount *int64) (TableAskResult, error) {
 	compiled, err := compileColumnarPlan(header, plan)
-	if err != nil {
-		return TableAskResult{}, err
-	}
-	result, err := s.executeColumnarSQL(ctx, principal, knowledgeBaseID, asset, compiled.SQL, compiled.Params, false, compiled.Limit)
 	if err != nil {
 		return TableAskResult{}, err
 	}
@@ -291,7 +287,28 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 		StorageMode: asset.StorageMode, ParseStatus: asset.ParseStatus, Truncated: asset.Truncated,
 		Rows: []TableRowView{},
 	}
+	matchedCount := func() (int64, error) {
+		if precomputedCount != nil {
+			return *precomputedCount, nil
+		}
+		return s.columnarCount(ctx, principal, knowledgeBaseID, asset, compiled.Where, compiled.Params)
+	}
 	if plan.Operation == tableqa.OpCount {
+		if precomputedCount != nil {
+			value := float64(*precomputedCount)
+			answer.Value = &value
+			answer.MatchedRows = int(*precomputedCount)
+			sample, err := s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, compiled.Where, compiled.Params, 10)
+			if err != nil {
+				return TableAskResult{}, err
+			}
+			answer.Rows = sample
+			return answer, nil
+		}
+		result, err := s.executeColumnarSQL(ctx, principal, knowledgeBaseID, asset, compiled.SQL, compiled.Params, false, compiled.Limit)
+		if err != nil {
+			return TableAskResult{}, err
+		}
 		if len(result.Rows) > 0 && len(result.Rows[0]) > 0 {
 			value, ok := numericCell(result.Rows[0][0])
 			if !ok {
@@ -307,6 +324,10 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 		}
 		return answer, nil
 	}
+	result, err := s.executeColumnarSQL(ctx, principal, knowledgeBaseID, asset, compiled.SQL, compiled.Params, false, compiled.Limit)
+	if err != nil {
+		return TableAskResult{}, err
+	}
 	if plan.Operation == tableqa.OpSum || plan.Operation == tableqa.OpAvg || plan.Operation == tableqa.OpMin || plan.Operation == tableqa.OpMax {
 		if len(result.Rows) == 0 || len(result.Rows[0]) == 0 || result.Rows[0][0] == nil {
 			answer.Notes = append(answer.Notes, "no rows matched the generated filters")
@@ -317,7 +338,7 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 			return TableAskResult{}, fmt.Errorf("aggregate result is not numeric")
 		}
 		answer.Value = &value
-		matched, err := s.columnarCount(ctx, principal, knowledgeBaseID, asset, compiled.Where, compiled.Params)
+		matched, err := matchedCount()
 		if err != nil {
 			return TableAskResult{}, err
 		}
@@ -330,7 +351,7 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 		return answer, nil
 	}
 	answer.Rows = columnarRows(header, result)
-	matched, err := s.columnarCount(ctx, principal, knowledgeBaseID, asset, compiled.Where, compiled.Params)
+	matched, err := matchedCount()
 	if err != nil {
 		return TableAskResult{}, err
 	}
@@ -429,7 +450,7 @@ func (s *Service) askTableSQLColumnar(ctx context.Context, principal authz.Princ
 		result.Notes = append(result.Notes, "preview only: no rows were returned")
 		return result, nil
 	}
-	answer, err := s.runColumnarPlan(ctx, principal, knowledgeBaseID, asset, header, plan)
+	answer, err := s.runColumnarPlan(ctx, principal, knowledgeBaseID, asset, header, plan, &estimated)
 	if err != nil {
 		return TableAskSQLResult{}, err
 	}

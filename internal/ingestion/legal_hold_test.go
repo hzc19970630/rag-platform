@@ -8,10 +8,12 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"gorm.io/gorm"
 )
 
 type stubLegalHoldGuard struct {
 	heldDocs      map[string]LegalHoldMatch
+	batchErr      error
 	retentionDays int
 	expiryAction  string
 	autoRules     []AutoExpireRule
@@ -27,6 +29,9 @@ func (g *stubLegalHoldGuard) CheckDocumentHold(_ context.Context, _, _, document
 }
 
 func (g *stubLegalHoldGuard) BatchHeldDocumentIDs(_ context.Context, _ string, docs []models.Document) (map[string]LegalHoldMatch, error) {
+	if g.batchErr != nil {
+		return nil, g.batchErr
+	}
 	out := map[string]LegalHoldMatch{}
 	for _, d := range docs {
 		if match, ok := g.heldDocs[d.ID]; ok {
@@ -193,5 +198,135 @@ func TestLegalHoldBlocksDeleteFolderPurgeAndWorkerRetention(t *testing.T) {
 	}
 	if len(guard.blockedAudits) < 5 {
 		t.Fatalf("expected blocked deletion audits recorded, got %v", guard.blockedAudits)
+	}
+}
+
+// Regression tests for R4:
+//  1. purgeDocument and purgeDocumentContentKeepMetadata commit DB BEFORE
+//     deleting S3 objects, so a DB rollback never causes permanent object loss.
+//  2. purgeDocument fails closed when loading the document fails, and
+//     PurgeExpired fails closed when BatchHeldDocumentIDs errors.
+//  3. purgeDocumentContentKeepMetadata removes TableAsset rows alongside S3
+//     Parquet files so no orphan TableAsset points to deleted objects.
+//  4. BatchDocuments(BatchDelete) returns legal_hold_active instead of internal_error.
+func TestPurgeSafetyDBBeforeS3FailClosedAndTableAssetCleanup(t *testing.T) {
+	service, db, objects := newReparseFixture(t)
+	service.SetTablehousePrefix("tablehouse")
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	// Seed a normalized object, tablehouse parquet object, and TableAsset for doc-a.
+	objects.data["norm-a"] = []byte(`{"blocks":[]}`)
+	parquetKey := "tablehouse/tenant=tenant-a/kb=kb-a/doc=doc-a/sheet1.parquet"
+	objects.data[parquetKey] = []byte("parquet-bytes")
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").
+		Update("normalized_key", "norm-a").Error; err != nil {
+		t.Fatalf("set normalized key: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.TableAsset{
+		ID: "ta-a", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", DocumentVersionID: "ver-1",
+		Sheet: "Sheet1", Header: `["a"]`, StorageURI: parquetKey, StorageFormat: "parquet",
+		MaterializeStatus: MaterializeStatusReady, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed table asset: %v", err)
+	}
+
+	// 1. BatchDocuments(BatchDelete) under legal hold returns explicit legal_hold_active code.
+	guard := &stubLegalHoldGuard{
+		heldDocs: map[string]LegalHoldMatch{
+			"doc-a": {HoldID: "lh-batch-1", CaseNumber: "CASE-9", ScopeType: "document", CreatedBy: "user-a"},
+		},
+		retentionDays: 7,
+		expiryAction:  "keep_metadata_only",
+	}
+	service.SetLegalHoldGuard(guard)
+	batchRes, err := service.BatchDocuments(ctx, principal, "kb-a", BatchInput{
+		Action: BatchDelete, DocumentIDs: []string{"doc-a"},
+	})
+	if err != nil {
+		t.Fatalf("BatchDocuments(delete): %v", err)
+	}
+	if len(batchRes) != 1 || batchRes[0].OK || batchRes[0].ErrorCode != apperror.CodeLegalHoldActive {
+		t.Fatalf("BatchDocuments(delete held) = %+v, want errorCode=%s", batchRes, apperror.CodeLegalHoldActive)
+	}
+
+	// 2. PurgeExpired fails CLOSED when BatchHeldDocumentIDs returns an error.
+	delete(guard.heldDocs, "doc-a")
+	past := now.Add(-time.Hour)
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Updates(map[string]any{
+		"deleted_at": &past, "purge_after": &past,
+	}).Error; err != nil {
+		t.Fatalf("expire doc-a: %v", err)
+	}
+	guard.batchErr = errors.New("legal hold service unavailable")
+	if purged, err := service.PurgeExpired(ctx, 10); err == nil || purged != 0 {
+		t.Fatalf("PurgeExpired with BatchHeldDocumentIDs error = (%d, %v), want fail-closed error", purged, err)
+	}
+	guard.batchErr = nil
+
+	// 3. purgeDocument fails CLOSED when document row cannot be loaded (missing doc),
+	//    without deleting any objects.
+	if err := service.purgeDocument(ctx, "tenant-a", "doc-missing"); !errors.Is(err, apperror.ErrNotFound) {
+		t.Fatalf("purgeDocument(missing) = %v, want ErrNotFound", err)
+	}
+
+	// 4. DB rollback during purgeDocument MUST preserve all S3 objects!
+	const cbDeleteFail = "test:fail_doc_delete"
+	if err := db.Callback().Delete().Before("gorm:delete").Register(cbDeleteFail, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "documents" {
+			_ = tx.AddError(errors.New("simulated db delete rollback"))
+		}
+	}); err != nil {
+		t.Fatalf("register delete callback: %v", err)
+	}
+	if err := service.purgeDocument(ctx, "tenant-a", "doc-a"); err == nil {
+		t.Fatal("expected purgeDocument to fail on simulated DB rollback")
+	}
+	_ = db.Callback().Delete().Remove(cbDeleteFail)
+	for _, key := range []string{"source-key", "norm-a", parquetKey} {
+		if _, exists := objects.data[key]; !exists {
+			t.Fatalf("purgeDocument deleted S3 object %q BEFORE DB commit/rollback!", key)
+		}
+	}
+
+	// 5. DB rollback during purgeDocumentContentKeepMetadata MUST preserve all S3 objects!
+	var doc models.Document
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc-a: %v", err)
+	}
+	const cbUpdateFail = "test:fail_doc_update"
+	if err := db.Callback().Update().Before("gorm:update").Register(cbUpdateFail, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "documents" {
+			_ = tx.AddError(errors.New("simulated db update rollback"))
+		}
+	}); err != nil {
+		t.Fatalf("register update callback: %v", err)
+	}
+	if err := service.purgeDocumentContentKeepMetadata(ctx, doc); err == nil {
+		t.Fatal("expected purgeDocumentContentKeepMetadata to fail on simulated DB rollback")
+	}
+	_ = db.Callback().Update().Remove(cbUpdateFail)
+	for _, key := range []string{"source-key", "norm-a", parquetKey} {
+		if _, exists := objects.data[key]; !exists {
+			t.Fatalf("purgeDocumentContentKeepMetadata deleted S3 object %q BEFORE DB commit!", key)
+		}
+	}
+
+	// 6. Successful purgeDocumentContentKeepMetadata deletes TableAsset rows AND S3 objects.
+	if err := service.purgeDocumentContentKeepMetadata(ctx, doc); err != nil {
+		t.Fatalf("purgeDocumentContentKeepMetadata: %v", err)
+	}
+	var assetCount int64
+	if err := db.Model(&models.TableAsset{}).Where("document_id = ?", "doc-a").Count(&assetCount).Error; err != nil {
+		t.Fatalf("count table_assets: %v", err)
+	}
+	if assetCount != 0 {
+		t.Fatalf("orphan TableAsset rows survived metadata-only purge: count=%d", assetCount)
+	}
+	for _, key := range []string{"source-key", "norm-a", parquetKey} {
+		if _, exists := objects.data[key]; exists {
+			t.Fatalf("expected S3 object %q to be deleted after metadata-only purge commit", key)
+		}
 	}
 }

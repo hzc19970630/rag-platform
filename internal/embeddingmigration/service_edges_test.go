@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type failingIndexer struct{ err error }
@@ -499,5 +500,249 @@ func TestLatestReportsMissingAndMostRecent(t *testing.T) {
 	}
 	if latest.ID != job.ID {
 		t.Fatalf("latest id = %s, want %s", latest.ID, job.ID)
+	}
+}
+
+type hookEmbedder struct {
+	dimension int
+	onEmbed   func(texts []string)
+}
+
+func (e *hookEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	if e.onEmbed != nil {
+		e.onEmbed(texts)
+	}
+	vectors := make([][]float32, len(texts))
+	for i := range vectors {
+		vectors[i] = make([]float32, e.dimension)
+	}
+	return vectors, nil
+}
+func (e *hookEmbedder) Dimension() int { return e.dimension }
+func (e *hookEmbedder) Name() string   { return "target-embed" }
+
+type upsertDBWriter struct {
+	db      *gorm.DB
+	written []string
+}
+
+func (w *upsertDBWriter) WriteVariants(_ context.Context, model string, records []VariantRecord) error {
+	for _, record := range records {
+		row := models.ChunkEmbedding{
+			ChunkID: record.ChunkID, TenantID: record.TenantID, KnowledgeBaseID: record.KnowledgeBaseID,
+			Model: model, Dimension: record.Dimension, Embedding: "vec",
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}
+		if err := w.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+			return err
+		}
+		w.written = append(w.written, record.ChunkID)
+	}
+	return nil
+}
+
+func TestStartBlockedDuringCutoverRollbackWindow(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 1)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+
+	service := newServiceWith(t, db, nil)
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	advanceToReady(t, service, job.ID)
+	if _, err := service.Cutover(ctx, principal, "kb-1", job.ID); err != nil {
+		t.Fatalf("cutover: %v", err)
+	}
+
+	// While in cutover (rollback window open), a second migration MUST conflict.
+	nextCatalog := newServiceWith(t, db, func(options *Options) {
+		options.Models = fixedCatalog{binding: embedding.Binding{Model: "third-embed", Dimension: 16}}
+	})
+	if _, err := nextCatalog.Start(ctx, principal, "kb-1", "third-embed"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("start during cutover = %v, want ErrConflict", err)
+	}
+
+	// Once finalized, starting a new migration succeeds.
+	if _, err := service.Finalize(ctx, principal, "kb-1", job.ID); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	if _, err := nextCatalog.Start(ctx, principal, "kb-1", "third-embed"); err != nil {
+		t.Fatalf("start after finalize = %v", err)
+	}
+}
+
+func TestStepDuplicateDeliveryGuardsDoneChunksAndFanout(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 2)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+
+	publisher := &testPublisher{}
+	writer := &upsertDBWriter{db: db}
+	var simulatedRace bool
+	var jobID string
+	embedder := &hookEmbedder{
+		dimension: 8,
+		onEmbed: func(_ []string) {
+			if !simulatedRace {
+				simulatedRace = true
+				// Simulate a racing duplicate Asynq delivery that already advanced
+				// the cursor and incremented done_chunks while this worker was embedding.
+				_ = db.Model(&models.EmbeddingMigration{}).
+					Where("id = ?", jobID).
+					Updates(map[string]any{"cursor_chunk_id": "chunk-a", "done_chunks": 1}).Error
+			}
+		},
+	}
+	service := newServiceWith(t, db, func(options *Options) {
+		options.BatchSize = 1
+		options.Publisher = publisher
+		options.Writer = writer
+		options.EmbedderFactory = customFactory{
+			binding:  embedding.Binding{Model: "target-embed", Dimension: 8},
+			embedder: embedder,
+		}
+	})
+
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	jobID = job.ID
+	if err := service.Step(ctx, jobID); err != nil { // pending -> reembedding
+		t.Fatalf("pending step: %v", err)
+	}
+	enqueuedBefore := len(publisher.attempts)
+
+	// Stale/duplicate delivery hits the simulated concurrent cursor advancement.
+	if err := service.Step(ctx, jobID); err != nil {
+		t.Fatalf("racing reembed step: %v", err)
+	}
+	stored, err := service.load(ctx, jobID)
+	if err != nil {
+		t.Fatalf("load job: %v", err)
+	}
+	if stored.DoneChunks != 1 {
+		t.Fatalf("duplicate delivery double-incremented done_chunks: got %d, want 1", stored.DoneChunks)
+	}
+	if len(publisher.attempts) != enqueuedBefore {
+		t.Fatalf("duplicate delivery fanned out extra task: before=%d after=%d", enqueuedBefore, len(publisher.attempts))
+	}
+
+	// Simulate cancellation during Embed: must NOT overwrite cancelled status or enqueue.
+	embedder.onEmbed = func(_ []string) {
+		_ = db.Model(&models.EmbeddingMigration{}).Where("id = ?", jobID).Update("status", StatusCancelled).Error
+	}
+	if err := service.Step(ctx, jobID); err != nil {
+		t.Fatalf("step racing with cancel: %v", err)
+	}
+	stored, err = service.load(ctx, jobID)
+	if err != nil {
+		t.Fatalf("reload cancelled job: %v", err)
+	}
+	if stored.Status != StatusCancelled {
+		t.Fatalf("cancelled job was overwritten to %s", stored.Status)
+	}
+	if len(publisher.attempts) != enqueuedBefore {
+		t.Fatalf("cancelled job fanned out next task: before=%d after=%d", enqueuedBefore, len(publisher.attempts))
+	}
+}
+
+func TestVerifyingReembedsOnlyMissingChunksWithoutProgressOverflow(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 3)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+
+	writer := &upsertDBWriter{db: db}
+	service := newServiceWith(t, db, func(options *Options) {
+		options.BatchSize = 2
+		options.Writer = writer
+	})
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	advanceToReady(t, service, job.ID)
+	if len(writer.written) != 3 {
+		t.Fatalf("initial written = %v, want 3 chunks", writer.written)
+	}
+
+	// Drop ONLY chunk-b's target embedding and re-enter verification.
+	if err := db.Where("chunk_id = ? AND model = ?", "chunk-b", "target-embed").Delete(&models.ChunkEmbedding{}).Error; err != nil {
+		t.Fatalf("delete chunk-b target embedding: %v", err)
+	}
+	if err := db.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).Update("status", StatusVerifying).Error; err != nil {
+		t.Fatalf("set verifying: %v", err)
+	}
+	writer.written = nil
+
+	if err := service.Step(ctx, job.ID); err != nil { // verifying -> reembedding (done=2, total=3)
+		t.Fatalf("verify step: %v", err)
+	}
+	mid, err := service.load(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("load mid job: %v", err)
+	}
+	if mid.Status != StatusReembedding || mid.CursorChunkID != "" || mid.DoneChunks != 2 || mid.TotalChunks != 3 {
+		t.Fatalf("mid job after partial missing = %+v, want reembedding cursor='' done=2 total=3", mid)
+	}
+
+	final := advanceToReady(t, service, job.ID)
+	if len(writer.written) != 1 || writer.written[0] != "chunk-b" {
+		t.Fatalf("expected only missing chunk-b to be re-embedded, got %v", writer.written)
+	}
+	if final.DoneChunks != 3 || final.TotalChunks != 3 {
+		t.Fatalf("progress overflowed or drifted: done=%d total=%d", final.DoneChunks, final.TotalChunks)
+	}
+}
+
+// Regression test for S7: keyword-only lexical-table chunks (index_role='keyword')
+// MUST be excluded consistently across Start, reembedBatch, verifyCounts, and
+// missingChunks so they are never embedded and never drift TotalChunks.
+func TestEmbeddingMigrationExcludesKeywordOnlyChunksConsistently(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 2)
+	now := time.Now().UTC()
+	for _, id := range []string{"kw-1", "kw-2"} {
+		if err := db.Create(&models.Chunk{
+			ID: id, TenantID: "tenant-1", KnowledgeBaseID: "kb-1",
+			DocumentVersionID: "version-1", ParentID: "parent-1", Ordinal: 10, Content: "table row",
+			ContentHash: "hash-" + id, IndexRole: indexRoleKeyword,
+			Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed keyword chunk %s: %v", id, err)
+		}
+	}
+
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+	writer := &upsertDBWriter{db: db}
+	service := newServiceWith(t, db, func(options *Options) {
+		options.BatchSize = 2
+		options.Writer = writer
+	})
+
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if job.TotalChunks != 2 {
+		t.Fatalf("Start TotalChunks = %d, want 2 (must exclude keyword-only chunks)", job.TotalChunks)
+	}
+	final := advanceToReady(t, service, job.ID)
+	if len(writer.written) != 2 {
+		t.Fatalf("embedded chunks = %v, want only the 2 vector chunks", writer.written)
+	}
+	for _, id := range writer.written {
+		if id == "kw-1" || id == "kw-2" {
+			t.Fatalf("keyword-only chunk %s must not be embedded during migration", id)
+		}
+	}
+	if final.DoneChunks != 2 || final.TotalChunks != 2 {
+		t.Fatalf("final counts = done:%d total:%d, want 2/2", final.DoneChunks, final.TotalChunks)
 	}
 }

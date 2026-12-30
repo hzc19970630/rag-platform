@@ -41,6 +41,8 @@ const (
 	ActionRebuildRequired    = "rebuild_required"
 	ActionRestartRequired    = "restart_required"
 	BlockerEmbeddingContract = "embedding_contract_requires_rebuild"
+
+	evalStatusPassed = "passed"
 )
 
 // Input is one proposed change. Retrieval and chunking replace the current
@@ -129,6 +131,8 @@ func NewService(options Options) *Service {
 // Preview validates the proposed values, loads the current tiers and returns
 // the impact. It never persists anything.
 func (s *Service) Preview(ctx context.Context, principal authz.Principal, input Input) (Preview, error) {
+	retrievalSpecified := input.Retrieval != nil
+	chunkingSpecified := input.Chunking != nil
 	if input.Retrieval == nil {
 		input.Retrieval = map[string]json.RawMessage{}
 	}
@@ -161,7 +165,7 @@ func (s *Service) Preview(ctx context.Context, principal authz.Principal, input 
 	case ScopeTenant:
 		return s.previewTenant(ctx, principal, currentTenant, currentRetrieval, currentChunking, input)
 	case ScopeKnowledgeBase:
-		return s.previewKnowledgeBase(ctx, principal, currentTenant, currentRetrieval, input)
+		return s.previewKnowledgeBase(ctx, principal, currentTenant, currentRetrieval, currentChunking, input, retrievalSpecified, chunkingSpecified)
 	default:
 		return Preview{}, apperror.Invalidf("scope must be tenant or knowledge_base")
 	}
@@ -172,14 +176,14 @@ func (s *Service) previewTenant(ctx context.Context, principal authz.Principal, 
 		return Preview{}, err
 	}
 	var kbs []models.KnowledgeBase
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Select("id, retrieval_config").Order("id ASC").Find(&kbs).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Select("id, retrieval_config, chunking_config").Order("id ASC").Find(&kbs).Error; err != nil {
 		return Preview{}, fmt.Errorf("load knowledge bases: %w", err)
 	}
 	retrievalChanges, retrievalAffected, err := diffTenant(configschema.DomainRetrieval, s.deployment.Retrieval, currentRetrieval, input.Retrieval, kbs)
 	if err != nil {
 		return Preview{}, err
 	}
-	chunkingChanges, _, err := diffTenant(configschema.DomainChunking, s.deployment.Chunking, currentChunking, input.Chunking, kbs)
+	chunkingChanges, chunkingAffected, err := diffTenant(configschema.DomainChunking, s.deployment.Chunking, currentChunking, input.Chunking, kbs)
 	if err != nil {
 		return Preview{}, err
 	}
@@ -188,10 +192,8 @@ func (s *Service) previewTenant(ctx context.Context, principal authz.Principal, 
 	for id := range retrievalAffected {
 		affectedIDs[id] = true
 	}
-	if len(chunkingChanges) > 0 {
-		for _, kb := range kbs {
-			affectedIDs[kb.ID] = true
-		}
+	for id := range chunkingAffected {
+		affectedIDs[id] = true
 	}
 	embeddingChanges, embeddingBlocker, err := embeddingDiff(s.embedding, s.dimension, input.EmbeddingModel, input.EmbeddingDimension)
 	if err != nil {
@@ -221,7 +223,7 @@ func (s *Service) previewTenant(ctx context.Context, principal authz.Principal, 
 	}), nil
 }
 
-func (s *Service) previewKnowledgeBase(ctx context.Context, principal authz.Principal, tenant models.Tenant, currentRetrieval map[string]json.RawMessage, input Input) (Preview, error) {
+func (s *Service) previewKnowledgeBase(ctx context.Context, principal authz.Principal, tenant models.Tenant, currentRetrieval, currentChunking map[string]json.RawMessage, input Input, retrievalSpecified, chunkingSpecified bool) (Preview, error) {
 	if strings.TrimSpace(input.KnowledgeBaseID) == "" {
 		return Preview{}, apperror.Invalidf("knowledgeBaseId is required")
 	}
@@ -232,9 +234,6 @@ func (s *Service) previewKnowledgeBase(ctx context.Context, principal authz.Prin
 	if !allowed {
 		return Preview{}, apperror.ErrForbidden
 	}
-	if len(input.Chunking) > 0 {
-		return Preview{}, apperror.Invalidf("knowledge base chunking is not configurable yet")
-	}
 	var kb models.KnowledgeBase
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", input.KnowledgeBaseID).Take(&kb).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
@@ -242,13 +241,32 @@ func (s *Service) previewKnowledgeBase(ctx context.Context, principal authz.Prin
 		}
 		return Preview{}, fmt.Errorf("load knowledge base: %w", err)
 	}
-	currentKB, err := parseMap(kb.RetrievalConfig)
-	if err != nil {
-		return Preview{}, err
+	embeddingSpecified := strings.TrimSpace(input.EmbeddingModel) != "" || input.EmbeddingDimension != nil
+	changes := make([]Change, 0)
+	changed := false
+	if retrievalSpecified || (!chunkingSpecified && !embeddingSpecified) {
+		currentKB, err := parseMap(kb.RetrievalConfig)
+		if err != nil {
+			return Preview{}, err
+		}
+		retrievalChanges, retrievalChanged, err := diffKnowledgeBase(configschema.DomainRetrieval, s.deployment.Retrieval, currentRetrieval, currentKB, input.Retrieval)
+		if err != nil {
+			return Preview{}, err
+		}
+		changes = append(changes, retrievalChanges...)
+		changed = changed || retrievalChanged
 	}
-	changes, changed, err := diffKnowledgeBase(configschema.DomainRetrieval, s.deployment.Retrieval, currentRetrieval, currentKB, input.Retrieval)
-	if err != nil {
-		return Preview{}, err
+	if chunkingSpecified {
+		currentKBChunking, err := parseMap(kb.ChunkingConfig)
+		if err != nil {
+			return Preview{}, err
+		}
+		chunkingChanges, chunkingChanged, err := diffKnowledgeBase(configschema.DomainChunking, s.deployment.Chunking, currentChunking, currentKBChunking, input.Chunking)
+		if err != nil {
+			return Preview{}, err
+		}
+		changes = append(changes, chunkingChanges...)
+		changed = changed || chunkingChanged
 	}
 	embeddingChanges, embeddingBlocker, err := embeddingDiff(
 		firstNonEmpty(kb.EmbeddingModel, s.embedding),
@@ -295,9 +313,13 @@ func diffTenant(domain string, deployment configschema.Tier, current, proposed m
 		}
 		changes = append(changes, changeOf(field, oldState.Value, newState.Value, newState.Source))
 		for _, kb := range kbs {
-			kbValues, err := parseMap(kb.RetrievalConfig)
+			rawKB := kb.RetrievalConfig
+			if domain == configschema.DomainChunking {
+				rawKB = kb.ChunkingConfig
+			}
+			kbValues, err := parseMap(rawKB)
 			if err != nil {
-				return nil, nil, fmt.Errorf("knowledge base %s retrieval config: %w", kb.ID, err)
+				return nil, nil, fmt.Errorf("knowledge base %s %s config: %w", kb.ID, domain, err)
 			}
 			oldKB := configschema.Resolve(domain, deployment, current, kbValues, nil)[field.Key]
 			newKB := configschema.Resolve(domain, deployment, proposed, kbValues, nil)[field.Key]
@@ -364,22 +386,32 @@ func embeddingChange(key string, oldValue, newValue any) Change {
 	}
 }
 
-// qualityBlocker requires a recent evaluation run before a high-risk retrieval
-// change is saved. Embedding changes are excluded: they go through the managed
-// migration, which has its own verification.
+// qualityBlocker requires a recent passed evaluation run before a high-risk
+// retrieval change (such as enabling Rerank) is saved. Disabling Rerank is
+// never blocked so operators can roll back cleanly. Embedding changes are
+// excluded: they go through the managed migration, which has its own verification.
 func (s *Service) qualityBlocker(ctx context.Context, tenantID, knowledgeBaseID string, changes []Change) *Blocker {
 	required := false
 	for _, change := range changes {
-		if change.Risk == configschema.RiskHigh && change.Domain != "embedding" {
-			required = true
-			break
+		if change.Risk != configschema.RiskHigh || change.Domain == "embedding" {
+			continue
 		}
+		if change.Domain == configschema.DomainRetrieval && change.Key == "rerank_enabled" {
+			var oldEnabled, newEnabled bool
+			_ = json.Unmarshal(change.OldValue, &oldEnabled)
+			_ = json.Unmarshal(change.NewValue, &newEnabled)
+			if !(!oldEnabled && newEnabled) {
+				continue
+			}
+		}
+		required = true
+		break
 	}
 	if !required || s.db == nil {
 		return nil
 	}
 	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.RetrievalEvalRun{}).
-		Where("tenant_id = ? AND created_at >= ?", tenantID, time.Now().Add(-7*24*time.Hour))
+		Where("tenant_id = ? AND status = ? AND created_at >= ?", tenantID, evalStatusPassed, time.Now().Add(-7*24*time.Hour))
 	if knowledgeBaseID != "" {
 		query = query.Where("knowledge_base_id = '' OR knowledge_base_id = ?", knowledgeBaseID)
 	}
@@ -394,8 +426,8 @@ func (s *Service) qualityBlocker(ctx context.Context, tenantID, knowledgeBaseID 
 	}
 	return &Blocker{
 		Code:        "quality_eval_required",
-		Message:     "该检索变更属于高风险项，保存前必须有一次 7 天内的评估集回放。",
-		Remediation: "先在评估集上跑 m3/rerank 对比并导入报告（运维 → 检索质量），再保存该变更。",
+		Message:     "该检索变更属于高风险项，保存前必须有一次 7 天内通过的评估集回放。",
+		Remediation: "先在评估集上跑 m3/rerank 对比并导入通过报告（运维 → 检索质量），再保存该变更。",
 	}
 }
 

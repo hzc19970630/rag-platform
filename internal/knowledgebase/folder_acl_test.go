@@ -9,6 +9,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"gorm.io/gorm"
 )
 
 func authzRevision(t *testing.T, service *Service) int64 {
@@ -201,5 +202,95 @@ func TestFolderACLOrgPrincipalsDepartmentAndGroup(t *testing.T) {
 	}
 	if err := service.DeleteFolderACL(ctx, ownerA(), "fld-org-1", "scg-audit", "group"); err != nil {
 		t.Fatalf("DeleteFolderACL group: %v", err)
+	}
+}
+
+// Regression test for D4-9: manual SetFolderACL override must clear
+// source_connector_id and external_key so connector syncs never overwrite or
+// delete an admin's explicit override.
+func TestSetFolderACLManualOverrideClearsConnectorOwnership(t *testing.T) {
+	service, parentID, _, _ := seedFolderACLFixture(t)
+	now := time.Now().UTC()
+	ctx := context.Background()
+
+	seeded := models.FolderACLEntry{
+		TenantID:          "tenant-a",
+		KnowledgeBaseID:   "kb-a",
+		FolderID:          parentID,
+		PrincipalType:     models.FolderACLPrincipalUser,
+		PrincipalID:       "member-c",
+		UserID:            "member-c",
+		Role:              "viewer",
+		SourceConnectorID: "conn-oa-1",
+		ExternalKey:       "oa:user:member-c",
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := service.db.Create(&seeded).Error; err != nil {
+		t.Fatalf("seed connector folder acl: %v", err)
+	}
+
+	updated, err := service.SetFolderACL(ctx, ownerA(), parentID, FolderACLInput{
+		PrincipalType: models.FolderACLPrincipalUser,
+		PrincipalID:   "member-c",
+		Role:          "editor",
+	})
+	if err != nil {
+		t.Fatalf("SetFolderACL manual override: %v", err)
+	}
+	if updated.Role != "editor" || updated.SourceConnectorID != "" || updated.ExternalKey != "" {
+		t.Fatalf("manual override did not clear connector ownership: %+v", updated)
+	}
+
+	var stored models.FolderACLEntry
+	if err := service.db.Where("folder_id = ? AND principal_type = ? AND principal_id = ?",
+		parentID, models.FolderACLPrincipalUser, "member-c").First(&stored).Error; err != nil {
+		t.Fatalf("reload folder acl: %v", err)
+	}
+	if stored.Role != "editor" || stored.SourceConnectorID != "" || stored.ExternalKey != "" {
+		t.Fatalf("stored entry still carries connector ownership: %+v", stored)
+	}
+}
+
+// Regression test: RemoveMember must execute member deletion and acl_version
+// increment atomically inside one transaction so a failure updating acl_version
+// rolls back the member deletion.
+func TestRemoveMemberRollsBackDeleteWhenACLVersionUpdateFails(t *testing.T) {
+	service, db := newKBFixture(t)
+	ctx := context.Background()
+
+	const cbName = "test:fail_kb_acl_update"
+	if err := db.Callback().Update().Before("gorm:update").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && tx.Statement.Table == "knowledge_bases" {
+			_ = tx.AddError(errors.New("simulated acl_version update failure"))
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() {
+		_ = db.Callback().Update().Remove(cbName)
+	}()
+
+	err := service.RemoveMember(ctx, ownerA(), "kb-a", "viewer-a")
+	if err == nil {
+		t.Fatal("expected RemoveMember to fail when acl_version update fails")
+	}
+
+	var count int64
+	if err := db.Model(&models.KnowledgeBaseMember{}).
+		Where("knowledge_base_id = ? AND user_id = ?", "kb-a", "viewer-a").
+		Count(&count).Error; err != nil {
+		t.Fatalf("count member: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("member row was deleted despite transaction rollback: count=%d", count)
+	}
+
+	var kb models.KnowledgeBase
+	if err := db.First(&kb, "id = ?", "kb-a").Error; err != nil {
+		t.Fatalf("load kb: %v", err)
+	}
+	if kb.ACLVersion != 1 {
+		t.Fatalf("acl_version changed on failed remove: %d", kb.ACLVersion)
 	}
 }

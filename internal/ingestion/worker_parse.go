@@ -185,7 +185,7 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 	if err != nil {
 		return fmt.Errorf("marshal normalized document: %w", err)
 	}
-	key := strings.TrimSuffix(version.SourceObjectKey, "/source/"+filenameFromKey(version.SourceObjectKey)) + "/normalized.json"
+	key := normalizedKeyFor(version)
 	if err := w.objects.Put(ctx, key, data, "application/json"); err != nil {
 		return fmt.Errorf("store normalized document: %w", err)
 	}
@@ -319,4 +319,12 @@ func (w *PipelineWorker) normalize(ctx context.Context, task Task) error {
 		return apperror.ErrVersionSuperseded
 	}
 	return nil
+}
+
+func normalizedKeyFor(version models.DocumentVersion) string {
+	if version.TenantID != "" && version.KnowledgeBaseID != "" && version.DocumentID != "" && version.ID != "" {
+		return fmt.Sprintf("tenants/%s/knowledge-bases/%s/documents/%s/versions/%s/normalized.json",
+			version.TenantID, version.KnowledgeBaseID, version.DocumentID, version.ID)
+	}
+	return strings.TrimSuffix(version.SourceObjectKey, "/source/"+filenameFromKey(version.SourceObjectKey)) + "/normalized.json"
 }

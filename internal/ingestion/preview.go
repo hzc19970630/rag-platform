@@ -269,28 +269,23 @@ func (s *Service) ListDocuments(ctx context.Context, principal authz.Principal, 
 		}
 		query = query.Where("folder_id IS NULL")
 	case filter.FolderID != "":
+		if scope.SourceACLOnlyKBs[knowledgeBaseID] {
+			return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
+		}
 		folder, err := s.loadFolder(ctx, principal.TenantID, knowledgeBaseID, filter.FolderID)
 		if err != nil {
 			return DocumentPage{}, err
 		}
-		if !scope.SourceACLOnlyKBs[knowledgeBaseID] {
-			if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, folder.ID, "read"); err != nil {
-				return DocumentPage{}, err
-			}
+		if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, folder.ID, "read"); err != nil {
+			return DocumentPage{}, err
 		}
 		query = query.Where("folder_id IN (SELECT id FROM folders WHERE tenant_id = ? AND knowledge_base_id = ? AND path LIKE ?)",
 			principal.TenantID, knowledgeBaseID, folder.Path+"%")
-		if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
-			return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
-		} else if accessSQL != "" {
-			query = query.Where(accessSQL, accessArgs...)
-		}
-	default:
-		if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
-			return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
-		} else if accessSQL != "" {
-			query = query.Where(accessSQL, accessArgs...)
-		}
+	}
+	if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
+		return DocumentPage{SchemaVersion: SchemaDocumentPage, KnowledgeBaseID: knowledgeBaseID, Items: []DocumentSummary{}}, nil
+	} else if accessSQL != "" {
+		query = query.Where(accessSQL, accessArgs...)
 	}
 	for _, tagID := range filter.TagIDs {
 		query = query.Where("EXISTS (SELECT 1 FROM document_tags dt WHERE dt.document_id = documents.id AND dt.tenant_id = ? AND dt.tag_id = ?)",

@@ -352,8 +352,13 @@ func (s *Service) SetFolderACL(ctx context.Context, principal authz.Principal, f
 	}
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "folder_id"}, {Name: "principal_type"}, {Name: "principal_id"}},
-			DoUpdates: clause.AssignmentColumns([]string{"role", "updated_at"}),
+			Columns: []clause.Column{{Name: "folder_id"}, {Name: "principal_type"}, {Name: "principal_id"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"role":                role,
+				"source_connector_id": "",
+				"external_key":        "",
+				"updated_at":          now,
+			}),
 		}).Create(&entry).Error; err != nil {
 			return err
 		}

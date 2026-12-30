@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
@@ -391,5 +392,146 @@ func TestReparseSkipsVersionCreatedByRebuildTables(t *testing.T) {
 	}
 	if reparsed.Version.ID == rebuilt.Version.ID {
 		t.Fatalf("reparse collided with rebuild version %s", rebuilt.Version.ID)
+	}
+}
+
+// Regression test: reparseVersion must reuse current.SourceObjectKey via Stat
+// without buffering the full source file via Get or duplicating it via Put.
+func TestReparseReusesSourceObjectKeyWithoutBuffering(t *testing.T) {
+	service, _, objects := newReparseFixture(t)
+	principal := ownerPrincipal()
+	ctx := context.Background()
+
+	beforeGets, _ := objects.counts()
+	beforeKeys := len(objects.data)
+
+	reparsed, err := service.Reparse(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("Reparse: %v", err)
+	}
+	afterGets, _ := objects.counts()
+	if afterGets != beforeGets {
+		t.Fatalf("Reparse called objects.Get %d times, want 0 (must not buffer source object)", afterGets-beforeGets)
+	}
+	if reparsed.Version.SourceObjectKey != "source-key" {
+		t.Fatalf("Reparse SourceObjectKey = %q, want reused %q", reparsed.Version.SourceObjectKey, "source-key")
+	}
+	if len(objects.data) != beforeKeys {
+		t.Fatalf("Reparse duplicated source object in storage: keys before=%d after=%d", beforeKeys, len(objects.data))
+	}
+}
+
+// Regression test: storeVersion sets SourceACLEnforced on newly generated IDs,
+// upgrades it when requested on existing docs, and preserves true on normal
+// re-uploads; concurrent version updates supersede the fresh LatestVersionID.
+func TestStoreVersionSourceACLEnforcedAndSupersedeConsistency(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	// 1. New document with empty DocumentID honors SourceACLEnforced=true.
+	created, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "acl.txt", MimeType: "text/plain",
+		Content: []byte("v1"), SourceACLEnforced: true,
+	})
+	if err != nil {
+		t.Fatalf("upload v1: %v", err)
+	}
+	if !created.Document.SourceACLEnforced {
+		t.Fatalf("expected SourceACLEnforced=true on created doc, got false")
+	}
+
+	// 2. Re-uploading a new version with SourceACLEnforced=false MUST preserve true.
+	v2, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", DocumentID: created.Document.ID, Filename: "acl.txt",
+		MimeType: "text/plain", Content: []byte("v2"), SourceACLEnforced: false,
+	})
+	if err != nil {
+		t.Fatalf("upload v2: %v", err)
+	}
+	if !v2.Document.SourceACLEnforced {
+		t.Fatalf("re-upload cleared SourceACLEnforced on existing document")
+	}
+
+	// 3. Connector IngestExternal with SourceACLEnforced=true upgrades an existing manual doc.
+	upgraded, err := service.IngestExternal(ctx, ExternalUploadInput{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a",
+		Filename: "doc.txt", MimeType: "text/plain", Content: []byte("connector v2"),
+		SourceACLEnforced: true, ActorID: "connector-1",
+	})
+	if err != nil {
+		t.Fatalf("IngestExternal upgrade: %v", err)
+	}
+	if !upgraded.Document.SourceACLEnforced {
+		t.Fatalf("IngestExternal failed to enable SourceACLEnforced on existing document")
+	}
+
+	// 4. Sequential rapid updates supersede the latest version every time (no orphaned active versions).
+	v3, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", DocumentID: created.Document.ID, Filename: "acl.txt",
+		MimeType: "text/plain", Content: []byte("v3"),
+	})
+	if err != nil {
+		t.Fatalf("upload v3: %v", err)
+	}
+	var activeVersions int64
+	if err := db.Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND status <> ?", created.Document.ID, StatusCancelled).
+		Count(&activeVersions).Error; err != nil {
+		t.Fatalf("count active versions: %v", err)
+	}
+	if activeVersions != 1 || v3.Document.LatestVersionID != v3.Version.ID {
+		t.Fatalf("expected exactly 1 active version (%s), got active=%d latest=%s", v3.Version.ID, activeVersions, v3.Document.LatestVersionID)
+	}
+}
+
+type statHookObjects struct {
+	*memoryObjects
+	onStat func()
+}
+
+func (s *statHookObjects) Stat(ctx context.Context, key string) (int64, error) {
+	if s.onStat != nil {
+		fn := s.onStat
+		s.onStat = nil
+		fn()
+	}
+	return s.memoryObjects.Stat(ctx, key)
+}
+
+// Regression test for S5: if a newer document version commits after reparseVersion
+// loaded current, reparseVersion MUST return ErrConflict instead of superseding
+// the newer version with stale source bytes.
+func TestReparseVersionRejectsConcurrentNewerVersion(t *testing.T) {
+	service, db, objects := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	var newerVersionID string
+	var uploadErr error
+	service.objects = &statHookObjects{
+		memoryObjects: objects,
+		onStat: func() {
+			newer, err := service.Upload(ctx, principal, UploadInput{
+				KnowledgeBaseID: "kb-a", DocumentID: "doc-a", Filename: "doc.txt",
+				MimeType: "text/plain", Content: []byte("newer upload payload"),
+			})
+			uploadErr = err
+			newerVersionID = newer.Version.ID
+		},
+	}
+
+	if _, err := service.Reparse(ctx, principal, "doc-a"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("Reparse racing with newer Upload = %v, want ErrConflict", err)
+	}
+	if uploadErr != nil {
+		t.Fatalf("concurrent upload failed: %v", uploadErr)
+	}
+	var reloaded models.Document
+	if err := db.First(&reloaded, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc: %v", err)
+	}
+	if reloaded.LatestVersionID != newerVersionID {
+		t.Fatalf("LatestVersionID = %s, want untouched newer version %s", reloaded.LatestVersionID, newerVersionID)
 	}
 }

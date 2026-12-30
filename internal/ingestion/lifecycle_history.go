@@ -86,14 +86,20 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	if current.SourceObjectKey == "" {
 		return UploadResult{}, apperror.ErrNotReady
 	}
-	content, err := s.objects.Get(ctx, current.SourceObjectKey)
+	sizeBytes, err := s.objects.Stat(ctx, current.SourceObjectKey)
 	if err != nil {
 		return UploadResult{}, fmt.Errorf("load source object: %w", err)
 	}
-	if len(content) == 0 {
+	if sizeBytes <= 0 {
 		return UploadResult{}, apperror.ErrNotReady
 	}
-	hash := contentHash(content)
+	hash := current.ContentHash
+	if hash == "" {
+		hash, err = s.hashObject(ctx, current.SourceObjectKey)
+		if err != nil {
+			return UploadResult{}, fmt.Errorf("hash source object: %w", err)
+		}
+	}
 	versionSeed := []string{document.ID, hash}
 	if variant != "" {
 		versionSeed = append(versionSeed, variant)
@@ -105,10 +111,10 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	if active != nil {
 		return s.loadResult(ctx, principal.TenantID, active.DocumentID, active.DocumentVersionID, active.ID)
 	}
-	if err := s.checkQuota(ctx, s.db, principal.TenantID, int64(len(content))); err != nil {
+	if err := s.checkQuota(ctx, s.db, principal.TenantID, sizeBytes); err != nil {
 		return UploadResult{}, err
 	}
-	knowledgeBase, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write")
+	knowledgeBase, err := s.authorizedDocument(ctx, principal, document, "write")
 	if err != nil {
 		return UploadResult{}, err
 	}
@@ -116,20 +122,14 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	if err != nil {
 		return UploadResult{}, err
 	}
-	objectKey := objectKeyFor(principal.TenantID, document.KnowledgeBaseID, document.ID, versionID, document.Filename)
-	if err := s.objects.Put(ctx, objectKey, content, document.MimeType); err != nil {
-		return UploadResult{}, err
-	}
-	cleanupObject := true
-	defer func() {
-		if cleanupObject {
-			_ = s.objects.Delete(context.Background(), objectKey)
-		}
-	}()
+	// Reuse the immutable source object rather than buffering and duplicating
+	// up to 150MiB into S3; this also guarantees a resolvedVersionID change
+	// under lock can never point at a wrong or deleted object key.
+	objectKey := current.SourceObjectKey
 	stageKey := pipelineID + ":" + StageParse
 	pipeline := models.PipelineRun{ID: pipelineID, PipelineType: PipelineTypeEvidence, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, DocumentID: document.ID, DocumentVersionID: versionID, RequestID: "reparse:" + versionID, TraceID: "reparse:" + versionID, IdempotencyKey: idempotencyKey, Status: StatusStored}
 	stage := models.StageRun{PipelineRunID: pipelineID, Stage: StageParse, Status: StagePending, IdempotencyKey: stageKey}
-	version := models.DocumentVersion{ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, ContentHash: hash, SizeBytes: int64(len(content)), SourceObjectKey: objectKey, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion}
+	version := models.DocumentVersion{ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, ContentHash: hash, SizeBytes: sizeBytes, SourceObjectKey: objectKey, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion}
 	var reused *models.PipelineRun
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockTenantQuota(tx, principal.TenantID); err != nil {
@@ -156,11 +156,30 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 			idempotencyKey = resolvedKey
 			stageKey = stage.IdempotencyKey
 		}
-		if err := s.checkQuota(ctx, tx, principal.TenantID, int64(len(content))); err != nil {
+		if err := s.checkQuota(ctx, tx, principal.TenantID, sizeBytes); err != nil {
 			return err
 		}
-		if err := supersedeVersion(tx, principal.TenantID, current.ID, "superseded by reparse"); err != nil {
+		var lockedDoc models.Document
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", document.ID).First(&lockedDoc).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
 			return err
+		}
+		if lockedDoc.DeletedAt != nil {
+			return apperror.ErrNotFound
+		}
+		if lockedDoc.LatestVersionID != "" && lockedDoc.LatestVersionID != current.ID {
+			return fmt.Errorf("%w: document version changed concurrently", apperror.ErrConflict)
+		}
+		supersedeID := lockedDoc.LatestVersionID
+		if supersedeID == "" {
+			supersedeID = current.ID
+		}
+		if supersedeID != "" {
+			if err := supersedeVersion(tx, principal.TenantID, supersedeID, "superseded by reparse"); err != nil {
+				return err
+			}
 		}
 		if err := cancelOtherPipelines(tx, principal.TenantID, document.ID, versionID); err != nil {
 			return err
@@ -191,21 +210,14 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 		return tx.Create(&models.OutboxEvent{TenantID: principal.TenantID, AggregateType: "document_version", AggregateID: version.ID, EventType: "document.parse", IdempotencyKey: stageKey, Payload: string(payload)}).Error
 	})
 	if errors.Is(err, errReparseReused) && reused != nil {
-		// The object key is deterministic per target version: keep it only when
-		// the reused run owns the same target version we just uploaded for.
-		if reused.DocumentVersionID == versionID {
-			cleanupObject = false
-		}
 		return s.loadResult(ctx, principal.TenantID, reused.DocumentID, reused.DocumentVersionID, reused.ID)
 	}
 	if err != nil {
 		if existing, found, lookupErr := findPipelineByIdempotencyKey(s.db.WithContext(ctx), principal.TenantID, idempotencyKey); lookupErr == nil && found {
-			cleanupObject = false
 			return s.loadResult(ctx, principal.TenantID, existing.DocumentID, existing.DocumentVersionID, existing.ID)
 		}
 		return UploadResult{}, fmt.Errorf("reparse document: %w", err)
 	}
-	cleanupObject = false
 	return s.loadResult(ctx, principal.TenantID, document.ID, versionID, pipelineID)
 }
 
@@ -235,7 +247,7 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 	} else if found {
 		return s.loadResult(ctx, principal.TenantID, active.DocumentID, active.DocumentVersionID, active.ID)
 	}
-	knowledgeBase, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "write")
+	knowledgeBase, err := s.authorizedDocument(ctx, principal, document, "write")
 	if err != nil {
 		return UploadResult{}, err
 	}

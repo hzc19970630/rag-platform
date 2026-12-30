@@ -48,7 +48,9 @@ func (w *PipelineWorker) embed(ctx context.Context, task Task) error {
 		return fmt.Errorf("check embedding migration: %w", err)
 	}
 	if migrating > 0 {
-		return apperror.Terminalf("embedding_migration_in_progress", "knowledge base %s has an active embedding migration", version.KnowledgeBaseID)
+		// Return a retryable error so concurrent uploads retry with queue
+		// backoff instead of failing permanently during an online migration.
+		return fmt.Errorf("embedding_migration_in_progress: knowledge base %s has an active embedding migration", version.KnowledgeBaseID)
 	}
 	binding, adapter, err := w.embeddingFor(ctx, version.TenantID, version.KnowledgeBaseID)
 	if err != nil {
@@ -195,10 +197,10 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 			return fmt.Errorf("marshal evidence package: %w", err)
 		}
 		now := time.Now()
-		for _, chunk := range chunks {
-			if err := tx.Model(&models.Chunk{}).Where("id = ? AND document_version_id = ?", chunk.ID, version.ID).Update("status", StatusEvidenceReady).Error; err != nil {
-				return err
-			}
+		if err := tx.Model(&models.Chunk{}).
+			Where("tenant_id = ? AND document_version_id = ? AND parent_id IS NOT NULL AND status = ?", version.TenantID, version.ID, StatusEmbedded).
+			Update("status", StatusEvidenceReady).Error; err != nil {
+			return err
 		}
 		if err := tx.Where("document_version_id = ?", version.ID).Delete(&models.EvidencePackage{}).Error; err != nil {
 			return err

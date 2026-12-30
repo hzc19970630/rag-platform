@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ const (
 	proxyPartConcurrencyPerTenant = 4
 	proxyPartConcurrencyGlobal    = 8
 	maxUploadParts                = 10000
+	uploadCompletingStaleAfter    = 2 * time.Minute
 )
 
 // UploadSupport wires resumable uploads. Multipart is nil in tests and in
@@ -158,7 +160,7 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 			}
 			return UploadSessionResult{}, fmt.Errorf("load document for upload: %w", err)
 		}
-		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, document.FolderID, "write"); err != nil {
+		if _, err := s.authorizedDocument(ctx, principal, document, "write"); err != nil {
 			return UploadSessionResult{}, err
 		}
 	} else if folderID == "" {
@@ -187,6 +189,9 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 		idempotencyKey = generated
 	}
 	if existing, err := s.loadSessionByIdempotencyKey(ctx, principal.TenantID, idempotencyKey); err == nil {
+		if err := s.authorizeUploadSession(ctx, principal, existing); err != nil {
+			return UploadSessionResult{}, err
+		}
 		return s.sessionResult(ctx, principal, existing, true)
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return UploadSessionResult{}, err
@@ -359,15 +364,17 @@ func (s *Service) AbortUploadSession(ctx context.Context, principal authz.Princi
 		}
 		return fmt.Errorf("load upload session: %w", err)
 	}
-	if _, err := s.authorizedFolder(ctx, principal, session.KnowledgeBaseID, session.FolderID, "write"); err != nil {
+	if err := s.authorizeUploadSession(ctx, principal, session); err != nil {
 		return err
 	}
 	switch session.Status {
 	case uploadStatusCompleted, uploadStatusAborted, uploadStatusExpired:
 		return nil
 	}
-	if err := s.uploads.Multipart.AbortMultipart(ctx, session.ObjectKey, session.MultipartUploadID); err != nil {
-		return err
+	if session.MultipartUploadID != "" {
+		if err := s.uploads.Multipart.AbortMultipart(ctx, session.ObjectKey, session.MultipartUploadID); err != nil && !s.isIgnorableAbortError(ctx, session.ObjectKey, err) {
+			return err
+		}
 	}
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		Model(&models.UploadSession{}).Where("upload_sessions.id = ? AND upload_sessions.status IN ?", id, activeUploadStatuses()).
@@ -398,8 +405,10 @@ func (s *Service) ExpireUploadSessions(ctx context.Context, now time.Time, limit
 	}
 	expired := 0
 	for _, session := range sessions {
-		if err := s.uploads.Multipart.AbortMultipart(ctx, session.ObjectKey, session.MultipartUploadID); err != nil {
-			continue
+		if session.MultipartUploadID != "" {
+			if err := s.uploads.Multipart.AbortMultipart(ctx, session.ObjectKey, session.MultipartUploadID); err != nil && !s.isIgnorableAbortError(ctx, session.ObjectKey, err) {
+				continue
+			}
 		}
 		// A fresh query per row: reusing the list query would carry its WHERE
 		// clause into the update and produce UPDATE ... FROM.
@@ -496,10 +505,28 @@ func (s *Service) loadUploadSession(ctx context.Context, principal authz.Princip
 		}
 		return models.UploadSession{}, fmt.Errorf("load upload session: %w", err)
 	}
-	if _, err := s.authorizedFolder(ctx, principal, session.KnowledgeBaseID, session.FolderID, "write"); err != nil {
+	if err := s.authorizeUploadSession(ctx, principal, session); err != nil {
 		return models.UploadSession{}, err
 	}
 	return session, nil
+}
+
+func (s *Service) authorizeUploadSession(ctx context.Context, principal authz.Principal, session models.UploadSession) error {
+	if session.DocumentID != "" {
+		var document models.Document
+		err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+			Where("knowledge_base_id = ? AND id = ?", session.KnowledgeBaseID, session.DocumentID).
+			First(&document).Error
+		if err == nil {
+			_, authErr := s.authorizedDocument(ctx, principal, document, "write")
+			return authErr
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("load document for upload session: %w", err)
+		}
+	}
+	_, err := s.authorizedFolder(ctx, principal, session.KnowledgeBaseID, session.FolderID, "write")
+	return err
 }
 
 func (s *Service) loadActiveUploadSession(ctx context.Context, principal authz.Principal, id string) (models.UploadSession, error) {
@@ -518,8 +545,10 @@ func (s *Service) loadActiveUploadSession(ctx context.Context, principal authz.P
 }
 
 func (s *Service) expireSession(ctx context.Context, tenantID string, session models.UploadSession) error {
-	if err := s.uploads.Multipart.AbortMultipart(ctx, session.ObjectKey, session.MultipartUploadID); err != nil {
-		return err
+	if session.MultipartUploadID != "" {
+		if err := s.uploads.Multipart.AbortMultipart(ctx, session.ObjectKey, session.MultipartUploadID); err != nil && !s.isIgnorableAbortError(ctx, session.ObjectKey, err) {
+			return err
+		}
 	}
 	return tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.UploadSession{}).
 		Where("upload_sessions.id = ? AND upload_sessions.status IN ?", session.ID, activeUploadStatuses()).
@@ -527,6 +556,38 @@ func (s *Service) expireSession(ctx context.Context, tenantID string, session mo
 			"status": uploadStatusExpired, "error_code": "expired", "error_message": "upload session expired",
 			"multipart_upload_id": "", "updated_at": time.Now().UTC(),
 		}).Error
+}
+
+func (s *Service) isIgnorableAbortError(ctx context.Context, objectKey string, err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, apperror.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"nosuchupload",
+		"nosuchkey",
+		"upload not found",
+		"key not found",
+		"object not found",
+		"already completed",
+		"already been completed",
+		"upload does not exist",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	// If the multipart upload was already composed into the final object, abort
+	// may fail on storage; treat it as already finished so quota isn't leaked.
+	if s.objects != nil && objectKey != "" {
+		if _, statErr := s.objects.Stat(ctx, objectKey); statErr == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) sessionResult(ctx context.Context, principal authz.Principal, session models.UploadSession, withURLs bool) (UploadSessionResult, error) {
@@ -628,6 +689,7 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 	if err != nil {
 		return UploadResult{}, err
 	}
+	recovering := false
 	switch session.Status {
 	case uploadStatusCompleted:
 		return s.replayCompletedUpload(ctx, principal, session)
@@ -639,23 +701,36 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 		} else if ok {
 			return result, nil
 		}
-		// A previous attempt died before registration. The object may already
-		// be composed, so fall through and continue.
+		if time.Since(session.UpdatedAt) < uploadCompletingStaleAfter {
+			return UploadResult{}, fmt.Errorf("%w: upload session completion is already in progress", apperror.ErrConflict)
+		}
+		// A previous attempt died before registration and its completing lease
+		// is stale. Reclaim the lease via CAS and continue recovery.
+		recovering = true
 	}
 	if !session.ExpiresAt.After(time.Now().UTC()) {
 		_ = s.expireSession(ctx, principal.TenantID, session)
 		return UploadResult{}, apperror.Invalidf("upload session expired")
 	}
-	if err := s.markUploadCompleting(ctx, principal.TenantID, session.ID); err != nil {
+	leaseAt, err := s.markUploadCompleting(ctx, principal.TenantID, session.ID, recovering)
+	if err != nil {
+		if result, ok, replayErr := s.replayCompletedUploadIfRegistered(ctx, principal, session); replayErr == nil && ok {
+			return result, nil
+		}
 		return UploadResult{}, err
 	}
 	session.Status = uploadStatusCompleting
+	session.UpdatedAt = leaseAt
 	registered := false
 	defer func() {
 		if !registered {
 			// The reservation must stay live for a retry that has not written
-			// a version yet.
-			_ = s.resetUploadSession(ctx, principal.TenantID, session.ID)
+			// a version yet. Detach cancellation so a client disconnect cannot
+			// leave the session permanently stuck in completing, and guard by
+			// our lease timestamp so a losing attempt never resets a newer lease.
+			resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = s.resetUploadSession(resetCtx, principal.TenantID, session.ID, leaseAt)
 		}
 	}()
 
@@ -708,7 +783,7 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 			return UploadResult{}, fmt.Errorf("load document for upload: %w", err)
 		}
 	} else {
-		if _, err := s.authorizedFolder(ctx, principal, session.KnowledgeBaseID, document.FolderID, "write"); err != nil {
+		if _, err := s.authorizedDocument(ctx, principal, document, "write"); err != nil {
 			return UploadResult{}, err
 		}
 	}
@@ -735,7 +810,7 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 		ActorID:         principal.SubjectID,
 		RegisterStart: func(tx *gorm.DB) error {
 			updated := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.UploadSession{}).
-				Where("upload_sessions.id = ? AND upload_sessions.status = ?", session.ID, uploadStatusCompleting).
+				Where("upload_sessions.id = ? AND upload_sessions.status = ? AND upload_sessions.updated_at = ?", session.ID, uploadStatusCompleting, leaseAt).
 				Updates(map[string]any{
 					"status": uploadStatusCompleted, "multipart_upload_id": "", "completed_at": completedAt,
 					"result_document_id": session.DocumentID, "result_version_id": session.VersionID,
@@ -815,23 +890,32 @@ func (s *Service) finalizeUploadSession(ctx context.Context, tenantID, sessionID
 		}).Error
 }
 
-func (s *Service) markUploadCompleting(ctx context.Context, tenantID, sessionID string) error {
-	result := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.UploadSession{}).
-		Where("upload_sessions.id = ? AND upload_sessions.status IN ?", sessionID, []string{uploadStatusPending, uploadStatusUploading}).
-		Updates(map[string]any{"status": uploadStatusCompleting, "updated_at": time.Now().UTC()})
+func (s *Service) markUploadCompleting(ctx context.Context, tenantID, sessionID string, recovering bool) (time.Time, error) {
+	leaseAt := time.Now().UTC().Truncate(time.Microsecond)
+	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.UploadSession{})
+	if recovering {
+		staleBefore := leaseAt.Add(-uploadCompletingStaleAfter)
+		query = query.Where("upload_sessions.id = ? AND upload_sessions.status = ? AND upload_sessions.updated_at <= ?",
+			sessionID, uploadStatusCompleting, staleBefore)
+	} else {
+		query = query.Where("upload_sessions.id = ? AND upload_sessions.status IN ?",
+			sessionID, []string{uploadStatusPending, uploadStatusUploading})
+	}
+	result := query.Updates(map[string]any{"status": uploadStatusCompleting, "updated_at": leaseAt})
 	if result.Error != nil {
-		return fmt.Errorf("mark upload session completing: %w", result.Error)
+		return time.Time{}, fmt.Errorf("mark upload session completing: %w", result.Error)
 	}
 	if result.RowsAffected == 0 {
-		return apperror.Invalidf("upload session is not active")
+		return time.Time{}, fmt.Errorf("%w: upload session completion is already in progress or no longer active", apperror.ErrConflict)
 	}
-	return nil
+	return leaseAt, nil
 }
 
-func (s *Service) resetUploadSession(ctx context.Context, tenantID, sessionID string) error {
+func (s *Service) resetUploadSession(ctx context.Context, tenantID, sessionID string, leaseAt time.Time) error {
 	return tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.UploadSession{}).
-		Where("upload_sessions.id = ? AND upload_sessions.status = ?", sessionID, uploadStatusCompleting).
-		Updates(map[string]any{"status": uploadStatusUploading, "updated_at": time.Now().UTC()}).Error
+		Where("upload_sessions.id = ? AND upload_sessions.status = ? AND upload_sessions.updated_at = ?",
+			sessionID, uploadStatusCompleting, leaseAt).
+		Updates(map[string]any{"status": uploadStatusUploading, "updated_at": time.Now().UTC().Truncate(time.Microsecond)}).Error
 }
 
 func (s *Service) hashObject(ctx context.Context, key string) (string, error) {

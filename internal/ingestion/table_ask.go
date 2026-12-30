@@ -164,23 +164,51 @@ func (s *Service) selectTableAsset(ctx context.Context, scope authz.Authorizatio
 // currentVersionAssets drops assets left behind by an earlier document version,
 // soft-deleted documents, or documents outside the caller's folder ACL scope.
 func (s *Service) currentVersionAssets(ctx context.Context, scope authz.AuthorizationScope, tenantID, knowledgeBaseID string, assets []models.TableAsset, explicitID bool) ([]models.TableAsset, error) {
-	docQuery := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
-		Where("knowledge_base_id = ? AND deleted_at IS NULL", knowledgeBaseID)
-	if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID); denyAll {
+	if len(assets) == 0 {
+		return []models.TableAsset{}, nil
+	}
+	docIDs := make([]string, 0, len(assets))
+	seenDocIDs := make(map[string]struct{}, len(assets))
+	for _, asset := range assets {
+		if asset.DocumentID == "" {
+			continue
+		}
+		if _, dup := seenDocIDs[asset.DocumentID]; dup {
+			continue
+		}
+		seenDocIDs[asset.DocumentID] = struct{}{}
+		docIDs = append(docIDs, asset.DocumentID)
+	}
+	if len(docIDs) == 0 {
+		return []models.TableAsset{}, nil
+	}
+	accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("documents", knowledgeBaseID)
+	if denyAll {
 		if explicitID {
 			return nil, apperror.ErrForbidden
 		}
 		return []models.TableAsset{}, nil
-	} else if accessSQL != "" {
-		docQuery = docQuery.Where(accessSQL, accessArgs...)
 	}
-	var documents []models.Document
-	if err := docQuery.Find(&documents).Error; err != nil {
-		return nil, err
-	}
-	docsByID := make(map[string]models.Document, len(documents))
-	for _, document := range documents {
-		docsByID[document.ID] = document
+	const docQueryBatchSize = 1000
+	docsByID := make(map[string]models.Document, len(docIDs))
+	for start := 0; start < len(docIDs); start += docQueryBatchSize {
+		end := start + docQueryBatchSize
+		if end > len(docIDs) {
+			end = len(docIDs)
+		}
+		docQuery := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+			Select("id, latest_version_id").
+			Where("knowledge_base_id = ? AND deleted_at IS NULL AND id IN ?", knowledgeBaseID, docIDs[start:end])
+		if accessSQL != "" {
+			docQuery = docQuery.Where(accessSQL, accessArgs...)
+		}
+		var batch []models.Document
+		if err := docQuery.Find(&batch).Error; err != nil {
+			return nil, err
+		}
+		for _, document := range batch {
+			docsByID[document.ID] = document
+		}
 	}
 	filtered := make([]models.TableAsset, 0, len(assets))
 	for _, asset := range assets {

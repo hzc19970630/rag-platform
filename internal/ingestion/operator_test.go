@@ -190,3 +190,168 @@ func TestCancelPipeline(t *testing.T) {
 		t.Fatalf("missing discard = %v, want not found", err)
 	}
 }
+
+type hookPublisher struct {
+	onPublish func(Task) error
+	removed   []Task
+}
+
+func (p *hookPublisher) Publish(_ context.Context, task Task) error {
+	if p.onPublish != nil {
+		return p.onPublish(task)
+	}
+	return nil
+}
+
+func (p *hookPublisher) RemoveArchived(_ context.Context, task Task) error {
+	p.removed = append(p.removed, task)
+	return nil
+}
+
+// Regression test for R4: RetryDeadLetter must commit DB state updates
+// (dead_letter=retrying, inbox.processed_at=NULL, stage=PENDING) BEFORE calling
+// publisher.Publish so a fast worker never sees stale processed_at != NULL.
+// If Publish fails, dead_letter.status rolls back so the operator can retry.
+func TestRetryDeadLetterCommitsDBBeforePublishAndRollsBackOnPublishError(t *testing.T) {
+	db := newTestDB(t)
+	if err := db.AutoMigrate(&models.AuditLog{}); err != nil {
+		t.Fatalf("migrate audit logs: %v", err)
+	}
+	seedOperator(t, db, "tenant-a", "user-a", "owner")
+	task := seedDeadLetterFixture(t, db)
+	now := time.Now()
+	if err := db.Model(&models.TaskInbox{}).Where("idempotency_key = ?", task.IdempotencyKey).
+		Updates(map[string]any{"status": inboxFailed, "processed_at": &now, "last_error": "bad bytes"}).Error; err != nil {
+		t.Fatalf("mark inbox processed: %v", err)
+	}
+
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "session"}
+
+	var seenInboxProcessedAt *time.Time
+	var seenStageStatus string
+	var seenDeadStatus string
+	publishErr := errors.New("redis unavailable")
+
+	pub := &hookPublisher{}
+	inspector := NewTaskInspector(db, pub)
+	if err := inspector.RecordDeadLetter(ctx, task, errors.New("exhausted")); err != nil {
+		t.Fatalf("RecordDeadLetter: %v", err)
+	}
+	var row models.TaskDeadLetter
+	if err := db.First(&row, "idempotency_key = ?", task.IdempotencyKey).Error; err != nil {
+		t.Fatalf("load dead letter: %v", err)
+	}
+
+	pub.onPublish = func(_ Task) error {
+		var inbox models.TaskInbox
+		if err := db.First(&inbox, "idempotency_key = ?", task.IdempotencyKey).Error; err != nil {
+			t.Errorf("load inbox during Publish: %v", err)
+		}
+		seenInboxProcessedAt = inbox.ProcessedAt
+
+		var stage models.StageRun
+		if err := db.First(&stage, "idempotency_key = ?", task.IdempotencyKey).Error; err != nil {
+			t.Errorf("load stage during Publish: %v", err)
+		}
+		seenStageStatus = stage.Status
+
+		var dl models.TaskDeadLetter
+		if err := db.First(&dl, "id = ?", row.ID).Error; err != nil {
+			t.Errorf("load dead letter during Publish: %v", err)
+		}
+		seenDeadStatus = dl.Status
+		return publishErr
+	}
+
+	// First attempt: Publish fails -> DB updates were ALREADY committed before Publish,
+	// and dead_letter, stage_run, and task_inbox are ALL restored so reconcile does
+	// not observe contradictory PENDING / processed_at=NULL state.
+	if err := inspector.RetryDeadLetter(ctx, principal, row.ID); !errors.Is(err, publishErr) {
+		t.Fatalf("RetryDeadLetter(publish fail) = %v, want %v", err, publishErr)
+	}
+	if seenInboxProcessedAt != nil {
+		t.Fatalf("Publish ran while task_inbox.processed_at was still non-NULL (%v)", seenInboxProcessedAt)
+	}
+	if seenStageStatus != StagePending || seenDeadStatus != deadLetterRetrying {
+		t.Fatalf("state seen during Publish: stage=%s dead=%s, want PENDING/RETRYING", seenStageStatus, seenDeadStatus)
+	}
+	if err := db.First(&row, "id = ?", row.ID).Error; err != nil {
+		t.Fatalf("reload dead letter after failed publish: %v", err)
+	}
+	if row.Status != deadLetterPending {
+		t.Fatalf("dead letter stuck in %s after publish failure, want %s", row.Status, deadLetterPending)
+	}
+	var rolledBackStage models.StageRun
+	if err := db.First(&rolledBackStage, "idempotency_key = ?", task.IdempotencyKey).Error; err != nil {
+		t.Fatalf("reload stage after failed publish: %v", err)
+	}
+	if rolledBackStage.Status != StageFailed || rolledBackStage.ErrorCode != "parser_error" || rolledBackStage.ErrorMessage != "bad bytes" {
+		t.Fatalf("stage_run not rolled back on publish failure: %+v", rolledBackStage)
+	}
+	var rolledBackInbox models.TaskInbox
+	if err := db.First(&rolledBackInbox, "idempotency_key = ?", task.IdempotencyKey).Error; err != nil {
+		t.Fatalf("reload inbox after failed publish: %v", err)
+	}
+	if rolledBackInbox.ProcessedAt == nil || rolledBackInbox.LastError != "bad bytes" {
+		t.Fatalf("task_inbox not rolled back on publish failure: processedAt=%v lastError=%q", rolledBackInbox.ProcessedAt, rolledBackInbox.LastError)
+	}
+
+	// Second attempt: Publish succeeds -> dead_letter stays RETRYING.
+	publishErr = nil
+	if err := inspector.RetryDeadLetter(ctx, principal, row.ID); err != nil {
+		t.Fatalf("RetryDeadLetter(success): %v", err)
+	}
+	if err := db.First(&row, "id = ?", row.ID).Error; err != nil {
+		t.Fatalf("reload dead letter: %v", err)
+	}
+	if row.Status != deadLetterRetrying {
+		t.Fatalf("dead letter status = %s, want %s", row.Status, deadLetterRetrying)
+	}
+}
+
+// Regression test for R4: CancelPipeline must also transition the active
+// DocumentVersion to StatusCancelled so running worker stages observe
+// cancellation promptly.
+func TestCancelPipelineCancelsActiveDocumentVersion(t *testing.T) {
+	db := newTestDB(t)
+	if err := db.AutoMigrate(&models.AuditLog{}); err != nil {
+		t.Fatalf("migrate audit logs: %v", err)
+	}
+	seedOperator(t, db, "tenant-a", "user-a", "owner")
+	now := time.Now()
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-cancel", DocumentID: "doc-cancel", TenantID: "tenant-a", KnowledgeBaseID: "kb-1",
+		Version: 1, ContentHash: "h1", SizeBytes: 12, SourceObjectKey: "src-1",
+		Status: StatusParsing, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed version: %v", err)
+	}
+	if err := db.Create(&models.PipelineRun{
+		ID: "run-cancel", PipelineType: PipelineTypeEvidence, TenantID: "tenant-a", KnowledgeBaseID: "kb-1",
+		DocumentID: "doc-cancel", DocumentVersionID: "ver-cancel", IdempotencyKey: "run-cancel",
+		Status: StatusParsing, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline: %v", err)
+	}
+	if err := db.Create(&models.StageRun{
+		PipelineRunID: "run-cancel", Stage: StageParse, Status: StageProcessing,
+		IdempotencyKey: "run-cancel:parse", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed stage: %v", err)
+	}
+
+	inspector := NewTaskInspector(db, nil)
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "session"}
+	if err := inspector.CancelPipeline(context.Background(), principal, "run-cancel"); err != nil {
+		t.Fatalf("CancelPipeline: %v", err)
+	}
+
+	var version models.DocumentVersion
+	if err := db.First(&version, "id = ?", "ver-cancel").Error; err != nil {
+		t.Fatalf("reload version: %v", err)
+	}
+	if version.Status != StatusCancelled || version.ErrorCode != "cancelled" {
+		t.Fatalf("DocumentVersion after CancelPipeline = %+v, want CANCELLED/cancelled", version)
+	}
+}
