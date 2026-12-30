@@ -31,6 +31,7 @@
 | M11 | P1 深化：授权缓存、OTel、多轮改写                 | M10            | P1        |
 | M12 | 正确性加固与架构收敛（P0/P1）                     | M11            | P1        |
 | M13 | 生产就绪与架构收敛（P0/P1/P2）             | M12            | P0/P1/P2  |
+| M14 | 架构审计清零、核心短板 ROI 补强与架构瘦身      | M13            | P0/P1/P2  |
 
 M3 完成后形成可供内部试点的核心 RAG MVP。对外企业生产上线至少还要完成 M4 中的身份、审计、密钥和运营要求。M6 与 M7 相互独立，可以分开交付。M9 只重构前端工作台并开放数据库级热改配置，不依赖 M8，也不改变 M8 的条件启动门槛。M12 在 M8 条件扩展前完成正确性加固与边界收敛；M8 的任何候选扩展以 M12 完成为前置。M13 在 M12 后统一承接租户隔离纵深、数据面弹性、企业生产就绪与架构收敛：A 段 P0 未完成前不得对外承诺企业 GA；C 段契约收敛已完成；B 段分“自服务线”“POC 入场线”和“GA 交付线”推进（自服务线无需客户触发），D 段条件项在证据或客户需求确认后启动；M13 的数据面压测结果作为 M8 容量证据的输入，但不替代 M8 的启动门槛。
 
@@ -634,6 +635,50 @@ D1/D4–D7 仅在数据面报告证据或已确认客户需求时立项；D3 与
 
 **暂不做**：微服务拆分或服务网格；未压测即默认将生产流量迁移至 OpenSearch/Milvus/Neo4j（注：关键词检索端口已于 2026-12-30 提供可选 `SEARCH_BACKEND=postgres_fts|opensearch` 适配器供去 AGPL/信创/按需扩展场景启用，默认仍为 `paradedb`）；替换 PostgreSQL 主存储；计费/套餐（B11 商业化验证前不投入研发）；OEM/白标按 E 段 H4 只做边界预留（owner 已确认走 SI/ISV 垂直 OEM）；信创适配（除非进入对应市场；基础软件层 `B31` 已落地，硬件 HSM/真机认证仍按市场触发）；为“统一”删除 outbox/inbox、ACL 二次校验或 citation 复核；对 40 个模型做全量仓储抽象；在没有产品需求时实现多 embedding 路由或图数据库下推（D3 多 embedding 路由已完成，不属于暂不做；图数据库下推仍须客户需求或 D1 证据）；自研 NL-to-SQL/经营分析、全量 GraphRAG 实体抽取、多图存储或通用 ontology 框架；如客户需要，按 B20 评估通过 MCP 集成外部能力，不重写。
 
+## M14：架构审计清零、核心短板 ROI 补强与架构瘦身（P0/P1/P2）
+
+**背景与战略定位锁定（2026-12-31 全仓架构审计与 owner 确认）**：
+
+基于全仓（1,341 文件 / 348,630 LOC）六维 AI 架构师源码审计与竞品对标，owner 明确锁定以下产品战略边界：
+- **核心定位**：**可审计私有化企业知识中台**（以 **多租户 RLS + 文档级源 ACL + 合规/国密/法律保留/W3C PROV-O + 受控 MCP 治理 + DuckDB `tablehouse` 列式大表 + 高精度证据型 RAG** 为核心护城河，面向金融/政务/央国企/强合规私有化场景）。
+- **明确放弃（Owner 决策 #3，永久移出路线图）**：不追赶 Dify / FastGPT / WeKnora 的可视化工作流/Agent 编排画布、IM 渠道机器人套件、通用技能市场与代码沙箱；通过 **受控 MCP + OpenAI 兼容接口 + 完整 SDK** 被上游 Agent 生态集成。
+- **工程减负批准（Owner 决策 #4）**：将未跑 CI 的历史里程碑验收脚本归档至 `scripts/archive/acceptance/`，并按限界上下文分阶段拆解 `internal/ingestion` 巨石与消除冗余层。
+- **决策 #2 已拍板（Owner 确认方案 B，2026-12-31）**：`internal/knowledgeprojection`（5,200+ 行 Wiki/GraphRAG）已完成全部 P0/P1 安全与一致性止血，现正式**冻结特性扩张并降级为默认关闭的可选插件边界**；复杂多跳图谱与本体需求通过 MCP 集成外部引擎（LightRAG / EdgeQuake / Semantica），研发资源 100% 聚焦 `M14-B1 ~ B7` 核心知识中台竞争力。
+
+### A. P0/P1 审计缺陷清零与止血（已完成 · 2026-12-31）
+
+- [x] **M14-A1 安全、合规与证据链红线清零（P0）**：
+  - 流式未校验 delta 泄露封堵（[answer.go](internal/conversation/answer.go)、[async.go](internal/conversation/async.go) 禁止未校验 delta 落库 `stream_events`，拒绝时发 `revoked: true` 事件并由前端清空；[citation.go](internal/conversation/citation.go) 拒绝 `[0]`、支持 `[1, 2]` 多引用、收紧 `conflictSuspected` 误报）；[model.go](internal/contracts/model/model.go) `ApplyContextTemplate` 改单遍替换杜绝二次模板注入。
+  - 审计链防算法降级（[auditchain.go](internal/platform/persistence/auditchain.go)、[audit_chain.go](internal/authz/audit_chain.go) 配置 HMAC 时拒绝降级无密钥 `sha256`/`sm3` 并强制单调升级）；全部 5 项密钥轮换配置（`AUDIT_HMAC_VERIFY_KEYS`、`AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY`、`KMS_VAULT_ALLOWED_KEYS`、`KMS_VAULT_DERIVED`、`KMS_HTTP_ALLOWED_KEYS`、`CRYPTO_SM2_PREVIOUS_KEYS`）及 `TABLEHOUSE_AUTH_TOKEN` 生产占位符拦截已接入 [config](internal/config) 与 [app](internal/app)。
+  - 多租户/SSRF/权限加固：Egress 按安全等级隔离 Keep-Alive 连接池 + 跨主机重定向剥离 `X-API-Key`/`api-key` + RFC 8215 NAT64 元数据封禁；KMS 禁用 HTTP 重定向防 `X-Vault-Token` 泄露与 403 负缓存退避；`dlp.Service.OutputDLPActive` 复用即时失效策略缓存消除 30s 同步流式绕过；`MemoryLimiter` 按条目自有阈值防低配额攻击者被高配额洪泛驱逐；`accessreview` 禁止自批与非管理员越权撤销；`identity` SCIM Token 拦截 API Key、对齐 `"membership:"` 顾问锁、OIDC 强制 Nonce 校验、节流 `last_seen_at`/`last_used_at`；`authz` 修正 `member` 写能力并限制租户缓存 256 上限；`legalhold` 非规范 key 强制 RLS Fail-Closed、eDiscovery JSONL 补齐哈希链字段与截断标记；`provenance` 增加 `digestAlg` 并脱敏受限文档上下文；`compliance.RotateCredentials` 将 KMS RPC 移出 DB 长事务。
+- [x] **M14-A2 核心数据面、入库、存储与连接器可靠性（P0/P1）**：
+  - 修复 [embeddingmigration](internal/embeddingmigration/service.go) Asynq `TaskID` 自冲突永久卡死（单调微秒步序 + `EnsureIndex` 串行锁 + `Cutover` 锁内复核 + Worker `ReconcileStalled` 巡检）与 `asynq.go` `errors.Is`；修复 `StageIndex` 崩溃重放覆写 `EVIDENCE_READY`；将 `MultiWriter.IndexVersion` 移出 Postgres `FOR UPDATE` 事务并打通软删/恢复/回滚/移动/打标/保留清理全链路 OpenSearch 同步；修复 `embedctl` 排除 `keyword` 表格分块。
+  - 修复 `S3Store.Ready()` 忽略桶存在性、`sm4_envelope` 先传新分片再清旧分片、Inbox 租约 `lease_owner` 防脑裂栅栏、Outbox 批处理部分提交与优雅停机持久化；修复三大 IM 参考插件实时模式空字节 SHA-256 校验失败与 OAuth Token 缓存；持久化 `connector-plugin/v2` `NextCursor`、连接器 ACL 1000 分批防 PG 65535 崩盘、模型预算并发预扣锁与健康探测去重、`edgeproxy` 连续错误阈值与去拓扑泄露、`migrate -check` 纯只读与 CRLF 归一化。
+  - 消除在线规模悬崖与解析回归：`evidencestore.CurrentPackageMeta` 避免在线反序列化 `package_json`；`retrieval` 去重双次 `CapabilityStatus` 与通道内重复 RRF；`knowledgeprojection` 修复 `ProjectionSuperseded` 复活、`Approve` 强约束 `PENDING_REVIEW`、图查询 1000 分批与 RLS scoping；`opensearch` 增加 `rag_cjk` 分析器与 32 并发槽；`llm` 省略空 system 消息与流式独立超时；`docreader` 修复 Markdown 围栏代码块合并、DOCX `outlineLvl`/中文标题/脚注与 PPTX 备注、WPS JPEG EOI 扫描、512MiB 流式工作表放行与 RapidOCR 锁超时回退；`tablehouse` 封禁笛卡尔/自连接 CTE 炸弹、扩展禁用函数、单遍 `/sql` 执行与 SM4 下默认 `AES256` 加密兜底；`ParserRouter` 补齐 `TableRowBatch` 透传、`colspan`/`rowspan` 展开与独立超时回退；`table_sql` 开放 `gt/gte/lt/lte` 数值范围过滤并修复普通文本问答误触发强制工具调用。
+- [x] **M14-A3 接入契约、前端首因 UX、基础设施与历史脚本清理（P0/P1）**：
+  - 修复 Stdio MCP `set_folder_acl` `userId`→`user_id` 断链与 60s 身份刷新；修复 OpenAPI `servers: "/"` 双前缀与 `DocumentIndexModeRequest` 契约并同步双份 `generated.ts`；修复 SSE 原始错误泄露、生产 CORS 支持 `WebPublicURL`、Remote MCP 单次鉴权与 `sse_tails_active` 埋点；修复 TS/Python SDK `GET` 省略 `Content-Type` 与 Python SSE MIME 校验。
+  - 前端落地零依赖防 XSS 的 [MarkdownAnswer.tsx](web/src/components/MarkdownAnswer.tsx)（GFM 表格、代码块一键复制、保留可点击 `[n]`/`[1,2]` 引用徽章与流式撤销清空）；修复平板侧边栏无限回弹、SSE 进度重置重连配额、上传队列 401 刷新与 `localStorage` 保护、全部 14 处悬空 i18n Key、路由 `<RequireCapability>` 守卫、AdminPage 懒加载与脏表单保护及 AntD v6 属性收口。
+  - 恢复 [ha.compose.yml](deploy/docker-compose/ha.compose.yml) 中 `docreader` 的 `internal: true` 零出站网络隔离并透传 `EDGEPROXY_*`；收紧 Keycloak 回环绑定与 Compose 外部覆盖；补齐 `.env.example` 与 Helm Chart 的 Pillar B/C、密钥轮换、核心调优变量及 NetworkPolicy IMDS（`169.254.169.254/32`）封禁；`release.yml` 补齐 `setup-node` 与签名 `web` 生产容器镜像发布；`tests/nightly/graph_scale_test.go` 接入 `TEST_POSTGRES_URL`；将 38 个非 CI 历史里程碑验收脚本归档至 [scripts/archive/acceptance/](scripts/archive/acceptance/)（保留 `Makefile` 兼容）。
+
+### B. 竞品短板补强与架构瘦身任务排序（按产品定位 × 优先级 × 性价比 ROI）
+
+> 排序原则：严格围绕**可审计私有化企业知识中台**的成单与留存关键路径，优先投入**“小改动带来大体验/效果/成单跃升”**的高 ROI 事项，明确跳过与定位无关的竞品功能堆砌。
+
+| 顺位 | 任务编号 | 对应竞品短板 | 优先级 | 性价比 (ROI) | 核心交付范围与验收门槛 |
+|---:|---|---|---|---|---|
+| **1** | **M14-B1** | **分块与检索效果底座**（落后 RAGFlow / Docling / WeKnora） | **P0** | ⭐⭐⭐⭐⭐ 极高 | ① 升级 `Chunker` 为**结构/Token 感知层级分块器**（跨块合并短段落、保留标题路径与代码块完整语义，替换单纯按字符硬切）；② `postgres_fts` 中文查询引入 `pg_trgm`/`pg_bigm` 或写入分词 `tsvector` 彻底消灭 `strpos` 全表扫；③ 调优混合召回加权 RRF + 查询意图自适应权重（精确编码 vs 语义问句）；④ 跑通并发布 [tests/eval/realistic/eval_set.json](tests/eval/realistic/eval_set.json) 的**带语义/忠实度评分无作弊基准报告**（替代合成 `M3/M7` 公信力短板）。 |
+| **2** | **M14-B2** | **上游 Agent 生态接入门槛**（落后 Dify / RAGFlow / Onyx） | **P0** | ⭐⭐⭐⭐⭐ 极高 | ① 新增标准 **OpenAI 兼容 `/v1/chat/completions`（含流式 SSE + 可选引用扩展字段）**与 `/v1/models` 外观层，让 Dify / Open WebUI / LangGraph / CrewAI / 企业自研 Agent 零改动直连本受控知识中台；② 扩充 Python（增异步 `AsyncRagClient` + 流式生成器）与 TypeScript SDK（正式 `dist/` 构建产物）覆盖文档上传、知识库/目录/标签管理、联邦检索、表格问答与 MCP 工具（覆盖率从 2.6% 提升至核心工作流 100%）；③ 补齐 OpenAPI 查询参数与 Header 参数反射生成并统一版本发布脚本。 |
+| **3** | **M14-B3** | **差异化王牌 `tablehouse` 纵深强化**（扩大相对全部竞品的领先优势） | **P1** | ⭐⭐⭐⭐⭐ 极高 | ① 扩展 `table_query_plan` / `table_sql` 支持 **`GROUP BY` 分组聚合、ISO 日期范围过滤（`gt/gte/lt/lte`）、排序分页与多条件组合**；② 引入列头语义匹配（解决“营收”↔“营业收入”同义词失配）；③ 增加前端**服务端停止生成取消接口**（点击 Stop 同步终止后台异步 Worker LLM 消耗）。 |
+| **4** | **M14-B4** | **真生产高并发与数据库零停机演进**（规避大库/金融压测一票否决） | **P1** | ⭐⭐⭐⭐ 高 | ① 新增迁移清理 `enforce` 模式下 76 张表的遗留 `rls_shadow_write` 逐行触发器（显著降低写放大）；② 升级 `cmd/migrate` 支持非事务执行 `CREATE INDEX CONCURRENTLY`；③ 拆分 `identity.Service` DB 句柄（仅预认证查凭证走 `maintenance`，SCIM/部门/APIKey CRUD 全部切回 `rag_app` `FORCE RLS`）；④ 补齐 `authz`/`dlp`/`egress` 跨副本 Redis Pub/Sub 实时缓存失效，以及生产级 PostgreSQL 自动故障转移参考方案（CloudNativePG / Patroni）。 |
+| **5** | **M14-B5** | **真实行业扫描件 OCR 质量门禁 (`B7a-3`) 与解析稳定性**（缩小与 RAGFlow DeepDoc 差距） | **P1** | ⭐⭐⭐⭐ 高 | ① 将 `docreader` 中 PDFium / RapidOCR 隔离至受限子进程池防止原生 C++ 崩溃波及并发解析，流式读取 PDF 解除 2× 堆内存缓冲；② 完成真实金融/医疗扫描件语料在 `MinerU / Docling + VLM + 离线 OCR` 组合下的评测报告与选型指引（不自研重型 CV 模型，最大化外部 SOTA 解析器协同性价比）。 |
+| **6** | **M14-B6** | **架构瘦身与单人/小团队可维护性治理**（治理耦合/冗余/复杂度债） | **P2** | ⭐⭐⭐ 中高 | ① 按限界上下文拆解 `internal/ingestion`（`upload`、`ingestworker`、`workspace`、`tablequery`、`ocrreview`、`chunkedit`、`retention`），拆分 `mcp_remote.go`、`kms.go`、`McpPage.tsx` 与 `AdminPage.tsx`（切为 `/admin/*` 子路由 + 引入 `useApiMutation` 收敛 106 处手写调用）；② 消除 `contracts/ports` 依赖洗白层、收敛 10 套管理员校验至统一端口、废弃旧版 `ingestion/rebuild.go`、清理 `generated.ts` 双份检入与 `scripts/lib/common.sh` 僵尸库；③ 统一 CI 校验 `deploy/observability/alerts.yml` ↔ Helm `monitoring.yaml` 同步与 GitHub Actions SHA 固定。 |
+| **7** | **M14-B7** | **信创与大客户硬接缝（按客触发）** | **P2** | ⭐⭐⭐ 中（按需高） | ① 从 `cryptoagile.SM2Signer` 抽离 `Signer` / `KeyEncapsulator` 接口以对接硬件 HSM / GM/T 0018 SDF 加密机；② `dlp.Engine` 抽离带 `context.Context` 的 `Detector` 接口以支持可选 NER/ML 检测器；③ 补齐 OpenAI/Anthropic/Gemini/Jina/TEI 多协议模型适配工厂与 `B23-V` 金融/医疗垂直预设包。 |
+| **—** | **决策项 #2（已拍板：方案 B）** | **`internal/knowledgeprojection` (Wiki/GraphRAG)** | **已冻结** | ⭐⭐⭐⭐（冻结+MCP） | Owner 已确认**方案 B**：已完成 P0/P1 安全/一致性修复，正式冻结特性扩张并保持默认关闭的可选插件边界；复杂多跳图谱需求经 MCP 集成外部 LightRAG/EdgeQuake/Semantica，不自研内置替代内核。 |
+
+**验收门槛**：
+- M14-A 已于 `2026-12-31` 完成两轮并行修复、双路独立 Code Review（阻断项 100% 清零）与全仓终验（`go test -count=1 ./...`、`go vet ./...`、`checkdeps`、`checktenancy`、`openapi -check`、`web` 254/254 + 生产构建、`sdk/typescript` 14/14、`sdk/python` 14/14、`docreader`/`tablehouse`/`connector-plugins` 71/71、`helm lint --strict` + `kubeconform -strict` 全绿）。
+- M14-B 按上表顺位分切片迭代实施，每片均需附回归测试、无契约漂移与真实指标验证。
+
 ## 里程碑状态记录
 
 完整历史验收记录（含 M0–M13 各阶段测试命令、回归细节与 B 段过程日志）已归档至 [docs/internal/milestones-archive.md](./docs/internal/milestones-archive.md)。
@@ -654,6 +699,7 @@ D1/D4–D7 仅在数据面报告证据或已确认客户需求时立项；D3 与
 | M11 | 已完成 | 2026-11-04 | 授权缓存、OTel 与多轮改写 |
 | M12 | 已完成 | 2026-11-05 | 正确性加固、流水线运行时与契约/模型治理 |
 | M13 | 进行中 | - | A 段（单机口径）与 C 段已完成；B/D/E 见上文清单 |
+| M14 | 进行中 | - | A 段（全仓 P0/P1 审计缺陷清零、前端 Markdown 渲染、Helm/HA 加固与 38 个历史脚本归档）已于 2026-12-31 完成并通过独立 Code Review；B 段按 ROI 排序推进 |
 
 ## 大模型执行提示模板
 

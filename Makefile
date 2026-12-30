@@ -139,8 +139,9 @@ coverage:
 coverage-gate:
 	./scripts/coverage_gate.sh --base "$${COVERAGE_BASE:-origin/main}" --profile coverage.out --tiers "$${COVERAGE_TIERS:-scripts/coverage_tiers.txt}" --threshold "$${COVERAGE_THRESHOLD:-70}" --mode "$${COVERAGE_GATE_MODE:-warn}"
 
-# Nightly-only scale/load checks. TEST_POSTGRES_URL is optional; the graph test
-# uses SQLite, the replay load test skips without Postgres.
+# Nightly-only scale/load checks. TEST_POSTGRES_URL is optional; when set both
+# the graph scale test and replay load test run against PostgreSQL, otherwise
+# the graph test falls back to in-memory SQLite and replay load skips.
 nightly:
 	docker run --rm \
 		-v "$$(pwd)":/src -w /src \
@@ -160,22 +161,22 @@ m1-acceptance:
 	./scripts/m1_acceptance.sh
 
 m2-acceptance:
-	./scripts/m2_acceptance.sh
+	./scripts/archive/acceptance/m2_acceptance.sh
 
 m3-acceptance:
-	./scripts/m3_acceptance.sh
+	./scripts/archive/acceptance/m3_acceptance.sh
 
 m4-acceptance:
-	./scripts/m4_acceptance.sh
+	./scripts/archive/acceptance/m4_acceptance.sh
 
 m5-acceptance:
-	./scripts/m5_acceptance.sh
+	./scripts/archive/acceptance/m5_acceptance.sh
 
 m6-acceptance:
-	./scripts/m6_acceptance.sh
+	./scripts/archive/acceptance/m6_acceptance.sh
 
 m7-acceptance:
-	./scripts/m7_acceptance.sh
+	./scripts/archive/acceptance/m7_acceptance.sh
 
 # M13 A1.2: runtime roles and the shadow-stage audit. Enforcement is a separate
 # deployment decision; see docs/operations.md.
@@ -191,58 +192,58 @@ m13-async-acceptance:
 	./scripts/m13_async_acceptance.sh
 
 b15a-acceptance:
-	./scripts/b15a_acceptance.sh
+	./scripts/archive/acceptance/b15a_acceptance.sh
 
 b15c-acceptance:
-	./scripts/b15c_acceptance.sh
+	./scripts/archive/acceptance/b15c_acceptance.sh
 
 b6a-acceptance:
-	./scripts/b6a_acceptance.sh
+	./scripts/archive/acceptance/b6a_acceptance.sh
 
 b6c-acceptance:
-	./scripts/b6c_acceptance.sh
+	./scripts/archive/acceptance/b6c_acceptance.sh
 
 b22b-acceptance:
-	./scripts/b22b_acceptance.sh
+	./scripts/archive/acceptance/b22b_acceptance.sh
 
 b22c-acceptance:
-	./scripts/b22c_acceptance.sh
+	./scripts/archive/acceptance/b22c_acceptance.sh
 
 b25-acceptance:
-	./scripts/b25_acceptance.sh
+	./scripts/archive/acceptance/b25_acceptance.sh
 
 b26-acceptance:
-	./scripts/b26_acceptance.sh
+	./scripts/archive/acceptance/b26_acceptance.sh
 
 b30-acceptance:
-	./scripts/b30_acceptance.sh
+	./scripts/archive/acceptance/b30_acceptance.sh
 
 b34-acceptance:
-	./scripts/b34_acceptance.sh
+	./scripts/archive/acceptance/b34_acceptance.sh
 
 b35-acceptance:
-	./scripts/b35_acceptance.sh
+	./scripts/archive/acceptance/b35_acceptance.sh
 
 b36-acceptance:
-	./scripts/b36_acceptance.sh
+	./scripts/archive/acceptance/b36_acceptance.sh
 
 b38-acceptance:
-	./scripts/b38_acceptance.sh
+	./scripts/archive/acceptance/b38_acceptance.sh
 
 b39-acceptance:
-	./scripts/b39_acceptance.sh
+	./scripts/archive/acceptance/b39_acceptance.sh
 
 b40-acceptance:
 	python3 scripts/b40_acceptance.py
 
 b41-acceptance:
-	./scripts/b41_acceptance.sh
+	./scripts/archive/acceptance/b41_acceptance.sh
 
 b42-acceptance:
-	./scripts/b42_acceptance.sh
+	./scripts/archive/acceptance/b42_acceptance.sh
 
 b43-acceptance:
-	./scripts/b43_acceptance.sh
+	./scripts/archive/acceptance/b43_acceptance.sh
 
 # B7a scanned-page OCR: uploads the fixtures written by scripts/b7a_fixtures.py
 # (B7A_FIXTURES_DIR, default /tmp/b7a) and asserts per-page coverage plus OCR
@@ -258,51 +259,51 @@ tool-matrix:
 	python3 -u scripts/tool_matrix_eval.py
 
 d3-acceptance:
-	./scripts/d3_acceptance.sh
+	./scripts/archive/acceptance/d3_acceptance.sh
 
 d4-acceptance:
-	./scripts/d4_acceptance.sh
+	./scripts/archive/acceptance/d4_acceptance.sh
 
 b23-acceptance:
-	./scripts/b23_acceptance.sh
+	./scripts/archive/acceptance/b23_acceptance.sh
 
 b24-acceptance:
-	./scripts/b24_acceptance.sh
+	./scripts/archive/acceptance/b24_acceptance.sh
 
 # B1 High Availability topology startup, Sentinel/MinIO/API/PostgreSQL failover
 # drills and RTO/RPO measurement on an isolated Compose project (rag-b1-ha).
 b1-acceptance:
-	./scripts/b1_ha_acceptance.sh
+	./scripts/archive/acceptance/b1_ha_acceptance.sh
 
 helm-lint:
 	./scripts/helm_lint.sh
 
 b2-acceptance:
-	./scripts/b2_helm_acceptance.sh
+	./scripts/archive/acceptance/b2_helm_acceptance.sh
 
 b3b2-acceptance:
-	./scripts/b3b2_scim_acceptance.sh
+	./scripts/archive/acceptance/b3b2_scim_acceptance.sh
 
 b6d-acceptance:
-	./scripts/b6d_acceptance.sh
+	./scripts/archive/acceptance/b6d_acceptance.sh
 
 b7b-acceptance:
-	./scripts/b7b_acceptance.sh
+	./scripts/archive/acceptance/b7b_acceptance.sh
 
 b8-acceptance:
-	./scripts/b8_acceptance.sh
+	./scripts/archive/acceptance/b8_acceptance.sh
 
 b18-acceptance:
-	./scripts/b18_acceptance.sh
+	./scripts/archive/acceptance/b18_acceptance.sh
 
 b31-acceptance:
-	./scripts/b31_acceptance.sh
+	./scripts/archive/acceptance/b31_acceptance.sh
 
 b32-acceptance:
-	./scripts/b32_acceptance.sh
+	./scripts/archive/acceptance/b32_acceptance.sh
 
 b33-acceptance:
-	./scripts/b33_acceptance.sh
+	./scripts/archive/acceptance/b33_acceptance.sh
 
 # Real v0.1.0 -> HEAD upgrade drill with locally built images. Creates two
 # detached worktrees and a disposable Compose project; never touches .env,

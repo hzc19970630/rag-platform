@@ -74,11 +74,10 @@ images:
     repository: rag-platform/web
     pullPolicy: IfNotPresent
 
-# The frontend ships as a static bundle (rag-platform-web-<version>.tar.gz)
-# rather than a published GHCR image. Keep web.enabled=false by default to avoid
-# ImagePullBackOff; serve the static bundle from intranet Nginx/CDN, or build
-# web/Dockerfile.prod into registry.intranet.local/rag-platform/web before
-# setting web.enabled=true.
+# Mirror the signed ghcr.io/hzc19970630/rag-platform/web:<version> image (or
+# build web/Dockerfile.prod) into registry.intranet.local/rag-platform/web
+# before setting web.enabled=true, or serve rag-platform-web-<version>.tar.gz
+# from intranet Nginx/CDN with web.enabled=false.
 web:
   enabled: false
   replicaCount: 2

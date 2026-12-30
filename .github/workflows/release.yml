@@ -75,6 +75,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
       - name: Release metadata
         run: |
           {
@@ -235,10 +241,41 @@ jobs:
           format: cyclonedx
           output: rag-platform-mcp-${{ env.VERSION }}.cdx.json
 
+      - name: Build web image
+        uses: docker/build-push-action@v6
+        with:
+          context: web
+          file: web/Dockerfile.prod
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}
+          build-args: |
+            VITE_API_BASE_URL=/api/v1
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Trivy web image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Generate web SBOM
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}
+          format: cyclonedx
+          output: rag-platform-web-${{ env.VERSION }}.cdx.json
+
       - name: Publish images
         run: |
           set -euo pipefail
-          for image in api docreader tablehouse mcp; do
+          for image in api docreader tablehouse mcp web; do
             docker tag "${IMAGE_PREFIX}/${image}:${VERSION}" "${IMAGE_PREFIX}/${image}:sha-${SHORT_SHA}"
             docker push "${IMAGE_PREFIX}/${image}:${VERSION}"
             docker push "${IMAGE_PREFIX}/${image}:sha-${SHORT_SHA}"
@@ -258,6 +295,7 @@ jobs:
           cosign sign --yes "${IMAGE_PREFIX}/docreader@${DOCREADER_DIGEST}"
           cosign sign --yes "${IMAGE_PREFIX}/tablehouse@${TABLEHOUSE_DIGEST}"
           cosign sign --yes "${IMAGE_PREFIX}/mcp@${MCP_DIGEST}"
+          cosign sign --yes "${IMAGE_PREFIX}/web@${WEB_DIGEST}"
 
       - name: Build web dist
         working-directory: web
@@ -278,6 +316,7 @@ jobs:
           docreader=${IMAGE_PREFIX}/docreader:${VERSION}@${DOCREADER_DIGEST}
           tablehouse=${IMAGE_PREFIX}/tablehouse:${VERSION}@${TABLEHOUSE_DIGEST}
           mcp=${IMAGE_PREFIX}/mcp:${VERSION}@${MCP_DIGEST}
+          web_image=${IMAGE_PREFIX}/web:${VERSION}@${WEB_DIGEST}
           web=rag-platform-web-${VERSION}.tar.gz
           mcp_binaries=rag-mcp-${VERSION}-<os>-<arch> (windows binaries use .exe)
           EOF
@@ -298,6 +337,7 @@ jobs:
             rag-platform-docreader-"${VERSION}".cdx.json
             rag-platform-tablehouse-"${VERSION}".cdx.json
             rag-platform-mcp-"${VERSION}".cdx.json
+            rag-platform-web-"${VERSION}".cdx.json
             rag-mcp-"${VERSION}"-*
           )
           if gh release view "${VERSION}" >/dev/null 2>&1; then

@@ -22,6 +22,58 @@
           "type": "string",
           "enum": ["memory", "redis"]
         },
+        "uploadPartSizeMb": { "type": "integer", "minimum": 5 },
+        "tenantMaxDocuments": { "type": "integer", "minimum": 0 },
+        "tenantMaxStorageMb": { "type": "integer", "minimum": 0 },
+        "chunking": {
+          "type": "object",
+          "properties": {
+            "size": { "type": "integer", "minimum": 1 },
+            "overlap": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "search": {
+          "type": "object",
+          "properties": {
+            "backend": { "type": "string", "enum": ["paradedb", "postgres_fts", "opensearch"] },
+            "opensearch": {
+              "type": "object",
+              "properties": {
+                "endpoints": { "type": "string" },
+                "indexPrefix": { "type": "string", "minLength": 1 },
+                "username": { "type": "string" },
+                "timeoutSeconds": { "type": "integer", "minimum": 1 }
+              }
+            }
+          }
+        },
+        "externalParser": {
+          "type": "object",
+          "properties": {
+            "provider": { "type": "string", "enum": ["none", "mineru", "docling", "generic_layout"] },
+            "endpoint": { "type": "string" },
+            "authHeader": { "type": "string" },
+            "extensions": { "type": "string" },
+            "timeoutSeconds": { "type": "integer", "minimum": 1 },
+            "maxResponseMb": { "type": "integer", "minimum": 1 },
+            "fallbackToLocal": { "type": "boolean" }
+          }
+        },
+        "ldap": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "url": { "type": "string" },
+            "startTls": { "type": "boolean" },
+            "bindDn": { "type": "string" },
+            "baseDn": { "type": "string" },
+            "userFilter": { "type": "string" },
+            "groupFilter": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "groupRoleMap": { "type": "string" },
+            "defaultRole": { "type": "string" }
+          }
+        },
         "s3": {
           "type": "object",
           "properties": {
@@ -97,9 +149,13 @@
             "cryptoSm2PublicKey": { "type": "string" },
             "cryptoSm2VerifyKeys": { "type": "string" },
             "kmsProvider": { "type": "string", "enum": ["local", "vault", "http", "sm2"] },
+            "kmsVaultAllowedKeys": { "type": "string" },
+            "kmsVaultDerived": { "type": "boolean" },
+            "kmsHttpAllowedKeys": { "type": "string" },
             "kmsTimeoutSeconds": { "type": "integer", "minimum": 1 },
             "kmsDekCacheTtlSeconds": { "type": "integer", "minimum": 0 },
             "s3SseMode": { "type": "string", "enum": ["none", "s3", "kms", "sm4"] },
+            "auditChainAllowUnkeyedLegacy": { "type": "boolean" },
             "modelEgressMode": { "type": "string", "enum": ["off", "audit", "enforce"] },
             "modelEgressDenyPrivateIps": { "type": "boolean" },
             "modelEgressRequireHttps": { "type": "boolean" }
@@ -129,7 +185,12 @@
             "jwtSigningKeys": { "type": "string" },
             "jwtActiveKid": { "type": "string" },
             "apiKeyPepper": { "type": "string" },
-            "tablehouseAuthToken": { "type": "string" }
+            "tablehouseAuthToken": { "type": "string" },
+            "auditHmacVerifyKeys": { "type": "string" },
+            "cryptoSm2PreviousKeys": { "type": "string" },
+            "opensearchPassword": { "type": "string" },
+            "opensearchApiKey": { "type": "string" },
+            "externalParserApiKey": { "type": "string" }
           }
         },
         "values": {
@@ -141,7 +202,12 @@
             "jwtSigningKey": { "type": "string" },
             "jwtSigningKeys": { "type": "string" },
             "jwtActiveKid": { "type": "string" },
-            "tablehouseAuthToken": { "type": "string" }
+            "tablehouseAuthToken": { "type": "string" },
+            "auditHmacVerifyKeys": { "type": "string" },
+            "cryptoSm2PreviousKeys": { "type": "string" },
+            "opensearchPassword": { "type": "string" },
+            "opensearchApiKey": { "type": "string" },
+            "externalParserApiKey": { "type": "string" }
           }
         }
       }
@@ -204,7 +270,11 @@
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 1 },
         "preStopSleepSeconds": { "type": "integer", "minimum": 0 },
-        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 }
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "topologySpreadConstraints": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
       }
     },
     "hooks": {

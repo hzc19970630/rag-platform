@@ -15,7 +15,7 @@
 #   6. Cleans up the disposable k3s cluster / namespace on exit.
 set -euo pipefail
 
-root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$root_dir"
 
 CHART_DIR="deploy/helm/rag-platform"

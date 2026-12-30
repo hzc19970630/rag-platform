@@ -102,7 +102,13 @@ spec:
           port: {{ $port }}
         {{- end }}
     {{- else if and .Values.networkPolicy.allowExternalEgress (not .Values.bundledDependencies.enabled) }}
-    - ports:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+        - namespaceSelector: {}
+      ports:
         {{- range $port := $thPorts }}
         - protocol: TCP
           port: {{ $port }}
@@ -215,12 +221,18 @@ spec:
           port: 9000
     {{- end }}
     {{- if .Values.networkPolicy.allowExternalEgress }}
-    - {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+        - namespaceSelector: {}
     {{- end }}
 ---
 # ---------------------------------------------------------------------------
-# 4. worker: ingress limited to Prometheus scrape; egress to internal sidecars,
-#    PostgreSQL/Valkey/S3, and external model/connector endpoints.
+# 4. worker: ingress limited to Prometheus scrape and optional health probes;
+#    egress to internal sidecars, PostgreSQL/Valkey/S3, and external model/
+#    connector endpoints (blocking cloud IMDS).
 # ---------------------------------------------------------------------------
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -235,6 +247,7 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- if or .Values.worker.metrics.enabled .Values.worker.health.enabled }}
   ingress:
     {{- if .Values.worker.metrics.enabled }}
     - from:
@@ -248,9 +261,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.worker.metrics.port }}
-    {{- else }}
-    []
     {{- end }}
+    {{- if .Values.worker.health.enabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.worker.health.port }}
+    {{- end }}
+  {{- else }}
+  ingress: []
+  {{- end }}
   egress:
     - ports:
         - protocol: UDP
@@ -307,7 +326,12 @@ spec:
           port: 9000
     {{- end }}
     {{- if .Values.networkPolicy.allowExternalEgress }}
-    - {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+        - namespaceSelector: {}
     {{- end }}
 {{- if .Values.web.enabled }}
 ---

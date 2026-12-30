@@ -38,6 +38,23 @@ data:
   STREAM_EVENT_RETENTION_DAYS: {{ .Values.app.streamEventRetentionDays | quote }}
   TASK_HISTORY_RETENTION_DAYS: {{ .Values.app.taskHistoryRetentionDays | quote }}
   UPLOAD_SESSION_RETENTION_DAYS: {{ .Values.app.uploadSessionRetentionDays | quote }}
+  UPLOAD_PART_SIZE_MB: {{ .Values.app.uploadPartSizeMb | quote }}
+  TENANT_MAX_DOCUMENTS: {{ .Values.app.tenantMaxDocuments | quote }}
+  TENANT_MAX_STORAGE_MB: {{ .Values.app.tenantMaxStorageMb | quote }}
+  CHUNK_SIZE: {{ .Values.app.chunking.size | quote }}
+  CHUNK_OVERLAP: {{ .Values.app.chunking.overlap | quote }}
+  SEARCH_BACKEND: {{ .Values.app.search.backend | quote }}
+  OPENSEARCH_ENDPOINTS: {{ .Values.app.search.opensearch.endpoints | quote }}
+  OPENSEARCH_INDEX_PREFIX: {{ .Values.app.search.opensearch.indexPrefix | quote }}
+  OPENSEARCH_USERNAME: {{ .Values.app.search.opensearch.username | quote }}
+  OPENSEARCH_TIMEOUT_SECONDS: {{ .Values.app.search.opensearch.timeoutSeconds | quote }}
+  EXTERNAL_PARSER_PROVIDER: {{ .Values.app.externalParser.provider | quote }}
+  EXTERNAL_PARSER_ENDPOINT: {{ .Values.app.externalParser.endpoint | quote }}
+  EXTERNAL_PARSER_AUTH_HEADER: {{ .Values.app.externalParser.authHeader | quote }}
+  EXTERNAL_PARSER_EXTENSIONS: {{ .Values.app.externalParser.extensions | quote }}
+  EXTERNAL_PARSER_TIMEOUT_SECONDS: {{ .Values.app.externalParser.timeoutSeconds | quote }}
+  EXTERNAL_PARSER_MAX_RESPONSE_MB: {{ .Values.app.externalParser.maxResponseMb | quote }}
+  EXTERNAL_PARSER_FALLBACK_TO_LOCAL: {{ .Values.app.externalParser.fallbackToLocal | quote }}
   {{- if .Values.app.redis.sentinelAddrs }}
   REDIS_ADDR: ""
   REDIS_SENTINEL_ADDRS: {{ .Values.app.redis.sentinelAddrs | quote }}
@@ -90,6 +107,8 @@ data:
   LDAP_START_TLS: {{ .Values.app.ldap.startTls | quote }}
   LDAP_BIND_DN: {{ .Values.app.ldap.bindDn | quote }}
   LDAP_BASE_DN: {{ .Values.app.ldap.baseDn | quote }}
+  LDAP_USER_FILTER: {{ .Values.app.ldap.userFilter | quote }}
+  LDAP_GROUP_FILTER: {{ .Values.app.ldap.groupFilter | quote }}
   LDAP_TENANT_ID: {{ .Values.app.ldap.tenantId | quote }}
   LDAP_GROUP_ROLE_MAP: {{ .Values.app.ldap.groupRoleMap | quote }}
   LDAP_DEFAULT_ROLE: {{ .Values.app.ldap.defaultRole | quote }}
@@ -121,13 +140,17 @@ data:
   KMS_VAULT_ADDR: {{ .Values.app.compliance.kmsVaultAddr | quote }}
   KMS_VAULT_MOUNT: {{ .Values.app.compliance.kmsVaultMount | quote }}
   KMS_VAULT_KEY: {{ .Values.app.compliance.kmsVaultKey | quote }}
+  KMS_VAULT_ALLOWED_KEYS: {{ .Values.app.compliance.kmsVaultAllowedKeys | quote }}
+  KMS_VAULT_DERIVED: {{ .Values.app.compliance.kmsVaultDerived | quote }}
   KMS_HTTP_ENDPOINT: {{ .Values.app.compliance.kmsHttpEndpoint | quote }}
   KMS_KEY_ID: {{ .Values.app.compliance.kmsKeyId | quote }}
+  KMS_HTTP_ALLOWED_KEYS: {{ .Values.app.compliance.kmsHttpAllowedKeys | quote }}
   KMS_TIMEOUT_SECONDS: {{ .Values.app.compliance.kmsTimeoutSeconds | quote }}
   KMS_DEK_CACHE_TTL_SECONDS: {{ .Values.app.compliance.kmsDekCacheTtlSeconds | quote }}
   S3_SSE_MODE: {{ .Values.app.compliance.s3SseMode | quote }}
   S3_SSE_KMS_KEY_ID: {{ .Values.app.compliance.s3SseKmsKeyId | quote }}
   AUDIT_HMAC_KID: {{ .Values.app.compliance.auditHmacKid | quote }}
+  AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY: {{ .Values.app.compliance.auditChainAllowUnkeyedLegacy | quote }}
   MODEL_EGRESS_MODE: {{ .Values.app.compliance.modelEgressMode | quote }}
   MODEL_EGRESS_ALLOWLIST: {{ .Values.app.compliance.modelEgressAllowlist | quote }}
   MODEL_EGRESS_DENY_PRIVATE_IPS: {{ .Values.app.compliance.modelEgressDenyPrivateIps | quote }}

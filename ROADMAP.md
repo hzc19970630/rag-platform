@@ -70,9 +70,7 @@ audit, and evidence export rather than forking the engine.
 
 - A general agent sandbox, skills marketplace, browser automation, or IM
   channel suite. Integrate with such products rather than rebuilding them.
-- A Neo4j or GraphRAG storage kernel, or multiple graph databases. Graph
-  capabilities remain an optional projection over evidence; external graph or
-  ontology engines are integrated through MCP after evaluation.
+- A Neo4j or GraphRAG storage kernel, or multiple graph databases. The built-in `internal/knowledgeprojection` (Wiki/Relation) subsystem is frozen as an opt-in, default-off optional boundary after P0/P1 hardening (Owner Decision #2, 2026-12-31); external graph or ontology engines (LightRAG, EdgeQuake, Semantica) are integrated through MCP rather than rebuilt in core.
 - Arbitrary external-DB NL-to-SQL, a BI metrics layer, or general business-analytics agents (uploaded/synced sheets already use isolated read-only DuckDB SQL in `tablehouse`).
 - An OWL/SHACL reasoning engine. The project exports provenance (for example
   W3C PROV-O) rather than implementing a general ontology reasoner.

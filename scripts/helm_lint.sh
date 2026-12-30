@@ -97,9 +97,19 @@ assert "runAsNonRoot: true" in docreader_dep
 assert "- ALL" in docreader_dep
 assert "mountPath: /spool" in docreader_dep
 
-# 2) docreader NetworkPolicy: strict zero egress
+# 2) docreader NetworkPolicy: strict zero egress; api/worker/tablehouse block IMDS; worker allows health port
 docreader_np = find_doc("NetworkPolicy", "-docreader")
 assert re.search(r"(?m)^\s*egress:\s*\[\]\s*$", docreader_np), f"docreader NetworkPolicy must enforce egress: []\n{docreader_np}"
+for comp in ("-api", "-worker", "-tablehouse"):
+    np_doc = find_doc("NetworkPolicy", comp)
+    assert "169.254.169.254/32" in np_doc, f"{comp} NetworkPolicy must exclude cloud IMDS 169.254.169.254/32\n{np_doc}"
+worker_np = find_doc("NetworkPolicy", "-worker")
+assert re.search(r"(?m)^\s*port:\s*8081\s*$", worker_np), f"worker NetworkPolicy must allow worker health port 8081\n{worker_np}"
+
+# 2b) ConfigMap wires Pillar B search backend, Pillar C external parser, and rotation/tuning settings
+cm = find_doc("ConfigMap", "-config")
+for key in ("SEARCH_BACKEND:", "EXTERNAL_PARSER_PROVIDER:", "AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY:", "KMS_VAULT_ALLOWED_KEYS:", "CHUNK_SIZE:", "UPLOAD_PART_SIZE_MB:", "LDAP_USER_FILTER:"):
+    assert key in cm, f"ConfigMap missing {key}"
 
 # 3) tablehouse Deployment: least-privilege S3 secrets only
 tablehouse_dep = find_doc("Deployment", "-tablehouse")

@@ -77,6 +77,33 @@ app:
   streamEventRetentionDays: 7
   taskHistoryRetentionDays: 90
   uploadSessionRetentionDays: 30
+  uploadPartSizeMb: 16
+  tenantMaxDocuments: 0
+  tenantMaxStorageMb: 0
+
+  chunking:
+    size: 900
+    overlap: 120
+
+  search:
+    # paradedb | postgres_fts | opensearch
+    backend: paradedb
+    opensearch:
+      # Comma-separated http(s) cluster URLs (required when backend=opensearch).
+      endpoints: ""
+      indexPrefix: "rag_platform"
+      username: ""
+      timeoutSeconds: 10
+
+  externalParser:
+    # none | mineru | docling | generic_layout
+    provider: none
+    endpoint: ""
+    authHeader: ""
+    extensions: ".pdf,.png,.jpg,.jpeg,.webp,.bmp"
+    timeoutSeconds: 120
+    maxResponseMb: 32
+    fallbackToLocal: true
 
   redis:
     # Direct host:port (ignored when sentinelAddrs + sentinelMaster are both set).
@@ -147,6 +174,8 @@ app:
     startTls: false
     bindDn: ""
     baseDn: ""
+    userFilter: "(uid=%s)"
+    groupFilter: ""
     tenantId: ""
     groupRoleMap: ""
     defaultRole: ""
@@ -186,13 +215,17 @@ app:
     kmsVaultAddr: ""
     kmsVaultMount: "transit"
     kmsVaultKey: ""
+    kmsVaultAllowedKeys: ""
+    kmsVaultDerived: false
     kmsHttpEndpoint: ""
     kmsKeyId: ""
+    kmsHttpAllowedKeys: ""
     kmsTimeoutSeconds: 5
     kmsDekCacheTtlSeconds: 60
     s3SseMode: "none"
     s3SseKmsKeyId: ""
     auditHmacKid: "hmac-v1"
+    auditChainAllowUnkeyedLegacy: false
     modelEgressMode: "off"
     modelEgressAllowlist: ""
     modelEgressDenyPrivateIps: false
@@ -266,7 +299,12 @@ secrets:
     kmsVaultToken: KMS_VAULT_TOKEN
     kmsHttpToken: KMS_HTTP_TOKEN
     auditHmacKey: AUDIT_HMAC_KEY
+    auditHmacVerifyKeys: AUDIT_HMAC_VERIFY_KEYS
     cryptoSm2PrivateKey: CRYPTO_SM2_PRIVATE_KEY
+    cryptoSm2PreviousKeys: CRYPTO_SM2_PREVIOUS_KEYS
+    opensearchPassword: OPENSEARCH_PASSWORD
+    opensearchApiKey: OPENSEARCH_API_KEY
+    externalParserApiKey: EXTERNAL_PARSER_API_KEY
   # Inline secret values used only when secrets.create=true (never commit real secrets).
   values:
     databaseUrl: ""
@@ -292,7 +330,12 @@ secrets:
     kmsVaultToken: ""
     kmsHttpToken: ""
     auditHmacKey: ""
+    auditHmacVerifyKeys: ""
     cryptoSm2PrivateKey: ""
+    cryptoSm2PreviousKeys: ""
+    opensearchPassword: ""
+    opensearchApiKey: ""
+    externalParserApiKey: ""
 
 api:
   replicaCount: 2
@@ -531,6 +574,7 @@ web:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  topologySpreadConstraints: []
 
 hooks:
   migrate:

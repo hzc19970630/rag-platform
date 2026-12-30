@@ -1,8 +1,22 @@
 # High-Availability (B1) Compose Topology
 #
-# Isolated self-contained HA stack for active-active API/Worker replicas,
-# PostgreSQL streaming primary/standby with WAL archive, 3-Sentinel Valkey
-# failover, and 4-node Erasure-Coded MinIO behind edgeproxy load balancers.
+# Architectural note:
+#   This file defines a single-host HA failover drill topology designed to
+#   exercise active-active API/Worker replicas, PostgreSQL streaming primary +
+#   hot standby with manual standby promotion (`promote-standby.sh`), 3-Sentinel
+#   Valkey automatic failover, and 4-node Erasure-Coded MinIO behind edgeproxy
+#   load balancers. For multi-node production HA, deploy the Kubernetes Helm
+#   chart (`deploy/helm/rag-platform/`) backed by managed/operator HA databases
+#   (e.g. Patroni / CloudNativePG). At scale, `SEARCH_BACKEND=postgres_fts` or
+#   `SEARCH_BACKEND=opensearch` is recommended for zero-REINDEX PostgreSQL
+#   failover (ParadeDB pg_search BM25 indexes require REINDEX after promotion).
+#
+# Network isolation:
+#   `backend` is declared `internal: true` (zero external internet egress).
+#   `docreader`, `tablehouse`, `s3-lb`, Postgres, Valkey, MinIO, migrate, and
+#   seed attach ONLY to `backend`. `api-*`, `worker-*`, and `api-lb` attach to
+#   both `backend` (internal service traffic) and `frontend` (outbound LLM/IdP
+#   egress and published host ports).
 #
 # Usage:
 #   COMPOSE_PROJECT_NAME=rag-b1-ha docker compose --env-file .env.example \
@@ -74,13 +88,13 @@ x-minio-common: &minio-common
     timeout: 3s
     retries: 15
     start_period: 10s
+  networks:
+    - backend
   restart: unless-stopped
 
 x-sentinel-common: &sentinel-common
   image: valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1
   entrypoint: ["/usr/local/bin/sentinel-entrypoint.sh"]
-  volumes:
-    - ../valkey/sentinel-entrypoint.sh:/usr/local/bin/sentinel-entrypoint.sh:ro
   depends_on:
     valkey-primary:
       condition: service_healthy
@@ -91,6 +105,8 @@ x-sentinel-common: &sentinel-common
     interval: 3s
     timeout: 2s
     retries: 15
+  networks:
+    - backend
   restart: unless-stopped
 
 x-api-depends: &runtime-depends
@@ -149,6 +165,8 @@ services:
       timeout: 3s
       retries: 20
       start_period: 10s
+    networks:
+      - backend
     restart: unless-stopped
 
   pg-standby:
@@ -188,6 +206,8 @@ services:
       timeout: 3s
       retries: 20
       start_period: 15s
+    networks:
+      - backend
     restart: unless-stopped
 
   valkey-primary:
@@ -208,6 +228,8 @@ services:
       interval: 3s
       timeout: 2s
       retries: 15
+    networks:
+      - backend
     restart: unless-stopped
 
   valkey-replica:
@@ -234,11 +256,16 @@ services:
       interval: 3s
       timeout: 2s
       retries: 15
+    networks:
+      - backend
     restart: unless-stopped
 
   valkey-sentinel-1:
     <<: *sentinel-common
     hostname: valkey-sentinel-1
+    volumes:
+      - ../valkey/sentinel-entrypoint.sh:/usr/local/bin/sentinel-entrypoint.sh:ro
+      - valkey-sentinel-1-data:/data
     environment:
       SENTINEL_MONITOR_HOST: valkey-primary
       SENTINEL_MONITOR_PORT: "6379"
@@ -249,6 +276,9 @@ services:
   valkey-sentinel-2:
     <<: *sentinel-common
     hostname: valkey-sentinel-2
+    volumes:
+      - ../valkey/sentinel-entrypoint.sh:/usr/local/bin/sentinel-entrypoint.sh:ro
+      - valkey-sentinel-2-data:/data
     environment:
       SENTINEL_MONITOR_HOST: valkey-primary
       SENTINEL_MONITOR_PORT: "6379"
@@ -259,6 +289,9 @@ services:
   valkey-sentinel-3:
     <<: *sentinel-common
     hostname: valkey-sentinel-3
+    volumes:
+      - ../valkey/sentinel-entrypoint.sh:/usr/local/bin/sentinel-entrypoint.sh:ro
+      - valkey-sentinel-3-data:/data
     environment:
       SENTINEL_MONITOR_HOST: valkey-primary
       SENTINEL_MONITOR_PORT: "6379"
@@ -300,6 +333,8 @@ services:
       EDGEPROXY_HEALTH_INTERVAL: 1s
       EDGEPROXY_HEALTH_TIMEOUT: 1500ms
       EDGEPROXY_PRESERVE_HOST: "true"
+      EDGEPROXY_RESPONSE_HEADER_TIMEOUT: ${EDGEPROXY_RESPONSE_HEADER_TIMEOUT:-300s}
+      EDGEPROXY_UNHEALTHY_THRESHOLD: ${EDGEPROXY_UNHEALTHY_THRESHOLD:-3}
     depends_on:
       minio-1:
         condition: service_healthy
@@ -314,6 +349,8 @@ services:
       interval: 3s
       timeout: 2s
       retries: 15
+    networks:
+      - backend
     restart: unless-stopped
 
   docreader:
@@ -343,6 +380,9 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+    # Strict zero-egress sandbox: docreader attaches ONLY to the internal backend network.
+    networks:
+      - backend
     restart: unless-stopped
 
   tablehouse:
@@ -378,6 +418,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+    networks:
+      - backend
     restart: unless-stopped
 
   migrate:
@@ -394,6 +436,8 @@ services:
         condition: service_healthy
       pg-standby:
         condition: service_healthy
+    networks:
+      - backend
     restart: "no"
 
   seed:
@@ -408,6 +452,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+    networks:
+      - backend
     restart: "no"
 
   api-1:
@@ -427,6 +473,9 @@ services:
       timeout: 3s
       retries: 20
       start_period: 10s
+    networks:
+      - backend
+      - frontend
     restart: unless-stopped
 
   api-2:
@@ -446,6 +495,9 @@ services:
       timeout: 3s
       retries: 20
       start_period: 10s
+    networks:
+      - backend
+      - frontend
     restart: unless-stopped
 
   worker-1:
@@ -459,6 +511,9 @@ services:
       <<: *app-env
     depends_on:
       <<: *runtime-depends
+    networks:
+      - backend
+      - frontend
     restart: unless-stopped
 
   worker-2:
@@ -472,6 +527,9 @@ services:
       <<: *app-env
     depends_on:
       <<: *runtime-depends
+    networks:
+      - backend
+      - frontend
     restart: unless-stopped
 
   api-lb:
@@ -488,6 +546,8 @@ services:
       EDGEPROXY_HEALTH_INTERVAL: 1s
       EDGEPROXY_HEALTH_TIMEOUT: 1500ms
       EDGEPROXY_PRESERVE_HOST: "true"
+      EDGEPROXY_RESPONSE_HEADER_TIMEOUT: ${EDGEPROXY_RESPONSE_HEADER_TIMEOUT:-300s}
+      EDGEPROXY_UNHEALTHY_THRESHOLD: ${EDGEPROXY_UNHEALTHY_THRESHOLD:-3}
     ports:
       - "127.0.0.1:${HA_API_PORT:-18082}:8080"
     depends_on:
@@ -500,6 +560,9 @@ services:
       interval: 3s
       timeout: 2s
       retries: 15
+    networks:
+      - backend
+      - frontend
     restart: unless-stopped
 
 volumes:
@@ -508,7 +571,15 @@ volumes:
   pg-wal-archive:
   valkey-primary-data:
   valkey-replica-data:
+  valkey-sentinel-1-data:
+  valkey-sentinel-2-data:
+  valkey-sentinel-3-data:
   minio-1-data:
   minio-2-data:
   minio-3-data:
   minio-4-data:
+
+networks:
+  backend:
+    internal: true
+  frontend:

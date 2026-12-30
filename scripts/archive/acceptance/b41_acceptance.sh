@@ -12,7 +12,7 @@ if [[ -f .env ]]; then
   set +a
 fi
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$repo_root"
 
 fail() { printf 'B41 acceptance failed: %s\n' "$*" >&2; exit 1; }

@@ -375,11 +375,41 @@ docreader receives ZERO secret env vars; tablehouse receives only S3 credentials
       name: {{ $secretName }}
       key: {{ $keys.auditHmacKey }}
       optional: true
+- name: AUDIT_HMAC_VERIFY_KEYS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.auditHmacVerifyKeys }}
+      optional: true
 - name: CRYPTO_SM2_PRIVATE_KEY
   valueFrom:
     secretKeyRef:
       name: {{ $secretName }}
       key: {{ $keys.cryptoSm2PrivateKey }}
+      optional: true
+- name: CRYPTO_SM2_PREVIOUS_KEYS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.cryptoSm2PreviousKeys }}
+      optional: true
+- name: OPENSEARCH_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.opensearchPassword }}
+      optional: true
+- name: OPENSEARCH_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.opensearchApiKey }}
+      optional: true
+- name: EXTERNAL_PARSER_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.externalParserApiKey }}
       optional: true
 {{- end -}}
 

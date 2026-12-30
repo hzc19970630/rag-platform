@@ -114,11 +114,12 @@ tablehouse:
     minReplicas: 2
     maxReplicas: 6
 
-# The frontend ships as a static bundle (rag-platform-web-<version>.tar.gz)
-# served from CDN/external Nginx rather than a published GHCR container image.
-# Keep web.enabled=false by default to avoid Day-1 ImagePullBackOff; build and
-# push a custom image from web/Dockerfile.prod before setting web.enabled=true
-# (and uncommenting the "/" web route under ingress.hosts below).
+# The frontend ships both as a static bundle (rag-platform-web-<version>.tar.gz)
+# for CDN/external Nginx and as a signed GHCR container image
+# (ghcr.io/hzc19970630/rag-platform/web:<version>, built from web/Dockerfile.prod).
+# Keep web.enabled=false if serving the static bundle externally, or set
+# web.enabled=true (and uncomment the "/" web route under ingress.hosts below)
+# to run the signed Nginx workbench container in-cluster.
 web:
   enabled: false
   replicaCount: 2
