@@ -39,4 +39,56 @@ describe("VirtualMessageList", () => {
     expect(screen.queryByText("row-0")).not.toBeInTheDocument();
     expect(screen.getByText("row-99")).toBeInTheDocument();
   });
+
+  it("does not yank scroll to bottom when rows grow while autoScrollKey stays unchanged", async () => {
+    const scrollToSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      writable: true,
+      value: scrollToSpy,
+    });
+    try {
+      const { rerender } = render(
+        <VirtualMessageList
+          rows={rows}
+          estimateSize={50}
+          autoScrollKey="k1"
+          renderRow={(row) => <div data-testid="message-row">{row.label}</div>}
+        />,
+      );
+
+      await waitFor(() => {
+        expect(scrollToSpy).toHaveBeenCalled();
+      });
+      const initialCalls = scrollToSpy.mock.calls.length;
+
+      // Appending a new row while autoScrollKey stays unchanged (user scrolled up)
+      // must NOT trigger another scrollTo call.
+      const extendedRows = [...rows, { key: "row-100", label: "row-100" }];
+      rerender(
+        <VirtualMessageList
+          rows={extendedRows}
+          estimateSize={50}
+          autoScrollKey="k1"
+          renderRow={(row) => <div data-testid="message-row">{row.label}</div>}
+        />,
+      );
+      expect(scrollToSpy).toHaveBeenCalledTimes(initialCalls);
+
+      // Updating autoScrollKey (user pinned to bottom) triggers scroll to the new end.
+      rerender(
+        <VirtualMessageList
+          rows={extendedRows}
+          estimateSize={50}
+          autoScrollKey="k2"
+          renderRow={(row) => <div data-testid="message-row">{row.label}</div>}
+        />,
+      );
+      await waitFor(() => {
+        expect(scrollToSpy.mock.calls.length).toBeGreaterThan(initialCalls);
+      });
+    } finally {
+      delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+    }
+  });
 });

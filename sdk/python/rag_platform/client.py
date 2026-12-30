@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import math
 import random
 import time
 import urllib.parse
@@ -117,8 +118,16 @@ class RagClient:
 
         def handle(event: dict[str, Any]) -> None:
             nonlocal last_sequence, has_final_answer, complete, tail_timeout, result
+            if complete:
+                return
             raw_seq = event.get("sequence")
-            sequence = int(raw_seq) if isinstance(raw_seq, (int, float)) and not isinstance(raw_seq, bool) else 0
+            sequence = (
+                int(raw_seq)
+                if isinstance(raw_seq, (int, float))
+                and not isinstance(raw_seq, bool)
+                and math.isfinite(raw_seq)
+                else 0
+            )
             event_type = event.get("type")
             if event_type != "error" and sequence > 0 and sequence <= last_sequence:
                 return

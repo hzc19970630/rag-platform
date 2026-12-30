@@ -368,4 +368,47 @@ describe("streamAnswer", () => {
     expect(phases).toContain("reconnecting");
     expect(String(fetchMock.mock.calls[1][0])).toContain("/requests/req-1/events?stream=1&after=3");
   });
+
+  it("ignores trailing events after complete and throws AbortError even with empty reconnectDelaysMs", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      sseResponse([
+        eventBlock(1, "answer", { content: "done", status: "COMPLETED" }),
+        eventBlock(2, "complete", { status: "COMPLETED" }),
+        eventBlock(3, "delta", { delta: "trailing-noise" }),
+      ]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-post-complete",
+      signal: new AbortController().signal,
+      onEvent: (event) => events.push(event),
+    });
+    expect(events.map((e) => e.type)).toEqual(["answer", "complete"]);
+
+    const controller = new AbortController();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
+      new Response(new ReadableStream<Uint8Array>({
+        start(streamCtrl) {
+          controller.abort();
+          streamCtrl.enqueue(new TextEncoder().encode(eventBlock(1, "status", { state: "RETRIEVING" })));
+          streamCtrl.close();
+        },
+      }), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+    ));
+
+    await expect(
+      streamAnswer({
+        conversationId: "conv-1",
+        query: "question",
+        requestId: "req-abort-no-delay",
+        signal: controller.signal,
+        reconnectDelaysMs: [],
+        onEvent: () => undefined,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+  });
 });

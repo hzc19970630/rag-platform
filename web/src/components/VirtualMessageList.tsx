@@ -22,9 +22,20 @@ export function VirtualMessageList<Row extends VirtualRow>(props: {
   const totalSize = virtualizer.getTotalSize();
   const virtualRows = virtualizer.getVirtualItems();
 
+  const prevAutoScrollKeyRef = useRef<unknown>(undefined);
+  const hasScrolledInitialRef = useRef(false);
+
   useEffect(() => {
     if (props.rows.length === 0) return;
-    virtualizer.scrollToIndex(props.rows.length - 1, { align: "end" });
+    if (props.autoScrollKey === undefined) {
+      virtualizer.scrollToIndex(props.rows.length - 1, { align: "end" });
+      return;
+    }
+    if (!hasScrolledInitialRef.current || prevAutoScrollKeyRef.current !== props.autoScrollKey) {
+      hasScrolledInitialRef.current = true;
+      prevAutoScrollKeyRef.current = props.autoScrollKey;
+      virtualizer.scrollToIndex(props.rows.length - 1, { align: "end" });
+    }
   }, [props.autoScrollKey, props.rows.length, virtualizer]);
 
   return (

@@ -21,19 +21,31 @@ export const SIDEBAR_MAX_WIDTH = 320;
 
 export const clampSidebarWidth = (width: number) => Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)));
 
+function readInitialLanguage(): Language {
+  try {
+    return (localStorage.getItem("rag-language") as Language | null) ?? "zh-CN";
+  } catch {
+    return "zh-CN";
+  }
+}
+
 export const usePreferences = create<PreferencesState>()(
   persist(
     (set) => ({
       themeMode: "system",
       sidebarCollapsed: false,
       sidebarWidth: 260,
-      language: (localStorage.getItem("rag-language") as Language | null) ?? "zh-CN",
+      language: readInitialLanguage(),
       setThemeMode: (themeMode) => set({ themeMode }),
       setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
       setSidebarWidth: (sidebarWidth) => set({ sidebarWidth: clampSidebarWidth(sidebarWidth) }),
       setLanguage: (language) => {
-        localStorage.setItem("rag-language", language);
-        void i18n.changeLanguage(language);
+        try {
+          localStorage.setItem("rag-language", language);
+        } catch {
+          // Ignore storage errors in restricted environments.
+        }
+        void i18n.changeLanguage(language).catch(() => undefined);
         set({ language });
       },
     }),

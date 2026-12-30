@@ -16,6 +16,7 @@ const localeLoaders: Record<SupportedLanguage, () => Promise<LocaleBundle>> = {
 };
 
 const inFlightLoads = new Map<SupportedLanguage, Promise<LocaleBundle>>();
+let languageChangeSeq = 0;
 
 export function normalizeLanguage(language: string | null | undefined): SupportedLanguage {
   if (language === "en-US" || language?.toLowerCase().startsWith("en")) {
@@ -67,13 +68,18 @@ export async function ensureLanguageLoaded(language: string): Promise<SupportedL
 }
 
 export async function setLanguage(language: string): Promise<SupportedLanguage> {
-  const target = await ensureLanguageLoaded(language);
+  const target = normalizeLanguage(language);
+  const seq = ++languageChangeSeq;
+  await fetchLocaleBundle(target);
+  if (seq !== languageChangeSeq) {
+    return normalizeLanguage(i18n.language);
+  }
   try {
     globalThis.localStorage?.setItem(LANGUAGE_STORAGE_KEY, target);
   } catch {
     // Ignore storage errors in restricted environments.
   }
-  await i18n.changeLanguage(target);
+  await baseChangeLanguage(target);
   return target;
 }
 
@@ -130,11 +136,18 @@ i18n.changeLanguage = (async (
   callback?: Parameters<typeof i18n.changeLanguage>[1],
 ) => {
   const target = normalizeLanguage(lng ?? i18n.language);
+  const seq = ++languageChangeSeq;
   try {
     await fetchLocaleBundle(target);
   } catch (error) {
-    callback?.(error as Error, i18n.t);
+    if (seq === languageChangeSeq) {
+      callback?.(error as Error, i18n.t);
+    }
     throw error;
+  }
+  if (seq !== languageChangeSeq) {
+    callback?.(null, i18n.t);
+    return i18n.t;
   }
   return baseChangeLanguage(target, callback);
 }) as typeof i18n.changeLanguage;

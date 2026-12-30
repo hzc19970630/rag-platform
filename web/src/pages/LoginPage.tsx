@@ -24,10 +24,14 @@ export function resolvePostLoginRedirect(from: unknown, fallback = "/knowledge-b
     return fallback;
   }
   if (/[\u0000-\u001f\u007f]/.test(trimmed)) return fallback;
+  const pathPart = trimmed.split(/[?#]/, 1)[0];
+  if (pathPart.includes("\\")) return fallback;
   try {
     const parsed = new URL(trimmed, "https://app.local");
     if (parsed.origin !== "https://app.local") return fallback;
-    if (parsed.pathname === "/login" || parsed.pathname.startsWith("/login/")) return fallback;
+    if (!parsed.pathname.startsWith("/") || parsed.pathname.startsWith("//")) return fallback;
+    const normalizedPath = parsed.pathname.toLowerCase();
+    if (normalizedPath === "/login" || normalizedPath.startsWith("/login/")) return fallback;
     return `${parsed.pathname}${parsed.search}${parsed.hash}`;
   } catch {
     return fallback;

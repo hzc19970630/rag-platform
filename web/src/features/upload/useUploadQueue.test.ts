@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { abortUploadSession, uploadSessionPart } from "../../api/client";
+import { abortUploadSession, completeUploadSession, uploadSessionPart } from "../../api/client";
 import { createUploadJobs, resumeKey, summarizeJobs, useUploadQueue } from "./useUploadQueue";
 
 vi.mock("../../api/client", () => ({
@@ -127,5 +127,38 @@ describe("upload queue helpers", () => {
       result.current.cancel(jobId);
     });
     expect(result.current.jobs).toHaveLength(0);
+  });
+
+  it("forwards abort signal to completeUploadSession and does not mark a canceled job done", async () => {
+    let completeSignal: AbortSignal | undefined;
+    let resolveComplete!: () => void;
+    vi.mocked(completeUploadSession).mockImplementationOnce((_id, signal) => {
+      completeSignal = signal;
+      return new Promise((resolve) => {
+        resolveComplete = () => resolve({} as never);
+      });
+    });
+
+    const onUploaded = vi.fn();
+    const { result } = renderHook(() => useUploadQueue({ knowledgeBaseId: "kb-1", folderId: "", onUploaded }));
+    await act(async () => {
+      result.current.enqueue([makeFile("completing.pdf", 8)]);
+    });
+
+    await waitFor(() => expect(completeSignal).toBeDefined());
+    const jobId = result.current.jobs[0].id;
+
+    await act(async () => {
+      result.current.cancel(jobId);
+    });
+    expect(completeSignal?.aborted).toBe(true);
+
+    // Even if the in-flight complete call still resolves, the canceled job must stay canceled.
+    await act(async () => {
+      resolveComplete();
+      await Promise.resolve();
+    });
+    expect(result.current.jobs[0]?.status).toBe("canceled");
+    expect(onUploaded).not.toHaveBeenCalled();
   });
 });

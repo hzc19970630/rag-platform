@@ -27,6 +27,7 @@ from rag_platform_mcp.cli import (
     _SafeRedirectHandler,
     _forward_signal,
     _read_bounded,
+    default_base_url,
     ensure_binary,
     parse_sha256sums,
     resolve_asset_name,
@@ -266,6 +267,31 @@ class LauncherTests(unittest.TestCase):
         self.assertIsNotNone(redirected)
         assert redirected is not None
         self.assertEqual(redirected.full_url, "https://objects.githubusercontent.com/release/SHA256SUMS")
+
+    def test_rejects_invalid_release_repo_and_symlinked_cache_entries(self) -> None:
+        for bad_repo in ("../../evil/repo", "owner/repo/extra", "owner"):
+            with self.assertRaisesRegex(ValueError, "Invalid RAG_MCP_RELEASE_REPO"):
+                default_base_url("v0.5.0", env={"RAG_MCP_RELEASE_REPO": bad_repo})
+        self.assertEqual(
+            default_base_url("v0.5.0", env={"RAG_MCP_RELEASE_REPO": "my-org/rag-platform"}),
+            "https://github.com/my-org/rag-platform/releases/download/v0.5.0",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = resolve_asset_name("v0.5.0")
+            real_bin = Path(tmp) / "real-bin"
+            real_bin.write_bytes(b"fake")
+            target = Path(tmp) / asset
+            try:
+                target.symlink_to(real_bin)
+            except OSError:
+                # Windows without SeCreateSymbolicLinkPrivilege: verify via mock is_symlink.
+                with mock.patch.object(Path, "is_symlink", return_value=True):
+                    with self.assertRaisesRegex(RuntimeError, "Refusing symlinked cached binary"):
+                        ensure_binary(env={"RAG_MCP_VERSION": "v0.5.0", "RAG_MCP_CACHE_DIR": tmp})
+                return
+            with self.assertRaisesRegex(RuntimeError, "Refusing symlinked cached binary"):
+                ensure_binary(env={"RAG_MCP_VERSION": "v0.5.0", "RAG_MCP_CACHE_DIR": tmp})
 
     def test_live_binary_stdio_tools_list(self) -> None:
         real_bin = os.environ.get("RAG_MCP_TEST_BINARY", "").strip()

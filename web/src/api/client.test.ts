@@ -197,6 +197,9 @@ describe("api client", () => {
     expect(isSafeInlinePreviewMime("text/html; charset=utf-8")).toBe(false);
     expect(isSafeInlinePreviewMime("image/svg+xml")).toBe(false);
     expect(isSafeInlinePreviewMime("application/xhtml+xml")).toBe(false);
+    expect(isSafeInlinePreviewMime("text/plain; charset=utf-8, text/html")).toBe(false);
+    expect(isSafeInlinePreviewMime("APPLICATION/PDF")).toBe(true);
+    expect(isSafeInlinePreviewMime("")).toBe(false);
 
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
     const createdBlobs: Blob[] = [];
@@ -334,5 +337,63 @@ describe("api client", () => {
     expect(instances[0].timeout).toBe(UPLOAD_TIMEOUT_MS);
     expect(instances[0].url).toContain("/uploads/upl%2Fa%20b/parts/1");
     expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+  });
+
+  it("forces safe attachment download when Content-Type header is comma-smuggled or missing", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const createdBlobs: Blob[] = [];
+    const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
+      createdBlobs.push(obj as Blob);
+      return `blob:mock-${createdBlobs.length}`;
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+
+    try {
+      vi.stubGlobal("fetch", vi
+        .fn()
+        .mockResolvedValueOnce(new Response("<script>alert(1)</script>", {
+          status: 200,
+          headers: { "Content-Type": "text/plain; charset=utf-8, text/html" },
+        }))
+        .mockResolvedValueOnce(new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), { status: 200 })));
+
+      await openDocumentPreview("doc-smuggled");
+      await openDocumentPreview("doc-missing-ct");
+
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(createdBlobs.map((b) => b.type)).toEqual([
+        "application/octet-stream",
+        "application/octet-stream",
+      ]);
+    } finally {
+      openSpy.mockRestore();
+      createUrlSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("cancels the SSE reader cleanly when aborted mid-stream", async () => {
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const controller = new AbortController();
+    const fakeBody = {
+      getReader: () => ({
+        read: vi.fn(async () => {
+          controller.abort();
+          return { done: false, value: new TextEncoder().encode("event: status\ndata: {\"sequence\":1,\"type\":\"status\",\"data\":{}}\n\n") };
+        }),
+        cancel: cancelSpy,
+        releaseLock: vi.fn(),
+      }),
+    };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "text/event-stream" }),
+      body: fakeBody,
+    } as unknown as Response));
+
+    await streamGet("/requests/req-cancel/events", () => undefined, { signal: controller.signal });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
   });
 });

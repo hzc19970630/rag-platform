@@ -111,6 +111,7 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
     const controller = new AbortController();
     controllers.current.set(job.id, controller);
     running.current.add(job.id);
+    const isCurrent = () => mounted.current && !controller.signal.aborted && controllers.current.get(job.id) === controller;
     patch(job.id, { status: "running", progress: 0, uploadedBytes: 0, error: "" });
     let session: UploadSession | undefined;
     try {
@@ -118,8 +119,8 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
       localStorage.removeItem(key);
       if (storedId) {
         try {
-          const resumed = await getUploadSession(storedId);
-          if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
+          const resumed = await getUploadSession(storedId, controller.signal);
+          if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
           if (resumed.status === "completed") {
             patch(job.id, { status: "done", progress: 1, uploadedBytes: job.size });
             await uploaded();
@@ -131,7 +132,7 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
           session = undefined;
         }
       }
-      if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
+      if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
       if (!session) {
         session = await createUploadSession(kbId, {
           filename: job.file.name,
@@ -139,18 +140,19 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
           mimeType: job.file.type,
           folderId: currentFolder || undefined,
           tagNames: job.tagNames && job.tagNames.length > 0 ? job.tagNames : undefined,
-        }, `web-${randomUUID()}`);
-        if (controller.signal.aborted) {
+        }, `web-${randomUUID()}`, controller.signal);
+        if (!isCurrent()) {
           void abortUploadSession(session.id).catch(() => undefined);
           throw new DOMException("upload aborted", "AbortError");
         }
       }
       localStorage.setItem(key, session.id);
       patch(job.id, { uploadId: session.id });
-      let parts = session.parts ?? (await getUploadSession(session.id)).parts ?? [];
-      if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
+      let parts = session.parts ?? (await getUploadSession(session.id, controller.signal)).parts ?? [];
+      if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
       if (session.transport === "direct" && parts.some((part) => !part.uploaded && !part.url)) {
-        session = await refreshUploadPartURLs(session.id);
+        session = await refreshUploadPartURLs(session.id, controller.signal);
+        if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
         parts = session.parts ?? [];
       }
       const uploadedBefore = parts.filter((part) => part.uploaded).reduce((sum, part) => sum + part.sizeBytes, 0);
@@ -158,9 +160,10 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
       patch(job.id, { uploadedBytes, progress: job.size > 0 ? uploadedBytes / job.size : 0 });
       for (const part of parts) {
         if (part.uploaded) continue;
-        if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
+        if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
         const blob = partSlice(job.file, session.partSize, part.number);
         const send = (url?: string) => uploadSessionPart(session!, part, url, blob, (loaded) => {
+          if (!isCurrent()) return;
           patch(job.id, {
             uploadedBytes: uploadedBytes + loaded,
             progress: job.size > 0 ? (uploadedBytes + loaded) / job.size : 0,
@@ -171,18 +174,21 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
         } catch (cause) {
           if (controller.signal.aborted) throw cause;
           // Presigned URLs expire; re-sign once and retry the same part.
-          session = await refreshUploadPartURLs(session.id);
+          session = await refreshUploadPartURLs(session.id, controller.signal);
+          if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
           const refreshed = session.parts?.find((candidate) => candidate.number === part.number);
           await send(refreshed?.url);
         }
         uploadedBytes += part.sizeBytes;
+        if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
         patch(job.id, { uploadedBytes, progress: job.size > 0 ? uploadedBytes / job.size : 0 });
       }
-      if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
-      await completeUploadSession(session.id);
+      if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
+      await completeUploadSession(session.id, controller.signal);
+      if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
       localStorage.removeItem(key);
       patch(job.id, { status: "done", progress: 1, uploadedBytes: job.size });
-      if (mounted.current) await uploaded();
+      if (isCurrent()) await uploaded();
     } catch (cause) {
       if (controllers.current.get(job.id) === controller) {
         if (controller.signal.aborted || (cause instanceof DOMException && cause.name === "AbortError")) {

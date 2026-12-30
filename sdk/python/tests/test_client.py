@@ -287,3 +287,20 @@ def test_safe_get_retries_transient_errors_while_post_does_not() -> None:
             api.search("hello", "kb1")
         assert err.value.status == 503
     assert post_attempts == 1
+
+
+def test_ask_ignores_post_complete_events_and_handles_non_finite_sequence() -> None:
+    sse = (
+        'event: delta\ndata: {"request_id":"r1","sequence":NaN,"type":"delta","data":{"delta":"ok"}}\n\n'
+        'event: complete\ndata: {"request_id":"r1","sequence":2,"type":"complete","data":{"status":"COMPLETED"}}\n\n'
+        'event: delta\ndata: {"request_id":"r1","sequence":3,"type":"delta","data":{"delta":"-trailing"}}\n\n'
+    ).encode()
+    deltas: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(handler)) as api:
+        res = api.ask("hi", session_id="s1", request_id="r1", on_delta=deltas.append)
+    assert res.content == "ok"
+    assert deltas == ["ok"]

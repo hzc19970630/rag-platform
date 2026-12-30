@@ -280,25 +280,42 @@ export type UploadSessionInput = {
   tagNames?: string[];
 };
 
-export function createUploadSession(knowledgeBaseId: string, input: UploadSessionInput, idempotencyKey: string): Promise<UploadSession> {
+export function createUploadSession(
+  knowledgeBaseId: string,
+  input: UploadSessionInput,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<UploadSession> {
   return api<UploadSession>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/uploads`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
     body: JSON.stringify(input),
     timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    signal,
   });
 }
 
-export function getUploadSession(uploadId: string): Promise<UploadSession> {
-  return api<UploadSession>(`/uploads/${encodeURIComponent(uploadId)}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+export function getUploadSession(uploadId: string, signal?: AbortSignal): Promise<UploadSession> {
+  return api<UploadSession>(`/uploads/${encodeURIComponent(uploadId)}`, {
+    timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    signal,
+  });
 }
 
-export function refreshUploadPartURLs(uploadId: string): Promise<UploadSession> {
-  return api<UploadSession>(`/uploads/${encodeURIComponent(uploadId)}/urls`, { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+export function refreshUploadPartURLs(uploadId: string, signal?: AbortSignal): Promise<UploadSession> {
+  return api<UploadSession>(`/uploads/${encodeURIComponent(uploadId)}/urls`, {
+    method: "POST",
+    timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    signal,
+  });
 }
 
-export function completeUploadSession(uploadId: string): Promise<DocumentView> {
-  return api<DocumentView>(`/uploads/${encodeURIComponent(uploadId)}/complete`, { method: "POST", timeoutMs: UPLOAD_TIMEOUT_MS });
+export function completeUploadSession(uploadId: string, signal?: AbortSignal): Promise<DocumentView> {
+  return api<DocumentView>(`/uploads/${encodeURIComponent(uploadId)}/complete`, {
+    method: "POST",
+    timeoutMs: UPLOAD_TIMEOUT_MS,
+    signal,
+  });
 }
 
 export function abortUploadSession(uploadId: string): Promise<void> {
@@ -396,6 +413,9 @@ const SAFE_INLINE_PREVIEW_MIMES = new Set([
 ]);
 
 function normalizeMimeType(raw: string): string {
+  // Reject multi-value Content-Type headers (e.g. "text/plain; charset=utf-8, text/html")
+  // so header-smuggling proxies cannot spoof an allowlisted MIME prefix.
+  if (raw.includes(",")) return "";
   return raw.split(";")[0].trim().toLowerCase();
 }
 
@@ -407,14 +427,26 @@ function sanitizeDownloadFilename(name: string): string {
   return name.replace(/[/\\]/g, "_").trim() || "download.bin";
 }
 
+function canonicalInlinePreviewMime(effectiveMime: string, rawHeader: string): string {
+  if (effectiveMime === "text/plain") {
+    const charsetMatch = /;\s*charset\s*=\s*"?([a-zA-Z0-9._-]+)"?/i.exec(rawHeader);
+    if (charsetMatch?.[1]) {
+      return `text/plain;charset=${charsetMatch[1].toLowerCase()}`;
+    }
+  }
+  return effectiveMime;
+}
+
 export function openDocumentPreview(documentId: string): Promise<void> {
   return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS }, async (timedInit) => {
     const response = await request(`/documents/${encodeURIComponent(documentId)}/preview`, timedInit);
     if (!response.ok) throw await toApiError(response);
     const blob = await response.blob();
-    const headerMime = normalizeMimeType(response.headers.get("Content-Type") ?? "");
+    const rawHeader = response.headers.get("Content-Type") ?? "";
+    const headerHasComma = rawHeader.includes(",");
+    const headerMime = normalizeMimeType(rawHeader);
     const blobMime = normalizeMimeType(blob.type ?? "");
-    const effectiveMime = blobMime || headerMime;
+    const effectiveMime = headerHasComma ? "" : (blobMime || headerMime);
     const mimeMismatch = Boolean(blobMime && headerMime && blobMime !== headerMime);
     if (!effectiveMime || mimeMismatch || !SAFE_INLINE_PREVIEW_MIMES.has(effectiveMime)) {
       const disposition = response.headers.get("Content-Disposition") ?? "";
@@ -428,9 +460,10 @@ export function openDocumentPreview(documentId: string): Promise<void> {
       triggerBlobDownload(safeBlob, filename);
       return;
     }
-    const inlineBlob = blobMime === effectiveMime
+    const targetMime = canonicalInlinePreviewMime(effectiveMime, rawHeader || blob.type || "");
+    const inlineBlob = blob.type === targetMime
       ? blob
-      : blob.slice(0, blob.size, headerMime === effectiveMime ? (response.headers.get("Content-Type") || effectiveMime) : effectiveMime);
+      : blob.slice(0, blob.size, targetMime);
     const url = URL.createObjectURL(inlineBlob);
     window.open(url, "_blank", "noopener,noreferrer");
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
@@ -456,7 +489,7 @@ export function downloadDocument(documentId: string, filename: string): Promise<
     const url = URL.createObjectURL(safeBlob);
     const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = filename;
+    anchor.download = sanitizeDownloadFilename(filename);
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
@@ -512,11 +545,15 @@ async function consumeSSE(response: Response, onEvent: (event: StreamEvent) => v
   if (!reader) throw new Error("当前浏览器不支持流式响应");
   const decoder = new TextDecoder();
   let buffer = "";
+  let finished = false;
   try {
     for (;;) {
       if (signal?.aborted) return;
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        finished = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       buffer = drainSSEBuffer(buffer, onEvent, false);
     }
@@ -525,6 +562,9 @@ async function consumeSSE(response: Response, onEvent: (event: StreamEvent) => v
       drainSSEBuffer(buffer, onEvent, true);
     }
   } finally {
+    if (!finished) {
+      await reader.cancel().catch(() => undefined);
+    }
     reader.releaseLock();
   }
 }

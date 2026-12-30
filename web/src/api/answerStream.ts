@@ -25,7 +25,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   let accumulatedDelta = "";
 
   const handle = (event: StreamEvent) => {
-    if (options.signal.aborted) return;
+    if (options.signal.aborted || complete) return;
     const isError = event.type === "error";
     // tail_timeout is a non-terminal transport hint emitted with sequence=0 when
     // the server-side SSE tail budget expires; ignore it so the reconnect loop
@@ -83,6 +83,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     postError = cause;
   }
   if (complete) return;
+  if (options.signal.aborted) throw abortError();
 
   const delays = options.reconnectDelaysMs ?? defaultReconnectDelays;
   let lastError: unknown;

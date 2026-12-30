@@ -17,6 +17,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_REPO = "hzc19970630/rag-platform";
+const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SHA256_RE = /^[0-9a-fA-F]{64}$/;
 export const MAX_BINARY_BYTES = 128 * 1024 * 1024; // 128 MiB
 export const MAX_CHECKSUMS_BYTES = 1024 * 1024; // 1 MiB
@@ -76,6 +77,9 @@ export function defaultBaseUrl(version, env = process.env) {
     return override.replace(/\/+$/, "");
   }
   const repo = (env.RAG_MCP_RELEASE_REPO || DEFAULT_REPO).trim();
+  if (!REPO_RE.test(repo) || repo.includes("..")) {
+    throw new Error(`Invalid RAG_MCP_RELEASE_REPO: ${repo}`);
+  }
   const tag = normalizeVersion(version);
   return `https://github.com/${repo}/releases/download/${tag}`;
 }
@@ -188,9 +192,9 @@ async function atomicWriteFile(filePath, data, mode) {
   const dir = path.dirname(filePath);
   const name = path.basename(filePath);
   await fsp.mkdir(dir, { recursive: true });
-  const tempPath = path.join(dir, `${name}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  const tempPath = path.join(dir, `${name}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`);
   try {
-    await fsp.writeFile(tempPath, data, { mode });
+    await fsp.writeFile(tempPath, data, { mode, flag: "wx" });
     if (process.platform !== "win32" && mode !== undefined) {
       await fsp.chmod(tempPath, mode);
     }
@@ -239,9 +243,24 @@ export async function ensureBinary(options = {}) {
 
   let cachedStat = null;
   try {
-    cachedStat = fs.statSync(targetPath);
+    cachedStat = fs.lstatSync(targetPath);
   } catch {
     // Cache miss.
+  }
+
+  if (cachedStat && cachedStat.isSymbolicLink()) {
+    throw new Error(`Refusing symlinked cached binary at ${targetPath}`);
+  }
+
+  try {
+    const sidecarLstat = fs.lstatSync(sidecarPath);
+    if (sidecarLstat.isSymbolicLink()) {
+      throw new Error(`Refusing symlinked cached checksum file at ${sidecarPath}`);
+    }
+  } catch (err) {
+    if (!(err && typeof err === "object" && "code" in err && err.code === "ENOENT")) {
+      throw err;
+    }
   }
 
   if (cachedStat && cachedStat.isFile()) {

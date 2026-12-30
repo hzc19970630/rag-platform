@@ -22,6 +22,7 @@ MAX_BINARY_BYTES = 128 * 1024 * 1024  # 128 MiB
 MAX_CHECKSUMS_BYTES = 1024 * 1024  # 1 MiB
 _READ_CHUNK_SIZE = 64 * 1024  # 64 KiB
 _VERSION_RE = re.compile(r"^v[0-9A-Za-z][0-9A-Za-z._+-]*$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
 
@@ -98,6 +99,8 @@ def default_base_url(version: str, env: dict[str, str] | None = None) -> str:
     if override:
         return override.rstrip("/")
     repo = environ.get("RAG_MCP_RELEASE_REPO", DEFAULT_REPO).strip() or DEFAULT_REPO
+    if ".." in repo or not _REPO_RE.match(repo):
+        raise ValueError(f"Invalid RAG_MCP_RELEASE_REPO: {repo!r}")
     tag = normalize_version(version)
     return f"https://github.com/{repo}/releases/download/{tag}"
 
@@ -233,6 +236,11 @@ def ensure_binary(
         if not _SHA256_RE.match(pinned_raw):
             raise ValueError("Invalid RAG_MCP_SHA256 digest: expected 64 hex characters")
         pinned_digest = pinned_raw.lower()
+
+    if target.is_symlink():
+        raise RuntimeError(f"Refusing symlinked cached binary at {target}")
+    if sidecar.is_symlink():
+        raise RuntimeError(f"Refusing symlinked cached checksum file at {sidecar}")
 
     if target.is_file():
         has_sidecar = sidecar.is_file()

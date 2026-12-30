@@ -269,3 +269,47 @@ test("retry respects AbortSignal during backoff delay", async () => {
   );
   assert.equal(calls, 1);
 });
+
+test("stream cancels reader on SSE error event and ignores post-complete events", async () => {
+  let cancelled = false;
+  const errorBody = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(
+        new TextEncoder().encode(
+          'event: error\ndata: {"type":"error","sequence":1,"data":{"code":"boom","message":"failed"}}\n\n',
+        ),
+      );
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const errFetch = (() =>
+    Promise.resolve(
+      new Response(errorBody, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    )) as unknown as typeof fetch;
+
+  await assert.rejects(
+    () => client(errFetch).ask({ sessionId: "s1", question: "q" }),
+    (error: unknown) => error instanceof RagApiError && error.code === "boom",
+  );
+  assert.equal(cancelled, true);
+
+  const seenDeltas: string[] = [];
+  const trailingSse =
+    'event: delta\ndata: {"type":"delta","sequence":1,"data":{"delta":"ok"}}\n\n' +
+    'event: complete\ndata: {"type":"complete","sequence":2,"data":{"status":"COMPLETED"}}\n\n' +
+    'event: delta\ndata: {"type":"delta","sequence":3,"data":{"delta":"-after-complete"}}\n\n';
+  const okFetch = (() =>
+    Promise.resolve(
+      new Response(trailingSse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    )) as unknown as typeof fetch;
+
+  const res = await client(okFetch).ask({
+    sessionId: "s1",
+    question: "q",
+    onDelta: (d) => seenDeltas.push(d),
+  });
+  assert.equal(res.content, "ok");
+  assert.deepEqual(seenDeltas, ["ok"]);
+});

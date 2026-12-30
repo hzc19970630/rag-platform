@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   MAX_BINARY_BYTES,
+  defaultBaseUrl,
   ensureBinary,
   fetchBuffer,
   parseSha256Sums,
@@ -241,6 +242,45 @@ test("executes CLI when invoked through an npm/npx symlink", async (t) => {
 
   assert.equal(code, 0, `stderr=${stderr}`);
   assert.equal(stdout.trim(), "symlink-ok --version");
+});
+
+test("rejects invalid RAG_MCP_RELEASE_REPO and symlinked cache targets", async (t) => {
+  assert.throws(
+    () => defaultBaseUrl("v0.5.0", { RAG_MCP_RELEASE_REPO: "../../evil/repo" }),
+    /Invalid RAG_MCP_RELEASE_REPO/,
+  );
+  assert.throws(
+    () => defaultBaseUrl("v0.5.0", { RAG_MCP_RELEASE_REPO: "owner/repo/extra" }),
+    /Invalid RAG_MCP_RELEASE_REPO/,
+  );
+  assert.equal(
+    defaultBaseUrl("v0.5.0", { RAG_MCP_RELEASE_REPO: "my-org/rag-platform" }),
+    "https://github.com/my-org/rag-platform/releases/download/v0.5.0",
+  );
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rag-mcp-cache-symlink-"));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const realFile = path.join(tmpDir, "real-bin");
+  await fsp.writeFile(realFile, "fake-binary");
+  const asset = resolveAssetName("v0.5.0");
+  const linkTarget = path.join(tmpDir, asset);
+  let symlinkCreated = false;
+  try {
+    await fsp.symlink(realFile, linkTarget);
+    symlinkCreated = true;
+  } catch (err) {
+    if (process.platform === "win32" && err && (err.code === "EPERM" || err.code === "EACCES")) {
+      symlinkCreated = false;
+    } else {
+      throw err;
+    }
+  }
+  if (symlinkCreated) {
+    await assert.rejects(
+      () => ensureBinary({ env: { RAG_MCP_VERSION: "v0.5.0", RAG_MCP_CACHE_DIR: tmpDir } }),
+      /Refusing symlinked cached binary/,
+    );
+  }
 });
 
 test("executes real rag-mcp binary via wrapper and completes MCP initialize + tools/list", async (t) => {

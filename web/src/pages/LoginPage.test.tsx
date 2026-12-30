@@ -107,8 +107,12 @@ describe("ldap login form", () => {
     expect(resolvePostLoginRedirect("https://evil.example/phish")).toBe("/knowledge-bases");
     expect(resolvePostLoginRedirect("//evil.example/phish")).toBe("/knowledge-bases");
     expect(resolvePostLoginRedirect("/\\evil.example/phish")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("/..//evil.example/phish")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("/a/..//evil.example/phish")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("/..\\\\evil.example/phish")).toBe("/knowledge-bases");
     expect(resolvePostLoginRedirect("javascript:alert(1)")).toBe("/knowledge-bases");
     expect(resolvePostLoginRedirect("/login?next=/admin")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("/Login?next=/admin")).toBe("/knowledge-bases");
     expect(resolvePostLoginRedirect("/\t/evil.example")).toBe("/knowledge-bases");
     expect(resolvePostLoginRedirect(undefined)).toBe("/knowledge-bases");
   });

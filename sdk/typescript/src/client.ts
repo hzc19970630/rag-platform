@@ -134,6 +134,7 @@ export class RagClient {
     let tailTimeout = false;
 
     const handle = (event: StreamEvent) => {
+      if (complete) return;
       const sequence = typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
       if (event.type !== "error" && sequence > 0 && sequence <= lastSequence) {
         return;
@@ -236,10 +237,14 @@ export class RagClient {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let finished = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          finished = true;
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
         // Normalize CRLF and non-trailing CR to LF so \r\n\r\n proxy framing works
         // without creating false boundaries when \r\n splits across chunks.
@@ -250,6 +255,9 @@ export class RagClient {
       buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       drainSseBuffer(buffer, onEvent, true);
     } finally {
+      if (!finished) {
+        await reader.cancel().catch(() => {});
+      }
       reader.releaseLock();
     }
   }

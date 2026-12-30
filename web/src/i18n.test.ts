@@ -87,4 +87,16 @@ describe("translation resources", () => {
     expect(i18n.hasResourceBundle("en-US", "translation")).toBe(true);
     expect(i18n.t("brand", { lng: "en-US" })).toBe(enUS.brand);
   });
+
+  it("keeps the latest language when rapid language switches resolve out of order", async () => {
+    i18n.removeResourceBundle("en-US", "translation");
+    expect(i18n.language).toBe("zh-CN");
+
+    const first = i18n.changeLanguage("en-US");
+    const second = i18n.changeLanguage("zh-CN");
+    await Promise.all([first, second]);
+
+    expect(i18n.language).toBe("zh-CN");
+    expect(i18n.t("brand")).toBe(zhCN.brand);
+  });
 });
