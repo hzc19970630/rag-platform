@@ -120,3 +120,36 @@ func TestMemoryLimiterCapsMapSizeUnderRandomIPFlood(t *testing.T) {
 		t.Fatal("single-hit spray eviction must not clear active heavy-hitter budget")
 	}
 }
+
+func TestMemoryLimiterPreservesThrottledAbuserUnderTwoHitSpray(t *testing.T) {
+	now := time.Unix(3000, 0)
+	limiter := New(5)
+	limiter.now = func() time.Time { return now }
+	limiter.maxEntries = 20
+
+	// Saturate abuser-ip at limit=5.
+	for i := 0; i < 5; i++ {
+		if !limiter.Allow("abuser-ip") {
+			t.Fatalf("abuser request %d should be allowed", i+1)
+		}
+	}
+	if limiter.Allow("abuser-ip") {
+		t.Fatal("abuser-ip should now be throttled")
+	}
+
+	// Flood with 100 distinct IPs making 2 requests each (above pass-1 count<=1 threshold, below limit=5).
+	for i := 0; i < 100; i++ {
+		ip := fmt.Sprintf("203.0.113.%d", i)
+		limiter.Allow(ip)
+		limiter.Allow(ip)
+	}
+	if limiter.Allow("abuser-ip") {
+		t.Fatal("two-hit spray eviction must evict non-throttled entries before throttled abuser")
+	}
+
+	// Zero-value MemoryLimiter must not panic when AllowWithLimit is called.
+	var zero MemoryLimiter
+	if allowed, _ := zero.AllowWithLimit("k", 1); !allowed {
+		t.Fatal("zero-value MemoryLimiter first request should succeed")
+	}
+}

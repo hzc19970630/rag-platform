@@ -458,6 +458,9 @@ func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB
 		ctx = context.Background()
 	}
 	if requestTx := TxFrom(ctx); requestTx != nil {
+		if txTenant := TxTenantFrom(ctx); txTenant != "" && strings.TrimSpace(tenantID) != "" && txTenant != tenantID {
+			return fmt.Errorf("%w: active request transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, txTenant, tenantID)
+		}
 		panicked := true
 		defer func() {
 			if panicked {
@@ -471,6 +474,9 @@ func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB
 		}
 		return err
 	}
+	if db == nil {
+		return fmt.Errorf("tenant transaction: database is not configured")
+	}
 	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(db) {
 		return db.WithContext(ctx).Transaction(fn)
 	}
@@ -478,7 +484,11 @@ func InTx(ctx context.Context, db *gorm.DB, tenantID string, fn func(tx *gorm.DB
 		return err
 	}
 	if inTransaction(db) {
-		alreadyScoped := TxTenantFrom(ctx) == tenantID
+		boundTenant := TxTenantFrom(ctx)
+		if boundTenant != "" && boundTenant != tenantID {
+			return fmt.Errorf("%w: active transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, boundTenant, tenantID)
+		}
+		alreadyScoped := boundTenant == tenantID
 		return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if !alreadyScoped {
 				if err := setTenantContext(tx, tenantID); err != nil {

@@ -258,4 +258,24 @@ func TestSM4EnvelopeStrictDowngradeProtectionAndChunkSizeCap(t *testing.T) {
 	if _, err := store.Open(ctx, "docs/downgraded.bin"); err == nil {
 		t.Fatal("S3Store.Open must fail closed when X-Amz-Meta-Rag-Enc is present without RAGSM401 magic")
 	}
+
+	// Trailing unauthenticated bytes error must NOT leave plaintext cached in plainBuf for a subsequent Read.
+	appended := append(append([]byte(nil), ct...), 0x42)
+	trailR, err := OpenSM4EnvelopeStream(ctx, "docs/tiny.txt", io.NopCloser(bytes.NewReader(appended)), wrapper)
+	if err != nil {
+		t.Fatalf("open trailing stream: %v", err)
+	}
+	defer trailR.Close()
+	buf := make([]byte, 32)
+	if n, err := trailR.Read(buf); err == nil || n != 0 {
+		t.Fatalf("first read on trailing stream = (%d, %v), want (0, error)", n, err)
+	}
+	if n, err := trailR.Read(buf); err == nil || n != 0 {
+		t.Fatalf("second read after trailing error leaked plaintext: (%d, %q, %v)", n, string(buf[:n]), err)
+	}
+
+	// extractPlainSize handles both UserMetadata and Metadata X-Amz-Meta-Rag-Plain-Size.
+	if got := extractPlainSize(minio.ObjectInfo{Size: 999, Metadata: http.Header{"X-Amz-Meta-Rag-Plain-Size": []string{"42"}}}); got != 42 {
+		t.Fatalf("extractPlainSize from Metadata = %d, want 42", got)
+	}
 }

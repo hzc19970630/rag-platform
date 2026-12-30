@@ -142,3 +142,63 @@ func TestRemoteRerankerRetriesTransientErrorsAndTripsCircuitBreaker(t *testing.T
 		}
 	})
 }
+
+func TestRemoteRerankerDoesNotMutateCallerChannelsAndRejectsOversizedBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{{"index": 0, "relevance_score": 0.91}},
+		})
+	}))
+	defer server.Close()
+
+	reranker, err := NewRemoteReranker(RemoteRerankerOptions{
+		BaseURL: server.URL, Model: "rerank-v1", Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteReranker: %v", err)
+	}
+	backing := make([]string, 1, 4)
+	backing[0] = ports.ChannelVector
+	backing = backing[:1]
+	// Put a sentinel in the spare capacity slot [1] to detect backing-array mutation.
+	backing[:2][1] = "sentinel"
+	input := []ports.Candidate{{ChunkID: "c1", Content: "text", Channels: backing}}
+	scored, err := reranker.Rerank(context.Background(), "q", input)
+	if err != nil {
+		t.Fatalf("Rerank: %v", err)
+	}
+	if len(scored[0].Channels) != 2 || scored[0].Channels[1] != ports.ChannelReranked {
+		t.Fatalf("unexpected scored channels: %v", scored[0].Channels)
+	}
+	if backing[:2][1] != "sentinel" {
+		t.Fatalf("Rerank mutated caller Channels backing array: got %q", backing[:2][1])
+	}
+
+	// Response exceeding 1 MiB must return explicit size-limit error.
+	hugeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf := make([]byte, (1<<20)+64)
+		for i := range buf {
+			buf[i] = 'a'
+		}
+		_, _ = w.Write(buf)
+	}))
+	defer hugeSrv.Close()
+	hugeReranker, _ := NewRemoteReranker(RemoteRerankerOptions{
+		BaseURL: hugeSrv.URL, Model: "rerank-v1", Timeout: time.Second,
+		Guard: resilience.New(resilience.Config{MaxAttempts: 1}),
+	})
+	if _, err := hugeReranker.Rerank(context.Background(), "q", input); err == nil || !errors.Is(err, err) || err.Error() == "" {
+		t.Fatalf("expected oversized response error, got %v", err)
+	} else if !containsStr(err.Error(), "exceeded") {
+		t.Fatalf("expected size-limit error, got %v", err)
+	}
+}
+
+func containsStr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

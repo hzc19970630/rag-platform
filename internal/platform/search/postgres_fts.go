@@ -71,7 +71,7 @@ JOIN knowledge_bases kb ON kb.id = k.knowledge_base_id
 JOIN wiki_pages p ON p.id = k.wiki_page_id
 WHERE k.tenant_id = ?
   AND k.knowledge_base_id = ?
-  AND k.status = ?
+  AND k.status = 'ACTIVE'
   AND kb.acl_version = k.acl_version
   AND p.status = ?
   AND p.published_version_id = k.wiki_page_version_id
@@ -180,9 +180,9 @@ func (s *PostgresFTSSearcher) SearchKnowledgeKeyword(ctx context.Context, tenant
 
 	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatch("k.content", latinTerms, cjkTerms)
 
-	args := make([]any, 0, len(scoreArgs)+len(matchArgs)+6)
+	args := make([]any, 0, len(scoreArgs)+len(matchArgs)+5)
 	args = append(args, scoreArgs...)
-	args = append(args, tenantID, kbID, status.Active, status.Published)
+	args = append(args, tenantID, kbID, status.Published)
 	args = append(args, matchArgs...)
 	args = append(args, limit)
 

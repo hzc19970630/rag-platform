@@ -360,6 +360,39 @@ func TestBM25SearcherKnowledgeKeywordRecall(t *testing.T) {
 	if _, err := nilSearcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb1", "alpha", 5); err == nil {
 		t.Fatal("nil db must error")
 	}
+
+	// BM25 SearchKeyword deduplicates TagIDs (matching postgres_fts/opensearch) and validates tenant/db.
+	if _, err := nilSearcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "", KnowledgeBaseIDs: []string{"kb1"}, Query: "alpha", TopK: 5,
+	}); err == nil {
+		t.Fatal("bm25 missing tenant must error")
+	}
+	if _, err := nilSearcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "alpha", TopK: 5,
+	}); err == nil {
+		t.Fatal("bm25 nil db must error")
+	}
+	chunkCols := []string{
+		"chunk_id", "chunk_revision", "document_id", "document_version_id",
+		"knowledge_base_id", "parent_id", "ordinal", "content", "content_hash",
+		"heading_path", "page_number", "source_path", "score",
+	}
+	db2, spy2 := openMockPostgresDB(t, chunkCols, nil)
+	if _, err := NewBM25Searcher(db2).SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1", "kb1"}, Query: "alpha",
+		TagIDs: []string{"tag-1", "tag-1", "tag-2"}, TopK: 5,
+	}); err != nil {
+		t.Fatalf("bm25 deduped tags search: %v", err)
+	}
+	q := spy2.queries()
+	if len(q) != 1 {
+		t.Fatalf("expected 1 query, got %d", len(q))
+	}
+	// Tail args must have deduped tag count=2 (not 3) and limit=5.
+	args := q[0].args
+	if len(args) < 2 || args[len(args)-2] != int64(2) || args[len(args)-1] != int64(5) {
+		t.Fatalf("expected deduped tag count=2 and limit=5, got tail %v", args[max(0, len(args)-4):])
+	}
 }
 
 func TestPostgresFTSSearcherSurfacesDBError(t *testing.T) {

@@ -76,7 +76,7 @@ func requestOriginAllowed(c *gin.Context, cfg config.Config) bool {
 			return false
 		}
 		parsed, err := url.Parse(origin)
-		if err != nil || parsed.Host == "" {
+		if err != nil || parsed.Host == "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return false
 		}
 		return hostAllowed(parsed.Scheme, parsed.Host, reqScheme, c.Request.Host, cfg)
@@ -86,10 +86,19 @@ func requestOriginAllowed(c *gin.Context, cfg config.Config) bool {
 		return true
 	}
 	parsed, err := url.Parse(referer)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Host == "" || parsed.User != nil {
 		return false
 	}
 	return hostAllowed(parsed.Scheme, parsed.Host, reqScheme, c.Request.Host, cfg)
+}
+
+func firstForwardedProto(header string) string {
+	first, _, _ := strings.Cut(header, ",")
+	proto := strings.ToLower(strings.TrimSpace(first))
+	if proto == "http" || proto == "https" {
+		return proto
+	}
+	return ""
 }
 
 func effectiveRequestScheme(c *gin.Context, cfg config.Config) string {
@@ -101,7 +110,7 @@ func effectiveRequestScheme(c *gin.Context, cfg config.Config) string {
 			return "https"
 		}
 		if len(cfg.TrustedProxies) > 0 {
-			if proto := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))); proto == "http" || proto == "https" {
+			if proto := firstForwardedProto(c.GetHeader("X-Forwarded-Proto")); proto != "" {
 				return proto
 			}
 		}
@@ -136,7 +145,7 @@ func corsOriginAllowed(origin, requestHost string, cfg config.Config) bool {
 		return false
 	}
 	parsed, err := url.Parse(strings.TrimSpace(origin))
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.Host == "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
 	}
 	if web := strings.TrimSpace(cfg.WebPublicURL); web != "" {

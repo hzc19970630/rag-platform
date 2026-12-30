@@ -243,3 +243,48 @@ func TestMultiWriterDeleteVersionAndNilExternalNoOp(t *testing.T) {
 		t.Fatalf("WriteVariants empty no-op delegation = %v", err)
 	}
 }
+
+func TestMultiWriterIndexVersionDeletesSupersededVersions(t *testing.T) {
+	db := openFullMultiDB(t)
+	seedMultiVersion(t, db)
+	now := time.Now()
+	// Add a newer version ver-2 for the same doc-1.
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-2", DocumentID: "doc-1", TenantID: "t1", KnowledgeBaseID: "kb-1", Version: 2,
+		ContentHash: "h2", SizeBytes: 256, SourceObjectKey: "obj/2", Status: ports.StatusEmbedded, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create ver-2: %v", err)
+	}
+	if err := db.Create(&models.Chunk{
+		ID: "child-2", TenantID: "t1", KnowledgeBaseID: "kb-1", DocumentVersionID: "ver-2", ParentID: "parent-2",
+		Ordinal: 1, Content: "updated spec v2", ContentHash: "ch2", HeadingPath: "H1", PageNumber: 1, SourcePath: "spec.md",
+		Status: ports.StatusEmbedded, CurrentRevision: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create child-2: %v", err)
+	}
+
+	sink := &spyExternalSink{}
+	mw := NewMultiWriter(New(db), sink)
+	ctx := tenantdb.WithTenant(context.Background(), "t1")
+
+	// IndexChunks during CHUNK stage must NOT delete the old live version ver-1 yet.
+	if err := mw.IndexChunks(ctx, "ver-2", []ports.ChunkDocument{
+		{ID: "child-2", ParentID: "parent-2", Ordinal: 1, Content: "updated spec v2", Status: status.Chunked},
+	}); err != nil {
+		t.Fatalf("IndexChunks ver-2: %v", err)
+	}
+	if len(sink.deleted) != 0 {
+		t.Fatalf("IndexChunks must not delete superseded versions prematurely, got %+v", sink.deleted)
+	}
+
+	// Publishing ver-2 via IndexVersion must index ver-2 and then delete superseded ver-1.
+	if err := mw.IndexVersion(ctx, "ver-2"); err != nil {
+		t.Fatalf("IndexVersion ver-2: %v", err)
+	}
+	if len(sink.indexed) != 2 || sink.indexed[1][0].DocumentVersionID != "ver-2" || sink.indexed[1][0].Status != status.EvidenceReady {
+		t.Fatalf("expected ver-2 published chunks, got %+v", sink.indexed)
+	}
+	if len(sink.deleted) != 1 || sink.deleted[0] != [2]string{"t1", "ver-1"} {
+		t.Fatalf("expected superseded ver-1 to be deleted from external index, got %+v", sink.deleted)
+	}
+}

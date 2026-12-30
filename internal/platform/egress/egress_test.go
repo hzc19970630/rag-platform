@@ -388,4 +388,27 @@ func TestSSRFBlocksNAT64AndSupportsDualStackFailover(t *testing.T) {
 	if _, err := client.Get("http://dualstack.example:" + parsed.Port() + "/health"); !errors.Is(err, apperror.ErrEgressDenied) {
 		t.Fatalf("mixed allowed + IMDS DNS response = %v, want ErrEgressDenied", err)
 	}
+
+	// Audit mode must notify DecisionHook on DNS-resolved private IP violations.
+	auditPolicy, err := NewPolicy(Config{Mode: ModeAudit, DenyPrivateIPs: true})
+	if err != nil {
+		t.Fatalf("NewPolicy audit: %v", err)
+	}
+	var auditedDNS bool
+	auditGuard := NewGuard(auditPolicy, nil, func(_ context.Context, target string, d Decision) {
+		if d.Audited && target == "tcp://dualstack.example:"+parsed.Port() {
+			auditedDNS = true
+		}
+	})
+	auditGuard.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	auditResp, err := auditGuard.HTTPClient(2 * time.Second).Get("http://dualstack.example:" + parsed.Port() + "/health")
+	if err != nil {
+		t.Fatalf("audit mode request failed: %v", err)
+	}
+	auditResp.Body.Close()
+	if !auditedDNS {
+		t.Fatal("expected DecisionHook to be notified for audited DNS-resolved private IP")
+	}
 }

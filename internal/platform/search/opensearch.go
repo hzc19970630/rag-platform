@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/status"
@@ -211,9 +213,11 @@ func (s *OpenSearchSearcher) SearchKeyword(ctx context.Context, request ports.Re
 	if len(terms) == 0 || request.TopK <= 0 || len(request.KnowledgeBaseIDs) == 0 {
 		return nil, nil
 	}
-	if strings.TrimSpace(request.TenantID) == "" {
+	tenantID := strings.TrimSpace(request.TenantID)
+	if tenantID == "" {
 		return nil, fmt.Errorf("opensearch recall: tenant id is required")
 	}
+	request.TenantID = tenantID
 
 	aclFilter, denyAll, err := s.buildChunkACLFilter(ctx, request)
 	if err != nil {
@@ -224,7 +228,7 @@ func (s *OpenSearchSearcher) SearchKeyword(ctx context.Context, request ports.Re
 	}
 
 	filters := []map[string]any{
-		{"term": map[string]any{"tenant_id": request.TenantID}},
+		{"term": map[string]any{"tenant_id": tenantID}},
 		{"terms": map[string]any{"knowledge_base_id": uniqueNonEmptyStrings(request.KnowledgeBaseIDs)}},
 		{"term": map[string]any{"status": status.EvidenceReady}},
 		{"exists": map[string]any{"field": "parent_id"}},
@@ -565,10 +569,12 @@ func callerPrincipalTokens(subjectID string, deptIDs, groupIDs []string) []strin
 // SearchKnowledgeKeyword executes BM25 recall against `<prefix>_knowledge`.
 func (s *OpenSearchSearcher) SearchKnowledgeKeyword(ctx context.Context, tenantID, kbID, query string, limit int) ([]KnowledgeKeywordHit, error) {
 	terms := ExtractSearchTerms(query)
-	if len(terms) == 0 || strings.TrimSpace(kbID) == "" || limit <= 0 {
+	kbID = strings.TrimSpace(kbID)
+	if len(terms) == 0 || kbID == "" || limit <= 0 {
 		return nil, nil
 	}
-	if strings.TrimSpace(tenantID) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
 		return nil, fmt.Errorf("knowledge opensearch recall: tenant id is required")
 	}
 
@@ -730,6 +736,9 @@ func (s *OpenSearchSearcher) execBulk(ctx context.Context, indexName string, ndj
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
+			if errors.Is(err, apperror.ErrEgressDenied) {
+				return err
+			}
 			return resilience.Retryable(fmt.Errorf("opensearch bulk %s: %w", indexName, err))
 		}
 		defer resp.Body.Close()
@@ -739,7 +748,10 @@ func (s *OpenSearchSearcher) execBulk(ctx context.Context, indexName string, ndj
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
-			return fmt.Errorf("read opensearch bulk response: %w", err)
+			if errors.Is(err, errOpenSearchResponseTooLarge) {
+				return fmt.Errorf("read opensearch bulk response: %w", err)
+			}
+			return resilience.Retryable(fmt.Errorf("read opensearch bulk response: %w", err))
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return resilience.ProviderStatusError(resp.StatusCode, truncateSnippet(respBytes))
@@ -769,10 +781,12 @@ func (s *OpenSearchSearcher) execBulk(ctx context.Context, indexName string, ndj
 // `<prefix>_chunks` using `_delete_by_query`. Both tenantID and versionID are
 // strictly required so cross-tenant deletion is impossible.
 func (s *OpenSearchSearcher) DeleteDocumentVersion(ctx context.Context, tenantID, versionID string) error {
-	if strings.TrimSpace(tenantID) == "" {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
 		return fmt.Errorf("opensearch delete version: tenant id is required")
 	}
-	if strings.TrimSpace(versionID) == "" {
+	versionID = strings.TrimSpace(versionID)
+	if versionID == "" {
 		return fmt.Errorf("opensearch delete version: version id is required")
 	}
 	payload, err := json.Marshal(map[string]any{
@@ -872,6 +886,9 @@ func (s *OpenSearchSearcher) ensureSingleIndex(ctx context.Context, indexName st
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
+			if errors.Is(err, apperror.ErrEgressDenied) {
+				return err
+			}
 			return resilience.Retryable(fmt.Errorf("opensearch ensure index %s: %w", indexName, err))
 		}
 		defer resp.Body.Close()
@@ -881,7 +898,10 @@ func (s *OpenSearchSearcher) ensureSingleIndex(ctx context.Context, indexName st
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
-			return fmt.Errorf("read ensure index response: %w", err)
+			if errors.Is(err, errOpenSearchResponseTooLarge) {
+				return fmt.Errorf("read ensure index response: %w", err)
+			}
+			return resilience.Retryable(fmt.Errorf("read ensure index response: %w", err))
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return nil
@@ -915,6 +935,9 @@ func (s *OpenSearchSearcher) doJSON(ctx context.Context, method, path, contentTy
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
+			if errors.Is(err, apperror.ErrEgressDenied) {
+				return err
+			}
 			return resilience.Retryable(fmt.Errorf("opensearch http request: %w", err))
 		}
 		defer resp.Body.Close()
@@ -924,7 +947,10 @@ func (s *OpenSearchSearcher) doJSON(ctx context.Context, method, path, contentTy
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
-			return fmt.Errorf("read opensearch response: %w", err)
+			if errors.Is(err, errOpenSearchResponseTooLarge) {
+				return fmt.Errorf("read opensearch response: %w", err)
+			}
+			return resilience.Retryable(fmt.Errorf("read opensearch response: %w", err))
 		}
 		if allowNotFound && resp.StatusCode == http.StatusNotFound {
 			result = nil
@@ -961,13 +987,15 @@ func (s *OpenSearchSearcher) applyAuth(req *http.Request) {
 	}
 }
 
+var errOpenSearchResponseTooLarge = errors.New("opensearch response exceeded size limit")
+
 func readBoundedOpenSearchBody(r io.Reader) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, maxOpenSearchResponseBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(body) > maxOpenSearchResponseBytes {
-		return nil, fmt.Errorf("response exceeded %d byte limit", maxOpenSearchResponseBytes)
+		return nil, fmt.Errorf("%w (%d bytes)", errOpenSearchResponseTooLarge, maxOpenSearchResponseBytes)
 	}
 	return body, nil
 }

@@ -21,6 +21,7 @@ func requestTxDB(t *testing.T) *gorm.DB {
 		t.Fatalf("sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(2)
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(&scopedRow{}); err != nil {
 		t.Fatalf("migrate rows: %v", err)
 	}
@@ -158,6 +159,11 @@ func TestWriteOperationTxRunsBeforeSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	t.Cleanup(func() {
+		if sqlDB, closeErr := db.DB(); closeErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
 	InstallTenantScopeCallbacks(db)
 	InstallOperationTxCallbacks(db)
 

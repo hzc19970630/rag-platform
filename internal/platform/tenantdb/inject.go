@@ -227,7 +227,8 @@ func catalogName(table string) string {
 }
 
 // qualifier returns the identifier to prefix tenant_id with. A table clause may
-// carry an alias; qualifying with the alias keeps joins unambiguous.
+// carry an alias ("chunks c", "chunks AS c"); qualifying with the alias keeps
+// joins unambiguous while ignoring trailing SQL keywords if a raw join appears.
 func qualifier(table string) string {
 	fields := strings.Fields(table)
 	switch len(fields) {
@@ -236,8 +237,52 @@ func qualifier(table string) string {
 	case 1:
 		return catalogName(fields[0])
 	default:
-		return strings.Trim(fields[len(fields)-1], "\"`")
+		if len(fields) >= 3 && strings.EqualFold(fields[1], "AS") {
+			return strings.Trim(fields[2], "\"`")
+		}
+		candidate := strings.Trim(fields[1], "\"`,")
+		if candidate != "" && !isSQLClauseKeyword(candidate) {
+			return candidate
+		}
+		return catalogName(fields[0])
 	}
+}
+
+func isSQLClauseKeyword(token string) bool {
+	switch strings.ToUpper(token) {
+	case "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "USING", "ON", "WHERE", "SET", "ORDER", "GROUP", "HAVING", "LIMIT", "OFFSET":
+		return true
+	default:
+		return false
+	}
+}
+
+type groupedWhere struct {
+	exprs []clause.Expression
+}
+
+func (g groupedWhere) Build(builder clause.Builder) {
+	builder.WriteByte('(')
+	clause.Where{Exprs: g.exprs}.Build(builder)
+	builder.WriteByte(')')
+}
+
+func whereNeedsGrouping(exprs []clause.Expression) bool {
+	for _, expression := range exprs {
+		switch typed := expression.(type) {
+		case clause.OrConditions:
+			return true
+		case clause.Expr:
+			if len(splitTopLevelKeyword(stripOuterParens(typed.SQL), "OR")) > 1 {
+				return true
+			}
+		case clause.NamedExpr:
+			if len(splitTopLevelKeyword(stripOuterParens(typed.SQL), "OR")) > 1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func addTenantPredicate(tx *gorm.DB, table, tenant string) {
@@ -245,7 +290,25 @@ func addTenantPredicate(tx *gorm.DB, table, tenant string) {
 	if alias := qualifier(table); alias != "" {
 		column.Table = alias
 	}
-	tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{clause.Eq{Column: column, Value: tenant}}})
+	tenantEq := clause.Eq{Column: column, Value: tenant}
+	if whereClause, ok := tx.Statement.Clauses["WHERE"]; ok {
+		if existing, ok := whereClause.Expression.(clause.Where); ok && len(existing.Exprs) > 0 && whereNeedsGrouping(existing.Exprs) {
+			// Parenthesize any existing WHERE containing top-level OR / OrConditions
+			// before AND-ing tenant_id so SQL AND-over-OR precedence can never let
+			// an earlier OR branch bypass tenant isolation.
+			whereClause.Expression = clause.Where{
+				Exprs: []clause.Expression{
+					groupedWhere{exprs: existing.Exprs},
+					tenantEq,
+				},
+			}
+			tx.Statement.Clauses["WHERE"] = whereClause
+			scopeInjections.Add(1)
+			slog.Warn("tenant_scope_injected", "table", table, "tenant", tenant, "mode", string(CurrentRLSMode()))
+			return
+		}
+	}
+	tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{tenantEq}})
 	scopeInjections.Add(1)
 	slog.Warn("tenant_scope_injected", "table", table, "tenant", tenant, "mode", string(CurrentRLSMode()))
 }

@@ -637,3 +637,117 @@ func TestExternalParserOversizedResponseAndEgressBlock(t *testing.T) {
 		t.Fatalf("expected ProviderNone router to use local docreader, got res=%+v err=%v", localRes, err)
 	}
 }
+
+func TestExternalParserEdgeCasesUnicodeHTMLDoclingDepthAndNAT64(t *testing.T) {
+	// 1. HTML table parser handles UTF-8 byte-length-changing characters (İ U+0130, K U+212A),
+	//    <thead/<track tag boundary lookalikes, and unclosed HTML5 <td> tags without panicking.
+	htmlTable := `<table><thead><track kind="subtitles"/><tr><th>City</th><th>Temp (K)</th></tr></thead><tbody><tr><td>İstanbul<td>298K &amp; rising</tr></tbody></table>`
+	rows := parseHTMLTable(htmlTable)
+	if len(rows) != 2 || len(rows[0]) != 2 || rows[0][0] != "City" || rows[0][1] != "Temp (K)" {
+		t.Fatalf("unexpected header rows from Unicode HTML table: %#v", rows)
+	}
+	if len(rows[1]) != 2 || rows[1][0] != "İstanbul" || rows[1][1] != "298K & rising" {
+		t.Fatalf("unexpected data rows from Unicode HTML table: %#v", rows)
+	}
+
+	// 2. Docling deeply nested groups (>64) are bounded safely and caption Orig fallback is preserved.
+	groups := make([]map[string]any, 0, 90)
+	for i := 0; i < 90; i++ {
+		childRef := "#/texts/0"
+		if i+1 < 90 {
+			childRef = "#/groups/" + strconvItoa(i+1)
+		}
+		groups = append(groups, map[string]any{
+			"self_ref": "#/groups/" + strconvItoa(i),
+			"label":    "nested",
+			"children": []map[string]any{{"$ref": childRef}},
+		})
+	}
+	rawDocling, _ := json.Marshal(map[string]any{
+		"status": "success",
+		"document": map[string]any{
+			"json_content": map[string]any{
+				"body":   map[string]any{"children": []map[string]any{{"$ref": "#/groups/0"}, {"$ref": "#/pictures/0"}}},
+				"groups": groups,
+				"texts": []map[string]any{
+					{"self_ref": "#/texts/0", "label": "paragraph", "text": "Deep leaf"},
+					{"self_ref": "#/texts/cap", "label": "caption", "orig": "Orig Figure Caption"},
+				},
+				"pictures": []map[string]any{
+					{"self_ref": "#/pictures/0", "captions": []map[string]any{{"$ref": "#/texts/cap"}}},
+				},
+			},
+		},
+	})
+	parsed, err := parseDoclingResponse(rawDocling, ports.SourceObject{Filename: "deep.pdf"}, []byte("x"))
+	if err != nil {
+		t.Fatalf("parseDoclingResponse deep: %v", err)
+	}
+	foundOrigCap := false
+	foundLeaf := false
+	for _, b := range parsed.Blocks {
+		if b.Kind == "image" && b.Text == "Orig Figure Caption" {
+			foundOrigCap = true
+		}
+		if b.Text == "Deep leaf" {
+			foundLeaf = true
+		}
+	}
+	if !foundOrigCap || !foundLeaf {
+		t.Fatalf("expected both Orig caption and fallback leaf block, got %+v", parsed.Blocks)
+	}
+
+	// 3. NAT64-wrapped cloud metadata IP is blocked by isExternalMetadataIP.
+	if !isExternalMetadataIP(net.ParseIP("64:ff9b::169.254.169.254")) {
+		t.Fatal("expected NAT64-wrapped 169.254.169.254 to be blocked as metadata IP")
+	}
+	if isExternalMetadataIP(net.ParseIP("93.184.216.34")) {
+		t.Fatal("public IP must not be classified as metadata IP")
+	}
+
+	// 4. Nil content reader returns clean error without panicking; canceled parent ctx does not fall back.
+	local, tracker := startLocalTestDocreader(t)
+	brokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	defer brokenSrv.Close()
+	ext, err := NewExternalParserClient(ExternalParserOptions{
+		Provider:        ProviderGenericLayout,
+		Endpoint:        brokenSrv.URL,
+		Extensions:      []string{"  ", ""}, // blank-only extensions fall back to defaults
+		FallbackToLocal: true,
+		Guard:           resilience.New(resilience.Config{MaxAttempts: 1, FailureThreshold: 5}),
+	})
+	if err != nil {
+		t.Fatalf("NewExternalParserClient: %v", err)
+	}
+	if !ext.Supports("doc.pdf", "application/pdf") {
+		t.Fatal("blank-only Extensions should fall back to default extensions")
+	}
+	router := NewParserRouter(local, ext)
+	pdfSrc := ports.SourceObject{Filename: "doc.pdf", MimeType: "application/pdf"}
+	if _, err := router.ParseStream(context.Background(), pdfSrc, nil, 0, 64); err == nil {
+		t.Fatal("expected error for nil content reader")
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	beforeLocal := tracker.parseCalls.Load()
+	if _, err := router.Parse(canceledCtx, pdfSrc, []byte("%PDF")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if tracker.parseCalls.Load() != beforeLocal {
+		t.Fatal("canceled context must not fall back to local docreader")
+	}
+}
+
+func strconvItoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var digits []byte
+	for v > 0 {
+		digits = append([]byte{byte('0' + v%10)}, digits...)
+		v /= 10
+	}
+	return string(digits)
+}

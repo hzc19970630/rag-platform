@@ -336,20 +336,27 @@ func (r *sm4DecryptReadCloser) Read(p []byte) (int, error) {
 		}
 		r.remaining -= plainLen
 		r.expectZ = false
-		r.plainBuf = opened
-		r.plainOff = 0
 		if isFinal {
-			// Reject trailing unauthenticated bytes appended after the final frame.
+			// Reject trailing unauthenticated bytes appended after the final frame
+			// BEFORE exposing opened plaintext to subsequent Read calls.
 			// Use io.ReadFull so compliant io.Readers that return (0, nil) once
 			// before io.EOF are handled accurately.
 			var extra [1]byte
 			if n, err := io.ReadFull(r.src, extra[:]); n > 0 || !errors.Is(err, io.EOF) {
+				clear(opened)
+				r.plainBuf = nil
+				r.plainOff = 0
 				return 0, fmt.Errorf("sm4 object has unexpected trailing data after final frame")
 			}
+			r.plainBuf = opened
+			r.plainOff = 0
 			r.done = true
 			if len(opened) == 0 {
 				return 0, io.EOF
 			}
+		} else {
+			r.plainBuf = opened
+			r.plainOff = 0
 		}
 	}
 }
@@ -389,9 +396,18 @@ func buildChunkAAD(objectKey string, chunkIdx uint64, isFinal bool) []byte {
 
 func extractPlainSize(stat minio.ObjectInfo) int64 {
 	for k, v := range stat.UserMetadata {
-		if strings.EqualFold(k, metaPlainSizeHeader) {
+		if strings.EqualFold(k, metaPlainSizeHeader) || strings.EqualFold(k, "X-Amz-Meta-"+metaPlainSizeHeader) {
 			if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && parsed >= 0 {
 				return parsed
+			}
+		}
+	}
+	for k, vals := range stat.Metadata {
+		if strings.EqualFold(k, metaPlainSizeHeader) || strings.EqualFold(k, "X-Amz-Meta-"+metaPlainSizeHeader) {
+			for _, v := range vals {
+				if parsed, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && parsed >= 0 {
+					return parsed
+				}
 			}
 		}
 	}
@@ -617,12 +633,14 @@ func (s *S3Store) completeSM4Multipart(ctx context.Context, key, uploadID string
 
 	// Stream decrypt every staging part sequentially into one canonical RAGSM401
 	// object using an io.Pipe so memory stays O(1) regardless of file size.
+	pipeCtx, cancelPipe := context.WithCancel(ctx)
+	defer cancelPipe()
 	pr, pw := io.Pipe()
 	go func() {
 		var copyErr error
 		buf := make([]byte, sm4DefaultChunkSize)
 		for _, partKey := range partKeys {
-			partReader, openErr := s.Open(ctx, partKey)
+			partReader, openErr := s.Open(pipeCtx, partKey)
 			if openErr != nil {
 				copyErr = openErr
 				break
@@ -641,6 +659,7 @@ func (s *S3Store) completeSM4Multipart(ctx context.Context, key, uploadID string
 	}()
 
 	putErr := s.putSM4(ctx, key, pr, totalPlain, manifest.ContentType)
+	cancelPipe()
 	_ = pr.Close()
 	if putErr != nil {
 		return 0, fmt.Errorf("finalize sm4 multipart %s: %w", key, putErr)

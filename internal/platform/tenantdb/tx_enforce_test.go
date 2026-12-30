@@ -44,6 +44,11 @@ func TestRequestTransactionEnforcePaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	t.Cleanup(func() {
+		if sqlDB, closeErr := fileDB.DB(); closeErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
 	tx := fileDB.Begin()
 	if tx.Error != nil {
 		t.Fatalf("begin sqlite: %v", tx.Error)
@@ -626,5 +631,44 @@ func TestManualTransactionBindsTenantContextOnQueryRawAndRow(t *testing.T) {
 	}
 	if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
 		t.Fatalf("InTx Rows should issue exactly 1 set_config total, got %+v", rec)
+	}
+}
+
+func TestInTxRejectsCrossTenantSwitchAndNilDB(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	// Nil DB returns a clean error instead of panicking.
+	if err := InTx(context.Background(), nil, "t-a", func(*gorm.DB) error { return nil }); err == nil {
+		t.Fatal("InTx with nil db must return an error")
+	}
+
+	rec := &fakePGRecorder{}
+	db := openFakePostgresDB(t, rec)
+
+	// Nested InTx on an already-bound transaction must reject switching to a different tenant.
+	err := InTx(context.Background(), db, "tenant-a", func(tx *gorm.DB) error {
+		return InTx(tx.Statement.Context, tx, "tenant-b", func(*gorm.DB) error {
+			t.Fatal("cross-tenant nested InTx must not execute callback")
+			return nil
+		})
+	})
+	if !errors.Is(err, ErrTenantScopeMismatch) {
+		t.Fatalf("nested cross-tenant InTx = %v, want ErrTenantScopeMismatch", err)
+	}
+
+	// Active request transaction must reject InTx for a different tenant.
+	reqCtx, finish, err := BeginRequestTx(context.Background(), db, "tenant-a")
+	if err != nil {
+		t.Fatalf("BeginRequestTx: %v", err)
+	}
+	defer finish(nil)
+	if err := InTx(reqCtx, db, "tenant-b", func(*gorm.DB) error {
+		t.Fatal("cross-tenant request-tx InTx must not execute callback")
+		return nil
+	}); !errors.Is(err, ErrTenantScopeMismatch) {
+		t.Fatalf("cross-tenant request-tx InTx = %v, want ErrTenantScopeMismatch", err)
 	}
 }

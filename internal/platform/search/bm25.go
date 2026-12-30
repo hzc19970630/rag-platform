@@ -76,22 +76,30 @@ LIMIT ?`
 
 func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRequest) ([]ports.Hit, error) {
 	expression := SanitizeBM25Query(request.Query)
-	if expression == "" || request.TopK <= 0 || len(request.KnowledgeBaseIDs) == 0 {
+	kbIDs := uniqueNonEmptyStrings(request.KnowledgeBaseIDs)
+	if expression == "" || request.TopK <= 0 || len(kbIDs) == 0 {
 		return nil, nil
 	}
-	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	if strings.TrimSpace(request.TenantID) == "" {
+		return nil, fmt.Errorf("bm25 recall: tenant id is required")
+	}
+	if s.db == nil {
+		return nil, fmt.Errorf("bm25 recall: database is not configured")
+	}
+	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", kbIDs, request.Scope)
 	if denyAll {
 		return nil, nil
 	}
 	query := bm25RecallQuery
-	args := []any{request.TenantID, request.KnowledgeBaseIDs, status.EvidenceReady, status.EvidenceReady, expression}
+	args := []any{request.TenantID, kbIDs, status.EvidenceReady, status.EvidenceReady, expression}
 	if folderClause != "" {
 		query = strings.Replace(query, "ORDER BY score DESC", "  AND "+folderClause+"\nORDER BY score DESC", 1)
 		args = append(args, folderArgs...)
 	}
-	if len(request.TagIDs) > 0 {
+	tagIDs := uniqueNonEmptyStrings(request.TagIDs)
+	if len(tagIDs) > 0 {
 		query = strings.Replace(query, "ORDER BY score DESC", bm25TagFilter+"ORDER BY score DESC", 1)
-		args = append(args, request.TenantID, request.TagIDs, len(request.TagIDs))
+		args = append(args, request.TenantID, tagIDs, len(tagIDs))
 	}
 	args = append(args, request.TopK)
 	var hits []ports.Hit

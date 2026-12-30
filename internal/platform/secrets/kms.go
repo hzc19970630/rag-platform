@@ -577,6 +577,10 @@ func (v *VaultTransitManager) ensureDerivedMetadata(ctx context.Context) {
 	if err == nil {
 		return
 	}
+	if errors.Is(err, context.Canceled) {
+		// Never poison shared metadata detection because one caller canceled its context.
+		return
+	}
 	var statusErr *kmsStatusError
 	if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
 		v.derivedKnown.Store(true)
@@ -762,6 +766,18 @@ func (h *HTTPKMSManager) keyAllowed(keyID string) bool {
 	}
 	h.mu.RLock()
 	_, ok := h.allowedKeys[keyID]
+	if !ok {
+		// Permit versioned key IDs (<allowedBase>@<version>) returned by HTTP KMS
+		// servers so envelopes remain decryptable across restarts and replicas
+		// while still rejecting any unconfigured base key ID.
+		if base, version, hasVer := strings.Cut(keyID, "@"); hasVer && base != "" && version != "" && !strings.Contains(version, "@") {
+			if base == h.keyID {
+				ok = true
+			} else {
+				_, ok = h.allowedKeys[base]
+			}
+		}
+	}
 	h.mu.RUnlock()
 	return ok
 }
@@ -890,7 +906,9 @@ func isValidHTTPKMSKeyID(id string) bool {
 	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		if c <= 0x20 || c >= 0x7f {
+		// Reject ':' as well because v3 envelopes are colon-delimited
+		// (v3:<provider>:<keyID>:<wrapped>:<data>).
+		if c <= 0x20 || c >= 0x7f || c == ':' {
 			return false
 		}
 	}
@@ -907,7 +925,7 @@ func isValidVaultTransitKeyName(name string) bool {
 			return false
 		}
 		switch c {
-		case '/', '\\', '?', '#', '%', '@':
+		case '/', '\\', '?', '#', '%', '@', ':':
 			return false
 		}
 	}

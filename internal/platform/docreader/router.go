@@ -77,7 +77,7 @@ func (r *ParserRouter) Parse(ctx context.Context, source ports.SourceObject, con
 	if err == nil {
 		return res, nil
 	}
-	if !r.canFallback(err) {
+	if !r.canFallback(ctx, err) {
 		return ports.ParseResult{}, err
 	}
 	slog.Warn("external_layout_parser_fallback",
@@ -129,11 +129,14 @@ func (r *ParserRouter) RecognizePage(ctx context.Context, page ports.OCRPage, en
 	return r.local.RecognizePage(ctx, page, engine, languages)
 }
 
-func (r *ParserRouter) canFallback(err error) bool {
+func (r *ParserRouter) canFallback(ctx context.Context, err error) bool {
 	if !r.fallbackToLocal || r.local == nil {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
 	return true
@@ -146,11 +149,14 @@ func (r *ParserRouter) routeStream(ctx context.Context, source ports.SourceObjec
 		}
 		return callLocal(content, sizeBytes)
 	}
+	if content == nil {
+		return ports.ParseResult{}, fmt.Errorf("read source for external layout parser: nil content reader")
+	}
 
 	maxFile := r.external.MaxFileBytes()
 	if sizeBytes > 0 && sizeBytes > maxFile {
 		limitErr := fmt.Errorf("external layout parser input size %d exceeds max file limit of %d bytes", sizeBytes, maxFile)
-		if !r.canFallback(limitErr) {
+		if !r.canFallback(ctx, limitErr) {
 			return ports.ParseResult{}, limitErr
 		}
 		slog.Warn("external_layout_parser_fallback_oversized_input",
@@ -175,7 +181,7 @@ func (r *ParserRouter) routeStream(ctx context.Context, source ports.SourceObjec
 	}
 	if int64(len(payload)) > maxFile {
 		limitErr := fmt.Errorf("external layout parser input exceeds max file limit of %d bytes", maxFile)
-		if !r.canFallback(limitErr) {
+		if !r.canFallback(ctx, limitErr) {
 			return ports.ParseResult{}, limitErr
 		}
 		slog.Warn("external_layout_parser_fallback_oversized_stream",
@@ -190,7 +196,7 @@ func (r *ParserRouter) routeStream(ctx context.Context, source ports.SourceObjec
 	if err == nil {
 		return res, nil
 	}
-	if !r.canFallback(err) {
+	if !r.canFallback(ctx, err) {
 		return ports.ParseResult{}, err
 	}
 	slog.Warn("external_layout_parser_fallback",

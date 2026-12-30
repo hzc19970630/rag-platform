@@ -484,6 +484,27 @@ func TestRemoteChatterStreamCompleteFallbacksAndCallbackAbort(t *testing.T) {
 			t.Fatalf("expected single attempt stopping on callback error, err=%v calls=%d", err, calls)
 		}
 	})
+
+	t.Run("empty 200 SSE stream errors instead of succeeding silently", func(t *testing.T) {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(": keep-alive only\n\n"))
+		}))
+		defer server.Close()
+
+		chatter, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "test", Timeout: time.Second})
+		if err != nil {
+			t.Fatalf("NewRemoteChatter: %v", err)
+		}
+		if _, err := chatter.StreamComplete(context.Background(), model.ChatRequest{Query: "q"}, nil); err == nil || !strings.Contains(err.Error(), "empty stream") {
+			t.Fatalf("expected empty stream error, got %v", err)
+		}
+		if calls < 2 {
+			t.Fatalf("expected empty pre-emission SSE stream to be retried, got %d calls", calls)
+		}
+	})
 }
 
 func TestLocalChatterStreamCompleteEmitsIncrementalDeltas(t *testing.T) {

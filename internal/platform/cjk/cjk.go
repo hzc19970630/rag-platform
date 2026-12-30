@@ -2,6 +2,8 @@
 // and the offline query-term extractor.
 package cjk
 
+import "unicode"
+
 func Contains(value string) bool {
 	for _, r := range value {
 		if isCJKRune(r) {
@@ -12,6 +14,9 @@ func Contains(value string) bool {
 }
 
 func isCJKRune(r rune) bool {
+	if unicode.Is(unicode.Han, r) {
+		return true
+	}
 	switch {
 	case r >= 0x3400 && r <= 0x4DBF: // CJK Unified Ideographs Extension A
 		return true

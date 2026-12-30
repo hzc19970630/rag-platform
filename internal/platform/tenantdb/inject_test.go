@@ -198,6 +198,47 @@ func TestHasTenantPredicateRejectsBypassPatterns(t *testing.T) {
 		}
 	})
 
+	t.Run("clause.OrConditions with cross-tenant first branch is parenthesized before tenant AND", func(t *testing.T) {
+		var rows []injectTestRow
+		err := db.WithContext(ctx).Where("id = ?", "b-1").Or("name = ?", "a").Find(&rows).Error
+		if err != nil {
+			t.Fatalf("flipped or query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" || rows[0].ID != "a-1" {
+			t.Fatalf("Or() with cross-tenant first branch leaked rows: %+v", rows)
+		}
+
+		rows = nil
+		err = db.WithContext(ctx).Where("id = ?", "b-1").Or("tenant_id = ?", "tenant-a").Find(&rows).Error
+		if err != nil {
+			t.Fatalf("or with second-branch tenant query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
+			t.Fatalf("Or() with second-branch tenant leaked rows: %+v", rows)
+		}
+
+		rows = nil
+		err = db.WithContext(ctx).Where("id = ?\nOR name = ?", "b-1", "a").Find(&rows).Error
+		if err != nil {
+			t.Fatalf("newline OR query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
+			t.Fatalf("newline OR bypassed parenthesization and leaked rows: %+v", rows)
+		}
+	})
+
+	t.Run("qualifier extracts table alias without grabbing trailing join tokens", func(t *testing.T) {
+		if got := qualifier("chunks AS c"); got != "c" {
+			t.Fatalf("qualifier(AS) = %q, want c", got)
+		}
+		if got := qualifier("chunks c JOIN documents d ON d.id = c.document_id"); got != "c" {
+			t.Fatalf("qualifier(join) = %q, want c", got)
+		}
+		if got := qualifier("public.chunks"); got != "chunks" {
+			t.Fatalf("qualifier(schema.table) = %q, want chunks", got)
+		}
+	})
+
 	t.Run("clause.NotConditions does not bypass tenant injection", func(t *testing.T) {
 		var rows []injectTestRow
 		err := db.WithContext(ctx).Clauses(clause.Where{

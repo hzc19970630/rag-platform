@@ -176,6 +176,9 @@ func TestCSRFSchemeEnforcementAndGlobalSecurityHeaders(t *testing.T) {
 		{"matching https same host", "https://api.example.com", true, http.StatusNoContent},
 		{"non-http scheme rejected", "ftp://app.example.com", false, http.StatusForbidden},
 		{"javascript scheme rejected", "javascript://api.example.com", false, http.StatusForbidden},
+		{"origin with userinfo rejected", "https://evil@app.example.com", false, http.StatusForbidden},
+		{"origin with path rejected", "https://app.example.com/evil", false, http.StatusForbidden},
+		{"origin with query rejected", "https://app.example.com?x=1", false, http.StatusForbidden},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,5 +200,13 @@ func TestCSRFSchemeEnforcementAndGlobalSecurityHeaders(t *testing.T) {
 	// Sanitize filenames used in Content-Disposition export headers.
 	if got := sanitizeFilename("audit\";\r\nX-Injected:1/../evil.csv"); got != "audit____X-Injected_1_.._evil.csv" {
 		t.Fatalf("sanitizeFilename produced unexpected value %q", got)
+	}
+
+	// Multi-hop X-Forwarded-Proto header uses the client-facing first hop.
+	if got := firstForwardedProto("https, http"); got != "https" {
+		t.Fatalf("firstForwardedProto(https, http) = %q, want https", got)
+	}
+	if got := firstForwardedProto("ftp, https"); got != "" {
+		t.Fatalf("firstForwardedProto(ftp, https) = %q, want empty", got)
 	}
 }

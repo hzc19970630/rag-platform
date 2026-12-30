@@ -130,6 +130,11 @@ func NewExternalParserClient(opts ExternalParserOptions) (*ExternalParserClient,
 			extSet[norm] = struct{}{}
 		}
 	}
+	if len(extSet) == 0 {
+		for _, raw := range defaultExternalParserExtensions {
+			extSet[raw] = struct{}{}
+		}
+	}
 
 	if provider == ProviderNone {
 		return &ExternalParserClient{
@@ -204,15 +209,26 @@ var externalMetadataPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fd00:ec2::254/128"),
 }
 
+var externalNAT64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+
 func isExternalMetadataIP(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = addr.WithZone("").Unmap()
 	for _, prefix := range externalMetadataPrefixes {
 		if prefix.Contains(addr) {
 			return true
+		}
+	}
+	if externalNAT64Prefix.Contains(addr) {
+		raw := addr.As16()
+		embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
+		for _, prefix := range externalMetadataPrefixes {
+			if prefix.Contains(embedded) {
+				return true
+			}
 		}
 	}
 	return false
@@ -234,11 +250,15 @@ func newSafeExternalHTTPClient(timeout time.Duration) *http.Client {
 			if len(addrs) == 0 {
 				return nil, fmt.Errorf("external parser host %q resolved to no addresses", host)
 			}
-			var lastErr error
+			// Validate every resolved IP before dialing any candidate so a
+			// dual-record DNS response mixing a valid IP and metadata IP fails closed.
 			for _, candidate := range addrs {
 				if isExternalMetadataIP(candidate.IP) {
 					return nil, fmt.Errorf("%w: cloud metadata endpoint %s is blocked", apperror.ErrEgressDenied, candidate.IP.String())
 				}
+			}
+			var lastErr error
+			for _, candidate := range addrs {
 				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
 				if dialErr == nil {
 					return conn, nil
@@ -339,16 +359,17 @@ func (c *ExternalParserClient) Parse(ctx context.Context, source ports.SourceObj
 	}
 	targetURL := c.targetURL()
 
+	payload, contentType, buildErr := c.buildMultipartPayload(source, filename, content)
+	if buildErr != nil {
+		return ports.ParseResult{}, fmt.Errorf("build external parser multipart request: %w", buildErr)
+	}
+
 	var body []byte
 	err := c.guard.Do(ctx, func(callCtx context.Context) error {
 		if c.egressGuard != nil {
 			if _, egErr := c.egressGuard.ValidateURL(callCtx, targetURL); egErr != nil {
 				return egErr
 			}
-		}
-		payload, contentType, buildErr := c.buildMultipartPayload(source, filename, content)
-		if buildErr != nil {
-			return fmt.Errorf("build external parser multipart request: %w", buildErr)
 		}
 		req, reqErr := http.NewRequestWithContext(callCtx, http.MethodPost, targetURL, bytes.NewReader(payload))
 		if reqErr != nil {
@@ -367,6 +388,9 @@ func (c *ExternalParserClient) Parse(ctx context.Context, source ports.SourceObj
 
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
+			if callCtx.Err() != nil {
+				return callCtx.Err()
+			}
 			if errors.Is(doErr, apperror.ErrEgressDenied) || errors.Is(doErr, context.Canceled) {
 				return doErr
 			}
@@ -375,9 +399,15 @@ func (c *ExternalParserClient) Parse(ctx context.Context, source ports.SourceObj
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, c.maxResponseBytes+1))
 		closeErr := resp.Body.Close()
 		if readErr != nil {
+			if callCtx.Err() != nil {
+				return callCtx.Err()
+			}
 			return resilience.Retryable(fmt.Errorf("read external parser %s response: %w", c.provider, readErr))
 		}
 		if closeErr != nil {
+			if callCtx.Err() != nil {
+				return callCtx.Err()
+			}
 			return resilience.Retryable(fmt.Errorf("close external parser %s response: %w", c.provider, closeErr))
 		}
 		if int64(len(raw)) > c.maxResponseBytes {
@@ -846,8 +876,14 @@ func parseDoclingResponse(raw []byte, source ports.SourceObject, content []byte)
 			}
 			var captionParts []string
 			for _, ref := range tbl.Captions {
-				if ct, ok := textByRef[ref.Ref]; ok && strings.TrimSpace(ct.Text) != "" {
-					captionParts = append(captionParts, strings.TrimSpace(ct.Text))
+				if ct, ok := textByRef[ref.Ref]; ok {
+					capText := strings.TrimSpace(ct.Text)
+					if capText == "" {
+						capText = strings.TrimSpace(ct.Orig)
+					}
+					if capText != "" {
+						captionParts = append(captionParts, capText)
+					}
 				}
 			}
 			tableText, meta := renderDoclingTable(tbl)
@@ -887,8 +923,14 @@ func parseDoclingResponse(raw []byte, source ports.SourceObject, content []byte)
 				parts = append(parts, strings.TrimSpace(pic.Text))
 			}
 			for _, ref := range pic.Captions {
-				if ct, ok := textByRef[ref.Ref]; ok && strings.TrimSpace(ct.Text) != "" {
-					parts = append(parts, strings.TrimSpace(ct.Text))
+				if ct, ok := textByRef[ref.Ref]; ok {
+					capText := strings.TrimSpace(ct.Text)
+					if capText == "" {
+						capText = strings.TrimSpace(ct.Orig)
+					}
+					if capText != "" {
+						parts = append(parts, capText)
+					}
 				}
 			}
 			text := strings.TrimSpace(strings.Join(parts, "\n"))
@@ -912,9 +954,13 @@ func parseDoclingResponse(raw []byte, source ports.SourceObject, content []byte)
 			})
 		}
 
+		const maxDoclingGroupDepth = 64
 		visitedGroups := map[string]bool{}
-		var walkRefs func(refs []doclingRef)
-		walkRefs = func(refs []doclingRef) {
+		var walkRefs func(refs []doclingRef, depth int)
+		walkRefs = func(refs []doclingRef, depth int) {
+			if depth > maxDoclingGroupDepth {
+				return
+			}
 			for _, ref := range refs {
 				r := strings.TrimSpace(ref.Ref)
 				if r == "" {
@@ -928,13 +974,13 @@ func parseDoclingResponse(raw []byte, source ports.SourceObject, content []byte)
 					emitPicture(pic)
 				} else if grp, ok := groupByRef[r]; ok && !visitedGroups[r] {
 					visitedGroups[r] = true
-					walkRefs(grp.Children)
+					walkRefs(grp.Children, depth+1)
 				}
 			}
 		}
 
 		if jdoc.Body != nil && len(jdoc.Body.Children) > 0 {
-			walkRefs(jdoc.Body.Children)
+			walkRefs(jdoc.Body.Children, 0)
 		}
 		// Emit any remaining elements not referenced by body.children (including
 		// simplified Docling JSON responses without body tree).
@@ -1296,38 +1342,79 @@ func formatTableContent(primary, fallback string) (string, *ports.TableMeta) {
 	return candidate, nil
 }
 
+// asciiLower lowercases ASCII A-Z in-place while preserving exact byte offsets
+// for multi-byte UTF-8 sequences (unlike strings.ToLower, which can change byte
+// length on runes such as U+0130 'İ' or U+212A 'K' and corrupt slices).
+func asciiLower(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
+func isHTMLTagBoundary(b byte) bool {
+	return b == '>' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/'
+}
+
+// indexHTMLOpenTag finds the first occurrence of `<tag` in lower[pos:] where
+// the character immediately after tag is a valid HTML tag boundary so `<tr`
+// never matches `<track` and `<th` never matches `<thead`.
+func indexHTMLOpenTag(lower string, pos int, tag string) int {
+	needle := "<" + tag
+	for search := pos; search < len(lower); {
+		rel := strings.Index(lower[search:], needle)
+		if rel < 0 {
+			return -1
+		}
+		abs := search + rel
+		after := abs + len(needle)
+		if after < len(lower) && isHTMLTagBoundary(lower[after]) {
+			return abs
+		}
+		search = abs + len(needle)
+	}
+	return -1
+}
+
 // parseHTMLTable extracts rows/cells from HTML table markup without external
-// dependencies. It handles <tr>, <th>, <td>, strips inner markup, and unescapes
-// HTML entities.
+// dependencies. It handles <tr>, <th>, <td> (including unclosed HTML5 tags),
+// strips inner markup, and unescapes HTML entities.
 func parseHTMLTable(raw string) [][]string {
 	var rows [][]string
-	lower := strings.ToLower(raw)
+	lower := asciiLower(raw)
 	pos := 0
-	for {
-		trStart := strings.Index(lower[pos:], "<tr")
-		if trStart < 0 {
+	for pos < len(raw) {
+		trAbs := indexHTMLOpenTag(lower, pos, "tr")
+		if trAbs < 0 {
 			break
 		}
-		trTagEnd := strings.IndexByte(lower[pos+trStart:], '>')
+		trTagEnd := strings.IndexByte(lower[trAbs:], '>')
 		if trTagEnd < 0 {
 			break
 		}
-		rowStart := pos + trStart + trTagEnd + 1
+		rowStart := trAbs + trTagEnd + 1
 		trEnd := strings.Index(lower[rowStart:], "</tr>")
+		nextTr := indexHTMLOpenTag(lower, rowStart, "tr")
 		var rowContent string
-		if trEnd < 0 {
-			rowContent = raw[rowStart:]
-			pos = len(raw)
-		} else {
+		switch {
+		case trEnd >= 0 && (nextTr < 0 || rowStart+trEnd < nextTr):
 			rowContent = raw[rowStart : rowStart+trEnd]
 			pos = rowStart + trEnd + 5
+		case nextTr >= 0:
+			rowContent = raw[rowStart:nextTr]
+			pos = nextTr
+		default:
+			rowContent = raw[rowStart:]
+			pos = len(raw)
 		}
 		cells := parseHTMLRowCells(rowContent)
 		if len(cells) > 0 {
 			rows = append(rows, cells)
-		}
-		if pos >= len(raw) {
-			break
 		}
 	}
 	return rows
@@ -1335,37 +1422,48 @@ func parseHTMLTable(raw string) [][]string {
 
 func parseHTMLRowCells(rowHTML string) []string {
 	var cells []string
-	lower := strings.ToLower(rowHTML)
+	lower := asciiLower(rowHTML)
 	pos := 0
 	for pos < len(rowHTML) {
-		tdIdx := strings.Index(lower[pos:], "<td")
-		thIdx := strings.Index(lower[pos:], "<th")
-		nextIdx := -1
+		tdAbs := indexHTMLOpenTag(lower, pos, "td")
+		thAbs := indexHTMLOpenTag(lower, pos, "th")
+		nextAbs := -1
 		closeTag := ""
 		switch {
-		case tdIdx >= 0 && (thIdx < 0 || tdIdx < thIdx):
-			nextIdx = tdIdx
+		case tdAbs >= 0 && (thAbs < 0 || tdAbs < thAbs):
+			nextAbs = tdAbs
 			closeTag = "</td>"
-		case thIdx >= 0:
-			nextIdx = thIdx
+		case thAbs >= 0:
+			nextAbs = thAbs
 			closeTag = "</th>"
 		}
-		if nextIdx < 0 {
+		if nextAbs < 0 {
 			break
 		}
-		tagEnd := strings.IndexByte(lower[pos+nextIdx:], '>')
+		tagEnd := strings.IndexByte(lower[nextAbs:], '>')
 		if tagEnd < 0 {
 			break
 		}
-		cellStart := pos + nextIdx + tagEnd + 1
+		cellStart := nextAbs + tagEnd + 1
 		cellEnd := strings.Index(lower[cellStart:], closeTag)
+		// Handle omitted HTML5 closing </td>/</th> before the next sibling cell.
+		nextTD := indexHTMLOpenTag(lower, cellStart, "td")
+		nextTH := indexHTMLOpenTag(lower, cellStart, "th")
+		nextCell := nextTD
+		if nextTH >= 0 && (nextCell < 0 || nextTH < nextCell) {
+			nextCell = nextTH
+		}
 		var inner string
-		if cellEnd < 0 {
-			inner = rowHTML[cellStart:]
-			pos = len(rowHTML)
-		} else {
+		switch {
+		case cellEnd >= 0 && (nextCell < 0 || cellStart+cellEnd < nextCell):
 			inner = rowHTML[cellStart : cellStart+cellEnd]
 			pos = cellStart + cellEnd + len(closeTag)
+		case nextCell >= 0:
+			inner = rowHTML[cellStart:nextCell]
+			pos = nextCell
+		default:
+			inner = rowHTML[cellStart:]
+			pos = len(rowHTML)
 		}
 		cells = append(cells, cleanTableCell(stripHTMLTags(inner)))
 	}

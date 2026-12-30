@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/netprobe"
@@ -147,15 +149,22 @@ func (r *RemoteReranker) RerankWithModel(ctx context.Context, model, query strin
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
+			if errors.Is(err, apperror.ErrEgressDenied) {
+				return err
+			}
 			return resilience.Retryable(fmt.Errorf("rerank request: %w", err))
 		}
 		defer response.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		const maxRerankResponseBytes = 1 << 20
+		body, err := io.ReadAll(io.LimitReader(response.Body, maxRerankResponseBytes+1))
 		if err != nil {
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
-			return fmt.Errorf("read rerank response: %w", err)
+			return resilience.Retryable(fmt.Errorf("read rerank response: %w", err))
+		}
+		if len(body) > maxRerankResponseBytes {
+			return fmt.Errorf("rerank response exceeded %d byte limit", maxRerankResponseBytes)
 		}
 		if response.StatusCode != http.StatusOK {
 			return resilience.ProviderStatusError(response.StatusCode, strings.TrimSpace(string(body)))
@@ -183,7 +192,10 @@ func (r *RemoteReranker) RerankWithModel(ctx context.Context, model, query strin
 		value := result.RelevanceScore
 		scored[result.Index].RerankScore = &value
 		if !contains(scored[result.Index].Channels, ports.ChannelReranked) {
-			scored[result.Index].Channels = append(scored[result.Index].Channels, ports.ChannelReranked)
+			channels := make([]string, len(scored[result.Index].Channels)+1)
+			copy(channels, scored[result.Index].Channels)
+			channels[len(channels)-1] = ports.ChannelReranked
+			scored[result.Index].Channels = channels
 		}
 		annotated++
 	}

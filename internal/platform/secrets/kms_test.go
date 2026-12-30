@@ -694,4 +694,77 @@ func TestHTTPKMSUnwrapEnforcesAllowedKeysAllowlist(t *testing.T) {
 	if httpCalls != 1 {
 		t.Fatalf("expected 1 HTTP unwrap call for allowlisted key, got %d", httpCalls)
 	}
+
+	// Versioned key IDs (<allowedBase>@<version>) unwrap across restarts/replicas while
+	// unrelated versioned keys and colon-containing key IDs remain rejected.
+	if _, err := km.UnwrapKey(context.Background(), []byte("ct"), "kms-active@v2", []byte("aad")); err != nil {
+		t.Fatalf("expected versioned active key to unwrap after restart: %v", err)
+	}
+	if _, err := km.UnwrapKey(context.Background(), []byte("ct"), "kms-prev@v1", []byte("aad")); err != nil {
+		t.Fatalf("expected versioned allowlisted key to unwrap: %v", err)
+	}
+	for _, bad := range []string{"untrusted-key@v1", "kms-active@", "@v1", "kms-active@v1@v2", "kms:colon"} {
+		if _, err := km.UnwrapKey(context.Background(), []byte("ct"), bad, []byte("aad")); err == nil {
+			t.Fatalf("expected UnwrapKey(%q) to be rejected", bad)
+		}
+	}
+	if httpCalls != 3 {
+		t.Fatalf("expected exactly 3 HTTP unwrap calls total, got %d", httpCalls)
+	}
+	if _, err := NewKeyManager(KMSOptions{Provider: KMSProviderHTTP, HTTPEndpoint: server.URL, KeyID: "bad:key"}); err == nil {
+		t.Fatal("colon in HTTP KMS keyID must be rejected")
+	}
+}
+
+func TestVaultTransitCanceledContextDoesNotPoisonMetadataProbe(t *testing.T) {
+	var keyReads int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/transit/keys/derived-kek":
+			mu.Lock()
+			keyReads++
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"latest_version": 1, "derived": true}})
+		case "/v1/transit/encrypt/derived-kek":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["context"] == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ciphertext": "vault:v1:" + body["plaintext"], "key_version": 1}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	km, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  server.URL,
+		VaultToken: "tok",
+		VaultMount: "transit",
+		VaultKey:   "derived-kek",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager: %v", err)
+	}
+
+	// Caller 1 cancels before calling WrapKey: must NOT poison negative cache for caller 2.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := km.WrapKey(canceledCtx, []byte("0123456789abcdef0123456789abcdef"), []byte("v3:vault")); err == nil {
+		t.Fatal("expected canceled WrapKey to fail")
+	}
+	// Caller 2 with healthy context must immediately discover derived=true and succeed.
+	if _, _, err := km.WrapKey(context.Background(), []byte("0123456789abcdef0123456789abcdef"), []byte("v3:vault")); err != nil {
+		t.Fatalf("healthy WrapKey after canceled caller failed (negative cache poisoned): %v", err)
+	}
+	mu.Lock()
+	reads := keyReads
+	mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("expected 1 successful metadata probe after canceled caller, got %d", reads)
+	}
 }

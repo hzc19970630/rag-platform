@@ -393,7 +393,7 @@ func scimBaseURL(c *gin.Context, cfg config.Config) string {
 		return "/api/v1/scim/v2"
 	}
 	scheme := "http"
-	if c.Request.TLS != nil || (len(cfg.TrustedProxies) > 0 && strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https")) {
+	if c.Request.TLS != nil || (len(cfg.TrustedProxies) > 0 && firstForwardedProto(c.GetHeader("X-Forwarded-Proto")) == "https") {
 		scheme = "https"
 	}
 	return scheme + "://" + host + "/api/v1/scim/v2"
@@ -463,6 +463,9 @@ func writeSCIMError(c *gin.Context, err error) {
 		status = spec.status
 		scimType = spec.scimType
 		detail = spec.scimDetail
+		if spec.code == apperror.CodeRateLimited && c.Writer.Header().Get("Retry-After") == "" {
+			c.Header("Retry-After", "60")
+		}
 	}
 	c.Set(errorCodeCtxKey, strconv.Itoa(status))
 	c.Abort()

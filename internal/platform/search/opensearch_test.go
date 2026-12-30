@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
@@ -601,3 +602,75 @@ func TestOpenSearchBulkPartialErrorsDelete404AndBypassSourceACL(t *testing.T) {
 		t.Fatalf("unexpected federated ACL query: %s", lastSearch)
 	}
 }
+
+func TestOpenSearchDoesNotRetryEgressDeniedAndRetriesMidBodyEOF(t *testing.T) {
+	// 1. Egress denial must NOT be retried even when MaxAttempts > 1.
+	var egressAttempts atomic.Int32
+	egressClient := &http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			egressAttempts.Add(1)
+			return nil, apperror.ErrEgressDenied
+		}),
+	}
+	egressSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints:  []string{"http://os1.local:9200", "http://os2.local:9200"},
+		HTTPClient: egressClient,
+		Guard:      resilience.New(resilience.Config{MaxAttempts: 3, BaseBackoff: time.Millisecond}),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher egress: %v", err)
+	}
+	if _, err := egressSearcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+	}); !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("expected ErrEgressDenied, got %v", err)
+	}
+	if egressAttempts.Load() != 1 {
+		t.Fatalf("egress denial must not be retried, saw %d attempts", egressAttempts.Load())
+	}
+
+	// 2. Mid-body unexpected EOF on idempotent search retries across endpoints and trims TenantID.
+	var eofAttempts atomic.Int32
+	eofClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			n := eofAttempts.Add(1)
+			if n == 1 {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       &errReadCloser{err: io.ErrUnexpectedEOF},
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"hits":{"hits":[{"_id":"c-eof-ok","_score":1.5,"_source":{"chunk_id":"c-eof-ok","content":"recovered"}}]}}`)),
+			}, nil
+		}),
+	}
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints:  []string{"http://os1.local:9200", "http://os2.local:9200"},
+		HTTPClient: eofClient,
+		Guard:      resilience.New(resilience.Config{MaxAttempts: 2, BaseBackoff: time.Millisecond}),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher: %v", err)
+	}
+	hits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: " t1 ", KnowledgeBaseIDs: []string{"kb1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+	})
+	if err != nil || len(hits) != 1 || hits[0].ChunkID != "c-eof-ok" || eofAttempts.Load() != 2 {
+		t.Fatalf("expected retry recovery after mid-body EOF, hits=%+v err=%v attempts=%d", hits, err, eofAttempts.Load())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct{ err error }
+
+func (e *errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e *errReadCloser) Close() error             { return nil }

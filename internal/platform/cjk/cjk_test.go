@@ -9,6 +9,7 @@ func TestContainsCoversCJKExtensionAHiraganaKatakanaAndHangul(t *testing.T) {
 	}{
 		{"cjk unified", "知识库"},
 		{"cjk extension A", "㐀㐁"},
+		{"cjk extension B", "𠮷野"},
 		{"cjk compatibility", "豈"},
 		{"hiragana", "こんにちは"},
 		{"katakana", "カタカナ"},

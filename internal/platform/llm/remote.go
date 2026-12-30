@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/netprobe"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
@@ -272,12 +274,22 @@ func (c *RemoteChatter) Complete(ctx context.Context, request model.ChatRequest)
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
+			if errors.Is(err, apperror.ErrEgressDenied) {
+				return err
+			}
 			return resilience.Retryable(fmt.Errorf("call chat provider: %w", err))
 		}
 		defer httpResponse.Body.Close()
-		raw, err := io.ReadAll(io.LimitReader(httpResponse.Body, 16<<20))
+		const maxChatResponseBytes = 16 << 20
+		raw, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxChatResponseBytes+1))
 		if err != nil {
-			return fmt.Errorf("read chat response: %w", err)
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return resilience.Retryable(fmt.Errorf("read chat response: %w", err))
+		}
+		if len(raw) > maxChatResponseBytes {
+			return fmt.Errorf("chat response exceeded %d byte limit", maxChatResponseBytes)
 		}
 		if httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300 {
 			return resilience.ProviderStatusError(httpResponse.StatusCode, strings.TrimSpace(string(raw)))
@@ -362,6 +374,9 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
+			if errors.Is(err, apperror.ErrEgressDenied) {
+				return err
+			}
 			return resilience.Retryable(fmt.Errorf("call chat provider: %w", err))
 		}
 		defer httpResponse.Body.Close()
@@ -373,9 +388,16 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 
 		contentType := strings.ToLower(strings.TrimSpace(httpResponse.Header.Get("Content-Type")))
 		if !strings.Contains(contentType, "text/event-stream") {
-			raw, err := io.ReadAll(io.LimitReader(httpResponse.Body, 16<<20))
+			const maxChatResponseBytes = 16 << 20
+			raw, err := io.ReadAll(io.LimitReader(httpResponse.Body, maxChatResponseBytes+1))
 			if err != nil {
-				return fmt.Errorf("read chat response: %w", err)
+				if attemptCtx.Err() != nil {
+					return attemptCtx.Err()
+				}
+				return resilience.Retryable(fmt.Errorf("read chat response: %w", err))
+			}
+			if len(raw) > maxChatResponseBytes {
+				return fmt.Errorf("chat response exceeded %d byte limit", maxChatResponseBytes)
 			}
 			decoded, err := decodeChatJSON(raw, modelName)
 			if err != nil {
@@ -401,6 +423,7 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 		promptTokens := 0
 		completionTokens := 0
 		emittedAny := false
+		sawStreamEvent := false
 
 		scanner := bufio.NewScanner(io.LimitReader(httpResponse.Body, 32<<20))
 		scanner.Buffer(make([]byte, 64<<10), 4<<20)
@@ -417,6 +440,7 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 				continue
 			}
 			if payload == "[DONE]" {
+				sawStreamEvent = true
 				break
 			}
 			var chunk chatStreamChunk
@@ -434,6 +458,7 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 				completionTokens = chunk.Usage.CompletionTokens
 			}
 			if len(chunk.Choices) > 0 {
+				sawStreamEvent = true
 				if delta := chunk.Choices[0].Delta.Content; delta != "" {
 					textBuilder.WriteString(delta)
 					emittedAny = true
@@ -450,10 +475,13 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
 			}
-			if !emittedAny {
+			if !emittedAny && !errors.Is(scanErr, bufio.ErrTooLong) {
 				return resilience.Retryable(fmt.Errorf("read chat stream: %w", scanErr))
 			}
 			return fmt.Errorf("read chat stream: %w", scanErr)
+		}
+		if !sawStreamEvent {
+			return resilience.Retryable(fmt.Errorf("chat provider returned empty stream"))
 		}
 
 		response = model.ChatResponse{

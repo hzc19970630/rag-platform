@@ -67,21 +67,29 @@ func (l *MemoryLimiter) AllowWithLimit(key string, limit int) (bool, time.Durati
 	if window <= 0 {
 		window = time.Minute
 	}
-	now := l.now()
+	nowFn := l.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.states == nil {
+		l.states = map[string]*windowState{}
+	}
 	if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= window {
 		l.sweepLocked(now, window)
 		l.lastSweep = now
 	}
 	state, ok := l.states[key]
 	if !ok {
-		l.evictIfFullLocked(now, window)
+		l.evictIfFullLocked(now, window, limit)
 		l.states[key] = &windowState{start: now, count: 1}
 		return true, 0
 	}
 	if now.Sub(state.start) >= window {
-		l.states[key] = &windowState{start: now, count: 1}
+		state.start = now
+		state.count = 1
 		return true, 0
 	}
 	if state.count >= limit {
@@ -119,9 +127,10 @@ func (l *MemoryLimiter) sweepLocked(now time.Time, window time.Duration) {
 }
 
 // evictIfFullLocked bounds MemoryLimiter.states to prevent unbounded map growth
-// under random-IP floods. It sweeps expired windows first, then prefers evicting
-// single-hit entries so active abusers retain their rate-limit counters.
-func (l *MemoryLimiter) evictIfFullLocked(now time.Time, window time.Duration) {
+// under random-IP floods. It sweeps expired windows first, then evicts
+// single-hit entries, then non-throttled entries (count < limit), and only
+// evicts throttled abusers as a last resort so active abusers keep their caps.
+func (l *MemoryLimiter) evictIfFullLocked(now time.Time, window time.Duration, limit int) {
 	maxEntries := l.maxEntries
 	if maxEntries <= 0 {
 		maxEntries = defaultMaxMemoryLimiterEntries
@@ -141,6 +150,16 @@ func (l *MemoryLimiter) evictIfFullLocked(now time.Time, window time.Duration) {
 		}
 		if state.count <= 1 {
 			delete(l.states, key)
+		}
+	}
+	if limit > 1 {
+		for key, state := range l.states {
+			if len(l.states) <= target {
+				return
+			}
+			if state.count < limit {
+				delete(l.states, key)
+			}
 		}
 	}
 	for key := range l.states {

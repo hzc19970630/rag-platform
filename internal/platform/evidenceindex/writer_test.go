@@ -22,6 +22,11 @@ func openIndexDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	t.Cleanup(func() {
+		if sqlDB, closeErr := db.DB(); closeErr == nil {
+			_ = sqlDB.Close()
+		}
+	})
 	if err := db.AutoMigrate(&models.Chunk{}, &models.DocumentVersion{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

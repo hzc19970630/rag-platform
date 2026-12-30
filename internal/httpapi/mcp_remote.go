@@ -672,7 +672,7 @@ func (b *inProcessMCPBackend) withFreshRequestMetadata(ctx context.Context, prin
 		if reqID := sanitizeHeaderValue(headers.Get("X-Request-ID"), 128); reqID != "" {
 			reqPrincipal.RequestID = reqID
 		}
-		if ua := strings.TrimSpace(headers.Get("User-Agent")); ua != "" {
+		if ua := sanitizeHeaderValue(headers.Get("User-Agent"), 512); ua != "" {
 			reqPrincipal.UserAgent = ua
 		}
 	}
@@ -1038,6 +1038,9 @@ func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal aut
 	result := mcpserver.AskResult{SessionID: sessionID, RequestID: requestID, Citations: []any{}}
 
 	for {
+		if ctx.Err() != nil {
+			return result, mapDomainError(ctx.Err())
+		}
 		events, err := b.deps.Conversation.ReplayEvents(ctx, principal, requestID, after)
 		if err != nil {
 			return result, mapDomainError(err)
@@ -1094,10 +1097,17 @@ func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal aut
 				Err:     context.DeadlineExceeded,
 			}
 		}
+		timer := time.NewTimer(poll)
 		select {
 		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			return result, mapDomainError(ctx.Err())
-		case <-time.After(poll):
+		case <-timer.C:
 		}
 	}
 }

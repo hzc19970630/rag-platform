@@ -623,11 +623,13 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		for _, ip := range ips {
 			cleanIP := normalizeIP(ip)
 			d := policy.validateResolvedIP(host, port, cleanIP)
-			if !d.Allowed {
+			if !d.Allowed || d.Audited {
 				if g.hook != nil {
 					g.hook(ctx, "tcp://"+addr, d)
 				}
-				return nil, BlockedError(d)
+				if !d.Allowed {
+					return nil, BlockedError(d)
+				}
 			}
 			validated = append(validated, cleanIP)
 		}

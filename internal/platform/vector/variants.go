@@ -161,7 +161,8 @@ func ensureChunkEmbeddingIndex(ctx context.Context, session variantSession, dime
 	if err := checkPgvectorVersion(version); err != nil {
 		return result, err
 	}
-	if err := session.Exec(ctx, fmt.Sprintf("SET lock_timeout = %d", options.LockTimeout.Milliseconds())); err != nil {
+	lockTimeoutMS := max(int64(0), options.LockTimeout.Milliseconds())
+	if err := session.Exec(ctx, fmt.Sprintf("SET lock_timeout = %d", lockTimeoutMS)); err != nil {
 		return result, fmt.Errorf("configure index build session: %w", err)
 	}
 	defer func() {
@@ -169,7 +170,8 @@ func ensureChunkEmbeddingIndex(ctx context.Context, session variantSession, dime
 		defer cancel()
 		_ = session.Exec(resetCtx, "RESET lock_timeout")
 	}()
-	if err := session.Exec(ctx, fmt.Sprintf("SET statement_timeout = %d", options.StatementTimeout.Milliseconds())); err != nil {
+	statementTimeoutMS := max(int64(0), options.StatementTimeout.Milliseconds())
+	if err := session.Exec(ctx, fmt.Sprintf("SET statement_timeout = %d", statementTimeoutMS)); err != nil {
 		return result, fmt.Errorf("configure index build session: %w", err)
 	}
 	defer func() {

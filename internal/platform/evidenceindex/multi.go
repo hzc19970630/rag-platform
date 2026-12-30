@@ -174,7 +174,23 @@ func (w *MultiWriter) IndexVersion(ctx context.Context, versionID string) error 
 			AllowedPrincipals: append([]string(nil), meta.allowedPrincipals...),
 		})
 	}
-	return w.external.IndexChunks(ctx, indexable)
+	if err := w.external.IndexChunks(ctx, indexable); err != nil {
+		return err
+	}
+	// Remove any prior superseded versions of the same document from the
+	// external index after the new version is indexed so keyword recall never
+	// returns stale chunks (PostgreSQL joins d.latest_version_id, whereas
+	// external indexes filter on chunk status alone).
+	priorVersions, err := w.loadSupersededVersionIDs(ctx, meta.tenantID, meta.documentID, versionID)
+	if err != nil {
+		return fmt.Errorf("load superseded versions for document %s: %w", meta.documentID, err)
+	}
+	for _, oldVersionID := range priorVersions {
+		if err := w.external.DeleteDocumentVersion(ctx, meta.tenantID, oldVersionID); err != nil {
+			return fmt.Errorf("delete superseded external version %s: %w", oldVersionID, err)
+		}
+	}
+	return nil
 }
 
 // DeleteVersion removes versionID from PostgreSQL (no-op) and then removes its
@@ -342,6 +358,23 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 		return versionIndexMetadata{}, nil, err
 	}
 	return meta, revisions, nil
+}
+
+func (w *MultiWriter) loadSupersededVersionIDs(ctx context.Context, tenantID, documentID, currentVersionID string) ([]string, error) {
+	if w.pg == nil || w.pg.db == nil || strings.TrimSpace(documentID) == "" {
+		return nil, nil
+	}
+	var ids []string
+	err := tenantdb.InTx(ctx, w.pg.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
+			Where("document_id = ? AND id <> ?", documentID, currentVersionID).
+			Order("id").
+			Pluck("id", &ids).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func (w *MultiWriter) loadPublishableChunks(ctx context.Context, tenantID, versionID string) ([]models.Chunk, error) {
