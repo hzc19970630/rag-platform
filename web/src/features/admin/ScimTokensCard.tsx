@@ -1,11 +1,11 @@
 import { CopyOutlined, KeyOutlined, PlusOutlined, ReloadOutlined, StopOutlined } from "@ant-design/icons";
 import { Alert, App, Button, Card, Flex, Input, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
-import { useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, jsonInit } from "../../api/client";
 import { queryKeys, useAuthConfig, useSCIMTokens } from "../../api/hooks";
 import type { SCIMTokenCreateResponse, SCIMTokenView } from "../../api/types";
+import { useApiMutation } from "../../api/useApiMutation";
 import { LoadingBlock, QueryFallback } from "../../components/QueryFallback";
 import { copyTextToClipboard } from "../../utils/clipboard";
 import { apiKeyStatusLabel } from "../../utils/enums";
@@ -20,15 +20,30 @@ function tokenStatus(row: SCIMTokenView): "active" | "expired" | "revoked" {
 export function ScimTokensCard({ active }: { active: boolean }) {
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
-  const queryClient = useQueryClient();
   const authConfig = useAuthConfig();
   const tokens = useSCIMTokens(active);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState("");
-  const [creating, setCreating] = useState(false);
   const [issuedSecret, setIssuedSecret] = useState<string | null>(null);
-  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  const createTokenMutation = useApiMutation<SCIMTokenCreateResponse, string>({
+    mutationFn: (trimmedName) => api<SCIMTokenCreateResponse>("/scim/tokens", jsonInit({ name: trimmedName })),
+    invalidateKeys: [queryKeys.scimTokens],
+    errorMessage: t("common.requestFailed"),
+    onSuccess: (response) => {
+      setIssuedSecret(response.token);
+      setName("");
+      setCreateOpen(false);
+    },
+  });
+
+  const revokeTokenMutation = useApiMutation<unknown, SCIMTokenView>({
+    mutationFn: (row) => api(`/scim/tokens/${encodeURIComponent(row.id)}`, { method: "DELETE" }),
+    invalidateKeys: [queryKeys.scimTokens],
+    successMessage: t("admin.scim.revoked"),
+    errorMessage: t("common.requestFailed"),
+  });
 
   const scimBaseUrl = useMemo(() => {
     if (typeof window === "undefined") return "/api/v1/scim/v2";
@@ -44,21 +59,10 @@ export function ScimTokensCard({ active }: { active: boolean }) {
     }
   }
 
-  async function createToken() {
+  function createToken() {
     const trimmed = name.trim();
     if (!trimmed) return;
-    setCreating(true);
-    try {
-      const response = await api<SCIMTokenCreateResponse>("/scim/tokens", jsonInit({ name: trimmed }));
-      setIssuedSecret(response.token);
-      setName("");
-      setCreateOpen(false);
-      await queryClient.invalidateQueries({ queryKey: queryKeys.scimTokens });
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : t("common.requestFailed"));
-    } finally {
-      setCreating(false);
-    }
+    createTokenMutation.mutate(trimmed);
   }
 
   function confirmRevoke(row: SCIMTokenView) {
@@ -68,18 +72,7 @@ export function ScimTokensCard({ active }: { active: boolean }) {
       okText: t("admin.scim.revoke"),
       okButtonProps: { danger: true },
       cancelText: t("common.cancel"),
-      onOk: async () => {
-        setRevokingId(row.id);
-        try {
-          await api(`/scim/tokens/${encodeURIComponent(row.id)}`, { method: "DELETE" });
-          message.success(t("admin.scim.revoked"));
-          await queryClient.invalidateQueries({ queryKey: queryKeys.scimTokens });
-        } catch (err) {
-          message.error(err instanceof Error ? err.message : t("common.requestFailed"));
-        } finally {
-          setRevokingId(null);
-        }
-      },
+      onOk: () => revokeTokenMutation.mutateAsync(row).then(() => undefined).catch(() => undefined),
     });
   }
 
@@ -122,7 +115,7 @@ export function ScimTokensCard({ active }: { active: boolean }) {
           danger
           icon={<StopOutlined />}
           disabled={tokenStatus(row) !== "active"}
-          loading={revokingId === row.id}
+          loading={revokeTokenMutation.isPending && revokeTokenMutation.variables?.id === row.id}
           onClick={() => confirmRevoke(row)}
         >
           {t("admin.scim.revoke")}
@@ -211,9 +204,9 @@ export function ScimTokensCard({ active }: { active: boolean }) {
         title={t("admin.scim.issueTitle")}
         okText={t("admin.scim.issue")}
         cancelText={t("common.cancel")}
-        confirmLoading={creating}
+        confirmLoading={createTokenMutation.isPending}
         onCancel={() => setCreateOpen(false)}
-        onOk={() => void createToken()}
+        onOk={createToken}
         okButtonProps={{ disabled: !name.trim() }}
       >
         <label className="field-label">

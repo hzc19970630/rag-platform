@@ -381,6 +381,7 @@ mcp-e2e:
 observability-check:
 	docker run --rm --entrypoint promtool -v "$$(pwd)/deploy/observability:/etc/prometheus:ro" $(OBSERVABILITY_IMAGE) check config /etc/prometheus/prometheus.yml
 	docker run --rm --entrypoint promtool -v "$$(pwd)/deploy/observability:/etc/prometheus:ro" $(OBSERVABILITY_IMAGE) test rules /etc/prometheus/promtool/alerts_test.yml
+	python3 scripts/check_alerts_sync.py
 	docker compose --env-file .env.example -f deploy/docker-compose/docker-compose.yml -f deploy/docker-compose/observability.compose.yml config --quiet
 	python3 -m json.tool deploy/observability/grafana/dashboards/rag-platform-overview.json > /dev/null
 

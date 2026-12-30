@@ -23,18 +23,18 @@ jobs:
     # The race build recompiles every package with cgo instrumentation.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Go format check
@@ -82,6 +82,7 @@ jobs:
           npm run codegen:check
           npm test
           npm run typecheck
+          npm run build
       - name: Python SDK tests
         run: |
           python -m pip install -r sdk/python/requirements-dev.txt
@@ -106,8 +107,8 @@ jobs:
       COMPOSE_PROJECT_NAME: rag-ci
       ACCEPTANCE_ENV_FILE: .env
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       - name: Prepare enforce profile
@@ -155,11 +156,11 @@ jobs:
       E2E_BASE_URL: http://localhost:5173
       E2E_API_URL: http://localhost:8082/api/v1
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: npm
@@ -185,7 +186,7 @@ jobs:
         run: ./scripts/b16_acceptance.sh
       - name: Upload Playwright report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: playwright-report
           path: |
@@ -221,7 +222,7 @@ jobs:
       EVAL_EMBEDDING_MODEL: ${{ vars.EVAL_EMBEDDING_MODEL }}
       EVAL_EMBEDDING_DIMENSION: ${{ vars.EVAL_EMBEDDING_DIMENSION || '1024' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check live model credentials
         id: credentials
         run: |
@@ -279,7 +280,7 @@ jobs:
         run: python3 scripts/eval_suite.py --suite m7 --report-dir tests/eval/ci --redact-base-url
       - name: Upload evaluation reports
         if: always() && steps.credentials.outputs.enabled == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: eval-reports
           path: tests/eval/ci
@@ -296,13 +297,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Prometheus config and alert rules
         run: |
           set -euo pipefail
           image=prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
           docker run --rm --entrypoint promtool -v "$PWD/deploy/observability:/etc/prometheus:ro" "$image" check config /etc/prometheus/prometheus.yml
           docker run --rm --entrypoint promtool -v "$PWD/deploy/observability:/etc/prometheus:ro" "$image" test rules /etc/prometheus/promtool/alerts_test.yml
+      - name: Compose/Helm alert rules parity
+        run: python3 scripts/check_alerts_sync.py
       - name: Compose overlay
         run: docker compose --env-file .env.example -f deploy/docker-compose/docker-compose.yml -f deploy/docker-compose/observability.compose.yml config --quiet
       - name: Grafana dashboard JSON
@@ -312,22 +315,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Go vulnerability check
-        uses: golang/govulncheck-action@v1
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1
         with:
           go-version-file: go.mod
           go-package: ./...
       - name: npm audit
         run: node scripts/npm_audit_gate.mjs
       - name: Trivy filesystem scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -339,7 +342,7 @@ jobs:
       - name: Build api image
         run: docker build --build-arg GOPROXY="$GO_PROXY" -t rag-platform-api:ci .
       - name: Trivy api image scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
           image-ref: rag-platform-api:ci
@@ -347,20 +350,20 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
       - name: Generate CycloneDX SBOM
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
           image-ref: rag-platform-api:ci
           format: cyclonedx
           output: sbom-api.cdx.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sbom-api
           path: sbom-api.cdx.json
       - name: Build docreader image
         run: docker build -f services/docreader/Dockerfile -t rag-platform-docreader:ci .
       - name: Trivy docreader image scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
           image-ref: rag-platform-docreader:ci
@@ -370,7 +373,7 @@ jobs:
       - name: Build tablehouse image
         run: docker build -f services/tablehouse/Dockerfile -t rag-platform-tablehouse:ci .
       - name: Trivy tablehouse image scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
           image-ref: rag-platform-tablehouse:ci
@@ -380,7 +383,7 @@ jobs:
       - name: Build web image
         run: docker build -f web/Dockerfile.prod -t rag-platform-web:ci web
       - name: Trivy web image scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
           image-ref: rag-platform-web:ci

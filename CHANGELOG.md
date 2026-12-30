@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 新增 [scripts/evalkit/integrity.py](scripts/evalkit/integrity.py) 自动扫描阈值作弊、禁用检索通道及合成快捷标记，并纳入 `make eval-validate`；新增零 `sessionOverride` 真实多格式企业基准 [tests/eval/realistic/eval_set.json](tests/eval/realistic/eval_set.json)（11 篇多格式长文共 26,237 字符、36 个用例，`--strict` 100/100）。
 - **数据库性能索引与运维脚手架**：
   - 新增迁移 `0062_knowledge_index_vector_hnsw.sql`，为 `knowledge_index_records` 补齐按模型与维度的部分 HNSW 向量索引（消除顺序扫描）。
-  - 新增共享 Shell 库 [scripts/lib/common.sh](scripts/lib/common.sh) 并归档过时脚本至 [scripts/archive/](scripts/archive/)。
+  - 归档历史里程碑脚本至 [scripts/archive/](scripts/archive/) 并保持运维脚本自包含。
 
 ### Changed
 

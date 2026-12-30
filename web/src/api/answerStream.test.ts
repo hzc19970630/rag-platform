@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./client";
-import { streamAnswer, type AnswerStreamPhase } from "./answerStream";
+import { cancelAnswerRequest, streamAnswer, type AnswerStreamPhase } from "./answerStream";
 import type { StreamEvent } from "./types";
 
 function eventBlock(sequence: number, type: string, data: Record<string, unknown>): string {
@@ -484,5 +484,21 @@ describe("streamAnswer", () => {
     ).rejects.toThrow("answer stream ended before a terminal event");
     // 1 POST + 4 reconnect GETs
     expect(endlessFetch).toHaveBeenCalledTimes(5);
+  });
+
+  it("posts server-side cancel with URL-encoded requestId", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: "CANCELLED" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await cancelAnswerRequest("req/123?x=1");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/requests/req%2F123%3Fx%3D1/cancel");
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe("POST");
   });
 });

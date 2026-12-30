@@ -62,3 +62,13 @@ export function friendlyTimeoutMessage(): string {
 export function apiErrorDetail(code: string, rawMessage: string): string {
   return [code, rawMessage].filter(Boolean).join(": ");
 }
+
+export function formatErrorMessage(cause: unknown, fallback?: string): string {
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message;
+  }
+  if (typeof cause === "string" && cause.trim()) {
+    return cause.trim();
+  }
+  return fallback || lookup("errors.fallback") || "操作失败，请稍后重试。";
+}

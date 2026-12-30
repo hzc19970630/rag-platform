@@ -193,13 +193,21 @@ describe("chat citation navigation", () => {
 
   it("shows a stop button while streaming and aborts the active stream on click", async () => {
     let postSignal: AbortSignal | undefined;
+    let submittedRequestId = "";
+    const cancelCalls: Array<{ url: string; method?: string }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       if (url.includes("/sessions/conv-stop/messages") && init?.method === "POST") {
         postSignal = init.signal ?? undefined;
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { requestId?: string };
+        submittedRequestId = parsed.requestId ?? "";
         return await new Promise<Response>((_resolve, reject) => {
           init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
         });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        cancelCalls.push({ url, method: init?.method });
+        return new Response(JSON.stringify({ status: "CANCELLED" }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (url.includes("/sessions/conv-stop/messages")) {
         return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -234,11 +242,74 @@ describe("chat citation navigation", () => {
 
     const stopBtn = await screen.findByTestId("chat-stop-btn");
     expect(postSignal?.aborted).toBe(false);
+    expect(submittedRequestId).not.toBe("");
 
     fireEvent.click(stopBtn);
     expect(postSignal?.aborted).toBe(true);
     await waitFor(() => expect(screen.queryByTestId("chat-stop-btn")).toBeNull());
     expect(screen.getByRole("button", { name: /提\s*问/ })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(cancelCalls).toHaveLength(1);
+    });
+    expect(cancelCalls[0].method).toBe("POST");
+    expect(cancelCalls[0].url).toContain(`/requests/${encodeURIComponent(submittedRequestId)}/cancel`);
+  });
+
+  it("ignores best-effort server cancel failures when stopping a stream", async () => {
+    let submittedRequestId = "";
+    const cancelSpy = vi.fn();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-stop-fail/messages") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { requestId?: string };
+        submittedRequestId = parsed.requestId ?? "";
+        return await new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        cancelSpy(url, init?.method);
+        return new Response(JSON.stringify({ error: "internal_error" }), { status: 500, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/sessions/conv-stop-fail/messages")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-stop-fail",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Stop Best-Effort Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "服务端取消失败容错" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    const stopBtn = await screen.findByTestId("chat-stop-btn");
+    fireEvent.click(stopBtn);
+
+    await waitFor(() => expect(screen.queryByTestId("chat-stop-btn")).toBeNull());
+    await waitFor(() => expect(cancelSpy).toHaveBeenCalledTimes(1));
+    expect(String(cancelSpy.mock.calls[0][0])).toContain(`/requests/${encodeURIComponent(submittedRequestId)}/cancel`);
+    expect(cancelSpy.mock.calls[0][1]).toBe("POST");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("clears streamError when the refetched persisted message already carries the terminal error", async () => {

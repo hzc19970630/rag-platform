@@ -30,24 +30,16 @@ func NewService(db *gorm.DB, authorization *authz.Service) *Service {
 }
 
 func (s *Service) isTenantAdmin(ctx context.Context, principal authz.Principal) (bool, error) {
-	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
-		return false, apperror.ErrUnauthenticated
-	}
 	// API keys are scoped credentials and must never be elevated to tenant-wide
 	// admin provenance access (prevents single-KB API keys from bypassing scope).
-	if principal.CredentialType == "api_key" {
+	_, err := authz.CheckTenantAdminSession(ctx, s.db, principal, "owner", "admin")
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, apperror.ErrForbidden) {
 		return false, nil
 	}
-	var membership models.Membership
-	err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		First(&membership, "user_id = ?", principal.SubjectID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("load tenant membership: %w", err)
-	}
-	return membership.Role == "owner" || membership.Role == "admin", nil
+	return false, err
 }
 
 func (s *Service) authorizeAnswer(ctx context.Context, principal authz.Principal, messageID string) (models.Message, bool, error) {

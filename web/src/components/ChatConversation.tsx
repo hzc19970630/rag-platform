@@ -25,7 +25,7 @@ import { useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { randomUUID } from "../utils/uuid";
 import { useNavigate } from "react-router-dom";
-import { streamAnswer, type AnswerStreamPhase } from "../api/answerStream";
+import { streamAnswer, cancelAnswerRequest, type AnswerStreamPhase } from "../api/answerStream";
 import { api, jsonInit } from "../api/client";
 import { queryKeys, useMessages, useTags } from "../api/hooks";
 import type { Citation, Conversation, MessageView, StreamEvent } from "../api/types";
@@ -92,6 +92,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   const [provenanceMessageId, setProvenanceMessageId] = useState<string | undefined>(undefined);
   const mounted = useRef(true);
   const activeStream = useRef<AbortController | null>(null);
+  const activeRequestIdRef = useRef<string | null>(null);
   const pinnedToBottomRef = useRef(true);
   const history = messages.data ?? noMessages;
 
@@ -100,6 +101,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     return () => {
       mounted.current = false;
       activeStream.current?.abort();
+      activeRequestIdRef.current = null;
     };
   }, []);
 
@@ -110,6 +112,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   useEffect(() => {
     activeStream.current?.abort();
     activeStream.current = null;
+    activeRequestIdRef.current = null;
     pinnedToBottomRef.current = true;
     setAsking(false);
     setPendingUser("");
@@ -146,6 +149,8 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   }, [streamErrorCoveredByHistory]);
 
   function stop() {
+    const requestId = activeRequestIdRef.current;
+    activeRequestIdRef.current = null;
     activeStream.current?.abort();
     activeStream.current = null;
     setAsking(false);
@@ -154,16 +159,25 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     setStreamed(undefined);
     setToolCalls([]);
     setStreamPhase(undefined);
-    void queryClient.invalidateQueries({ queryKey: queryKeys.messages(conversation.id) });
+    const invalidate = () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.messages(conversation.id) });
+    };
+    if (requestId) {
+      void cancelAnswerRequest(requestId).catch(() => undefined).finally(invalidate);
+    } else {
+      invalidate();
+    }
   }
 
   async function send() {
     const query = question.trim();
     if (!query || asking) return;
     const baselineMessageId = history.length > 0 ? history[history.length - 1].message.id : "";
+    const requestId = randomUUID();
     const controller = new AbortController();
     activeStream.current?.abort();
     activeStream.current = controller;
+    activeRequestIdRef.current = requestId;
     pinnedToBottomRef.current = true;
     setQuestion("");
     setAsking(true);
@@ -177,7 +191,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
       await streamAnswer({
         conversationId: conversation.id,
         query,
-        requestId: randomUUID(),
+        requestId,
         tagIds: validSelectedTagIds.length > 0 ? validSelectedTagIds : undefined,
         signal: controller.signal,
         onStatus: (phase) => {
@@ -259,6 +273,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     } finally {
       if (activeStream.current === controller) {
         activeStream.current = null;
+        activeRequestIdRef.current = null;
         if (mounted.current) {
           setAsking(false);
           setStreamPhase(undefined);

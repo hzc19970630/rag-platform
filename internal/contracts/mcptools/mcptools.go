@@ -45,119 +45,79 @@ const (
 	TelemetryPromptEvidenceReview  = "prompt:evidence_review"
 )
 
-var readTools = []string{
-	ListKnowledgeBases,
-	ListDocuments,
-	ListFolders,
-	ListTags,
-	GetDocument,
-	GetDocumentContent,
-	GetDocumentStatus,
-	Search,
-	SearchFederated,
-	GetCitation,
-	ListTables,
-	TableSchema,
-	TableQuery,
-	Ask,
+const defaultToolCapability = "knowledge_base:read"
+
+type toolSpec struct {
+	name       string
+	write      bool
+	capability string
 }
 
-var writeTools = []string{
-	UploadDocument,
-	CreateFolder,
-	MoveDocuments,
-	CreateTag,
-	TagDocuments,
-	UntagDocuments,
-	SetFolderACL,
+// toolSpecs is the single declarative source of truth for all first-party MCP
+// tools in canonical display order. Derived slices and lookup maps are built
+// once in init() so read/write classification, capabilities, allowlist checks,
+// and telemetry labels can never drift apart.
+var toolSpecs = []toolSpec{
+	{name: ListKnowledgeBases, capability: defaultToolCapability},
+	{name: ListDocuments, capability: defaultToolCapability},
+	{name: ListFolders, capability: defaultToolCapability},
+	{name: ListTags, capability: defaultToolCapability},
+	{name: GetDocument, capability: defaultToolCapability},
+	{name: GetDocumentContent, capability: defaultToolCapability},
+	{name: GetDocumentStatus, capability: defaultToolCapability},
+	{name: Search, capability: defaultToolCapability},
+	{name: SearchFederated, capability: defaultToolCapability},
+	{name: GetCitation, capability: defaultToolCapability},
+	{name: ListTables, capability: defaultToolCapability},
+	{name: TableSchema, capability: defaultToolCapability},
+	{name: TableQuery, capability: defaultToolCapability},
+	{name: Ask, capability: "chat"},
+	{name: UploadDocument, write: true, capability: "knowledge_base:write"},
+	{name: CreateFolder, write: true, capability: "knowledge_base:write"},
+	{name: MoveDocuments, write: true, capability: "knowledge_base:write"},
+	{name: CreateTag, write: true, capability: "knowledge_base:write"},
+	{name: TagDocuments, write: true, capability: "knowledge_base:write"},
+	{name: UntagDocuments, write: true, capability: "knowledge_base:write"},
+	{name: SetFolderACL, write: true, capability: "knowledge_base:manage_members"},
 }
 
-var allTools = []string{
-	ListKnowledgeBases,
-	ListDocuments,
-	ListFolders,
-	ListTags,
-	GetDocument,
-	GetDocumentContent,
-	GetDocumentStatus,
-	Search,
-	SearchFederated,
-	GetCitation,
-	ListTables,
-	TableSchema,
-	TableQuery,
-	Ask,
-	UploadDocument,
-	CreateFolder,
-	MoveDocuments,
-	CreateTag,
-	TagDocuments,
-	UntagDocuments,
-	SetFolderACL,
+var nonToolTelemetryLabels = []string{
+	TelemetryResourcesList,
+	TelemetryResourceKnowledgeBase,
+	TelemetryResourceDocument,
+	TelemetryResourceContent,
+	TelemetryPromptGroundedAnswer,
+	TelemetryPromptEvidenceReview,
 }
 
-var knownToolSet = map[string]bool{
-	ListKnowledgeBases: true,
-	ListDocuments:      true,
-	ListFolders:        true,
-	ListTags:           true,
-	GetDocument:        true,
-	GetDocumentContent: true,
-	GetDocumentStatus:  true,
-	Search:             true,
-	SearchFederated:    true,
-	GetCitation:        true,
-	ListTables:         true,
-	TableSchema:        true,
-	TableQuery:         true,
-	Ask:                true,
-	UploadDocument:     true,
-	CreateFolder:       true,
-	MoveDocuments:      true,
-	CreateTag:          true,
-	TagDocuments:       true,
-	UntagDocuments:     true,
-	SetFolderACL:       true,
-}
+var (
+	allTools             []string
+	readTools            []string
+	writeTools           []string
+	toolByName           map[string]toolSpec
+	knownTelemetryLabels map[string]bool
+)
 
-var writeToolSet = map[string]bool{
-	UploadDocument: true,
-	CreateFolder:   true,
-	MoveDocuments:  true,
-	CreateTag:      true,
-	TagDocuments:   true,
-	UntagDocuments: true,
-	SetFolderACL:   true,
-}
+func init() {
+	allTools = make([]string, 0, len(toolSpecs))
+	readTools = make([]string, 0, len(toolSpecs))
+	writeTools = make([]string, 0, len(toolSpecs))
+	toolByName = make(map[string]toolSpec, len(toolSpecs))
+	knownTelemetryLabels = make(map[string]bool, len(toolSpecs)+len(nonToolTelemetryLabels))
 
-var knownTelemetryLabels = map[string]bool{
-	ListKnowledgeBases:             true,
-	ListDocuments:                  true,
-	ListFolders:                    true,
-	ListTags:                       true,
-	GetDocument:                    true,
-	GetDocumentContent:             true,
-	GetDocumentStatus:              true,
-	Search:                         true,
-	SearchFederated:                true,
-	GetCitation:                    true,
-	ListTables:                     true,
-	TableSchema:                    true,
-	TableQuery:                     true,
-	Ask:                            true,
-	UploadDocument:                 true,
-	CreateFolder:                   true,
-	MoveDocuments:                  true,
-	CreateTag:                      true,
-	TagDocuments:                   true,
-	UntagDocuments:                 true,
-	SetFolderACL:                   true,
-	TelemetryResourcesList:         true,
-	TelemetryResourceKnowledgeBase: true,
-	TelemetryResourceDocument:      true,
-	TelemetryResourceContent:       true,
-	TelemetryPromptGroundedAnswer:  true,
-	TelemetryPromptEvidenceReview:  true,
+	for _, spec := range toolSpecs {
+		allTools = append(allTools, spec.name)
+		if spec.write {
+			writeTools = append(writeTools, spec.name)
+		} else {
+			readTools = append(readTools, spec.name)
+		}
+		toolByName[spec.name] = spec
+		knownTelemetryLabels[spec.name] = true
+	}
+	for _, label := range nonToolTelemetryLabels {
+		knownTelemetryLabels[label] = true
+	}
 }
 
 // AllTools returns a copy of all supported first-party MCP tool names in
@@ -185,27 +145,23 @@ func WriteTools() []string {
 // IsKnownTool reports whether name is one of the first-party MCP tools eligible
 // for API-key allowlist restriction.
 func IsKnownTool(name string) bool {
-	return knownToolSet[strings.TrimSpace(name)]
+	_, ok := toolByName[strings.TrimSpace(name)]
+	return ok
 }
 
 // IsWriteTool reports whether name mutates workspace or ACL state.
 func IsWriteTool(name string) bool {
-	return writeToolSet[strings.TrimSpace(name)]
+	spec, ok := toolByName[strings.TrimSpace(name)]
+	return ok && spec.write
 }
 
 // RequiredCapability returns the underlying platform capability needed in
 // addition to mcp:write (for write tools) to execute tool.
 func RequiredCapability(tool string) string {
-	switch strings.TrimSpace(tool) {
-	case Ask:
-		return "chat"
-	case SetFolderACL:
-		return "knowledge_base:manage_members"
-	case UploadDocument, CreateFolder, MoveDocuments, CreateTag, TagDocuments, UntagDocuments:
-		return "knowledge_base:write"
-	default:
-		return "knowledge_base:read"
+	if spec, ok := toolByName[strings.TrimSpace(tool)]; ok && spec.capability != "" {
+		return spec.capability
 	}
+	return defaultToolCapability
 }
 
 // AllowsWriteTool enforces the fail-closed write gate: deployment switch,
@@ -255,7 +211,7 @@ func NormalizeAllowlist(raw []string) ([]string, error) {
 	normalized := make([]string, 0, len(raw))
 	for _, entry := range raw {
 		trimmed := strings.TrimSpace(entry)
-		if !knownToolSet[trimmed] {
+		if !IsKnownTool(trimmed) {
 			return nil, fmt.Errorf("unsupported mcp tool %q", entry)
 		}
 		if seen[trimmed] {

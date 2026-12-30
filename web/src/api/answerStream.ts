@@ -1,4 +1,4 @@
-import { ApiError, streamGet, streamPost } from "./client";
+import { ApiError, api, streamGet, streamPost } from "./client";
 import type { StreamEvent } from "./types";
 
 export type AnswerStreamPhase = "connecting" | "streaming" | "reconnecting";
@@ -20,6 +20,10 @@ export type AnswerStreamOptions = {
 // the client saw; the server keeps polling until the answer is terminal.
 const defaultReconnectDelays = [250, 500, 1000, 2000, 4000];
 const DEFAULT_MAX_TOTAL_RECONNECTS = 60;
+
+export function cancelAnswerRequest(requestId: string): Promise<void> {
+  return api<void>(`/requests/${encodeURIComponent(requestId)}/cancel`, { method: "POST" });
+}
 
 export async function streamAnswer(options: AnswerStreamOptions): Promise<void> {
   let lastSequence = 0;

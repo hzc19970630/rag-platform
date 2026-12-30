@@ -64,4 +64,17 @@ func TestNormalizeAllowlistAndAllowsTool(t *testing.T) {
 	if !IsKnownTelemetryLabel(TelemetryResourceContent) || !IsKnownTelemetryLabel(SearchFederated) || !IsKnownTelemetryLabel(UploadDocument) || IsKnownTelemetryLabel("other_spoof") {
 		t.Fatal("IsKnownTelemetryLabel mismatch")
 	}
+	if !IsKnownTool(Ask) || !IsKnownTool(" "+SetFolderACL+" ") || IsKnownTool("unknown_tool") {
+		t.Fatal("IsKnownTool mismatch")
+	}
+	if RequiredCapability(Ask) != "chat" || RequiredCapability(Search) != "knowledge_base:read" || RequiredCapability("unknown_tool") != "knowledge_base:read" {
+		t.Fatal("RequiredCapability read/default mismatch")
+	}
+	if !AllowsWriteTool(nil, []string{"knowledge_base:write"}, "session", true, UploadDocument) {
+		t.Fatal("session credential with business capability should be allowed without api_key mcp:write")
+	}
+	combined := append(ReadTools(), WriteTools()...)
+	if !reflect.DeepEqual(AllTools(), combined) {
+		t.Fatalf("AllTools = %v, want ReadTools+WriteTools = %v", AllTools(), combined)
+	}
 }

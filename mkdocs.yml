@@ -43,6 +43,8 @@ nav:
   - API: api.md
   - MCP 与 SDK: mcp.md
   - 运维: operations.md
+  - PostgreSQL 高可用部署: ha-postgresql.md
+  - OCR 与文档解析基准指南: ocr-and-parsing-benchmark.md
   - Kubernetes 与 Helm: kubernetes.md
   - 发布与回滚: releases.md
   - 竞品对比: comparison.md

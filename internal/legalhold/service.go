@@ -377,25 +377,11 @@ func (s *Service) ReleaseHold(ctx context.Context, principal authz.Principal, ho
 }
 
 func (s *Service) requireOperator(ctx context.Context, principal authz.Principal) error {
-	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
-		return apperror.ErrUnauthenticated
-	}
-	if principal.CredentialType == "api_key" {
-		return apperror.ErrForbidden
-	}
 	if s.authz != nil {
 		return s.authz.RequireTenantOperator(ctx, principal)
 	}
-	var membership models.Membership
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		Where("user_id = ?", principal.SubjectID).
-		First(&membership).Error; err != nil {
-		return apperror.ErrForbidden
-	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return apperror.ErrForbidden
-	}
-	return nil
+	_, err := authz.CheckTenantAdminSession(ctx, s.db, principal, "owner", "admin")
+	return err
 }
 
 func matchFromHold(hold models.LegalHold) *HoldMatch {

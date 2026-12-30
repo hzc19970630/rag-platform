@@ -527,36 +527,25 @@ func isSelfAccessItem(item models.AccessReviewItem, subjectID string) bool {
 }
 
 func (s *Service) requireOperator(ctx context.Context, principal authz.Principal) error {
-	if err := requireSession(principal); err != nil {
-		return err
-	}
 	if s.authz != nil {
 		return s.authz.RequireTenantOperator(ctx, principal)
 	}
-	ok, err := s.isTenantOperator(ctx, principal)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return apperror.ErrForbidden
-	}
-	return nil
+	_, err := authz.CheckTenantAdminSession(ctx, s.db, principal, "owner", "admin")
+	return err
 }
 
 func (s *Service) isTenantOperator(ctx context.Context, principal authz.Principal) (bool, error) {
 	if err := requireSession(principal); err != nil {
 		return false, err
 	}
-	var membership models.Membership
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		Where("user_id = ?", principal.SubjectID).
-		First(&membership).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return false, nil
-		}
-		return false, fmt.Errorf("check tenant role: %w", err)
+	_, err := authz.CheckTenantAdminSession(ctx, s.db, principal, "owner", "admin")
+	if err == nil {
+		return true, nil
 	}
-	return membership.Role == "owner" || membership.Role == "admin", nil
+	if errors.Is(err, apperror.ErrForbidden) {
+		return false, nil
+	}
+	return false, err
 }
 
 func (s *Service) loadAuthorizedCampaign(ctx context.Context, principal authz.Principal, campaignID string, operatorOnly bool) (models.AccessReviewCampaign, error) {
