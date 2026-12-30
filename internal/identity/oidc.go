@@ -19,6 +19,22 @@ import (
 
 var defaultOIDCGroupClaims = []string{"groups", "roles", "realm_access.roles"}
 
+const (
+	defaultJWKSRefreshCooldown = 30 * time.Second
+	minOIDCRSAModulusBits      = 2048
+)
+
+type oidcDiscoveryFlight struct {
+	done      chan struct{}
+	discovery oidcDiscovery
+	err       error
+}
+
+type oidcJWKSFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // OIDCClient is a discovery-based OpenID Connect client. It deliberately
 // supports the standard authorization-code flow with PKCE and RS256 ID tokens,
 // so any compliant provider works without a provider-specific adapter.
@@ -27,9 +43,14 @@ type OIDCClient struct {
 	client      *http.Client
 	roleByGroup map[string]string
 
-	mu        sync.Mutex
-	discovery *oidcDiscovery
-	keys      map[string]*rsa.PublicKey
+	mu              sync.Mutex
+	discovery       *oidcDiscovery
+	discoveryFlight *oidcDiscoveryFlight
+	keys            map[string]*rsa.PublicKey
+	jwksFlight      *oidcJWKSFlight
+	lastJWKSRefresh time.Time
+	jwksCooldown    time.Duration
+	now             func() time.Time
 }
 
 type oidcDiscovery struct {
@@ -70,11 +91,27 @@ type jwksDocument struct {
 
 func NewOIDCClient(cfg OIDCOptions) *OIDCClient {
 	return &OIDCClient{
-		cfg:         cfg,
-		client:      &http.Client{Timeout: 15 * time.Second},
-		roleByGroup: parseGroupRoleMapWith(cfg.GroupRoleMap, normalizeOIDCGroup),
-		keys:        map[string]*rsa.PublicKey{},
+		cfg:          cfg,
+		client:       &http.Client{Timeout: 15 * time.Second},
+		roleByGroup:  parseGroupRoleMapWith(cfg.GroupRoleMap, normalizeOIDCGroup),
+		keys:         map[string]*rsa.PublicKey{},
+		jwksCooldown: defaultJWKSRefreshCooldown,
+		now:          time.Now,
 	}
+}
+
+func (c *OIDCClient) currentTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *OIDCClient) jwksRefreshCooldown() time.Duration {
+	if c != nil && c.jwksCooldown > 0 {
+		return c.jwksCooldown
+	}
+	return defaultJWKSRefreshCooldown
 }
 
 func (c *OIDCClient) Enabled() bool { return c != nil && c.cfg.Enabled }
@@ -246,11 +283,52 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, expectedNonce strin
 }
 
 func (c *OIDCClient) loadDiscovery(ctx context.Context) (oidcDiscovery, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.discovery != nil {
-		return *c.discovery, nil
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	c.mu.Lock()
+	if c.discovery != nil {
+		d := *c.discovery
+		c.mu.Unlock()
+		return d, nil
+	}
+	if flight := c.discoveryFlight; flight != nil {
+		c.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.discovery, flight.err
+		case <-ctx.Done():
+			return oidcDiscovery{}, ctx.Err()
+		}
+	}
+	flight := &oidcDiscoveryFlight{done: make(chan struct{})}
+	c.discoveryFlight = flight
+	c.mu.Unlock()
+
+	var (
+		discovery oidcDiscovery
+		err       error
+	)
+	defer func() {
+		c.mu.Lock()
+		if err == nil && discovery.AuthorizationEndpoint != "" {
+			dCopy := discovery
+			c.discovery = &dCopy
+		}
+		if c.discoveryFlight == flight {
+			c.discoveryFlight = nil
+		}
+		c.mu.Unlock()
+		flight.discovery = discovery
+		flight.err = err
+		close(flight.done)
+	}()
+
+	discovery, err = c.fetchDiscovery(ctx)
+	return discovery, err
+}
+
+func (c *OIDCClient) fetchDiscovery(ctx context.Context) (oidcDiscovery, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(c.cfg.Issuer, "/")+"/.well-known/openid-configuration", nil)
 	if err != nil {
 		return oidcDiscovery{}, err
@@ -273,16 +351,20 @@ func (c *OIDCClient) loadDiscovery(ctx context.Context) (oidcDiscovery, error) {
 	if discovery.Issuer != "" && strings.TrimSuffix(discovery.Issuer, "/") != strings.TrimSuffix(c.cfg.Issuer, "/") {
 		return oidcDiscovery{}, fmt.Errorf("oidc discovery issuer mismatch")
 	}
-	c.discovery = &discovery
 	return discovery, nil
 }
 
 func (c *OIDCClient) signingKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
 	c.mu.Lock()
 	key, ok := c.keys[kid]
+	lastRefresh := c.lastJWKSRefresh
+	hasKeys := len(c.keys) > 0
 	c.mu.Unlock()
 	if ok {
 		return key, nil
+	}
+	if hasKeys && !lastRefresh.IsZero() && c.currentTime().Sub(lastRefresh) < c.jwksRefreshCooldown() {
+		return nil, fmt.Errorf("id_token signing key %q not found", kid)
 	}
 	if err := c.refreshKeys(ctx); err != nil {
 		return nil, err
@@ -297,55 +379,102 @@ func (c *OIDCClient) signingKey(ctx context.Context, kid string) (*rsa.PublicKey
 }
 
 func (c *OIDCClient) refreshKeys(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.Lock()
+	if flight := c.jwksFlight; flight != nil {
+		c.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	flight := &oidcJWKSFlight{done: make(chan struct{})}
+	c.jwksFlight = flight
+	c.mu.Unlock()
+
+	var (
+		keys map[string]*rsa.PublicKey
+		err  error
+	)
+	defer func() {
+		c.mu.Lock()
+		c.lastJWKSRefresh = c.currentTime()
+		if err == nil && len(keys) > 0 {
+			c.keys = keys
+		}
+		if c.jwksFlight == flight {
+			c.jwksFlight = nil
+		}
+		c.mu.Unlock()
+		flight.err = err
+		close(flight.done)
+	}()
+
+	keys, err = c.fetchJWKS(ctx)
+	return err
+}
+
+func (c *OIDCClient) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	discovery, err := c.loadDiscovery(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, discovery.JWKSURI, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	response, err := c.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("oidc jwks: %w", err)
+		return nil, fmt.Errorf("oidc jwks: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("oidc jwks returned status %d", response.StatusCode)
+		return nil, fmt.Errorf("oidc jwks returned status %d", response.StatusCode)
 	}
 	var document jwksDocument
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&document); err != nil {
-		return fmt.Errorf("decode oidc jwks: %w", err)
+		return nil, fmt.Errorf("decode oidc jwks: %w", err)
 	}
 	keys := make(map[string]*rsa.PublicKey, len(document.Keys))
 	for _, item := range document.Keys {
 		if item.Kty != "RSA" || item.N == "" || item.E == "" {
 			continue
 		}
+		if use := strings.TrimSpace(item.Use); use != "" && use != "sig" {
+			continue
+		}
+		if alg := strings.TrimSpace(item.Alg); alg != "" && alg != "RS256" {
+			continue
+		}
 		modulus, err := base64.RawURLEncoding.DecodeString(item.N)
 		if err != nil {
 			continue
 		}
+		n := new(big.Int).SetBytes(modulus)
+		if n.BitLen() < minOIDCRSAModulusBits {
+			continue
+		}
 		exponentBytes, err := base64.RawURLEncoding.DecodeString(item.E)
-		if err != nil {
+		if err != nil || len(exponentBytes) == 0 || len(exponentBytes) > 4 {
 			continue
 		}
 		exponent := 0
 		for _, value := range exponentBytes {
 			exponent = exponent<<8 + int(value)
 		}
-		if exponent == 0 {
+		if exponent < 3 || exponent%2 == 0 {
 			continue
 		}
-		keys[item.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: exponent}
+		keys[item.Kid] = &rsa.PublicKey{N: n, E: exponent}
 	}
 	if len(keys) == 0 {
-		return fmt.Errorf("oidc jwks contains no RSA signing keys")
+		return nil, fmt.Errorf("oidc jwks contains no RSA signing keys")
 	}
-	c.mu.Lock()
-	c.keys = keys
-	c.mu.Unlock()
-	return nil
+	return keys, nil
 }
 
 func audienceContains(value any, expected string) bool {

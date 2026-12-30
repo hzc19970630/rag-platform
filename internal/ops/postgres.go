@@ -29,15 +29,46 @@ func (s *PostgresStore) Snapshot(ctx context.Context, tenantID string, since tim
 		Status string
 		Total  int64
 	}
-	if err := s.db.WithContext(ctx).
-		Table("stage_runs s").
-		Select("s.stage, s.status, count(*) AS total").
-		Joins("JOIN pipeline_runs p ON p.id = s.pipeline_run_id").
-		Where("p.tenant_id = ? AND s.updated_at >= ?", tenantID, since).
-		Group("s.stage, s.status").
-		Scan(&stageRows).Error; err != nil {
+	var modelErrors int64
+	var letterRows []struct {
+		Status string
+		Total  int64
+	}
+	var backlog int64
+
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := tx.
+			Table("stage_runs s").
+			Select("s.stage, s.status, count(*) AS total").
+			Joins("JOIN pipeline_runs p ON p.id = s.pipeline_run_id").
+			Where("p.tenant_id = ? AND s.updated_at >= ?", tenantID, since).
+			Group("s.stage, s.status").
+			Scan(&stageRows).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.Message{}).
+			Where("role = ? AND status = ? AND created_at >= ?", "assistant", "FAILED", since).
+			Count(&modelErrors).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Table("task_dead_letters").
+			Select("status, count(*) AS total").
+			Where("status IN ?", []string{"PENDING", "RETRYING"}).
+			Group("status").
+			Scan(&letterRows).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.OutboxEvent{}).
+			Where("published_at IS NULL AND attempts < ?", outboxMaxAttempts).
+			Count(&backlog).Error; err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
 		return Snapshot{}, err
 	}
+
 	stages := map[string]map[string]int64{}
 	for _, row := range stageRows {
 		if stages[row.Stage] == nil {
@@ -52,35 +83,9 @@ func (s *PostgresStore) Snapshot(ctx context.Context, tenantID string, since tim
 		failureRate = float64(parse["failed"]) / float64(denominator)
 	}
 
-	var modelErrors int64
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.Message{}).
-		Where("role = ? AND status = ? AND created_at >= ?", "assistant", "FAILED", since).
-		Count(&modelErrors).Error; err != nil {
-		return Snapshot{}, err
-	}
-
-	var letterRows []struct {
-		Status string
-		Total  int64
-	}
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
-		Table("task_dead_letters").
-		Select("status, count(*) AS total").
-		Where("status IN ?", []string{"PENDING", "RETRYING"}).
-		Group("status").
-		Scan(&letterRows).Error; err != nil {
-		return Snapshot{}, err
-	}
 	deadLetters := map[string]int64{}
 	for _, row := range letterRows {
 		deadLetters[row.Status] = row.Total
-	}
-
-	var backlog int64
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.OutboxEvent{}).
-		Where("published_at IS NULL AND attempts < ?", outboxMaxAttempts).
-		Count(&backlog).Error; err != nil {
-		return Snapshot{}, err
 	}
 
 	return Snapshot{

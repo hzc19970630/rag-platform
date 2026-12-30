@@ -3,6 +3,7 @@ package authz
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -252,6 +253,48 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 
 func (s *PostgresAuditStore) Create(ctx context.Context, entry models.AuditLog) error {
 	return s.db.WithContext(ctx).Create(&entry).Error
+}
+
+// InAuditVerifySnapshot executes fn inside a single REPEATABLE READ read-only
+// PostgreSQL transaction with tenant RLS context attached, ensuring
+// LoadChainHead, CountLegacyAudit, and paginated ListChainedBatch observe a
+// single consistent snapshot even while retention purges run concurrently.
+func (s *PostgresAuditStore) InAuditVerifySnapshot(ctx context.Context, tenantID string, fn func(snapCtx context.Context) error) error {
+	if s == nil || s.db == nil || s.db.Dialector == nil || s.db.Dialector.Name() != "postgres" {
+		return fn(ctx)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx := s.db.WithContext(ctx).Begin(&sql.TxOptions{
+		Isolation: sql.LevelRepeatableRead,
+		ReadOnly:  true,
+	})
+	if tx.Error != nil {
+		return fmt.Errorf("begin audit verify snapshot tx: %w", tx.Error)
+	}
+	panicked := true
+	defer func() {
+		if panicked {
+			_ = tx.Rollback().Error
+		}
+	}()
+	if err := tenantdb.SetContext(tx, tenantID); err != nil {
+		_ = tx.Rollback().Error
+		panicked = false
+		return err
+	}
+	snapCtx := tenantdb.WithTxTenant(tenantdb.WithTx(tenantdb.WithTenant(ctx, tenantID), tx), tenantID)
+	if err := fn(snapCtx); err != nil {
+		_ = tx.Rollback().Error
+		panicked = false
+		return err
+	}
+	panicked = false
+	if err := tx.Commit().Error; err != nil {
+		return fmt.Errorf("commit audit verify snapshot tx: %w", err)
+	}
+	return nil
 }
 
 func (s *PostgresAuditStore) LoadChainHead(ctx context.Context, tenantID string) (models.AuditChainHead, bool, error) {

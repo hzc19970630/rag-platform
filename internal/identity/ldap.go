@@ -127,12 +127,40 @@ func (c *LDAPClient) RoleForGroups(groups []string) (string, bool) {
 	})
 }
 
+const defaultLDAPTimeout = 10 * time.Second
+
+func (c *LDAPClient) effectiveTimeout(ctx context.Context) (time.Duration, error) {
+	timeout := time.Duration(c.cfg.TimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = defaultLDAPTimeout
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return 0, context.DeadlineExceeded
+			}
+			if remaining < timeout {
+				timeout = remaining
+			}
+		}
+	}
+	return timeout, nil
+}
+
 func (c *LDAPClient) connect(ctx context.Context) (*ldap.Conn, error) {
 	parsed, err := url.Parse(c.cfg.URL)
 	if err != nil || parsed.Host == "" {
 		return nil, fmt.Errorf("ldap url is invalid")
 	}
-	dialer := &net.Dialer{Timeout: time.Duration(c.cfg.TimeoutSeconds) * time.Second}
+	timeout, err := c.effectiveTimeout(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("ldap connect: %w", err)
+	}
+	dialer := &net.Dialer{Timeout: timeout}
 	options := []ldap.DialOpt{ldap.DialWithDialer(dialer)}
 	if parsed.Scheme == "ldaps" {
 		options = append(options, ldap.DialWithTLSConfig(&tls.Config{
@@ -145,6 +173,7 @@ func (c *LDAPClient) connect(ctx context.Context) (*ldap.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ldap connect: %w", err)
 	}
+	conn.SetTimeout(timeout)
 	if c.cfg.StartTLS {
 		if err := conn.StartTLS(&tls.Config{
 			ServerName:         parsed.Hostname(),

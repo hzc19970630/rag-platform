@@ -9,6 +9,7 @@ import (
 
 	"github.com/casbin/casbin/v3"
 	"github.com/casbin/casbin/v3/model"
+	defaultrolemanager "github.com/casbin/casbin/v3/rbac/default-role-manager"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -25,7 +26,7 @@ g = _, _, _
 e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
 
 [matchers]
-m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && regexMatch(r.act, p.act)`
+m = g(r.sub, p.sub, r.dom) && r.dom == p.dom && keyMatch2(r.obj, p.obj) && regexMatch(r.act, "^(" + p.act + ")$")`
 
 const authorizationChangedChannel = "authorization.policy_changed"
 
@@ -53,6 +54,8 @@ func newEnforcer() (*casbin.Enforcer, error) {
 		return nil, fmt.Errorf("create casbin enforcer: %w", err)
 	}
 	enforcer.EnableAutoSave(false)
+	// MaxDepartmentDepth is 12; add headroom for user -> dept_12 -> ... -> dept_1 -> role hops.
+	enforcer.SetRoleManager(defaultrolemanager.NewRoleManager(20))
 	return enforcer, nil
 }
 

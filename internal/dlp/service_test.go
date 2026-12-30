@@ -42,6 +42,20 @@ func TestDLPServiceCRUDStagesAndAudit(t *testing.T) {
 	if _, err := svc.ListPolicies(ctx, viewer); !errors.Is(err, apperror.ErrForbidden) {
 		t.Fatalf("expected viewer forbidden, got %v", err)
 	}
+	// API keys owned by tenant admins must be rejected on DLP admin APIs.
+	adminAPIKey := authz.Principal{TenantID: "t-1", SubjectID: "u-admin", CredentialType: "api_key", Capabilities: []string{"knowledge_base:read", "knowledge_base:write"}}
+	if _, err := svc.ListPolicies(ctx, adminAPIKey); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("expected api_key ListPolicies forbidden, got %v", err)
+	}
+	if _, err := svc.UpsertPolicy(ctx, adminAPIKey, UpsertInput{Enabled: true, Mode: ModeMask}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("expected api_key UpsertPolicy forbidden, got %v", err)
+	}
+	if err := svc.DeletePolicy(ctx, adminAPIKey, "any"); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("expected api_key DeletePolicy forbidden, got %v", err)
+	}
+	if _, err := svc.DryRun(ctx, adminAPIKey, "", "13812345678", nil); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("expected api_key DryRun forbidden, got %v", err)
+	}
 
 	// Upsert tenant default mask policy.
 	saved, err := svc.UpsertPolicy(ctx, admin, UpsertInput{

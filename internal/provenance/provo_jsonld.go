@@ -99,7 +99,7 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 	}
 	connByDoc := make(map[string]string, len(p.ConnectorSources))
 	for _, cs := range p.ConnectorSources {
-		connByDoc[cs.DocumentID] = urn("connector-source", cs.ConnectorID+":"+cs.ExternalID)
+		connByDoc[cs.DocumentID] = connectorSourceURN(cs)
 	}
 
 	// 1. Answer entity.
@@ -412,11 +412,13 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 	// 11. Connector primary sources.
 	for _, cs := range p.ConnectorSources {
 		csNode := map[string]any{
-			"id":              urn("connector-source", cs.ConnectorID+":"+cs.ExternalID),
+			"id":              connectorSourceURN(cs),
 			"type":            []string{"prov:Entity", "rag:ConnectorSource"},
 			"rag:connectorId": cs.ConnectorID,
-			"rag:externalId":  cs.ExternalID,
 			"rag:status":      cs.Status,
+		}
+		if cs.ExternalID != "" {
+			csNode["rag:externalId"] = cs.ExternalID
 		}
 		if cs.RemotePath != "" {
 			csNode["rag:remotePath"] = cs.RemotePath
@@ -548,8 +550,10 @@ func buildSnapshotGraphNodes(s PointInTimeSnapshot) []map[string]any {
 			"rag:ordinal":         ch.Ordinal,
 			"rag:activeRevision":  ch.ActiveRevision,
 			"rag:currentRevision": ch.CurrentRevision,
-			"rag:contentHash":     ch.ContentHash,
 			"rag:driftStatus":     ch.DriftStatus,
+		}
+		if ch.ContentHash != "" {
+			cNode["rag:contentHash"] = ch.ContentHash
 		}
 		if ch.ContentPurged {
 			cNode["rag:contentPurged"] = true
@@ -560,4 +564,11 @@ func buildSnapshotGraphNodes(s PointInTimeSnapshot) []map[string]any {
 		nodes = append(nodes, cNode)
 	}
 	return nodes
+}
+
+func connectorSourceURN(cs ConnectorSourceNode) string {
+	if cs.ExternalID != "" {
+		return urn("connector-source", cs.ConnectorID+":"+cs.ExternalID)
+	}
+	return urn("connector-source", cs.ConnectorID+":doc:"+cs.DocumentID)
 }

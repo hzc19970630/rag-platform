@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
 
 func TestListAPIKeysEnforcesTenantAdminRole(t *testing.T) {
@@ -324,5 +325,192 @@ func TestSCIMFilterRejectsOversizedRawFilterBeforeTokenizing(t *testing.T) {
 	wsHuge := strings.Repeat(" ", scimMaxFilterLength+1)
 	if _, _, err := buildSCIMFilterSQL(wsHuge, scimUserFilterColumns); err == nil {
 		t.Fatal("expected oversized whitespace SCIM filter to be rejected")
+	}
+}
+
+func TestSCIMSyncGlobalUserUnscopedAcrossTenantsAndHasSCIMUsersCache(t *testing.T) {
+	db := openSCIMTestDB(t)
+	tenantdb.InstallTenantScopeCallbacks(db)
+	prevMode := tenantdb.CurrentRLSMode()
+	_ = tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeEnforce))
+	t.Cleanup(func() { _ = tenantdb.ConfigureRLSMode(string(prevMode)) })
+
+	service, _ := newSCIMTestService(t, db, "", "member")
+	ctx := context.Background()
+
+	_, rawTokA, err := service.CreateSCIMToken(ctx, authzPrincipal("owner-a", "tenant-a"), CreateSCIMTokenInput{Name: "IdP A"})
+	if err != nil {
+		t.Fatalf("CreateSCIMToken A: %v", err)
+	}
+	scimA, err := service.AuthenticateSCIMToken(ctx, rawTokA)
+	if err != nil {
+		t.Fatalf("AuthenticateSCIMToken A: %v", err)
+	}
+
+	// Provision shared user in tenant-a and also grant membership in tenant-b.
+	shared, err := service.CreateSCIMUser(ctx, scimA, SCIMUserInput{
+		UserName:    "shared@corp.test",
+		Email:       "shared@corp.test",
+		DisplayName: "Original Shared Name",
+		Active:      boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateSCIMUser shared: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.Membership{TenantID: "tenant-b", UserID: shared.ID, Role: "member", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		t.Fatalf("seed tenant-b membership: %v", err)
+	}
+
+	// Run SCIM profile edit inside tenant-a context with RLSModeEnforce callbacks active:
+	// syncGlobalUserFromSCIMTx MUST see tenant-b's membership via tenantdb.Unscoped and refuse to overwrite global users row.
+	tenantACtx := tenantdb.WithTenant(ctx, "tenant-a")
+	if _, err := service.PatchSCIMUser(tenantACtx, scimA, shared.ID, []SCIMPatchOp{
+		{Op: "replace", Path: "displayName", Value: json.RawMessage(`"Tenant-A Hijacked Name"`)},
+	}); err != nil {
+		t.Fatalf("PatchSCIMUser shared: %v", err)
+	}
+	var globalShared models.User
+	if err := db.First(&globalShared, "id = ?", shared.ID).Error; err != nil {
+		t.Fatalf("load global shared user: %v", err)
+	}
+	if globalShared.DisplayName != "Original Shared Name" {
+		t.Fatalf("cross-tenant SCIM edit overwrote shared global user: got %q, want %q", globalShared.DisplayName, "Original Shared Name")
+	}
+
+	// Exclusive single-tenant user still propagates edits to global users row.
+	exclusive, err := service.CreateSCIMUser(ctx, scimA, SCIMUserInput{
+		UserName:    "solo@corp.test",
+		Email:       "solo@corp.test",
+		DisplayName: "Solo Before",
+		Active:      boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateSCIMUser exclusive: %v", err)
+	}
+	if _, err := service.PatchSCIMUser(tenantACtx, scimA, exclusive.ID, []SCIMPatchOp{
+		{Op: "replace", Path: "displayName", Value: json.RawMessage(`"Solo After"`)},
+	}); err != nil {
+		t.Fatalf("PatchSCIMUser exclusive: %v", err)
+	}
+	var globalSolo models.User
+	if err := db.First(&globalSolo, "id = ?", exclusive.ID).Error; err != nil {
+		t.Fatalf("load global solo user: %v", err)
+	}
+	if globalSolo.DisplayName != "Solo After" {
+		t.Fatalf("single-tenant SCIM edit did not sync global user: got %q, want %q", globalSolo.DisplayName, "Solo After")
+	}
+
+	// Verify positive-only caching of scim_users table presence on Service.
+	freshDB := openIdentityDB(t)
+	freshSvc := newIdentityAuthService(t, freshDB, nil)
+	if freshSvc.hasSCIMUsersTable.Load() {
+		t.Fatal("expected hasSCIMUsersTable=false before check")
+	}
+	if deactivated, err := freshSvc.scimUserDeactivated(ctx, "tenant-a", "u-1"); err != nil || deactivated {
+		t.Fatalf("scimUserDeactivated without table = (%v, %v), want (false, nil)", deactivated, err)
+	}
+	if freshSvc.hasSCIMUsersTable.Load() {
+		t.Fatal("missing scim_users table must not be cached as true")
+	}
+	if err := freshDB.AutoMigrate(&models.SCIMUser{}); err != nil {
+		t.Fatalf("migrate scim_users: %v", err)
+	}
+	if deactivated, err := freshSvc.scimUserDeactivated(ctx, "tenant-a", "u-1"); err != nil || deactivated {
+		t.Fatalf("scimUserDeactivated after migrate = (%v, %v), want (false, nil)", deactivated, err)
+	}
+	if !freshSvc.hasSCIMUsersTable.Load() {
+		t.Fatal("expected hasSCIMUsersTable to be cached true after table discovery")
+	}
+}
+
+func TestLDAPResolveNotifiesAuthzChangedAndRespectsTimeout(t *testing.T) {
+	directory := &fakeLDAP{
+		users: []LDAPIdentity{
+			{DN: "cn=carol,ou=people,dc=example,dc=com", Username: "carol", Email: "carol@example.com", Groups: []string{"viewers"}, TenantID: "tenant-a"},
+		},
+		roles: map[string]string{"admins": "admin", "viewers": "viewer"},
+	}
+	service := newLDAPTestService(t, directory)
+	bumps := 0
+	service.SetAuthorizationChangedHook(func(_ context.Context, tenantID string) error {
+		if tenantID == "tenant-a" {
+			bumps++
+		}
+		return nil
+	})
+	ctx := context.Background()
+
+	// 1. Initial creation notifies authz changed.
+	if _, err := service.LoginLDAP(ctx, "carol", "secret", "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("initial LoginLDAP: %v", err)
+	}
+	if bumps != 1 {
+		t.Fatalf("expected 1 authz bump on new LDAP membership, got %d", bumps)
+	}
+
+	// 2. Re-login with unchanged role does NOT spuriously bump authz.
+	if _, err := service.LoginLDAP(ctx, "carol", "secret", "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("unchanged LoginLDAP: %v", err)
+	}
+	if bumps != 1 {
+		t.Fatalf("expected no authz bump when LDAP role unchanged, got %d", bumps)
+	}
+
+	// 3. Role promotion (viewer -> admin) notifies authz changed.
+	directory.users[0].Groups = []string{"admins"}
+	if _, err := service.LoginLDAP(ctx, "carol", "secret", "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("promoted LoginLDAP: %v", err)
+	}
+	if bumps != 2 {
+		t.Fatalf("expected 2 authz bumps after LDAP role change, got %d", bumps)
+	}
+
+	// 4. LDAPClient timeout defaults and context deadline clamping.
+	client := NewLDAPClient(LDAPOptions{URL: "ldap://127.0.0.1:1", TimeoutSeconds: 0})
+	if got, err := client.effectiveTimeout(context.Background()); err != nil || got != defaultLDAPTimeout {
+		t.Fatalf("default effectiveTimeout = (%v, %v), want (%v, nil)", got, err, defaultLDAPTimeout)
+	}
+	shortCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if got, err := client.effectiveTimeout(shortCtx); err != nil || got <= 0 || got > 250*time.Millisecond {
+		t.Fatalf("clamped effectiveTimeout = (%v, %v), want <= 250ms", got, err)
+	}
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := client.connect(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("connect with cancelled ctx = %v, want context.Canceled", err)
+	}
+}
+
+func TestLocalAdminArgon2SemaphoreBoundsConcurrencyAndHonorsContext(t *testing.T) {
+	ctx := context.Background()
+	db := openLocalAdminTestDB(t)
+	if _, err := BootstrapLocalAdmin(ctx, db, BootstrapLocalAdminInput{
+		TenantID: "t-sem", TenantName: "Sem Bank", Email: "sem@bank.test", Password: "InitPassword#2026!",
+	}); err != nil {
+		t.Fatalf("BootstrapLocalAdmin: %v", err)
+	}
+	svc := newLocalAdminService(t, db, true)
+
+	// Fill all maxArgon2Concurrency slots to simulate saturated password verification.
+	for i := 0; i < maxArgon2Concurrency; i++ {
+		argon2Sem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < maxArgon2Concurrency; i++ {
+			<-argon2Sem
+		}
+	}()
+
+	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := svc.LoginLocal(shortCtx, "sem@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("saturated LoginLocal = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("LoginLocal did not respect context timeout while waiting for argon2 slot: %v", elapsed)
 	}
 }

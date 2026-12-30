@@ -2,8 +2,6 @@ package provenance
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +10,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -83,7 +82,7 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 
 	docNodes, docLifecycle := assembleDocumentNodes(answer, isAdmin, bundle, restrictedDocs)
 	verNodes := assembleDocumentVersionNodes(answer, bundle, docLifecycle, restrictedDocs)
-	pipelineNodes := assemblePipelineRunNodes(bundle.verIDSet, artifacts)
+	pipelineNodes := assemblePipelineRunNodes(bundle.verIDSet, isAdmin, artifacts, restrictedDocs)
 	pkgNodes := assembleEvidencePackageNodes(bundle.verIDSet, artifacts)
 	connNodes := assembleConnectorSourceNodes(bundle.docIDSet, isAdmin, artifacts, restrictedDocs)
 	citationNodes, chunkNodes, tableSpanNodes, drift := assembleCitationAndEvidenceNodes(answer, isAdmin, includeText, bundle, docLifecycle, restrictedDocs)
@@ -638,31 +637,43 @@ func assembleDocumentVersionNodes(answer models.Message, bundle answerCitationBu
 	return verNodes
 }
 
-func assemblePipelineRunNodes(verIDSet map[string]struct{}, artifacts pipelineArtifactBundle) []PipelineRunNode {
+func assemblePipelineRunNodes(verIDSet map[string]struct{}, isAdmin bool, artifacts pipelineArtifactBundle, restrictedDocs map[string]struct{}) []PipelineRunNode {
 	pipelineNodes := make([]PipelineRunNode, 0, len(artifacts.runIDs))
 	for _, verID := range sortedKeys(verIDSet) {
 		for _, pr := range artifacts.runsByVersion[verID] {
-			rawStages := artifacts.stagesByRun[pr.ID]
-			stageNodes := make([]StageRunNode, 0, len(rawStages))
-			for _, st := range rawStages {
-				stageNodes = append(stageNodes, StageRunNode{
-					Stage:       st.Stage,
-					Status:      st.Status,
-					Attempts:    st.Attempts,
-					ErrorCode:   st.ErrorCode,
-					StartedAt:   utcPtr(st.StartedAt),
-					CompletedAt: utcPtr(st.CompletedAt),
-				})
+			_, restricted := restrictedDocs[pr.DocumentID]
+			redact := !isAdmin && restricted
+			var stageNodes []StageRunNode
+			requestID := pr.RequestID
+			traceID := pr.TraceID
+			errorCode := pr.ErrorCode
+			if redact {
+				requestID = ""
+				traceID = ""
+				errorCode = ""
+			} else {
+				rawStages := artifacts.stagesByRun[pr.ID]
+				stageNodes = make([]StageRunNode, 0, len(rawStages))
+				for _, st := range rawStages {
+					stageNodes = append(stageNodes, StageRunNode{
+						Stage:       st.Stage,
+						Status:      st.Status,
+						Attempts:    st.Attempts,
+						ErrorCode:   st.ErrorCode,
+						StartedAt:   utcPtr(st.StartedAt),
+						CompletedAt: utcPtr(st.CompletedAt),
+					})
+				}
 			}
 			pipelineNodes = append(pipelineNodes, PipelineRunNode{
 				PipelineRunID:     pr.ID,
 				PipelineType:      pr.PipelineType,
 				DocumentID:        pr.DocumentID,
 				DocumentVersionID: pr.DocumentVersionID,
-				RequestID:         pr.RequestID,
-				TraceID:           pr.TraceID,
+				RequestID:         requestID,
+				TraceID:           traceID,
 				Status:            pr.Status,
-				ErrorCode:         pr.ErrorCode,
+				ErrorCode:         errorCode,
 				Stages:            stageNodes,
 				CreatedAt:         pr.CreatedAt.UTC(),
 				UpdatedAt:         pr.UpdatedAt.UTC(),
@@ -703,20 +714,26 @@ func assembleConnectorSourceNodes(docIDSet map[string]struct{}, isAdmin bool, ar
 		if ci.DocumentVersionID != nil {
 			verID = *ci.DocumentVersionID
 		}
+		externalID := ci.ExternalID
 		remotePath := ci.RemotePath
+		remoteVersion := ci.RemoteVersion
+		contentHash := ci.ContentHash
 		if !isAdmin {
 			if _, restricted := restrictedDocs[docID]; restricted {
+				externalID = ""
 				remotePath = ""
+				remoteVersion = ""
+				contentHash = ""
 			}
 		}
 		connNodes = append(connNodes, ConnectorSourceNode{
 			ConnectorID:       ci.ConnectorID,
 			DocumentID:        docID,
 			DocumentVersionID: verID,
-			ExternalID:        ci.ExternalID,
+			ExternalID:        externalID,
 			RemotePath:        remotePath,
-			RemoteVersion:     ci.RemoteVersion,
-			ContentHash:       ci.ContentHash,
+			RemoteVersion:     remoteVersion,
+			ContentHash:       contentHash,
 			Status:            ci.Status,
 			LastSyncedAt:      utcPtr(ci.LastSyncedAt),
 		})
@@ -949,17 +966,27 @@ func buildChunkNode(
 	if effectiveRev <= 0 {
 		effectiveRev = ch.CurrentRevision
 	}
-	content := ch.Content
-	contentHash := ch.ContentHash
-	editor := ""
-	editReason := ""
-	createdAt := ch.CreatedAt.UTC()
+	var (
+		content           string
+		contentHash       string
+		editor            string
+		editReason        string
+		createdAt         = ch.CreatedAt.UTC()
+		historicalMissing bool
+	)
 	if rev, ok := revsByKey[chunkRevKey{chunkID: chunkID, revision: effectiveRev}]; ok {
 		content = rev.Content
 		contentHash = rev.ContentHash
 		editor = rev.Editor
 		editReason = rev.Reason
 		createdAt = rev.CreatedAt.UTC()
+	} else if effectiveRev == ch.CurrentRevision || ch.CurrentRevision <= 1 {
+		content = ch.Content
+		contentHash = ch.ContentHash
+	} else {
+		// Historical revision snapshot is missing while ch has moved to a newer
+		// revision: never fabricate historical evidence from post-edit ch.Content.
+		historicalMissing = true
 	}
 	node := ChunkNode{
 		ChunkID:           ch.ID,
@@ -977,12 +1004,12 @@ func buildChunkNode(
 		Editor:            editor,
 		EditReason:        editReason,
 		ContentPurged:     contentPurged,
-		Available:         !contentPurged,
+		Available:         !contentPurged && !historicalMissing,
 		LifecycleStatus:   lifecycle,
 		DriftStatus:       driftStatus,
 		CreatedAt:         createdAt,
 	}
-	if includeText && !contentPurged {
+	if includeText && !contentPurged && !historicalMissing {
 		node.Content = content
 	}
 	return node
@@ -1189,16 +1216,27 @@ func (s *Service) buildPointInTimeSnapshot(ctx context.Context, tenantID string,
 		snapChunks = make([]SnapshotChunk, 0, len(chunks))
 		for _, ch := range chunks {
 			activeRev := 1
-			contentHash := ch.ContentHash
-			content := ch.Content
-			editor := ""
-			revTime := ch.CreatedAt.UTC()
+			var (
+				contentHash       string
+				content           string
+				editor            string
+				revTime           = ch.CreatedAt.UTC()
+				historicalMissing bool
+			)
 			if rev, ok := latestRevAt[ch.ID]; ok {
 				activeRev = rev.Revision
 				contentHash = rev.ContentHash
 				content = rev.Content
 				editor = rev.Editor
 				revTime = rev.CreatedAt.UTC()
+			} else if ch.CurrentRevision <= 1 {
+				contentHash = ch.ContentHash
+				content = ch.Content
+			} else {
+				// Rev-1 historical snapshot is missing and ch.Content reflects a
+				// later edit: preserve explicit chunk_edited drift without
+				// fabricating rev-1 content or digest from post-edit state.
+				historicalMissing = true
 			}
 			driftStatus := DriftUnchanged
 			if contentPurged {
@@ -1222,7 +1260,7 @@ func (s *Service) buildPointInTimeSnapshot(ctx context.Context, tenantID string,
 				DriftStatus:       driftStatus,
 				RevisionCreatedAt: revTime,
 			}
-			if query.IncludeText && !contentPurged {
+			if query.IncludeText && !contentPurged && !historicalMissing {
 				sc.Content = content
 			}
 			snapChunks = append(snapChunks, sc)
@@ -1339,8 +1377,7 @@ func parseEvidenceSetFallback(raw *string) (map[string]evidenceSetFallback, map[
 }
 
 func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
+	return cryptoagile.DigestHex(cryptoagile.DefaultProfile(), []byte(s))
 }
 
 func utcPtr(t *time.Time) *time.Time {

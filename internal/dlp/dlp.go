@@ -290,9 +290,12 @@ func spanMatchLess(a, b spanMatch) bool {
 	return (a.end - a.start) > (b.end - b.start)
 }
 
-// mergeAndResolveSpans performs a k-way min-heap merge across k <= 38 already
-// start-sorted per-rule match slices and drops overlapping lower-priority spans
-// in O(m log k) = O(m) time without interface boxing.
+// mergeAndResolveSpans resolves overlapping matches strictly by priority tier
+// (block=3 > redact=2 > mask=1) in O(m log k) = O(m) time so an earlier-starting
+// lower-priority span (e.g. email mask) can NEVER swallow an overlapping
+// higher-priority span (e.g. secret_token block or redact). Within the same
+// priority tier, matches are k-way min-heap merged by earliest start and longest
+// span first.
 func mergeAndResolveSpans(perRule [][]spanMatch) []spanMatch {
 	if len(perRule) == 0 {
 		return nil
@@ -300,19 +303,82 @@ func mergeAndResolveSpans(perRule [][]spanMatch) []spanMatch {
 	if len(perRule) == 1 {
 		return perRule[0]
 	}
+
+	// Partition start-sorted per-rule match slices by priority tier (3, 2, 1).
+	var tiers [4][][]spanMatch
+	for _, list := range perRule {
+		if len(list) == 0 {
+			continue
+		}
+		uniform := true
+		firstPrio := normalizeSpanPriority(list[0].priority)
+		for i := 1; i < len(list); i++ {
+			if normalizeSpanPriority(list[i].priority) != firstPrio {
+				uniform = false
+				break
+			}
+		}
+		if uniform {
+			tiers[firstPrio] = append(tiers[firstPrio], list)
+			continue
+		}
+		var split [4][]spanMatch
+		for _, m := range list {
+			p := normalizeSpanPriority(m.priority)
+			split[p] = append(split[p], m)
+		}
+		for p := 1; p <= 3; p++ {
+			if len(split[p]) > 0 {
+				tiers[p] = append(tiers[p], split[p])
+			}
+		}
+	}
+
+	var accepted []spanMatch
+	for prio := 3; prio >= 1; prio-- {
+		if len(tiers[prio]) == 0 {
+			continue
+		}
+		tierSpans := mergeSamePriorityTier(tiers[prio])
+		accepted = mergeNonOverlappingTier(accepted, tierSpans)
+	}
+	return accepted
+}
+
+func normalizeSpanPriority(p int) int {
+	switch {
+	case p >= 3:
+		return 3
+	case p == 2:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// mergeSamePriorityTier performs a k-way min-heap merge across start-sorted
+// slices of equal priority, resolving same-tier overlaps by earliest start then
+// longest match in O(m log k) time.
+func mergeSamePriorityTier(lists [][]spanMatch) []spanMatch {
+	if len(lists) == 0 {
+		return nil
+	}
+	if len(lists) == 1 {
+		return lists[0]
+	}
 	type cursor struct {
 		list int
 		idx  int
 	}
-	h := make([]cursor, len(perRule))
+	h := make([]cursor, len(lists))
 	total := 0
-	for i, list := range perRule {
+	for i, list := range lists {
 		h[i] = cursor{list: i, idx: 0}
 		total += len(list)
 	}
 	less := func(i, j int) bool {
-		a := perRule[h[i].list][h[i].idx]
-		b := perRule[h[j].list][h[j].idx]
+		a := lists[h[i].list][h[i].idx]
+		b := lists[h[j].list][h[j].idx]
 		return spanMatchLess(a, b)
 	}
 	siftDown := func(root, n int) {
@@ -339,12 +405,12 @@ func mergeAndResolveSpans(perRule [][]spanMatch) []spanMatch {
 	resolved := make([]spanMatch, 0, total)
 	for len(h) > 0 {
 		top := h[0]
-		m := perRule[top.list][top.idx]
+		m := lists[top.list][top.idx]
 		if len(resolved) == 0 || m.start >= resolved[len(resolved)-1].end {
 			resolved = append(resolved, m)
 		}
 		top.idx++
-		if top.idx < len(perRule[top.list]) {
+		if top.idx < len(lists[top.list]) {
 			h[0] = top
 			siftDown(0, len(h))
 		} else {
@@ -357,6 +423,43 @@ func mergeAndResolveSpans(perRule [][]spanMatch) []spanMatch {
 		}
 	}
 	return resolved
+}
+
+// mergeNonOverlappingTier merges lower-priority candidates into already-accepted
+// higher-priority spans in linear O(|accepted| + |candidates|) time, dropping
+// any candidate that overlaps a higher-priority span.
+func mergeNonOverlappingTier(accepted, candidates []spanMatch) []spanMatch {
+	if len(candidates) == 0 {
+		return accepted
+	}
+	if len(accepted) == 0 {
+		return candidates
+	}
+	out := make([]spanMatch, 0, len(accepted)+len(candidates))
+	ai, ci := 0, 0
+	for ai < len(accepted) && ci < len(candidates) {
+		a := accepted[ai]
+		c := candidates[ci]
+		if c.end <= a.start {
+			out = append(out, c)
+			ci++
+		} else if a.end <= c.start {
+			out = append(out, a)
+			ai++
+		} else {
+			// Overlap: higher-priority accepted span wins; drop lower-priority candidate.
+			ci++
+		}
+	}
+	for ai < len(accepted) {
+		out = append(out, accepted[ai])
+		ai++
+	}
+	for ci < len(candidates) {
+		out = append(out, candidates[ci])
+		ci++
+	}
+	return out
 }
 
 // Apply scans text and applies masking/redaction/blocking in strict O(n) time

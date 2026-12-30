@@ -3,10 +3,16 @@ package legalhold
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
 
 func TestCheckObjectPrefixDeletionBlocksCanonicalDocumentKBAndTenantPrefixes(t *testing.T) {
@@ -115,5 +121,224 @@ func TestBlockedObjectDeletionAuditsNeverBlameHoldCreator(t *testing.T) {
 		if rows[i].ActorID == "owner-a" {
 			t.Fatalf("audit row[%d] wrongly attributed blocked deletion to hold creator owner-a", i)
 		}
+	}
+}
+
+func TestObjectGuardBlocksPathTraversalOverwriteTableKBPrefixAndUnknownPrefixes(t *testing.T) {
+	f := newHoldFixture(t)
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	// Place a KB-scoped hold on kb-a.
+	_, err := f.service.CreateHold(ctx, ownerA, CreateHoldInput{
+		ScopeType:  ScopeKnowledgeBase,
+		ScopeID:    "kb-a",
+		CaseNumber: "CASE-GUARD-P0",
+		Reason:     "Path traversal, overwrite, and prefix hardening",
+		Custodian:  "owner-a",
+	})
+	if err != nil {
+		t.Fatalf("CreateHold: %v", err)
+	}
+
+	guarded := NewGuardedObjectStore(f.objects, f.service)
+
+	// 1. Path traversal via ediscovery/../ MUST NOT bypass legal holds (canonical, non-canonical, backslash, and prefix).
+	canonicalHeld := "tenants/tenant-a/knowledge-bases/kb-a/documents/doc-a1/versions/ver-a1-v1/source/file.pdf"
+	if err := f.objects.Put(ctx, canonicalHeld, []byte("ORIGINAL-CANONICAL"), "application/pdf"); err != nil {
+		t.Fatalf("seed canonical held object: %v", err)
+	}
+	traversalKeys := []string{
+		"ediscovery/../" + canonicalHeld,
+		"ediscovery/../tenant-a/kb-a/doc-a1/v1.pdf",
+		`ediscovery\..\tenants\tenant-a\knowledge-bases\kb-a\documents\doc-a1\versions\ver-a1-v1\source\file.pdf`,
+		"/tenant-a/kb-a/doc-a1/v1.pdf",
+		"foo/../tenant-a/kb-a/doc-a1/v1.pdf",
+	}
+	for _, key := range traversalKeys {
+		if err := guarded.Delete(ctx, key); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("Delete(%q) = %v, want ErrLegalHoldActive", key, err)
+		}
+	}
+
+	// 2. GuardedObjectStore.Put MUST allow brand-new uploads into a held KB,
+	//    while blocking overwrites of existing held objects (including via traversal).
+	newKey := "tenants/tenant-a/knowledge-bases/kb-a/documents/doc-new/versions/ver-new/source/new.pdf"
+	if err := guarded.Put(ctx, newKey, []byte("BRAND-NEW-EVIDENCE"), "application/pdf"); err != nil {
+		t.Fatalf("initial Put into held KB must succeed, got %v", err)
+	}
+	// Overwriting existing held canonical or non-canonical object must fail closed.
+	for _, overwriteKey := range []string{
+		canonicalHeld,
+		newKey,
+		"tenant-a/kb-a/doc-a1/v1.pdf",
+		"ediscovery/../" + canonicalHeld,
+		"ediscovery/../tenant-a/kb-a/doc-a1/v1.pdf",
+	} {
+		if err := guarded.Put(ctx, overwriteKey, []byte("TAMPERED"), "application/pdf"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("Put overwrite(%q) = %v, want ErrLegalHoldActive", overwriteKey, err)
+		}
+	}
+	// Verify original evidence bytes remain untouched.
+	if got, err := f.objects.Get(ctx, canonicalHeld); err != nil || string(got) != "ORIGINAL-CANONICAL" {
+		t.Fatalf("held object corrupted: got=%q err=%v", string(got), err)
+	}
+	// Overwriting an existing UNHELD object (tenant-b or ediscovery/) still succeeds.
+	if err := guarded.Put(ctx, "tenant-b/kb-b/doc-b1/v1.pdf", []byte("UPDATED-B"), "application/pdf"); err != nil {
+		t.Fatalf("overwrite unheld tenant-b object failed: %v", err)
+	}
+	if err := guarded.Put(ctx, "ediscovery/tenant=tenant-a/export=ed-1/bundle.zip", []byte("ZIP1"), "application/zip"); err != nil {
+		t.Fatalf("initial ediscovery Put failed: %v", err)
+	}
+	if err := guarded.Put(ctx, "ediscovery/tenant=tenant-a/export=ed-1/bundle.zip", []byte("ZIP2"), "application/zip"); err != nil {
+		t.Fatalf("overwrite ediscovery Put failed: %v", err)
+	}
+
+	// 3. Prefix guard blocks ediscovery traversal, tablehouse KB/tenant prefixes,
+	//    and unrecognized non-ediscovery prefixes (fail closed).
+	for _, blocked := range []string{
+		"ediscovery/../tenants/tenant-a/knowledge-bases/kb-a/",
+		"ediscovery/..",
+		"/",
+		".",
+		"tablehouse/tenant=tenant-a/kb=kb-a/",
+		"tablehouse/tenant=tenant-a/",
+		"tablehouse/",
+		"tenants/",
+		"tenant-a/kb-a/doc-a1/",
+		"unknown/prefix/",
+	} {
+		if err := guarded.DeletePrefix(ctx, blocked); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("DeletePrefix(%q) = %v, want ErrLegalHoldActive", blocked, err)
+		}
+		if err := guarded.DeletePrefix(tenantdb.WithTenant(ctx, "tenant-a"), blocked); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("DeletePrefix(tenant-a ctx, %q) = %v, want ErrLegalHoldActive", blocked, err)
+		}
+	}
+
+	// Unheld tablehouse KB/tenant prefixes and legitimate ediscovery prefixes remain allowed.
+	for _, allowed := range []string{
+		"ediscovery/",
+		"ediscovery/tenant=tenant-a/export=ed-1/",
+		"tablehouse/tenant=tenant-b/kb=kb-b/",
+		"tablehouse/tenant=tenant-b/",
+	} {
+		if err := guarded.DeletePrefix(ctx, allowed); err != nil {
+			t.Fatalf("DeletePrefix(%q) = %v, want nil", allowed, err)
+		}
+	}
+}
+
+type failingDeleteObjectStore struct {
+	*memoryObjectStore
+	failKey     string
+	streamCalls int
+	mu          sync.Mutex
+}
+
+func (f *failingDeleteObjectStore) Delete(ctx context.Context, key string) error {
+	if key == f.failKey {
+		return errors.New("simulated s3 delete error")
+	}
+	return f.memoryObjectStore.Delete(ctx, key)
+}
+
+func (f *failingDeleteObjectStore) PutReader(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) != size {
+		return errors.New("size mismatch")
+	}
+	f.mu.Lock()
+	f.streamCalls++
+	f.mu.Unlock()
+	return f.memoryObjectStore.Put(ctx, key, data, contentType)
+}
+
+func TestEDiscoveryTempFileStreamingCASAndExpireContinuesOnError(t *testing.T) {
+	f := newHoldFixture(t)
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	// Wrap object store with PutReader support + selective Delete failure.
+	store := &failingDeleteObjectStore{memoryObjectStore: f.objects}
+	f.service.objects = store
+
+	// 1. Create and process an export: verify temp-file streaming path is used and cleans up temp file.
+	exp1, err := f.service.CreateExport(ctx, ownerA, CreateExportInput{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("CreateExport 1: %v", err)
+	}
+	if err := f.service.ProcessExport(ctx, "tenant-a", exp1.ID); err != nil {
+		t.Fatalf("ProcessExport 1: %v", err)
+	}
+	if store.streamCalls != 1 {
+		t.Fatalf("expected PutReader streaming upload to be used once, got %d", store.streamCalls)
+	}
+
+	// 2. CAS in ProcessExport: a job already RUNNING must NOT be processed a second time.
+	exp2, err := f.service.CreateExport(ctx, ownerA, CreateExportInput{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("CreateExport 2: %v", err)
+	}
+	if err := f.db.Model(&models.EDiscoveryExport{}).Where("id = ?", exp2.ID).Update("status", ExportStatusRunning).Error; err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	if err := f.service.ProcessExport(ctx, "tenant-a", exp2.ID); err != nil {
+		t.Fatalf("ProcessExport on already-RUNNING job should return nil no-op, got %v", err)
+	}
+	if store.streamCalls != 1 {
+		t.Fatalf("ProcessExport re-ran an already-RUNNING job (CAS broken): streamCalls=%d", store.streamCalls)
+	}
+	// Reset exp2 to QUEUED and complete it so we have 2 completed exports to expire.
+	if err := f.db.Model(&models.EDiscoveryExport{}).Where("id = ?", exp2.ID).Update("status", ExportStatusQueued).Error; err != nil {
+		t.Fatalf("reset queued: %v", err)
+	}
+	if err := f.service.ProcessExport(ctx, "tenant-a", exp2.ID); err != nil {
+		t.Fatalf("ProcessExport 2: %v", err)
+	}
+
+	// Verify zipBundleBuilder creates a real temp file on disk and cleanup removes it.
+	zb, err := newZipBundleBuilder(f.now)
+	if err != nil {
+		t.Fatalf("newZipBundleBuilder: %v", err)
+	}
+	tmpPath := zb.path
+	if _, err := os.Stat(tmpPath); err != nil {
+		t.Fatalf("expected temp zip file to exist on disk: %v", err)
+	}
+	_, _ = zb.writeBytes("test.txt", []byte("hello"))
+	if err := zb.close(); err != nil {
+		t.Fatalf("zb.close: %v", err)
+	}
+	zb.cleanup()
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp zip file %s to be removed on cleanup, err=%v", tmpPath, err)
+	}
+
+	// 3. ExpireExports continues processing remaining exports when one objects.Delete fails.
+	var row1, row2 models.EDiscoveryExport
+	if err := f.db.First(&row1, "id = ?", exp1.ID).Error; err != nil {
+		t.Fatalf("load row1: %v", err)
+	}
+	if err := f.db.First(&row2, "id = ?", exp2.ID).Error; err != nil {
+		t.Fatalf("load row2: %v", err)
+	}
+	store.failKey = row1.ObjectKey
+	f.service.now = func() time.Time { return f.now.Add(48 * time.Hour) }
+
+	expiredCount, expireErr := f.service.ExpireExports(ctx, 10)
+	if expireErr == nil || !strings.Contains(expireErr.Error(), "simulated s3 delete error") {
+		t.Fatalf("expected joined delete error for exp1, got %v", expireErr)
+	}
+	if expiredCount != 1 {
+		t.Fatalf("expected exp2 to still be expired despite exp1 delete error, expiredCount=%d", expiredCount)
+	}
+	after1, _ := f.service.GetExport(ctx, ownerA, exp1.ID)
+	after2, _ := f.service.GetExport(ctx, ownerA, exp2.ID)
+	if after1.Status != ExportStatusCompleted || after2.Status != ExportStatusExpired {
+		t.Fatalf("unexpected statuses after partial expire: exp1=%s exp2=%s", after1.Status, after2.Status)
 	}
 }

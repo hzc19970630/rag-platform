@@ -2,7 +2,10 @@ package authz
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +16,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -539,8 +543,8 @@ func TestAuditChainConcurrentWriteMissingHeadContiguousPurgeAndCSVInjection(t *t
 	// Ensure signer isn't mutated by test helpers.
 	_ = persistence.GenesisAuditHash
 
-	// 5. CSV formula injection with leading whitespace/tabs must be neutralized.
-	for _, payload := range []string{" =CMD()", "  +SUM(A1)", "\t-2+3", " \t@HYPERLINK(1)", "\r=1+1"} {
+	// 5. CSV formula injection with leading whitespace/tabs/newlines must be neutralized.
+	for _, payload := range []string{" =CMD()", "  +SUM(A1)", "\t-2+3", " \t@HYPERLINK(1)", "\r=1+1", "\nhello", "\n=1+1"} {
 		escaped := csvEscape(payload)
 		if !strings.HasPrefix(escaped, "'") && !strings.HasPrefix(escaped, `"'`) {
 			t.Fatalf("csvEscape(%q) = %q, expected leading quote neutralization", payload, escaped)
@@ -548,5 +552,192 @@ func TestAuditChainConcurrentWriteMissingHeadContiguousPurgeAndCSVInjection(t *t
 	}
 	if got := csvEscape("safe value"); got != "safe value" {
 		t.Fatalf("csvEscape safe value = %q", got)
+	}
+}
+
+func TestCasbinAnchoredActionsAndAPIKeyUnknownActionFailClosed(t *testing.T) {
+	db := openAuthzDB(t)
+	seedAuthz(t, db)
+	svc, err := NewService(NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	ctx := context.Background()
+	owner := Principal{TenantID: "tenant-a", SubjectID: "owner-a", CredentialType: "session"}
+	apiKey := Principal{
+		TenantID:       "tenant-a",
+		SubjectID:      "owner-a",
+		CredentialType: "api_key",
+		Capabilities:   []string{"knowledge_base:read", "knowledge_base:write", "chat"},
+	}
+
+	// Unanchored substring actions like read_audit / write_all must NEVER match read|write!
+	for _, bogusAct := range []string{"read_audit", "bulk_read", "write_all", "delete_tenant", "manage_members_all", "read\n", " read"} {
+		if ok, err := svc.AuthorizeResource(ctx, owner, ResourceTarget{KnowledgeBaseID: "kb-a"}, bogusAct); err != nil || ok {
+			t.Fatalf("session AuthorizeResource(%q) = (%v, %v), want (false, nil)", bogusAct, ok, err)
+		}
+		if ok, err := svc.AuthorizeResource(ctx, apiKey, ResourceTarget{KnowledgeBaseID: "kb-a"}, bogusAct); err != nil || ok {
+			t.Fatalf("api_key AuthorizeResource(%q) = (%v, %v), want (false, nil)", bogusAct, ok, err)
+		}
+	}
+
+	// Legitimate exact actions continue to work.
+	if ok, err := svc.AuthorizeResource(ctx, owner, ResourceTarget{KnowledgeBaseID: "kb-a"}, "read"); err != nil || !ok {
+		t.Fatalf("owner read = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := svc.AuthorizeResource(ctx, apiKey, ResourceTarget{KnowledgeBaseID: "kb-a"}, "read"); err != nil || !ok {
+		t.Fatalf("api_key read = (%v, %v), want (true, nil)", ok, err)
+	}
+}
+
+type fakePGVerifyRec struct {
+	mu           sync.Mutex
+	txOpts       []driver.TxOptions
+	inTxQueries  []string
+	outTxQueries []string
+	inTx         bool
+}
+
+type fakePGVerifyConnector struct{ rec *fakePGVerifyRec }
+
+func (c *fakePGVerifyConnector) Connect(context.Context) (driver.Conn, error) {
+	return &fakePGVerifyConn{rec: c.rec}, nil
+}
+func (c *fakePGVerifyConnector) Driver() driver.Driver { return &fakePGVerifyDriver{rec: c.rec} }
+
+type fakePGVerifyDriver struct{ rec *fakePGVerifyRec }
+
+func (d *fakePGVerifyDriver) Open(string) (driver.Conn, error) {
+	return &fakePGVerifyConn{rec: d.rec}, nil
+}
+
+type fakePGVerifyConn struct{ rec *fakePGVerifyRec }
+
+func (c *fakePGVerifyConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *fakePGVerifyConn) Close() error                        { return nil }
+func (c *fakePGVerifyConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *fakePGVerifyConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	c.rec.mu.Lock()
+	c.rec.txOpts = append(c.rec.txOpts, opts)
+	c.rec.inTx = true
+	c.rec.mu.Unlock()
+	return &fakePGVerifyTx{rec: c.rec}, nil
+}
+func (c *fakePGVerifyConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.rec.mu.Lock()
+	if c.rec.inTx {
+		c.rec.inTxQueries = append(c.rec.inTxQueries, query)
+	} else {
+		c.rec.outTxQueries = append(c.rec.outTxQueries, query)
+	}
+	c.rec.mu.Unlock()
+	return driver.RowsAffected(1), nil
+}
+func (c *fakePGVerifyConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.rec.mu.Lock()
+	if c.rec.inTx {
+		c.rec.inTxQueries = append(c.rec.inTxQueries, query)
+	} else {
+		c.rec.outTxQueries = append(c.rec.outTxQueries, query)
+	}
+	c.rec.mu.Unlock()
+	if strings.Contains(query, "count(") || strings.Contains(query, "COUNT(") {
+		return &fakePGCountRows{cols: []string{"count"}, val: int64(0)}, nil
+	}
+	return &fakePGEmptyRows{cols: []string{"id"}}, nil
+}
+
+type fakePGVerifyTx struct{ rec *fakePGVerifyRec }
+
+func (t *fakePGVerifyTx) Commit() error {
+	t.rec.mu.Lock()
+	t.rec.inTx = false
+	t.rec.mu.Unlock()
+	return nil
+}
+func (t *fakePGVerifyTx) Rollback() error {
+	t.rec.mu.Lock()
+	t.rec.inTx = false
+	t.rec.mu.Unlock()
+	return nil
+}
+
+type fakePGCountRows struct {
+	cols []string
+	val  int64
+	done bool
+}
+
+func (r *fakePGCountRows) Columns() []string { return r.cols }
+func (r *fakePGCountRows) Close() error      { return nil }
+func (r *fakePGCountRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.val
+	return nil
+}
+
+type fakePGEmptyRows struct{ cols []string }
+
+func (r *fakePGEmptyRows) Columns() []string         { return r.cols }
+func (r *fakePGEmptyRows) Close() error              { return nil }
+func (r *fakePGEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+func TestAuditVerifyUsesRepeatableReadOnlySnapshotTxOnPostgres(t *testing.T) {
+	rec := &fakePGVerifyRec{}
+	sqlDB := sql.OpenDB(&fakePGVerifyConnector{rec: rec})
+	defer sqlDB.Close()
+
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+	store := NewPostgresAuditStore(db)
+
+	if err := store.InAuditVerifySnapshot(context.Background(), "t-pg", func(snapCtx context.Context) error {
+		if _, _, err := store.LoadChainHead(snapCtx, "t-pg"); err != nil {
+			return err
+		}
+		if _, err := store.CountLegacyAudit(snapCtx, "t-pg"); err != nil {
+			return err
+		}
+		if _, err := store.ListChainedBatch(snapCtx, "t-pg", 0, 500); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("InAuditVerifySnapshot: %v", err)
+	}
+
+	if len(rec.txOpts) != 1 {
+		t.Fatalf("expected exactly 1 snapshot transaction, got %d (%+v)", len(rec.txOpts), rec.txOpts)
+	}
+	if rec.txOpts[0].Isolation != driver.IsolationLevel(sql.LevelRepeatableRead) || !rec.txOpts[0].ReadOnly {
+		t.Fatalf("expected REPEATABLE READ + ReadOnly tx, got %+v", rec.txOpts[0])
+	}
+	var sawHead, sawLegacy, sawBatch bool
+	for _, q := range rec.inTxQueries {
+		if strings.Contains(q, "audit_chain_heads") {
+			sawHead = true
+		}
+		if strings.Contains(q, "chain_seq = 0") {
+			sawLegacy = true
+		}
+		if strings.Contains(q, "chain_seq >") {
+			sawBatch = true
+		}
+	}
+	if !sawHead || !sawLegacy || !sawBatch {
+		t.Fatalf("expected head, legacy count, and batch reads inside single snapshot tx; inTx=%v outTx=%v", rec.inTxQueries, rec.outTxQueries)
 	}
 }

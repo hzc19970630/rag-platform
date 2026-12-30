@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/driver/postgres"
@@ -189,9 +190,18 @@ func TestSignExportPayloadFailsClosedWhenSM2Errors(t *testing.T) {
 }
 
 type auditOrderRecorder struct {
-	locks  []string
-	writes []string
+	execs         []string
+	locks         []string
+	writes        []string
+	failLockState string
 }
+
+type fakeSQLStateErr struct {
+	code string
+}
+
+func (e fakeSQLStateErr) Error() string    { return "sqlstate " + e.code }
+func (e fakeSQLStateErr) SQLState() string { return e.code }
 
 type auditFakeConnector struct{ rec *auditOrderRecorder }
 
@@ -210,9 +220,15 @@ func (c *auditFakeConn) Prepare(string) (driver.Stmt, error) { return nil, error
 func (c *auditFakeConn) Close() error                        { return nil }
 func (c *auditFakeConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
 func (c *auditFakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if strings.Contains(query, "pg_advisory_xact_lock") && len(args) > 0 {
-		if s, ok := args[0].Value.(string); ok {
-			c.rec.locks = append(c.rec.locks, s)
+	c.rec.execs = append(c.rec.execs, query)
+	if strings.Contains(query, "pg_advisory_xact_lock") {
+		if c.rec.failLockState != "" {
+			return nil, fakeSQLStateErr{code: c.rec.failLockState}
+		}
+		if len(args) > 0 {
+			if s, ok := args[0].Value.(string); ok {
+				c.rec.locks = append(c.rec.locks, s)
+			}
 		}
 	}
 	if strings.Contains(query, "INSERT INTO audit_chain_heads") && len(args) > 0 {
@@ -270,5 +286,16 @@ func TestSealAuditLogsSortsTenantsForDeadlockFreeLocking(t *testing.T) {
 	}
 	if rows[1].ChainSeq != 1 || rows[3].ChainSeq != 2 || rows[3].PrevHash != rows[1].EntryHash {
 		t.Fatalf("tenant-a rows not chained sequentially: row1=%+v row3=%+v", rows[1], rows[3])
+	}
+	// Verify bounded lock_timeout is set before the first advisory lock.
+	if len(rec.execs) < 2 || !strings.Contains(rec.execs[0], "lock_timeout") || !strings.Contains(rec.execs[1], "pg_advisory_xact_lock") {
+		t.Fatalf("expected SET LOCAL lock_timeout before pg_advisory_xact_lock, execs=%v", rec.execs)
+	}
+
+	// Verify PostgreSQL lock timeout SQLSTATE 55P03 maps cleanly to apperror.ErrConflict.
+	rec.failLockState = "55P03"
+	err = sealAuditLogs(tx, []*models.AuditLog{{TenantID: "tenant-a", Action: "timeout"}})
+	if !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("expected 55P03 lock timeout to map to apperror.ErrConflict, got %v", err)
 	}
 }

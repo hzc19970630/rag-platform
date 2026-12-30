@@ -2,6 +2,7 @@ package authz
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -98,5 +99,77 @@ func TestDepartmentTreeAndGroupFolderACLInheritanceAndRevocation(t *testing.T) {
 	}
 	if ok, err := svc.AuthorizeResource(ctx, childPrincipal, ResourceTarget{KnowledgeBaseID: "kb1", FolderID: "f-risk-sub"}, "read"); err != nil || ok {
 		t.Fatalf("revoked dept member read = %v, err=%v; want false", ok, err)
+	}
+}
+
+func TestDepartmentTreeDepth12InheritanceNotTruncatedByCasbin(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
+		&models.Folder{}, &models.FolderACLEntry{},
+		&models.Department{}, &models.DepartmentMember{},
+		&models.SCIMGroup{}, &models.SCIMGroupMember{},
+		&models.AuthorizationRevision{}, &models.AuditLog{},
+	); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	now := time.Now().UTC()
+	must := func(v any) {
+		t.Helper()
+		if err := db.Create(v).Error; err != nil {
+			t.Fatalf("seed %T: %v", v, err)
+		}
+	}
+	must(&models.Tenant{ID: "t1", Name: "Deep Org", CreatedAt: now})
+	must(&models.User{ID: "u-leaf", Email: "leaf@bank.test", DisplayName: "Leaf User", CreatedAt: now, UpdatedAt: now})
+	must(&models.User{ID: "u-owner", Email: "owner@bank.test", DisplayName: "Owner", CreatedAt: now, UpdatedAt: now})
+	must(&models.Membership{TenantID: "t1", UserID: "u-leaf", Role: "viewer", CreatedAt: now, UpdatedAt: now})
+	must(&models.Membership{TenantID: "t1", UserID: "u-owner", Role: "owner", CreatedAt: now, UpdatedAt: now})
+	must(&models.KnowledgeBase{ID: "kb1", TenantID: "t1", Name: "Deep KB", OwnerID: "u-owner", CreatedAt: now, UpdatedAt: now})
+	must(&models.Folder{ID: "f-top", TenantID: "t1", KnowledgeBaseID: "kb1", Name: "Top", Path: "/f-top/", Depth: 1, CreatedAt: now, UpdatedAt: now})
+	fTop := "f-top"
+	must(&models.Folder{ID: "f-sub", TenantID: "t1", KnowledgeBaseID: "kb1", ParentID: &fTop, Name: "Sub", Path: "/f-top/f-sub/", Depth: 2, CreatedAt: now, UpdatedAt: now})
+
+	// Build a depth-12 department chain: dept-1 -> dept-2 -> ... -> dept-12.
+	// user -> dept-12 -> ... -> dept-1 -> folder_acl_role = 13 role hops (> Casbin default 10).
+	var parentID *string
+	pathPrefix := "/"
+	for depth := 1; depth <= 12; depth++ {
+		id := fmt.Sprintf("dept-%02d", depth)
+		path := pathPrefix + id + "/"
+		must(&models.Department{
+			ID: id, TenantID: "t1", ParentID: parentID, Name: id,
+			Path: path, Depth: depth, Source: "manual", CreatedAt: now, UpdatedAt: now,
+		})
+		idCopy := id
+		parentID = &idCopy
+		pathPrefix = path
+	}
+	must(&models.DepartmentMember{TenantID: "t1", DepartmentID: "dept-12", UserID: "u-leaf", Source: "manual", CreatedAt: now})
+	must(&models.FolderACLEntry{
+		TenantID: "t1", KnowledgeBaseID: "kb1", FolderID: "f-top",
+		PrincipalType: "department", PrincipalID: "dept-01", Role: "editor",
+		CreatedAt: now, UpdatedAt: now,
+	})
+
+	svc, err := NewService(NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	ctx := context.Background()
+	leaf := Principal{TenantID: "t1", SubjectID: "u-leaf", CredentialType: "session"}
+
+	if ok, err := svc.AuthorizeResource(ctx, leaf, ResourceTarget{KnowledgeBaseID: "kb1", FolderID: "f-sub"}, "read"); err != nil || !ok {
+		t.Fatalf("depth-12 dept member read on f-sub = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := svc.AuthorizeResource(ctx, leaf, ResourceTarget{KnowledgeBaseID: "kb1", FolderID: "f-sub"}, "write"); err != nil || !ok {
+		t.Fatalf("depth-12 dept member write on f-sub = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := svc.AuthorizeResource(ctx, leaf, ResourceTarget{KnowledgeBaseID: "kb1", FolderID: "f-sub"}, "delete"); err != nil || ok {
+		t.Fatalf("depth-12 dept editor delete on f-sub = (%v, %v), want (false, nil)", ok, err)
 	}
 }

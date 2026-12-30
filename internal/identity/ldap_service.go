@@ -176,8 +176,12 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 		if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, directory.Groups, models.DepartmentSourceLDAP); err != nil {
 			return models.User{}, models.Membership{}, err
 		}
+		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
+			return models.User{}, models.Membership{}, err
+		}
 		return user, membership, nil
 	}
+	roleChanged := false
 	if membership.Role != role {
 		if err := s.db.WithContext(ctx).Model(&membership).Updates(map[string]any{
 			"role": role, "updated_at": time.Now(),
@@ -185,9 +189,15 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 			return models.User{}, models.Membership{}, fmt.Errorf("update ldap membership role: %w", err)
 		}
 		membership.Role = role
+		roleChanged = true
 	}
 	if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, directory.Groups, models.DepartmentSourceLDAP); err != nil {
 		return models.User{}, models.Membership{}, err
+	}
+	if roleChanged {
+		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
+			return models.User{}, models.Membership{}, err
+		}
 	}
 	return user, membership, nil
 }

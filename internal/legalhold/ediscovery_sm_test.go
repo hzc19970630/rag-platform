@@ -52,7 +52,11 @@ func TestEDiscoverySMProfileManifestAndDownloadToken(t *testing.T) {
 		t.Fatalf("expected tampered SM download token to be rejected")
 	}
 
-	b := newZipBundleBuilder(time.Now().UTC())
+	b, err := newZipBundleBuilder(time.Now().UTC())
+	if err != nil {
+		t.Fatalf("newZipBundleBuilder: %v", err)
+	}
+	defer b.cleanup()
 	d1, err := b.writeBytes("scope.json", []byte(`{"case":"GM-01"}`))
 	if err != nil || d1 != cryptoagile.DigestHex(cryptoagile.ProfileSM, []byte(`{"case":"GM-01"}`)) {
 		t.Fatalf("writeBytes SM3 digest mismatch: got %s err=%v", d1, err)
@@ -64,10 +68,11 @@ func TestEDiscoverySMProfileManifestAndDownloadToken(t *testing.T) {
 	if err := b.close(); err != nil {
 		t.Fatalf("bundle close: %v", err)
 	}
-	zr, err := zip.NewReader(bytes.NewReader(b.buf.Bytes()), int64(b.buf.Len()))
+	zr, err := zip.OpenReader(b.path)
 	if err != nil || len(zr.File) != 2 {
 		t.Fatalf("open zip: len=%d err=%v", len(zr.File), err)
 	}
+	defer zr.Close()
 	for _, entry := range b.entries {
 		if entry.DigestAlg != cryptoagile.DigestAlgSM3 || entry.SHA256 != "" {
 			t.Fatalf("expected SM3-only manifest entry under sm profile, got %+v", entry)

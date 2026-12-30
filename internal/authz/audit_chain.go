@@ -143,8 +143,14 @@ func (s *Service) AuditChainStatus(ctx context.Context, tenantID string) (AuditC
 	return summary, nil
 }
 
+type auditChainSnapshotStore interface {
+	InAuditVerifySnapshot(ctx context.Context, tenantID string, fn func(snapCtx context.Context) error) error
+}
+
 // VerifyAuditChain verifies the tamper-evident hash chain for principal's
-// tenant in O(n) time and O(1) memory using keyset pagination.
+// tenant in O(n) time and O(1) memory using keyset pagination inside a single
+// REPEATABLE READ read-only transaction on PostgreSQL so concurrent retention
+// purges cannot race with verification.
 func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (AuditChainVerification, error) {
 	if err := s.requireAuditAdmin(ctx, principal); err != nil {
 		return AuditChainVerification{}, err
@@ -155,103 +161,124 @@ func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (Au
 	}
 	signer := persistence.DefaultAuditChainSigner()
 	now := s.now().UTC()
-	head, hasHead, err := store.LoadChainHead(ctx, principal.TenantID)
-	if err != nil {
-		return AuditChainVerification{}, err
-	}
-	legacyCount, err := store.CountLegacyAudit(ctx, principal.TenantID)
-	if err != nil {
-		return AuditChainVerification{}, err
-	}
 
-	result := AuditChainVerification{
-		TenantID:    principal.TenantID,
-		Valid:       true,
-		Algorithm:   signer.Algorithm(),
-		KeyID:       signer.KeyID(),
-		LegacyCount: legacyCount,
-		AnchorSeq:   head.AnchorSeq,
-		HeadHash:    head.LastHash,
-		VerifiedAt:  now,
-	}
-
-	expectedSeq := int64(1)
-	expectedPrev := persistence.GenesisAuditHash
-	if hasHead && head.AnchorSeq > 0 {
-		expectedSeq = head.AnchorSeq + 1
-		expectedPrev = head.AnchorHash
-	}
-
-	cursor := head.AnchorSeq
-	var lastSeq int64
-	var lastHash string
-	if !hasHead {
-		batch, err := store.ListChainedBatch(ctx, principal.TenantID, 0, 1)
+	var (
+		head        models.AuditChainHead
+		hasHead     bool
+		legacyCount int64
+		result      AuditChainVerification
+		lastSeq     int64
+		lastHash    string
+	)
+	runVerify := func(readCtx context.Context) error {
+		var err error
+		head, hasHead, err = store.LoadChainHead(readCtx, principal.TenantID)
 		if err != nil {
+			return err
+		}
+		legacyCount, err = store.CountLegacyAudit(readCtx, principal.TenantID)
+		if err != nil {
+			return err
+		}
+
+		result = AuditChainVerification{
+			TenantID:    principal.TenantID,
+			Valid:       true,
+			Algorithm:   signer.Algorithm(),
+			KeyID:       signer.KeyID(),
+			LegacyCount: legacyCount,
+			AnchorSeq:   head.AnchorSeq,
+			HeadHash:    head.LastHash,
+			VerifiedAt:  now,
+		}
+
+		expectedSeq := int64(1)
+		expectedPrev := persistence.GenesisAuditHash
+		if hasHead && head.AnchorSeq > 0 {
+			expectedSeq = head.AnchorSeq + 1
+			expectedPrev = head.AnchorHash
+		}
+
+		cursor := head.AnchorSeq
+		if !hasHead {
+			batch, err := store.ListChainedBatch(readCtx, principal.TenantID, 0, 1)
+			if err != nil {
+				return err
+			}
+			if len(batch) > 0 {
+				result.Valid = false
+				result.BrokenAtSeq = batch[0].ChainSeq
+				result.BrokenReason = "missing_chain_head"
+			}
+		} else if head.LastSeq < head.AnchorSeq {
+			result.Valid = false
+			result.BrokenAtSeq = head.AnchorSeq
+			result.BrokenReason = "invalid_chain_head_bounds"
+		} else {
+			// Cap verification at the snapshot head.LastSeq so concurrent audit
+			// writes committed during scanning never trigger false tamper alerts.
+			for cursor < head.LastSeq {
+				remaining := head.LastSeq - cursor
+				batchLimit := auditVerifyBatchSize
+				if remaining < int64(batchLimit) {
+					batchLimit = int(remaining)
+				}
+				batch, err := store.ListChainedBatch(readCtx, principal.TenantID, cursor, batchLimit)
+				if err != nil {
+					return err
+				}
+				if len(batch) == 0 {
+					break
+				}
+				reachedCap := false
+				for _, row := range batch {
+					if row.ChainSeq > head.LastSeq {
+						reachedCap = true
+						break
+					}
+					if result.FirstSeq == 0 {
+						result.FirstSeq = row.ChainSeq
+					}
+					if row.ChainSeq != expectedSeq {
+						result.Valid = false
+						result.BrokenAtSeq = expectedSeq
+						result.BrokenReason = fmt.Sprintf("sequence_gap:expected=%d,got=%d", expectedSeq, row.ChainSeq)
+						break
+					}
+					if row.PrevHash != expectedPrev {
+						result.Valid = false
+						result.BrokenAtSeq = row.ChainSeq
+						result.BrokenReason = "prev_hash_mismatch"
+						break
+					}
+					if ok, reason := signer.VerifyEntry(row); !ok {
+						result.Valid = false
+						result.BrokenAtSeq = row.ChainSeq
+						result.BrokenReason = reason
+						break
+					}
+					result.CheckedCount++
+					lastSeq = row.ChainSeq
+					lastHash = row.EntryHash
+					expectedSeq = row.ChainSeq + 1
+					expectedPrev = row.EntryHash
+					cursor = row.ChainSeq
+				}
+				if !result.Valid || reachedCap || len(batch) < batchLimit {
+					break
+				}
+			}
+		}
+		return nil
+	}
+
+	if snapStore, ok := s.auditStore.(auditChainSnapshotStore); ok {
+		if err := snapStore.InAuditVerifySnapshot(ctx, principal.TenantID, runVerify); err != nil {
 			return AuditChainVerification{}, err
 		}
-		if len(batch) > 0 {
-			result.Valid = false
-			result.BrokenAtSeq = batch[0].ChainSeq
-			result.BrokenReason = "missing_chain_head"
-		}
-	} else if head.LastSeq < head.AnchorSeq {
-		result.Valid = false
-		result.BrokenAtSeq = head.AnchorSeq
-		result.BrokenReason = "invalid_chain_head_bounds"
 	} else {
-		// Cap verification at the snapshot head.LastSeq so concurrent audit
-		// writes committed during scanning never trigger false tamper alerts.
-		for cursor < head.LastSeq {
-			remaining := head.LastSeq - cursor
-			batchLimit := auditVerifyBatchSize
-			if remaining < int64(batchLimit) {
-				batchLimit = int(remaining)
-			}
-			batch, err := store.ListChainedBatch(ctx, principal.TenantID, cursor, batchLimit)
-			if err != nil {
-				return AuditChainVerification{}, err
-			}
-			if len(batch) == 0 {
-				break
-			}
-			reachedCap := false
-			for _, row := range batch {
-				if row.ChainSeq > head.LastSeq {
-					reachedCap = true
-					break
-				}
-				if result.FirstSeq == 0 {
-					result.FirstSeq = row.ChainSeq
-				}
-				if row.ChainSeq != expectedSeq {
-					result.Valid = false
-					result.BrokenAtSeq = expectedSeq
-					result.BrokenReason = fmt.Sprintf("sequence_gap:expected=%d,got=%d", expectedSeq, row.ChainSeq)
-					break
-				}
-				if row.PrevHash != expectedPrev {
-					result.Valid = false
-					result.BrokenAtSeq = row.ChainSeq
-					result.BrokenReason = "prev_hash_mismatch"
-					break
-				}
-				if ok, reason := signer.VerifyEntry(row); !ok {
-					result.Valid = false
-					result.BrokenAtSeq = row.ChainSeq
-					result.BrokenReason = reason
-					break
-				}
-				result.CheckedCount++
-				lastSeq = row.ChainSeq
-				lastHash = row.EntryHash
-				expectedSeq = row.ChainSeq + 1
-				expectedPrev = row.EntryHash
-				cursor = row.ChainSeq
-			}
-			if !result.Valid || reachedCap || len(batch) < batchLimit {
-				break
-			}
+		if err := runVerify(ctx); err != nil {
+			return AuditChainVerification{}, err
 		}
 	}
 
@@ -496,10 +523,10 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 }
 
 // csvEscape neutralizes spreadsheet formula injection (=, +, -, @, tab, CR,
-// including after leading whitespace) and quotes RFC 4180 delimiters.
+// LF, including after leading whitespace) and quotes RFC 4180 delimiters.
 func csvEscape(raw string) string {
 	if raw != "" {
-		prefixNeeded := raw[0] == '\t' || raw[0] == '\r'
+		prefixNeeded := raw[0] == '\t' || raw[0] == '\r' || raw[0] == '\n'
 		if !prefixNeeded {
 			trimmed := strings.TrimLeftFunc(raw, unicode.IsSpace)
 			if trimmed != "" {

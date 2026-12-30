@@ -145,7 +145,7 @@ func (s *Service) scimUserDeactivated(ctx context.Context, tenantID, userID stri
 	if s.db == nil || tenantID == "" || userID == "" {
 		return false, nil
 	}
-	if !s.db.WithContext(ctx).Migrator().HasTable(&models.SCIMUser{}) {
+	if !s.hasSCIMUsers(ctx) {
 		return false, nil
 	}
 	var row models.SCIMUser
@@ -1254,7 +1254,8 @@ func lockSCIMTenantTx(tx *gorm.DB, tenantID string) error {
 // client from altering another tenant's member profile.
 func syncGlobalUserFromSCIMTx(tx *gorm.DB, tenantID string, current models.SCIMUser, now time.Time) error {
 	var otherMemberships int64
-	if err := tx.Model(&models.Membership{}).
+	if err := tenantdb.Unscoped(tx, "scim: check cross-tenant memberships before global profile sync").
+		Model(&models.Membership{}).
 		Where("user_id = ? AND tenant_id <> ?", current.UserID, tenantID).
 		Count(&otherMemberships).Error; err != nil {
 		return fmt.Errorf("check cross-tenant memberships before profile sync: %w", err)
@@ -1263,7 +1264,8 @@ func syncGlobalUserFromSCIMTx(tx *gorm.DB, tenantID string, current models.SCIMU
 		return nil
 	}
 	var otherSCIM int64
-	if err := tx.Model(&models.SCIMUser{}).
+	if err := tenantdb.Unscoped(tx, "scim: check cross-tenant memberships before global profile sync").
+		Model(&models.SCIMUser{}).
 		Where("user_id = ? AND tenant_id <> ?", current.UserID, tenantID).
 		Count(&otherSCIM).Error; err != nil {
 		return fmt.Errorf("check cross-tenant scim users before profile sync: %w", err)

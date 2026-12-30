@@ -10,6 +10,7 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -344,5 +345,176 @@ func TestProvenanceMultiKBConversationChecksAllCitedKBsAndSourceACLs(t *testing.
 	}
 	if _, err := svc.GetAnswerProvenance(ctx, unrelatedAPIKey, "msg-multi", true); !errors.Is(err, apperror.ErrForbidden) {
 		t.Fatalf("unrelated-KB API key on multi-KB provenance = %v, want ErrForbidden", err)
+	}
+}
+
+func TestProvenanceMissingHistoricalChunkRevNeverFabricatesPostEditContentAndRedactsPipelineAndConnector(t *testing.T) {
+	svc, db := newProvenanceFixture(t)
+	if err := db.AutoMigrate(&models.DocumentSourceACL{}, &models.Department{}, &models.DepartmentMember{}, &models.SCIMGroup{}, &models.SCIMGroupMember{}); err != nil {
+		t.Fatalf("migrate d4 tables: %v", err)
+	}
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	tEdit := t0.Add(time.Hour)
+
+	// 1. Seed a chunk at CurrentRevision=2 whose rev-1 ChunkRevision snapshot is MISSING!
+	_ = db.Create(&models.Document{
+		ID: "doc-hist", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a",
+		Filename: "policy-hist.pdf", MimeType: "application/pdf", Status: "EVIDENCE_READY",
+		LatestVersionID: "ver-hist", CreatedAt: t0, UpdatedAt: tEdit,
+	}).Error
+	_ = db.Create(&models.DocumentVersion{
+		ID: "ver-hist", DocumentID: "doc-hist", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 1, ContentHash: "h-hist", Status: "EVIDENCE_READY", ACLVersion: 1, CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Chunk{
+		ID: "chk-hist", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-hist",
+		Ordinal: 0, Content: "POST-EDIT REV-2 SECRET TEXT", ContentHash: sha256Hex("POST-EDIT REV-2 SECRET TEXT"),
+		CurrentRevision: 2, Status: "ACTIVE", CreatedAt: t0, UpdatedAt: tEdit,
+	}).Error
+	// Only rev 2 exists in chunk_revisions; rev 1 snapshot is absent.
+	_ = db.Create(&models.ChunkRevision{
+		ID: "rev-hist-2", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", ChunkID: "chk-hist",
+		Revision: 2, Content: "POST-EDIT REV-2 SECRET TEXT", ContentHash: sha256Hex("POST-EDIT REV-2 SECRET TEXT"),
+		Editor: "owner-a", Reason: "later edit", CreatedAt: tEdit,
+	}).Error
+	_ = db.Create(&models.Conversation{
+		ID: "conv-hist", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", UserID: "owner-a", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Message{
+		ID: "msg-hist", ConversationID: "conv-hist", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		UserID: "owner-a", RequestID: "req-hist", Role: "assistant", Content: "Answer citing rev 1.",
+		Status: "COMPLETED", Model: "local", CreatedAt: t0.Add(5 * time.Minute), UpdatedAt: t0.Add(5 * time.Minute),
+	}).Error
+	verHist, chkHist, rev1 := "ver-hist", "chk-hist", 1
+	_ = db.Create(&models.MessageCitation{
+		ID: "cit-hist", MessageID: "msg-hist", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-hist", DocumentVersionID: &verHist, ChunkID: &chkHist, ChunkRevision: &rev1,
+		CitationIndex: 1, Rank: 1, Score: 0.9, Quote: "Original quote", CreatedAt: t0.Add(5 * time.Minute),
+	}).Error
+
+	// AnswerProvenance for cited rev 1 MUST NOT fabricate content/hash from post-edit rev 2!
+	prov, err := svc.GetAnswerProvenance(ctx, ownerA(), "msg-hist", true)
+	if err != nil {
+		t.Fatalf("GetAnswerProvenance missing rev-1: %v", err)
+	}
+	if len(prov.Chunks) != 1 {
+		t.Fatalf("expected 1 chunk node, got %d", len(prov.Chunks))
+	}
+	chNode := prov.Chunks[0]
+	if chNode.Content != "" || chNode.ContentHash != "" || chNode.Available || chNode.DriftStatus != DriftChunkEdited {
+		t.Fatalf("missing rev-1 snapshot fabricated post-edit chunk content/hash: %+v", chNode)
+	}
+
+	// PointInTimeSnapshot at t0 + 10m (before tEdit) MUST NOT fabricate rev-1 content/hash from post-edit rev 2!
+	snap, err := svc.GetPointInTimeSnapshot(ctx, ownerA(), PointInTimeQuery{
+		KnowledgeBaseID: "kb-a", DocumentID: "doc-hist", At: t0.Add(10 * time.Minute), IncludeText: true,
+	})
+	if err != nil {
+		t.Fatalf("GetPointInTimeSnapshot missing rev-1: %v", err)
+	}
+	if len(snap.Chunks) != 1 {
+		t.Fatalf("expected 1 snapshot chunk, got %d", len(snap.Chunks))
+	}
+	sc := snap.Chunks[0]
+	if sc.Content != "" || sc.ContentHash != "" || sc.DriftStatus != DriftChunkEdited {
+		t.Fatalf("point-in-time snapshot fabricated rev-1 from post-edit rev-2: %+v", sc)
+	}
+
+	// 2. Restricted documents redact ConnectorSource (ExternalID/RemotePath/RemoteVersion/ContentHash)
+	//    AND PipelineRun (RequestID/TraceID/ErrorCode/Stages), even with 2 restricted docs on the same connector.
+	_ = db.Create(&[]models.Folder{
+		{ID: "fld-pub2", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "Pub", Path: "/fld-pub2/", CreatedAt: t0, UpdatedAt: t0},
+		{ID: "fld-sec2", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "Sec", Path: "/fld-sec2/", CreatedAt: t0, UpdatedAt: t0},
+	}).Error
+	_ = db.Where("knowledge_base_id = ? AND user_id = ?", "kb-a", "member-a").Delete(&models.KnowledgeBaseMember{}).Error
+	_ = db.Create(&models.FolderACLEntry{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a", FolderID: "fld-pub2",
+		PrincipalType: "user", PrincipalID: "member-a", UserID: "member-a", Role: "viewer", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = svc.authz.BumpRevision(ctx, "tenant-a")
+
+	for _, pair := range []struct{ doc, ver, pipe, ext string }{
+		{"doc-r1", "ver-r1", "pipe-r1", "secret-drive/merger-1.pdf"},
+		{"doc-r2", "ver-r2", "pipe-r2", "secret-drive/merger-2.pdf"},
+	} {
+		_ = db.Create(&models.Document{
+			ID: pair.doc, TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a",
+			Filename: pair.doc + ".pdf", FolderID: "fld-sec2", Status: "EVIDENCE_READY",
+			LatestVersionID: pair.ver, CreatedAt: t0, UpdatedAt: t0,
+		}).Error
+		_ = db.Create(&models.DocumentVersion{
+			ID: pair.ver, DocumentID: pair.doc, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			Version: 1, ContentHash: "secret-hash-" + pair.doc, Status: "EVIDENCE_READY", CreatedAt: t0, UpdatedAt: t0,
+		}).Error
+		_ = db.Create(&models.PipelineRun{
+			ID: pair.pipe, PipelineType: "ingestion", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: pair.doc, DocumentVersionID: pair.ver, RequestID: "secret-req-" + pair.doc,
+			TraceID: "secret-trace-" + pair.doc, IdempotencyKey: "idem-" + pair.pipe, Status: "FAILED",
+			ErrorCode: "secret-err-" + pair.doc, CreatedAt: t0, UpdatedAt: t0,
+		}).Error
+		_ = db.Create(&models.StageRun{
+			PipelineRunID: pair.pipe, Stage: "ocr", Status: "FAILED", Attempts: 2,
+			ErrorCode: "secret-stage-err-" + pair.doc, IdempotencyKey: "idem-st-" + pair.pipe, CreatedAt: t0, UpdatedAt: t0,
+		}).Error
+		docCopy, verCopy := pair.doc, pair.ver
+		_ = db.Create(&models.ConnectorItem{
+			TenantID: "tenant-a", ConnectorID: "conn-shared", ExternalID: pair.ext,
+			RemotePath: "/Confidential/" + pair.ext, RemoteVersion: "etag-secret-" + pair.doc,
+			ContentHash: "conn-hash-" + pair.doc, DocumentID: &docCopy, DocumentVersionID: &verCopy,
+			Status: "ACTIVE", CreatedAt: t0, UpdatedAt: t0,
+		}).Error
+	}
+	_ = db.Create(&models.Conversation{
+		ID: "conv-r", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", UserID: "member-a", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Message{
+		ID: "msg-r", ConversationID: "conv-r", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		UserID: "member-a", RequestID: "req-r", Role: "assistant", Content: "Restricted answer",
+		Status: "COMPLETED", Model: "local", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	vr1, vr2 := "ver-r1", "ver-r2"
+	_ = db.Create(&[]models.MessageCitation{
+		{ID: "cit-r1", MessageID: "msg-r", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-r1", DocumentVersionID: &vr1, CitationIndex: 1, Rank: 1, CreatedAt: t0},
+		{ID: "cit-r2", MessageID: "msg-r", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-r2", DocumentVersionID: &vr2, CitationIndex: 2, Rank: 2, CreatedAt: t0},
+	}).Error
+
+	rProv, err := svc.GetAnswerProvenance(ctx, memberA(), "msg-r", true)
+	if err != nil {
+		t.Fatalf("restricted GetAnswerProvenance: %v", err)
+	}
+	for _, cs := range rProv.ConnectorSources {
+		if cs.ExternalID != "" || cs.RemotePath != "" || cs.RemoteVersion != "" || cs.ContentHash != "" {
+			t.Fatalf("restricted ConnectorSource leaked fields: %+v", cs)
+		}
+	}
+	for _, pr := range rProv.PipelineRuns {
+		if pr.RequestID != "" || pr.TraceID != "" || pr.ErrorCode != "" || len(pr.Stages) != 0 {
+			t.Fatalf("restricted PipelineRun leaked fields: %+v", pr)
+		}
+	}
+	expLD, err := svc.ExportAnswerProvenance(ctx, memberA(), "msg-r", "jsonld", true)
+	if err != nil {
+		t.Fatalf("ExportAnswerProvenance jsonld: %v", err)
+	}
+	if err := ValidateJSONLD(expLD.Body); err != nil {
+		t.Fatalf("ValidateJSONLD on dual restricted connector sources failed: %v\n%s", err, string(expLD.Body))
+	}
+	for _, leaked := range []string{"secret-drive", "etag-secret", "conn-hash", "secret-req", "secret-trace", "secret-err", "secret-stage-err"} {
+		if strings.Contains(string(expLD.Body), leaked) {
+			t.Fatalf("restricted provenance JSON-LD leaked %q", leaked)
+		}
+	}
+
+	// 3. Crypto-agile digest uses SM3 under ProfileSM instead of hardcoded SHA-256.
+	t.Cleanup(func() { cryptoagile.SetDefaultProfile(cryptoagile.ProfileStandard) })
+	cryptoagile.SetDefaultProfile(cryptoagile.ProfileSM)
+	smProv, err := svc.GetAnswerProvenance(ctx, ownerA(), "msg-hist", false)
+	if err != nil {
+		t.Fatalf("GetAnswerProvenance under ProfileSM: %v", err)
+	}
+	wantSM3 := cryptoagile.DigestHex(cryptoagile.ProfileSM, []byte("Answer citing rev 1."))
+	if smProv.Answer.ContentSHA256 != wantSM3 {
+		t.Fatalf("ProfileSM answer digest = %q, want SM3 %q", smProv.Answer.ContentSHA256, wantSM3)
 	}
 }

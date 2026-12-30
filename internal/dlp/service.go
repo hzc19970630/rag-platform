@@ -98,6 +98,9 @@ func (s *Service) requireAdmin(ctx context.Context, principal authz.Principal) e
 	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
 		return apperror.ErrUnauthenticated
 	}
+	if principal.CredentialType == "api_key" {
+		return apperror.ErrForbidden
+	}
 	var membership models.Membership
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		First(&membership, "user_id = ?", principal.SubjectID).Error; err != nil {

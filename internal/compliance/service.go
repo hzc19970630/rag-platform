@@ -185,6 +185,9 @@ func (s *Service) requireRole(ctx context.Context, principal authz.Principal, ow
 	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
 		return apperror.ErrUnauthenticated
 	}
+	if principal.CredentialType == "api_key" {
+		return apperror.ErrForbidden
+	}
 	var membership models.Membership
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		First(&membership, "user_id = ?", principal.SubjectID).Error; err != nil {
@@ -210,10 +213,11 @@ func (s *Service) Status(ctx context.Context, principal authz.Principal) (Status
 	if err := s.requireRole(ctx, principal, false); err != nil {
 		return Status{}, err
 	}
-	provider, keyID := s.cipher.ActiveKeyRef()
+	provider, keyID := secrets.KMSProviderLocal, ""
 	kmsHealthy := true
 	kmsErr := ""
 	if s.cipher != nil {
+		provider, keyID = s.cipher.ActiveKeyRef()
 		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		err := s.cipher.Ready(checkCtx)
 		cancel()

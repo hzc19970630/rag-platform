@@ -2,8 +2,10 @@ package legalhold
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"regexp"
 	"strings"
@@ -45,17 +47,21 @@ func normalizeObjectPath(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
+	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
 	cleaned := path.Clean("/" + trimmed)
 	return strings.TrimPrefix(cleaned, "/")
 }
 
 var (
 	tablePrefixDocPattern            = regexp.MustCompile(`tenant=([^/]+)/kb=([^/]+)/doc=([^/]+)(?:/|$)`)
+	tablePrefixKBPattern             = regexp.MustCompile(`tenant=([^/]+)/kb=([^/]+)(?:/|$)`)
+	tablePrefixTenantPattern         = regexp.MustCompile(`tenant=([^/]+)(?:/|$)`)
 	canonicalObjectKeyPattern        = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)/documents/([^/]+)/versions/([^/]+)/`)
 	canonicalPrefixKBDocPattern      = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)/documents/([^/]+)(?:/versions/([^/]+))?(?:/|$)`)
 	canonicalPrefixGenericDocPattern = regexp.MustCompile(`^tenants/([^/]+)/(?:.+/)?documents/([^/]+)(?:/versions/([^/]+))?(?:/|$)`)
 	canonicalPrefixKBPattern         = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)(?:/|$)`)
 	canonicalPrefixTenantPattern     = regexp.MustCompile(`^tenants/([^/]+)(?:/knowledge-bases)?/?$`)
+	canonicalPrefixStagingPattern    = regexp.MustCompile(`^tenants/([^/]+)/(?:tmp|uploads)(?:/|$)`)
 )
 
 // FullObjectStore mirrors the object store operations required by ingestion.
@@ -81,7 +87,41 @@ func NewGuardedObjectStore(inner FullObjectStore, holds *Service) *GuardedObject
 }
 
 func (g *GuardedObjectStore) Put(ctx context.Context, key string, content []byte, contentType string) error {
+	if g.holds != nil {
+		normalizedKey := normalizeObjectPath(key)
+		if normalizedKey != "" && !strings.HasPrefix(normalizedKey, "ediscovery/") {
+			exists, err := g.objectExists(ctx, key, normalizedKey)
+			if err != nil {
+				return err
+			}
+			if exists {
+				if err := g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite"); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return g.inner.Put(ctx, key, content, contentType)
+}
+
+func (g *GuardedObjectStore) objectExists(ctx context.Context, rawKey, normalizedKey string) (bool, error) {
+	if _, err := g.inner.Stat(ctx, rawKey); err == nil {
+		return true, nil
+	} else if !isObjectNotFoundErr(err) {
+		return false, fmt.Errorf("stat object before put: %w", err)
+	}
+	if normalizedKey != "" && normalizedKey != rawKey {
+		if _, err := g.inner.Stat(ctx, normalizedKey); err == nil {
+			return true, nil
+		} else if !isObjectNotFoundErr(err) {
+			return false, fmt.Errorf("stat normalized object before put: %w", err)
+		}
+	}
+	return false, nil
+}
+
+func isObjectNotFoundErr(err error) bool {
+	return errors.Is(err, apperror.ErrContentUnavailable) || errors.Is(err, apperror.ErrNotFound) || errors.Is(err, os.ErrNotExist)
 }
 
 func (g *GuardedObjectStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -118,7 +158,11 @@ func (g *GuardedObjectStore) DeletePrefix(ctx context.Context, prefix string) er
 // deleted from object storage. Canonical keys are checked in O(1) without
 // scanning document_versions; non-canonical keys fall back to a scoped lookup.
 func (s *Service) CheckObjectKeyDeletion(ctx context.Context, key string) error {
-	if s == nil || s.db == nil || strings.TrimSpace(key) == "" || strings.HasPrefix(key, "ediscovery/") {
+	return s.checkObjectKeyHold(ctx, key, "delete_object", "object deletion")
+}
+
+func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(key) == "" {
 		return nil
 	}
 	normalizedKey := normalizeObjectPath(key)
@@ -135,8 +179,8 @@ func (s *Service) CheckObjectKeyDeletion(ctx context.Context, key string) error 
 			return err
 		}
 		if match != nil {
-			s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "document", docID, "", "", "", *match, "object_store")
-			return fmt.Errorf("%w: object deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+			s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), action, "document", docID, "", "", "", *match, "object_store")
+			return fmt.Errorf("%w: %s blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, verb, match.HoldID, match.CaseNumber)
 		}
 		return nil
 	}
@@ -144,20 +188,28 @@ func (s *Service) CheckObjectKeyDeletion(ctx context.Context, key string) error 
 	if !s.hasTable(s.db, &s.hasDocVersionsTable, &models.DocumentVersion{}) {
 		return nil
 	}
+	lookupKeys := []string{normalizedKey}
+	if trimmedKey := strings.TrimSpace(key); trimmedKey != "" && trimmedKey != normalizedKey {
+		lookupKeys = append(lookupKeys, trimmedKey)
+	}
 	var versions []models.DocumentVersion
+	applyKeyFilter := func(q *gorm.DB) *gorm.DB {
+		if len(lookupKeys) == 1 {
+			return q.Where("source_object_key = ? OR normalized_key = ?", normalizedKey, normalizedKey)
+		}
+		return q.Where("source_object_key IN ? OR normalized_key IN ?", lookupKeys, lookupKeys)
+	}
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
 		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
-			return tenantdb.MustScoped(tx, tenantID).
-				Select("id, tenant_id, knowledge_base_id, document_id").
-				Where("source_object_key = ? OR normalized_key = ?", key, key).
+			return applyKeyFilter(tenantdb.MustScoped(tx, tenantID).
+				Select("id, tenant_id, knowledge_base_id, document_id")).
 				Find(&versions).Error
 		}); err != nil {
 			return fmt.Errorf("lookup object key for legal hold check: %w", err)
 		}
 	} else {
-		if err := tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard object deletion by non-canonical object key").
-			Select("id, tenant_id, knowledge_base_id, document_id").
-			Where("source_object_key = ? OR normalized_key = ?", key, key).
+		if err := applyKeyFilter(tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard object deletion by non-canonical object key").
+			Select("id, tenant_id, knowledge_base_id, document_id")).
 			Find(&versions).Error; err != nil {
 			return fmt.Errorf("lookup object key for legal hold check: %w", err)
 		}
@@ -186,8 +238,8 @@ func (s *Service) CheckObjectKeyDeletion(ctx context.Context, key string) error 
 		}
 		for _, doc := range docs {
 			if match, ok := held[doc.ID]; ok {
-				s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "document", doc.ID, "", "", "", match, "object_store")
-				return fmt.Errorf("%w: object deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+				s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), action, "document", doc.ID, "", "", "", match, "object_store")
+				return fmt.Errorf("%w: %s blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, verb, match.HoldID, match.CaseNumber)
 			}
 		}
 	}
@@ -197,13 +249,13 @@ func (s *Service) CheckObjectKeyDeletion(ctx context.Context, key string) error 
 // CheckObjectPrefixDeletion enforces legal holds before any document,
 // knowledge-base, or tenant prefix (both tablehouse Parquet prefixes and
 // canonical tenants/<t>/.../documents/<d>/ prefixes) is removed from object
-// storage.
+// storage. Unrecognized non-ediscovery prefixes fail closed.
 func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) error {
-	if s == nil || s.db == nil || strings.TrimSpace(prefix) == "" || strings.HasPrefix(prefix, "ediscovery/") {
+	if s == nil || s.db == nil || strings.TrimSpace(prefix) == "" {
 		return nil
 	}
 	normalizedPrefix := normalizeObjectPath(prefix)
-	if normalizedPrefix == "" || strings.HasPrefix(normalizedPrefix, "ediscovery/") {
+	if normalizedPrefix == "ediscovery" || strings.HasPrefix(normalizedPrefix, "ediscovery/") {
 		return nil
 	}
 	if !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
@@ -213,6 +265,14 @@ func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) 
 	if parts := tablePrefixDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 4 {
 		tenantID, kbID, docID := parts[1], parts[2], parts[3]
 		return s.enforceDocumentPrefixHold(ctx, tenantID, kbID, docID, nil)
+	}
+	if parts := tablePrefixKBPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 3 {
+		tenantID, kbID := parts[1], parts[2]
+		return s.enforceKBPrefixHold(ctx, tenantID, kbID)
+	}
+	if parts := tablePrefixTenantPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 2 {
+		tenantID := parts[1]
+		return s.enforceTenantPrefixHold(ctx, tenantID)
 	}
 	if parts := canonicalPrefixKBDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 5 {
 		tenantID, kbID, docID, versionID := parts[1], parts[2], parts[3], parts[4]
@@ -236,29 +296,72 @@ func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) 
 	}
 	if parts := canonicalPrefixKBPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 3 {
 		tenantID, kbID := parts[1], parts[2]
-		match, err := s.CheckKnowledgeBaseHold(ctx, tenantID, kbID)
-		if err != nil {
-			return err
-		}
-		if match != nil {
-			s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "knowledge_base", kbID, "", "", "", *match, "object_store")
-			return fmt.Errorf("%w: prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
-		}
-		return nil
+		return s.enforceKBPrefixHold(ctx, tenantID, kbID)
 	}
 	if parts := canonicalPrefixTenantPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 2 {
 		tenantID := parts[1]
-		var holds []models.LegalHold
-		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
-			return activeHoldsOn(tx, tenantID, s.currentTime()).Limit(1).Find(&holds).Error
-		}); err != nil {
-			return fmt.Errorf("check tenant prefix legal hold: %w", err)
+		return s.enforceTenantPrefixHold(ctx, tenantID)
+	}
+	if canonicalPrefixStagingPattern.MatchString(normalizedPrefix) {
+		return nil
+	}
+
+	// Unrecognized non-ediscovery prefix (including bucket-root traversals such
+	// as "/" or "ediscovery/..", bare "tenants/" or "tablehouse/", and legacy
+	// non-canonical prefixes): check tenant/global holds for audit attribution
+	// and fail closed so unknown prefixes can never bypass legal holds.
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
+		if err := s.enforceTenantPrefixHold(ctx, tenantID); err != nil {
+			return err
 		}
-		if len(holds) > 0 {
-			match := matchFromHold(holds[0])
-			s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "tenant", tenantID, "", "", "", *match, "object_store")
-			return fmt.Errorf("%w: prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
-		}
+	}
+	if err := s.enforceAnyActiveHoldForPrefix(ctx); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: unrecognized prefix deletion %q blocked by fail-closed legal hold guard", apperror.ErrLegalHoldActive, normalizedPrefix)
+}
+
+func (s *Service) enforceKBPrefixHold(ctx context.Context, tenantID, kbID string) error {
+	match, err := s.CheckKnowledgeBaseHold(ctx, tenantID, kbID)
+	if err != nil {
+		return err
+	}
+	if match != nil {
+		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "knowledge_base", kbID, "", "", "", *match, "object_store")
+		return fmt.Errorf("%w: prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+	}
+	return nil
+}
+
+func (s *Service) enforceTenantPrefixHold(ctx context.Context, tenantID string) error {
+	var holds []models.LegalHold
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return activeHoldsOn(tx, tenantID, s.currentTime()).Limit(1).Find(&holds).Error
+	}); err != nil {
+		return fmt.Errorf("check tenant prefix legal hold: %w", err)
+	}
+	if len(holds) > 0 {
+		match := matchFromHold(holds[0])
+		s.RecordBlockedDeletion(ctx, tenantID, objectGuardActor(ctx), "delete_object", "tenant", tenantID, "", "", "", *match, "object_store")
+		return fmt.Errorf("%w: prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+	}
+	return nil
+}
+
+func (s *Service) enforceAnyActiveHoldForPrefix(ctx context.Context) error {
+	now := s.currentTime()
+	var holds []models.LegalHold
+	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: check active holds before unrecognized prefix deletion").
+		Where("status IN ? AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?)",
+			[]string{HoldStatusActive, HoldStatusReleasePending}, now, now).
+		Limit(1).
+		Find(&holds).Error; err != nil {
+		return fmt.Errorf("check active legal holds for unrecognized prefix: %w", err)
+	}
+	if len(holds) > 0 {
+		match := matchFromHold(holds[0])
+		s.RecordBlockedDeletion(ctx, holds[0].TenantID, objectGuardActor(ctx), "delete_object", "tenant", holds[0].TenantID, "", "", "", *match, "object_store")
+		return fmt.Errorf("%w: unrecognized prefix deletion blocked by legal hold %s (case %s)", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
 	}
 	return nil
 }

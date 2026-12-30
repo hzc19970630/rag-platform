@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
@@ -495,9 +496,19 @@ func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) error {
 	heads := make(map[string]*headState, len(tenantIDs))
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
+	if isPG {
+		if _, err := pool.ExecContext(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
+			return fmt.Errorf("audit chain lock timeout: %w", err)
+		}
+	}
+
 	for _, tenantID := range tenantIDs {
 		if isPG {
 			if _, err := pool.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "audit_chain:"+tenantID); err != nil {
+				var state interface{ SQLState() string }
+				if errors.As(err, &state) && state.SQLState() == "55P03" {
+					return fmt.Errorf("audit chain lock timeout: %w", apperror.ErrConflict)
+				}
 				return fmt.Errorf("audit chain lock: %w", err)
 			}
 		}

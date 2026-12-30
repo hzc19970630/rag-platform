@@ -10,8 +10,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"log/slog"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -224,12 +227,21 @@ func (s *Service) ProcessExport(ctx context.Context, tenantID, exportID string) 
 		return nil
 	}
 	startedAt := s.currentTime()
+	var claimed int64
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
-		return tenantdb.MustScoped(tx, tenantID).Model(&models.EDiscoveryExport{}).
-			Where("id = ?", job.ID).
-			Updates(map[string]any{"status": ExportStatusRunning, "started_at": &startedAt, "updated_at": startedAt}).Error
+		res := tenantdb.MustScoped(tx, tenantID).Model(&models.EDiscoveryExport{}).
+			Where("id = ? AND status = ?", job.ID, ExportStatusQueued).
+			Updates(map[string]any{"status": ExportStatusRunning, "started_at": &startedAt, "updated_at": startedAt})
+		if res.Error != nil {
+			return res.Error
+		}
+		claimed = res.RowsAffected
+		return nil
 	}); err != nil {
 		return fmt.Errorf("mark ediscovery export running: %w", err)
+	}
+	if claimed == 0 {
+		return nil
 	}
 
 	if err := s.assembleAndStoreExport(ctx, job, startedAt); err != nil {
@@ -356,9 +368,13 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 		docByID[doc.ID] = doc
 	}
 
-	// Stream files directly into the ZIP archive while hashing each byte once
-	// so peak memory does not hold an extra full-corpus uncompressed copy.
-	bundle := newZipBundleBuilder(now)
+	// Stream files directly into a temp-file ZIP archive while hashing each byte
+	// once so peak memory stays bounded even for large corpora.
+	bundle, err := newZipBundleBuilder(now)
+	if err != nil {
+		return err
+	}
+	defer bundle.cleanup()
 	missingObjects := make([]map[string]any, 0)
 
 	// 1. Metadata JSONL files (sorted order).
@@ -571,10 +587,10 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 	if err := bundle.close(); err != nil {
 		return fmt.Errorf("finalize ediscovery zip: %w", err)
 	}
-	zipBytes := bundle.buf.Bytes()
-	bundleDigest := cryptoagile.DigestHex(bundle.profile, zipBytes)
+	bundleDigest := bundle.bundleDigest
+	bundleSize := bundle.bundleSize
 	objectKey := fmt.Sprintf("ediscovery/tenant=%s/export=%s/bundle.zip", job.TenantID, job.ID)
-	if err := s.objects.Put(ctx, objectKey, zipBytes, "application/zip"); err != nil {
+	if err := s.storeExportBundle(ctx, objectKey, bundle.path, bundleSize); err != nil {
 		return fmt.Errorf("store ediscovery bundle: %w", err)
 	}
 
@@ -589,7 +605,7 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 				"object_key":        objectKey,
 				"bundle_sha256":     bundleDigest,
 				"manifest_sha256":   manifestDigest,
-				"bundle_size_bytes": int64(len(zipBytes)),
+				"bundle_size_bytes": bundleSize,
 				"document_count":    len(authorizedDocs),
 				"version_count":     len(versions),
 				"citation_count":    len(citations),
@@ -730,10 +746,18 @@ func (s *Service) ExpireExports(ctx context.Context, limit int) (int, error) {
 		return 0, fmt.Errorf("list expired ediscovery exports: %w", err)
 	}
 	expired := 0
+	var errs []error
 	for _, row := range rows {
 		if row.ObjectKey != "" && s.objects != nil {
 			if err := s.objects.Delete(ctx, row.ObjectKey); err != nil {
-				return expired, err
+				slog.Warn("ediscovery_expire_delete_object_failed",
+					"tenant_id", row.TenantID,
+					"export_id", row.ID,
+					"object_key", row.ObjectKey,
+					"error", err,
+				)
+				errs = append(errs, fmt.Errorf("delete expired export %s object: %w", row.ID, err))
+				continue
 			}
 		}
 		if err := tenantdb.InTx(ctx, s.db, row.TenantID, func(tx *gorm.DB) error {
@@ -741,11 +765,17 @@ func (s *Service) ExpireExports(ctx context.Context, limit int) (int, error) {
 				Where("id = ?", row.ID).
 				Updates(map[string]any{"status": ExportStatusExpired, "object_key": "", "updated_at": now}).Error
 		}); err != nil {
-			return expired, err
+			slog.Warn("ediscovery_expire_update_failed",
+				"tenant_id", row.TenantID,
+				"export_id", row.ID,
+				"error", err,
+			)
+			errs = append(errs, fmt.Errorf("mark export %s expired: %w", row.ID, err))
+			continue
 		}
 		expired++
 	}
-	return expired, nil
+	return expired, errors.Join(errs...)
 }
 
 // collectAuthorizedExportDocuments resolves matching holds and streams candidate
@@ -1011,25 +1041,72 @@ func (s *Service) verifyDownloadToken(raw string) (downloadTokenClaims, error) {
 	return claims, nil
 }
 
-type zipBundleBuilder struct {
-	profile cryptoagile.Profile
-	buf     bytes.Buffer
-	zw      *zip.Writer
-	modTime time.Time
-	entries []manifestEntry
-	seen    map[string]struct{}
-	closed  bool
+type streamObjectPutter interface {
+	PutReader(ctx context.Context, key string, body io.Reader, size int64, contentType string) error
 }
 
-func newZipBundleBuilder(modified time.Time) *zipBundleBuilder {
-	b := &zipBundleBuilder{
-		profile: cryptoagile.DefaultProfile(),
-		modTime: modified.UTC(),
-		entries: make([]manifestEntry, 0, 16),
-		seen:    map[string]struct{}{},
+func (s *Service) storeExportBundle(ctx context.Context, objectKey, tempPath string, size int64) error {
+	if sp, ok := s.objects.(streamObjectPutter); ok {
+		f, err := os.Open(tempPath)
+		if err != nil {
+			return fmt.Errorf("open temp ediscovery zip: %w", err)
+		}
+		defer f.Close()
+		return sp.PutReader(ctx, objectKey, f, size, "application/zip")
 	}
-	b.zw = zip.NewWriter(&b.buf)
-	return b
+	zipBytes, err := os.ReadFile(tempPath)
+	if err != nil {
+		return fmt.Errorf("read temp ediscovery zip: %w", err)
+	}
+	return s.objects.Put(ctx, objectKey, zipBytes, "application/zip")
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type zipBundleBuilder struct {
+	profile      cryptoagile.Profile
+	file         *os.File
+	path         string
+	bundleHasher hash.Hash
+	counter      *countingWriter
+	zw           *zip.Writer
+	modTime      time.Time
+	entries      []manifestEntry
+	seen         map[string]struct{}
+	closed       bool
+	bundleDigest string
+	bundleSize   int64
+}
+
+func newZipBundleBuilder(modified time.Time) (*zipBundleBuilder, error) {
+	tmpFile, err := os.CreateTemp("", "ediscovery-*.zip")
+	if err != nil {
+		return nil, fmt.Errorf("create temp ediscovery zip: %w", err)
+	}
+	profile := cryptoagile.DefaultProfile()
+	bundleHasher := cryptoagile.NewHash(profile)
+	counter := &countingWriter{w: io.MultiWriter(tmpFile, bundleHasher)}
+	b := &zipBundleBuilder{
+		profile:      profile,
+		file:         tmpFile,
+		path:         tmpFile.Name(),
+		bundleHasher: bundleHasher,
+		counter:      counter,
+		modTime:      modified.UTC(),
+		entries:      make([]manifestEntry, 0, 16),
+		seen:         map[string]struct{}{},
+	}
+	b.zw = zip.NewWriter(counter)
+	return b, nil
 }
 
 func (b *zipBundleBuilder) uniquePath(name string) string {
@@ -1104,7 +1181,31 @@ func (b *zipBundleBuilder) close() error {
 		return nil
 	}
 	b.closed = true
-	return b.zw.Close()
+	zwErr := b.zw.Close()
+	if zwErr == nil {
+		b.bundleSize = b.counter.n
+		b.bundleDigest = hex.EncodeToString(b.bundleHasher.Sum(nil))
+	}
+	var fileErr error
+	if b.file != nil {
+		fileErr = b.file.Close()
+	}
+	if zwErr != nil {
+		return zwErr
+	}
+	return fileErr
+}
+
+func (b *zipBundleBuilder) cleanup() {
+	if b == nil {
+		return
+	}
+	if !b.closed {
+		_ = b.close()
+	}
+	if b.path != "" {
+		_ = os.Remove(b.path)
+	}
 }
 
 func encodeDocumentsJSONL(docs []models.Document) []byte {

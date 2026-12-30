@@ -13,6 +13,8 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -284,5 +286,164 @@ func TestOIDCExtractsAndMapsStandardIdPClaims(t *testing.T) {
 	}
 	if role, ok := strict.RoleForGroups([]string{"unknown"}); ok || role != "" {
 		t.Fatalf("RoleForGroups unknown without default = (%q, %v), want (\"\", false)", role, ok)
+	}
+}
+
+func TestOIDCDiscoveryDoesNotHoldLockAcrossIOAndCoalescesConcurrentCallers(t *testing.T) {
+	var discoveryHits atomic.Int32
+	inHandler := make(chan struct{})
+	release := make(chan struct{})
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			if discoveryHits.Add(1) == 1 {
+				close(inHandler)
+				<-release
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 server.URL,
+				"authorization_endpoint": server.URL + "/authorize",
+				"token_endpoint":         server.URL + "/token",
+				"jwks_uri":               server.URL + "/jwks",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	client := NewOIDCClient(OIDCOptions{
+		Enabled: true, Issuer: server.URL, ClientID: "client-1", RedirectURL: "http://localhost/callback",
+	})
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := client.loadDiscovery(context.Background())
+			errs <- err
+		}()
+	}
+
+	// Wait until discovery HTTP I/O is actively blocked in flight.
+	<-inHandler
+
+	// Verify c.mu is NOT held across network I/O by acquiring it immediately.
+	lockAcquired := make(chan struct{})
+	go func() {
+		client.mu.Lock()
+		client.mu.Unlock()
+		close(lockAcquired)
+	}()
+	select {
+	case <-lockAcquired:
+	case <-time.After(500 * time.Millisecond):
+		close(release)
+		t.Fatal("OIDCClient.mu was held across discovery HTTP I/O")
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent loadDiscovery err: %v", err)
+		}
+	}
+	if got := discoveryHits.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced discovery HTTP call, got %d", got)
+	}
+}
+
+func TestOIDCJWKSCooldownAndKeyUseAndRSAMinBitValidation(t *testing.T) {
+	goodKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate 2048-bit key: %v", err)
+	}
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatalf("generate 1024-bit key: %v", err)
+	}
+	encKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate enc key: %v", err)
+	}
+
+	var jwksHits atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 server.URL,
+				"authorization_endpoint": server.URL + "/authorize",
+				"token_endpoint":         server.URL + "/token",
+				"jwks_uri":               server.URL + "/jwks",
+			})
+		case "/jwks":
+			jwksHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{
+				{
+					"kty": "RSA", "kid": "weak-1024", "alg": "RS256", "use": "sig",
+					"n": base64.RawURLEncoding.EncodeToString(weakKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(weakKey.E)).Bytes()),
+				},
+				{
+					"kty": "RSA", "kid": "enc-only", "alg": "RS256", "use": "enc",
+					"n": base64.RawURLEncoding.EncodeToString(encKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(encKey.E)).Bytes()),
+				},
+				{
+					"kty": "RSA", "kid": "good-2048", "alg": "RS256", "use": "sig",
+					"n": base64.RawURLEncoding.EncodeToString(goodKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(goodKey.E)).Bytes()),
+				},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	client := NewOIDCClient(OIDCOptions{
+		Enabled: true, Issuer: server.URL, ClientID: "client-1", RedirectURL: "http://localhost/callback",
+	})
+	client.now = func() time.Time { return now }
+	client.jwksCooldown = 30 * time.Second
+
+	// Valid 2048-bit sig key loads cleanly on first JWKS fetch.
+	if _, err := client.signingKey(context.Background(), "good-2048"); err != nil {
+		t.Fatalf("good-2048 signingKey: %v", err)
+	}
+	if jwksHits.Load() != 1 {
+		t.Fatalf("expected 1 JWKS fetch, got %d", jwksHits.Load())
+	}
+
+	// Weak 1024-bit key and use="enc" key must be ignored/rejected.
+	if _, err := client.signingKey(context.Background(), "weak-1024"); err == nil {
+		t.Fatal("expected 1024-bit RSA key to be rejected")
+	}
+	if _, err := client.signingKey(context.Background(), "enc-only"); err == nil {
+		t.Fatal("expected use=enc key to be rejected")
+	}
+
+	// Unknown kid flood within cooldown must NOT trigger extra JWKS fetches.
+	for i := 0; i < 10; i++ {
+		if _, err := client.signingKey(context.Background(), "unknown-kid-flood"); err == nil {
+			t.Fatal("expected unknown kid to fail")
+		}
+	}
+	if got := jwksHits.Load(); got != 1 {
+		t.Fatalf("JWKS refresh amplification: expected 1 fetch during cooldown, got %d", got)
+	}
+
+	// After cooldown elapses, an unknown kid triggers one new refresh.
+	now = now.Add(31 * time.Second)
+	_, _ = client.signingKey(context.Background(), "still-unknown")
+	if got := jwksHits.Load(); got != 2 {
+		t.Fatalf("expected JWKS refresh after cooldown elapsed, got %d hits", got)
 	}
 }

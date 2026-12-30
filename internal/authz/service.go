@@ -217,7 +217,7 @@ func principalAllowsAction(principal Principal, action string) bool {
 	case "manage_members":
 		required = "knowledge_base:manage_members"
 	default:
-		return true
+		return false
 	}
 	return contains(principal.Capabilities, required)
 }

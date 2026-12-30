@@ -154,7 +154,7 @@ func TestPrincipalAllowsActionForAPIKeys(t *testing.T) {
 		{"api key with write", Principal{CredentialType: "api_key", Capabilities: []string{"knowledge_base:write"}}, "write", true},
 		{"api key missing delete", Principal{CredentialType: "api_key", Capabilities: []string{"knowledge_base:read"}}, "delete", false},
 		{"api key with manage_members", Principal{CredentialType: "api_key", Capabilities: []string{"knowledge_base:manage_members"}}, "manage_members", true},
-		{"unknown actions defer to policy", Principal{CredentialType: "api_key", Capabilities: []string{"chat"}}, "custom_action", true},
+		{"unknown actions fail closed for api keys", Principal{CredentialType: "api_key", Capabilities: []string{"chat"}}, "custom_action", false},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {

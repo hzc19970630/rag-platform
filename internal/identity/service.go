@@ -27,13 +27,14 @@ const (
 )
 
 type Service struct {
-	db             *gorm.DB
-	cfg            AuthOptions
-	signer         *tokenSigner
-	oidc           *OIDCClient
-	ldap           LDAPDirectory
-	onAuthzChanged func(context.Context, string) error
-	hasUsersTable  atomic.Bool
+	db                *gorm.DB
+	cfg               AuthOptions
+	signer            *tokenSigner
+	oidc              *OIDCClient
+	ldap              LDAPDirectory
+	onAuthzChanged    func(context.Context, string) error
+	hasUsersTable     atomic.Bool
+	hasSCIMUsersTable atomic.Bool
 }
 
 func (s *Service) hasUsers(ctx context.Context) bool {
@@ -45,6 +46,20 @@ func (s *Service) hasUsers(ctx context.Context) bool {
 	}
 	if s.db.WithContext(ctx).Migrator().HasTable(&models.User{}) {
 		s.hasUsersTable.Store(true)
+		return true
+	}
+	return false
+}
+
+func (s *Service) hasSCIMUsers(ctx context.Context) bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	if s.hasSCIMUsersTable.Load() {
+		return true
+	}
+	if s.db.WithContext(ctx).Migrator().HasTable(&models.SCIMUser{}) {
+		s.hasSCIMUsersTable.Store(true)
 		return true
 	}
 	return false

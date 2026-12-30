@@ -99,3 +99,65 @@ func TestEngineKWayHeapMergeOverlapPriority(t *testing.T) {
 		t.Fatalf("got %q, want %q", res.Text, want)
 	}
 }
+
+func TestEngineHigherPriorityBlockAndRedactNotSwallowedByEarlierLowerPriorityMask(t *testing.T) {
+	// P0 regression: email mask span starting at or before a secret_token block
+	// span must NEVER swallow the higher-priority block trigger.
+	blockEngine, err := Compile(PolicySpec{
+		Enabled: true,
+		Mode:    ModeMask,
+		BuiltinRules: []BuiltinRuleConfig{
+			{ID: RuleEmail, Enabled: true, Action: ActionMask},
+			{ID: RuleSecretToken, Enabled: true, Action: ActionBlock},
+			{ID: RuleCNMobile, Enabled: true, Action: ActionMask},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile blockEngine: %v", err)
+	}
+	for _, sample := range []string{
+		"sk-abcdefghijkl123456@example.com",
+		"alice+sk-abcdefghijkl123456@example.com",
+		"prefix foo.sk-abcdefghijkl123456@example.com suffix",
+		"phone 13812345678 and alice.sk-abcdefghijkl123456@example.com",
+	} {
+		res := blockEngine.Apply(sample)
+		if !res.Blocked {
+			t.Fatalf("Apply(%q) must trigger block, got %+v", sample, res)
+		}
+		foundBlock := false
+		for _, f := range res.Findings {
+			if f.Rule == RuleSecretToken && f.Action == ActionBlock {
+				foundBlock = true
+			}
+		}
+		if !foundBlock {
+			t.Fatalf("Apply(%q) missing secret_token:block finding: %+v", sample, res.Findings)
+		}
+	}
+
+	// Higher-priority redact nested inside an earlier-starting mask span also wins,
+	// while non-overlapping mask spans elsewhere in the text are still applied.
+	redactEngine, err := Compile(PolicySpec{
+		Enabled: true,
+		Mode:    ModeMask,
+		BuiltinRules: []BuiltinRuleConfig{
+			{ID: RuleEmail, Enabled: true, Action: ActionMask},
+			{ID: RuleSecretToken, Enabled: true, Action: ActionRedact},
+			{ID: RuleCNMobile, Enabled: true, Action: ActionMask},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile redactEngine: %v", err)
+	}
+	res := redactEngine.Apply("tel 13812345678 mail foo.sk-abcdefghijkl123456@example.com ok bob@bank.test")
+	if res.Blocked || !res.Modified {
+		t.Fatalf("unexpected redact result: %+v", res)
+	}
+	if strings.Contains(res.Text, "sk-abcdefghijkl123456") {
+		t.Fatalf("secret leaked: %s", res.Text)
+	}
+	if !strings.Contains(res.Text, "[REDACTED:SECRET]") || !strings.Contains(res.Text, "138****5678") || !strings.Contains(res.Text, "bo***@bank.test") {
+		t.Fatalf("expected nested redact + surrounding masks, got %q", res.Text)
+	}
+}
