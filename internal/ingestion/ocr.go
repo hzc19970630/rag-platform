@@ -2,22 +2,18 @@ package ingestion
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
-	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 const (
@@ -276,16 +272,6 @@ func (t *visionOCRTranscriber) visionSpec(page OCRPage) (instruction, query, ver
 	default:
 		return ocrInstruction, "转录这一页", t.promptVersion
 	}
-}
-
-func visionCacheKey(contentHash string, page OCRPage) (string, int) {
-	if page.SourcePath != "" && page.Reason != "mixed_pdf_layout" {
-		if len(page.Content) > 0 {
-			return "img:" + hashBytes(page.Content), 0
-		}
-		return "img:" + hashString(contentHash+"\x00"+page.SourcePath), 0
-	}
-	return contentHash, page.PageNumber
 }
 
 func (t *visionOCRTranscriber) ResolveVisionModel(ctx context.Context, tenantID string) string {
@@ -555,241 +541,4 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-// cachedAny looks up cached OCR transcriptions across all candidate models
-// (both VLM and offline CPU OCR) in a single SQL query and returns the
-// highest-priority candidate's cached text.
-func (t *visionOCRTranscriber) cachedAny(ctx context.Context, tenantID, contentHash string, page int, candidates []string, promptVersion string) (string, string, bool) {
-	if t.db == nil || strings.TrimSpace(contentHash) == "" || len(candidates) == 0 {
-		return "", "", false
-	}
-	queryModels := make([]string, 0, len(candidates)+2)
-	seenModels := make(map[string]struct{}, len(candidates)+2)
-	addModel := func(name string) {
-		if _, dup := seenModels[name]; !dup {
-			seenModels[name] = struct{}{}
-			queryModels = append(queryModels, name)
-		}
-	}
-	hasOffline, hasVLM := false, false
-	for _, c := range candidates {
-		if modelregistry.IsOfflineOCRModel(c) {
-			hasOffline = true
-			addModel(c)
-			if strings.EqualFold(c, modelregistry.OfflineOCRModelName("auto")) {
-				addModel(modelregistry.OfflineOCRModelName("rapidocr"))
-				addModel(modelregistry.OfflineOCRModelName("tesseract"))
-			}
-		} else {
-			hasVLM = true
-			addModel(c)
-		}
-	}
-	versions := make([]string, 0, 2)
-	if hasVLM {
-		versions = append(versions, promptVersion)
-	}
-	if hasOffline {
-		versions = append(versions, offlineOCRPromptVersion)
-	}
-	var entries []models.OcrCache
-	err := tenantdb.MustScoped(t.db.WithContext(ctx), tenantID).
-		Select("model", "prompt_version", "text").
-		Where("content_hash = ? AND page = ? AND prompt_version IN ? AND model IN ?",
-			contentHash, page, versions, queryModels).
-		Find(&entries).Error
-	if err != nil || len(entries) == 0 {
-		return "", "", false
-	}
-	type cacheKey struct {
-		model         string
-		promptVersion string
-	}
-	byKey := make(map[cacheKey]string, len(entries))
-	for _, entry := range entries {
-		byKey[cacheKey{model: entry.Model, promptVersion: entry.PromptVersion}] = entry.Text
-	}
-	for _, candidate := range candidates {
-		if modelregistry.IsOfflineOCRModel(candidate) {
-			checkList := []string{candidate}
-			if strings.EqualFold(candidate, modelregistry.OfflineOCRModelName("auto")) {
-				checkList = []string{
-					modelregistry.OfflineOCRModelName("rapidocr"),
-					modelregistry.OfflineOCRModelName("tesseract"),
-					candidate,
-				}
-			}
-			for _, m := range checkList {
-				if text, ok := byKey[cacheKey{model: m, promptVersion: offlineOCRPromptVersion}]; ok {
-					return text, m, true
-				}
-			}
-			continue
-		}
-		if text, ok := byKey[cacheKey{model: candidate, promptVersion: promptVersion}]; ok {
-			return text, candidate, true
-		}
-	}
-	return "", "", false
-}
-
-func (t *visionOCRTranscriber) store(ctx context.Context, tenantID, contentHash string, page int, modelName, promptVersion, text string, promptTokens, completionTokens int, overwrite bool) error {
-	if t.db == nil || strings.TrimSpace(contentHash) == "" {
-		return nil
-	}
-	now := time.Now()
-	entry := models.OcrCache{
-		TenantID: tenantID, ContentHash: contentHash, Page: page,
-		Model: modelName, PromptVersion: promptVersion, Text: text,
-		PromptTokens: promptTokens, CompletionTokens: completionTokens,
-		CreatedAt: now, UpdatedAt: now,
-	}
-	onConflict := clause.OnConflict{DoNothing: true}
-	if overwrite {
-		onConflict = clause.OnConflict{
-			Columns: []clause.Column{
-				{Name: "tenant_id"}, {Name: "content_hash"}, {Name: "page"},
-				{Name: "model"}, {Name: "prompt_version"},
-			},
-			DoUpdates: clause.Assignments(map[string]any{
-				"text":              text,
-				"prompt_tokens":     promptTokens,
-				"completion_tokens": completionTokens,
-				"updated_at":        now,
-			}),
-		}
-	}
-	return tenantdb.InTx(ctx, t.db, tenantID, func(tx *gorm.DB) error {
-		return tenantdb.MustScoped(tx, tenantID).Clauses(onConflict).Create(&entry).Error
-	})
-}
-
-// mergeOCRBlocks interleaves transcribed pages and embedded visual blocks into the
-// reader's blocks by page number while dropping replaced raw paragraphs on pages
-// where full-page layout vision reconstruction succeeded.
-func mergeOCRBlocks(blocks, extra []DocumentBlock, replacedLayoutPages map[int]bool) []DocumentBlock {
-	if len(extra) == 0 && len(replacedLayoutPages) == 0 {
-		return blocks
-	}
-	filtered := make([]DocumentBlock, 0, len(blocks)+len(extra))
-	for _, block := range blocks {
-		if block.PageNumber > 0 && replacedLayoutPages[block.PageNumber] && block.Kind != "table" && !strings.HasPrefix(block.SourcePath, "chart:") && !strings.HasPrefix(block.SourcePath, "smartart:") {
-			continue
-		}
-		filtered = append(filtered, block)
-	}
-	filtered = append(filtered, extra...)
-	sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].PageNumber < filtered[j].PageNumber })
-	return filtered
-}
-
-// buildPageCoverage merges text pages, OCR outcomes and reader skips into one
-// per-page manifest. Pages without an entry are not padded; mixed pages keep both
-// native text and vision outcomes when embedded images were enriched via vision.
-func buildPageCoverage(result ParseResult, outcomes []OCROutcome, ocrDisabled bool) []PageCoverageEntry {
-	textEntries := map[int]PageCoverageEntry{}
-	chartPages := map[int]bool{}
-	for _, block := range result.Blocks {
-		if block.PageNumber <= 0 || strings.HasPrefix(block.SourcePath, "ocr:") {
-			continue
-		}
-		isChart := strings.HasPrefix(block.SourcePath, "chart:")
-		if isChart {
-			chartPages[block.PageNumber] = true
-		}
-		existing, exists := textEntries[block.PageNumber]
-		if exists {
-			if !isChart && existing.Source == CoverageSourceChart {
-				textEntries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: CoverageSourceText}
-			}
-			continue
-		}
-		source := CoverageSourceText
-		if isChart {
-			source = CoverageSourceChart
-		}
-		textEntries[block.PageNumber] = PageCoverageEntry{Page: block.PageNumber, Source: source}
-	}
-
-	ocrByPage := map[int]PageCoverageEntry{}
-	for _, skip := range result.SkippedOCRPages {
-		if skip.PageNumber <= 0 {
-			continue
-		}
-		reason := skip.Reason
-		if reason == OCRSkipNotRequested && ocrDisabled {
-			reason = OCRSkipVisionUnavailable
-		}
-		ocrByPage[skip.PageNumber] = PageCoverageEntry{Page: skip.PageNumber, Source: CoverageSourceMediaSkipped, Reason: reason}
-	}
-	for _, outcome := range outcomes {
-		if outcome.PageNumber <= 0 {
-			continue
-		}
-		if outcome.Transcript.SkipReason != "" {
-			if _, exists := ocrByPage[outcome.PageNumber]; !exists || ocrByPage[outcome.PageNumber].Source != CoverageSourceOCR {
-				ocrByPage[outcome.PageNumber] = PageCoverageEntry{Page: outcome.PageNumber, Source: CoverageSourceMediaSkipped, Reason: outcome.Transcript.SkipReason}
-			}
-			continue
-		}
-		ocrByPage[outcome.PageNumber] = PageCoverageEntry{Page: outcome.PageNumber, Source: CoverageSourceOCR, Reason: outcome.Reason, Model: outcome.Transcript.Model}
-	}
-
-	pageSet := map[int]bool{}
-	for page := range textEntries {
-		pageSet[page] = true
-	}
-	for page := range ocrByPage {
-		pageSet[page] = true
-	}
-	for page := range chartPages {
-		pageSet[page] = true
-	}
-	pages := make([]int, 0, len(pageSet))
-	for page := range pageSet {
-		pages = append(pages, page)
-	}
-	sort.Ints(pages)
-	coverage := make([]PageCoverageEntry, 0, len(pages))
-	for _, page := range pages {
-		textEntry, hasText := textEntries[page]
-		if hasText {
-			coverage = append(coverage, textEntry)
-		}
-		if ocrEntry, hasOCR := ocrByPage[page]; hasOCR {
-			coverage = append(coverage, ocrEntry)
-		}
-		if chartPages[page] && (!hasText || textEntry.Source != CoverageSourceChart) {
-			coverage = append(coverage, PageCoverageEntry{Page: page, Source: CoverageSourceChart})
-		}
-	}
-	return coverage
-}
-
-// parsePageCoverage decodes the persisted manifest; invalid JSON means no
-// coverage (older versions or a failed write), never an error.
-func parsePageCoverage(raw string) []PageCoverageEntry {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "[]" {
-		return nil
-	}
-	var entries []PageCoverageEntry
-	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
-		return nil
-	}
-	return entries
-}
-
-// sanitizeOCRText strips code fences and surrounding whitespace some models add
-// despite the instruction.
-func sanitizeOCRText(raw string) string {
-	text := strings.TrimSpace(raw)
-	if strings.HasPrefix(text, "```") {
-		if index := strings.Index(text, "\n"); index >= 0 {
-			text = text[index+1:]
-		}
-		text = strings.TrimSuffix(strings.TrimSpace(text), "```")
-	}
-	return strings.TrimSpace(text)
 }

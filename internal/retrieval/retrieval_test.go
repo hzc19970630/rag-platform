@@ -2,7 +2,10 @@ package retrieval
 
 import (
 	"context"
+	"reflect"
 	"testing"
+
+	"github.com/hzc19970630/rag-platform/internal/configschema"
 )
 
 func TestEvidenceKindSeparatesSummaryAndRows(t *testing.T) {
@@ -22,12 +25,18 @@ func TestEvidenceKindSeparatesSummaryAndRows(t *testing.T) {
 }
 
 func baseParams() Params {
-	return Params{
-		TopK: 8, EmbeddingTopK: 20, KeywordTopK: 20,
-		VectorThreshold: 0.2, KeywordThreshold: 0, RerankThreshold: -10,
-		ContextTokenLimit: 3000, AdjacentExpansion: 1, MaxAdjacentChunks: 2,
-		MaxPerDocument: 3,
-		RRFK:           60, ExpansionScoreFactor: 0.5,
+	return DefaultParams()
+}
+
+func TestDefaultParamsMatchesConfigSchema(t *testing.T) {
+	defaults := DefaultParams()
+	if err := defaults.Validate(); err != nil {
+		t.Fatalf("DefaultParams failed validation: %v", err)
+	}
+	got := defaults.ToValues()
+	want := configschema.DefaultRetrievalValues()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("DefaultParams().ToValues() = %+v, want %+v", got, want)
 	}
 }
 

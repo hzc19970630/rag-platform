@@ -137,6 +137,48 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 	return fusion.Fuse(hits, params), nil
 }
 
+// RRFRankedItem is one item merged across ranked recall lists with its
+// deterministic deduplication key and combined RRF score.
+type RRFRankedItem[T any] struct {
+	Key   string
+	Item  T
+	Score float64
+}
+
+// RRFScore returns the reciprocal rank fusion contribution for a 1-based rank.
+func RRFScore(rrfK, rank int) float64 {
+	return 1.0 / float64(rrfK+rank)
+}
+
+// FuseRankedLists combines ordered recall lists via Reciprocal Rank Fusion,
+// deduplicating by key(item) and sorting descending by combined RRF score with
+// deterministic ascending key tie-breaking.
+func FuseRankedLists[T any](lists [][]T, rrfK int, key func(T) string) []RRFRankedItem[T] {
+	byKey := make(map[string]*RRFRankedItem[T])
+	for _, list := range lists {
+		for index, item := range list {
+			k := key(item)
+			entry, exists := byKey[k]
+			if !exists {
+				entry = &RRFRankedItem[T]{Key: k, Item: item}
+				byKey[k] = entry
+			}
+			entry.Score += RRFScore(rrfK, index+1)
+		}
+	}
+	result := make([]RRFRankedItem[T], 0, len(byKey))
+	for _, entry := range byKey {
+		result = append(result, *entry)
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Score != result[j].Score {
+			return result[i].Score > result[j].Score
+		}
+		return result[i].Key < result[j].Key
+	})
+	return result
+}
+
 // RRFusion is the default reciprocal rank fusion: BM25 and cosine scores are
 // not comparable, so results are merged by rank with the damping constant from
 // the resolved retrieval parameters.
@@ -207,7 +249,7 @@ func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int)
 		} else if len(hit.SourceChunkIDs) > 0 {
 			candidate.SourceChunkIDs = appendUniqueStrings(candidate.SourceChunkIDs, hit.SourceChunkIDs)
 		}
-		candidate.Score += 1.0 / float64(rrfK+rank)
+		candidate.Score += RRFScore(rrfK, rank)
 		switch channel {
 		case ChannelVector:
 			candidate.VectorRank = rank

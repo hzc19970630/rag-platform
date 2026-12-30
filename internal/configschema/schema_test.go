@@ -128,3 +128,35 @@ func TestNewTierRespectsExplicitSet(t *testing.T) {
 		t.Fatal("top_k should not be explicit when it equals the default and was not stated")
 	}
 }
+
+func TestDefaultRetrievalValuesAndSpecsAreCanonical(t *testing.T) {
+	specs := DefaultRetrievalSpecs()
+	if len(specs) != 17 {
+		t.Fatalf("DefaultRetrievalSpecs count = %d, want 17", len(specs))
+	}
+	values := DefaultRetrievalValues()
+	if len(values) != len(specs) {
+		t.Fatalf("DefaultRetrievalValues count = %d, want %d", len(values), len(specs))
+	}
+	if err := ValidateNative(DomainRetrieval, values); err != nil {
+		t.Fatalf("canonical retrieval defaults failed validation: %v", err)
+	}
+	for _, spec := range specs {
+		got, ok := values[spec.Key]
+		if !ok {
+			t.Fatalf("missing default value for key %q", spec.Key)
+		}
+		encoded, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("marshal default %q: %v", spec.Key, err)
+		}
+		if string(encoded) != string(spec.Default) {
+			t.Fatalf("default for %q = %s, want %s", spec.Key, string(encoded), string(spec.Default))
+		}
+	}
+	// Returned map must be isolated per caller.
+	values["top_k"] = 999
+	if DefaultRetrievalValues()["top_k"] != IntDefault("top_k") {
+		t.Fatal("mutating DefaultRetrievalValues must not affect subsequent calls")
+	}
+}

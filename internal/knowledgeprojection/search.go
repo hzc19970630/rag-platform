@@ -3,7 +3,6 @@ package knowledgeprojection
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -150,7 +149,7 @@ func (s *Service) searchScope(ctx context.Context, scope authz.AuthorizationScop
 	if vectorErr != nil {
 		vectorHits = nil
 	}
-	candidates := fuseKnowledge(keywordHits, vectorHits, 60)
+	candidates := fuseKnowledge(keywordHits, vectorHits, retrieval.DefaultParams().RRFK)
 	if len(candidates) == 0 {
 		return SearchResult{Query: query, Items: []KnowledgeHit{}}, nil
 	}
@@ -267,6 +266,9 @@ func (s *Service) filterKnowledgeCandidates(ctx context.Context, scope authz.Aut
 }
 
 func (s *Service) searchKnowledgeKeyword(ctx context.Context, tenantID, knowledgeBaseID, query string, limit int) ([]KnowledgeHit, error) {
+	if s.keywordSearcher != nil {
+		return s.keywordSearcher.SearchKnowledgeKeyword(ctx, tenantID, knowledgeBaseID, query, limit)
+	}
 	expression := search.SanitizeBM25Query(query)
 	if expression == "" {
 		return nil, nil
@@ -331,30 +333,14 @@ func (s *Service) searchKnowledgeVector(ctx context.Context, tenantID, knowledge
 }
 
 func fuseKnowledge(keywordHits, vectorHits []KnowledgeHit, rrfK int) []knowledgeCandidate {
-	byPage := map[string]*knowledgeCandidate{}
-	merge := func(hits []KnowledgeHit) {
-		for index, hit := range hits {
-			candidate, exists := byPage[hit.PageID]
-			if !exists {
-				candidate = &knowledgeCandidate{hit: hit}
-				byPage[hit.PageID] = candidate
-			}
-			candidate.score += 1.0 / float64(rrfK+index+1)
-		}
-	}
-	merge(keywordHits)
-	merge(vectorHits)
-	result := make([]knowledgeCandidate, 0, len(byPage))
-	for _, candidate := range byPage {
-		candidate.hit.Score = candidate.score
-		result = append(result, *candidate)
-	}
-	sort.SliceStable(result, func(i, j int) bool {
-		if result[i].score != result[j].score {
-			return result[i].score > result[j].score
-		}
-		return result[i].hit.PageID < result[j].hit.PageID
+	fused := retrieval.FuseRankedLists([][]KnowledgeHit{keywordHits, vectorHits}, rrfK, func(hit KnowledgeHit) string {
+		return hit.PageID
 	})
+	result := make([]knowledgeCandidate, 0, len(fused))
+	for _, entry := range fused {
+		entry.Item.Score = entry.Score
+		result = append(result, knowledgeCandidate{hit: entry.Item, score: entry.Score})
+	}
 	return result
 }
 

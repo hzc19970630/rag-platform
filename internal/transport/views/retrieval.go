@@ -54,26 +54,34 @@ func QueryPlan(view retrieval.QueryPlan) httpapi.QueryPlan {
 	}
 }
 
-func QueryPlanParams(view retrieval.Params) httpapi.QueryPlanParams {
-	return httpapi.QueryPlanParams{
-		TopK:                 view.TopK,
-		EmbeddingTopK:        view.EmbeddingTopK,
-		KeywordTopK:          view.KeywordTopK,
-		VectorThreshold:      view.VectorThreshold,
-		KeywordThreshold:     view.KeywordThreshold,
-		RerankEnabled:        view.RerankEnabled,
-		RerankTopK:           view.RerankTopK,
-		RerankThreshold:      view.RerankThreshold,
-		VectorEFSearch:       view.VectorEFSearch,
-		VectorOversample:     view.VectorOversample,
-		VectorIterativeScan:  view.VectorIterativeScan,
-		ContextTokenLimit:    view.ContextTokenLimit,
-		AdjacentExpansion:    view.AdjacentExpansion,
-		MaxAdjacentChunks:    view.MaxAdjacentChunks,
-		MaxPerDocument:       view.MaxPerDocument,
-		RRFK:                 view.RRFK,
-		ExpansionScoreFactor: view.ExpansionScoreFactor,
+func retrievalParamsDTO(params retrieval.Params) httpapi.RetrievalParams {
+	return httpapi.RetrievalParams{
+		TopK:                 params.TopK,
+		EmbeddingTopK:        params.EmbeddingTopK,
+		KeywordTopK:          params.KeywordTopK,
+		VectorThreshold:      params.VectorThreshold,
+		KeywordThreshold:     params.KeywordThreshold,
+		RerankEnabled:        params.RerankEnabled,
+		RerankTopK:           params.RerankTopK,
+		RerankThreshold:      params.RerankThreshold,
+		VectorEFSearch:       params.VectorEFSearch,
+		VectorOversample:     params.VectorOversample,
+		VectorIterativeScan:  params.VectorIterativeScan,
+		ContextTokenLimit:    params.ContextTokenLimit,
+		AdjacentExpansion:    params.AdjacentExpansion,
+		MaxAdjacentChunks:    params.MaxAdjacentChunks,
+		MaxPerDocument:       params.MaxPerDocument,
+		RRFK:                 params.RRFK,
+		ExpansionScoreFactor: params.ExpansionScoreFactor,
 	}
+}
+
+func retrievalConfigOverrideDTO(override retrieval.ParamsOverride) httpapi.RetrievalConfigOverride {
+	return httpapi.RetrievalConfigOverride(override)
+}
+
+func QueryPlanParams(view retrieval.Params) httpapi.QueryPlanParams {
+	return httpapi.QueryPlanParams(retrievalParamsDTO(view))
 }
 
 func EvidenceCandidate(view retrieval.Candidate) httpapi.EvidenceCandidate {

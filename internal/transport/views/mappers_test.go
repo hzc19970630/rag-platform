@@ -9,6 +9,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/datasource"
 	"github.com/hzc19970630/rag-platform/internal/identity"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/knowledgebase"
 	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -129,8 +130,41 @@ func TestCollectionAndInputMappers(t *testing.T) {
 	_ = AddKnowledgeBaseMemberInput(httpapi.KnowledgeBaseMemberCreateRequest{UserID: "user-1"})
 	_ = IndexingStrategyInput(httpapi.IndexingStrategy{VectorEnabled: true})
 	topK := 5
-	_ = RetrievalOverride(retrieval.ParamsOverride{TopK: &topK})
-	_ = ParamsOverride(httpapi.RetrievalConfigOverride{TopK: &topK})
+	embTopK := 25
+	kwTopK := 30
+	vecThresh := 0.35
+	kwThresh := 0.15
+	rerankOn := true
+	rerankTopK := 6
+	rerankThresh := -1.5
+	efSearch := 80
+	oversample := 4
+	iterScan := false
+	tokenLimit := 4096
+	adjExp := 2
+	maxAdj := 4
+	maxPerDoc := 5
+	rrfK := 45
+	expFactor := 0.75
+
+	fullOverride := retrieval.ParamsOverride{
+		TopK: &topK, EmbeddingTopK: &embTopK, KeywordTopK: &kwTopK,
+		VectorThreshold: &vecThresh, KeywordThreshold: &kwThresh,
+		RerankEnabled: &rerankOn, RerankTopK: &rerankTopK, RerankThreshold: &rerankThresh,
+		VectorEFSearch: &efSearch, VectorOversample: &oversample, VectorIterativeScan: &iterScan,
+		ContextTokenLimit: &tokenLimit, AdjacentExpansion: &adjExp, MaxAdjacentChunks: &maxAdj,
+		MaxPerDocument: &maxPerDoc, RRFK: &rrfK, ExpansionScoreFactor: &expFactor,
+	}
+	wireOverride := RetrievalOverride(fullOverride)
+	if roundTrip := ParamsOverride(wireOverride); roundTrip != fullOverride {
+		t.Fatalf("retrieval override round-trip mismatch: got %+v, want %+v", roundTrip, fullOverride)
+	}
+	fullParams := retrieval.DefaultParams()
+	planParams := QueryPlanParams(fullParams)
+	kbParams := RetrievalParams(knowledgebase.DefaultRetrievalParams())
+	if kbParams.TopK != planParams.TopK || kbParams.RRFK != planParams.RRFK || kbParams.VectorIterativeScan != planParams.VectorIterativeScan || kbParams.ExpansionScoreFactor != planParams.ExpansionScoreFactor {
+		t.Fatalf("RetrievalParams / QueryPlanParams mismatch: kb=%+v plan=%+v", kbParams, planParams)
+	}
 
 	if providers := ModelProviders([]modelregistry.Provider{{ID: "provider-1", Models: []modelregistry.CatalogEntry{{Model: "m"}}}}); len(providers) != 1 || len(providers[0].Models) != 1 {
 		t.Fatalf("model providers = %+v", providers)

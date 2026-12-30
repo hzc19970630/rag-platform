@@ -127,25 +127,7 @@ func RetrievalConfiguration(view knowledgebase.RetrievalConfigurationV1) httpapi
 }
 
 func RetrievalParams(view knowledgebase.RetrievalParamsV1) httpapi.RetrievalParams {
-	return httpapi.RetrievalParams{
-		TopK:                 view.TopK,
-		EmbeddingTopK:        view.EmbeddingTopK,
-		KeywordTopK:          view.KeywordTopK,
-		VectorThreshold:      view.VectorThreshold,
-		KeywordThreshold:     view.KeywordThreshold,
-		RerankEnabled:        view.RerankEnabled,
-		RerankTopK:           view.RerankTopK,
-		RerankThreshold:      view.RerankThreshold,
-		VectorEFSearch:       view.VectorEFSearch,
-		VectorOversample:     view.VectorOversample,
-		VectorIterativeScan:  view.VectorIterativeScan,
-		ContextTokenLimit:    view.ContextTokenLimit,
-		AdjacentExpansion:    view.AdjacentExpansion,
-		MaxAdjacentChunks:    view.MaxAdjacentChunks,
-		MaxPerDocument:       view.MaxPerDocument,
-		RRFK:                 view.RRFK,
-		ExpansionScoreFactor: view.ExpansionScoreFactor,
-	}
+	return retrievalParamsDTO(retrieval.Params(view))
 }
 
 func IndexingStrategy(view retrieval.IndexingStrategy) httpapi.IndexingStrategy {
@@ -169,47 +151,11 @@ func IndexingStrategyInput(input httpapi.IndexingStrategy) retrieval.IndexingStr
 }
 
 func RetrievalOverride(view retrieval.ParamsOverride) httpapi.RetrievalConfigOverride {
-	return httpapi.RetrievalConfigOverride{
-		TopK:                 view.TopK,
-		EmbeddingTopK:        view.EmbeddingTopK,
-		KeywordTopK:          view.KeywordTopK,
-		VectorThreshold:      view.VectorThreshold,
-		KeywordThreshold:     view.KeywordThreshold,
-		RerankEnabled:        view.RerankEnabled,
-		RerankTopK:           view.RerankTopK,
-		RerankThreshold:      view.RerankThreshold,
-		VectorEFSearch:       view.VectorEFSearch,
-		VectorOversample:     view.VectorOversample,
-		VectorIterativeScan:  view.VectorIterativeScan,
-		ContextTokenLimit:    view.ContextTokenLimit,
-		AdjacentExpansion:    view.AdjacentExpansion,
-		MaxAdjacentChunks:    view.MaxAdjacentChunks,
-		MaxPerDocument:       view.MaxPerDocument,
-		RRFK:                 view.RRFK,
-		ExpansionScoreFactor: view.ExpansionScoreFactor,
-	}
+	return retrievalConfigOverrideDTO(view)
 }
 
 func ParamsOverride(view httpapi.RetrievalConfigOverride) retrieval.ParamsOverride {
-	return retrieval.ParamsOverride{
-		TopK:                 view.TopK,
-		EmbeddingTopK:        view.EmbeddingTopK,
-		KeywordTopK:          view.KeywordTopK,
-		VectorThreshold:      view.VectorThreshold,
-		KeywordThreshold:     view.KeywordThreshold,
-		RerankEnabled:        view.RerankEnabled,
-		RerankTopK:           view.RerankTopK,
-		RerankThreshold:      view.RerankThreshold,
-		VectorEFSearch:       view.VectorEFSearch,
-		VectorOversample:     view.VectorOversample,
-		VectorIterativeScan:  view.VectorIterativeScan,
-		ContextTokenLimit:    view.ContextTokenLimit,
-		AdjacentExpansion:    view.AdjacentExpansion,
-		MaxAdjacentChunks:    view.MaxAdjacentChunks,
-		MaxPerDocument:       view.MaxPerDocument,
-		RRFK:                 view.RRFK,
-		ExpansionScoreFactor: view.ExpansionScoreFactor,
-	}
+	return retrieval.ParamsOverride(view)
 }
 
 func ReadOnlySystemConfiguration(view knowledgebase.ReadOnlySystemConfigurationV1) httpapi.ReadOnlySystemConfiguration {

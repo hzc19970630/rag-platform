@@ -200,6 +200,60 @@ func FieldsFor(domain string) []Field {
 	return result
 }
 
+// DefaultRetrievalSpecs returns the canonical parameter specifications for the
+// retrieval domain in declaration order.
+func DefaultRetrievalSpecs() []Field {
+	return FieldsFor(DomainRetrieval)
+}
+
+// DefaultValuesFor returns a fresh map of schema-keyed native default values
+// for one domain so callers share a single source of truth.
+func DefaultValuesFor(domain string) map[string]any {
+	domainFields := FieldsFor(domain)
+	values := make(map[string]any, len(domainFields))
+	for _, field := range domainFields {
+		values[field.Key] = decodeDefault(field)
+	}
+	return values
+}
+
+// DefaultRetrievalValues returns the canonical map of the 17 retrieval
+// parameter defaults declared in this package.
+func DefaultRetrievalValues() map[string]any {
+	return DefaultValuesFor(DomainRetrieval)
+}
+
+func decodeDefault(field Field) any {
+	switch field.Kind {
+	case KindInt:
+		var value int
+		if err := json.Unmarshal(field.Default, &value); err != nil {
+			panic("configschema: " + field.Key + " is not an int")
+		}
+		return value
+	case KindFloat:
+		var value float64
+		if err := json.Unmarshal(field.Default, &value); err != nil {
+			panic("configschema: " + field.Key + " is not a float")
+		}
+		return value
+	case KindBool:
+		var value bool
+		if err := json.Unmarshal(field.Default, &value); err != nil {
+			panic("configschema: " + field.Key + " is not a bool")
+		}
+		return value
+	case KindStringList:
+		var value []string
+		if err := json.Unmarshal(field.Default, &value); err != nil {
+			panic("configschema: " + field.Key + " is not a string list")
+		}
+		return value
+	default:
+		panic("configschema: unsupported default kind for " + field.Key)
+	}
+}
+
 // FieldByKey looks a field up inside one domain.
 func FieldByKey(domain, key string) (Field, bool) {
 	for _, field := range fields {

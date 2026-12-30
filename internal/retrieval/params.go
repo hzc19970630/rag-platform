@@ -186,12 +186,33 @@ func ValidateOverride(override ParamsOverride) error {
 	return configschema.ValidateNative(configschema.DomainRetrieval, values)
 }
 
-// Validate range-checks a fully resolved parameter set. It delegates to the
-// same schema as ValidateOverride so the two tiers cannot drift. A zero
-// VectorOversample is the Go zero value ("unset"); the vector adapter treats it
-// as 1, so it is not rejected here. Override and YAML tiers still require 1..20.
-func (p Params) Validate() error {
-	values := map[string]any{
+// DefaultParams returns the canonical retrieval parameter defaults declared in
+// configschema so every caller shares a single source of truth.
+func DefaultParams() Params {
+	return Params{
+		TopK:                 configschema.IntDefault("top_k"),
+		EmbeddingTopK:        configschema.IntDefault("embedding_top_k"),
+		KeywordTopK:          configschema.IntDefault("keyword_top_k"),
+		VectorThreshold:      configschema.FloatDefault("vector_threshold"),
+		KeywordThreshold:     configschema.FloatDefault("keyword_threshold"),
+		RerankEnabled:        configschema.BoolDefault("rerank_enabled"),
+		RerankTopK:           configschema.IntDefault("rerank_top_k"),
+		RerankThreshold:      configschema.FloatDefault("rerank_threshold"),
+		VectorEFSearch:       configschema.IntDefault("vector_ef_search"),
+		VectorOversample:     configschema.IntDefault("vector_oversample"),
+		VectorIterativeScan:  configschema.BoolDefault("vector_iterative_scan"),
+		ContextTokenLimit:    configschema.IntDefault("context_token_limit"),
+		AdjacentExpansion:    configschema.IntDefault("adjacent_expansion"),
+		MaxAdjacentChunks:    configschema.IntDefault("max_adjacent_chunks"),
+		MaxPerDocument:       configschema.IntDefault("max_per_document"),
+		RRFK:                 configschema.IntDefault("rrf_k"),
+		ExpansionScoreFactor: configschema.FloatDefault("expansion_score_factor"),
+	}
+}
+
+// ToValues returns the parameter set keyed by canonical configschema names.
+func (p Params) ToValues() map[string]any {
+	return map[string]any{
 		"top_k":                  p.TopK,
 		"embedding_top_k":        p.EmbeddingTopK,
 		"keyword_top_k":          p.KeywordTopK,
@@ -201,6 +222,7 @@ func (p Params) Validate() error {
 		"rerank_top_k":           p.RerankTopK,
 		"rerank_threshold":       p.RerankThreshold,
 		"vector_ef_search":       p.VectorEFSearch,
+		"vector_oversample":      p.VectorOversample,
 		"vector_iterative_scan":  p.VectorIterativeScan,
 		"context_token_limit":    p.ContextTokenLimit,
 		"adjacent_expansion":     p.AdjacentExpansion,
@@ -209,8 +231,16 @@ func (p Params) Validate() error {
 		"rrf_k":                  p.RRFK,
 		"expansion_score_factor": p.ExpansionScoreFactor,
 	}
-	if p.VectorOversample > 0 {
-		values["vector_oversample"] = p.VectorOversample
+}
+
+// Validate range-checks a fully resolved parameter set. It delegates to the
+// same schema as ValidateOverride so the two tiers cannot drift. A zero
+// VectorOversample is the Go zero value ("unset"); the vector adapter treats it
+// as 1, so it is not rejected here. Override and YAML tiers still require 1..20.
+func (p Params) Validate() error {
+	values := p.ToValues()
+	if p.VectorOversample <= 0 {
+		delete(values, "vector_oversample")
 	}
 	return configschema.ValidateNative(configschema.DomainRetrieval, values)
 }

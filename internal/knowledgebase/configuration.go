@@ -253,41 +253,20 @@ func modelBindingEntry(boundModel, boundVersion, deploymentModel string) ModelBi
 	return ModelBindingEntryV1{Model: deploymentModel, Version: "", Source: modelSourceDeployment}
 }
 
+// DefaultRetrievalParams returns the canonical retrieval parameter defaults
+// sourced from configschema via retrieval.DefaultParams.
+func DefaultRetrievalParams() RetrievalParamsV1 {
+	return retrievalParamsView(retrieval.DefaultParams())
+}
+
 // retrievalParamsFromConfig keeps the config conversion in the knowledge-base
 // configuration view, the one domain allowed to read the global config type.
 func retrievalParamsFromConfig(cfg config.RetrievalConfig) retrieval.Params {
-	return retrieval.Params{
-		TopK: cfg.TopK, EmbeddingTopK: cfg.EmbeddingTopK, KeywordTopK: cfg.KeywordTopK,
-		VectorThreshold: cfg.VectorThreshold, KeywordThreshold: cfg.KeywordThreshold,
-		RerankEnabled: cfg.RerankEnabled, RerankTopK: cfg.RerankTopK, RerankThreshold: cfg.RerankThreshold,
-		VectorEFSearch: cfg.VectorEFSearch, VectorOversample: cfg.VectorOversample,
-		VectorIterativeScan: cfg.VectorIterativeScan,
-		ContextTokenLimit:   cfg.ContextTokenLimit, AdjacentExpansion: cfg.AdjacentExpansion,
-		MaxAdjacentChunks: cfg.MaxAdjacentChunks, MaxPerDocument: cfg.MaxPerDocument,
-		RRFK: cfg.RRFK, ExpansionScoreFactor: cfg.ExpansionScoreFactor,
-	}
+	return retrieval.Params(cfg)
 }
 
 func retrievalParamsView(params retrieval.Params) RetrievalParamsV1 {
-	return RetrievalParamsV1{
-		TopK:                 params.TopK,
-		EmbeddingTopK:        params.EmbeddingTopK,
-		KeywordTopK:          params.KeywordTopK,
-		VectorThreshold:      params.VectorThreshold,
-		KeywordThreshold:     params.KeywordThreshold,
-		RerankEnabled:        params.RerankEnabled,
-		RerankTopK:           params.RerankTopK,
-		RerankThreshold:      params.RerankThreshold,
-		VectorEFSearch:       params.VectorEFSearch,
-		VectorOversample:     params.VectorOversample,
-		VectorIterativeScan:  params.VectorIterativeScan,
-		ContextTokenLimit:    params.ContextTokenLimit,
-		AdjacentExpansion:    params.AdjacentExpansion,
-		MaxAdjacentChunks:    params.MaxAdjacentChunks,
-		MaxPerDocument:       params.MaxPerDocument,
-		RRFK:                 params.RRFK,
-		ExpansionScoreFactor: params.ExpansionScoreFactor,
-	}
+	return RetrievalParamsV1(params)
 }
 
 func (s *Service) Configuration(ctx context.Context, principal authz.Principal, id string, defaults config.RetrievalConfig, readOnly ReadOnlySystemConfigurationV1) (KnowledgeBaseConfigurationV1, error) {

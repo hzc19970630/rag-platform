@@ -13,6 +13,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gorm.io/gorm"
@@ -69,6 +70,27 @@ func TestReadOnlySystemConfigurationFallsBackToDefaultParserVersion(t *testing.T
 	view := ReadOnlySystemConfiguration(config.Config{})
 	if view.Parser.Version != config.DefaultParserVersion {
 		t.Fatalf("expected default parser version, got %q", view.Parser.Version)
+	}
+}
+
+func TestDefaultRetrievalParamsMatchesConfigSchema(t *testing.T) {
+	got := DefaultRetrievalParams()
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal DefaultRetrievalParams: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatalf("unmarshal DefaultRetrievalParams: %v", err)
+	}
+	specs := configschema.DefaultRetrievalSpecs()
+	if len(decoded) != len(specs) {
+		t.Fatalf("DefaultRetrievalParams field count = %d, want %d", len(decoded), len(specs))
+	}
+	for _, spec := range specs {
+		if string(decoded[spec.Key]) != string(spec.Default) {
+			t.Fatalf("DefaultRetrievalParams[%q] = %s, want %s", spec.Key, string(decoded[spec.Key]), string(spec.Default))
+		}
 	}
 }
 

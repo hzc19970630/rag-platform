@@ -61,27 +61,36 @@ type Options struct {
 	// forces one when writes never stop. Zero uses 60s/30m defaults.
 	BatchQuiet   time.Duration
 	BatchMaxWait time.Duration
+	// KeywordSearcher optionally replaces the default ParadeDB BM25 Wiki query.
+	KeywordSearcher KnowledgeKeywordSearcher
 }
 
 type Service struct {
-	db           *gorm.DB
-	authz        Authorizer
-	embedder     ingestion.Embedder
-	resolver     embedding.Resolver
-	generator    *Generator
-	relation     *Extractor
-	publisher    Publisher
-	timeout      time.Duration
-	unitTimeout  time.Duration
-	unitChunks   int
-	store        relationstore.RelationStore
-	evidence     evidence.Reader
-	cache        projectioncache.Cache
-	metrics      metrics.Recorder
-	leaseOwner   inboxlease.Owner
-	leaseTTL     time.Duration
-	batchQuiet   time.Duration
-	batchMaxWait time.Duration
+	db              *gorm.DB
+	authz           Authorizer
+	embedder        ingestion.Embedder
+	resolver        embedding.Resolver
+	generator       *Generator
+	relation        *Extractor
+	publisher       Publisher
+	timeout         time.Duration
+	unitTimeout     time.Duration
+	unitChunks      int
+	store           relationstore.RelationStore
+	evidence        evidence.Reader
+	cache           projectioncache.Cache
+	metrics         metrics.Recorder
+	leaseOwner      inboxlease.Owner
+	leaseTTL        time.Duration
+	batchQuiet      time.Duration
+	batchMaxWait    time.Duration
+	keywordSearcher KnowledgeKeywordSearcher
+}
+
+// SetKeywordSearcher wires a pluggable Wiki keyword/BM25 searcher. When nil,
+// Search falls back to the built-in ParadeDB BM25 query.
+func (s *Service) SetKeywordSearcher(searcher KnowledgeKeywordSearcher) {
+	s.keywordSearcher = searcher
 }
 
 func (s *Service) runtime() *pipeline.Runtime {
@@ -133,6 +142,7 @@ func NewService(options Options) *Service {
 		store:    options.Store,
 		evidence: reader, cache: options.Cache, metrics: recorder,
 		batchQuiet: batchQuiet, batchMaxWait: batchMaxWait,
+		keywordSearcher: options.KeywordSearcher,
 	}
 }
 

@@ -298,3 +298,25 @@ func TestPlanExecutorRecoversChannelPanicAndPreservesSentinelErrors(t *testing.T
 		t.Fatalf("canceled execution must propagate context.Canceled, got %v", err)
 	}
 }
+
+func TestFuseRankedListsCombinesAndBreaksTiesDeterministically(t *testing.T) {
+	type item struct{ id string }
+	listA := []item{{id: "a"}, {id: "b"}}
+	listB := []item{{id: "b"}, {id: "c"}}
+	fused := FuseRankedLists([][]item{listA, listB}, 60, func(it item) string { return it.id })
+	if len(fused) != 3 {
+		t.Fatalf("fused count = %d, want 3", len(fused))
+	}
+	if fused[0].Key != "b" {
+		t.Fatalf("expected agreement key b first, got %q", fused[0].Key)
+	}
+	wantB := RRFScore(60, 2) + RRFScore(60, 1)
+	if fused[0].Score != wantB {
+		t.Fatalf("score for b = %v, want %v", fused[0].Score, wantB)
+	}
+	// Tie-break between equal-rank single-list keys must sort ascending by key.
+	tied := FuseRankedLists([][]item{{{id: "z"}}, {{id: "a"}}}, 60, func(it item) string { return it.id })
+	if len(tied) != 2 || tied[0].Key != "a" || tied[1].Key != "z" {
+		t.Fatalf("unexpected tie-break order: %+v", tied)
+	}
+}
