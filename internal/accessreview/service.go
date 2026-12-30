@@ -541,8 +541,15 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 			Delete(&models.KnowledgeBaseMember{}).Error; err != nil {
 			return fmt.Errorf("revoke kb memberships: %w", err)
 		}
+		if tx.Migrator().HasTable(&models.DepartmentMember{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("user_id = ?", item.SubjectID).Delete(&models.DepartmentMember{}).Error; err != nil {
+				return fmt.Errorf("revoke department memberships: %w", err)
+			}
+		}
 		if s.hasTable(tx, &s.hasFolderACLTable, &models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("user_id = ?", item.SubjectID).Delete(&models.FolderACLEntry{}).Error; err != nil {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", models.FolderACLPrincipalUser, item.SubjectID, item.SubjectID).
+				Delete(&models.FolderACLEntry{}).Error; err != nil {
 				return fmt.Errorf("revoke folder acls: %w", err)
 			}
 		}
@@ -578,9 +585,15 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 
 	case SubjectFolderACL:
 		if s.hasTable(tx, &s.hasFolderACLTable, &models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND folder_id = ? AND user_id = ?", item.KnowledgeBaseID, item.FolderID, item.SubjectID).
-				Delete(&models.FolderACLEntry{}).Error; err != nil {
+			pType, pID := parseFolderACLSubject(item.SubjectID)
+			q := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND folder_id = ?", item.KnowledgeBaseID, item.FolderID)
+			if pType == models.FolderACLPrincipalUser {
+				q = q.Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", pType, pID, pID)
+			} else {
+				q = q.Where("principal_type = ? AND principal_id = ?", pType, pID)
+			}
+			if err := q.Delete(&models.FolderACLEntry{}).Error; err != nil {
 				return fmt.Errorf("revoke folder acl: %w", err)
 			}
 		}
@@ -745,15 +758,28 @@ func buildSnapshotItems(campaign models.AccessReviewCampaign, state *tenantAcces
 		}
 		kb := state.kbByID[entry.KnowledgeBaseID]
 		folder := state.foldersByID[entry.FolderID]
-		user := state.users[entry.UserID]
+		pType := entry.EffectivePrincipalType()
+		pID := entry.EffectivePrincipalID()
+		subjectID := pID
+		label := pType + ":" + pID
+		email := ""
+		displayName := label
+		if pType == models.FolderACLPrincipalUser {
+			user := state.users[pID]
+			label = userLabel(user, pID)
+			email = user.Email
+			displayName = user.DisplayName
+		} else {
+			subjectID = pType + ":" + pID
+		}
 		snap := ItemSnapshot{
-			Email:             user.Email,
-			DisplayName:       user.DisplayName,
+			Email:             email,
+			DisplayName:       displayName,
 			KnowledgeBaseName: kb.Name,
 			FolderName:        folder.Name,
 			FolderPath:        folder.Path,
 		}
-		if err := appendItem(SubjectFolderACL, entry.UserID, userLabel(user, entry.UserID), entry.KnowledgeBaseID, entry.FolderID, entry.Role, snap, nil); err != nil {
+		if err := appendItem(SubjectFolderACL, subjectID, label, entry.KnowledgeBaseID, entry.FolderID, entry.Role, snap, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -948,6 +974,16 @@ func recordAuditTx(tx *gorm.DB, principal authz.Principal, action, resourceType,
 		IPAddress:    principal.IPAddress,
 		UserAgent:    principal.UserAgent,
 	}).Error
+}
+
+func parseFolderACLSubject(subjectID string) (string, string) {
+	if strings.HasPrefix(subjectID, models.FolderACLPrincipalDepartment+":") {
+		return models.FolderACLPrincipalDepartment, strings.TrimPrefix(subjectID, models.FolderACLPrincipalDepartment+":")
+	}
+	if strings.HasPrefix(subjectID, models.FolderACLPrincipalGroup+":") {
+		return models.FolderACLPrincipalGroup, strings.TrimPrefix(subjectID, models.FolderACLPrincipalGroup+":")
+	}
+	return models.FolderACLPrincipalUser, subjectID
 }
 
 func newReviewID(prefix string) (string, error) {

@@ -651,7 +651,11 @@ func (s *Service) CreateSCIMGroup(ctx context.Context, principal SCIMPrincipal, 
 		if err != nil {
 			return err
 		}
-		authzChanged = changed
+		deptChanged, err := syncSCIMGroupToDepartmentsTx(tx, principal.TenantID, group, memberIDs, false, now)
+		if err != nil {
+			return err
+		}
+		authzChanged = changed || deptChanged
 		loaded, err := loadSCIMMembersForGroupsTx(tx, principal.TenantID, []string{group.ID})
 		if err != nil {
 			return err
@@ -794,7 +798,11 @@ func (s *Service) applySCIMGroupMutation(
 		if err != nil {
 			return err
 		}
-		authzChanged = changed
+		deptChanged, err := syncSCIMGroupToDepartmentsTx(tx, principal.TenantID, current, nextMemberIDs, false, now)
+		if err != nil {
+			return err
+		}
+		authzChanged = changed || deptChanged
 		updated = current
 		loaded, err := loadSCIMMembersForGroupsTx(tx, principal.TenantID, []string{current.ID})
 		if err != nil {
@@ -864,7 +872,11 @@ func (s *Service) DeleteSCIMGroup(ctx context.Context, principal SCIMPrincipal, 
 		if err != nil {
 			return err
 		}
-		authzChanged = changed
+		deptChanged, err := syncSCIMGroupToDepartmentsTx(tx, principal.TenantID, current, nil, true, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		authzChanged = changed || deptChanged
 		return nil
 	}); err != nil {
 		return err
@@ -1071,8 +1083,14 @@ func deprovisionTenantMemberTx(tx *gorm.DB, tenantID, userID string, now time.Ti
 			return fmt.Errorf("delete knowledge base memberships: %w", err)
 		}
 	}
-	if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
+	if tx.Migrator().HasTable(&models.DepartmentMember{}) {
 		if err := tx.Where("tenant_id = ? AND user_id = ?", tenantID, userID).
+			Delete(&models.DepartmentMember{}).Error; err != nil {
+			return fmt.Errorf("delete department memberships: %w", err)
+		}
+	}
+	if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
+		if err := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalUser, userID).
 			Delete(&models.FolderACLEntry{}).Error; err != nil {
 			return fmt.Errorf("delete folder acl entries: %w", err)
 		}

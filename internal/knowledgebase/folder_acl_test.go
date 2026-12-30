@@ -144,3 +144,62 @@ func TestFolderACLCRUDAndInheritance(t *testing.T) {
 		t.Fatalf("expected KB deletion to remove folder_acl_entries, got %d", remaining)
 	}
 }
+
+func TestFolderACLOrgPrincipalsDepartmentAndGroup(t *testing.T) {
+	service, _ := newKBFixture(t)
+	if err := service.db.AutoMigrate(&models.Folder{}, &models.FolderACLEntry{}, &models.Department{}, &models.SCIMGroup{}); err != nil {
+		t.Fatalf("automigrate org principals: %v", err)
+	}
+	now := time.Now().UTC()
+	_ = service.db.Create(&models.Folder{
+		ID: "fld-org-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Name: "Compliance", Path: "/Compliance/", Depth: 0, CreatedAt: now, UpdatedAt: now,
+	}).Error
+	_ = service.db.Create(&models.Department{
+		ID: "dept-risk", TenantID: "tenant-a", Name: "Risk Control", Path: "/dept-risk/", Depth: 1, Source: "manual", CreatedAt: now, UpdatedAt: now,
+	}).Error
+	_ = service.db.Create(&models.SCIMGroup{
+		ID: "scg-audit", TenantID: "tenant-a", DisplayName: "External Auditors", CreatedAt: now, UpdatedAt: now,
+	}).Error
+
+	ctx := context.Background()
+	if _, err := service.SetFolderACL(ctx, ownerA(), "fld-org-1", FolderACLInput{
+		PrincipalType: "department", PrincipalID: "dept-risk", Role: "editor",
+	}); err != nil {
+		t.Fatalf("SetFolderACL department: %v", err)
+	}
+	if _, err := service.SetFolderACL(ctx, ownerA(), "fld-org-1", FolderACLInput{
+		PrincipalType: "group", PrincipalID: "scg-audit", Role: "viewer",
+	}); err != nil {
+		t.Fatalf("SetFolderACL group: %v", err)
+	}
+	// Unknown department / invalid principal type rejected.
+	if _, err := service.SetFolderACL(ctx, ownerA(), "fld-org-1", FolderACLInput{
+		PrincipalType: "department", PrincipalID: "dept-missing", Role: "viewer",
+	}); !errors.Is(err, apperror.ErrNotFound) {
+		t.Fatalf("missing dept = %v, want ErrNotFound", err)
+	}
+	if _, err := service.SetFolderACL(ctx, ownerA(), "fld-org-1", FolderACLInput{
+		PrincipalType: "bogus", PrincipalID: "x", Role: "viewer",
+	}); err == nil {
+		t.Fatal("unsupported principal_type must fail")
+	}
+
+	view, err := service.ListFolderACL(ctx, ownerA(), "fld-org-1")
+	if err != nil || len(view.Items) != 2 {
+		t.Fatalf("ListFolderACL: err=%v len=%d", err, len(view.Items))
+	}
+	if view.PrincipalNames["department:dept-risk"] != "Risk Control" || view.PrincipalNames["group:scg-audit"] != "External Auditors" {
+		t.Fatalf("unexpected resolved principal names: %+v", view.PrincipalNames)
+	}
+	kbList, err := service.ListKnowledgeBaseFolderACLs(ctx, ownerA(), "kb-a")
+	if err != nil || len(kbList) != 2 {
+		t.Fatalf("ListKnowledgeBaseFolderACLs: err=%v len=%d", err, len(kbList))
+	}
+	if err := service.DeleteFolderACL(ctx, ownerA(), "fld-org-1", "dept-risk", "department"); err != nil {
+		t.Fatalf("DeleteFolderACL department: %v", err)
+	}
+	if err := service.DeleteFolderACL(ctx, ownerA(), "fld-org-1", "scg-audit", "group"); err != nil {
+		t.Fatalf("DeleteFolderACL group: %v", err)
+	}
+}

@@ -120,6 +120,8 @@ export const AUDIT_ACTION_VALUES = [
   "dlp_policy_updated", "dlp_policy_deleted", "dlp_masked", "dlp_blocked",
   "egress_policy_updated", "model_egress_blocked", "model_egress_audited", "test",
   "provenance_export", "provenance_snapshot",
+  "department_created", "department_updated", "department_deleted",
+  "department_member_added", "department_member_removed",
 ] as const;
 
 export const AUDIT_RESOURCE_VALUES = [
@@ -128,7 +130,7 @@ export const AUDIT_RESOURCE_VALUES = [
   "embedding_migration", "membership", "model_binding", "model_budget", "model_provider", "pipeline", "upload_session", "table_asset",
   "scim_token", "scim_user", "scim_group",
   "access_review", "access_review_item", "legal_hold", "retention_policy", "ediscovery_export",
-  "audit_chain", "kms", "dlp_policy", "egress_policy", "provenance",
+  "audit_chain", "kms", "dlp_policy", "egress_policy", "provenance", "department",
 ] as const;
 
 export const EMBEDDING_MIGRATION_STATUS_VALUES = [

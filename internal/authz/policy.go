@@ -256,6 +256,36 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 			}
 		}
 	}
+	// B6-d department hierarchy and IdP group memberships project into Casbin
+	// grouping policies so child-department members transitively inherit
+	// parent-department folder grants in O(D + M + G).
+	deptByID := make(map[string]struct{}, len(data.Departments))
+	for _, dept := range data.Departments {
+		deptByID[dept.ID] = struct{}{}
+	}
+	for _, dept := range data.Departments {
+		if dept.ParentID != nil && *dept.ParentID != "" {
+			if _, ok := deptByID[*dept.ParentID]; ok {
+				if _, err := next.AddGroupingPolicy(departmentPrincipal(dept.ID), departmentPrincipal(*dept.ParentID), tenantID); err != nil {
+					return nil, nil, fmt.Errorf("add department hierarchy grouping policy: %w", err)
+				}
+			}
+		}
+	}
+	for _, dm := range data.DepartmentMembers {
+		if _, ok := deptByID[dm.DepartmentID]; !ok {
+			continue
+		}
+		if _, err := next.AddGroupingPolicy(dm.UserID, departmentPrincipal(dm.DepartmentID), tenantID); err != nil {
+			return nil, nil, fmt.Errorf("add department member grouping policy: %w", err)
+		}
+	}
+	for _, gm := range data.SCIMGroupMembers {
+		if _, err := next.AddGroupingPolicy(gm.UserID, groupPrincipal(gm.GroupID), tenantID); err != nil {
+			return nil, nil, fmt.Errorf("add scim group member grouping policy: %w", err)
+		}
+	}
+
 	for _, entry := range data.FolderACLEntries {
 		meta, ok := folderPaths[entry.FolderID]
 		if !ok {
@@ -264,8 +294,27 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		if entry.Role != "viewer" && entry.Role != "editor" {
 			continue
 		}
+		pType := entry.EffectivePrincipalType()
+		pID := entry.EffectivePrincipalID()
+		if pID == "" {
+			continue
+		}
+		subject := pID
+		switch pType {
+		case "department":
+			if _, exists := deptByID[pID]; !exists {
+				continue
+			}
+			subject = departmentPrincipal(pID)
+		case "group":
+			subject = groupPrincipal(pID)
+		case "user":
+			subject = pID
+		default:
+			continue
+		}
 		role := folderACLRole(entry.Role, meta.KnowledgeBaseID, entry.FolderID)
-		if _, err := next.AddGroupingPolicy(entry.UserID, role, tenantID); err != nil {
+		if _, err := next.AddGroupingPolicy(subject, role, tenantID); err != nil {
 			return nil, nil, fmt.Errorf("add folder acl grouping policy: %w", err)
 		}
 		if _, err := next.AddPolicy(role, tenantID, resourcePath(meta.KnowledgeBaseID), "read", "allow"); err != nil {
@@ -280,6 +329,14 @@ func buildTenantPolicy(tenantID string, data TenantPolicyData) (*casbin.Enforcer
 		}
 	}
 	return next, folderPaths, nil
+}
+
+func departmentPrincipal(departmentID string) string {
+	return "dept:" + departmentID
+}
+
+func groupPrincipal(groupID string) string {
+	return "group:" + groupID
 }
 
 // authorizeState returns the current revision and that tenant's policy. The

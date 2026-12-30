@@ -244,6 +244,9 @@ func (s *Service) resolveOIDCUserWithMetadata(ctx context.Context, identity OIDC
 		if err := s.db.WithContext(ctx).Create(&membership).Error; err != nil {
 			return models.User{}, models.Membership{}, fmt.Errorf("create oidc membership: %w", err)
 		}
+		if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, identity.Groups, models.DepartmentSourceOIDC); err != nil {
+			return models.User{}, models.Membership{}, err
+		}
 		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
 			return models.User{}, models.Membership{}, err
 		}
@@ -257,6 +260,9 @@ func (s *Service) resolveOIDCUserWithMetadata(ctx context.Context, identity OIDC
 		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
 			return models.User{}, models.Membership{}, err
 		}
+	}
+	if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, identity.Groups, models.DepartmentSourceOIDC); err != nil {
+		return models.User{}, models.Membership{}, err
 	}
 	return user, membership, nil
 }

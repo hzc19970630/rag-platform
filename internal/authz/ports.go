@@ -15,6 +15,9 @@ type TenantPolicyData struct {
 	KnowledgeBaseMembers []models.KnowledgeBaseMember
 	Folders              []models.Folder
 	FolderACLEntries     []models.FolderACLEntry
+	Departments          []models.Department
+	DepartmentMembers    []models.DepartmentMember
+	SCIMGroupMembers     []models.SCIMGroupMember
 }
 
 // PolicyStore owns the membership projection and the authorization revision.

@@ -172,6 +172,9 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 		if createErr := s.db.WithContext(ctx).Create(&membership).Error; createErr != nil {
 			return models.User{}, models.Membership{}, fmt.Errorf("create ldap membership: %w", createErr)
 		}
+		if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, directory.Groups, models.DepartmentSourceLDAP); err != nil {
+			return models.User{}, models.Membership{}, err
+		}
 		return user, membership, nil
 	}
 	if membership.Role != role {
@@ -181,6 +184,9 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 			return models.User{}, models.Membership{}, fmt.Errorf("update ldap membership role: %w", err)
 		}
 		membership.Role = role
+	}
+	if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, directory.Groups, models.DepartmentSourceLDAP); err != nil {
+		return models.User{}, models.Membership{}, err
 	}
 	return user, membership, nil
 }
@@ -205,6 +211,12 @@ func (s *Service) removeDeprovisionedLDAPUsers(ctx context.Context, tenantID str
 		Where("tenant_id = ? AND user_id IN ? AND revoked_at IS NULL", tenantID, userIDs).
 		Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
 		return 0, fmt.Errorf("revoke deprovisioned ldap sessions: %w", err)
+	}
+	if s.db.Migrator().HasTable(&models.DepartmentMember{}) {
+		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND user_id IN ?", tenantID, userIDs).
+			Delete(&models.DepartmentMember{}).Error; err != nil {
+			return 0, fmt.Errorf("remove deprovisioned ldap department memberships: %w", err)
+		}
 	}
 	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND user_id IN ?", tenantID, userIDs).
 		Delete(&models.Membership{}).Error; err != nil {

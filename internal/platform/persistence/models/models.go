@@ -1,6 +1,10 @@
 package models
 
-import "time"
+import (
+	"time"
+
+	"gorm.io/gorm"
+)
 
 type User struct {
 	ID          string    `gorm:"primaryKey;size:64" json:"id"`
@@ -229,17 +233,61 @@ func (Folder) TableName() string { return "folders" }
 
 // FolderACLEntry grants additive viewer/editor permission on one folder and
 // its subtree (folders.path prefix inheritance) without introducing deny rules.
+// PrincipalType is "user" (default, B6-c compatible), "department" (subtree
+// inheritance along departments.path), or "group" (SCIM group).
 type FolderACLEntry struct {
 	TenantID        string    `gorm:"size:64;not null;index" json:"tenantId"`
 	KnowledgeBaseID string    `gorm:"size:64;not null;index" json:"knowledgeBaseId"`
 	FolderID        string    `gorm:"primaryKey;size:64" json:"folderId"`
-	UserID          string    `gorm:"primaryKey;size:64" json:"userId"`
+	PrincipalType   string    `gorm:"primaryKey;size:32;not null;default:'user'" json:"principalType"`
+	PrincipalID     string    `gorm:"primaryKey;size:64;not null;default:''" json:"principalId"`
+	UserID          string    `gorm:"size:64;index" json:"userId,omitempty"`
 	Role            string    `gorm:"size:32;not null" json:"role"`
 	CreatedAt       time.Time `gorm:"not null" json:"createdAt"`
 	UpdatedAt       time.Time `gorm:"not null" json:"updatedAt"`
 }
 
 func (FolderACLEntry) TableName() string { return "folder_acl_entries" }
+
+func (e *FolderACLEntry) EffectivePrincipalType() string {
+	if e.PrincipalType == "" {
+		return FolderACLPrincipalUser
+	}
+	return e.PrincipalType
+}
+
+func (e *FolderACLEntry) EffectivePrincipalID() string {
+	if e.PrincipalID != "" {
+		return e.PrincipalID
+	}
+	return e.UserID
+}
+
+func (e *FolderACLEntry) BeforeCreate(_ *gorm.DB) error {
+	e.normalizePrincipal()
+	return nil
+}
+
+func (e *FolderACLEntry) BeforeSave(_ *gorm.DB) error {
+	e.normalizePrincipal()
+	return nil
+}
+
+func (e *FolderACLEntry) normalizePrincipal() {
+	if e.PrincipalType == "" {
+		e.PrincipalType = FolderACLPrincipalUser
+	}
+	if e.PrincipalType == FolderACLPrincipalUser {
+		if e.PrincipalID == "" {
+			e.PrincipalID = e.UserID
+		}
+		if e.UserID == "" {
+			e.UserID = e.PrincipalID
+		}
+	} else {
+		e.UserID = ""
+	}
+}
 
 // UploadSession is one resumable upload: bytes live in object storage while
 // this row tracks the multipart upload, quota reservation and completion

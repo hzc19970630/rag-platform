@@ -22,6 +22,8 @@ var tenantTables = []string{
 	"connector_items",
 	"connectors",
 	"conversations",
+	"department_members",
+	"departments",
 	"dlp_policies",
 	"document_tags",
 	"document_versions",

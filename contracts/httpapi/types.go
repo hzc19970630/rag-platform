@@ -434,7 +434,10 @@ type FolderACLEntry struct {
 	TenantID        string    `json:"tenantId"`
 	KnowledgeBaseID string    `json:"knowledgeBaseId"`
 	FolderID        string    `json:"folderId"`
-	UserID          string    `json:"userId"`
+	PrincipalType   string    `json:"principalType"`
+	PrincipalID     string    `json:"principalId"`
+	PrincipalName   string    `json:"principalName,omitempty"`
+	UserID          string    `json:"userId,omitempty"`
 	Role            string    `json:"role"`
 	CreatedAt       time.Time `json:"createdAt"`
 	UpdatedAt       time.Time `json:"updatedAt"`
@@ -444,7 +447,10 @@ type InheritedFolderACLEntry struct {
 	SourceFolderID   string `json:"sourceFolderId"`
 	SourceFolderName string `json:"sourceFolderName"`
 	SourceFolderPath string `json:"sourceFolderPath"`
-	UserID           string `json:"userId"`
+	PrincipalType    string `json:"principalType"`
+	PrincipalID      string `json:"principalId"`
+	PrincipalName    string `json:"principalName,omitempty"`
+	UserID           string `json:"userId,omitempty"`
 	Role             string `json:"role"`
 }
 
@@ -466,8 +472,10 @@ type KnowledgeBaseFolderACLList struct {
 }
 
 type FolderACLUpsertRequest struct {
-	UserID string `json:"user_id" binding:"required"`
-	Role   string `json:"role" binding:"required" oa:"enum=viewer|editor"`
+	UserID        string `json:"user_id,omitempty"`
+	PrincipalType string `json:"principal_type,omitempty" oa:"enum=user|department|group"`
+	PrincipalID   string `json:"principal_id,omitempty"`
+	Role          string `json:"role" binding:"required" oa:"enum=viewer|editor"`
 }
 
 type RetrievalConfigOverride struct {

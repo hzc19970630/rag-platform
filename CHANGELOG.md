@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-30
+
+### Added
+
+- **B6-d 部门树 / 组织主体（含 SCIM / OIDC / LDAP 组联动与目录 ACL 向下继承）**:
+  - 新增迁移 `0058_b6d_departments_org_principals`：新增全 RLS 强制隔离表 `departments`（租户级 materialized-path 组织树，深度上限 12、同级重名唯一、可选绑定唯一 `external_group_key`）与 `department_members`（多对多归属、`source ∈ manual|scim|oidc|ldap` 来源隔离），租户 RLS 表总数升至 71 张租户表 + 4 张子表 = 75 张；平滑演进 `folder_acl_entries` 增加 `principal_type ∈ user|department|group` 与 `principal_id`（保留 `user_id` 外键级联与 PG 归一化触发器，100% 向后兼容 B6-c 既有调用）。
+  - 在 [internal/identity/departments.go](internal/identity/departments.go) 实现部门树 CRUD / 移动子树单语句集合式路径重写（`persistence.LockTenantXact` 并发互斥、防环/防超深/非空禁止删除）与批量成员管理（全端点拒绝 `api_key` 枚举/写入），并贯通 SCIM 2.0 `Groups` 实时同步、OIDC 登录与 LDAP 登录/同步（含 LDAP DN CN 提取）——批量对账对应 `source` 行、零 N+1 且绝不覆盖手工归属成员；成员移出、部门/SCIM 组删除同事务清理关联成员与目录 ACL 并即时触发 `BumpRevision`。
+  - 在 [internal/authz](internal/authz) 与 [internal/knowledgebase/folder_acl.go](internal/knowledgebase/folder_acl.go) 实现严格 $O(n)$ Casbin `g` 传递投影与 `PostgresScopeStore` 祖先部门路径解析（无递归 SQL、零 N+1），授予父部门文件夹权限时所有子部门成员自动继承读/写能力，且兼容直接授予 `group`（SCIM 组）主体，撤权在下一次请求立即返回 `403`；同步适配 [internal/accessreview](internal/accessreview) B33 访问复核快照与撤销。
+  - 新增 8 条组织管理路由（`/api/v1/departments` CRUD & 成员管理、`/api/v1/identity/groups`，OpenAPI 共 226 条业务路由）并向后兼容升级 `/api/v1/folders/{folderID}/acl` 接口；前端管理台新增「组织架构」页签 [DepartmentsTab.tsx](web/src/features/admin/DepartmentsTab.tsx)，升级 [FolderACLModal.tsx](web/src/features/settings/FolderACLModal.tsx) 与 [MembersSettings.tsx](web/src/features/settings/MembersSettings.tsx) 支持按个人/部门/IdP 组授权并补齐中英文国际化与审计枚举；新增隔离实栈验收脚本 [scripts/b6d_acceptance.sh](scripts/b6d_acceptance.sh)（`make b6d-acceptance`）。
+
+### Fixed
+
+- **CI `e2e` 与无障碍回归修复**:
+  - 调整管理台「审计」页布局，将 [ProvenanceAuditCard](web/src/features/admin/ProvenanceAuditCard.tsx) 置于审计记录表格卡片下方（与成员页 `ScimTokensCard` 一致）并补齐表单 `aria-label`，修复桌面端审计表高度越界导致的 `responsive.spec.ts` 失败。
+  - 收紧管理台桌面端 `.admin-tabs` 间距与中窄桌面图标显隐，使全部 10 个组织管理页签在 1280px 视口下单行完整展示且不触发 Ant Design 折叠溢出按钮落入 `role="tablist"`，修复 `accessibility.spec.ts` 的 WCAG 2.1 AA `aria-required-children` 报错。
+  - 将 [web/vite.config.ts](web/vite.config.ts) Vitest `testTimeout` 提升至 `15000ms`，消除 CI 高负载下前端单测偶发 5s 超时。
+
 ## [0.13.0] - 2026-12-30
 
 ### Added

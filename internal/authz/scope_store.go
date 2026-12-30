@@ -81,10 +81,30 @@ func (s *PostgresScopeStore) folderScopeSubject(ctx context.Context, tenantID, u
 	if !s.db.Migrator().HasTable(&models.Folder{}) || !s.db.Migrator().HasTable(&models.FolderACLEntry{}) {
 		return nil, nil, nil, nil
 	}
+	// Resolve B6-d department ancestors (downward org-tree inheritance) and
+	// SCIM group IDs in O(M * depth + G) with zero recursive SQL.
+	deptIDs, err := s.userEffectiveDepartmentIDs(ctx, tenantID, userID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	groupIDs, err := s.userSCIMGroupIDs(ctx, tenantID, userID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	var entries []models.FolderACLEntry
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
-		Where("user_id = ?", userID).
-		Find(&entries).Error; err != nil {
+	q := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID)
+	clauses := []string{"((principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?))"}
+	args := []any{models.FolderACLPrincipalUser, userID, userID}
+	if len(deptIDs) > 0 {
+		clauses = append(clauses, "(principal_type = ? AND principal_id IN ?)")
+		args = append(args, models.FolderACLPrincipalDepartment, deptIDs)
+	}
+	if len(groupIDs) > 0 {
+		clauses = append(clauses, "(principal_type = ? AND principal_id IN ?)")
+		args = append(args, models.FolderACLPrincipalGroup, groupIDs)
+	}
+	if err := q.Where(strings.Join(clauses, " OR "), args...).Find(&entries).Error; err != nil {
 		return nil, nil, nil, fmt.Errorf("load user folder acl entries: %w", err)
 	}
 	if len(entries) == 0 {
@@ -222,6 +242,82 @@ func appendUniqueString(values []string, candidate string) []string {
 		return values
 	}
 	return append(values, candidate)
+}
+
+// userEffectiveDepartmentIDs returns the user's direct departments plus all of
+// their ancestor departments (derived by splitting each department's
+// materialized path in memory, O(M * depth) with zero recursive SQL).
+func (s *PostgresScopeStore) userEffectiveDepartmentIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
+	if !s.db.Migrator().HasTable(&models.Department{}) || !s.db.Migrator().HasTable(&models.DepartmentMember{}) {
+		return nil, nil
+	}
+	var memberships []models.DepartmentMember
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("user_id = ?", userID).
+		Find(&memberships).Error; err != nil {
+		return nil, fmt.Errorf("load user department memberships: %w", err)
+	}
+	if len(memberships) == 0 {
+		return nil, nil
+	}
+	directIDs := make([]string, 0, len(memberships))
+	for _, m := range memberships {
+		if m.DepartmentID != "" {
+			directIDs = append(directIDs, m.DepartmentID)
+		}
+	}
+	if len(directIDs) == 0 {
+		return nil, nil
+	}
+	var depts []models.Department
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("id IN ?", directIDs).
+		Find(&depts).Error; err != nil {
+		return nil, fmt.Errorf("load user departments: %w", err)
+	}
+	seen := make(map[string]struct{}, len(depts)*3)
+	out := make([]string, 0, len(depts)*3)
+	for _, dept := range depts {
+		// Path format is "/<rootId>/<childId>/.../<deptId>/".
+		for _, seg := range strings.Split(dept.Path, "/") {
+			if seg == "" {
+				continue
+			}
+			if _, ok := seen[seg]; !ok {
+				seen[seg] = struct{}{}
+				out = append(out, seg)
+			}
+		}
+		if _, ok := seen[dept.ID]; !ok {
+			seen[dept.ID] = struct{}{}
+			out = append(out, dept.ID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func (s *PostgresScopeStore) userSCIMGroupIDs(ctx context.Context, tenantID, userID string) ([]string, error) {
+	if !s.db.Migrator().HasTable(&models.SCIMGroupMember{}) {
+		return nil, nil
+	}
+	var rows []models.SCIMGroupMember
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("user_id = ?", userID).
+		Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("load user scim groups: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.GroupID != "" {
+			out = append(out, r.GroupID)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func descendantFolderIDs(folders []models.Folder, rootPaths []string) []string {

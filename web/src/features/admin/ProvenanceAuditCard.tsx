@@ -8,10 +8,12 @@ import type { PointInTimeSnapshot, ProvenanceSnapshotDocument } from "../../api/
 import { ProvenanceDrawer } from "../../components/ProvenanceDrawer";
 import { formatTime } from "../../utils/format";
 
-export function ProvenanceAuditCard() {
+type Props = { active?: boolean };
+
+export function ProvenanceAuditCard({ active = true }: Props) {
   const { t } = useTranslation();
   const { message } = App.useApp();
-  const kbs = useKnowledgeBases();
+  const kbs = useKnowledgeBases(active);
 
   const [messageIdInput, setMessageIdInput] = useState("");
   const [inspectMessageId, setInspectMessageId] = useState<string | undefined>(undefined);
@@ -115,7 +117,7 @@ export function ProvenanceAuditCard() {
   ];
 
   return (
-    <Card size="small" title={t("provenance.adminTitle")} style={{ marginBottom: 16 }}>
+    <Card size="small" title={t("provenance.adminTitle")}>
       <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
         {t("provenance.adminHint")}
       </Typography.Paragraph>
@@ -127,6 +129,7 @@ export function ProvenanceAuditCard() {
           value={messageIdInput}
           onChange={(e) => setMessageIdInput(e.target.value)}
           placeholder={t("provenance.messageIdPlaceholder")}
+          aria-label={t("provenance.answerLookupTitle")}
         />
         <Button
           type="primary"
@@ -146,6 +149,7 @@ export function ProvenanceAuditCard() {
           <Select
             style={{ minWidth: 220 }}
             placeholder={t("provenance.selectKb")}
+            aria-label={t("provenance.selectKb")}
             value={effectiveKbId || undefined}
             onChange={setKbId}
             options={(kbs.data ?? []).map((kb) => ({ value: kb.id, label: kb.name }))}
@@ -162,6 +166,7 @@ export function ProvenanceAuditCard() {
             value={docIdFilter}
             onChange={(e) => setDocIdFilter(e.target.value)}
             placeholder={t("provenance.documentIdOptional")}
+            aria-label={t("provenance.documentIdOptional")}
           />
           <Button
             type="primary"

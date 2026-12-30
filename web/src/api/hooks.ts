@@ -54,6 +54,9 @@ import type {
   ComplianceStatus,
   DLPPolicy,
   EgressPolicy,
+  Department,
+  DepartmentMember,
+  IdentityGroup,
 } from "./types";
 
 export const queryKeys = {
@@ -67,6 +70,9 @@ export const queryKeys = {
   folders: (id: string) => ["knowledge-bases", id, "folders"] as const,
   folderACL: (folderId: string) => ["folders", folderId, "acl"] as const,
   kbFolderACLs: (id: string) => ["knowledge-bases", id, "folder-acls"] as const,
+  departments: ["departments"] as const,
+  departmentMembers: (id: string) => ["departments", id, "members"] as const,
+  identityGroups: ["identity", "groups"] as const,
   tags: (id: string) => ["knowledge-bases", id, "tags"] as const,
   tables: (id: string) => ["knowledge-bases", id, "tables"] as const,
   members: (id: string) => ["knowledge-bases", id, "members"] as const,
@@ -187,6 +193,33 @@ export function useFolderACL(folderId: string | undefined, enabled = true) {
       inherited: data.inherited ?? [],
     }),
     enabled: Boolean(folderId) && enabled,
+  });
+}
+
+export function useDepartments(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.departments,
+    queryFn: () => api<{ items: Department[] }>("/departments"),
+    select: (data) => data.items ?? [],
+    enabled,
+  });
+}
+
+export function useDepartmentMembers(departmentId: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.departmentMembers(departmentId ?? ""),
+    queryFn: () => api<{ items: DepartmentMember[] }>(`/departments/${encodeURIComponent(departmentId ?? "")}/members`),
+    select: (data) => data.items ?? [],
+    enabled: Boolean(departmentId) && enabled,
+  });
+}
+
+export function useIdentityGroups(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.identityGroups,
+    queryFn: () => api<{ items: IdentityGroup[] }>("/identity/groups"),
+    select: (data) => data.items ?? [],
+    enabled,
   });
 }
 

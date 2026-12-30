@@ -11,6 +11,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 )
@@ -89,16 +90,27 @@ func (s *Service) Export(ctx context.Context, principal authz.Principal, format,
 		for _, entry := range state.folderACLs {
 			kb := state.kbByID[entry.KnowledgeBaseID]
 			folder := state.foldersByID[entry.FolderID]
-			user := state.users[entry.UserID]
+			pType := entry.EffectivePrincipalType()
+			pID := entry.EffectivePrincipalID()
+			uid := pID
+			displayName := pType + ":" + pID
+			email := ""
+			if pType == models.FolderACLPrincipalUser {
+				user := state.users[pID]
+				displayName = user.DisplayName
+				email = user.Email
+			} else {
+				uid = pType + ":" + pID
+			}
 			snapshot.FolderACLs = append(snapshot.FolderACLs, SnapshotFolder{
 				KnowledgeBaseID:   entry.KnowledgeBaseID,
 				KnowledgeBaseName: kb.Name,
 				FolderID:          entry.FolderID,
 				FolderName:        folder.Name,
 				FolderPath:        folder.Path,
-				UserID:            entry.UserID,
-				Email:             user.Email,
-				DisplayName:       user.DisplayName,
+				UserID:            uid,
+				Email:             email,
+				DisplayName:       displayName,
 				Role:              entry.Role,
 				CreatedAt:         entry.CreatedAt,
 			})

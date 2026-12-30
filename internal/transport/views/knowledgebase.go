@@ -228,11 +228,24 @@ func ReadOnlySystemConfiguration(view knowledgebase.ReadOnlySystemConfigurationV
 }
 
 func FolderACLEntry(row models.FolderACLEntry) httpapi.FolderACLEntry {
+	return folderACLEntryWithName(row, "")
+}
+
+func folderACLEntryWithName(row models.FolderACLEntry, principalName string) httpapi.FolderACLEntry {
+	pType := row.EffectivePrincipalType()
+	pID := row.EffectivePrincipalID()
+	uid := ""
+	if pType == models.FolderACLPrincipalUser {
+		uid = pID
+	}
 	return httpapi.FolderACLEntry{
 		TenantID:        row.TenantID,
 		KnowledgeBaseID: row.KnowledgeBaseID,
 		FolderID:        row.FolderID,
-		UserID:          row.UserID,
+		PrincipalType:   pType,
+		PrincipalID:     pID,
+		PrincipalName:   principalName,
+		UserID:          uid,
 		Role:            row.Role,
 		CreatedAt:       row.CreatedAt,
 		UpdatedAt:       row.UpdatedAt,
@@ -242,7 +255,8 @@ func FolderACLEntry(row models.FolderACLEntry) httpapi.FolderACLEntry {
 func FolderACLView(view knowledgebase.FolderACLView) httpapi.FolderACLEntryList {
 	items := make([]httpapi.FolderACLEntry, 0, len(view.Items))
 	for _, item := range view.Items {
-		items = append(items, FolderACLEntry(item))
+		key := item.EffectivePrincipalType() + ":" + item.EffectivePrincipalID()
+		items = append(items, folderACLEntryWithName(item, view.PrincipalNames[key]))
 	}
 	inherited := make([]httpapi.InheritedFolderACLEntry, 0, len(view.Inherited))
 	for _, row := range view.Inherited {
@@ -250,6 +264,9 @@ func FolderACLView(view knowledgebase.FolderACLView) httpapi.FolderACLEntryList 
 			SourceFolderID:   row.SourceFolderID,
 			SourceFolderName: row.SourceFolderName,
 			SourceFolderPath: row.SourceFolderPath,
+			PrincipalType:    row.PrincipalType,
+			PrincipalID:      row.PrincipalID,
+			PrincipalName:    row.PrincipalName,
 			UserID:           row.UserID,
 			Role:             row.Role,
 		})
@@ -266,7 +283,7 @@ func KnowledgeBaseFolderACLList(rows []knowledgebase.KnowledgeBaseFolderACL) htt
 	items := make([]httpapi.KnowledgeBaseFolderACLItem, 0, len(rows))
 	for _, row := range rows {
 		items = append(items, httpapi.KnowledgeBaseFolderACLItem{
-			Entry:      FolderACLEntry(row.Entry),
+			Entry:      folderACLEntryWithName(row.Entry, row.PrincipalName),
 			FolderName: row.FolderName,
 			FolderPath: row.FolderPath,
 		})
@@ -276,8 +293,10 @@ func KnowledgeBaseFolderACLList(rows []knowledgebase.KnowledgeBaseFolderACL) htt
 
 func SetFolderACLInput(request httpapi.FolderACLUpsertRequest) knowledgebase.FolderACLInput {
 	return knowledgebase.FolderACLInput{
-		UserID: request.UserID,
-		Role:   request.Role,
+		UserID:        request.UserID,
+		PrincipalType: request.PrincipalType,
+		PrincipalID:   request.PrincipalID,
+		Role:          request.Role,
 	}
 }
 

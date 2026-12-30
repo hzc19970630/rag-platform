@@ -49,7 +49,7 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
   const trimmedUserId = userId.trim();
   const targetKbRole = resolveKbMemberRole(kbMembers, ownerId, trimmedUserId);
   const targetFolderGrantsCount = trimmedUserId
-    ? (folderACLs.data ?? []).filter((item) => item.entry.userId === trimmedUserId).length
+    ? (folderACLs.data ?? []).filter((item) => (item.entry.principalType || "user") === "user" && (item.entry.principalId || item.entry.userId) === trimmedUserId).length
     : 0;
 
   async function invalidateMembershipQueries() {
@@ -98,12 +98,15 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
   async function removeFolderGrant(item: KnowledgeBaseFolderACLItem) {
     setBusy(true);
     setError("");
+    const pType = item.entry.principalType || "user";
+    const pId = item.entry.principalId || item.entry.userId || "";
+    const qs = pType !== "user" ? `?principalType=${encodeURIComponent(pType)}` : "";
     try {
       await api(
-        `/folders/${encodeURIComponent(item.entry.folderId)}/acl/${encodeURIComponent(item.entry.userId)}`,
+        `/folders/${encodeURIComponent(item.entry.folderId)}/acl/${encodeURIComponent(pId)}${qs}`,
         { method: "DELETE" },
       );
-      message.success(t("folder.aclRemoved", { user: item.entry.userId }));
+      message.success(t("folder.aclRemoved", { user: item.entry.principalName || pId }));
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.kbFolderACLs(knowledgeBaseId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.folderACL(item.entry.folderId) }),
@@ -222,16 +225,21 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
                 folderName: item.folderName,
                 folderPath: item.folderPath,
               });
-              const overlap = evaluateFolderGrantOverlap(kbMembers, item.entry.userId, item.entry.role, ownerId);
+              const pType = item.entry.principalType || "user";
+              const pId = item.entry.principalId || item.entry.userId || "";
+              const pLabel = item.entry.principalName ? `${item.entry.principalName} (${pId})` : pId;
+              const overlap = pType === "user"
+                ? evaluateFolderGrantOverlap(kbMembers, pId, item.entry.role, ownerId)
+                : { status: "none" as const, removableFromKb: false };
               const actions = [];
               if (overlap.status === "redundant" && overlap.removableFromKb) {
                 actions.push(
                   <Popconfirm
                     key="convert"
-                    title={t("folder.aclConvertToFolderOnlyConfirm", { user: item.entry.userId })}
+                    title={t("folder.aclConvertToFolderOnlyConfirm", { user: pId })}
                     okText={t("common.confirm")}
                     cancelText={t("common.cancel")}
-                    onConfirm={() => void removeSpaceMember(item.entry.userId, t("folder.aclConvertedToFolderOnly", { user: item.entry.userId }))}
+                    onConfirm={() => void removeSpaceMember(pId, t("folder.aclConvertedToFolderOnly", { user: pId }))}
                   >
                     <Button size="small" disabled={busy}>{t("folder.aclConvertToFolderOnly")}</Button>
                   </Popconfirm>,
@@ -240,7 +248,7 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
               actions.push(
                 <Popconfirm
                   key="remove"
-                  title={t("folder.aclRemoveConfirm", { user: item.entry.userId })}
+                  title={t("folder.aclRemoveConfirm", { user: pLabel })}
                   okText={t("common.confirm")}
                   cancelText={t("common.cancel")}
                   onConfirm={() => void removeFolderGrant(item)}
@@ -250,13 +258,15 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
               );
               return (
                 <List.Item
-                  key={`${item.entry.folderId}:${item.entry.userId}`}
+                  key={`${item.entry.folderId}:${pType}:${pId}`}
                   actions={actions}
                 >
                   <List.Item.Meta
                     title={(
                       <Space size={6} wrap>
-                        <span>{item.entry.userId}</span>
+                        {pType === "department" && <Tag color="purple">{t("folder.aclPrincipalDepartment")}</Tag>}
+                        {pType === "group" && <Tag color="geekblue">{t("folder.aclPrincipalGroup")}</Tag>}
+                        <span>{pLabel}</span>
                         <FolderGrantOverlapTag overlap={overlap} />
                       </Space>
                     )}

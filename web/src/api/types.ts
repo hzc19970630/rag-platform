@@ -170,15 +170,26 @@ export type Folder = DeepRequired<Schemas["Folder"]>;
 
 export type FolderList = DeepRequired<Schemas["FolderList"]>;
 
-export type FolderACLEntry = DeepRequired<Schemas["FolderACLEntry"]>;
+export type FolderACLEntry = WithOptional<DeepRequired<Schemas["FolderACLEntry"]>, "principalName" | "userId">;
 
-export type InheritedFolderACLEntry = DeepRequired<Schemas["InheritedFolderACLEntry"]>;
+export type InheritedFolderACLEntry = WithOptional<DeepRequired<Schemas["InheritedFolderACLEntry"]>, "principalName" | "userId">;
 
-export type FolderACLView = DeepRequired<Schemas["FolderACLEntryList"]>;
+export type FolderACLView = {
+  folderId: string;
+  knowledgeBaseId: string;
+  items: FolderACLEntry[];
+  inherited: InheritedFolderACLEntry[];
+};
 
-export type KnowledgeBaseFolderACLItem = DeepRequired<Schemas["KnowledgeBaseFolderACLItem"]>;
+export type KnowledgeBaseFolderACLItem = {
+  entry: FolderACLEntry;
+  folderName: string;
+  folderPath: string;
+};
 
-export type KnowledgeBaseFolderACLList = DeepRequired<Schemas["KnowledgeBaseFolderACLList"]>;
+export type KnowledgeBaseFolderACLList = {
+  items: KnowledgeBaseFolderACLItem[];
+};
 
 export type Tag = DeepRequired<Schemas["Tag"]>;
 
@@ -627,3 +638,7 @@ export type AnswerProvenance = Schemas["AnswerProvenance"];
 export type PointInTimeSnapshot = Schemas["PointInTimeSnapshot"];
 export type ProvenanceSnapshotDocument = Schemas["ProvenanceSnapshotDocument"];
 export type ProvenanceSnapshotChunk = Schemas["ProvenanceSnapshotChunk"];
+
+export type Department = WithOptional<DeepRequired<Schemas["Department"]>, "parentId" | "externalGroupKey">;
+export type DepartmentMember = DeepRequired<Schemas["DepartmentMember"]>;
+export type IdentityGroup = WithOptional<DeepRequired<Schemas["IdentityGroup"]>, "externalId" | "linkedDepartmentId" | "linkedDepartmentName">;

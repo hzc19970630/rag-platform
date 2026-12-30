@@ -568,4 +568,22 @@ var Routes = []Route{
 		Success: binaryBody(), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/provenance/snapshots", OperationID: "get_provenance_snapshots", Tag: "compliance",
 		Success: ok((*PointInTimeSnapshot)(nil)), Errors: commonErrors},
+
+	// department tree & organization principals (B6-d)
+	{Method: http.MethodGet, Path: "/api/v1/departments", OperationID: "get_departments", Tag: "tenant",
+		Success: ok((*DepartmentList)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/departments", OperationID: "post_departments", Tag: "tenant",
+		Request: jsonBody((*DepartmentCreateRequest)(nil)), Success: created((*Department)(nil)), Errors: commonErrors},
+	{Method: http.MethodPatch, Path: "/api/v1/departments/{id}", OperationID: "patch_departments_id", Tag: "tenant",
+		Request: jsonBody((*DepartmentUpdateRequest)(nil)), Success: ok((*Department)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/departments/{id}", OperationID: "delete_departments_id", Tag: "tenant",
+		Success: noContent(), Errors: deleteErrors},
+	{Method: http.MethodGet, Path: "/api/v1/departments/{id}/members", OperationID: "get_departments_id_members", Tag: "tenant",
+		Success: ok((*DepartmentMemberList)(nil)), Errors: commonErrors},
+	{Method: http.MethodPost, Path: "/api/v1/departments/{id}/members", OperationID: "post_departments_id_members", Tag: "tenant",
+		Request: jsonBody((*DepartmentMembersAddRequest)(nil)), Success: ok((*DepartmentMemberList)(nil)), Errors: commonErrors},
+	{Method: http.MethodDelete, Path: "/api/v1/departments/{id}/members/{userID}", OperationID: "delete_departments_id_members_userID", Tag: "tenant",
+		Success: noContent(), Errors: deleteErrors},
+	{Method: http.MethodGet, Path: "/api/v1/identity/groups", OperationID: "get_identity_groups", Tag: "tenant",
+		Success: ok((*IdentityGroupList)(nil)), Errors: commonErrors},
 }

@@ -1494,6 +1494,97 @@ components:
       required:
         - items
       type: object
+    Department:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        depth:
+          type: integer
+        externalGroupKey:
+          type: string
+        id:
+          type: string
+        memberCount:
+          format: int64
+          type: integer
+        name:
+          type: string
+        parentId:
+          type: string
+        path:
+          type: string
+        source:
+          type: string
+        updatedAt:
+          format: date-time
+          type: string
+      type: object
+    DepartmentCreateRequest:
+      properties:
+        externalGroupKey:
+          type: string
+        name:
+          type: string
+        parentId:
+          type: string
+      required:
+        - name
+      type: object
+    DepartmentList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/Department'
+          type: array
+      required:
+        - items
+      type: object
+    DepartmentMember:
+      properties:
+        createdAt:
+          format: date-time
+          type: string
+        departmentId:
+          type: string
+        displayName:
+          type: string
+        email:
+          type: string
+        source:
+          type: string
+        tenantRole:
+          type: string
+        userId:
+          type: string
+      type: object
+    DepartmentMemberList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/DepartmentMember'
+          type: array
+      required:
+        - items
+      type: object
+    DepartmentMembersAddRequest:
+      properties:
+        userIds:
+          items:
+            type: string
+          type: array
+      required:
+        - userIds
+      type: object
+    DepartmentUpdateRequest:
+      properties:
+        externalGroupKey:
+          type: string
+        name:
+          type: string
+        parentId:
+          type: string
+      type: object
     DevLoginRequest:
       properties:
         tenantId:
@@ -2334,6 +2425,12 @@ components:
           type: string
         knowledgeBaseId:
           type: string
+        principalId:
+          type: string
+        principalName:
+          type: string
+        principalType:
+          type: string
         role:
           type: string
         tenantId:
@@ -2361,6 +2458,14 @@ components:
       type: object
     FolderACLUpsertRequest:
       properties:
+        principal_id:
+          type: string
+        principal_type:
+          enum:
+            - user
+            - department
+            - group
+          type: string
         role:
           enum:
             - viewer
@@ -2370,7 +2475,6 @@ components:
           type: string
       required:
         - role
-        - user_id
       type: object
     FolderAccessView:
       properties:
@@ -2665,6 +2769,34 @@ components:
         sourcePath:
           type: string
       type: object
+    IdentityGroup:
+      properties:
+        displayName:
+          type: string
+        externalId:
+          type: string
+        id:
+          type: string
+        linkedDepartmentId:
+          type: string
+        linkedDepartmentName:
+          type: string
+        memberCount:
+          format: int64
+          type: integer
+        updatedAt:
+          format: date-time
+          type: string
+      type: object
+    IdentityGroupList:
+      properties:
+        items:
+          items:
+            $ref: '#/components/schemas/IdentityGroup'
+          type: array
+      required:
+        - items
+      type: object
     IndexingStrategy:
       properties:
         graph_enabled:
@@ -2682,6 +2814,12 @@ components:
       type: object
     InheritedFolderACLEntry:
       properties:
+        principalId:
+          type: string
+        principalName:
+          type: string
+        principalType:
+          type: string
         role:
           type: string
         sourceFolderId:
@@ -7736,6 +7874,187 @@ paths:
       summary: POST /api/v1/connectors/{id}/test
       tags:
         - connectors
+  /api/v1/departments:
+    get:
+      operationId: get_departments
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepartmentList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/departments
+      tags:
+        - tenant
+    post:
+      operationId: post_departments
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DepartmentCreateRequest'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Department'
+          description: Created
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/departments
+      tags:
+        - tenant
+  /api/v1/departments/{id}:
+    delete:
+      operationId: delete_departments_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/departments/{id}
+      tags:
+        - tenant
+    patch:
+      operationId: patch_departments_id
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DepartmentUpdateRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Department'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: PATCH /api/v1/departments/{id}
+      tags:
+        - tenant
+  /api/v1/departments/{id}/members:
+    get:
+      operationId: get_departments_id_members
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepartmentMemberList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/departments/{id}/members
+      tags:
+        - tenant
+    post:
+      operationId: post_departments_id_members
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DepartmentMembersAddRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DepartmentMemberList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/departments/{id}/members
+      tags:
+        - tenant
+  /api/v1/departments/{id}/members/{userID}:
+    delete:
+      operationId: delete_departments_id_members_userID
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: userID
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: No content
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+      summary: DELETE /api/v1/departments/{id}/members/{userID}
+      tags:
+        - tenant
   /api/v1/documents/{id}:
     delete:
       operationId: delete_documents_id
@@ -8611,6 +8930,27 @@ paths:
       summary: POST /api/v1/graph/snapshots/{snapshotId}/review
       tags:
         - projections
+  /api/v1/identity/groups:
+    get:
+      operationId: get_identity_groups
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IdentityGroupList'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /api/v1/identity/groups
+      tags:
+        - tenant
   /api/v1/knowledge-bases:
     get:
       operationId: get_knowledge_bases

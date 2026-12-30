@@ -157,7 +157,7 @@ func RegisterKnowledgeBaseRoutes(protected *gin.RouterGroup, cfg config.Config, 
 		c.JSON(http.StatusOK, views.FolderACLEntry(entry))
 	})
 	foldersACL.DELETE("/:userID", func(c *gin.Context) {
-		if err := deps.KnowledgeBase.DeleteFolderACL(c.Request.Context(), accessContext(c).Principal, c.Param("folderID"), c.Param("userID")); err != nil {
+		if err := deps.KnowledgeBase.DeleteFolderACL(c.Request.Context(), accessContext(c).Principal, c.Param("folderID"), c.Param("userID"), c.Query("principalType")); err != nil {
 			writeError(c, err)
 			return
 		}

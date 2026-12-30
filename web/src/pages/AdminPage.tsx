@@ -1,4 +1,5 @@
 import {
+  ApartmentOutlined,
   CloudServerOutlined,
   DashboardOutlined,
   DownloadOutlined,
@@ -56,6 +57,7 @@ import type {
 import { PageHeader } from "../components/PageHeader";
 import { AccessReviewsTab } from "../features/admin/AccessReviewsTab";
 import { ComplianceHardeningTab } from "../features/admin/ComplianceHardeningTab";
+import { DepartmentsTab } from "../features/admin/DepartmentsTab";
 import { LegalHoldsTab } from "../features/admin/LegalHoldsTab";
 import { ProvenanceAuditCard } from "../features/admin/ProvenanceAuditCard";
 import { ScimTokensCard } from "../features/admin/ScimTokensCard";
@@ -613,8 +615,7 @@ export function AdminPage() {
   );
 
   const auditContent = (
-    <>
-    <ProvenanceAuditCard />
+    <div className="admin-stack">
     <Card
       title={t("admin.audit.title")}
       extra={(
@@ -742,7 +743,8 @@ export function AdminPage() {
         </div>
       )}
     </Card>
-    </>
+    <ProvenanceAuditCard active={canAdmin && tab === "audit"} />
+    </div>
   );
 
   return (
@@ -752,10 +754,11 @@ export function AdminPage() {
         className="admin-tabs sticky-page-tabs"
         activeKey={tab}
         onChange={setTab}
-        tabBarGutter={screens.md ? 16 : 0}
+        tabBarGutter={screens.xl ? 12 : 4}
         items={[
           { key: "overview", label: t("admin.tabs.overview"), icon: <DashboardOutlined />, children: overviewContent },
           { key: "members", label: t("admin.tabs.members"), icon: <TeamOutlined />, children: membersContent },
+          { key: "departments", label: t("admin.tabs.departments"), icon: <ApartmentOutlined />, children: <DepartmentsTab active={canAdmin && tab === "departments"} /> },
           { key: "access-reviews", label: t("admin.tabs.accessReviews"), icon: <SafetyCertificateOutlined />, children: <AccessReviewsTab active={canAdmin && tab === "access-reviews"} /> },
           { key: "legal-holds", label: t("admin.tabs.legalHolds"), icon: <LockOutlined />, children: <LegalHoldsTab active={canAdmin && tab === "legal-holds"} /> },
           { key: "compliance", label: t("admin.tabs.compliance"), icon: <SafetyOutlined />, children: <ComplianceHardeningTab active={canAdmin && tab === "compliance"} /> },

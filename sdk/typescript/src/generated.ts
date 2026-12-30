@@ -691,6 +691,77 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/departments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/departments */
+        get: operations["get_departments"];
+        put?: never;
+        /** POST /api/v1/departments */
+        post: operations["post_departments"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/departments/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/departments/{id} */
+        delete: operations["delete_departments_id"];
+        options?: never;
+        head?: never;
+        /** PATCH /api/v1/departments/{id} */
+        patch: operations["patch_departments_id"];
+        trace?: never;
+    };
+    "/api/v1/departments/{id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/departments/{id}/members */
+        get: operations["get_departments_id_members"];
+        put?: never;
+        /** POST /api/v1/departments/{id}/members */
+        post: operations["post_departments_id_members"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/departments/{id}/members/{userID}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/departments/{id}/members/{userID} */
+        delete: operations["delete_departments_id_members_userID"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/documents/{id}": {
         parameters: {
             query?: never;
@@ -1165,6 +1236,23 @@ export interface paths {
         put?: never;
         /** POST /api/v1/graph/snapshots/{snapshotId}/review */
         post: operations["post_graph_snapshots_snapshotId_review"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/identity/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/identity/groups */
+        get: operations["get_identity_groups"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3583,6 +3671,50 @@ export interface components {
         DeadLetterList: {
             items: components["schemas"]["TaskDeadLetter"][];
         };
+        Department: {
+            /** Format: date-time */
+            createdAt?: string;
+            depth?: number;
+            externalGroupKey?: string;
+            id?: string;
+            /** Format: int64 */
+            memberCount?: number;
+            name?: string;
+            parentId?: string;
+            path?: string;
+            source?: string;
+            /** Format: date-time */
+            updatedAt?: string;
+        };
+        DepartmentCreateRequest: {
+            externalGroupKey?: string;
+            name: string;
+            parentId?: string;
+        };
+        DepartmentList: {
+            items: components["schemas"]["Department"][];
+        };
+        DepartmentMember: {
+            /** Format: date-time */
+            createdAt?: string;
+            departmentId?: string;
+            displayName?: string;
+            email?: string;
+            source?: string;
+            tenantRole?: string;
+            userId?: string;
+        };
+        DepartmentMemberList: {
+            items: components["schemas"]["DepartmentMember"][];
+        };
+        DepartmentMembersAddRequest: {
+            userIds: string[];
+        };
+        DepartmentUpdateRequest: {
+            externalGroupKey?: string;
+            name?: string;
+            parentId?: string;
+        };
         DevLoginRequest: {
             tenantId?: string;
             userId?: string;
@@ -4009,6 +4141,9 @@ export interface components {
             createdAt?: string;
             folderId?: string;
             knowledgeBaseId?: string;
+            principalId?: string;
+            principalName?: string;
+            principalType?: string;
             role?: string;
             tenantId?: string;
             /** Format: date-time */
@@ -4022,9 +4157,12 @@ export interface components {
             knowledgeBaseId?: string;
         };
         FolderACLUpsertRequest: {
+            principal_id?: string;
+            /** @enum {string} */
+            principal_type?: "user" | "department" | "group";
             /** @enum {string} */
             role: "viewer" | "editor";
-            user_id: string;
+            user_id?: string;
         };
         FolderAccessView: {
             folderIds?: string[];
@@ -4166,6 +4304,20 @@ export interface components {
             pageNumber?: number;
             sourcePath?: string;
         };
+        IdentityGroup: {
+            displayName?: string;
+            externalId?: string;
+            id?: string;
+            linkedDepartmentId?: string;
+            linkedDepartmentName?: string;
+            /** Format: int64 */
+            memberCount?: number;
+            /** Format: date-time */
+            updatedAt?: string;
+        };
+        IdentityGroupList: {
+            items: components["schemas"]["IdentityGroup"][];
+        };
         IndexingStrategy: {
             graph_enabled?: boolean;
             keyword_enabled?: boolean;
@@ -4174,6 +4326,9 @@ export interface components {
             wiki_enabled?: boolean;
         };
         InheritedFolderACLEntry: {
+            principalId?: string;
+            principalName?: string;
+            principalType?: string;
             role?: string;
             sourceFolderId?: string;
             sourceFolderName?: string;
@@ -7344,6 +7499,189 @@ export interface operations {
             500: components["responses"]["InternalError"];
         };
     };
+    get_departments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DepartmentList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_departments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DepartmentCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Department"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_departments_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    patch_departments_id: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DepartmentUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Department"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_departments_id_members: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DepartmentMemberList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_departments_id_members: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DepartmentMembersAddRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DepartmentMemberList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    delete_departments_id_members_userID: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                userID: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
     get_documents_id: {
         parameters: {
             query?: never;
@@ -8174,6 +8512,30 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GraphSnapshot"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    get_identity_groups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdentityGroupList"];
                 };
             };
             400: components["responses"]["BadRequest"];

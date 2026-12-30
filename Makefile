@@ -258,6 +258,9 @@ b2-acceptance:
 b3b2-acceptance:
 	./scripts/b3b2_scim_acceptance.sh
 
+b6d-acceptance:
+	./scripts/b6d_acceptance.sh
+
 b7b-acceptance:
 	./scripts/b7b_acceptance.sh
 

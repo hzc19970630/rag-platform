@@ -145,7 +145,9 @@ func (s *Service) loadTenantAccessState(ctx context.Context, tenantID string, cu
 			userIDSet[kbMember.UserID] = struct{}{}
 		}
 		for _, entry := range state.folderACLs {
-			userIDSet[entry.UserID] = struct{}{}
+			if entry.EffectivePrincipalType() == models.FolderACLPrincipalUser && entry.EffectivePrincipalID() != "" {
+				userIDSet[entry.EffectivePrincipalID()] = struct{}{}
+			}
 		}
 		for _, kb := range state.kbs {
 			if strings.TrimSpace(kb.OwnerID) != "" {

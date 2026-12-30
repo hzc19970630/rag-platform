@@ -98,8 +98,15 @@ func (s *PostgresMembershipStore) Remove(ctx context.Context, tenantID, userID s
 		if err := tx.Where("user_id = ? AND knowledge_base_id IN (SELECT id FROM knowledge_bases WHERE tenant_id = ?)", userID, tenantID).Delete(&models.KnowledgeBaseMember{}).Error; err != nil {
 			return err
 		}
+		if tx.Migrator().HasTable(&models.DepartmentMember{}) {
+			if err := tenantdb.MustScoped(tx, tenantID).Where("user_id = ?", userID).Delete(&models.DepartmentMember{}).Error; err != nil {
+				return err
+			}
+		}
 		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, tenantID).Where("user_id = ?", userID).Delete(&models.FolderACLEntry{}).Error; err != nil {
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", models.FolderACLPrincipalUser, userID, userID).
+				Delete(&models.FolderACLEntry{}).Error; err != nil {
 				return err
 			}
 		}

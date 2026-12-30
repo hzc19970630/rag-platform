@@ -55,12 +55,37 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 			}
 		}
 	}
+	var departments []models.Department
+	if s.db.Migrator().HasTable(&models.Department{}) {
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+			Order("depth ASC, path ASC").
+			Find(&departments).Error; err != nil {
+			return TenantPolicyData{}, fmt.Errorf("load tenant departments: %w", err)
+		}
+	}
+	var deptMembers []models.DepartmentMember
+	if s.db.Migrator().HasTable(&models.DepartmentMember{}) {
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+			Find(&deptMembers).Error; err != nil {
+			return TenantPolicyData{}, fmt.Errorf("load tenant department members: %w", err)
+		}
+	}
+	var scimGroupMembers []models.SCIMGroupMember
+	if s.db.Migrator().HasTable(&models.SCIMGroupMember{}) {
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+			Find(&scimGroupMembers).Error; err != nil {
+			return TenantPolicyData{}, fmt.Errorf("load tenant scim group members: %w", err)
+		}
+	}
 	return TenantPolicyData{
 		Memberships:          memberships,
 		KnowledgeBases:       knowledgeBases,
 		KnowledgeBaseMembers: kbMembers,
 		Folders:              folders,
 		FolderACLEntries:     folderACLEntries,
+		Departments:          departments,
+		DepartmentMembers:    deptMembers,
+		SCIMGroupMembers:     scimGroupMembers,
 	}, nil
 }
 
