@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	DefaultDevUserID   = "dev-user"
-	DefaultDevTenantID = "dev-tenant"
+	DefaultDevUserID          = "dev-user"
+	DefaultDevTenantID        = "dev-tenant"
+	lastActivityWriteInterval = time.Minute
 )
 
 type Service struct {
@@ -425,6 +426,7 @@ type sessionWithUser struct {
 	TenantID           string
 	TokenID            string
 	ExpiresAt          time.Time
+	LastSeenAt         time.Time
 	AuthSource         string
 	MustChangePassword bool
 }
@@ -440,12 +442,13 @@ func (s *Service) loadActiveSessionWithUser(ctx context.Context, tokenID string)
 		}
 		return sessionWithUser{
 			ID: session.ID, UserID: session.UserID, TenantID: session.TenantID,
-			TokenID: session.TokenID, ExpiresAt: session.ExpiresAt, AuthSource: models.AuthSourceExternal,
+			TokenID: session.TokenID, ExpiresAt: session.ExpiresAt, LastSeenAt: session.LastSeenAt,
+			AuthSource: models.AuthSourceExternal,
 		}, nil
 	}
 	var row sessionWithUser
 	tx := s.db.WithContext(ctx).Table("auth_sessions").
-		Select("auth_sessions.id, auth_sessions.user_id, auth_sessions.tenant_id, auth_sessions.token_id, auth_sessions.expires_at, COALESCE(users.auth_source, 'external') AS auth_source, COALESCE(users.must_change_password, FALSE) AS must_change_password").
+		Select("auth_sessions.id, auth_sessions.user_id, auth_sessions.tenant_id, auth_sessions.token_id, auth_sessions.expires_at, auth_sessions.last_seen_at, COALESCE(users.auth_source, 'external') AS auth_source, COALESCE(users.must_change_password, FALSE) AS must_change_password").
 		Joins("LEFT JOIN users ON users.id = auth_sessions.user_id").
 		Where("auth_sessions.token_id = ? AND auth_sessions.revoked_at IS NULL", tokenID).
 		Limit(1).
@@ -468,7 +471,8 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (authz.Prin
 	if err != nil {
 		return authz.Principal{}, err
 	}
-	if !session.ExpiresAt.After(time.Now()) || session.UserID != claims.Subject || session.TenantID != claims.TenantID {
+	now := time.Now()
+	if !session.ExpiresAt.After(now) || session.UserID != claims.Subject || session.TenantID != claims.TenantID {
 		return authz.Principal{}, apperror.ErrUnauthenticated
 	}
 	// Turning LOCAL_ADMIN_LOGIN_ENABLED=false immediately invalidates existing
@@ -476,7 +480,9 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (authz.Prin
 	if session.AuthSource == models.AuthSourceLocal && !s.LocalAdminEnabled() {
 		return authz.Principal{}, apperror.ErrUnauthenticated
 	}
-	_ = s.db.WithContext(ctx).Model(&models.AuthSession{}).Where("id = ?", session.ID).Updates(map[string]any{"last_seen_at": time.Now(), "updated_at": time.Now()}).Error
+	if session.LastSeenAt.IsZero() || now.Sub(session.LastSeenAt) >= lastActivityWriteInterval {
+		_ = s.db.WithContext(ctx).Model(&models.AuthSession{}).Where("id = ?", session.ID).Updates(map[string]any{"last_seen_at": now, "updated_at": now}).Error
+	}
 	return authz.Principal{
 		SubjectID:          session.UserID,
 		TenantID:           session.TenantID,

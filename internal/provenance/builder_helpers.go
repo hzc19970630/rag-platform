@@ -72,6 +72,7 @@ func (s *Service) loadPairedQuestion(scoped func() *gorm.DB, answer models.Messa
 	q := &QuestionNode{
 		MessageID:     qMsg.ID,
 		UserID:        qMsg.UserID,
+		DigestAlg:     activeDigestAlg(),
 		ContentSHA256: sha256Hex(qMsg.Content),
 		ContentLength: len(qMsg.Content),
 		CreatedAt:     qMsg.CreatedAt.UTC(),
@@ -561,6 +562,10 @@ func parseEvidenceSetFallback(raw *string) (map[string]evidenceSetFallback, map[
 		}
 	}
 	return byChunk, byDoc
+}
+
+func activeDigestAlg() string {
+	return cryptoagile.DigestAlgorithm(cryptoagile.DefaultProfile())
 }
 
 func sha256Hex(s string) string {

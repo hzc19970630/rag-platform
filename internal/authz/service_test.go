@@ -19,6 +19,7 @@ func TestCapabilitiesForRole(t *testing.T) {
 	}{
 		{role: "owner", want: []string{"knowledge_base:read", "knowledge_base:write", "knowledge_base:delete", "knowledge_base:manage_members", "tenant:admin"}},
 		{role: "admin", want: []string{"knowledge_base:read", "knowledge_base:write", "knowledge_base:delete", "knowledge_base:manage_members", "tenant:admin"}},
+		{role: "member", want: []string{"knowledge_base:read", "knowledge_base:write"}},
 		{role: "editor", want: []string{"knowledge_base:read", "knowledge_base:write"}},
 		{role: "viewer", want: []string{"knowledge_base:read"}},
 	}

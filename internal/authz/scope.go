@@ -228,10 +228,33 @@ func (s *Service) storeScope(ctx context.Context, principal Principal, target Qu
 	_ = client.Set(opCtx, redisScopeKey(key), raw, scopeRedisTTL).Err()
 }
 
-// putScopeLocked is called with s.mu held. The per-tenant cap keeps revision
-// churn from growing the map without bound; the TTL does the normal cleanup.
+// putScopeLocked is called with s.mu held. Both the per-tenant entry cap and
+// the outer tenant-key cap keep revision/tenant churn from growing the map
+// without bound; the TTL does the normal cleanup.
 func (s *Service) putScopeLocked(tenantID, key string, scope AuthorizationScope, now time.Time) {
-	tenantScopes := s.scopes[tenantID]
+	if s.scopes == nil {
+		s.scopes = map[string]map[string]scopeCacheEntry{}
+	}
+	tenantScopes, exists := s.scopes[tenantID]
+	if !exists {
+		limit := s.tenantCacheLimit()
+		for len(s.scopes) >= limit {
+			evicted := ""
+			for tid := range s.scopes {
+				if _, cached := s.tenants[tid]; !cached {
+					evicted = tid
+					break
+				}
+				if evicted == "" {
+					evicted = tid
+				}
+			}
+			if evicted == "" {
+				break
+			}
+			delete(s.scopes, evicted)
+		}
+	}
 	if tenantScopes == nil || len(tenantScopes) >= scopeCacheSize {
 		tenantScopes = map[string]scopeCacheEntry{}
 		s.scopes[tenantID] = tenantScopes

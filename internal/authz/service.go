@@ -4,12 +4,15 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/redis/go-redis/v9"
 )
+
+const defaultMaxCachedTenants = 256
 
 type Service struct {
 	policyStore     PolicyStore
@@ -26,6 +29,8 @@ type Service struct {
 	// revisionByTenant records the last revision observed for each tenant so a
 	// tenant policy can be reused without a rebuild.
 	revisionByTenant   map[string]int64
+	maxCachedTenants   int
+	tenantAccessSeq    atomic.Int64
 	tenantRefreshLocks sync.Map // map[string]*sync.Mutex
 	redis              redis.UniversalClient
 	now                func() time.Time
@@ -52,6 +57,7 @@ func NewService(stores Stores) (*Service, error) {
 		tenants:          map[string]*tenantPolicy{},
 		scopes:           map[string]map[string]scopeCacheEntry{},
 		revisionByTenant: map[string]int64{},
+		maxCachedTenants: defaultMaxCachedTenants,
 		now:              time.Now,
 	}, nil
 }
@@ -169,7 +175,7 @@ func capabilitiesForRole(role string) []string {
 		// tenant:admin marks the tenant-wide operator surface. It is derived from
 		// the session role only; API keys cannot carry it (see KnownCapability).
 		return []string{"knowledge_base:read", "knowledge_base:write", "knowledge_base:delete", "knowledge_base:manage_members", "tenant:admin"}
-	case "editor":
+	case "member", "editor":
 		return []string{"knowledge_base:read", "knowledge_base:write"}
 	default:
 		return []string{"knowledge_base:read"}

@@ -218,7 +218,7 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 		TenantID:       job.TenantID,
 		CredentialType: "session",
 	}
-	matchedHolds, authorizedDocs, excludedUnauthorized, err := s.collectAuthorizedExportDocuments(ctx, requester, job)
+	matchedHolds, authorizedDocs, excludedUnauthorized, docsTruncated, err := s.collectAuthorizedExportDocuments(ctx, requester, job)
 	if err != nil {
 		return err
 	}
@@ -241,7 +241,7 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 		return err
 	}
 
-	out, err := s.buildAndStoreExportBundle(ctx, job, now, holdIDs, authorizedDocs, excludedUnauthorized, related)
+	out, err := s.buildAndStoreExportBundle(ctx, job, now, holdIDs, authorizedDocs, excludedUnauthorized, docsTruncated, related)
 	if err != nil {
 		return err
 	}

@@ -43,6 +43,7 @@ type AnswerProvenance struct {
 	TenantID         string                `json:"tenantId"`
 	KnowledgeBaseID  string                `json:"knowledgeBaseId"`
 	ConversationID   string                `json:"conversationId"`
+	DigestAlg        string                `json:"digestAlg,omitempty"`
 	TextIncluded     bool                  `json:"textIncluded"`
 	GeneratedAt      time.Time             `json:"generatedAt"`
 	Answer           AnswerNode            `json:"answer"`
@@ -64,6 +65,7 @@ type AnswerNode struct {
 	MessageID                 string    `json:"messageId"`
 	UserID                    string    `json:"userId"`
 	Status                    string    `json:"status"`
+	DigestAlg                 string    `json:"digestAlg,omitempty"`
 	ContentSHA256             string    `json:"contentSha256"`
 	ContentLength             int       `json:"contentLength"`
 	Content                   string    `json:"content,omitempty"`
@@ -75,6 +77,7 @@ type AnswerNode struct {
 type QuestionNode struct {
 	MessageID     string    `json:"messageId"`
 	UserID        string    `json:"userId"`
+	DigestAlg     string    `json:"digestAlg,omitempty"`
 	ContentSHA256 string    `json:"contentSha256"`
 	ContentLength int       `json:"contentLength"`
 	Content       string    `json:"content,omitempty"`
@@ -109,6 +112,7 @@ type CitationNode struct {
 	RowStart          int       `json:"rowStart,omitempty"`
 	RowEnd            int       `json:"rowEnd,omitempty"`
 	Quote             string    `json:"quote,omitempty"`
+	DigestAlg         string    `json:"digestAlg,omitempty"`
 	QuoteSHA256       string    `json:"quoteSha256,omitempty"`
 	ContentPurged     bool      `json:"contentPurged,omitempty"`
 	LifecycleStatus   string    `json:"lifecycleStatus"`

@@ -15,9 +15,10 @@ import (
 )
 
 type exportRelatedRecords struct {
-	versions  []models.DocumentVersion
-	citations []models.MessageCitation
-	audits    []models.AuditLog
+	versions        []models.DocumentVersion
+	citations       []models.MessageCitation
+	audits          []models.AuditLog
+	auditsTruncated bool
 }
 
 func (s *Service) loadExportRelatedRecords(ctx context.Context, job models.EDiscoveryExport, docIDs, kbIDs, holdIDs []string) (exportRelatedRecords, error) {
@@ -74,11 +75,12 @@ func (s *Service) loadExportRelatedRecords(ctx context.Context, job models.EDisc
 		resourceIDs = append(resourceIDs, job.ID)
 		resourceIDs = dedupeStrings(resourceIDs)
 		if len(resourceIDs) > 0 {
-			const maxAuditEvents = 10000
+			maxAuditEvents := s.maxExportAuditEvents()
 			if err := forEachBatch(resourceIDs, sqlInBatchSize, func(batch []string) error {
-				if len(rec.audits) >= maxAuditEvents {
+				if rec.auditsTruncated {
 					return nil
 				}
+				remaining := maxAuditEvents - len(rec.audits)
 				auditQuery := tenantdb.MustScoped(tx, job.TenantID).Where("resource_id IN ?", batch)
 				if job.DateFrom != nil {
 					auditQuery = auditQuery.Where("created_at >= ?", *job.DateFrom)
@@ -87,8 +89,14 @@ func (s *Service) loadExportRelatedRecords(ctx context.Context, job models.EDisc
 					auditQuery = auditQuery.Where("created_at <= ?", *job.DateTo)
 				}
 				var part []models.AuditLog
-				if err := auditQuery.Order("created_at ASC, id ASC").Limit(maxAuditEvents - len(rec.audits)).Find(&part).Error; err != nil {
+				// Fetch remaining+1 rows so truncation is detected accurately
+				// even when the total equals maxAuditEvents exactly.
+				if err := auditQuery.Order("created_at ASC, id ASC").Limit(remaining + 1).Find(&part).Error; err != nil {
 					return fmt.Errorf("load export audit logs: %w", err)
+				}
+				if len(part) > remaining {
+					rec.auditsTruncated = true
+					part = part[:remaining]
 				}
 				rec.audits = append(rec.audits, part...)
 				return nil
@@ -144,12 +152,12 @@ func (s *Service) loadExportChunkFallbacks(ctx context.Context, tenantID string,
 // collectAuthorizedExportDocuments resolves matching holds and streams candidate
 // documents in bounded keyset pages, filtering each page against the requester's
 // authorization scope so large tenants never load unbounded document lists into memory.
-func (s *Service) collectAuthorizedExportDocuments(ctx context.Context, requester authz.Principal, job models.EDiscoveryExport) ([]models.LegalHold, []models.Document, int, error) {
+func (s *Service) collectAuthorizedExportDocuments(ctx context.Context, requester authz.Principal, job models.EDiscoveryExport) ([]models.LegalHold, []models.Document, int, bool, error) {
 	var scope *authz.AuthorizationScope
 	if s.authz != nil {
 		built, err := s.authz.BuildScope(ctx, requester, authz.QueryTarget{})
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, false, err
 		}
 		scope = &built
 	}
@@ -220,7 +228,7 @@ func (s *Service) collectAuthorizedExportDocuments(ctx context.Context, requeste
 			return nil
 		})
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, false, err
 		}
 	}
 
@@ -238,7 +246,7 @@ func (s *Service) collectAuthorizedExportDocuments(ctx context.Context, requeste
 			appendChunkedIn(&holdClauses, &holdArgs, "owner_id", custodianUserIDs)
 		}
 		if len(holdClauses) == 0 {
-			return matchedHolds, nil, 0, nil
+			return matchedHolds, nil, 0, false, nil
 		}
 	}
 
@@ -256,11 +264,12 @@ func (s *Service) collectAuthorizedExportDocuments(ctx context.Context, requeste
 
 	authorizedDocs := make([]models.Document, 0)
 	excludedUnauthorized := 0
+	documentsTruncated := false
 	scanned := 0
 	var cursorCreated *time.Time
 	cursorID := ""
 
-	for len(authorizedDocs) < s.maxExportDocs && scanned < maxScan {
+	for !documentsTruncated && scanned < maxScan {
 		var page []models.Document
 		if err := tenantdb.InTx(ctx, s.db, job.TenantID, func(tx *gorm.DB) error {
 			docQuery := tenantdb.MustScoped(tx, job.TenantID)
@@ -285,12 +294,16 @@ func (s *Service) collectAuthorizedExportDocuments(ctx context.Context, requeste
 			if cursorCreated != nil {
 				docQuery = docQuery.Where("(created_at > ? OR (created_at = ? AND id > ?))", *cursorCreated, *cursorCreated, cursorID)
 			}
-			return docQuery.Order("created_at ASC, id ASC").Limit(pageSize).Find(&page).Error
+			return docQuery.Order("created_at ASC, id ASC").Limit(pageSize + 1).Find(&page).Error
 		}); err != nil {
-			return nil, nil, 0, fmt.Errorf("load candidate export documents: %w", err)
+			return nil, nil, 0, false, fmt.Errorf("load candidate export documents: %w", err)
 		}
 		if len(page) == 0 {
 			break
+		}
+		hasMore := len(page) > pageSize
+		if hasMore {
+			page = page[:pageSize]
 		}
 		last := page[len(page)-1]
 		ts := last.CreatedAt
@@ -300,20 +313,25 @@ func (s *Service) collectAuthorizedExportDocuments(ctx context.Context, requeste
 
 		allowedPage, err := s.filterAuthorizedWithScope(ctx, scope, page)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, 0, false, err
 		}
 		excludedUnauthorized += len(page) - len(allowedPage)
 		for _, doc := range allowedPage {
-			authorizedDocs = append(authorizedDocs, doc)
 			if len(authorizedDocs) >= s.maxExportDocs {
+				documentsTruncated = true
 				break
 			}
+			authorizedDocs = append(authorizedDocs, doc)
 		}
-		if len(page) < pageSize {
+		if !hasMore {
+			break
+		}
+		if scanned >= maxScan {
+			documentsTruncated = true
 			break
 		}
 	}
-	return matchedHolds, authorizedDocs, excludedUnauthorized, nil
+	return matchedHolds, authorizedDocs, excludedUnauthorized, documentsTruncated, nil
 }
 
 func (s *Service) filterAuthorizedDocuments(ctx context.Context, principal authz.Principal, docs []models.Document) ([]models.Document, error) {

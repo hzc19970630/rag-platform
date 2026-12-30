@@ -305,14 +305,23 @@ func TestCampaignLifecycleImmediateRevocationAndExceptions(t *testing.T) {
 		t.Fatalf("expected scim token revoked: %+v", scimRow)
 	}
 
-	// Confirm all remaining pending items so campaign can complete.
+	// Owner cannot self-approve their own access item.
+	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, ownerItem.ID, DecideItemInput{Decision: "confirm"}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("owner self-confirming own item = %v, want ErrForbidden", err)
+	}
+
+	// Confirm all remaining pending items so campaign can complete (admin confirms owner's items).
 	_, currentItems, err := f.service.GetCampaign(ctx, owner, campaign.ID)
 	if err != nil {
 		t.Fatalf("reload items: %v", err)
 	}
 	for _, item := range currentItems {
 		if item.Decision == DecisionPending {
-			if _, err := f.service.DecideItem(ctx, owner, campaign.ID, item.ID, DecideItemInput{Decision: "confirm"}); err != nil {
+			decider := owner
+			if item.SubjectID == owner.SubjectID {
+				decider = admin
+			}
+			if _, err := f.service.DecideItem(ctx, decider, campaign.ID, item.ID, DecideItemInput{Decision: "confirm"}); err != nil {
 				t.Fatalf("confirm item %s: %v", item.ID, err)
 			}
 		}

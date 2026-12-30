@@ -315,6 +315,27 @@ func (s *Service) DryRun(ctx context.Context, principal authz.Principal, kbID, s
 	return engine.Apply(sample), nil
 }
 
+// OutputDLPActive reports whether the effective DLP policy for (tenantID, kbID)
+// is enabled and applies to output screening. It reuses the service's
+// immediately-invalidated policy cache so enabling DLP on a tenant or knowledge
+// base disables raw live SSE delta streaming with zero staleness on the same
+// instance. Lookup errors fail closed (returning true, err).
+func (s *Service) OutputDLPActive(ctx context.Context, tenantID, kbID string) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	kbID = strings.TrimSpace(kbID)
+	if tenantID == "" {
+		return false, nil
+	}
+	spec, _, err := s.resolve(ctx, tenantID, kbID)
+	if err != nil {
+		return true, err
+	}
+	return spec.Enabled && spec.ApplyOnOutput, nil
+}
+
 // ApplyStage executes the effective tenant/KB policy for one pipeline stage
 // (ingest, query, or output). It records Prometheus counters and (on block or
 // detection) metadata-only audit rows containing rule IDs and counts only.

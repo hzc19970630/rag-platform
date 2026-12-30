@@ -523,8 +523,9 @@ func TestLocalAdminArgon2SemaphoreBoundsConcurrencyAndHonorsContext(t *testing.T
 }
 
 type fakeSCIMPGState struct {
-	mu      sync.Mutex
-	queries []string
+	mu       sync.Mutex
+	queries  []string
+	lockKeys []string
 }
 
 type fakeSCIMPGConnector struct{ state *fakeSCIMPGState }
@@ -545,9 +546,14 @@ type fakeSCIMPGConn struct{ state *fakeSCIMPGState }
 func (c *fakeSCIMPGConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
 func (c *fakeSCIMPGConn) Close() error                        { return nil }
 func (c *fakeSCIMPGConn) Begin() (driver.Tx, error)           { return &fakeSCIMPGTx{}, nil }
-func (c *fakeSCIMPGConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+func (c *fakeSCIMPGConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.state.mu.Lock()
 	c.state.queries = append(c.state.queries, query)
+	if strings.Contains(query, "pg_advisory_xact_lock") && len(args) > 0 {
+		if s, ok := args[0].Value.(string); ok {
+			c.state.lockKeys = append(c.state.lockKeys, s)
+		}
+	}
 	c.state.mu.Unlock()
 	return driver.RowsAffected(0), nil
 }
@@ -658,5 +664,125 @@ func TestLDAPRoleDowngradeRevokesSessionsAndProtectsLastTenantOwner(t *testing.T
 	}
 	if ownerMembership.Role != "owner" {
 		t.Fatalf("sole tenant owner role changed to %q", ownerMembership.Role)
+	}
+}
+
+func TestSCIMTokenServiceRejectsAPIKeysAndAlignsMembershipAdvisoryLock(t *testing.T) {
+	db := openSCIMTestDB(t)
+	service, _ := newSCIMTestService(t, db, "", "")
+	ctx := context.Background()
+
+	ownerSession := authz.Principal{SubjectID: "owner-a", TenantID: "tenant-a", CredentialType: "session"}
+	ownerAPIKey := authz.Principal{SubjectID: "owner-a", TenantID: "tenant-a", CredentialType: "api_key"}
+
+	created, _, err := service.CreateSCIMToken(ctx, ownerSession, CreateSCIMTokenInput{Name: "IdP"})
+	if err != nil {
+		t.Fatalf("session CreateSCIMToken: %v", err)
+	}
+	if _, _, err := service.CreateSCIMToken(ctx, ownerAPIKey, CreateSCIMTokenInput{Name: "APIKey Attempt"}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("api_key CreateSCIMToken = %v, want ErrForbidden", err)
+	}
+	if _, err := service.ListSCIMTokens(ctx, ownerAPIKey); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("api_key ListSCIMTokens = %v, want ErrForbidden", err)
+	}
+	if err := service.RevokeSCIMToken(ctx, ownerAPIKey, created.ID); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("api_key RevokeSCIMToken = %v, want ErrForbidden", err)
+	}
+
+	// Verify lockSCIMTenantTx acquires "membership:<tenantID>" matching authz/ldap/accessreview.
+	state := &fakeSCIMPGState{}
+	sqlDB := sql.OpenDB(&fakeSCIMPGConnector{state: state})
+	defer sqlDB.Close()
+	pgDB, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+	if err := lockSCIMTenantTx(pgDB, "tenant-a"); err != nil {
+		t.Fatalf("lockSCIMTenantTx: %v", err)
+	}
+	if len(state.lockKeys) != 1 || state.lockKeys[0] != "membership:tenant-a" {
+		t.Fatalf("lockSCIMTenantTx lock keys = %v, want [membership:tenant-a]", state.lockKeys)
+	}
+}
+
+func TestAuthenticateAndAPIKeyThrottleLastActivityWrites(t *testing.T) {
+	db := openIdentityDB(t)
+	seedIdentityDB(t, db)
+	service := newIdentityAuthService(t, db, nil)
+	ctx := context.Background()
+
+	// 1. Session Authenticate: fresh login sets LastSeenAt; immediate Authenticate must skip UPDATE.
+	sessRes, err := service.LoginDevelopment(ctx, "owner-a", "tenant-a", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("LoginDevelopment: %v", err)
+	}
+	recentSeen := time.Now().Add(-10 * time.Second).UTC().Truncate(time.Second)
+	if err := db.Model(&models.AuthSession{}).Where("id = ?", sessRes.Principal.CredentialID).
+		Update("last_seen_at", recentSeen).Error; err != nil {
+		t.Fatalf("seed recent last_seen_at: %v", err)
+	}
+	if _, err := service.Authenticate(ctx, sessRes.Token); err != nil {
+		t.Fatalf("Authenticate recent: %v", err)
+	}
+	var sess models.AuthSession
+	if err := db.First(&sess, "id = ?", sessRes.Principal.CredentialID).Error; err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if !sess.LastSeenAt.UTC().Equal(recentSeen) {
+		t.Fatalf("expected Authenticate within 1m to skip last_seen_at write: got %v, want %v", sess.LastSeenAt, recentSeen)
+	}
+	// Backdate last_seen_at older than 1 minute -> Authenticate must refresh it.
+	staleSeen := time.Now().Add(-2 * time.Minute).UTC().Truncate(time.Second)
+	if err := db.Model(&models.AuthSession{}).Where("id = ?", sessRes.Principal.CredentialID).
+		Update("last_seen_at", staleSeen).Error; err != nil {
+		t.Fatalf("backdate last_seen_at: %v", err)
+	}
+	if _, err := service.Authenticate(ctx, sessRes.Token); err != nil {
+		t.Fatalf("Authenticate stale: %v", err)
+	}
+	if err := db.First(&sess, "id = ?", sessRes.Principal.CredentialID).Error; err != nil {
+		t.Fatalf("reload stale session: %v", err)
+	}
+	if !sess.LastSeenAt.After(staleSeen.Add(time.Minute)) {
+		t.Fatalf("expected Authenticate after 1m to refresh last_seen_at: got %v, stale %v", sess.LastSeenAt, staleSeen)
+	}
+
+	// 2. APIKey AuthenticateAPIKey: nil LastUsedAt writes immediately, within 1m skips, >1m refreshes.
+	view, rawKey, err := service.CreateAPIKey(ctx, authzPrincipal("owner-a", "tenant-a"), CreateAPIKeyInput{Name: "throttle-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey: %v", err)
+	}
+	if _, err := service.AuthenticateAPIKey(ctx, rawKey); err != nil {
+		t.Fatalf("first AuthenticateAPIKey: %v", err)
+	}
+	var keyRow models.APIKey
+	if err := db.First(&keyRow, "id = ?", view.ID).Error; err != nil || keyRow.LastUsedAt == nil {
+		t.Fatalf("expected first AuthenticateAPIKey to populate last_used_at, got %+v err=%v", keyRow, err)
+	}
+	recentUsed := time.Now().Add(-15 * time.Second).UTC().Truncate(time.Second)
+	if err := db.Model(&models.APIKey{}).Where("id = ?", view.ID).Update("last_used_at", &recentUsed).Error; err != nil {
+		t.Fatalf("seed recent last_used_at: %v", err)
+	}
+	if _, err := service.AuthenticateAPIKey(ctx, rawKey); err != nil {
+		t.Fatalf("second AuthenticateAPIKey: %v", err)
+	}
+	if err := db.First(&keyRow, "id = ?", view.ID).Error; err != nil || keyRow.LastUsedAt == nil || !keyRow.LastUsedAt.UTC().Equal(recentUsed) {
+		t.Fatalf("expected AuthenticateAPIKey within 1m to skip last_used_at write: got %v, want %v", keyRow.LastUsedAt, recentUsed)
+	}
+	staleUsed := time.Now().Add(-2 * time.Minute).UTC().Truncate(time.Second)
+	if err := db.Model(&models.APIKey{}).Where("id = ?", view.ID).Update("last_used_at", &staleUsed).Error; err != nil {
+		t.Fatalf("backdate last_used_at: %v", err)
+	}
+	if _, err := service.AuthenticateAPIKey(ctx, rawKey); err != nil {
+		t.Fatalf("third AuthenticateAPIKey: %v", err)
+	}
+	if err := db.First(&keyRow, "id = ?", view.ID).Error; err != nil || keyRow.LastUsedAt == nil || !keyRow.LastUsedAt.After(staleUsed.Add(time.Minute)) {
+		t.Fatalf("expected AuthenticateAPIKey after 1m to refresh last_used_at: got %v, stale %v", keyRow.LastUsedAt, staleUsed)
 	}
 }

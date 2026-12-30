@@ -40,11 +40,12 @@ const (
 // AuditChainSignerOptions configures profile-aware audit hash chaining and
 // export signing (standard SHA-256/HMAC-SHA256 or GM SM3/HMAC-SM3/SM2-SM3).
 type AuditChainSignerOptions struct {
-	Profile        cryptoagile.Profile
-	HMACKey        string
-	HMACKID        string
-	HMACVerifyKeys map[string][]byte
-	SM2Signer      *cryptoagile.SM2Signer
+	Profile            cryptoagile.Profile
+	HMACKey            string
+	HMACKID            string
+	HMACVerifyKeys     map[string][]byte
+	SM2Signer          *cryptoagile.SM2Signer
+	AllowUnkeyedLegacy bool
 }
 
 // AuditChainSigner computes and verifies tamper-evident audit hashes.
@@ -54,13 +55,14 @@ type AuditChainSignerOptions struct {
 // head attestations when SM2Signer is configured. Verification dispatches in
 // O(1) by row.HashAlg so mixed historical chains verify seamlessly.
 type AuditChainSigner struct {
-	mu          sync.RWMutex
-	profile     cryptoagile.Profile
-	hmacKey     []byte
-	hmacKID     string
-	hmacKeys    map[string][]byte
-	sm2Signer   *cryptoagile.SM2Signer
-	sm2SignFunc func([]byte) (string, error)
+	mu                 sync.RWMutex
+	profile            cryptoagile.Profile
+	hmacKey            []byte
+	hmacKID            string
+	hmacKeys           map[string][]byte
+	allowUnkeyedLegacy bool
+	sm2Signer          *cryptoagile.SM2Signer
+	sm2SignFunc        func([]byte) (string, error)
 }
 
 // NewAuditChainSigner constructs a standard-profile signer from optional HMAC key material.
@@ -84,9 +86,10 @@ func NewAuditChainSignerWithOptions(opts AuditChainSignerOptions) *AuditChainSig
 		kid = "hmac-v1"
 	}
 	s := &AuditChainSigner{
-		profile:   profile,
-		hmacKeys:  map[string][]byte{},
-		sm2Signer: opts.SM2Signer,
+		profile:            profile,
+		hmacKeys:           map[string][]byte{},
+		allowUnkeyedLegacy: opts.AllowUnkeyedLegacy,
+		sm2Signer:          opts.SM2Signer,
 	}
 	if len(opts.HMACVerifyKeys) > 0 {
 		s.WithVerifyKeys(opts.HMACVerifyKeys)
@@ -182,6 +185,40 @@ func (s *AuditChainSigner) KeyID() string {
 
 func (s *AuditChainSigner) HMACConfigured() bool {
 	return s != nil && len(s.hmacKey) > 0
+}
+
+// AllowUnkeyedLegacy reports whether this signer permits verifying historical
+// pre-HMAC unkeyed (sha256/sm3) rows when an HMAC key is configured. Defaults
+// to false to block database-level algorithm downgrade attacks.
+func (s *AuditChainSigner) AllowUnkeyedLegacy() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.allowUnkeyedLegacy
+}
+
+// WithAllowUnkeyedLegacy toggles explicit opt-in verification of historical
+// unkeyed (sha256/sm3) rows prior to HMAC adoption. Returns s for chaining.
+func (s *AuditChainSigner) WithAllowUnkeyedLegacy(allow bool) *AuditChainSigner {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.allowUnkeyedLegacy = allow
+	s.mu.Unlock()
+	return s
+}
+
+// IsKeyedAuditHashAlg reports whether alg is a keyed MAC algorithm.
+func IsKeyedAuditHashAlg(alg string) bool {
+	switch strings.ToLower(strings.TrimSpace(alg)) {
+	case AuditHashAlgHMACSHA256, AuditHashAlgHMACSM3:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *AuditChainSigner) SM2SigningEnabled() bool {
@@ -312,6 +349,9 @@ func (s *AuditChainSigner) VerifyEntry(entry models.AuditLog) (bool, string) {
 	payload := CanonicalAuditPayload(entry)
 	switch alg {
 	case AuditHashAlgSHA256:
+		if s.HMACConfigured() && !s.AllowUnkeyedLegacy() {
+			return false, "alg_downgrade_rejected"
+		}
 		sum := sha256.Sum256(payload)
 		expected := hex.EncodeToString(sum[:])
 		if !hmac.Equal([]byte(expected), []byte(entry.EntryHash)) {
@@ -331,6 +371,9 @@ func (s *AuditChainSigner) VerifyEntry(entry models.AuditLog) (bool, string) {
 		}
 		return true, ""
 	case AuditHashAlgSM3:
+		if s.HMACConfigured() && !s.AllowUnkeyedLegacy() {
+			return false, "alg_downgrade_rejected"
+		}
 		expected := cryptoagile.DigestHex(cryptoagile.ProfileSM, payload)
 		if !hmac.Equal([]byte(expected), []byte(entry.EntryHash)) {
 			return false, "sm3_mismatch"

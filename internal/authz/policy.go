@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/casbin/casbin/v3"
@@ -42,6 +43,7 @@ type tenantPolicy struct {
 	enforcer    *casbin.Enforcer
 	revision    int64
 	folderPaths map[string]folderPathMeta
+	lastAccess  atomic.Int64
 }
 
 func newEnforcer() (*casbin.Enforcer, error) {
@@ -418,9 +420,56 @@ func (s *Service) currentRevision(ctx context.Context, tenantID string) (int64, 
 	if s.revisionByTenant == nil {
 		s.revisionByTenant = map[string]int64{}
 	}
+	limit := s.tenantCacheLimit()
+	if _, exists := s.revisionByTenant[tenantID]; !exists && len(s.revisionByTenant) >= limit*4 {
+		for tid := range s.revisionByTenant {
+			if _, cached := s.tenants[tid]; !cached {
+				delete(s.revisionByTenant, tid)
+				if len(s.revisionByTenant) < limit*2 {
+					break
+				}
+			}
+		}
+	}
 	s.revisionByTenant[tenantID] = revision
 	s.mu.Unlock()
 	return revision, nil
+}
+
+func (s *Service) tenantCacheLimit() int {
+	if s != nil && s.maxCachedTenants > 0 {
+		return s.maxCachedTenants
+	}
+	return defaultMaxCachedTenants
+}
+
+// evictTenantsIfFullLocked bounds s.tenants using oldest-access eviction so
+// multi-tenant deployments never accumulate unbounded Casbin enforcers in RAM.
+// Must be called with s.mu held.
+func (s *Service) evictTenantsIfFullLocked() {
+	limit := s.tenantCacheLimit()
+	for len(s.tenants) >= limit {
+		var oldestID string
+		var oldestSeq int64
+		first := true
+		for tid, policy := range s.tenants {
+			seq := int64(0)
+			if policy != nil {
+				seq = policy.lastAccess.Load()
+			}
+			if first || seq < oldestSeq {
+				oldestID = tid
+				oldestSeq = seq
+				first = false
+			}
+		}
+		if oldestID == "" {
+			break
+		}
+		delete(s.tenants, oldestID)
+		delete(s.scopes, oldestID)
+		delete(s.revisionByTenant, oldestID)
+	}
 }
 
 // authorizeState returns the current revision and that tenant's policy. The
@@ -443,6 +492,7 @@ func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*t
 	policy := s.tenants[tenantID]
 	s.mu.RUnlock()
 	if policy != nil && policy.revision == revision {
+		policy.lastAccess.Store(s.tenantAccessSeq.Add(1))
 		return policy, revision, nil
 	}
 
@@ -454,6 +504,7 @@ func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*t
 	policy = s.tenants[tenantID]
 	s.mu.RUnlock()
 	if policy != nil && policy.revision == revision {
+		policy.lastAccess.Store(s.tenantAccessSeq.Add(1))
 		return policy, revision, nil
 	}
 	data, err := s.policyStore.LoadTenantPolicy(ctx, tenantID)
@@ -465,8 +516,18 @@ func (s *Service) authorizeStatePolicy(ctx context.Context, tenantID string) (*t
 		return nil, 0, err
 	}
 	built := &tenantPolicy{enforcer: next, revision: revision, folderPaths: folderPaths}
+	built.lastAccess.Store(s.tenantAccessSeq.Add(1))
 	s.mu.Lock()
+	if s.tenants == nil {
+		s.tenants = map[string]*tenantPolicy{}
+	}
+	if _, exists := s.tenants[tenantID]; !exists {
+		s.evictTenantsIfFullLocked()
+	}
 	s.tenants[tenantID] = built
+	if s.revisionByTenant == nil {
+		s.revisionByTenant = map[string]int64{}
+	}
 	s.revisionByTenant[tenantID] = revision
 	s.mu.Unlock()
 	return built, revision, nil

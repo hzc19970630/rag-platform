@@ -228,7 +228,9 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 		}
 	}
 	now := time.Now()
-	_ = s.db.WithContext(ctx).Model(&row).Updates(map[string]any{"last_used_at": &now, "updated_at": now}).Error
+	if row.LastUsedAt == nil || now.Sub(*row.LastUsedAt) >= lastActivityWriteInterval {
+		_ = s.db.WithContext(ctx).Model(&row).Updates(map[string]any{"last_used_at": &now, "updated_at": now}).Error
+	}
 	rateLimit := 0
 	if row.RateLimitPerMinute != nil && *row.RateLimitPerMinute > 0 {
 		rateLimit = *row.RateLimitPerMinute

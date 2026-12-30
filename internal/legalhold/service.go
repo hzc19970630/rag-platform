@@ -29,6 +29,7 @@ type Service struct {
 	exportTTL           time.Duration
 	defaultRetDays      int
 	maxExportDocs       int
+	maxExportAudits     int
 	now                 func() time.Time
 	hasLegalHoldsTable  atomic.Bool
 	hasRetentionTable   atomic.Bool
@@ -37,7 +38,17 @@ type Service struct {
 	hasDocumentsTable   atomic.Bool
 }
 
-const sqlInBatchSize = 500
+const (
+	sqlInBatchSize              = 500
+	defaultMaxExportAuditEvents = 10000
+)
+
+func (s *Service) maxExportAuditEvents() int {
+	if s != nil && s.maxExportAudits > 0 {
+		return s.maxExportAudits
+	}
+	return defaultMaxExportAuditEvents
+}
 
 var errSameApproverDenied = errors.New("dual-control release requires a different approver")
 

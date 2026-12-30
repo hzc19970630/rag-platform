@@ -141,3 +141,89 @@ func TestAuditChainVerifyTamperPurgeAndSignedExport(t *testing.T) {
 		t.Fatalf("expected tamper detection at seq %d, got %+v", afterPurge.LastSeq, broken)
 	}
 }
+
+func TestAuditChainRejectsAlgorithmDowngrade(t *testing.T) {
+	db, svc := openAuditChainTestDB(t)
+	t.Cleanup(func() { persistence.ConfigureAuditChainSigner("", "") })
+	ctx := context.Background()
+	owner := Principal{TenantID: "t-a", SubjectID: "u-owner", CredentialType: "session"}
+
+	// 1. Seed row 1 as historical unkeyed sha256, then switch to HMAC for row 2.
+	persistence.ConfigureAuditChainSigner("", "")
+	if err := db.Create(&models.AuditLog{
+		TenantID: "t-a", ActorID: "u-owner", Action: "write", ResourceType: "document", ResourceID: "doc-1", Allowed: true, Reason: "historical",
+	}).Error; err != nil {
+		t.Fatalf("create historical sha256 audit: %v", err)
+	}
+	persistence.ConfigureAuditChainSigner("hmac-secret-2026", "kid-1")
+	if err := db.Create(&models.AuditLog{
+		TenantID: "t-a", ActorID: "u-owner", Action: "write", ResourceType: "document", ResourceID: "doc-2", Allowed: true, Reason: "keyed",
+	}).Error; err != nil {
+		t.Fatalf("create keyed hmac audit: %v", err)
+	}
+
+	// Default HMAC signer (AllowUnkeyedLegacy=false) rejects any unkeyed row (blocks full-chain rewrite attacks).
+	strictRes, err := svc.VerifyAuditChain(ctx, owner)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain strict: %v", err)
+	}
+	if strictRes.Valid || strictRes.BrokenAtSeq != 1 || strictRes.BrokenReason != "alg_downgrade_rejected" {
+		t.Fatalf("expected alg_downgrade_rejected at seq 1 under default HMAC signer, got %+v", strictRes)
+	}
+
+	// Explicit AllowUnkeyedLegacy=true allows monotonic sha256 -> hmac-sha256 upgrade.
+	persistence.ConfigureAuditChainSignerWithOptions(persistence.AuditChainSignerOptions{
+		HMACKey:            "hmac-secret-2026",
+		HMACKID:            "kid-1",
+		AllowUnkeyedLegacy: true,
+	})
+	upgradeRes, err := svc.VerifyAuditChain(ctx, owner)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain opt-in legacy: %v", err)
+	}
+	if !upgradeRes.Valid {
+		t.Fatalf("expected monotonic sha256 -> hmac-sha256 chain to verify with AllowUnkeyedLegacy=true, got %+v", upgradeRes)
+	}
+
+	// 2. Simulate DB attacker appending/rewriting a row after keyed rows using unkeyed sha256.
+	var head models.AuditChainHead
+	if err := db.First(&head, "tenant_id = ?", "t-a").Error; err != nil {
+		t.Fatalf("load head: %v", err)
+	}
+	downgraded := models.AuditLog{
+		TenantID:     "t-a",
+		ActorID:      "u-owner",
+		Action:       "write",
+		ResourceType: "document",
+		ResourceID:   "forged",
+		Allowed:      true,
+		Reason:       "forged-unkeyed",
+		ChainSeq:     head.LastSeq + 1,
+		PrevHash:     head.LastHash,
+		CreatedAt:    time.Now().UTC().Truncate(time.Microsecond),
+	}
+	unkeyedSigner := persistence.NewAuditChainSigner("", "")
+	downgraded.EntryHash, downgraded.HashAlg, downgraded.HashKID = unkeyedSigner.Sign(downgraded)
+	// Insert directly via SQL to bypass the GORM sealing callback, mimicking a DB attacker.
+	if err := db.Exec(
+		"INSERT INTO audit_logs (tenant_id, actor_id, action, resource_type, resource_id, allowed, reason, request_id, ip_address, user_agent, chain_seq, prev_hash, entry_hash, hash_alg, hash_kid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '', ?, ?, ?, ?, ?, ?)",
+		downgraded.TenantID, downgraded.ActorID, downgraded.Action, downgraded.ResourceType, downgraded.ResourceID,
+		downgraded.Allowed, downgraded.Reason, downgraded.ChainSeq, downgraded.PrevHash, downgraded.EntryHash,
+		downgraded.HashAlg, downgraded.HashKID, downgraded.CreatedAt,
+	).Error; err != nil {
+		t.Fatalf("insert forged unkeyed row: %v", err)
+	}
+	if err := db.Model(&models.AuditChainHead{}).Where("tenant_id = ?", "t-a").
+		Updates(map[string]any{"last_seq": downgraded.ChainSeq, "last_hash": downgraded.EntryHash}).Error; err != nil {
+		t.Fatalf("update head: %v", err)
+	}
+
+	// Even with AllowUnkeyedLegacy=true, monotonic enforcement MUST reject unkeyed rows after a keyed row!
+	downgradeRes, err := svc.VerifyAuditChain(ctx, owner)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain downgrade: %v", err)
+	}
+	if downgradeRes.Valid || downgradeRes.BrokenAtSeq != downgraded.ChainSeq || downgradeRes.BrokenReason != "alg_downgrade_rejected" {
+		t.Fatalf("expected monotonic alg_downgrade_rejected at seq %d, got %+v", downgraded.ChainSeq, downgradeRes)
+	}
+}

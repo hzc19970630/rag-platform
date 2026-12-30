@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,11 +31,12 @@ const (
 	KMSProviderHTTP  = "http"
 	KMSProviderSM2   = "sm2"
 
-	envelopeV3Prefix    = "v3:"
-	envelopeV3SM4Prefix = "v3-sm4:"
-	defaultDEKTTL       = 60 * time.Second
-	maxDEKCacheSize     = 256
-	maxKMSErrorBodyLen  = 256
+	envelopeV3Prefix        = "v3:"
+	envelopeV3SM4Prefix     = "v3-sm4:"
+	defaultDEKTTL           = 60 * time.Second
+	defaultMetaForbiddenTTL = 5 * time.Minute
+	maxDEKCacheSize         = 256
+	maxKMSErrorBodyLen      = 256
 )
 
 // KeyManager wraps and unwraps 32-byte data encryption keys (DEKs) using an
@@ -81,10 +83,7 @@ func NewKeyManager(opts KMSOptions) (KeyManager, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	client := opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
-	}
+	client := cloneNoRedirectHTTPClient(opts.HTTPClient, timeout)
 	switch provider {
 	case KMSProviderVault:
 		addr := strings.TrimRight(strings.TrimSpace(opts.VaultAddr), "/")
@@ -546,12 +545,58 @@ func (v *VaultTransitManager) keyAllowed(keyName string) bool {
 	return ok
 }
 
+func cloneNoRedirectHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+	var c http.Client
+	if base != nil {
+		c = *base
+	} else {
+		c.Timeout = timeout
+	}
+	// Never follow HTTP redirects for KMS endpoints so X-Vault-Token and
+	// Authorization bearer credentials cannot be forwarded cross-host.
+	c.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &c
+}
+
 func (v *VaultTransitManager) Provider() string { return KMSProviderVault }
 func (v *VaultTransitManager) KeyID() string {
 	if ver := v.latestVersion.Load(); ver > 0 {
 		return fmt.Sprintf("%s@v%d", v.key, ver)
 	}
 	return v.key
+}
+
+// MatchesEnvelopeKeyID reports whether envelopeKeyID is already encrypted under
+// the active Vault key (and latest version once known). Before the first Ready
+// or WrapKey call learns latestVersion, versioned envelopes matching the active
+// key name (e.g. "<key>@v1") are treated as fresh instead of triggering false
+// rotation reports at startup.
+func (v *VaultTransitManager) MatchesEnvelopeKeyID(envelopeKeyID string) bool {
+	if v == nil || strings.TrimSpace(envelopeKeyID) == "" {
+		return false
+	}
+	if ver := v.latestVersion.Load(); ver > 0 {
+		return envelopeKeyID == fmt.Sprintf("%s@v%d", v.key, ver)
+	}
+	if envelopeKeyID == v.key {
+		return true
+	}
+	base, ver, ok := strings.Cut(envelopeKeyID, "@")
+	return ok && base == v.key && isVaultVersionSuffix(ver)
+}
+
+func isVaultVersionSuffix(ver string) bool {
+	if len(ver) < 2 || ver[0] != 'v' || ver[1] < '1' || ver[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(ver); i++ {
+		if ver[i] < '0' || ver[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func (v *VaultTransitManager) ensureDerivedMetadata(ctx context.Context) {
@@ -570,9 +615,9 @@ func (v *VaultTransitManager) ensureDerivedMetadata(ctx context.Context) {
 		return
 	}
 	// Best-effort probe of key metadata so derived=true keys work even before
-	// /readyz runs. Cache 403/404 permanently (minimal tokens lacking read-key
-	// permission) and transient failures with a negative TTL so WrapKey/UnwrapKey
-	// never serialize on doomed metadata HTTP calls.
+	// /readyz runs. Never permanently cache derived=false on HTTP 403/404:
+	// backoff with a bounded negative TTL and log so policy fixes take effect
+	// without restarting the process and minimal tokens still avoid probe storms.
 	err := v.Ready(ctx)
 	if err == nil {
 		return
@@ -583,7 +628,17 @@ func (v *VaultTransitManager) ensureDerivedMetadata(ctx context.Context) {
 	}
 	var statusErr *kmsStatusError
 	if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
-		v.derivedKnown.Store(true)
+		ttl := v.metaNegativeTTL
+		if ttl <= 0 {
+			ttl = defaultMetaForbiddenTTL
+		}
+		slog.Warn("vault_transit_metadata_probe_deferred",
+			"status", statusErr.statusCode,
+			"mount", v.mount,
+			"key", v.key,
+			"retry_after", ttl.String(),
+		)
+		v.metaRetryAfter.Store(time.Now().Add(ttl).UnixNano())
 		return
 	}
 	ttl := v.metaNegativeTTL
@@ -679,6 +734,7 @@ func (v *VaultTransitManager) Ready(ctx context.Context) error {
 		v.derived.Store(true)
 	}
 	v.derivedKnown.Store(true)
+	v.metaRetryAfter.Store(0)
 	return nil
 }
 

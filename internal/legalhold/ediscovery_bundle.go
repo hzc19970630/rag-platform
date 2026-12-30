@@ -67,6 +67,7 @@ func (s *Service) buildAndStoreExportBundle(
 	holdIDs []string,
 	authorizedDocs []models.Document,
 	excludedUnauthorized int,
+	docsTruncated bool,
 	related exportRelatedRecords,
 ) (exportBundleOutput, error) {
 	docByID := make(map[string]models.Document, len(authorizedDocs))
@@ -184,6 +185,9 @@ func (s *Service) buildAndStoreExportBundle(
 		},
 		"matchedHoldIds":            holdIDs,
 		"excludedUnauthorizedCount": excludedUnauthorized,
+		"truncated":                 docsTruncated || related.auditsTruncated,
+		"documentsTruncated":        docsTruncated,
+		"auditEventsTruncated":      related.auditsTruncated,
 		"counts": map[string]int{
 			"documents":   len(authorizedDocs),
 			"versions":    len(related.versions),
@@ -565,7 +569,7 @@ func encodeCitationsJSONL(citations []models.MessageCitation) []byte {
 func encodeAuditsJSONL(audits []models.AuditLog) []byte {
 	var buf bytes.Buffer
 	for _, a := range audits {
-		line, _ := json.Marshal(map[string]any{
+		entry := map[string]any{
 			"id":           a.ID,
 			"tenantId":     a.TenantID,
 			"actorId":      a.ActorID,
@@ -576,8 +580,17 @@ func encodeAuditsJSONL(audits []models.AuditLog) []byte {
 			"reason":       a.Reason,
 			"requestId":    a.RequestID,
 			"ipAddress":    a.IPAddress,
-			"createdAt":    a.CreatedAt,
-		})
+			"userAgent":    a.UserAgent,
+			"chainSeq":     a.ChainSeq,
+			"prevHash":     a.PrevHash,
+			"entryHash":    a.EntryHash,
+			"hashAlg":      a.HashAlg,
+			"createdAt":    a.CreatedAt.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.000000Z"),
+		}
+		if a.HashKID != "" {
+			entry["hashKid"] = a.HashKID
+		}
+		line, _ := json.Marshal(entry)
 		buf.Write(line)
 		buf.WriteByte('\n')
 	}

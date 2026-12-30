@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -160,6 +161,9 @@ func (c *OIDCClient) AuthorizationURL(ctx context.Context, state, nonce, verifie
 }
 
 func (c *OIDCClient) Exchange(ctx context.Context, code, verifier, nonce string) (OIDCIdentity, error) {
+	if strings.TrimSpace(nonce) == "" {
+		return OIDCIdentity{}, fmt.Errorf("oidc nonce is required")
+	}
 	discovery, err := c.loadDiscovery(ctx)
 	if err != nil {
 		return OIDCIdentity{}, err
@@ -249,11 +253,13 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, expectedNonce strin
 	if expires, ok := numericClaim(claims["exp"]); !ok || c.currentTime().Unix() >= expires {
 		return OIDCIdentity{}, fmt.Errorf("id_token expired")
 	}
-	if expectedNonce != "" {
-		nonce, _ := claims["nonce"].(string)
-		if nonce != expectedNonce {
-			return OIDCIdentity{}, fmt.Errorf("id_token nonce mismatch")
-		}
+	expectedNonce = strings.TrimSpace(expectedNonce)
+	if expectedNonce == "" {
+		return OIDCIdentity{}, fmt.Errorf("id_token nonce is required")
+	}
+	nonce, _ := claims["nonce"].(string)
+	if subtle.ConstantTimeCompare([]byte(nonce), []byte(expectedNonce)) != 1 {
+		return OIDCIdentity{}, fmt.Errorf("id_token nonce mismatch")
 	}
 	subject, _ := claims["sub"].(string)
 	if strings.TrimSpace(subject) == "" {

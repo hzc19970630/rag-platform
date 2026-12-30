@@ -136,6 +136,10 @@ func (c *Cipher) Ready(ctx context.Context) error {
 	return nil
 }
 
+type keyIDFreshnessChecker interface {
+	MatchesEnvelopeKeyID(envelopeKeyID string) bool
+}
+
 // NeedsRotation reports in O(1) whether envelope is sealed with an older
 // version, algorithm profile, provider, or key id than the active key.
 func (c *Cipher) NeedsRotation(envelope string) bool {
@@ -147,8 +151,18 @@ func (c *Cipher) NeedsRotation(envelope string) bool {
 		if c.Profile().IsSM() {
 			prefix = envelopeV3SM4Prefix
 		}
-		expectedPrefix := prefix + c.kms.Provider() + ":" + c.kms.KeyID() + ":"
-		return !strings.HasPrefix(envelope, expectedPrefix)
+		providerPrefix := prefix + c.kms.Provider() + ":"
+		if !strings.HasPrefix(envelope, providerPrefix) {
+			return true
+		}
+		keyID, _, ok := strings.Cut(strings.TrimPrefix(envelope, providerPrefix), ":")
+		if !ok || keyID == "" {
+			return true
+		}
+		if matcher, ok := c.kms.(keyIDFreshnessChecker); ok {
+			return !matcher.MatchesEnvelopeKeyID(keyID)
+		}
+		return keyID != c.kms.KeyID()
 	}
 	prefix := envelopeV2Prefix
 	if c.Profile().IsSM() {

@@ -2,6 +2,7 @@ package provenance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -48,10 +49,17 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 	citationNodes, chunkNodes, tableSpanNodes, drift := assembleCitationAndEvidenceNodes(answer, isAdmin, includeText, bundle, docLifecycle, restrictedDocs)
 	ansNode, startedAt, endedAt := assembleAnswerNode(answer, includeText, drift, restrictedDocs)
 
+	var queryPlan, citationValidation json.RawMessage
+	if len(restrictedDocs) == 0 && drift.PurgedCount == 0 {
+		queryPlan = rawJSONPtr(answer.QueryPlan)
+		citationValidation = rawJSONPtr(answer.CitationValidation)
+	}
+
 	return AnswerProvenance{
 		TenantID:        tenantID,
 		KnowledgeBaseID: answer.KnowledgeBaseID,
 		ConversationID:  answer.ConversationID,
+		DigestAlg:       activeDigestAlg(),
 		TextIncluded:    includeText,
 		GeneratedAt:     now,
 		Answer:          ansNode,
@@ -65,8 +73,8 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 			Status:             answer.Status,
 			StartedAt:          startedAt,
 			EndedAt:            endedAt,
-			QueryPlan:          rawJSONPtr(answer.QueryPlan),
-			CitationValidation: rawJSONPtr(answer.CitationValidation),
+			QueryPlan:          queryPlan,
+			CitationValidation: citationValidation,
 			TokenUsage:         rawJSONPtr(answer.TokenUsage),
 		},
 		Citations:        citationNodes,
@@ -314,8 +322,10 @@ func assembleCitationAndEvidenceNodes(
 		contentPurged := lc == LifecycleMetadataOnly || lc == LifecyclePurged || docRestricted
 		quote := cit.Quote
 		quoteHash := ""
+		quoteDigestAlg := ""
 		if quote != "" {
 			quoteHash = sha256Hex(quote)
+			quoteDigestAlg = activeDigestAlg()
 		}
 		if contentPurged {
 			quote = ""
@@ -338,6 +348,7 @@ func assembleCitationAndEvidenceNodes(
 			RowStart:          cit.RowStart,
 			RowEnd:            cit.RowEnd,
 			Quote:             quote,
+			DigestAlg:         quoteDigestAlg,
 			QuoteSHA256:       quoteHash,
 			ContentPurged:     contentPurged,
 			LifecycleStatus:   lc,
@@ -459,6 +470,7 @@ func assembleAnswerNode(answer models.Message, includeText bool, drift DriftSumm
 		MessageID:                 answer.ID,
 		UserID:                    answer.UserID,
 		Status:                    answer.Status,
+		DigestAlg:                 activeDigestAlg(),
 		ContentSHA256:             sha256Hex(answer.Content),
 		ContentLength:             len(answer.Content),
 		AuthorizationScopeVersion: answer.AuthorizationScopeVersion,

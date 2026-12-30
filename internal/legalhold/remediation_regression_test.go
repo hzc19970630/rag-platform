@@ -1,8 +1,12 @@
 package legalhold
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -11,6 +15,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
@@ -384,5 +389,211 @@ func TestEDiscoveryTempFileStreamingCASAndExpireContinuesOnError(t *testing.T) {
 	after1Retry, _ := f.service.GetExport(ctx, ownerA, exp1.ID)
 	if after1Retry.Status != ExportStatusExpired {
 		t.Fatalf("expected exp1 to transition to EXPIRED when object is already gone, got %s", after1Retry.Status)
+	}
+}
+
+func TestObjectGuardNonCanonicalKeyFailsClosedUnderRLSEnforceWithoutTenantContext(t *testing.T) {
+	f := newHoldFixture(t)
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	if _, err := f.service.CreateHold(ctx, ownerA, CreateHoldInput{
+		ScopeType:  ScopeDocument,
+		ScopeID:    "doc-a1",
+		CaseNumber: "CASE-RLS-1",
+		Reason:     "RLS fail-closed non-canonical check",
+		Custodian:  "owner-a",
+	}); err != nil {
+		t.Fatalf("CreateHold: %v", err)
+	}
+
+	prevMode := tenantdb.CurrentRLSMode()
+	if err := tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeEnforce)); err != nil {
+		t.Fatalf("ConfigureRLSMode enforce: %v", err)
+	}
+	t.Cleanup(func() { _ = tenantdb.ConfigureRLSMode(string(prevMode)) })
+
+	guarded := NewGuardedObjectStore(f.objects, f.service)
+
+	// Without tenant context under RLSModeEnforce, non-canonical Delete and Put overwrite MUST fail closed!
+	if err := guarded.Delete(ctx, "tenant-a/kb-a/doc-a1/v1.pdf"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("unscoped non-canonical Delete under RLS enforce = %v, want ErrLegalHoldActive", err)
+	}
+	if err := guarded.Delete(ctx, "tenant-b/kb-b/doc-b1/v1.pdf"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("unscoped unheld non-canonical Delete under RLS enforce = %v, want ErrLegalHoldActive", err)
+	}
+	if err := guarded.Put(ctx, "tenant-a/kb-a/doc-a1/v1.pdf", []byte("OVERWRITE"), "application/pdf"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("unscoped non-canonical Put overwrite under RLS enforce = %v, want ErrLegalHoldActive", err)
+	}
+
+	// With tenant context present, unheld tenant-b non-canonical Delete succeeds while held tenant-a still blocks!
+	if err := guarded.Delete(tenantdb.WithTenant(ctx, "tenant-b"), "tenant-b/kb-b/doc-b1/v1.pdf"); err != nil {
+		t.Fatalf("tenant-scoped unheld non-canonical Delete under RLS enforce = %v, want nil", err)
+	}
+	if err := guarded.Delete(tenantdb.WithTenant(ctx, "tenant-a"), "tenant-a/kb-a/doc-a1/v1.pdf"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("tenant-scoped held non-canonical Delete under RLS enforce = %v, want ErrLegalHoldActive", err)
+	}
+
+	// Canonical keys still work without ctx tenant because tenantID is parsed directly from the key.
+	if err := guarded.Delete(ctx, "tenants/tenant-a/knowledge-bases/kb-a/documents/doc-a1/versions/ver-a1-v1/source/f.pdf"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("canonical held Delete under RLS enforce = %v, want ErrLegalHoldActive", err)
+	}
+	if err := guarded.Delete(ctx, "tenants/tenant-b/knowledge-bases/kb-b/documents/doc-b1/versions/ver-b1/source/f.pdf"); err != nil {
+		t.Fatalf("canonical unheld Delete under RLS enforce = %v, want nil", err)
+	}
+}
+
+func TestEDiscoveryAuditJSONLIncludesChainFieldsAndTruncationFlags(t *testing.T) {
+	f := newHoldFixture(t)
+	if err := f.db.AutoMigrate(&models.AuditChainHead{}, &models.AuditChainCheckpoint{}); err != nil {
+		t.Fatalf("migrate audit chain tables: %v", err)
+	}
+	persistence.InstallAuditChainCallbacks(f.db)
+	signer := persistence.ConfigureAuditChainSigner("ediscovery-hmac-secret", "kid-ed-1")
+	t.Cleanup(func() { persistence.ConfigureAuditChainSigner("", "") })
+
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	// Seed 2 additional documents (3 total in kb-a) and 4 chained audit events on doc-a1.
+	for i := 2; i <= 3; i++ {
+		docID := fmt.Sprintf("doc-a%d", i)
+		verID := fmt.Sprintf("ver-a%d-v1", i)
+		if err := f.db.Create(&models.Document{
+			ID: docID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a",
+			Filename: fmt.Sprintf("doc%d.pdf", i), MimeType: "application/pdf", Status: "EVIDENCE_READY",
+			LatestVersionID: verID, CreatedAt: f.now.Add(time.Duration(i) * time.Minute), UpdatedAt: f.now,
+		}).Error; err != nil {
+			t.Fatalf("seed doc %d: %v", i, err)
+		}
+		if err := f.db.Create(&models.DocumentVersion{
+			ID: verID, DocumentID: docID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			Version: 1, ContentHash: fmt.Sprintf("h%d", i), SizeBytes: 4, Status: "EVIDENCE_READY",
+		}).Error; err != nil {
+			t.Fatalf("seed ver %d: %v", i, err)
+		}
+	}
+	// Replace unchained fixture audit with 4 properly hash-chained audits targeting doc-a1.
+	f.db.Where("tenant_id = ?", "tenant-a").Delete(&models.AuditLog{})
+	for i := 1; i <= 4; i++ {
+		if err := f.db.Create(&models.AuditLog{
+			TenantID: "tenant-a", ActorID: "owner-a", Action: "update", ResourceType: "document",
+			ResourceID: "doc-a1", Allowed: true, Reason: fmt.Sprintf("chained-%d", i),
+			RequestID: fmt.Sprintf("req-%d", i), IPAddress: "10.0.0.1", UserAgent: "ediscovery-test",
+		}).Error; err != nil {
+			t.Fatalf("create chained audit %d: %v", i, err)
+		}
+	}
+
+	// Configure tight caps so BOTH documents (cap 2 of 3) and audits (cap 2 of 4) truncate.
+	f.service.maxExportDocs = 2
+	f.service.maxExportAudits = 2
+
+	exp, err := f.service.CreateExport(ctx, ownerA, CreateExportInput{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("CreateExport: %v", err)
+	}
+	if err := f.service.ProcessExport(ctx, "tenant-a", exp.ID); err != nil {
+		t.Fatalf("ProcessExport: %v", err)
+	}
+
+	view, err := f.service.GetExport(ctx, ownerA, exp.ID)
+	if err != nil {
+		t.Fatalf("GetExport: %v", err)
+	}
+	if view.DocumentCount != 2 || view.AuditEventCount != 2 {
+		t.Fatalf("expected truncated counts (2 docs, 2 audits), got docs=%d audits=%d", view.DocumentCount, view.AuditEventCount)
+	}
+	if view.ScopeDeclaration["truncated"] != true || view.ScopeDeclaration["documentsTruncated"] != true || view.ScopeDeclaration["auditEventsTruncated"] != true {
+		t.Fatalf("expected truncated/documentsTruncated/auditEventsTruncated=true in scope_declaration, got %+v", view.ScopeDeclaration)
+	}
+
+	// Inspect the ZIP archive's metadata/audit_logs.jsonl and verify hash-chain fields with AuditChainSigner.VerifyEntry!
+	var row models.EDiscoveryExport
+	if err := f.db.First(&row, "id = ?", exp.ID).Error; err != nil {
+		t.Fatalf("load export row: %v", err)
+	}
+	zipBytes, err := f.objects.Get(ctx, row.ObjectKey)
+	if err != nil {
+		t.Fatalf("get zip: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		t.Fatalf("open zip: %v", err)
+	}
+	var auditLines []string
+	for _, zf := range zr.File {
+		if zf.Name == "metadata/audit_logs.jsonl" {
+			rc, _ := zf.Open()
+			raw, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if line != "" {
+					auditLines = append(auditLines, line)
+				}
+			}
+		}
+	}
+	if len(auditLines) != 2 {
+		t.Fatalf("expected 2 audit lines in audit_logs.jsonl, got %d", len(auditLines))
+	}
+	for i, line := range auditLines {
+		var rec struct {
+			ID           uint64 `json:"id"`
+			TenantID     string `json:"tenantId"`
+			ActorID      string `json:"actorId"`
+			Action       string `json:"action"`
+			ResourceType string `json:"resourceType"`
+			ResourceID   string `json:"resourceId"`
+			Allowed      bool   `json:"allowed"`
+			Reason       string `json:"reason"`
+			RequestID    string `json:"requestId"`
+			IPAddress    string `json:"ipAddress"`
+			UserAgent    string `json:"userAgent"`
+			ChainSeq     int64  `json:"chainSeq"`
+			PrevHash     string `json:"prevHash"`
+			EntryHash    string `json:"entryHash"`
+			HashAlg      string `json:"hashAlg"`
+			HashKID      string `json:"hashKid"`
+			CreatedAt    string `json:"createdAt"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal audit line %d: %v", i, err)
+		}
+		if rec.ChainSeq <= 0 || rec.PrevHash == "" || rec.EntryHash == "" || rec.HashAlg != persistence.AuditHashAlgHMACSHA256 || rec.HashKID != "kid-ed-1" {
+			t.Fatalf("exported audit line %d missing chain fields: %+v", i, rec)
+		}
+		ts, err := time.Parse("2006-01-02T15:04:05.000000Z", rec.CreatedAt)
+		if err != nil {
+			t.Fatalf("parse createdAt %q: %v", rec.CreatedAt, err)
+		}
+		ok, reason := signer.VerifyEntry(models.AuditLog{
+			ID: rec.ID, TenantID: rec.TenantID, ActorID: rec.ActorID, Action: rec.Action,
+			ResourceType: rec.ResourceType, ResourceID: rec.ResourceID, Allowed: rec.Allowed,
+			Reason: rec.Reason, RequestID: rec.RequestID, IPAddress: rec.IPAddress, UserAgent: rec.UserAgent,
+			ChainSeq: rec.ChainSeq, PrevHash: rec.PrevHash, EntryHash: rec.EntryHash,
+			HashAlg: rec.HashAlg, HashKID: rec.HashKID, CreatedAt: ts,
+		})
+		if !ok {
+			t.Fatalf("exported eDiscovery audit line %d failed VerifyEntry: %s", i, reason)
+		}
+	}
+
+	// Non-truncated export (caps >= totals) must report truncated=false.
+	f.service.maxExportDocs = 10
+	f.service.maxExportAudits = 100
+	expFull, err := f.service.CreateExport(ctx, ownerA, CreateExportInput{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("CreateExport full: %v", err)
+	}
+	if err := f.service.ProcessExport(ctx, "tenant-a", expFull.ID); err != nil {
+		t.Fatalf("ProcessExport full: %v", err)
+	}
+	fullView, err := f.service.GetExport(ctx, ownerA, expFull.ID)
+	if err != nil {
+		t.Fatalf("GetExport full: %v", err)
+	}
+	if fullView.ScopeDeclaration["truncated"] != false || fullView.ScopeDeclaration["documentsTruncated"] != false || fullView.ScopeDeclaration["auditEventsTruncated"] != false {
+		t.Fatalf("expected non-truncated flags=false, got %+v", fullView.ScopeDeclaration)
 	}
 }

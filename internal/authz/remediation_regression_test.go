@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -808,5 +809,110 @@ func TestExportAuditBatchMultipleTruncationAndAnchorHeadHashMismatch(t *testing.
 	}
 	if ver.Valid || ver.BrokenReason != "anchor_head_hash_mismatch" {
 		t.Fatalf("expected anchor_head_hash_mismatch, got %+v", ver)
+	}
+}
+
+func TestMemberAPIKeyRetainsWriteAndMCPWriteCapabilities(t *testing.T) {
+	service, _ := setupFolderACLDB(t)
+	ctx := context.Background()
+
+	// folder-editor-a has tenant role "member" and folder editor ACL on fld-1.
+	memberAPIKey := Principal{
+		TenantID:       "tenant-a",
+		SubjectID:      "folder-editor-a",
+		CredentialType: "api_key",
+		CredentialID:   "key-member-editor",
+		Capabilities:   []string{"knowledge_base:read", "knowledge_base:write", "mcp:write", "chat"},
+	}
+	scope, err := service.BuildScope(ctx, memberAPIKey, QueryTarget{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("BuildScope member API key: %v", err)
+	}
+	for _, want := range []string{"knowledge_base:read", "knowledge_base:write", "mcp:write", "chat"} {
+		if !contains(scope.Capabilities, want) {
+			t.Fatalf("member API key lost capability %q, got %v", want, scope.Capabilities)
+		}
+	}
+	if contains(scope.Capabilities, "tenant:admin") || contains(scope.Capabilities, "knowledge_base:delete") {
+		t.Fatalf("member API key gained unexpected elevated capability: %v", scope.Capabilities)
+	}
+
+	// Tenant viewer API key STILL cannot gain knowledge_base:write or mcp:write.
+	viewerAPIKey := Principal{
+		TenantID:       "tenant-a",
+		SubjectID:      "kb-viewer-a",
+		CredentialType: "api_key",
+		CredentialID:   "key-viewer",
+		Capabilities:   []string{"knowledge_base:read", "knowledge_base:write", "mcp:write"},
+	}
+	viewerScope, err := service.BuildScope(ctx, viewerAPIKey, QueryTarget{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("BuildScope viewer API key: %v", err)
+	}
+	if contains(viewerScope.Capabilities, "knowledge_base:write") || contains(viewerScope.Capabilities, "mcp:write") {
+		t.Fatalf("viewer API key must not retain write capabilities: %v", viewerScope.Capabilities)
+	}
+}
+
+func TestTenantPolicyCacheBoundedWithOldestAccessEviction(t *testing.T) {
+	db := openAuthzDB(t)
+	ctx := context.Background()
+	for i := 1; i <= 8; i++ {
+		tid := fmt.Sprintf("tenant-%d", i)
+		uid := fmt.Sprintf("owner-%d", i)
+		kbid := fmt.Sprintf("kb-%d", i)
+		if err := db.Create(&models.Membership{TenantID: tid, UserID: uid, Role: "owner"}).Error; err != nil {
+			t.Fatalf("seed membership %d: %v", i, err)
+		}
+		if err := db.Create(&models.KnowledgeBase{ID: kbid, TenantID: tid, OwnerID: uid, Name: kbid}).Error; err != nil {
+			t.Fatalf("seed kb %d: %v", i, err)
+		}
+	}
+
+	svc, err := NewService(NewPostgresStores(db))
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	svc.maxCachedTenants = 4
+
+	// Load tenants 1..4 into cache.
+	for i := 1; i <= 4; i++ {
+		if ok, err := svc.AuthorizeResource(ctx, Principal{TenantID: fmt.Sprintf("tenant-%d", i), SubjectID: fmt.Sprintf("owner-%d", i)}, ResourceTarget{KnowledgeBaseID: fmt.Sprintf("kb-%d", i)}, "read"); err != nil || !ok {
+			t.Fatalf("authorize tenant-%d: (%v, %v)", i, ok, err)
+		}
+	}
+	// Touch tenant-1 again so tenant-2 becomes the oldest-accessed entry.
+	if ok, err := svc.AuthorizeResource(ctx, Principal{TenantID: "tenant-1", SubjectID: "owner-1"}, ResourceTarget{KnowledgeBaseID: "kb-1"}, "read"); err != nil || !ok {
+		t.Fatalf("re-authorize tenant-1: (%v, %v)", ok, err)
+	}
+	// Load tenant-5: must evict oldest-accessed (tenant-2), keeping tenant-1 cached!
+	if ok, err := svc.AuthorizeResource(ctx, Principal{TenantID: "tenant-5", SubjectID: "owner-5"}, ResourceTarget{KnowledgeBaseID: "kb-5"}, "read"); err != nil || !ok {
+		t.Fatalf("authorize tenant-5: (%v, %v)", ok, err)
+	}
+
+	svc.mu.RLock()
+	size := len(svc.tenants)
+	_, hasT1 := svc.tenants["tenant-1"]
+	_, hasT2 := svc.tenants["tenant-2"]
+	_, hasT5 := svc.tenants["tenant-5"]
+	svc.mu.RUnlock()
+	if size != 4 {
+		t.Fatalf("cached tenants size = %d, want 4", size)
+	}
+	if !hasT1 || hasT2 || !hasT5 {
+		t.Fatalf("expected tenant-2 evicted and tenant-1/tenant-5 retained; hasT1=%v hasT2=%v hasT5=%v", hasT1, hasT2, hasT5)
+	}
+
+	// Load tenants 6..8 and confirm cache remains strictly bounded at maxCachedTenants.
+	for i := 6; i <= 8; i++ {
+		if ok, err := svc.AuthorizeResource(ctx, Principal{TenantID: fmt.Sprintf("tenant-%d", i), SubjectID: fmt.Sprintf("owner-%d", i)}, ResourceTarget{KnowledgeBaseID: fmt.Sprintf("kb-%d", i)}, "read"); err != nil || !ok {
+			t.Fatalf("authorize tenant-%d: (%v, %v)", i, ok, err)
+		}
+	}
+	svc.mu.RLock()
+	finalSize := len(svc.tenants)
+	svc.mu.RUnlock()
+	if finalSize > 4 {
+		t.Fatalf("cached tenants grew to %d, want <= 4", finalSize)
 	}
 }

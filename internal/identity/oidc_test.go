@@ -155,7 +155,7 @@ func TestOIDCExchangeVerifiesSignedIdentity(t *testing.T) {
 func TestOIDCExchangeRejectsInvalidResponses(t *testing.T) {
 	provider := newOIDCTestProvider(t, "client-1")
 	client := provider.client(t)
-	if _, err := client.Exchange(context.Background(), "wrong-code", "valid-verifier", ""); err == nil {
+	if _, err := client.Exchange(context.Background(), "wrong-code", "valid-verifier", "nonce-1"); err == nil {
 		t.Fatal("a rejected authorization code must fail the exchange")
 	}
 
@@ -163,12 +163,16 @@ func TestOIDCExchangeRejectsInvalidResponses(t *testing.T) {
 	if _, err := client.Exchange(context.Background(), "valid-code", "valid-verifier", "different-nonce"); err == nil {
 		t.Fatal("a mismatched nonce must be rejected")
 	}
+	if _, err := client.Exchange(context.Background(), "valid-code", "valid-verifier", ""); err == nil || !strings.Contains(err.Error(), "nonce") {
+		t.Fatalf("an empty expected nonce must be rejected, got %v", err)
+	}
 }
 
 func TestOIDCRejectsUnsignedClaims(t *testing.T) {
 	provider := newOIDCTestProvider(t, "client-1")
+	provider.nonce = "nonce-1"
 	client := provider.client(t)
-	if _, err := client.Exchange(context.Background(), "valid-code", "valid-verifier", ""); err != nil {
+	if _, err := client.Exchange(context.Background(), "valid-code", "valid-verifier", "nonce-1"); err != nil {
 		t.Fatalf("setup exchange: %v", err)
 	}
 
@@ -177,7 +181,7 @@ func TestOIDCRejectsUnsignedClaims(t *testing.T) {
 	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": provider.kid})
 	payload, _ := json.Marshal(claims)
 	forged := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString([]byte("forged"))
-	if _, err := client.verifyIDToken(context.Background(), forged, ""); err == nil {
+	if _, err := client.verifyIDToken(context.Background(), forged, "nonce-1"); err == nil {
 		t.Fatal("a forged signature must be rejected")
 	}
 
@@ -187,7 +191,7 @@ func TestOIDCRejectsUnsignedClaims(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sign wrong issuer: %v", err)
 	}
-	if _, err := client.verifyIDToken(context.Background(), token, ""); err == nil || !strings.Contains(err.Error(), "issuer") {
+	if _, err := client.verifyIDToken(context.Background(), token, "nonce-1"); err == nil || !strings.Contains(err.Error(), "issuer") {
 		t.Fatalf("an issuer mismatch must be rejected, got %v", err)
 	}
 
@@ -197,7 +201,7 @@ func TestOIDCRejectsUnsignedClaims(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sign wrong audience: %v", err)
 	}
-	if _, err := client.verifyIDToken(context.Background(), token, ""); err == nil || !strings.Contains(err.Error(), "audience") {
+	if _, err := client.verifyIDToken(context.Background(), token, "nonce-1"); err == nil || !strings.Contains(err.Error(), "audience") {
 		t.Fatalf("an audience mismatch must be rejected, got %v", err)
 	}
 
@@ -207,8 +211,27 @@ func TestOIDCRejectsUnsignedClaims(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sign expired: %v", err)
 	}
-	if _, err := client.verifyIDToken(context.Background(), token, ""); err == nil || !strings.Contains(err.Error(), "expired") {
+	if _, err := client.verifyIDToken(context.Background(), token, "nonce-1"); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("an expired token must be rejected, got %v", err)
+	}
+
+	// Empty expectedNonce must fail closed even on an otherwise valid signed id_token.
+	validToken, err := provider.signToken(provider.claims())
+	if err != nil {
+		t.Fatalf("sign valid: %v", err)
+	}
+	if _, err := client.verifyIDToken(context.Background(), validToken, ""); err == nil || !strings.Contains(err.Error(), "nonce") {
+		t.Fatalf("empty expectedNonce must be rejected by verifyIDToken, got %v", err)
+	}
+	// Missing nonce claim in id_token must fail closed.
+	missingNonce := provider.claims()
+	delete(missingNonce, "nonce")
+	noNonceToken, err := provider.signToken(missingNonce)
+	if err != nil {
+		t.Fatalf("sign missing nonce: %v", err)
+	}
+	if _, err := client.verifyIDToken(context.Background(), noNonceToken, "nonce-1"); err == nil || !strings.Contains(err.Error(), "nonce") {
+		t.Fatalf("missing id_token nonce claim must be rejected, got %v", err)
 	}
 }
 

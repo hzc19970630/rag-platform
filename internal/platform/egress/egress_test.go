@@ -412,3 +412,186 @@ func TestSSRFBlocksNAT64AndSupportsDualStackFailover(t *testing.T) {
 		t.Fatal("expected DecisionHook to be notified for audited DNS-resolved private IP")
 	}
 }
+
+type tenantPolicyKey struct{}
+
+type mapPolicyResolver struct {
+	policies map[string]*Policy
+}
+
+func (r mapPolicyResolver) Resolve(ctx context.Context) (*Policy, error) {
+	if tenant, ok := ctx.Value(tenantPolicyKey{}).(string); ok {
+		return r.policies[tenant], nil
+	}
+	return nil, nil
+}
+
+func TestHTTPClientIsolatesKeepAlivePoolAcrossTenantPolicies(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	parsed, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+
+	permissiveEnforce, _ := NewPolicy(Config{Mode: ModeEnforce, Allowlist: []string{"model.internal", "localhost"}, DenyPrivateIPs: false})
+	strictEnforce, _ := NewPolicy(Config{Mode: ModeEnforce, Allowlist: []string{"model.internal", "localhost"}, DenyPrivateIPs: true})
+	offPolicy, _ := NewPolicy(Config{Mode: ModeOff})
+	auditPolicy, _ := NewPolicy(Config{Mode: ModeAudit, DenyPrivateIPs: true})
+
+	resolver := mapPolicyResolver{policies: map[string]*Policy{
+		"tenant-permissive": permissiveEnforce,
+		"tenant-strict":     strictEnforce,
+		"tenant-off":        offPolicy,
+		"tenant-audit":      auditPolicy,
+	}}
+	guard := NewGuard(strictEnforce, resolver, nil)
+	guard.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	client := guard.HTTPClient(2 * time.Second)
+	modelURL := "http://model.internal:" + parsed.Port() + "/v1"
+	localhostURL := "http://localhost:" + parsed.Port() + "/v1"
+
+	// 1. Permissive and audit tenants open keep-alive connections to model.internal (-> 127.0.0.1);
+	//    ModeOff tenant opens a keep-alive connection to localhost (-> 127.0.0.1).
+	for _, tc := range []struct {
+		tenant string
+		url    string
+	}{
+		{"tenant-permissive", modelURL},
+		{"tenant-audit", modelURL},
+		{"tenant-off", localhostURL},
+	} {
+		req, _ := http.NewRequestWithContext(context.WithValue(context.Background(), tenantPolicyKey{}, tc.tenant), http.MethodGet, tc.url, nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("%s request to %s failed: %v", tc.tenant, tc.url, err)
+		}
+		resp.Body.Close()
+	}
+
+	// 2. Strict tenant (DenyPrivateIPs=true) on the SAME shared *http.Client MUST NOT reuse
+	//    any idle keep-alive TCP connection from the permissive/audit/off pools!
+	for _, target := range []string{modelURL, localhostURL} {
+		strictReq, _ := http.NewRequestWithContext(context.WithValue(context.Background(), tenantPolicyKey{}, "tenant-strict"), http.MethodGet, target, nil)
+		if resp, err := client.Do(strictReq); !errors.Is(err, apperror.ErrEgressDenied) {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			t.Fatalf("strict tenant bypassed DenyPrivateIPs for %s via shared keep-alive pool: err=%v", target, err)
+		}
+	}
+
+	// 3. Permissive tenant continues to succeed on subsequent requests.
+	permReq2, _ := http.NewRequestWithContext(context.WithValue(context.Background(), tenantPolicyKey{}, "tenant-permissive"), http.MethodGet, modelURL, nil)
+	resp2, err := client.Do(permReq2)
+	if err != nil {
+		t.Fatalf("second permissive request failed: %v", err)
+	}
+	resp2.Body.Close()
+}
+
+func TestHTTPClientStripsSensitiveHeadersOnCrossHostRedirectAndSingleHookFire(t *testing.T) {
+	var gotAuth, gotXAPIKey, gotAPIKey, gotCookie, gotCustom string
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotXAPIKey = r.Header.Get("X-API-Key")
+		gotAPIKey = r.Header.Get("api-key")
+		gotCookie = r.Header.Get("Cookie")
+		gotCustom = r.Header.Get("X-Trace-ID")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dest.Close()
+
+	var sameHostAuth, sameHostAPIKey string
+	var origin *httptest.Server
+	origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cross":
+			http.Redirect(w, r, dest.URL+"/landing", http.StatusFound)
+		case "/same":
+			http.Redirect(w, r, origin.URL+"/final", http.StatusFound)
+		case "/final":
+			sameHostAuth = r.Header.Get("Authorization")
+			sameHostAPIKey = r.Header.Get("X-API-Key")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer origin.Close()
+
+	policy, err := NewPolicy(Config{
+		Mode:      ModeEnforce,
+		Allowlist: []string{"127.0.0.1"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	hookCounts := map[string]int{}
+	guard := NewGuard(policy, nil, func(_ context.Context, rawURL string, _ Decision) {
+		hookCounts[rawURL]++
+	})
+	client := guard.HTTPClient(2 * time.Second)
+
+	// Cross-origin (different port) redirect strips Authorization, X-API-Key, api-key, and Cookie.
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, origin.URL+"/cross", nil)
+	req.Header.Set("Authorization", "Bearer top-secret")
+	req.Header.Set("X-API-Key", "sk-secret-1")
+	req.Header.Set("api-key", "sk-secret-2")
+	req.Header.Set("Cookie", "sid=secret")
+	req.Header.Set("X-Trace-ID", "trace-123")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("cross redirect request failed: %v", err)
+	}
+	resp.Body.Close()
+	if gotAuth != "" || gotXAPIKey != "" || gotAPIKey != "" || gotCookie != "" {
+		t.Fatalf("cross-origin redirect leaked sensitive headers: auth=%q x-api-key=%q api-key=%q cookie=%q", gotAuth, gotXAPIKey, gotAPIKey, gotCookie)
+	}
+	if gotCustom != "trace-123" {
+		t.Fatalf("non-sensitive header X-Trace-ID = %q, want trace-123", gotCustom)
+	}
+	if hookCounts[origin.URL+"/cross"] != 1 || hookCounts[dest.URL+"/landing"] != 1 {
+		t.Fatalf("expected decision hook to fire exactly once per hop, got %+v", hookCounts)
+	}
+
+	// Same-origin redirect preserves auth headers and also fires hook once per hop.
+	sameReq, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, origin.URL+"/same", nil)
+	sameReq.Header.Set("Authorization", "Bearer keep-me")
+	sameReq.Header.Set("X-API-Key", "sk-keep-me")
+	sameResp, err := client.Do(sameReq)
+	if err != nil {
+		t.Fatalf("same-origin redirect failed: %v", err)
+	}
+	sameResp.Body.Close()
+	if sameHostAuth != "Bearer keep-me" || sameHostAPIKey != "sk-keep-me" {
+		t.Fatalf("same-origin redirect stripped headers: auth=%q x-api-key=%q", sameHostAuth, sameHostAPIKey)
+	}
+	if hookCounts[origin.URL+"/final"] != 1 {
+		t.Fatalf("expected decision hook once for same-origin redirect target, got %d", hookCounts[origin.URL+"/final"])
+	}
+}
+
+func TestSSRFBlocksLocalUseNAT64CloudMetadata(t *testing.T) {
+	metaPolicy, err := NewPolicy(Config{Mode: ModeEnforce, DenyPrivateIPs: false})
+	if err != nil {
+		t.Fatalf("NewPolicy meta: %v", err)
+	}
+	for _, blocked := range []string{
+		"http://[64:ff9b:1::169.254.169.254]/latest/meta-data/",
+		"http://[64:ff9b:1::100.100.100.200]/latest/meta-data/",
+		"http://[64:ff9b:1:a9fe:a9fe::]/latest/meta-data/", // RFC 6052 /48 encoding of 169.254.169.254
+	} {
+		if d := metaPolicy.ValidateURL(blocked); d.Allowed {
+			t.Errorf("expected local-use NAT64 metadata URL %q to be blocked even with DenyPrivateIPs=false", blocked)
+		}
+	}
+	// Non-metadata address under 64:ff9b:1::/48 is not classified as cloud metadata (still blocked under DenyPrivateIPs=true).
+	if isCloudMetadata(netip.MustParseAddr("64:ff9b:1::10.0.0.1")) {
+		t.Fatal("64:ff9b:1::10.0.0.1 should not be classified as cloud metadata")
+	}
+}

@@ -204,3 +204,31 @@ func TestKeepReportsLostLease(t *testing.T) {
 		t.Fatal("heartbeat did not report the lost lease")
 	}
 }
+
+func TestKeepMarksLeaseLostWhenRenewErrorsExceedDeadline(t *testing.T) {
+	db := newLeaseDB(t)
+	ctx := context.Background()
+	key := "run:parse-db-outage"
+	lease := New("owner-a", 120*time.Millisecond)
+	if claimed, err := Claim(ctx, db, key, "document.ingestion.v1", 0, lease); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	// Inject persistent DB update failures simulating a database outage.
+	const cbName = "test:fail_lease_renew"
+	if err := db.Callback().Update().Before("gorm:update").Register(cbName, func(tx *gorm.DB) {
+		tx.AddError(errors.New("db connection lost"))
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Update().Remove(cbName) }()
+
+	lost := make(chan struct{})
+	stop := Keep(ctx, db, key, lease, func() { close(lost) })
+	defer stop()
+
+	select {
+	case <-lost:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat did not mark lease lost after renewal errors persisted past lease deadline")
+	}
+}

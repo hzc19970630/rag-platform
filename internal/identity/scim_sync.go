@@ -224,10 +224,10 @@ func guardNotLastTenantOwnerTx(tx *gorm.DB, tenantID, userID string) error {
 }
 
 func lockSCIMTenantTx(tx *gorm.DB, tenantID string) error {
-	// Dedicated per-tenant advisory key serializes concurrent SCIM directory
-	// writes (preventing uniqueness and last-owner TOCTOU races) without
-	// contending with document upload quota locks.
-	return persistence.LockResourceXact(tx, "scim:"+tenantID, persistence.DefaultXactLockTimeout)
+	// Align advisory lock namespace with authz/membership_store, ldap_service,
+	// and accessreview so concurrent SCIM, LDAP, and manual membership updates
+	// serialize cleanly and cannot race past the last-owner guard.
+	return persistence.LockResourceXact(tx, "membership:"+tenantID, persistence.DefaultXactLockTimeout)
 }
 
 // syncGlobalUserFromSCIMTx propagates profile edits to the shared users row

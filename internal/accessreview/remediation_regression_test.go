@@ -188,3 +188,144 @@ func TestRevokeTenantMemberCleansDocumentSourceACLAndSCIMGroupMember(t *testing.
 		t.Fatalf("expected member-a SCIMGroupMember row preserved, got %d", memberGroupMembers)
 	}
 }
+
+func TestSelfApprovalBlockedAndNonAdminRevocationGuards(t *testing.T) {
+	f := newTestFixture(t)
+	ctx := context.Background()
+	owner := principal("tenant-a", "owner-a", "session")
+	reviewer := principal("tenant-a", "member-a", "session")
+
+	// Seed a second non-admin user who IS a KB admin on kb-a (but NOT tenant admin and NOT admin on kb-orphan),
+	// plus a folder ACL for member-a so self-approval on folder ACL can also be verified.
+	if err := f.db.Create(&models.User{ID: "kbadmin-a", Email: "kbadmin@a.test", DisplayName: "KB Admin"}).Error; err != nil {
+		t.Fatalf("seed kbadmin user: %v", err)
+	}
+	if err := f.db.Create(&models.Membership{TenantID: "tenant-a", UserID: "kbadmin-a", Role: "member", CreatedAt: f.now, UpdatedAt: f.now}).Error; err != nil {
+		t.Fatalf("seed kbadmin membership: %v", err)
+	}
+	if err := f.db.Create(&models.KnowledgeBaseMember{KnowledgeBaseID: "kb-a", UserID: "kbadmin-a", Role: "admin"}).Error; err != nil {
+		t.Fatalf("seed kbadmin kb-a membership: %v", err)
+	}
+	if err := f.db.Create(&models.KnowledgeBaseMember{KnowledgeBaseID: "kb-orphan", UserID: "stale-a", Role: "viewer"}).Error; err != nil {
+		t.Fatalf("seed stale-a on kb-orphan: %v", err)
+	}
+	if err := f.db.Create(&models.FolderACLEntry{TenantID: "tenant-a", KnowledgeBaseID: "kb-a", FolderID: "fld-a", UserID: "member-a", Role: "viewer"}).Error; err != nil {
+		t.Fatalf("seed member-a folder acl: %v", err)
+	}
+
+	campaign, err := f.service.CreateCampaign(ctx, owner, CreateCampaignInput{
+		Name:       "SoD & Delegation Guard",
+		ScopeType:  ScopeTenant,
+		Cycle:      CycleQuarterly,
+		ReviewerID: "member-a",
+		DueAt:      f.now.Add(7 * 24 * time.Hour),
+		StaleDays:  90,
+	})
+	if err != nil {
+		t.Fatalf("CreateCampaign: %v", err)
+	}
+	_, items, err := f.service.GetCampaign(ctx, owner, campaign.ID)
+	if err != nil {
+		t.Fatalf("GetCampaign: %v", err)
+	}
+	findItem := func(subjectType, subjectID, kbID string) ReviewItemView {
+		for _, item := range items {
+			if item.SubjectType == subjectType && item.SubjectID == subjectID && (kbID == "" || item.KnowledgeBaseID == kbID) {
+				return item
+			}
+		}
+		t.Fatalf("missing item %s:%s:%s", subjectType, subjectID, kbID)
+		return ReviewItemView{}
+	}
+
+	// 1. Self-approval (confirm & exception) must be forbidden for tenant member, KB member, and folder ACL.
+	future := f.now.Add(24 * time.Hour)
+	for _, selfCase := range []struct {
+		name string
+		item ReviewItemView
+	}{
+		{"self_tenant_member", findItem(SubjectTenantMember, "member-a", "")},
+		{"self_kb_member", findItem(SubjectKBMember, "member-a", "kb-a")},
+		{"self_folder_acl", findItem(SubjectFolderACL, "member-a", "kb-a")},
+	} {
+		if _, err := f.service.DecideItem(ctx, reviewer, campaign.ID, selfCase.item.ID, DecideItemInput{
+			Decision: "confirm", Reason: "self-approve",
+		}); !errors.Is(err, apperror.ErrForbidden) {
+			t.Fatalf("%s confirm = %v, want ErrForbidden", selfCase.name, err)
+		}
+		if _, err := f.service.DecideItem(ctx, reviewer, campaign.ID, selfCase.item.ID, DecideItemInput{
+			Decision: "exception", Reason: "self-exception", ExceptionExpiresAt: &future,
+		}); !errors.Is(err, apperror.ErrForbidden) {
+			t.Fatalf("%s exception = %v, want ErrForbidden", selfCase.name, err)
+		}
+	}
+
+	// 2. Delegated non-admin reviewer (member-a, who is only KB editor on kb-a) MUST NOT revoke
+	//    SubjectTenantMember (even viewer stale-a), SubjectKBMember, or SubjectFolderACL!
+	staleMemberItem := findItem(SubjectTenantMember, "stale-a", "")
+	kbAdminKBMemberItem := findItem(SubjectKBMember, "kbadmin-a", "kb-a")
+	staleFolderItem := findItem(SubjectFolderACL, "stale-a", "kb-a")
+	for _, target := range []struct {
+		name string
+		item ReviewItemView
+	}{
+		{"tenant_member", staleMemberItem},
+		{"kb_member", kbAdminKBMemberItem},
+		{"folder_acl", staleFolderItem},
+	} {
+		if _, err := f.service.DecideItem(ctx, reviewer, campaign.ID, target.item.ID, DecideItemInput{
+			Decision: "revoke", Reason: "unauthorized revocation",
+		}); !errors.Is(err, apperror.ErrForbidden) {
+			t.Fatalf("non-admin reviewer revoking %s = %v, want ErrForbidden", target.name, err)
+		}
+	}
+
+	// 3. A campaign assigned to kbadmin-a (non-tenant-admin, but KB admin on kb-a)
+	//    CAN revoke KB member & folder ACL on kb-a, MUST STILL be forbidden on
+	//    tenant member revocation and on kb-orphan where kbadmin-a is not KB admin!
+	kbCamp, err := f.service.CreateCampaign(ctx, owner, CreateCampaignInput{
+		Name:       "KB Admin Campaign",
+		ScopeType:  ScopeTenant,
+		Cycle:      CycleQuarterly,
+		ReviewerID: "kbadmin-a",
+		DueAt:      f.now.Add(7 * 24 * time.Hour),
+		StaleDays:  90,
+	})
+	if err != nil {
+		t.Fatalf("CreateCampaign kbadmin: %v", err)
+	}
+	_, kbItems, err := f.service.GetCampaign(ctx, owner, kbCamp.ID)
+	if err != nil {
+		t.Fatalf("GetCampaign kbadmin: %v", err)
+	}
+	findKBItem := func(subjectType, subjectID, kbID string) ReviewItemView {
+		for _, item := range kbItems {
+			if item.SubjectType == subjectType && item.SubjectID == subjectID && (kbID == "" || item.KnowledgeBaseID == kbID) {
+				return item
+			}
+		}
+		t.Fatalf("missing kbCamp item %s:%s:%s", subjectType, subjectID, kbID)
+		return ReviewItemView{}
+	}
+	kbAdminCaller := principal("tenant-a", "kbadmin-a", "session")
+	if _, err := f.service.DecideItem(ctx, kbAdminCaller, kbCamp.ID, findKBItem(SubjectTenantMember, "stale-a", "").ID, DecideItemInput{
+		Decision: "revoke",
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("kb admin revoking tenant member = %v, want ErrForbidden", err)
+	}
+	if _, err := f.service.DecideItem(ctx, kbAdminCaller, kbCamp.ID, findKBItem(SubjectKBMember, "stale-a", "kb-orphan").ID, DecideItemInput{
+		Decision: "revoke",
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("kb admin revoking member on unrelated kb-orphan = %v, want ErrForbidden", err)
+	}
+	if _, err := f.service.DecideItem(ctx, kbAdminCaller, kbCamp.ID, findKBItem(SubjectKBMember, "member-a", "kb-a").ID, DecideItemInput{
+		Decision: "revoke", Reason: "kb admin cleanup",
+	}); err != nil {
+		t.Fatalf("kb admin revoking kb-a member failed: %v", err)
+	}
+	if _, err := f.service.DecideItem(ctx, kbAdminCaller, kbCamp.ID, findKBItem(SubjectFolderACL, "stale-a", "kb-a").ID, DecideItemInput{
+		Decision: "revoke", Reason: "kb admin folder cleanup",
+	}); err != nil {
+		t.Fatalf("kb admin revoking kb-a folder acl failed: %v", err)
+	}
+}

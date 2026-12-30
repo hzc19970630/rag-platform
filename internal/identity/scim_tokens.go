@@ -52,6 +52,9 @@ func (s *Service) SCIMEnabled() bool {
 }
 
 func (s *Service) CreateSCIMToken(ctx context.Context, principal authz.Principal, input CreateSCIMTokenInput) (SCIMTokenView, string, error) {
+	if principal.CredentialType == "api_key" {
+		return SCIMTokenView{}, "", apperror.ErrForbidden
+	}
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		return SCIMTokenView{}, "", apperror.Invalidf("name is required")
@@ -109,6 +112,9 @@ func (s *Service) CreateSCIMToken(ctx context.Context, principal authz.Principal
 }
 
 func (s *Service) ListSCIMTokens(ctx context.Context, principal authz.Principal) ([]SCIMTokenView, error) {
+	if principal.CredentialType == "api_key" {
+		return nil, apperror.ErrForbidden
+	}
 	if err := s.requireTenantAdminMembership(ctx, principal.TenantID, principal.SubjectID); err != nil {
 		return nil, err
 	}
@@ -126,6 +132,9 @@ func (s *Service) ListSCIMTokens(ctx context.Context, principal authz.Principal)
 }
 
 func (s *Service) RevokeSCIMToken(ctx context.Context, principal authz.Principal, id string) error {
+	if principal.CredentialType == "api_key" {
+		return apperror.ErrForbidden
+	}
 	if err := s.requireTenantAdminMembership(ctx, principal.TenantID, principal.SubjectID); err != nil {
 		return err
 	}
@@ -189,11 +198,13 @@ func (s *Service) AuthenticateSCIMToken(ctx context.Context, rawToken string) (S
 		}
 		return SCIMPrincipal{}, fmt.Errorf("load scim tenant: %w", err)
 	}
-	_ = tenantdb.InTx(ctx, s.db, row.TenantID, func(tx *gorm.DB) error {
-		return tx.Model(&models.SCIMToken{}).
-			Where("tenant_id = ? AND id = ?", row.TenantID, row.ID).
-			Updates(map[string]any{"last_used_at": &now, "updated_at": now}).Error
-	})
+	if row.LastUsedAt == nil || now.Sub(*row.LastUsedAt) >= lastActivityWriteInterval {
+		_ = tenantdb.InTx(ctx, s.db, row.TenantID, func(tx *gorm.DB) error {
+			return tx.Model(&models.SCIMToken{}).
+				Where("tenant_id = ? AND id = ?", row.TenantID, row.ID).
+				Updates(map[string]any{"last_used_at": &now, "updated_at": now}).Error
+		})
+	}
 	return SCIMPrincipal{
 		TokenID:   row.ID,
 		TenantID:  row.TenantID,

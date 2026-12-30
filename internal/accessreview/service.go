@@ -361,6 +361,9 @@ func (s *Service) DecideItem(ctx context.Context, principal authz.Principal, cam
 		if item.Decision == DecisionRevoked && decision != DecisionRevoked {
 			return fmt.Errorf("%w: revoked item cannot be reverted", apperror.ErrConflict)
 		}
+		if (decision == DecisionConfirmed || decision == DecisionException) && isSelfAccessItem(item, principal.SubjectID) {
+			return fmt.Errorf("%w: reviewers cannot self-approve their own access", apperror.ErrForbidden)
+		}
 		if decision == DecisionRevoked && item.Decision != DecisionRevoked {
 			if err := s.executeRevocationTx(ctx, tx, principal, item, now); err != nil {
 				return err
@@ -505,6 +508,22 @@ func (s *Service) CancelCampaign(ctx context.Context, principal authz.Principal,
 		return CampaignView{}, err
 	}
 	return toCampaignView(campaign, summary), nil
+}
+
+func isSelfAccessItem(item models.AccessReviewItem, subjectID string) bool {
+	subjectID = strings.TrimSpace(subjectID)
+	if subjectID == "" {
+		return false
+	}
+	switch item.SubjectType {
+	case SubjectTenantMember, SubjectKBMember:
+		return item.SubjectID == subjectID
+	case SubjectFolderACL:
+		pType, pID := parseFolderACLSubject(item.SubjectID)
+		return pType == models.FolderACLPrincipalUser && pID == subjectID
+	default:
+		return false
+	}
 }
 
 func (s *Service) requireOperator(ctx context.Context, principal authz.Principal) error {

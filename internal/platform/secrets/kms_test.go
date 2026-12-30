@@ -768,3 +768,167 @@ func TestVaultTransitCanceledContextDoesNotPoisonMetadataProbe(t *testing.T) {
 		t.Fatalf("expected 1 successful metadata probe after canceled caller, got %d", reads)
 	}
 }
+
+func TestKMSManagersRejectRedirectsWithoutLeakingTokens(t *testing.T) {
+	var attackerHits int
+	var mu sync.Mutex
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attackerHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	callerClient := &http.Client{Timeout: 2 * time.Second}
+	vaultKM, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  redirector.URL,
+		VaultToken: "super-secret-vault-token",
+		VaultKey:   "rag-kek",
+		HTTPClient: callerClient,
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager vault: %v", err)
+	}
+	if callerClient.CheckRedirect != nil {
+		t.Fatal("NewKeyManager must not mutate caller-supplied *http.Client")
+	}
+	if err := vaultKM.Ready(context.Background()); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected vault 302 redirect rejection, got %v", err)
+	}
+	if _, _, err := vaultKM.WrapKey(context.Background(), make([]byte, 32), nil); err == nil {
+		t.Fatal("expected vault WrapKey to reject redirect")
+	}
+
+	httpKM, err := NewKeyManager(KMSOptions{
+		Provider:     KMSProviderHTTP,
+		HTTPEndpoint: redirector.URL,
+		HTTPToken:    "super-secret-http-token",
+		KeyID:        "kms-v1",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager http: %v", err)
+	}
+	if err := httpKM.Ready(context.Background()); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected http kms 302 redirect rejection, got %v", err)
+	}
+	if _, _, err := httpKM.WrapKey(context.Background(), make([]byte, 32), nil); err == nil {
+		t.Fatal("expected http kms WrapKey to reject redirect")
+	}
+
+	mu.Lock()
+	hits := attackerHits
+	mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("KMS HTTP client followed redirect and leaked request/token to attacker (%d hits)", hits)
+	}
+}
+
+func TestVaultTransitStartupNeedsRotationAnd403NegativeCacheRecovery(t *testing.T) {
+	var mu sync.Mutex
+	allowRead := false
+	keyReads := 0
+	latestVersion := 2
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/transit/keys/rag-kek":
+			mu.Lock()
+			keyReads++
+			allowed := allowRead
+			ver := latestVersion
+			mu.Unlock()
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"errors":["permission denied"]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"latest_version": ver, "derived": true},
+			})
+		case "/v1/transit/encrypt/rag-kek":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["context"] == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"errors":["context is required for derived keys"]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{"ciphertext": "vault:v2:" + body["plaintext"] + "|" + body["context"], "key_version": 2},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	km, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  server.URL,
+		VaultToken: "tok",
+		VaultKey:   "rag-kek",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager: %v", err)
+	}
+	vm := km.(*VaultTransitManager)
+	vm.metaNegativeTTL = 25 * time.Millisecond
+
+	cipher, err := NewKeyringWithKMS("", "", "", km, time.Minute)
+	if err != nil {
+		t.Fatalf("NewKeyringWithKMS: %v", err)
+	}
+
+	// 1. Before first Ready()/WrapKey() (latestVersion == 0), matching key name
+	//    envelopes must NOT falsely report NeedsRotation=true, while mismatched keys DO.
+	if cipher.NeedsRotation("v3:vault:rag-kek@v1:d3JhcA:ZGF0YQ") {
+		t.Fatal("startup before Ready() falsely flagged matching vault key envelope as needing rotation")
+	}
+	if cipher.NeedsRotation("v3:vault:rag-kek:d3JhcA:ZGF0YQ") {
+		t.Fatal("startup before Ready() falsely flagged unversioned matching vault key as needing rotation")
+	}
+	if !cipher.NeedsRotation("v3:vault:other-kek@v1:d3JhcA:ZGF0YQ") {
+		t.Fatal("mismatched vault key name must report NeedsRotation=true")
+	}
+	if !cipher.NeedsRotation("v3:vault:rag-kek@badver:d3JhcA:ZGF0YQ") {
+		t.Fatal("malformed vault version suffix must report NeedsRotation=true")
+	}
+	if !cipher.NeedsRotation("v2:legacy:ZGF0YQ") {
+		t.Fatal("legacy local v2 envelope must report NeedsRotation=true under Vault KMS")
+	}
+
+	// 2. Initial 403 on /keys/ must NOT permanently lock derived=false:
+	//    first attempt fails because derived key requires context, and once Vault
+	//    policy is fixed and negative TTL expires, WrapKey re-probes and succeeds.
+	dek := []byte("0123456789abcdef0123456789abcdef")
+	if _, _, err := km.WrapKey(context.Background(), dek, []byte("v3:vault")); err == nil {
+		t.Fatal("expected WrapKey to fail while /keys/ returns 403 for derived key")
+	}
+	mu.Lock()
+	allowRead = true
+	mu.Unlock()
+	time.Sleep(35 * time.Millisecond)
+
+	if _, kid, err := km.WrapKey(context.Background(), dek, []byte("v3:vault")); err != nil || kid != "rag-kek@v2" {
+		t.Fatalf("expected WrapKey to recover after 403 negative TTL expired, got kid=%q err=%v", kid, err)
+	}
+	// Once latestVersion=2 is learned, older @v1 envelopes accurately report NeedsRotation=true.
+	if !cipher.NeedsRotation("v3:vault:rag-kek@v1:d3JhcA:ZGF0YQ") {
+		t.Fatal("after learning latestVersion=2, @v1 envelope must report NeedsRotation=true")
+	}
+	if cipher.NeedsRotation("v3:vault:rag-kek@v2:d3JhcA:ZGF0YQ") {
+		t.Fatal("after learning latestVersion=2, @v2 envelope must report NeedsRotation=false")
+	}
+	mu.Lock()
+	reads := keyReads
+	mu.Unlock()
+	if reads != 2 {
+		t.Fatalf("expected 2 metadata probes (initial 403 + recovery), got %d", reads)
+	}
+}

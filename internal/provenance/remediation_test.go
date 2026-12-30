@@ -517,4 +517,114 @@ func TestProvenanceMissingHistoricalChunkRevNeverFabricatesPostEditContentAndRed
 	if smProv.Answer.ContentSHA256 != wantSM3 {
 		t.Fatalf("ProfileSM answer digest = %q, want SM3 %q", smProv.Answer.ContentSHA256, wantSM3)
 	}
+	if smProv.DigestAlg != "sm3" || smProv.Answer.DigestAlg != "sm3" || smProv.Citations[0].DigestAlg != "sm3" {
+		t.Fatalf("expected digestAlg=sm3 under ProfileSM, got top=%q ans=%q cit=%q", smProv.DigestAlg, smProv.Answer.DigestAlg, smProv.Citations[0].DigestAlg)
+	}
+}
+
+func TestProvenanceDigestAlgAndRedactsQueryPlanAndCitationValidation(t *testing.T) {
+	svc, db := newProvenanceFixture(t)
+	if err := db.AutoMigrate(&models.DocumentSourceACL{}, &models.Department{}, &models.DepartmentMember{}, &models.SCIMGroup{}, &models.SCIMGroupMember{}); err != nil {
+		t.Fatalf("migrate d4 tables: %v", err)
+	}
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	_ = db.Create(&[]models.Folder{
+		{ID: "fld-open", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "Open", Path: "/fld-open/", CreatedAt: t0, UpdatedAt: t0},
+		{ID: "fld-locked", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "Locked", Path: "/fld-locked/", CreatedAt: t0, UpdatedAt: t0},
+	}).Error
+	_ = db.Where("knowledge_base_id = ? AND user_id = ?", "kb-a", "member-a").Delete(&models.KnowledgeBaseMember{}).Error
+	_ = db.Create(&models.FolderACLEntry{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a", FolderID: "fld-open",
+		PrincipalType: "user", PrincipalID: "member-a", UserID: "member-a", Role: "viewer", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = svc.authz.BumpRevision(ctx, "tenant-a")
+
+	_ = db.Create(&models.Document{
+		ID: "doc-locked", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a",
+		Filename: "secret-plan.pdf", FolderID: "fld-locked", Status: "EVIDENCE_READY",
+		LatestVersionID: "ver-locked", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.DocumentVersion{
+		ID: "ver-locked", DocumentID: "doc-locked", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 1, Status: "EVIDENCE_READY", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Conversation{
+		ID: "conv-qp", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", UserID: "member-a", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	qp := `{"rewritten":"SENSITIVE_MERGER_QUERY","filters":{"secret":true}}`
+	cv := `{"verified":true,"quote":"SENSITIVE_VALIDATION_QUOTE"}`
+	_ = db.Create(&models.Message{
+		ID: "msg-qp-q", ConversationID: "conv-qp", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		UserID: "member-a", RequestID: "req-qp", Role: "user", Content: "What is the plan?",
+		Status: "COMPLETED", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Message{
+		ID: "msg-qp-a", ConversationID: "conv-qp", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		UserID: "member-a", RequestID: "req-qp", Role: "assistant", Content: "Secret answer [1]",
+		QueryPlan: &qp, CitationValidation: &cv, Status: "COMPLETED", Model: "local",
+		CreatedAt: t0.Add(time.Second), UpdatedAt: t0.Add(time.Second),
+	}).Error
+	verLocked := "ver-locked"
+	_ = db.Create(&models.MessageCitation{
+		ID: "cit-qp", MessageID: "msg-qp-a", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-locked", DocumentVersionID: &verLocked, CitationIndex: 1, Rank: 1,
+		Quote: "Secret quote", CreatedAt: t0.Add(time.Second),
+	}).Error
+
+	// 1. Admin without purge sees QueryPlan, CitationValidation, and standard digestAlg="sha256".
+	adminProv, err := svc.GetAnswerProvenance(ctx, ownerA(), "msg-qp-a", false)
+	if err != nil {
+		t.Fatalf("admin GetAnswerProvenance: %v", err)
+	}
+	if adminProv.DigestAlg != "sha256" || adminProv.Answer.DigestAlg != "sha256" || adminProv.Question == nil || adminProv.Question.DigestAlg != "sha256" || adminProv.Citations[0].DigestAlg != "sha256" {
+		t.Fatalf("expected standard digestAlg=sha256 across provenance nodes, got %+v", adminProv)
+	}
+	if len(adminProv.Generation.QueryPlan) == 0 || len(adminProv.Generation.CitationValidation) == 0 {
+		t.Fatalf("expected unredacted QueryPlan & CitationValidation for authorized admin")
+	}
+
+	// 2. Non-admin with restricted doc MUST have QueryPlan and CitationValidation redacted!
+	memberProv, err := svc.GetAnswerProvenance(ctx, memberA(), "msg-qp-a", true)
+	if err != nil {
+		t.Fatalf("member GetAnswerProvenance: %v", err)
+	}
+	if len(memberProv.Generation.QueryPlan) != 0 || len(memberProv.Generation.CitationValidation) != 0 {
+		t.Fatalf("restricted doc leaked QueryPlan=%s or CitationValidation=%s", string(memberProv.Generation.QueryPlan), string(memberProv.Generation.CitationValidation))
+	}
+
+	// 3. After content purge (metadata_only -> drift.PurgedCount > 0), even admin MUST have QueryPlan and CitationValidation redacted!
+	purgedAt := t0.Add(time.Hour)
+	_ = db.Model(&models.Document{}).Where("id = ?", "doc-locked").Updates(map[string]any{
+		"metadata_only": true, "purged_content_at": &purgedAt,
+	}).Error
+	purgedAdminProv, err := svc.GetAnswerProvenance(ctx, ownerA(), "msg-qp-a", true)
+	if err != nil {
+		t.Fatalf("purged admin GetAnswerProvenance: %v", err)
+	}
+	if purgedAdminProv.Drift.PurgedCount == 0 {
+		t.Fatalf("expected drift.PurgedCount > 0, got %+v", purgedAdminProv.Drift)
+	}
+	if len(purgedAdminProv.Generation.QueryPlan) != 0 || len(purgedAdminProv.Generation.CitationValidation) != 0 {
+		t.Fatalf("purged doc leaked QueryPlan=%s or CitationValidation=%s", string(purgedAdminProv.Generation.QueryPlan), string(purgedAdminProv.Generation.CitationValidation))
+	}
+
+	// 4. Under ProfileSM, JSON-LD & Turtle exports include rag:digestAlg = "sm3".
+	t.Cleanup(func() { cryptoagile.SetDefaultProfile(cryptoagile.ProfileStandard) })
+	cryptoagile.SetDefaultProfile(cryptoagile.ProfileSM)
+	expLD, err := svc.ExportAnswerProvenance(ctx, ownerA(), "msg-qp-a", "jsonld", false)
+	if err != nil {
+		t.Fatalf("ExportAnswerProvenance jsonld under SM: %v", err)
+	}
+	if !strings.Contains(string(expLD.Body), `"rag:digestAlg": "sm3"`) {
+		t.Fatalf("expected rag:digestAlg=sm3 in JSON-LD export:\n%s", string(expLD.Body))
+	}
+	expTTL, err := svc.ExportAnswerProvenance(ctx, ownerA(), "msg-qp-a", "turtle", false)
+	if err != nil {
+		t.Fatalf("ExportAnswerProvenance turtle under SM: %v", err)
+	}
+	if !strings.Contains(string(expTTL.Body), `rag:digestAlg "sm3"`) {
+		t.Fatalf("expected rag:digestAlg \"sm3\" in Turtle export:\n%s", string(expTTL.Body))
+	}
 }

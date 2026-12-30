@@ -4,7 +4,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -186,5 +190,121 @@ func TestComplianceRotationAndEgressNarrowing(t *testing.T) {
 	}
 	if nilStatus.KMSProvider != secrets.KMSProviderLocal || nilStatus.KMSKeyID != "" || !nilStatus.KMSHealthy {
 		t.Fatalf("unexpected nil-cipher Status: %+v", nilStatus)
+	}
+}
+
+func TestRotateCredentialsRunsKMSOutsideDBTxWithOptimisticCompare(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("db handle: %v", err)
+	}
+	// Single-connection SQLite guarantees that any DB write executed while an
+	// external KMS HTTP call is in flight would deadlock if RotateCredentials
+	// held an open DB transaction across KMS calls.
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.Connector{}, &models.ModelProvider{},
+		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	persistence.InstallAuditChainCallbacks(db)
+
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "t-cas", Name: "CAS Corp", CreatedAt: now})
+	db.Create(&models.User{ID: "u-owner", Email: "owner@cas.test", DisplayName: "Owner", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "t-cas", UserID: "u-owner", Role: "owner", CreatedAt: now})
+
+	legacyKey := randomKey(t)
+	oldCipher, _ := secrets.NewCipher(legacyKey)
+	connOld, _ := oldCipher.Encrypt([]byte(`{"token":"old-conn"}`))
+	provOld, _ := oldCipher.Encrypt([]byte("old-provider-key"))
+	concurrentFresh := "v3:http:kms-v2:Y29uY3VycmVudA:ZGF0YQ"
+
+	db.Create(&models.Connector{
+		ID: "conn-cas", TenantID: "t-cas", KnowledgeBaseID: "kb-1", Name: "c1", Type: "http_manifest",
+		CredentialRef: connOld, Enabled: true, CreatedBy: "u-owner", CreatedAt: now, UpdatedAt: now,
+	})
+	db.Create(&models.ModelProvider{
+		ID: "mp-cas", TenantID: "t-cas", Name: "p1", Kind: "openai_compatible", BaseURL: "https://api.example.com/v1",
+		APIKeyCipher: provOld, Enabled: true, CreatedAt: now, UpdatedAt: now,
+	})
+
+	var concurrentUpdateRan atomic.Bool
+	kmsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case "/wrap":
+			var req struct {
+				Plaintext string `json:"plaintext"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			// On the first /wrap call (connector rotation), execute a DB write on
+			// the single-connection DB to prove NO DB transaction is held during KMS I/O,
+			// and simulate a concurrent credential update to test optimistic compare!
+			if concurrentUpdateRan.CompareAndSwap(false, true) {
+				if err := db.Model(&models.Connector{}).Where("id = ?", "conn-cas").
+					Update("credential_ref", concurrentFresh).Error; err != nil {
+					t.Errorf("concurrent DB update during KMS /wrap failed: %v", err)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"ciphertext": base64.StdEncoding.EncodeToString([]byte("wrapped:" + req.Plaintext)),
+				"keyId":      "kms-v2",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer kmsServer.Close()
+
+	km, err := secrets.NewKeyManager(secrets.KMSOptions{
+		Provider:     secrets.KMSProviderHTTP,
+		HTTPEndpoint: kmsServer.URL,
+		KeyID:        "kms-v2",
+		Timeout:      2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager: %v", err)
+	}
+	cipher, err := secrets.NewKeyringWithKMS("", legacyKey, "", km, time.Minute)
+	if err != nil {
+		t.Fatalf("NewKeyringWithKMS: %v", err)
+	}
+	svc := NewService(Options{DB: db, Cipher: cipher})
+
+	report, err := svc.RotateCredentials(context.Background(), authz.Principal{
+		TenantID: "t-cas", SubjectID: "u-owner", CredentialType: "session",
+	})
+	if err != nil {
+		t.Fatalf("RotateCredentials: %v", err)
+	}
+	if !concurrentUpdateRan.Load() {
+		t.Fatal("expected concurrent DB update callback to execute during KMS /wrap")
+	}
+	// Connector was concurrently modified -> optimistic compare skipped overwriting it (RotatedConnectors == 0);
+	// ModelProvider was untouched -> rotated cleanly (RotatedProviders == 1).
+	if report.RotatedConnectors != 0 || report.RotatedProviders != 1 {
+		t.Fatalf("unexpected rotation report with concurrent update: %+v", report)
+	}
+	var connAfter models.Connector
+	if err := db.First(&connAfter, "id = ?", "conn-cas").Error; err != nil {
+		t.Fatalf("reload connector: %v", err)
+	}
+	if connAfter.CredentialRef != concurrentFresh {
+		t.Fatalf("optimistic compare failed: concurrent update overwritten with %q", connAfter.CredentialRef)
+	}
+	var provAfter models.ModelProvider
+	if err := db.First(&provAfter, "id = ?", "mp-cas").Error; err != nil {
+		t.Fatalf("reload provider: %v", err)
+	}
+	if provAfter.APIKeyCipher == provOld || cipher.NeedsRotation(provAfter.APIKeyCipher) {
+		t.Fatalf("expected untouched provider to rotate cleanly, got %q", provAfter.APIKeyCipher)
 	}
 }

@@ -32,6 +32,7 @@ type MemoryLimiter struct {
 type windowState struct {
 	start time.Time
 	count int
+	limit int
 }
 
 // New constructs an in-process fixed-window limiter. A non-positive limit
@@ -83,15 +84,17 @@ func (l *MemoryLimiter) AllowWithLimit(key string, limit int) (bool, time.Durati
 	}
 	state, ok := l.states[key]
 	if !ok {
-		l.evictIfFullLocked(now, window, limit)
-		l.states[key] = &windowState{start: now, count: 1}
+		l.evictIfFullLocked(now, window)
+		l.states[key] = &windowState{start: now, count: 1, limit: limit}
 		return true, 0
 	}
 	if now.Sub(state.start) >= window {
 		state.start = now
 		state.count = 1
+		state.limit = limit
 		return true, 0
 	}
+	state.limit = limit
 	if state.count >= limit {
 		return false, windowRemaining(now, state.start, window)
 	}
@@ -128,9 +131,10 @@ func (l *MemoryLimiter) sweepLocked(now time.Time, window time.Duration) {
 
 // evictIfFullLocked bounds MemoryLimiter.states to prevent unbounded map growth
 // under random-IP floods. It sweeps expired windows first, then evicts
-// single-hit entries, then non-throttled entries (count < limit), and only
-// evicts throttled abusers as a last resort so active abusers keep their caps.
-func (l *MemoryLimiter) evictIfFullLocked(now time.Time, window time.Duration, limit int) {
+// non-throttled single-hit entries, then non-throttled entries using each
+// entry's own limit (count < state.limit), and only evicts throttled abusers as
+// a last resort so high-limit callers cannot evict throttled low-limit abusers.
+func (l *MemoryLimiter) evictIfFullLocked(now time.Time, window time.Duration) {
 	maxEntries := l.maxEntries
 	if maxEntries <= 0 {
 		maxEntries = defaultMaxMemoryLimiterEntries
@@ -148,18 +152,16 @@ func (l *MemoryLimiter) evictIfFullLocked(now time.Time, window time.Duration, l
 		if len(l.states) <= target {
 			return
 		}
-		if state.count <= 1 {
+		if state.count <= 1 && state.count < state.limit {
 			delete(l.states, key)
 		}
 	}
-	if limit > 1 {
-		for key, state := range l.states {
-			if len(l.states) <= target {
-				return
-			}
-			if state.count < limit {
-				delete(l.states, key)
-			}
+	for key, state := range l.states {
+		if len(l.states) <= target {
+			return
+		}
+		if state.count < state.limit {
+			delete(l.states, key)
 		}
 	}
 	for key := range l.states {

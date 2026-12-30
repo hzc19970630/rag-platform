@@ -60,10 +60,16 @@ func TestAuditChainSignerSHA256AndHMACProgressive(t *testing.T) {
 		t.Fatalf("expected tampered reason to fail verification")
 	}
 
-	// Upgrading to HMAC verifies historical SHA-256 and signs new rows with HMAC.
+	// By default, an HMAC-configured signer rejects unkeyed sha256 rows to
+	// block DB-level algorithm downgrade attacks.
 	hmacSigner := NewAuditChainSigner("super-secret-hmac-key", "hmac-2026")
-	if ok, reason := hmacSigner.VerifyEntry(entryPG); !ok {
-		t.Fatalf("expected HMAC signer to verify historical sha256 row, got %s", reason)
+	if ok, reason := hmacSigner.VerifyEntry(entryPG); ok || reason != "alg_downgrade_rejected" {
+		t.Fatalf("expected default HMAC signer to reject unkeyed sha256 row with alg_downgrade_rejected, got ok=%v reason=%q", ok, reason)
+	}
+	// Explicit legacy opt-in allows verifying historical pre-HMAC sha256 rows.
+	hmacLegacySigner := NewAuditChainSigner("super-secret-hmac-key", "hmac-2026").WithAllowUnkeyedLegacy(true)
+	if ok, reason := hmacLegacySigner.VerifyEntry(entryPG); !ok {
+		t.Fatalf("expected opt-in HMAC signer to verify historical sha256 row, got %s", reason)
 	}
 	entry2 := entryPG
 	entry2.ChainSeq = 2

@@ -40,7 +40,10 @@ var cloudMetadataPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
 }
 
-var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+var (
+	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUsePrefix  = netip.MustParsePrefix("64:ff9b:1::/48")
+)
 
 // nonPublicPrefixes supplements Go's netip.Addr helpers with RFC 6598 CGNAT,
 // RFC 1122 "this network" (0.0.0.0/8), RFC 3927 link-local (169.254.0.0/16),
@@ -51,7 +54,7 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 	nat64WellKnownPrefix,
-	netip.MustParsePrefix("64:ff9b:1::/48"),
+	nat64LocalUsePrefix,
 }
 
 // Config describes the deployment-level model egress baseline.
@@ -370,18 +373,39 @@ func (rs ruleSet) matchesIP(addr netip.Addr, port string) bool {
 	return false
 }
 
-func isCloudMetadata(addr netip.Addr) bool {
-	addr = normalizeIP(addr)
+func matchesCloudMetadataPrefix(addr netip.Addr) bool {
 	for _, prefix := range cloudMetadataPrefixes {
 		if prefix.Contains(addr) {
 			return true
 		}
 	}
+	return false
+}
+
+func isCloudMetadata(addr netip.Addr) bool {
+	addr = normalizeIP(addr)
+	if matchesCloudMetadataPrefix(addr) {
+		return true
+	}
 	if nat64WellKnownPrefix.Contains(addr) {
 		raw := addr.As16()
 		embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
-		for _, prefix := range cloudMetadataPrefixes {
-			if prefix.Contains(embedded) {
+		if matchesCloudMetadataPrefix(embedded) {
+			return true
+		}
+	}
+	// RFC 8215 local-use NAT64 prefix (64:ff9b:1::/48) can embed IPv4 targets
+	// at /96, /64, /56, or /48 offsets per RFC 6052 Section 2.2.
+	if nat64LocalUsePrefix.Contains(addr) {
+		raw := addr.As16()
+		candidates := [4]netip.Addr{
+			netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]}), // /96
+			netip.AddrFrom4([4]byte{raw[9], raw[10], raw[11], raw[12]}),  // /64
+			netip.AddrFrom4([4]byte{raw[7], raw[9], raw[10], raw[11]}),   // /56
+			netip.AddrFrom4([4]byte{raw[6], raw[7], raw[9], raw[10]}),    // /48
+		}
+		for _, embedded := range candidates {
+			if matchesCloudMetadataPrefix(embedded) {
 				return true
 			}
 		}
@@ -549,6 +573,10 @@ func (g *Guard) ValidateURL(ctx context.Context, rawURL string) (Decision, error
 	if err != nil {
 		return Decision{Allowed: false, Reason: err.Error()}, err
 	}
+	return g.validateURLWithPolicy(ctx, policy, rawURL)
+}
+
+func (g *Guard) validateURLWithPolicy(ctx context.Context, policy *Policy, rawURL string) (Decision, error) {
 	if policy == nil || policy.Mode() == ModeOff {
 		return Decision{Allowed: true, Mode: ModeOff}, nil
 	}
@@ -562,6 +590,68 @@ func (g *Guard) ValidateURL(ctx context.Context, rawURL string) (Decision, error
 	return d, nil
 }
 
+type redirectValidatedURLKey struct{}
+
+func effectiveURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return "443"
+	}
+	if strings.EqualFold(u.Scheme, "http") {
+		return "80"
+	}
+	return ""
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	hostA := strings.ToLower(strings.TrimSuffix(a.Hostname(), "."))
+	hostB := strings.ToLower(strings.TrimSuffix(b.Hostname(), "."))
+	return strings.EqualFold(a.Scheme, b.Scheme) && hostA == hostB && effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func stripSensitiveRedirectHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for k := range h {
+		if strings.EqualFold(k, "Authorization") ||
+			strings.EqualFold(k, "Proxy-Authorization") ||
+			strings.EqualFold(k, "Cookie") ||
+			strings.EqualFold(k, "X-API-Key") ||
+			strings.EqualFold(k, "api-key") {
+			delete(h, k)
+		}
+	}
+}
+
+func policyAllowsCloudMetadata(p *Policy) bool {
+	if p == nil || p.mode != ModeEnforce {
+		return true
+	}
+	if p.parent != nil && p.parent.mode != ModeOff && !policyAllowsCloudMetadata(p.parent) {
+		return false
+	}
+	for _, rule := range p.rules.cidrs {
+		for _, meta := range cloudMetadataPrefixes {
+			if rule.prefix.Overlaps(meta) {
+				return true
+			}
+		}
+		if rule.prefix.Overlaps(nat64WellKnownPrefix) || rule.prefix.Overlaps(nat64LocalUsePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // HTTPClient returns an *http.Client that enforces the Guard on request URLs,
 // resolved IPs (anti-DNS-rebinding), and HTTP redirects.
 func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
@@ -569,22 +659,7 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		return &http.Client{Timeout: timeout}
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	var baseTransport *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-		baseTransport = dt.Clone()
-	} else {
-		baseTransport = &http.Transport{
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
-	}
-	// Never inherit http.ProxyFromEnvironment: outbound proxies bypass
-	// DialContext IP validation and enable SSRF/allowlist evasion.
-	baseTransport.Proxy = nil
-	baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		policy, err := g.EffectivePolicy(ctx)
 		if err != nil {
 			return nil, err
@@ -647,7 +722,35 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		return nil, lastErr
 	}
 
-	rt := &guardedRoundTripper{guard: g, base: baseTransport}
+	newTransport := func() *http.Transport {
+		var tr *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{
+				ForceAttemptHTTP2:     true,
+				MaxIdleConns:          100,
+				IdleConnTimeout:       90 * time.Second,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
+			}
+		}
+		// Never inherit http.ProxyFromEnvironment: outbound proxies bypass
+		// DialContext IP validation and enable SSRF/allowlist evasion.
+		tr.Proxy = nil
+		tr.DialContext = dialContext
+		return tr
+	}
+
+	// Isolate keep-alive TCP connection pools by effective security posture so a
+	// request under DenyPrivateIPs=true (or ModeEnforce) can never reuse an idle
+	// connection opened under DenyPrivateIPs=false, ModeAudit, or ModeOff.
+	rt := &guardedRoundTripper{
+		guard:      g,
+		base:       newTransport(),
+		strict:     newTransport(),
+		permissive: newTransport(),
+	}
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: rt,
@@ -655,27 +758,69 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 			if len(via) >= maxRedirects {
 				return errors.New("stopped after maximum redirects")
 			}
-			_, err := g.ValidateURL(req.Context(), req.URL.String())
-			return err
+			if len(via) > 0 && (!sameOrigin(via[0].URL, req.URL) || !sameOrigin(via[len(via)-1].URL, req.URL)) {
+				stripSensitiveRedirectHeaders(req.Header)
+			}
+			targetURL := req.URL.String()
+			if _, err := g.ValidateURL(req.Context(), targetURL); err != nil {
+				return err
+			}
+			// Mark this exact target URL as already validated so RoundTrip does
+			// not double-fire g.hook for the same redirect hop.
+			*req = *req.WithContext(context.WithValue(req.Context(), redirectValidatedURLKey{}, targetURL))
+			return nil
 		},
 	}
 }
 
 type guardedRoundTripper struct {
-	guard *Guard
-	base  http.RoundTripper
+	guard      *Guard
+	base       http.RoundTripper // enforce + denyPrivateIPs=false (no metadata allowlisted)
+	strict     http.RoundTripper // enforce + denyPrivateIPs=true
+	permissive http.RoundTripper // off / audit / metadata-allowlisted
+}
+
+func (rt *guardedRoundTripper) selectTransport(policy *Policy) http.RoundTripper {
+	if policy == nil || policy.Mode() != ModeEnforce {
+		if rt.permissive != nil {
+			return rt.permissive
+		}
+		return rt.base
+	}
+	if policy.DenyPrivateIPs() {
+		if rt.strict != nil {
+			return rt.strict
+		}
+		return rt.base
+	}
+	if policyAllowsCloudMetadata(policy) {
+		if rt.permissive != nil {
+			return rt.permissive
+		}
+		return rt.base
+	}
+	return rt.base
 }
 
 func (rt *guardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if _, err := rt.guard.ValidateURL(req.Context(), req.URL.String()); err != nil {
+	policy, err := rt.guard.EffectivePolicy(req.Context())
+	if err != nil {
 		return nil, err
 	}
-	return rt.base.RoundTrip(req)
+	targetURL := req.URL.String()
+	if prev, ok := req.Context().Value(redirectValidatedURLKey{}).(string); !ok || prev != targetURL {
+		if _, err := rt.guard.validateURLWithPolicy(req.Context(), policy, targetURL); err != nil {
+			return nil, err
+		}
+	}
+	return rt.selectTransport(policy).RoundTrip(req)
 }
 
 func (rt *guardedRoundTripper) CloseIdleConnections() {
-	if closer, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
-		closer.CloseIdleConnections()
+	for _, tr := range []http.RoundTripper{rt.base, rt.strict, rt.permissive} {
+		if closer, ok := tr.(interface{ CloseIdleConnections() }); ok {
+			closer.CloseIdleConnections()
+		}
 	}
 }
 

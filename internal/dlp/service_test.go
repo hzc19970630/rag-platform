@@ -151,3 +151,62 @@ func TestDLPServiceCRUDStagesAndAudit(t *testing.T) {
 		t.Fatalf("unexpected masked batch texts: %+v", batchRes.Texts)
 	}
 }
+
+func TestServiceOutputDLPActiveInvalidatesImmediatelyOnUpsert(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.KnowledgeBase{}, &models.DLPPolicy{}, &models.AuditLog{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "t-1", Name: "Fin", CreatedAt: now})
+	db.Create(&models.User{ID: "u-admin", Email: "a@fin.test", DisplayName: "Admin", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "t-1", UserID: "u-admin", Role: "admin", CreatedAt: now})
+	db.Create(&models.KnowledgeBase{ID: "kb-1", TenantID: "t-1", OwnerID: "u-admin", Name: "KB1", CreatedAt: now, UpdatedAt: now})
+	db.Create(&models.KnowledgeBase{ID: "kb-2", TenantID: "t-1", OwnerID: "u-admin", Name: "KB2", CreatedAt: now, UpdatedAt: now})
+
+	svc := NewService(db, nil)
+	ctx := context.Background()
+	admin := authz.Principal{TenantID: "t-1", SubjectID: "u-admin"}
+
+	// Prime cache with disabled/absent policy.
+	active, err := svc.OutputDLPActive(ctx, "t-1", "kb-1")
+	if err != nil || active {
+		t.Fatalf("expected inactive initially, got active=%v err=%v", active, err)
+	}
+
+	// Enable output DLP on tenant default — must invalidate immediately (no 30s staleness).
+	if _, err := svc.UpsertPolicy(ctx, admin, UpsertInput{
+		Enabled:       true,
+		Mode:          ModeMask,
+		ApplyOnOutput: true,
+	}); err != nil {
+		t.Fatalf("UpsertPolicy enable: %v", err)
+	}
+	active, err = svc.OutputDLPActive(ctx, "t-1", "kb-1")
+	if err != nil || !active {
+		t.Fatalf("expected OutputDLPActive=true immediately after enable, got active=%v err=%v", active, err)
+	}
+
+	// Override KB to disable output screening — must reflect immediately for kb-1 while staying true for kb-2.
+	if _, err := svc.UpsertPolicy(ctx, admin, UpsertInput{
+		KnowledgeBaseID: "kb-1",
+		Enabled:         true,
+		Mode:            ModeBlock,
+		ApplyOnIngest:   true,
+		ApplyOnOutput:   false,
+	}); err != nil {
+		t.Fatalf("UpsertPolicy kb override: %v", err)
+	}
+	if active, err := svc.OutputDLPActive(ctx, "t-1", "kb-1"); err != nil || active {
+		t.Fatalf("expected OutputDLPActive=false for kb-1 override, got active=%v err=%v", active, err)
+	}
+	if active, err := svc.OutputDLPActive(ctx, "t-1", "kb-2"); err != nil || !active {
+		t.Fatalf("expected OutputDLPActive=true for kb-2 default, got active=%v err=%v", active, err)
+	}
+}

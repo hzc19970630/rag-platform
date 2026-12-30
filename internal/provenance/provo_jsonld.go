@@ -125,6 +125,9 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 		"rag:citationCount":        len(p.Citations),
 		"rag:authorizationVersion": p.Answer.AuthorizationScopeVersion,
 	}
+	if p.Answer.DigestAlg != "" {
+		ansNode["rag:digestAlg"] = p.Answer.DigestAlg
+	}
 	if len(citationURIs) > 0 {
 		ansNode["wasDerivedFrom"] = citationURIs
 	}
@@ -150,6 +153,9 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 			"generatedAtTime":   formatDateTime(p.Question.CreatedAt),
 			"rag:contentSha256": p.Question.ContentSHA256,
 			"rag:contentLength": p.Question.ContentLength,
+		}
+		if p.Question.DigestAlg != "" {
+			qNode["rag:digestAlg"] = p.Question.DigestAlg
 		}
 		if p.Question.UserID != "" {
 			qNode["wasAttributedTo"] = addAgent(urn("user", p.Question.UserID), "prov:Person", p.Question.UserID)
@@ -225,6 +231,9 @@ func buildAnswerGraphNodes(p AnswerProvenance) []map[string]any {
 		}
 		if c.QuoteSHA256 != "" {
 			citNode["rag:quoteSha256"] = c.QuoteSHA256
+			if c.DigestAlg != "" {
+				citNode["rag:digestAlg"] = c.DigestAlg
+			}
 		}
 		if c.Quote != "" {
 			citNode["rag:quote"] = c.Quote

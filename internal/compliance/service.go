@@ -287,7 +287,10 @@ func (s *Service) Status(ctx context.Context, principal authz.Principal) (Status
 
 // RotateCredentials re-encrypts all stored connector credentials and model
 // provider API keys belonging to the caller's tenant using the active KEK/key
-// in a single linear O(n) pass. Requires tenant owner role.
+// in a single linear O(n) pass. External KMS DecryptContext/EncryptContext
+// calls run outside DB write transactions, and writes use optimistic compare on
+// the previous ciphertext so DB locks are never held across KMS latency and
+// concurrent credential updates are never overwritten. Requires tenant owner role.
 func (s *Service) RotateCredentials(ctx context.Context, principal authz.Principal) (RotationReport, error) {
 	if err := s.requireRole(ctx, principal, true); err != nil {
 		return RotationReport{}, err
@@ -302,66 +305,114 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 	}
 	provider, keyID := s.cipher.ActiveKeyRef()
 	report := RotationReport{
-		Provider:    provider,
-		KeyID:       keyID,
-		CompletedAt: time.Now().UTC(),
+		Provider: provider,
+		KeyID:    keyID,
 	}
 
-	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		var connectors []models.Connector
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Find(&connectors).Error; err != nil {
+	// Phase 1: snapshot candidate encrypted rows inside a short read transaction.
+	var connectors []models.Connector
+	var providers []models.ModelProvider
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Select("id, credential_ref").
+			Find(&connectors).Error; err != nil {
 			return fmt.Errorf("load connectors for rotation: %w", err)
 		}
-		for _, conn := range connectors {
-			if strings.TrimSpace(conn.CredentialRef) == "" {
-				continue
-			}
-			if !s.cipher.NeedsRotation(conn.CredentialRef) {
-				report.SkippedAlreadyFresh++
-				continue
-			}
-			plain, err := s.cipher.DecryptContext(ctx, conn.CredentialRef)
-			if err != nil {
-				return fmt.Errorf("decrypt connector %s: %w", conn.ID, err)
-			}
-			reencrypted, err := s.cipher.EncryptContext(ctx, plain)
-			if err != nil {
-				return fmt.Errorf("re-encrypt connector %s: %w", conn.ID, err)
-			}
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Model(&models.Connector{}).Where("id = ?", conn.ID).
-				Updates(map[string]any{"credential_ref": reencrypted, "updated_at": report.CompletedAt}).Error; err != nil {
-				return fmt.Errorf("save rotated connector %s: %w", conn.ID, err)
-			}
-			report.RotatedConnectors++
-		}
-
-		var providers []models.ModelProvider
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Find(&providers).Error; err != nil {
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Select("id, api_key_cipher").
+			Find(&providers).Error; err != nil {
 			return fmt.Errorf("load model providers for rotation: %w", err)
 		}
-		for _, mp := range providers {
-			if strings.TrimSpace(mp.APIKeyCipher) == "" {
-				continue
+		return nil
+	}); err != nil {
+		return RotationReport{}, err
+	}
+
+	// Phase 2: decrypt and re-encrypt via KMS/keyring completely outside any DB
+	// transaction so row locks and DB connections are not held across network I/O.
+	type rotatedSecret struct {
+		id        string
+		oldCipher string
+		newCipher string
+	}
+	rotatedConnectors := make([]rotatedSecret, 0)
+	for _, conn := range connectors {
+		if strings.TrimSpace(conn.CredentialRef) == "" {
+			continue
+		}
+		if !s.cipher.NeedsRotation(conn.CredentialRef) {
+			report.SkippedAlreadyFresh++
+			continue
+		}
+		plain, err := s.cipher.DecryptContext(ctx, conn.CredentialRef)
+		if err != nil {
+			return RotationReport{}, fmt.Errorf("decrypt connector %s: %w", conn.ID, err)
+		}
+		reencrypted, err := s.cipher.EncryptContext(ctx, plain)
+		clear(plain)
+		if err != nil {
+			return RotationReport{}, fmt.Errorf("re-encrypt connector %s: %w", conn.ID, err)
+		}
+		rotatedConnectors = append(rotatedConnectors, rotatedSecret{
+			id:        conn.ID,
+			oldCipher: conn.CredentialRef,
+			newCipher: reencrypted,
+		})
+	}
+
+	rotatedProviders := make([]rotatedSecret, 0)
+	for _, mp := range providers {
+		if strings.TrimSpace(mp.APIKeyCipher) == "" {
+			continue
+		}
+		if !s.cipher.NeedsRotation(mp.APIKeyCipher) {
+			report.SkippedAlreadyFresh++
+			continue
+		}
+		plain, err := s.cipher.DecryptContext(ctx, mp.APIKeyCipher)
+		if err != nil {
+			return RotationReport{}, fmt.Errorf("decrypt model provider %s: %w", mp.ID, err)
+		}
+		reencrypted, err := s.cipher.EncryptContext(ctx, plain)
+		clear(plain)
+		if err != nil {
+			return RotationReport{}, fmt.Errorf("re-encrypt model provider %s: %w", mp.ID, err)
+		}
+		rotatedProviders = append(rotatedProviders, rotatedSecret{
+			id:        mp.ID,
+			oldCipher: mp.APIKeyCipher,
+			newCipher: reencrypted,
+		})
+	}
+
+	// Phase 3: apply rotated ciphertexts in a short write transaction using
+	// optimistic compare-and-swap on the previous ciphertext.
+	report.CompletedAt = time.Now().UTC()
+	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		for _, item := range rotatedConnectors {
+			res := tenantdb.MustScoped(tx, principal.TenantID).
+				Model(&models.Connector{}).
+				Where("id = ? AND credential_ref = ?", item.id, item.oldCipher).
+				Updates(map[string]any{"credential_ref": item.newCipher, "updated_at": report.CompletedAt})
+			if res.Error != nil {
+				return fmt.Errorf("save rotated connector %s: %w", item.id, res.Error)
 			}
-			if !s.cipher.NeedsRotation(mp.APIKeyCipher) {
-				report.SkippedAlreadyFresh++
-				continue
+			if res.RowsAffected > 0 {
+				report.RotatedConnectors++
 			}
-			plain, err := s.cipher.DecryptContext(ctx, mp.APIKeyCipher)
-			if err != nil {
-				return fmt.Errorf("decrypt model provider %s: %w", mp.ID, err)
+		}
+
+		for _, item := range rotatedProviders {
+			res := tenantdb.MustScoped(tx, principal.TenantID).
+				Model(&models.ModelProvider{}).
+				Where("id = ? AND api_key_cipher = ?", item.id, item.oldCipher).
+				Updates(map[string]any{"api_key_cipher": item.newCipher, "updated_at": report.CompletedAt})
+			if res.Error != nil {
+				return fmt.Errorf("save rotated model provider %s: %w", item.id, res.Error)
 			}
-			reencrypted, err := s.cipher.EncryptContext(ctx, plain)
-			if err != nil {
-				return fmt.Errorf("re-encrypt model provider %s: %w", mp.ID, err)
+			if res.RowsAffected > 0 {
+				report.RotatedProviders++
 			}
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Model(&models.ModelProvider{}).Where("id = ?", mp.ID).
-				Updates(map[string]any{"api_key_cipher": reencrypted, "updated_at": report.CompletedAt}).Error; err != nil {
-				return fmt.Errorf("save rotated model provider %s: %w", mp.ID, err)
-			}
-			report.RotatedProviders++
 		}
 
 		return tx.Create(&models.AuditLog{

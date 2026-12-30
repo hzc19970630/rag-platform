@@ -241,7 +241,7 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 		}
 		return q.Where("source_object_key IN ? OR normalized_key IN ?", lookupKeys, lookupKeys)
 	}
-	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
 		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 			return applyKeyFilter(tenantdb.MustScoped(tx, tenantID).
 				Select("id, tenant_id, knowledge_base_id, document_id")).
@@ -250,6 +250,12 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 			return fmt.Errorf("lookup object key for legal hold check: %w", err)
 		}
 	} else {
+		// Under RLSModeEnforce, an unscoped lookup without app.current_tenant_id
+		// returns 0 RLS-filtered rows on PostgreSQL and would silently allow
+		// deleting or overwriting a held non-canonical object. Fail closed.
+		if tenantdb.CurrentRLSMode() == tenantdb.RLSModeEnforce {
+			return fmt.Errorf("%w: non-canonical %s key %q requires tenant context under RLS enforce mode", apperror.ErrLegalHoldActive, verb, key)
+		}
 		if err := applyKeyFilter(tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard object deletion by non-canonical object key").
 			Select("id, tenant_id, knowledge_base_id, document_id")).
 			Find(&versions).Error; err != nil {

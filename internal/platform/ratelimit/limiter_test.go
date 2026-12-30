@@ -153,3 +153,43 @@ func TestMemoryLimiterPreservesThrottledAbuserUnderTwoHitSpray(t *testing.T) {
 		t.Fatal("zero-value MemoryLimiter first request should succeed")
 	}
 }
+
+func TestMemoryLimiterHighLimitFloodCannotEvictLowLimitAbuser(t *testing.T) {
+	now := time.Unix(4000, 0)
+	limiter := New(0)
+	limiter.now = func() time.Time { return now }
+	limiter.maxEntries = 20
+
+	// 1. Login brute-forcer exhausts strict limit=5.
+	for i := 0; i < 5; i++ {
+		if ok, _ := limiter.AllowWithLimit("login:198.51.100.7", 5); !ok {
+			t.Fatalf("login request %d should be allowed", i+1)
+		}
+	}
+	if ok, _ := limiter.AllowWithLimit("login:198.51.100.7", 5); ok {
+		t.Fatal("login abuser should now be throttled")
+	}
+
+	// 2. Strict single-shot endpoint abuser exhausts limit=1.
+	if ok, _ := limiter.AllowWithLimit("otp:198.51.100.8", 1); !ok {
+		t.Fatal("first otp request should be allowed")
+	}
+	if ok, _ := limiter.AllowWithLimit("otp:198.51.100.8", 1); ok {
+		t.Fatal("otp abuser should now be throttled")
+	}
+
+	// 3. Flood shared limiter with 200 distinct high-limit keys (limit=1000, 2 hits each).
+	for i := 0; i < 200; i++ {
+		key := fmt.Sprintf("api:203.0.113.%d", i)
+		limiter.AllowWithLimit(key, 1000)
+		limiter.AllowWithLimit(key, 1000)
+	}
+
+	// Neither throttled low-limit abuser may be evicted by high-limit callers!
+	if ok, _ := limiter.AllowWithLimit("login:198.51.100.7", 5); ok {
+		t.Fatal("high-limit flood evicted throttled limit=5 login brute-forcer")
+	}
+	if ok, _ := limiter.AllowWithLimit("otp:198.51.100.8", 1); ok {
+		t.Fatal("high-limit flood evicted throttled limit=1 abuser")
+	}
+}

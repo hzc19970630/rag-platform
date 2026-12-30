@@ -5,6 +5,7 @@ package inboxlease
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,14 +32,27 @@ const (
 // Owner lazily assigns one immutable identity to a worker. A worker built as a
 // zero-value struct (tests, tooling) still gets a unique owner on first use.
 type Owner struct {
-	once  sync.Once
+	mu    sync.Mutex
 	value string
 }
 
 func (o *Owner) Get() string {
-	o.once.Do(func() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.value == "" {
 		o.value = NewOwner()
-	})
+	}
+	return o.value
+}
+
+// Peek returns the assigned owner identity if Get has already been called, or
+// empty string if this owner has not claimed any lease yet.
+func (o *Owner) Peek() string {
+	if o == nil {
+		return ""
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	return o.value
 }
 
@@ -146,6 +160,38 @@ func inboxDB(db *gorm.DB) *gorm.DB {
 	return tenantdb.Unscoped(db, "inbox lease: task_inbox is scoped by idempotency key")
 }
 
+type parentTableCacheKey struct {
+	sqlDB *sql.DB
+	table string
+}
+
+var (
+	parentTableCacheMu sync.RWMutex
+	parentTableCache   = make(map[parentTableCacheKey]bool)
+)
+
+func hasParentTable(owner *gorm.DB, table string) bool {
+	sqlDB, err := owner.DB()
+	if err != nil || sqlDB == nil {
+		return owner.Migrator().HasTable(table)
+	}
+	key := parentTableCacheKey{sqlDB: sqlDB, table: table}
+	parentTableCacheMu.RLock()
+	exists, cached := parentTableCache[key]
+	parentTableCacheMu.RUnlock()
+	if cached {
+		return exists
+	}
+	exists = owner.Migrator().HasTable(table)
+	parentTableCacheMu.Lock()
+	if len(parentTableCache) > 256 {
+		clear(parentTableCache)
+	}
+	parentTableCache[key] = exists
+	parentTableCacheMu.Unlock()
+	return exists
+}
+
 // resolveTenant maps an idempotency key back to the tenant of its owning run.
 // Claim runs outside any request scope, so the value is copied onto the inbox
 // row instead of being read from app.tenant_id. checked reports whether the
@@ -160,7 +206,7 @@ func resolveTenant(ctx context.Context, db *gorm.DB, key string) (tenantID *stri
 	// the deliberate cross-tenant lookup that precedes knowing the tenant.
 	owner := tenantdb.Unscoped(db, "inbox lease: resolve owning run tenant")
 	for _, table := range []string{"pipeline_runs", "projection_runs"} {
-		if !owner.Migrator().HasTable(table) {
+		if !hasParentTable(owner, table) {
 			continue
 		}
 		checked = true
@@ -222,7 +268,8 @@ func Release(ctx context.Context, db *gorm.DB, key, owner string) error {
 }
 
 // Keep renews lease in the background until stop is called or ctx ends. When
-// the lease can no longer be renewed it invokes onLost exactly once and exits;
+// the lease can no longer be renewed — including when consecutive renewal
+// errors outlive the lease deadline — it invokes onLost exactly once and exits;
 // the caller should stop writing results for the task at that point.
 func Keep(ctx context.Context, db *gorm.DB, key string, lease Lease, onLost func()) func() {
 	done := make(chan struct{})
@@ -230,6 +277,7 @@ func Keep(ctx context.Context, db *gorm.DB, key string, lease Lease, onLost func
 	stop := func() {
 		once.Do(func() { close(done) })
 	}
+	leaseUntil := time.Now().Add(lease.ttl())
 	go func() {
 		ticker := time.NewTicker(lease.HeartbeatInterval())
 		defer ticker.Stop()
@@ -240,11 +288,18 @@ func Keep(ctx context.Context, db *gorm.DB, key string, lease Lease, onLost func
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				attemptStart := time.Now()
 				renewCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				renewed, err := Renew(renewCtx, db, key, lease)
 				cancel()
 				if err != nil {
 					slog.Warn("inbox_lease_renew_failed", "idempotency_key", key, "error", err)
+					if !time.Now().Before(leaseUntil) {
+						if onLost != nil {
+							onLost()
+						}
+						return
+					}
 					continue
 				}
 				if !renewed {
@@ -253,6 +308,7 @@ func Keep(ctx context.Context, db *gorm.DB, key string, lease Lease, onLost func
 					}
 					return
 				}
+				leaseUntil = attemptStart.Add(lease.ttl())
 			}
 		}
 	}()

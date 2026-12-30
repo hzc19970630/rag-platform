@@ -217,6 +217,9 @@ func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (Au
 		} else {
 			// Cap verification at the snapshot head.LastSeq so concurrent audit
 			// writes committed during scanning never trigger false tamper alerts.
+			// Enforce monotonic keyed-hash policy: once a keyed HMAC row appears,
+			// any subsequent unkeyed row is rejected as an algorithm downgrade.
+			seenKeyed := false
 			for cursor < head.LastSeq {
 				remaining := head.LastSeq - cursor
 				batchLimit := auditVerifyBatchSize
@@ -256,6 +259,16 @@ func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (Au
 						result.BrokenAtSeq = row.ChainSeq
 						result.BrokenReason = reason
 						break
+					}
+					isKeyed := persistence.IsKeyedAuditHashAlg(row.HashAlg)
+					if seenKeyed && !isKeyed {
+						result.Valid = false
+						result.BrokenAtSeq = row.ChainSeq
+						result.BrokenReason = "alg_downgrade_rejected"
+						break
+					}
+					if isKeyed {
+						seenKeyed = true
 					}
 					result.CheckedCount++
 					lastSeq = row.ChainSeq
