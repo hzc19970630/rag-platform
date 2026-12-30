@@ -25,6 +25,24 @@ def dev_headers(user_id: str = DEV_USER_ID, tenant_id: str = DEV_TENANT_ID) -> d
 DEV_HEADERS = dev_headers()
 
 
+CONTENT_TYPES_BY_EXT = {
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".html": "text/html",
+    ".htm": "text/html",
+}
+
+
+def content_type_for_filename(filename: str) -> str:
+    lower = filename.lower()
+    for ext, mime in CONTENT_TYPES_BY_EXT.items():
+        if lower.endswith(ext):
+            return mime
+    return "text/markdown"
+
+
 def multipart_body(
     filename: str,
     content: str,
@@ -112,7 +130,11 @@ class Client:
         self.headers["Authorization"] = f"Bearer {self.token}"
 
     def upload(self, knowledge_base_id: str, filename: str, content: str) -> dict:
-        body, content_type = multipart_body(filename, content)
+        body, content_type = multipart_body(
+            filename,
+            content,
+            content_type=content_type_for_filename(filename),
+        )
         status, payload = self.request(
             "POST",
             f"/api/v1/knowledge-bases/{knowledge_base_id}/documents",

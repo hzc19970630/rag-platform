@@ -72,7 +72,22 @@ class ClientTests(unittest.TestCase):
         headers = request_headers(request)
         self.assertEqual(request.get_method(), "POST")
         self.assertTrue(headers["content-type"].startswith("multipart/form-data; boundary="))
+        self.assertIn(b"Content-Type: text/markdown", request.data)
         self.assertEqual(payload["document"]["id"], "doc-1")
+
+    @mock.patch("evalkit.client.urllib.request.urlopen")
+    def test_upload_infers_mime_type_for_csv_and_txt(self, urlopen) -> None:
+        urlopen.side_effect = [
+            FakeResponse(202, json.dumps({"document": {"id": "doc-csv"}, "version": {"id": "v1"}}).encode()),
+            FakeResponse(202, json.dumps({"document": {"id": "doc-txt"}, "version": {"id": "v2"}}).encode()),
+        ]
+        client = Client("http://api")
+        client.upload("kb-1", "metrics.csv", "a,b\n1,2\n")
+        client.upload("kb-1", "contract.txt", "plain text")
+        csv_req = urlopen.call_args_list[0].args[0]
+        txt_req = urlopen.call_args_list[1].args[0]
+        self.assertIn(b"Content-Type: text/csv", csv_req.data)
+        self.assertIn(b"Content-Type: text/plain", txt_req.data)
 
     @mock.patch("evalkit.client.urllib.request.urlopen")
     def test_connection_failure_raises_instead_of_returning_a_status(self, urlopen) -> None:

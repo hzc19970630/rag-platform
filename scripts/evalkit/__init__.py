@@ -30,10 +30,12 @@ __all__ = [
     "DEV_TENANT_ID",
     "DEV_USER_ID",
     "DatasetError",
+    "IntegrityFinding",
     "PERMISSION_PROBES",
     "add_auth_arguments",
     "base_url_for_report",
     "dev_headers",
+    "evaluate_integrity",
     "load_set",
     "mean",
     "parse_actor_keys",
@@ -43,8 +45,17 @@ __all__ = [
     "resolve_report_path",
     "run_permission_probes",
     "validate_common",
+    "validate_integrity_file",
     "wait_document_ready",
     "wait_for",
     "wait_pipeline_status",
     "write_report",
 ]
+
+
+def __getattr__(name: str):
+    if name in {"IntegrityFinding", "evaluate_integrity", "validate_integrity_file"}:
+        from . import integrity
+
+        return getattr(integrity, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
