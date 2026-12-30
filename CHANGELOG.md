@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-30
+
 ### Added
 
 - **B25 本地 bootstrap 管理员（Break-Glass，默认关闭）**:
