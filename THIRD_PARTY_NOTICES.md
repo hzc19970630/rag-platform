@@ -8,12 +8,11 @@ license and copyright.
 
 - Go modules: `go.mod` and `go.sum`.
 - Frontend: `web/package.json` and `web/package-lock.json`.
-- Document reader: `services/docreader/requirements.txt`.
-- Container images and pinned digests: `deploy/docker-compose/docker-compose.yml`,
-  `Dockerfile`, and `services/docreader/Dockerfile`.
-- Release SBOMs: every GitHub Release includes CycloneDX SBOMs for the `api` and
-  `docreader` images. The SBOM is the authoritative component inventory for a
-  released artifact and records the image digest it describes.
+- Document reader: `services/docreader/requirements.txt` and `services/docreader/Dockerfile`.
+- Tablehouse columnar service: `services/tablehouse/requirements.txt` and `services/tablehouse/Dockerfile`.
+- SDKs: `sdk/typescript/package.json` and `sdk/python/pyproject.toml`.
+- Container images and pinned digests: `deploy/docker-compose/*.yml`, `deploy/helm/rag-platform/values.yaml`, `Dockerfile`, `Dockerfile.mcp`, `services/*/Dockerfile`, and `web/Dockerfile.prod`.
+- Release SBOMs: every GitHub Release includes CycloneDX SBOMs for the `api`, `docreader`, `tablehouse`, and `mcp` images. The SBOM is the authoritative component inventory for a released artifact and records the image digest it describes (if deploying optional `web/Dockerfile.prod`, generate an image SBOM for it separately).
 
 ## High-attention components
 
@@ -22,17 +21,18 @@ distribution. This table is an inventory, not a legal conclusion.
 
 | Component | License | Note |
 | --- | --- | --- |
-| ParadeDB (PostgreSQL image) | AGPL-3.0 | `paradedb/paradedb:v0.22.6-pg17` (PG 17.9), digest pinned; review AGPL obligations for your distribution model |
-| MinIO | AGPL-3.0 | Actual image is the `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` third-party build of upstream MinIO; review AGPL obligations and image provenance |
-| Valkey | BSD-3-Clause | `valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1` (Valkey 8.1.13, drop-in Redis replacement; `scripts/check_image_pins.sh` rejects RSALv2/SSPLv1 `redis:` images) |
+| ParadeDB (PostgreSQL image) | AGPL-3.0 | `paradedb/paradedb:v0.22.6-pg17` (PG `17.9`), digest pinned; review AGPL obligations for your distribution model |
+| MinIO (`pgsty/minio` fork) | AGPL-3.0 | `pgsty/minio:RELEASE.2026-08-04T00-00-00Z` built on `ubi9/ubi-micro` (`commit-id=d88f46cc...`, `/licenses/LICENSE` verified as `GNU AGPLv3`); external S3/OSS/OBS or non-AGPL S3 storage is selectable in production (`bundledDependencies.enabled=false`) |
+| Valkey | BSD-3-Clause | `valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1` (Valkey `8.1.13`, drop-in Redis replacement; `scripts/check_image_pins.sh` rejects RSALv2/SSPLv1 `redis:` images) |
+| Nginx Unprivileged (optional `web` container) | BSD-2-Clause (Nginx) + Alpine base | `nginxinc/nginx-unprivileged:1.27-alpine` in `web/Dockerfile.prod` when `web.enabled=true` in Helm |
 | Keycloak | Apache-2.0 | Optional local OIDC fixture |
 | pgvector | PostgreSQL License | Bundled with the PostgreSQL image |
-| Tesseract OCR (`tesseract-ocr`, `chi-sim`, `eng`) | Apache-2.0 | Bundled offline inside `docreader` image for pure-intranet CPU OCR (B42) |
-| `olefile` / `xlrd` | BSD-2-Clause / BSD-3-Clause | Pure-Python WPS legacy OLE2 / BIFF8 parsers in `docreader` (B42) |
+| Tesseract OCR (`tesseract-ocr`, `chi-sim`, `eng`) | Apache-2.0 | `tesseract 5.5.0`, bundled offline inside `docreader` image for pure-intranet CPU OCR (B42) |
+| `pypdfium2` / `pillow` / `olefile` / `xlrd` | BSD-3-Clause & Apache-2.0 / MIT-CMU / BSD | `docreader` PDF page renderer & WPS legacy OLE2 / BIFF8 parsers (`B7a`/`B42`) |
+| `fastapi` / `starlette` / `uvicorn` / `pyarrow` / `duckdb` | MIT / BSD-3-Clause / BSD-3-Clause / Apache-2.0 / MIT | `tablehouse` columnar Parquet/DuckDB service (`B39`) |
 | Go and npm dependencies | Mostly MIT, BSD, Apache-2.0 | See lockfiles and SBOM |
 
-Exact image digests and the 2026-11-12 runtime version check are recorded in
-[docs/licensing.md](docs/licensing.md).
+Exact image digests, container provenance inspection (`2026-12-30`), and non-AGPL storage substitution guidance are recorded in [docs/licensing.md](docs/licensing.md).
 
 See [docs/licensing.md](docs/licensing.md) for the current review notes and open
 questions. Commercial redistribution requires a legal review of the components
