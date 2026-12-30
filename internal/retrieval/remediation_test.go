@@ -209,3 +209,137 @@ func TestRRFusionPreservesExtraChannelsAndAvoidsFusionKeyCollision(t *testing.T)
 		t.Fatalf("derived candidates must preserve backing evidence ChunkID: wiki=%q rel=%q", wikiCand.ChunkID, relCand.ChunkID)
 	}
 }
+
+type staticReranker struct {
+	scores map[string]float64
+}
+
+func (r staticReranker) Name() string { return "static-reranker" }
+
+func (r staticReranker) Rerank(_ context.Context, _ string, candidates []Candidate) ([]Candidate, error) {
+	out := make([]Candidate, len(candidates))
+	copy(out, candidates)
+	for i := range out {
+		if score, ok := r.scores[out[i].ChunkID]; ok {
+			v := score
+			out[i].RerankScore = &v
+		}
+	}
+	SortCandidates(out)
+	return out, nil
+}
+
+type scriptedExpander struct {
+	extra []Candidate
+}
+
+func (e scriptedExpander) Expand(_ context.Context, _ RecallRequest, selected []Candidate, _ ExpansionOptions) ([]Candidate, error) {
+	out := make([]Candidate, 0, len(selected)+len(e.extra))
+	out = append(out, selected...)
+	out = append(out, e.extra...)
+	return out, nil
+}
+
+func TestRerankWithExpansionPreservesScaleForPositiveAndNegativeLogits(t *testing.T) {
+	runCase := func(t *testing.T, scores map[string]float64, wantOrder []string) {
+		t.Helper()
+		keyword := &fakeKeywordSearcher{
+			hits: []Hit{
+				{ChunkID: "anchor-b", DocumentID: "doc-b", DocumentVersionID: "ver-b", KnowledgeBaseID: "kb-1", ParentID: "parent-b", Content: "b text", Score: 0.9, Rank: 1},
+				{ChunkID: "anchor-a", DocumentID: "doc-a", DocumentVersionID: "ver-a", KnowledgeBaseID: "kb-1", ParentID: "parent-a", Content: "a text", Score: 0.5, Rank: 2},
+			},
+		}
+		expander := scriptedExpander{
+			extra: []Candidate{
+				// Expanded parent & neighbor arrive with RerankScore == nil and positive RRF-scale Score (~0.008).
+				{ChunkID: "parent-a", DocumentID: "doc-a", DocumentVersionID: "ver-a", KnowledgeBaseID: "kb-1", Content: "parent of a", Score: 0.008, Channels: []string{ChannelParent}},
+				{ChunkID: "neighbor-b", DocumentID: "doc-b", DocumentVersionID: "ver-b", KnowledgeBaseID: "kb-1", Content: "neighbor of b", Score: 0.012, Channels: []string{ChannelNeighbor}},
+			},
+		}
+		params := baseParams()
+		params.RerankEnabled = true
+		params.RerankThreshold = -10
+		params.TopK = 4
+		params.ExpansionScoreFactor = 0.5
+		service := NewService(Options{
+			Keyword:  keyword,
+			Reranker: staticReranker{scores: scores},
+			Expander: expander,
+			Defaults: params,
+		})
+		set, err := service.Retrieve(context.Background(), authz.AuthorizationScope{
+			TenantID: "tenant-1", KnowledgeBaseIDs: []string{"kb-1"}, ACLVersion: "1",
+		}, QueryInput{Query: "test query", KnowledgeBaseID: "kb-1"})
+		if err != nil {
+			t.Fatalf("Retrieve: %v", err)
+		}
+		if len(set.Items) != len(wantOrder) {
+			t.Fatalf("items = %d, want %d: %+v", len(set.Items), len(wantOrder), set.Items)
+		}
+		for i, want := range wantOrder {
+			if set.Items[i].ChunkID != want {
+				t.Fatalf("position %d = %q (rerank=%v, score=%v), want %q; full=%+v",
+					i, set.Items[i].ChunkID, set.Items[i].RerankScore, set.Items[i].Score, want, set.Items)
+			}
+			if set.Items[i].RerankScore == nil {
+				t.Fatalf("candidate %q missing propagated RerankScore", set.Items[i].ChunkID)
+			}
+		}
+	}
+
+	// Positive reranker scores: anchor-a (0.9) > parent-a (0.45) > anchor-b (0.2) > neighbor-b (0.1).
+	t.Run("positive probabilities", func(t *testing.T) {
+		runCase(t, map[string]float64{"anchor-a": 0.9, "anchor-b": 0.2}, []string{"anchor-a", "parent-a", "anchor-b", "neighbor-b"})
+	})
+
+	// Negative cross-encoder logits: positive RRF-scale expanded chunks MUST NOT leapfrog anchors!
+	// anchor-a (-0.5) > parent-a (-0.75) > anchor-b (-2.0) > neighbor-b (-3.0).
+	t.Run("negative cross-encoder logits", func(t *testing.T) {
+		runCase(t, map[string]float64{"anchor-a": -0.5, "anchor-b": -2.0}, []string{"anchor-a", "parent-a", "anchor-b", "neighbor-b"})
+	})
+}
+
+type denyingAuthorizer struct {
+	denied map[string]bool
+}
+
+func (a denyingAuthorizer) FilterReadable(_ context.Context, _ authz.AuthorizationScope, refs []authz.ResourceRef) ([]authz.ResourceRef, error) {
+	kept := make([]authz.ResourceRef, 0, len(refs))
+	for _, ref := range refs {
+		if !a.denied[ref.ResourceID] {
+			kept = append(kept, ref)
+		}
+	}
+	return kept, nil
+}
+
+func TestRecheckAuthorizationBackfillsBeforeTopKAndChecksMultiSourceChunks(t *testing.T) {
+	keyword := &fakeKeywordSearcher{
+		hits: []Hit{
+			{ChunkID: "c1-revoked", DocumentID: "d1", DocumentVersionID: "v1", KnowledgeBaseID: "kb-1", Content: "revoked 1", Score: 10, Rank: 1},
+			{ChunkID: "c2-revoked", DocumentID: "d2", DocumentVersionID: "v2", KnowledgeBaseID: "kb-1", Content: "revoked 2", Score: 9, Rank: 2},
+			{ChunkID: "c3-ok", FusionKey: "wiki:mixed", SourceChunkIDs: []string{"c3-ok", "c-secret"}, DocumentID: "d3", DocumentVersionID: "v3", KnowledgeBaseID: "kb-1", Content: "mixed wiki", Score: 8, Rank: 3},
+			{ChunkID: "c4-ok", DocumentID: "d4", DocumentVersionID: "v4", KnowledgeBaseID: "kb-1", Content: "readable 4", Score: 7, Rank: 4},
+			{ChunkID: "c5-ok", DocumentID: "d5", DocumentVersionID: "v5", KnowledgeBaseID: "kb-1", Content: "readable 5", Score: 6, Rank: 5},
+		},
+	}
+	params := baseParams()
+	params.TopK = 2
+	service := NewService(Options{
+		Keyword:  keyword,
+		Authz:    denyingAuthorizer{denied: map[string]bool{"c1-revoked": true, "c2-revoked": true, "c-secret": true}},
+		Defaults: params,
+	})
+	set, err := service.Retrieve(context.Background(), authz.AuthorizationScope{
+		TenantID: "tenant-1", KnowledgeBaseIDs: []string{"kb-1"}, ACLVersion: "1",
+	}, QueryInput{Query: "backfill", KnowledgeBaseID: "kb-1"})
+	if err != nil {
+		t.Fatalf("Retrieve: %v", err)
+	}
+	if set.DroppedByAuthorization != 3 {
+		t.Fatalf("DroppedByAuthorization = %d, want 3 (c1-revoked, c2-revoked, and multi-source wiki:mixed)", set.DroppedByAuthorization)
+	}
+	if len(set.Items) != 2 || set.Items[0].ChunkID != "c4-ok" || set.Items[1].ChunkID != "c5-ok" {
+		t.Fatalf("post-authz backfill failed before TopK: got %+v, want [c4-ok c5-ok]", set.Items)
+	}
+}

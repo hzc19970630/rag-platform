@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/hzc19970630/rag-platform/internal/agenttools"
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
@@ -315,5 +316,165 @@ func TestToolsEnabledRequiresCapableModel(t *testing.T) {
 	service.chat = &scriptedChatter{supports: true}
 	if !service.toolsEnabled(context.Background(), authz.AuthorizationScope{}, "kb-1", "") {
 		t.Fatal("capable model with enabled runtime should enable tools")
+	}
+}
+
+func TestGenerateWithToolsUsesAutoToolChoiceForNonTableQueries(t *testing.T) {
+	promptRegistry, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	cases := []struct {
+		name           string
+		query          string
+		wantToolChoice string
+	}{
+		{name: "plain non-table prose question", query: "公司年假审批流程说明", wantToolChoice: "auto"},
+		{name: "english non-table question", query: "deployment architecture overview", wantToolChoice: "auto"},
+		{name: "high-confidence aggregate query", query: "表格 1 的金额总和", wantToolChoice: "required"},
+		{name: "high-confidence lookup query", query: "列出所有订单记录", wantToolChoice: "required"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chatter := &scriptedChatter{
+				supports:  true,
+				responses: []model.ChatResponse{{Text: "回答 [1]"}},
+			}
+			service := &Service{
+				chat: chatter, tools: &fakeRuntime{registry: toolRegistry(t), enabled: true},
+				toolRounds: 2, toolCalls: 4, prompts: promptRegistry,
+			}
+			ev := retrieval.EvidenceSet{
+				SchemaVersion: retrieval.SchemaEvidenceSet,
+				Items:         []retrieval.Candidate{{ChunkID: "c1", DocumentID: "d1", KnowledgeBaseID: "kb-1", Content: "context"}},
+			}
+			_, _, err := service.generateWithTools(
+				context.Background(), tc.query, NewRegistry(ev), ev,
+				nil, "", authz.Principal{}, authz.AuthorizationScope{}, "kb-1",
+				func(string, map[string]any) error { return nil },
+			)
+			if err != nil {
+				t.Fatalf("generateWithTools(%q): %v", tc.query, err)
+			}
+			if len(chatter.requests) != 1 {
+				t.Fatalf("requests = %d, want 1", len(chatter.requests))
+			}
+			if got := chatter.requests[0].ToolChoice; got != tc.wantToolChoice {
+				t.Fatalf("query %q ToolChoice = %q, want %q", tc.query, got, tc.wantToolChoice)
+			}
+		})
+	}
+}
+
+type failingFinalChatter struct {
+	requests  []model.ChatRequest
+	responses []model.ChatResponse
+	finalErr  error
+}
+
+func (c *failingFinalChatter) Name() string        { return "failing-final" }
+func (c *failingFinalChatter) SupportsTools() bool { return true }
+
+func (c *failingFinalChatter) Complete(_ context.Context, request model.ChatRequest) (model.ChatResponse, error) {
+	c.requests = append(c.requests, request)
+	idx := len(c.requests) - 1
+	if idx < len(c.responses) {
+		return c.responses[idx], nil
+	}
+	return model.ChatResponse{}, c.finalErr
+}
+
+func TestGenerateWithToolsReturnsFinalSynthesisError(t *testing.T) {
+	promptRegistry, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	upstreamErr := context.DeadlineExceeded
+	chatter := &failingFinalChatter{
+		responses: []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{{ID: "call-1", Name: "table_query", Arguments: `{"question":"sum"}`}}},
+		},
+		finalErr: upstreamErr,
+	}
+	service := &Service{
+		chat: chatter, tools: &fakeRuntime{registry: toolRegistry(t), enabled: true},
+		toolRounds: 1, toolCalls: 4, prompts: promptRegistry,
+	}
+	_, _, err = service.generateWithTools(
+		context.Background(), "金额合计", NewRegistry(retrieval.EvidenceSet{}), retrieval.EvidenceSet{},
+		nil, "", authz.Principal{}, authz.AuthorizationScope{}, "kb-1",
+		func(string, map[string]any) error { return nil },
+	)
+	if !errors.Is(err, upstreamErr) {
+		t.Fatalf("final synthesis error = %v, want %v", err, upstreamErr)
+	}
+}
+
+type fakeToolDLP struct {
+	block bool
+}
+
+func (d fakeToolDLP) ProcessQuery(_ context.Context, _, _, _, text string) (string, error) {
+	return text, nil
+}
+
+func (d fakeToolDLP) ProcessOutput(_ context.Context, _, _, _, text string) (string, error) {
+	if d.block {
+		return "", apperror.ErrDLPBlocked
+	}
+	return strings.ReplaceAll(text, "300", "[MASKED]"), nil
+}
+
+func TestGenerateWithToolsRoutesToolEvidenceThroughDLP(t *testing.T) {
+	promptRegistry, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	chatter := &scriptedChatter{
+		supports: true,
+		responses: []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{{ID: "call-1", Name: "table_query", Arguments: `{"question":"sum"}`}}},
+			{Text: "合计是 [MASKED] [1]"},
+		},
+	}
+	service := &Service{
+		chat: chatter, tools: &fakeRuntime{registry: toolRegistry(t), enabled: true},
+		toolRounds: 3, toolCalls: 8, prompts: promptRegistry, dlp: fakeToolDLP{},
+	}
+	_, ev, err := service.generateWithTools(
+		context.Background(), "金额合计", NewRegistry(retrieval.EvidenceSet{}), retrieval.EvidenceSet{},
+		nil, "", authz.Principal{TenantID: "t1", SubjectID: "u1"}, authz.AuthorizationScope{}, "kb-1",
+		func(string, map[string]any) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("generateWithTools with DLP masking: %v", err)
+	}
+	if len(ev.Items) != 1 || strings.Contains(ev.Items[0].Content, "300") || !strings.Contains(ev.Items[0].Content, "[MASKED]") {
+		t.Fatalf("tool evidence was not masked by DLP: %+v", ev.Items)
+	}
+	toolTurn := chatter.requests[1].History[len(chatter.requests[1].History)-1]
+	if strings.Contains(toolTurn.Content, "300") || !strings.Contains(toolTurn.Content, "[MASKED]") {
+		t.Fatalf("tool turn injected raw unmasked content into LLM prompt: %q", toolTurn.Content)
+	}
+
+	// Blocking DLP stops the tool loop with ErrDLPBlocked before sending to LLM.
+	blockingChatter := &scriptedChatter{
+		supports: true,
+		responses: []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{{ID: "call-1", Name: "table_query", Arguments: `{"question":"sum"}`}}},
+		},
+	}
+	service.chat = blockingChatter
+	service.dlp = fakeToolDLP{block: true}
+	_, _, err = service.generateWithTools(
+		context.Background(), "金额合计", NewRegistry(retrieval.EvidenceSet{}), retrieval.EvidenceSet{},
+		nil, "", authz.Principal{TenantID: "t1", SubjectID: "u1"}, authz.AuthorizationScope{}, "kb-1",
+		func(string, map[string]any) error { return nil },
+	)
+	if !errors.Is(err, apperror.ErrDLPBlocked) {
+		t.Fatalf("blocking DLP error = %v, want ErrDLPBlocked", err)
+	}
+	if len(blockingChatter.requests) != 1 {
+		t.Fatalf("blocked tool content must not be sent to a follow-up LLM turn, got %d requests", len(blockingChatter.requests))
 	}
 }

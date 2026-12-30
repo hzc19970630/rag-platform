@@ -116,6 +116,13 @@ func (s *Service) searchScope(ctx context.Context, scope authz.AuthorizationScop
 	if !strategy.WikiEnabled {
 		return SearchResult{Query: query, Items: []KnowledgeHit{}}, nil
 	}
+	state, foundState, err := s.loadProjectionState(ctx, scope.TenantID, knowledgeBaseID)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	if foundState && state.InvalidatedAt != nil {
+		return SearchResult{Query: query, Items: []KnowledgeHit{}}, nil
+	}
 	limit := options.Limit
 	if limit <= 0 {
 		limit = 10
@@ -148,61 +155,115 @@ func (s *Service) searchScope(ctx context.Context, scope authz.AuthorizationScop
 		return SearchResult{Query: query, Items: []KnowledgeHit{}}, nil
 	}
 
-	versionIDs := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		versionIDs = append(versionIDs, candidate.hit.VersionID)
-	}
-	var rows []models.WikiPageSource
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).Where("wiki_page_version_id IN ?", versionIDs).Order("wiki_page_version_id, chunk_id").Find(&rows).Error; err != nil {
+	items, err := s.filterKnowledgeCandidates(ctx, scope, candidates, limit)
+	if err != nil {
 		return SearchResult{}, err
-	}
-	sourcesByVersion := map[string][]models.WikiPageSource{}
-	for _, row := range rows {
-		sourcesByVersion[row.WikiPageVersionID] = append(sourcesByVersion[row.WikiPageVersionID], row)
-	}
-
-	items := make([]KnowledgeHit, 0, len(candidates))
-	for _, candidate := range candidates {
-		sources := sourcesByVersion[candidate.hit.VersionID]
-		if len(sources) == 0 {
-			s.invalidatePage(ctx, scope.TenantID, candidate.hit.PageID)
-			continue
-		}
-		valid, err := s.validSourceChunks(ctx, sources)
-		if err != nil {
-			return SearchResult{}, err
-		}
-		if len(valid) != len(sources) {
-			s.invalidatePage(ctx, scope.TenantID, candidate.hit.PageID)
-			continue
-		}
-		refs := make([]authz.ResourceRef, 0, len(sources))
-		for _, source := range sources {
-			refs = append(refs, authz.ResourceRef{
-				TenantID: source.TenantID, KnowledgeBaseID: source.KnowledgeBaseID,
-				ResourceID: source.ChunkID, ResourceType: "chunk",
-			})
-		}
-		readable, err := s.authz.FilterReadable(ctx, scope, refs)
-		if err != nil {
-			return SearchResult{}, err
-		}
-		if len(readable) != len(refs) {
-			// One restricted source is enough to hide the whole page: the page
-			// inherits the intersection of all source permissions.
-			continue
-		}
-		candidate.hit.Sources = sources
-		items = append(items, candidate.hit)
-		if len(items) == limit {
-			break
-		}
 	}
 	joinStatus, err := s.joinStatus(ctx, knowledgeBase, strategy)
 	if err != nil {
 		return SearchResult{}, err
 	}
 	return SearchResult{Query: query, Items: items, Joined: joinStatus == JoinKnowledgeReady}, nil
+}
+
+// filterKnowledgeCandidates verifies source currency and caller authorization
+// in two batched queries across all fused candidates (1 evidence check + 1 ACL
+// filter) instead of querying per candidate in a loop.
+func (s *Service) filterKnowledgeCandidates(ctx context.Context, scope authz.AuthorizationScope, candidates []knowledgeCandidate, limit int) ([]KnowledgeHit, error) {
+	if len(candidates) == 0 {
+		return []KnowledgeHit{}, nil
+	}
+	versionIDs := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		versionIDs = append(versionIDs, candidate.hit.VersionID)
+	}
+	var rows []models.WikiPageSource
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
+		Where("wiki_page_version_id IN ?", versionIDs).
+		Order("wiki_page_version_id, chunk_id").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	sourcesByVersion := make(map[string][]models.WikiPageSource, len(candidates))
+	for _, row := range rows {
+		sourcesByVersion[row.WikiPageVersionID] = append(sourcesByVersion[row.WikiPageVersionID], row)
+	}
+
+	validChunks, err := s.validSourceChunks(ctx, rows)
+	if err != nil {
+		return nil, err
+	}
+
+	validCandidates := make([]knowledgeCandidate, 0, len(candidates))
+	allRefs := make([]authz.ResourceRef, 0, len(rows))
+	seenRef := make(map[string]struct{}, len(rows))
+	for _, candidate := range candidates {
+		sources := sourcesByVersion[candidate.hit.VersionID]
+		if len(sources) == 0 {
+			s.invalidatePage(ctx, scope.TenantID, candidate.hit.PageID)
+			continue
+		}
+		allCurrent := true
+		for _, source := range sources {
+			if !validChunks[source.ChunkID] {
+				allCurrent = false
+				break
+			}
+		}
+		if !allCurrent {
+			s.invalidatePage(ctx, scope.TenantID, candidate.hit.PageID)
+			continue
+		}
+		validCandidates = append(validCandidates, candidate)
+		for _, source := range sources {
+			key := source.KnowledgeBaseID + "\x00" + source.ChunkID
+			if _, exists := seenRef[key]; exists {
+				continue
+			}
+			seenRef[key] = struct{}{}
+			allRefs = append(allRefs, authz.ResourceRef{
+				TenantID:        source.TenantID,
+				KnowledgeBaseID: source.KnowledgeBaseID,
+				ResourceID:      source.ChunkID,
+				ResourceType:    "chunk",
+			})
+		}
+	}
+	if len(validCandidates) == 0 {
+		return []KnowledgeHit{}, nil
+	}
+
+	readableRefs, err := s.authz.FilterReadable(ctx, scope, allRefs)
+	if err != nil {
+		return nil, err
+	}
+	readableChunks := make(map[string]bool, len(readableRefs))
+	for _, ref := range readableRefs {
+		readableChunks[ref.ResourceID] = true
+	}
+
+	items := make([]KnowledgeHit, 0, len(validCandidates))
+	for _, candidate := range validCandidates {
+		sources := sourcesByVersion[candidate.hit.VersionID]
+		allReadable := true
+		for _, source := range sources {
+			if !readableChunks[source.ChunkID] {
+				// One restricted source is enough to hide the whole page: the
+				// page inherits the intersection of all source permissions.
+				allReadable = false
+				break
+			}
+		}
+		if !allReadable {
+			continue
+		}
+		candidate.hit.Sources = sources
+		items = append(items, candidate.hit)
+		if limit > 0 && len(items) == limit {
+			break
+		}
+	}
+	return items, nil
 }
 
 func (s *Service) searchKnowledgeKeyword(ctx context.Context, tenantID, knowledgeBaseID, query string, limit int) ([]KnowledgeHit, error) {
@@ -300,11 +361,30 @@ func fuseKnowledge(keywordHits, vectorHits []KnowledgeHit, rrfK int) []knowledge
 // validSourceChunks returns the ids of sources that still point at the current,
 // evidence-ready version and chunk. A missing id means the page is stale.
 func (s *Service) validSourceChunks(ctx context.Context, sources []models.WikiPageSource) (map[string]bool, error) {
+	valid := map[string]bool{}
+	if len(sources) == 0 {
+		return valid, nil
+	}
 	versionIDs := make([]string, 0, len(sources))
 	chunkIDs := make([]string, 0, len(sources))
+	seenVer := make(map[string]struct{}, len(sources))
+	seenChunk := make(map[string]struct{}, len(sources))
 	for _, source := range sources {
-		versionIDs = append(versionIDs, source.DocumentVersionID)
-		chunkIDs = append(chunkIDs, source.ChunkID)
+		if source.DocumentVersionID != "" {
+			if _, ok := seenVer[source.DocumentVersionID]; !ok {
+				seenVer[source.DocumentVersionID] = struct{}{}
+				versionIDs = append(versionIDs, source.DocumentVersionID)
+			}
+		}
+		if source.ChunkID != "" {
+			if _, ok := seenChunk[source.ChunkID]; !ok {
+				seenChunk[source.ChunkID] = struct{}{}
+				chunkIDs = append(chunkIDs, source.ChunkID)
+			}
+		}
+	}
+	if len(versionIDs) == 0 || len(chunkIDs) == 0 {
+		return valid, nil
 	}
 	var rows []struct {
 		DocumentVersionID string
@@ -321,7 +401,6 @@ func (s *Service) validSourceChunks(ctx context.Context, sources []models.WikiPa
 		Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("validate knowledge sources: %w", err)
 	}
-	valid := map[string]bool{}
 	for _, row := range rows {
 		valid[row.ChunkID] = true
 	}

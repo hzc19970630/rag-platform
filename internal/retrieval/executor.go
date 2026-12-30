@@ -2,12 +2,14 @@ package retrieval
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
-	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
 
 const (
@@ -72,15 +74,22 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 	var (
 		wait      sync.WaitGroup
 		mu        sync.Mutex
-		errs      []string
+		errs      []error
 		attempted int
 	)
 	run := func(channel RecallChannel) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("%s: panic: %v", channel.Name(), recovered))
+				mu.Unlock()
+			}
+		}()
 		result, err := channel.Recall(ctx, request, params)
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", channel.Name(), err))
+			errs = append(errs, fmt.Errorf("%s: %w", channel.Name(), err))
 			return
 		}
 		hits[channel.Name()] = result
@@ -112,8 +121,14 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 	if attempted == 0 {
 		return nil, fmt.Errorf("no retrieval channel is enabled for this knowledge base")
 	}
+	if ctx.Err() != nil {
+		if len(errs) > 0 {
+			return nil, fmt.Errorf("retrieval canceled: %w", errors.Join(append(errs, ctx.Err())...))
+		}
+		return nil, ctx.Err()
+	}
 	if len(errs) == attempted {
-		return nil, fmt.Errorf("all retrieval channels failed: %s", strings.Join(errs, "; "))
+		return nil, fmt.Errorf("all retrieval channels failed: %w", errors.Join(errs...))
 	}
 	fusion, ok := e.fusions[strings.ToLower(defaultString(plan.Fusion, FusionRRF))]
 	if !ok {
@@ -175,6 +190,7 @@ func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int)
 			candidate = &Candidate{
 				ChunkID:           hit.ChunkID,
 				FusionKey:         hit.FusionKey,
+				SourceChunkIDs:    appendUniqueStrings(nil, hit.SourceChunkIDs),
 				ChunkRevision:     hit.ChunkRevision,
 				DocumentID:        hit.DocumentID,
 				DocumentVersionID: hit.DocumentVersionID,
@@ -188,6 +204,8 @@ func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int)
 				SourcePath:        hit.SourcePath,
 			}
 			byID[key] = candidate
+		} else if len(hit.SourceChunkIDs) > 0 {
+			candidate.SourceChunkIDs = appendUniqueStrings(candidate.SourceChunkIDs, hit.SourceChunkIDs)
 		}
 		candidate.Score += 1.0 / float64(rrfK+rank)
 		switch channel {
@@ -225,6 +243,27 @@ func defaultString(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+func appendUniqueStrings(dst, src []string) []string {
+	if len(src) == 0 {
+		return dst
+	}
+	seen := make(map[string]struct{}, len(dst)+len(src))
+	for _, item := range dst {
+		seen[item] = struct{}{}
+	}
+	for _, item := range src {
+		if item == "" {
+			continue
+		}
+		if _, ok := seen[item]; ok {
+			continue
+		}
+		seen[item] = struct{}{}
+		dst = append(dst, item)
+	}
+	return dst
 }
 
 // KeywordChannel adapts a BM25 searcher to the recall channel contract.

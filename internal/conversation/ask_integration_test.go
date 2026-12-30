@@ -201,3 +201,244 @@ func newAskFixture(t *testing.T, answer string) (*Service, *gorm.DB, *fixedChatt
 	})
 	return service, db, chat
 }
+
+type streamingFixtureChatter struct {
+	chunks []string
+	model  string
+}
+
+func (c *streamingFixtureChatter) Name() string {
+	if c.model != "" {
+		return c.model
+	}
+	return "stream-chat"
+}
+
+func (c *streamingFixtureChatter) Complete(_ context.Context, _ model.ChatRequest) (model.ChatResponse, error) {
+	return model.ChatResponse{
+		Text:             strings.Join(c.chunks, ""),
+		Model:            c.Name(),
+		PromptTokens:     14,
+		CompletionTokens: 8,
+	}, nil
+}
+
+func (c *streamingFixtureChatter) StreamComplete(_ context.Context, _ model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+	for _, chunk := range c.chunks {
+		if onDelta != nil {
+			if err := onDelta(chunk); err != nil {
+				return model.ChatResponse{}, err
+			}
+		}
+	}
+	return model.ChatResponse{
+		Text:             strings.Join(c.chunks, ""),
+		Model:            c.Name(),
+		PromptTokens:     14,
+		CompletionTokens: 8,
+	}, nil
+}
+
+type maskingOnlyDLPGuard struct {
+	replaceFrom string
+	replaceTo   string
+}
+
+func (g maskingOnlyDLPGuard) ProcessQuery(_ context.Context, _, _, _, text string) (string, error) {
+	return text, nil
+}
+
+func (g maskingOnlyDLPGuard) ProcessOutput(_ context.Context, _, _, _, text string) (string, error) {
+	return strings.ReplaceAll(text, g.replaceFrom, g.replaceTo), nil
+}
+
+type policyAwareDLPGuard struct {
+	maskingOnlyDLPGuard
+	active bool
+	err    error
+}
+
+func (g policyAwareDLPGuard) OutputDLPActive(_ context.Context, _, _ string) (bool, error) {
+	return g.active, g.err
+}
+
+func TestAskStreamsIncrementalDeltasBeforeFinalValidatedAnswer(t *testing.T) {
+	service, _, _ := newAskFixture(t, "unused")
+	service.chat = &streamingFixtureChatter{
+		chunks: []string{"The answer ", "is 42 and fully grounded ", "in evidence [1]."},
+	}
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	conv, err := service.CreateConversation(context.Background(), principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "stream"})
+	if err != nil {
+		t.Fatalf("create conversation: %v", err)
+	}
+
+	var events []Event
+	result, err := service.Ask(context.Background(), principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-stream-ok",
+	}, func(event Event) error {
+		events = append(events, event)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if result.Status != AnswerCompleted || !result.Validation.Valid || len(result.Citations) != 1 {
+		t.Fatalf("unexpected streaming result: %+v", result)
+	}
+
+	var deltas []string
+	firstDeltaIdx, answerIdx, completeIdx := -1, -1, -1
+	for idx, ev := range events {
+		if idx > 0 && ev.Sequence != events[idx-1].Sequence+1 {
+			t.Fatalf("non-contiguous event sequence at %d: %+v", idx, events)
+		}
+		switch ev.Type {
+		case EventDelta:
+			if firstDeltaIdx == -1 {
+				firstDeltaIdx = idx
+			}
+			deltas = append(deltas, ev.Data["delta"].(string))
+		case EventAnswer:
+			answerIdx = idx
+		case EventComplete:
+			completeIdx = idx
+		}
+	}
+	if len(deltas) < 2 {
+		t.Fatalf("expected incremental delta events, got %#v", deltas)
+	}
+	if got := strings.Join(deltas, ""); got != result.Content {
+		t.Fatalf("joined deltas = %q, want %q", got, result.Content)
+	}
+	if !(firstDeltaIdx >= 0 && firstDeltaIdx < answerIdx && answerIdx < completeIdx) {
+		t.Fatalf("expected delta (%d) < answer (%d) < complete (%d)", firstDeltaIdx, answerIdx, completeIdx)
+	}
+}
+
+func TestAskSuppressesDeltasWhenDLPIsActive(t *testing.T) {
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+
+	t.Run("conservative guard without OutputDLPActive never leaks raw deltas", func(t *testing.T) {
+		service, _, _ := newAskFixture(t, "unused")
+		service.chat = &streamingFixtureChatter{
+			chunks: []string{"Secret phone ", "13800138000 ", "confirmed [1]."},
+		}
+		service.SetDLPGuard(maskingOnlyDLPGuard{replaceFrom: "13800138000", replaceTo: "[REDACTED]"})
+		conv, err := service.CreateConversation(context.Background(), principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "dlp-strict"})
+		if err != nil {
+			t.Fatalf("create conversation: %v", err)
+		}
+
+		var events []Event
+		result, err := service.Ask(context.Background(), principal, AskInput{
+			ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-dlp-strict",
+		}, func(event Event) error {
+			events = append(events, event)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ask: %v", err)
+		}
+		for _, ev := range events {
+			if ev.Type == EventDelta {
+				t.Fatalf("DLP-protected turn must not emit raw delta events: %+v", ev)
+			}
+		}
+		if strings.Contains(result.Content, "13800138000") || !strings.Contains(result.Content, "[REDACTED]") {
+			t.Fatalf("expected masked final answer, got %q", result.Content)
+		}
+	})
+
+	t.Run("policy-aware guard blocks deltas when active and allows deltas when inactive", func(t *testing.T) {
+		service, _, _ := newAskFixture(t, "unused")
+		service.chat = &streamingFixtureChatter{
+			chunks: []string{"The answer ", "is 42 and fully grounded ", "in evidence [1]."},
+		}
+		conv, err := service.CreateConversation(context.Background(), principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "dlp-aware"})
+		if err != nil {
+			t.Fatalf("create conversation: %v", err)
+		}
+
+		service.SetDLPGuard(policyAwareDLPGuard{active: true})
+		deltaCount := 0
+		if _, err := service.Ask(context.Background(), principal, AskInput{
+			ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-dlp-active",
+		}, func(event Event) error {
+			if event.Type == EventDelta {
+				deltaCount++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ask active dlp: %v", err)
+		}
+		if deltaCount != 0 {
+			t.Fatalf("expected 0 deltas when DLP output policy is active, got %d", deltaCount)
+		}
+
+		service.SetDLPGuard(policyAwareDLPGuard{active: false})
+		if _, err := service.Ask(context.Background(), principal, AskInput{
+			ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-dlp-inactive",
+		}, func(event Event) error {
+			if event.Type == EventDelta {
+				deltaCount++
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ask inactive dlp: %v", err)
+		}
+		if deltaCount == 0 {
+			t.Fatal("expected deltas to stream when DLP output policy is inactive")
+		}
+	})
+}
+
+func TestAskStreamingInvalidCitationsStillRefusesAnswer(t *testing.T) {
+	service, db, _ := newAskFixture(t, "unused")
+	service.chat = &streamingFixtureChatter{
+		chunks: []string{"The answer ", "is 42 [99]."},
+	}
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	conv, err := service.CreateConversation(context.Background(), principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "stream-refuse"})
+	if err != nil {
+		t.Fatalf("create conversation: %v", err)
+	}
+
+	var events []Event
+	result, err := service.Ask(context.Background(), principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-stream-invalid",
+	}, func(event Event) error {
+		events = append(events, event)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ask: %v", err)
+	}
+	if result.Status != AnswerRefused || result.ErrorCode != CodeCitationRejected {
+		t.Fatalf("invalid streamed citation must be refused: status=%s code=%s", result.Status, result.ErrorCode)
+	}
+	if strings.Contains(result.Content, "[99]") {
+		t.Fatalf("refused answer must not keep invalid citation text: %q", result.Content)
+	}
+	var sawDelta, sawRefusedAnswer bool
+	for _, ev := range events {
+		if ev.Type == EventDelta {
+			sawDelta = true
+		}
+		if ev.Type == EventAnswer {
+			if ev.Data["status"] == AnswerRefused && !strings.Contains(ev.Data["content"].(string), "[99]") {
+				sawRefusedAnswer = true
+			}
+		}
+	}
+	if !sawDelta || !sawRefusedAnswer {
+		t.Fatalf("expected provisional delta followed by refused answer event, sawDelta=%v sawRefusedAnswer=%v", sawDelta, sawRefusedAnswer)
+	}
+	var assistant models.Message
+	if err := db.Where("conversation_id = ? AND role = ?", conv.ID, MessageRoleAssistant).First(&assistant).Error; err != nil {
+		t.Fatalf("load assistant message: %v", err)
+	}
+	if assistant.Status != AnswerRefused || assistant.ErrorCode != CodeCitationRejected {
+		t.Fatalf("refusal was not persisted: %+v", assistant)
+	}
+}

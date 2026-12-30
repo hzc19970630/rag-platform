@@ -115,3 +115,88 @@ func TestFederatedSearchQuotasDedupeAndAuthorization(t *testing.T) {
 		t.Fatal("expected error when unscoped federated search exceeds MaxFederatedKnowledgeBases")
 	}
 }
+
+type federatedVectorStub struct {
+	lastReq RecallRequest
+}
+
+func (s *federatedVectorStub) SearchVector(_ context.Context, req RecallRequest, _ []float32) ([]Hit, error) {
+	s.lastReq = req
+	return []Hit{{ChunkID: "v1", DocumentID: "d1", KnowledgeBaseID: "kb-1", Content: "vec hit", Score: 0.9, Rank: 1}}, nil
+}
+
+type fixedEmbedderStub struct{}
+
+func (fixedEmbedderStub) Name() string   { return "stub-embed" }
+func (fixedEmbedderStub) Dimension() int { return 2 }
+func (fixedEmbedderStub) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+
+type recordingDLPGuard struct {
+	lastQueryKB string
+}
+
+func (g *recordingDLPGuard) ProcessQuery(_ context.Context, _, kbID, _, text string) (string, error) {
+	g.lastQueryKB = kbID
+	return text, nil
+}
+
+func (g *recordingDLPGuard) ProcessOutput(_ context.Context, _, _, _, text string) (string, error) {
+	return text, nil
+}
+
+func TestFederatedSearchOversamplesEmbeddingTopKAndPassesResolvedSingleKBToDLP(t *testing.T) {
+	vecStub := &federatedVectorStub{}
+	kwStub := &federatedKeywordStub{hits: []Hit{{ChunkID: "k1", DocumentID: "d1", KnowledgeBaseID: "kb-1", Content: "kw hit", Score: 1, Rank: 1}}}
+	dlp := &recordingDLPGuard{}
+	svc := NewService(Options{
+		Keyword:  kwStub,
+		Vector:   vecStub,
+		Embedder: fixedEmbedderStub{},
+		Defaults: Params{
+			TopK:              10,
+			KeywordTopK:       12,
+			EmbeddingTopK:     15,
+			ContextTokenLimit: 4000,
+			RRFK:              60,
+		},
+	})
+	svc.SetDLPGuard(dlp)
+	scope := authz.AuthorizationScope{
+		TenantID:         "tenant-a",
+		SubjectID:        "user-a",
+		KnowledgeBaseIDs: []string{"kb-1", "kb-2"},
+		ACLVersion:       "tenant:tenant-a:1",
+	}
+
+	// Federated search with MaxPerKnowledgeBase > 0 oversamples BOTH KeywordTopK and EmbeddingTopK.
+	if _, err := svc.Retrieve(context.Background(), scope, QueryInput{
+		Query:               "federated query",
+		KnowledgeBaseIDs:    []string{"kb-1", "kb-2"},
+		MaxPerKnowledgeBase: 2,
+	}); err != nil {
+		t.Fatalf("federated Retrieve: %v", err)
+	}
+	if kwStub.lastReq.TopK != 24 {
+		t.Fatalf("oversampled KeywordTopK = %d, want 24", kwStub.lastReq.TopK)
+	}
+	if vecStub.lastReq.TopK != 30 {
+		t.Fatalf("oversampled EmbeddingTopK = %d, want 30", vecStub.lastReq.TopK)
+	}
+
+	// Single KB passed via KnowledgeBaseIDs resolves singleKBID cleanly for DLP.
+	if _, err := svc.Retrieve(context.Background(), scope, QueryInput{
+		Query:            "single kb query",
+		KnowledgeBaseIDs: []string{"kb-2"},
+	}); err != nil {
+		t.Fatalf("single-kb Retrieve: %v", err)
+	}
+	if dlp.lastQueryKB != "kb-2" {
+		t.Fatalf("DLP ProcessQuery received kbID = %q, want %q", dlp.lastQueryKB, "kb-2")
+	}
+}

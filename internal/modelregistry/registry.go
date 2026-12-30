@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sort"
 	"strings"
@@ -25,6 +26,13 @@ import (
 
 const defaultHealthTTL = 30 * time.Second
 
+// In-memory cache caps prevent unbounded growth under high tenant or provider
+// churn. Package-level vars allow deterministic boundary testing.
+var (
+	maxProviderHealthEntries = 4096
+	maxUsageWindowEntries    = 4096
+)
+
 // Model is one adapter this deployment can route to. Probe reports provider
 // health; nil means the adapter has no remote dependency and is always healthy.
 // ProviderID is empty for the deployment catalog and set for tenant providers.
@@ -38,6 +46,10 @@ type Model struct {
 	Dimension    int
 	Capabilities []model.Capability
 	Probe        func(context.Context) error
+	// Optional USD cost hints per 1M tokens so deployment-catalog models can
+	// participate in cost tracking and budget enforcement alongside tenant models.
+	InputCostPerMillionUSD  float64
+	OutputCostPerMillionUSD float64
 }
 
 // Resolution is the effective model for one knowledge base after applying the
@@ -186,6 +198,12 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 		}
 		if entry.Version == "" {
 			entry.Version = "deployment"
+		}
+		if math.IsNaN(entry.InputCostPerMillionUSD) || math.IsInf(entry.InputCostPerMillionUSD, 0) || entry.InputCostPerMillionUSD < 0 {
+			return nil, fmt.Errorf("model registry: model %q has invalid input_cost_per_million_usd", entry.Name)
+		}
+		if math.IsNaN(entry.OutputCostPerMillionUSD) || math.IsInf(entry.OutputCostPerMillionUSD, 0) || entry.OutputCostPerMillionUSD < 0 {
+			return nil, fmt.Errorf("model registry: model %q has invalid output_cost_per_million_usd", entry.Name)
 		}
 		if _, exists := registry.models[entry.Name]; exists {
 			return nil, fmt.Errorf("model registry: duplicate model %q", entry.Name)
@@ -521,9 +539,53 @@ func (r *Registry) probeProviderHealth(ctx context.Context, provider models.Mode
 		next.err = err.Error()
 	}
 	r.mu.Lock()
+	r.evictProviderHealthLocked(now, key)
 	r.providerHealth[key] = next
 	r.mu.Unlock()
 	return next.healthy, next.timedOut
+}
+
+// evictProviderHealthLocked keeps r.providerHealth strictly bounded: expired
+// entries are pruned first, and if still at capacity the oldest entries are
+// evicted down to 75% capacity to amortize churn. Caller must hold r.mu.
+func (r *Registry) evictProviderHealthLocked(now time.Time, incomingKey string) {
+	limit := maxProviderHealthEntries
+	if limit <= 0 || len(r.providerHealth) < limit {
+		return
+	}
+	if _, exists := r.providerHealth[incomingKey]; exists {
+		return
+	}
+	for k, entry := range r.providerHealth {
+		if now.Sub(entry.checked) >= r.healthTTL {
+			delete(r.providerHealth, k)
+		}
+	}
+	if len(r.providerHealth) < limit {
+		return
+	}
+	type item struct {
+		key     string
+		checked time.Time
+	}
+	items := make([]item, 0, len(r.providerHealth))
+	for k, entry := range r.providerHealth {
+		items = append(items, item{key: k, checked: entry.checked})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].checked.Equal(items[j].checked) {
+			return items[i].checked.Before(items[j].checked)
+		}
+		return items[i].key < items[j].key
+	})
+	target := (limit * 3) / 4
+	if target >= limit {
+		target = limit - 1
+	}
+	evictCount := len(items) - target
+	for i := 0; i < evictCount && i < len(items); i++ {
+		delete(r.providerHealth, items[i].key)
+	}
 }
 
 // probeProviderRow performs one fresh probe for the provider's first enabled
@@ -680,8 +742,52 @@ func (r *Registry) consumeQuota(tenantID string, capability model.Capability) er
 		return fmt.Errorf("%w: the model request budget of %d per minute has been consumed", apperror.ErrQuotaExceeded, r.requestsPerMinute)
 	}
 	window.count++
+	r.evictUsageLocked(now, key)
 	r.usage[key] = window
 	return nil
+}
+
+// evictUsageLocked bounds r.usage by pruning expired 1-minute windows first
+// and evicting the oldest entries down to 75% capacity if still at limit.
+// Caller must hold r.mu.
+func (r *Registry) evictUsageLocked(now time.Time, incomingKey string) {
+	limit := maxUsageWindowEntries
+	if limit <= 0 || len(r.usage) < limit {
+		return
+	}
+	if _, exists := r.usage[incomingKey]; exists {
+		return
+	}
+	for k, w := range r.usage {
+		if now.Sub(w.start) >= time.Minute {
+			delete(r.usage, k)
+		}
+	}
+	if len(r.usage) < limit {
+		return
+	}
+	type item struct {
+		key   string
+		start time.Time
+	}
+	items := make([]item, 0, len(r.usage))
+	for k, w := range r.usage {
+		items = append(items, item{key: k, start: w.start})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].start.Equal(items[j].start) {
+			return items[i].start.Before(items[j].start)
+		}
+		return items[i].key < items[j].key
+	})
+	target := (limit * 3) / 4
+	if target >= limit {
+		target = limit - 1
+	}
+	evictCount := len(items) - target
+	for i := 0; i < evictCount && i < len(items); i++ {
+		delete(r.usage, items[i].key)
+	}
 }
 
 // Health probes every provider and returns the snapshot used for degradation.

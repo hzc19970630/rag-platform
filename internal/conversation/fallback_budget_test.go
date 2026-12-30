@@ -260,3 +260,148 @@ func TestCheckModelBudgetBlocksOnHardCap(t *testing.T) {
 		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
 	}
 }
+
+type scriptedStreamingChatter struct {
+	completeCalls []string
+	streamCalls   []string
+	onComplete    func(ctx context.Context, req model.ChatRequest) (model.ChatResponse, error)
+	onStream      func(ctx context.Context, req model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error)
+}
+
+func (c *scriptedStreamingChatter) Name() string { return "primary-stream" }
+
+func (c *scriptedStreamingChatter) SupportsToolCalls(context.Context, string) bool { return true }
+
+func (c *scriptedStreamingChatter) Complete(ctx context.Context, req model.ChatRequest) (model.ChatResponse, error) {
+	c.completeCalls = append(c.completeCalls, req.Model)
+	if c.onComplete != nil {
+		return c.onComplete(ctx, req)
+	}
+	return model.ChatResponse{Text: "complete:" + req.Model, Model: req.Model}, nil
+}
+
+func (c *scriptedStreamingChatter) StreamComplete(ctx context.Context, req model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+	c.streamCalls = append(c.streamCalls, req.Model)
+	return c.onStream(ctx, req, onDelta)
+}
+
+func TestCompleteWithFallbackStreamFailoverAndPostDeltaGuard(t *testing.T) {
+	t.Run("switches to backup before first delta and records usage and audit", func(t *testing.T) {
+		chatter := &scriptedStreamingChatter{
+			onStream: func(_ context.Context, req model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+				if req.Model == "chat-primary" {
+					// Empty delta must not trip the output guard.
+					if err := onDelta(""); err != nil {
+						return model.ChatResponse{}, err
+					}
+					return model.ChatResponse{}, resilience.ProviderStatusError(429, "rate limited")
+				}
+				for _, chunk := range []string{"Backup ", "stream [1]."} {
+					if err := onDelta(chunk); err != nil {
+						return model.ChatResponse{}, err
+					}
+				}
+				return model.ChatResponse{Text: "Backup stream [1].", Model: "chat-backup", PromptTokens: 18, CompletionTokens: 9}, nil
+			},
+		}
+		gov := &fakeGovernanceResolver{}
+		svc := NewService(Options{Chat: chatter, Models: gov})
+		guard := &turnOutputGuard{}
+
+		var gotDeltas []string
+		resp, used, err := svc.completeWithFallbackStream(context.Background(), chatCallContext{
+			parentCtx:       context.Background(),
+			principal:       authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"},
+			knowledgeBaseID: "kb-1",
+			requestID:       "req-stream-fb",
+			primaryModel:    "chat-primary",
+			candidates:      []string{"chat-primary", "chat-backup"},
+			guard:           guard,
+		}, model.ChatRequest{Query: "hello"}, func(delta string) error {
+			gotDeltas = append(gotDeltas, delta)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("completeWithFallbackStream failed: %v", err)
+		}
+		if used != "chat-backup" || resp.Text != "Backup stream [1]." {
+			t.Fatalf("unexpected response: used=%q resp=%+v", used, resp)
+		}
+		if len(gotDeltas) != 2 || gotDeltas[0] != "Backup " || gotDeltas[1] != "stream [1]." {
+			t.Fatalf("unexpected deltas: %#v", gotDeltas)
+		}
+		if len(gov.fallbackAudits) != 1 || gov.fallbackAudits[0] != "chat:chat-primary->chat-backup:http_429" {
+			t.Fatalf("unexpected fallback audits: %v", gov.fallbackAudits)
+		}
+		if len(gov.recordedUsage) != 1 || gov.recordedUsage[0].Model != "chat-backup" || !gov.recordedUsage[0].FallbackUsed || gov.recordedUsage[0].PromptTokens != 18 {
+			t.Fatalf("unexpected usage recorded: %+v", gov.recordedUsage)
+		}
+	})
+
+	t.Run("suppresses failover immediately after first non-empty delta is emitted", func(t *testing.T) {
+		chatter := &scriptedStreamingChatter{
+			onStream: func(_ context.Context, req model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+				if err := onDelta("Partial "); err != nil {
+					return model.ChatResponse{}, err
+				}
+				return model.ChatResponse{}, resilience.ProviderStatusError(503, "stream dropped mid-answer")
+			},
+		}
+		gov := &fakeGovernanceResolver{}
+		svc := NewService(Options{Chat: chatter, Models: gov})
+		guard := &turnOutputGuard{}
+
+		var gotDeltas []string
+		_, _, err := svc.completeWithFallbackStream(context.Background(), chatCallContext{
+			parentCtx:       context.Background(),
+			principal:       authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"},
+			knowledgeBaseID: "kb-1",
+			requestID:       "req-stream-suppress",
+			primaryModel:    "chat-primary",
+			candidates:      []string{"chat-primary", "chat-backup"},
+			guard:           guard,
+		}, model.ChatRequest{Query: "hello"}, func(delta string) error {
+			gotDeltas = append(gotDeltas, delta)
+			return nil
+		})
+		if err == nil {
+			t.Fatal("expected error after mid-stream failure")
+		}
+		if len(gotDeltas) != 1 || gotDeltas[0] != "Partial " {
+			t.Fatalf("expected first delta to be delivered, got %#v", gotDeltas)
+		}
+		if len(chatter.streamCalls) != 1 || chatter.streamCalls[0] != "chat-primary" {
+			t.Fatalf("mid-stream failure MUST NOT switch to backup, calls=%v", chatter.streamCalls)
+		}
+		if len(gov.suppressed) != 1 || gov.suppressed[0] != "chat:post_content_bytes" {
+			t.Fatalf("expected post_content_bytes suppression, got %v", gov.suppressed)
+		}
+	})
+
+	t.Run("uses Complete instead of StreamComplete when tools are requested", func(t *testing.T) {
+		chatter := &scriptedStreamingChatter{
+			onStream: func(_ context.Context, _ model.ChatRequest, _ func(string) error) (model.ChatResponse, error) {
+				t.Fatal("StreamComplete must not be called when Tools are present")
+				return model.ChatResponse{}, nil
+			},
+		}
+		svc := NewService(Options{Chat: chatter})
+		resp, _, err := svc.completeWithFallbackStream(context.Background(), chatCallContext{
+			parentCtx:  context.Background(),
+			candidates: []string{"chat-primary"},
+			guard:      &turnOutputGuard{},
+		}, model.ChatRequest{
+			Query: "sum rows",
+			Tools: []model.ToolSpec{{Name: "table_query"}},
+		}, func(string) error {
+			t.Fatal("onDelta must not be called when Tools are present")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resp.Text != "complete:chat-primary" || len(chatter.completeCalls) != 1 || len(chatter.streamCalls) != 0 {
+			t.Fatalf("expected Complete for tool request, got resp=%+v complete=%v stream=%v", resp, chatter.completeCalls, chatter.streamCalls)
+		}
+	})
+}

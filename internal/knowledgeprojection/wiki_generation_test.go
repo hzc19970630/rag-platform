@@ -688,3 +688,112 @@ func TestServiceCacheAndRebuildEdges(t *testing.T) {
 }
 
 func stringPtr(value string) *string { return &value }
+
+func TestCommitGenerationActivationRejectsMidFlightEpochDrift(t *testing.T) {
+	service, db := newTriggerFixture(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	invAt := now.Add(-time.Second)
+
+	// DB state has already advanced to TargetEpoch=2 (e.g. a delete arrived while
+	// prepareActivationPages was embedding), while the caller holds stale state=1.
+	if err := db.Where("tenant_id = ? AND knowledge_base_id = ?", "t1", "kb1").Delete(&models.KnowledgeProjectionState{}).Error; err != nil {
+		t.Fatalf("clear state: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeProjectionState{
+		TenantID: "t1", KnowledgeBaseID: "kb1", ActiveWikiGenerationID: stringPtr("gen-active"),
+		TargetEpoch: 2, WikiAppliedEpoch: 1, InvalidatedAt: &invAt, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	if err := db.Create(&[]models.WikiGeneration{
+		{ID: "gen-active", TenantID: "t1", KnowledgeBaseID: "kb1", GenerationNo: 1, Status: status.Active, TargetEpoch: 1, CreatedAt: now, UpdatedAt: now},
+		{ID: "gen-drifted", TenantID: "t1", KnowledgeBaseID: "kb1", GenerationNo: 2, Status: status.GenerationReady, TargetEpoch: 1, CreatedAt: now, UpdatedAt: now},
+	}).Error; err != nil {
+		t.Fatalf("seed generations: %v", err)
+	}
+
+	staleState := models.KnowledgeProjectionState{TenantID: "t1", KnowledgeBaseID: "kb1", TargetEpoch: 1}
+	driftedGen := models.WikiGeneration{ID: "gen-drifted", TenantID: "t1", KnowledgeBaseID: "kb1", Status: status.GenerationReady, TargetEpoch: 1}
+	err := service.commitGenerationActivation(ctx, "t1", "kb1", driftedGen, staleState, nil, now)
+	if !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("commitGenerationActivation on drifted epoch = %v, want ErrConflict", err)
+	}
+
+	var gen models.WikiGeneration
+	if err := db.First(&gen, "id = ?", "gen-drifted").Error; err != nil {
+		t.Fatalf("reload drifted generation: %v", err)
+	}
+	if gen.Status != status.Superseded {
+		t.Fatalf("drifted generation status = %s, want %s", gen.Status, status.Superseded)
+	}
+	var state models.KnowledgeProjectionState
+	if err := db.First(&state, "knowledge_base_id = ?", "kb1").Error; err != nil {
+		t.Fatalf("reload state: %v", err)
+	}
+	if state.ActiveWikiGenerationID == nil || *state.ActiveWikiGenerationID != "gen-active" || state.InvalidatedAt == nil {
+		t.Fatalf("drifted activation mutated active generation or cleared invalidation: %+v", state)
+	}
+}
+
+func TestCommitGenerationActivationPreservesInvalidationWhileRelationLags(t *testing.T) {
+	service, db := newTriggerFixture(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Record a delete change: sets TargetEpoch=1 and InvalidatedAt != nil.
+	if _, err := service.RecordChange(ctx, ChangeInput{
+		TenantID: "t1", KnowledgeBaseID: "kb1", Kind: ChangeDelete,
+		DocumentID: "d1", DocumentVersionID: "dv1",
+	}); err != nil {
+		t.Fatalf("record delete: %v", err)
+	}
+	if err := db.Create(&models.WikiGeneration{
+		ID: "gen-wiki-1", TenantID: "t1", KnowledgeBaseID: "kb1", GenerationNo: 1,
+		Status: status.GenerationReady, TargetEpoch: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed wiki generation: %v", err)
+	}
+
+	var state models.KnowledgeProjectionState
+	if err := db.First(&state, "knowledge_base_id = ?", "kb1").Error; err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	gen := models.WikiGeneration{ID: "gen-wiki-1", TenantID: "t1", KnowledgeBaseID: "kb1", Status: status.GenerationReady, TargetEpoch: 1}
+	if err := service.commitGenerationActivation(ctx, "t1", "kb1", gen, state, nil, now); err != nil {
+		t.Fatalf("commitGenerationActivation: %v", err)
+	}
+	if err := db.First(&state, "knowledge_base_id = ?", "kb1").Error; err != nil {
+		t.Fatalf("reload state: %v", err)
+	}
+	if state.WikiAppliedEpoch != 1 {
+		t.Fatalf("wiki_applied_epoch = %d, want 1", state.WikiAppliedEpoch)
+	}
+	if state.InvalidatedAt == nil {
+		t.Fatal("activating wiki generation must NOT clear invalidated_at while graph projection lags at epoch 0")
+	}
+	var pending int64
+	if err := db.Model(&models.ProjectionChange{}).Where("knowledge_base_id = ? AND applied_at IS NULL", "kb1").Count(&pending).Error; err != nil {
+		t.Fatalf("count pending changes: %v", err)
+	}
+	if pending == 0 {
+		t.Fatal("activating wiki generation must NOT clear pending projection changes while graph projection lags")
+	}
+}
+
+func TestValidateSourcesCatchesHardDeletedDocument(t *testing.T) {
+	service, db := newWikiSecurityFixture(t)
+	ctx := context.Background()
+
+	// Healthy source validates cleanly.
+	if err := service.validateSources(ctx, "wv1"); err != nil {
+		t.Fatalf("validateSources healthy: %v", err)
+	}
+	// Hard-deleting the backing document row must be caught (LEFT JOIN, not INNER JOIN).
+	if err := db.Exec("DELETE FROM documents WHERE id = ?", "d1").Error; err != nil {
+		t.Fatalf("hard delete document: %v", err)
+	}
+	if err := service.validateSources(ctx, "wv1"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("validateSources after hard delete = %v, want ErrConflict", err)
+	}
+}

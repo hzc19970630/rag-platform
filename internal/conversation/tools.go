@@ -74,21 +74,20 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	current := append([]model.Turn{}, history...)
 	calls := 0
 	toolEvidence := false
-	var last model.ChatResponse
 	activeModel := chatModel
 	activeCall := call
 	totalPromptTokens := 0
 	totalCompletionTokens := 0
-	route := tableqa.Classify(query).Route
+	classification := tableqa.Classify(query)
 	maxRounds := s.toolRounds
 	if maxRounds <= 0 {
 		maxRounds = 1
 	}
 	for round := 0; round < maxRounds; round++ {
 		toolChoice := "auto"
-		if round == 0 && (route == tableqa.RouteLookup || route == tableqa.RouteAggregate) {
-			// Table questions must go through the structured path instead of
-			// trusting whatever row snippets retrieval happened to return.
+		if round == 0 && (classification.Route == tableqa.RouteLookup || classification.Route == tableqa.RouteAggregate) && classification.Confidence >= 0.75 {
+			// High-confidence table questions must go through the structured
+			// path instead of trusting whatever row snippets retrieval returned.
 			toolChoice = "required"
 		}
 		request := model.ChatRequest{
@@ -114,7 +113,6 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 		}
 		totalPromptTokens += response.PromptTokens
 		totalCompletionTokens += response.CompletionTokens
-		last = response
 		if len(response.ToolCalls) == 0 {
 			corrected := s.retryWithCitations(ctx, registry, instruction, activeModel, current, response, toolEvidence, evidence, activeCall, &totalPromptTokens, &totalCompletionTokens)
 			corrected.PromptTokens = totalPromptTokens
@@ -154,10 +152,28 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 			}, toolCall.Arguments)
 			cancel()
 			content := outcome.Content
+			if s.dlp != nil && content != "" {
+				masked, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, knowledgeBaseID, principal.SubjectID, content)
+				if dlpErr != nil {
+					return model.ChatResponse{}, evidence, dlpErr
+				}
+				content = masked
+			}
 			if len(outcome.Evidence) > 0 {
 				toolEvidence = true
 			}
 			for _, item := range outcome.Evidence {
+				if s.dlp != nil && item.Text != "" {
+					kbID := item.KnowledgeBaseID
+					if kbID == "" {
+						kbID = knowledgeBaseID
+					}
+					masked, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, kbID, principal.SubjectID, item.Text)
+					if dlpErr != nil {
+						return model.ChatResponse{}, evidence, dlpErr
+					}
+					item.Text = masked
+				}
 				candidate := toolCandidate(principal, knowledgeBaseID, toolCall.ID, item)
 				index := registry.Add(candidate)
 				evidence.Items = append(evidence.Items, candidate)
@@ -171,7 +187,7 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 			if err := emitEvent(EventToolResult, map[string]any{
 				"tool": toolCall.Name, "callId": toolCall.ID, "isError": outcome.IsError,
 				"truncated": outcome.Truncated, "evidence": len(outcome.Evidence),
-				"contentLength": len(outcome.Content),
+				"contentLength": len(content),
 			}); err != nil {
 				return model.ChatResponse{}, evidence, err
 			}
@@ -187,9 +203,7 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 		Model:             activeModel,
 	})
 	if finalErr != nil {
-		last.PromptTokens = totalPromptTokens
-		last.CompletionTokens = totalCompletionTokens
-		return last, evidence, nil
+		return model.ChatResponse{}, evidence, finalErr
 	}
 	totalPromptTokens += final.PromptTokens
 	totalCompletionTokens += final.CompletionTokens

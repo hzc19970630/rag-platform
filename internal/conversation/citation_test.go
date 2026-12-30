@@ -232,3 +232,82 @@ func TestPersistAndLoadCitationsPreservesChunkRevision(t *testing.T) {
 		t.Fatalf("table citation = %+v, want synthetic chunk excluded", reloaded[1])
 	}
 }
+
+func TestExtractIndexesIgnoresFencedCodeBlocks(t *testing.T) {
+	answer := "Use HTTP OK mapping [1]:\n```go\nstatus := codes[200]\narr := items[99]\n```\nAnd see retry policy [2].\n~~~python\nval = bucket[42]\n~~~\n"
+	got := ExtractIndexes(answer)
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("ExtractIndexes = %v, want [1 2]", got)
+	}
+	ev := evidence(candidate("c1", "d1", "alpha"), candidate("c2", "d2", "beta"))
+	validation := Validate(answer, ev)
+	if !validation.Valid {
+		t.Fatalf("code snippet subscripts caused false refusal: %+v", validation)
+	}
+
+	// A citation placed ONLY inside a fenced code block must not ground the answer.
+	codeOnly := "Example:\n```go\nitems[1] = 0\n```\n"
+	codeValidation := Validate(codeOnly, ev)
+	if codeValidation.Valid || !codeValidation.Ungrounded {
+		t.Fatalf("citation inside fenced code block must not ground answer: %+v", codeValidation)
+	}
+
+	// Longer fence containing shorter inner backticks stays ignored until matching close.
+	nested := "Ref [1]:\n````markdown\n```go\nx := a[123]\n```\n````\n"
+	if got := ExtractIndexes(nested); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("nested fence ExtractIndexes = %v, want [1]", got)
+	}
+}
+
+func TestResolveCitationsEnforcesAllMultiSourceChunks(t *testing.T) {
+	service, db, _ := newAskFixture(t, "Answer [1].")
+	now := time.Now().UTC()
+	if err := db.AutoMigrate(&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.DocumentSourceACL{}); err != nil {
+		t.Fatalf("migrate acl tables: %v", err)
+	}
+	docs := []models.Document{
+		{ID: "d-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "user-a", Filename: "pub.md", LatestVersionID: "v-pub", FolderID: "fld-pub", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+		{ID: "d-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "user-a", Filename: "sec.md", LatestVersionID: "v-sec", FolderID: "fld-sec", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+	}
+	if err := db.Create(&docs).Error; err != nil {
+		t.Fatalf("seed docs: %v", err)
+	}
+	vers := []models.DocumentVersion{
+		{ID: "v-pub", DocumentID: "d-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Version: 1, Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+		{ID: "v-sec", DocumentID: "d-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Version: 1, Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+	}
+	if err := db.Create(&vers).Error; err != nil {
+		t.Fatalf("seed versions: %v", err)
+	}
+	chunks := []models.Chunk{
+		{ID: "c-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "v-pub", Ordinal: 0, Content: "pub", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+		{ID: "c-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "v-sec", Ordinal: 0, Content: "sec", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
+	}
+	if err := db.Create(&chunks).Error; err != nil {
+		t.Fatalf("seed chunks: %v", err)
+	}
+
+	derived := retrieval.Candidate{
+		ChunkID:           "c-pub",
+		FusionKey:         "wiki:p1",
+		SourceChunkIDs:    []string{"c-pub", "c-sec"},
+		DocumentID:        "d-pub",
+		DocumentVersionID: "v-pub",
+		KnowledgeBaseID:   "kb-a",
+		Content:           "[Wiki] combined summary",
+	}
+	registry := NewRegistry(retrieval.EvidenceSet{Items: []retrieval.Candidate{derived}})
+	restrictedScope := authz.AuthorizationScope{
+		TenantID:         "tenant-a",
+		SubjectID:        "user-a",
+		KnowledgeBaseIDs: []string{"kb-a"},
+		FolderScopes:     map[string]authz.FolderAccess{"kb-a": {FolderIDs: []string{"fld-pub"}}},
+	}
+	kept, dropped, err := service.resolveCitations(context.Background(), restrictedScope, []int{1}, registry)
+	if err != nil {
+		t.Fatalf("resolveCitations: %v", err)
+	}
+	if dropped != 1 || len(kept) != 0 {
+		t.Fatalf("multi-source derived citation with denied second chunk must be dropped: kept=%+v dropped=%d", kept, dropped)
+	}
+}

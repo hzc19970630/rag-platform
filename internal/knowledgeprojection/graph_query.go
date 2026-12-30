@@ -81,6 +81,13 @@ func (s *Service) queryGraphScope(ctx context.Context, scope authz.Authorization
 	if !strategy.GraphEnabled || s.store == nil {
 		return result, nil
 	}
+	state, foundState, err := s.loadProjectionState(ctx, scope.TenantID, knowledgeBase.ID)
+	if err != nil {
+		return GraphQueryResult{}, err
+	}
+	if foundState && state.InvalidatedAt != nil {
+		return result, nil
+	}
 	snapshot, err := s.activeSnapshot(ctx, scope.TenantID, knowledgeBase.ID, knowledgeBase.ACLVersion)
 	if err != nil {
 		return GraphQueryResult{}, err

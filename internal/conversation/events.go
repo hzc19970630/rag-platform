@@ -16,6 +16,11 @@ import (
 // events.go owns this slice of the service. Behavior and external contracts are
 // unchanged; the split only narrows each file's responsibility.
 
+// EventDelta carries an incremental text chunk emitted while a streaming model
+// generates tokens. Clients render it progressively and replace it cleanly when
+// the final validated EventAnswer arrives.
+const EventDelta = "delta"
+
 // ReplayEvents returns persisted stream events after the given sequence so a
 // client that dropped the connection can resume without re-running the answer.
 func (s *Service) ReplayEvents(ctx context.Context, principal authz.Principal, requestID string, afterSequence int) ([]Event, error) {

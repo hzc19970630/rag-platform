@@ -101,18 +101,43 @@ func TestMarkProjectionAppliedClearsInvalidation(t *testing.T) {
 	if before.InvalidatedAt == nil {
 		t.Fatalf("delete must invalidate the state")
 	}
+
+	// kb1 has both wiki_enabled=true and graph_enabled=true. Applying ONLY wiki
+	// must NOT clear invalidation or mark changes applied while relation lags!
 	if err := service.markProjectionApplied(ctx, "t1", "kb1", ProjectionTypeWiki, before.TargetEpoch); err != nil {
-		t.Fatalf("mark applied: %v", err)
+		t.Fatalf("mark wiki applied: %v", err)
+	}
+	var mid models.KnowledgeProjectionState
+	if err := db.First(&mid, "knowledge_base_id = ?", "kb1").Error; err != nil {
+		t.Fatalf("reload mid state: %v", err)
+	}
+	if mid.WikiAppliedEpoch != before.TargetEpoch {
+		t.Fatalf("wiki applied = %d, want %d", mid.WikiAppliedEpoch, before.TargetEpoch)
+	}
+	if mid.InvalidatedAt == nil {
+		t.Fatal("applying wiki alone must NOT clear invalidation while relation projection lags")
+	}
+	var pendingMid int64
+	if err := db.Model(&models.ProjectionChange{}).Where("applied_at IS NULL").Count(&pendingMid).Error; err != nil {
+		t.Fatalf("count pending mid: %v", err)
+	}
+	if pendingMid == 0 {
+		t.Fatal("applying wiki alone must NOT mark pending changes applied while relation lags")
+	}
+
+	// Once relation also reaches TargetEpoch, invalidation clears and changes are applied.
+	if err := service.markProjectionApplied(ctx, "t1", "kb1", ProjectionTypeRelation, before.TargetEpoch); err != nil {
+		t.Fatalf("mark relation applied: %v", err)
 	}
 	var after models.KnowledgeProjectionState
 	if err := db.First(&after, "knowledge_base_id = ?", "kb1").Error; err != nil {
 		t.Fatalf("reload state: %v", err)
 	}
 	if after.InvalidatedAt != nil {
-		t.Fatalf("applied target must clear invalidation")
+		t.Fatalf("applied target across all enabled projections must clear invalidation")
 	}
-	if after.WikiAppliedEpoch != before.TargetEpoch {
-		t.Fatalf("wiki applied = %d, want %d", after.WikiAppliedEpoch, before.TargetEpoch)
+	if after.RelationAppliedEpoch != before.TargetEpoch {
+		t.Fatalf("relation applied = %d, want %d", after.RelationAppliedEpoch, before.TargetEpoch)
 	}
 	var pending int64
 	if err := db.Model(&models.ProjectionChange{}).Where("applied_at IS NULL").Count(&pending).Error; err != nil {
@@ -120,5 +145,31 @@ func TestMarkProjectionAppliedClearsInvalidation(t *testing.T) {
 	}
 	if pending != 0 {
 		t.Fatalf("pending changes = %d, want 0", pending)
+	}
+
+	// On a wiki-only KB (graph_enabled=false), applying wiki clears invalidation immediately.
+	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb1").
+		Update("indexing_strategy", `{"wiki_enabled":true,"graph_enabled":false,"required_capabilities":["evidence"]}`).Error; err != nil {
+		t.Fatalf("switch to wiki-only: %v", err)
+	}
+	if _, err := service.RecordChange(ctx, ChangeInput{
+		TenantID: "t1", KnowledgeBaseID: "kb1", Kind: projectionintent.KindDelete,
+		DocumentID: "d2", DocumentVersionID: "dv2",
+	}); err != nil {
+		t.Fatalf("record second delete: %v", err)
+	}
+	var wikiOnlyBefore models.KnowledgeProjectionState
+	if err := db.First(&wikiOnlyBefore, "knowledge_base_id = ?", "kb1").Error; err != nil {
+		t.Fatalf("load wiki-only state: %v", err)
+	}
+	if err := service.markProjectionApplied(ctx, "t1", "kb1", ProjectionTypeWiki, wikiOnlyBefore.TargetEpoch); err != nil {
+		t.Fatalf("mark wiki-only applied: %v", err)
+	}
+	var wikiOnlyAfter models.KnowledgeProjectionState
+	if err := db.First(&wikiOnlyAfter, "knowledge_base_id = ?", "kb1").Error; err != nil {
+		t.Fatalf("reload wiki-only state: %v", err)
+	}
+	if wikiOnlyAfter.InvalidatedAt != nil {
+		t.Fatal("wiki-only KB must clear invalidation once wiki reaches target epoch")
 	}
 }

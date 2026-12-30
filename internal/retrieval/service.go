@@ -189,25 +189,6 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	if strings.TrimSpace(scope.TenantID) == "" {
 		return EvidenceSet{}, apperror.Invalidf("authorization scope is required")
 	}
-	if s.dlp != nil {
-		maskedQuery, dlpErr := s.dlp.ProcessQuery(ctx, scope.TenantID, strings.TrimSpace(input.KnowledgeBaseID), scope.SubjectID, query)
-		if dlpErr != nil {
-			return EvidenceSet{}, dlpErr
-		}
-		query = maskedQuery
-	}
-	retrievalQuery := query
-	if len(input.History) > 0 {
-		rewritten, err := s.rewriter.Rewrite(ctx, query, input.History)
-		switch {
-		case err != nil:
-			span.SetAttributes(attribute.String("query.rewrite_error", err.Error()))
-		case strings.TrimSpace(rewritten) != "":
-			retrievalQuery = normalizeQuery(rewritten)
-			span.SetAttributes(attribute.Bool("query.rewrite_applied", retrievalQuery != query))
-		}
-	}
-
 	if input.MaxPerKnowledgeBase < 0 || input.MaxPerKnowledgeBase > 50 {
 		return EvidenceSet{}, apperror.Invalidf("maxPerKnowledgeBase must be between 0 and 50")
 	}
@@ -253,6 +234,25 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		return EvidenceSet{}, nil
 	}
 
+	if s.dlp != nil {
+		maskedQuery, dlpErr := s.dlp.ProcessQuery(ctx, scope.TenantID, singleKBID, scope.SubjectID, query)
+		if dlpErr != nil {
+			return EvidenceSet{}, dlpErr
+		}
+		query = maskedQuery
+	}
+	retrievalQuery := query
+	if len(input.History) > 0 {
+		rewritten, err := s.rewriter.Rewrite(ctx, query, input.History)
+		switch {
+		case err != nil:
+			span.SetAttributes(attribute.String("query.rewrite_error", err.Error()))
+		case strings.TrimSpace(rewritten) != "":
+			retrievalQuery = normalizeQuery(rewritten)
+			span.SetAttributes(attribute.Bool("query.rewrite_applied", retrievalQuery != query))
+		}
+	}
+
 	effectiveInput := input
 	effectiveInput.KnowledgeBaseID = singleKBID
 	strategy, params, err := s.resolveConfig(ctx, scope, effectiveInput)
@@ -262,13 +262,24 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	if err := s.enforceCapabilities(ctx, scope, targetIDs, strategy, singleKBID); err != nil {
 		return EvidenceSet{}, err
 	}
-	if len(targetIDs) > 1 && input.MaxPerKnowledgeBase > 0 && params.KeywordTopK > 0 {
-		oversampled := params.KeywordTopK * 2
-		if oversampled > 100 {
-			oversampled = 100
+	if len(targetIDs) > 1 && input.MaxPerKnowledgeBase > 0 {
+		if params.KeywordTopK > 0 {
+			oversampled := params.KeywordTopK * 2
+			if oversampled > 100 {
+				oversampled = 100
+			}
+			if oversampled > params.KeywordTopK {
+				params.KeywordTopK = oversampled
+			}
 		}
-		if oversampled > params.KeywordTopK {
-			params.KeywordTopK = oversampled
+		if params.EmbeddingTopK > 0 {
+			oversampled := params.EmbeddingTopK * 2
+			if oversampled > 100 {
+				oversampled = 100
+			}
+			if oversampled > params.EmbeddingTopK {
+				params.EmbeddingTopK = oversampled
+			}
 		}
 	}
 
@@ -354,6 +365,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	// counters govern sibling neighbours only, so zeroing them must not drop the
 	// parent context as well.
 	if s.expander != nil {
+		anchors := captureRerankAnchors(deduped)
 		var expandErr error
 		expanded, expandErr = s.expander.Expand(ctx, recall, deduped, ExpansionOptions{
 			PerSide:     params.AdjacentExpansion,
@@ -364,10 +376,19 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 			slog.Warn("chunk_expansion_degraded", "knowledge_base_id", singleKBID, "error", expandErr)
 			span.SetAttributes(attribute.String("expansion.degraded_error", expandErr.Error()))
 			expanded = deduped
+		} else if anchors.hasScores {
+			propagateExpandedRerankScores(expanded, anchors, params.ExpansionScoreFactor)
 		}
 	}
 	expanded = dedupe(expanded)
 	SortCandidates(expanded)
+	// Re-check authorization BEFORE per-document/KB quotas, cross-KB dedupe,
+	// top_k truncation, and token budgeting so revoked candidates backfill
+	// cleanly from ranks TopK+1..N instead of starving authorized evidence.
+	expanded, dropped, err := s.recheckAuthorization(ctx, scope, expanded)
+	if err != nil {
+		return EvidenceSet{}, err
+	}
 	// Repeated pages or copied blocks inside one document add no information but
 	// consume evidence slots, so collapse them before the quota and the top_k
 	// cut. Identical text in *different* documents is kept: separate files
@@ -385,12 +406,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	if plan.TopK >= 0 && len(expanded) > plan.TopK {
 		expanded = expanded[:plan.TopK]
 	}
-	expanded, tokens := applyTokenLimit(expanded, params.ContextTokenLimit)
-
-	authorized, dropped, err := s.recheckAuthorization(ctx, scope, expanded)
-	if err != nil {
-		return EvidenceSet{}, err
-	}
+	authorized, tokens := applyTokenLimit(expanded, params.ContextTokenLimit)
 	kbCounts := make(map[string]int, len(targetIDs))
 	for index := range authorized {
 		authorized[index].EvidenceKind = evidenceKind(authorized[index].SourcePath)
@@ -566,13 +582,120 @@ func truncateReranked(candidates []Candidate, limit int) []Candidate {
 	return candidates[:limit]
 }
 
+type rerankAnchorIndex struct {
+	hasScores    bool
+	preExpandKey map[string]bool
+	byKey        map[string]float64
+	byChunk      map[string]float64
+	byParent     map[string]float64
+	byDocVersion map[string]float64
+	byDocument   map[string]float64
+	minScore     float64
+}
+
+func captureRerankAnchors(candidates []Candidate) rerankAnchorIndex {
+	idx := rerankAnchorIndex{
+		preExpandKey: make(map[string]bool, len(candidates)),
+		byKey:        make(map[string]float64, len(candidates)),
+		byChunk:      make(map[string]float64, len(candidates)),
+		byParent:     make(map[string]float64, len(candidates)),
+		byDocVersion: make(map[string]float64, len(candidates)),
+		byDocument:   make(map[string]float64, len(candidates)),
+	}
+	setMax := func(m map[string]float64, k string, v float64) {
+		if k == "" {
+			return
+		}
+		if prev, ok := m[k]; !ok || v > prev {
+			m[k] = v
+		}
+	}
+	for _, candidate := range candidates {
+		key := candidateDedupKey(candidate)
+		if key != "" {
+			idx.preExpandKey[key] = true
+		}
+		if candidate.RerankScore == nil {
+			continue
+		}
+		score := *candidate.RerankScore
+		if !idx.hasScores || score < idx.minScore {
+			idx.minScore = score
+		}
+		idx.hasScores = true
+		setMax(idx.byKey, key, score)
+		setMax(idx.byChunk, candidate.ChunkID, score)
+		setMax(idx.byParent, candidate.ParentID, score)
+		setMax(idx.byDocVersion, candidate.DocumentVersionID, score)
+		setMax(idx.byDocument, candidate.DocumentID, score)
+	}
+	return idx
+}
+
+func propagateExpandedRerankScores(expanded []Candidate, anchors rerankAnchorIndex, scoreFactor float64) {
+	if !anchors.hasScores {
+		return
+	}
+	for i := range expanded {
+		if expanded[i].RerankScore != nil {
+			continue
+		}
+		key := candidateDedupKey(expanded[i])
+		if anchors.preExpandKey[key] {
+			if orig, ok := anchors.byKey[key]; ok {
+				v := orig
+				expanded[i].RerankScore = &v
+			}
+			continue
+		}
+		var (
+			anchor float64
+			ok     bool
+		)
+		switch {
+		case expanded[i].ChunkID != "" && hasFloat(anchors.byChunk, expanded[i].ChunkID):
+			anchor = anchors.byChunk[expanded[i].ChunkID]
+			ok = true
+		case expanded[i].ChunkID != "" && hasFloat(anchors.byParent, expanded[i].ChunkID):
+			anchor = anchors.byParent[expanded[i].ChunkID]
+			ok = true
+		case expanded[i].ParentID != "" && hasFloat(anchors.byParent, expanded[i].ParentID):
+			anchor = anchors.byParent[expanded[i].ParentID]
+			ok = true
+		case expanded[i].DocumentVersionID != "" && hasFloat(anchors.byDocVersion, expanded[i].DocumentVersionID):
+			anchor = anchors.byDocVersion[expanded[i].DocumentVersionID]
+			ok = true
+		case expanded[i].DocumentID != "" && hasFloat(anchors.byDocument, expanded[i].DocumentID):
+			anchor = anchors.byDocument[expanded[i].DocumentID]
+			ok = true
+		default:
+			anchor = anchors.minScore
+			ok = true
+		}
+		if ok {
+			v := discountedRerankScore(anchor, scoreFactor)
+			expanded[i].RerankScore = &v
+		}
+	}
+}
+
+func hasFloat(m map[string]float64, key string) bool {
+	_, ok := m[key]
+	return ok
+}
+
 // SortCandidates orders candidates by the single ranking key: a reranker's
 // score when it has one, the fused score otherwise. Reranker adapters outside
 // this package call it so their output ordering matches the service's, and the
 // service re-applies it after expansion instead of letting the final sort undo
-// the reranker's decision.
+// the reranker's decision. Scored candidates always rank above unscored ones
+// so negative reranker logits cannot be outranked by RRF-scale fallback scores.
 func SortCandidates(candidates []Candidate) {
 	sort.SliceStable(candidates, func(i, j int) bool {
+		leftScored, rightScored := candidates[i].RerankScore != nil, candidates[j].RerankScore != nil
+		if leftScored != rightScored {
+			return leftScored
+		}
 		if left, right := orderScore(candidates[i]), orderScore(candidates[j]); left != right {
 			return left > right
 		}
@@ -613,27 +736,54 @@ func estimateTokens(candidates []Candidate) int {
 	return total
 }
 
-// recheckAuthorization filters the final evidence set once more. A scope or ACL
-// version can change between recall and delivery.
+// recheckAuthorization filters the evidence set once more. A scope or ACL
+// version can change between recall and delivery. Candidates synthesized from
+// multiple source chunks (such as derived wiki or relation hits) require every
+// backing source chunk to remain readable.
 func (s *Service) recheckAuthorization(ctx context.Context, scope authz.AuthorizationScope, candidates []Candidate) ([]Candidate, int, error) {
 	if s.authz == nil || len(candidates) == 0 {
 		return candidates, 0, nil
 	}
 	refs := make([]authz.ResourceRef, 0, len(candidates))
+	seen := make(map[string]struct{}, len(candidates))
+	addRef := func(kbID, chunkID string) {
+		if chunkID == "" {
+			return
+		}
+		key := kbID + "\x00" + chunkID
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		refs = append(refs, authz.ResourceRef{TenantID: scope.TenantID, KnowledgeBaseID: kbID, ResourceID: chunkID, ResourceType: "chunk"})
+	}
 	for _, candidate := range candidates {
-		refs = append(refs, authz.ResourceRef{TenantID: scope.TenantID, KnowledgeBaseID: candidate.KnowledgeBaseID, ResourceID: candidate.ChunkID, ResourceType: "chunk"})
+		addRef(candidate.KnowledgeBaseID, candidate.ChunkID)
+		for _, sourceID := range candidate.SourceChunkIDs {
+			addRef(candidate.KnowledgeBaseID, sourceID)
+		}
 	}
 	readable, err := s.authz.FilterReadable(ctx, scope, refs)
 	if err != nil {
 		return nil, 0, err
 	}
-	allowed := map[string]bool{}
+	allowed := make(map[string]bool, len(readable))
 	for _, ref := range readable {
 		allowed[ref.ResourceID] = true
 	}
 	kept := make([]Candidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if allowed[candidate.ChunkID] {
+		if !allowed[candidate.ChunkID] {
+			continue
+		}
+		allSourcesAllowed := true
+		for _, sourceID := range candidate.SourceChunkIDs {
+			if sourceID != "" && !allowed[sourceID] {
+				allSourcesAllowed = false
+				break
+			}
+		}
+		if allSourcesAllowed {
 			kept = append(kept, candidate)
 		}
 	}

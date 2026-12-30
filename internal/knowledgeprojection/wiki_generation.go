@@ -294,8 +294,15 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 		pages = append(pages, rollbackPage{page: page, version: version, record: record})
 	}
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		if state.ActiveWikiGenerationID != nil {
-			if err := tx.Model(&models.WikiGeneration{}).Where("id = ?", *state.ActiveWikiGenerationID).
+		var dbState models.KnowledgeProjectionState
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("knowledge_base_id = ?", knowledgeBaseID).
+			First(&dbState).Error; err != nil {
+			return err
+		}
+		if dbState.ActiveWikiGenerationID != nil && *dbState.ActiveWikiGenerationID != generation.ID {
+			if err := tx.Model(&models.WikiGeneration{}).Where("id = ?", *dbState.ActiveWikiGenerationID).
 				Updates(map[string]any{"status": status.Superseded, "updated_at": now}).Error; err != nil {
 				return err
 			}
@@ -346,8 +353,12 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 				return err
 			}
 		}
-		invalidated := state.InvalidatedAt
-		if generation.TargetEpoch >= state.TargetEpoch {
+		allReady, _, err := s.projectionEpochsReadyTx(tx, principal.TenantID, knowledgeBaseID, dbState.TargetEpoch, generation.TargetEpoch, dbState.RelationAppliedEpoch)
+		if err != nil {
+			return err
+		}
+		invalidated := dbState.InvalidatedAt
+		if allReady {
 			invalidated = nil
 		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.KnowledgeProjectionState{}).
@@ -496,7 +507,29 @@ func (s *Service) loadWikiActivationVersions(ctx context.Context, versionIDs []s
 }
 
 func (s *Service) commitGenerationActivation(ctx context.Context, tenantID, knowledgeBaseID string, generation models.WikiGeneration, state models.KnowledgeProjectionState, pages []wikiActivationPage, now time.Time) error {
-	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+	_ = state
+	var (
+		drifted      bool
+		driftedEpoch int64
+	)
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var dbState models.KnowledgeProjectionState
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("knowledge_base_id = ?", knowledgeBaseID).
+			First(&dbState).Error; err != nil {
+			return err
+		}
+		if dbState.TargetEpoch != generation.TargetEpoch {
+			drifted = true
+			driftedEpoch = dbState.TargetEpoch
+			// Persist SUPERSEDED inside the committed transaction so the stale
+			// generation cannot be re-activated later while leaving the active
+			// generation and projection state untouched.
+			return tx.Model(&models.WikiGeneration{}).
+				Where("id = ? AND status = ?", generation.ID, status.GenerationReady).
+				Updates(map[string]any{"status": status.Superseded, "updated_at": now}).Error
+		}
 		var previousActive string
 		var active models.WikiGeneration
 		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, status.Active).
@@ -513,14 +546,14 @@ func (s *Service) commitGenerationActivation(ctx context.Context, tenantID, know
 			}
 		}
 		claim := tx.Model(&models.WikiGeneration{}).
-			Where("id = ? AND status = ? AND target_epoch = ?", generation.ID, status.GenerationReady, state.TargetEpoch).
+			Where("id = ? AND status = ? AND target_epoch = ?", generation.ID, status.GenerationReady, dbState.TargetEpoch).
 			Updates(map[string]any{"status": status.Active, "updated_at": now})
 		if claim.Error != nil {
 			return claim.Error
 		}
 		if claim.RowsAffected == 0 {
 			s.metrics.Inc("projection_activation_conflict_total", metrics.Labels("reason", "epoch_or_status"))
-			return fmt.Errorf("generation %s is no longer activatable", generation.ID)
+			return fmt.Errorf("%w: generation %s is no longer activatable", apperror.ErrConflict, generation.ID)
 		}
 		present := make(map[string]bool, len(pages))
 		for _, page := range pages {
@@ -547,18 +580,42 @@ func (s *Service) commitGenerationActivation(ctx context.Context, tenantID, know
 		if err := archiveAbsentGenerationPages(tx, tenantID, previousActive, present, now); err != nil {
 			return err
 		}
-		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.KnowledgeProjectionState{}).
-			Where("knowledge_base_id = ?", knowledgeBaseID).
-			Updates(map[string]any{
-				"active_wiki_generation_id": generation.ID, "wiki_applied_epoch": generation.TargetEpoch,
-				"invalidated_at": nil, "updated_at": now,
-			}).Error; err != nil {
+		newWikiEpoch := dbState.WikiAppliedEpoch
+		if generation.TargetEpoch > newWikiEpoch {
+			newWikiEpoch = generation.TargetEpoch
+		}
+		allReady, minAppliedEpoch, err := s.projectionEpochsReadyTx(tx, tenantID, knowledgeBaseID, dbState.TargetEpoch, newWikiEpoch, dbState.RelationAppliedEpoch)
+		if err != nil {
 			return err
 		}
+		stateUpdates := map[string]any{
+			"active_wiki_generation_id": generation.ID,
+			"wiki_applied_epoch":        newWikiEpoch,
+			"updated_at":                now,
+		}
+		if allReady && dbState.InvalidatedAt != nil {
+			stateUpdates["invalidated_at"] = nil
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.KnowledgeProjectionState{}).
+			Where("knowledge_base_id = ?", knowledgeBaseID).
+			Updates(stateUpdates).Error; err != nil {
+			return err
+		}
+		if minAppliedEpoch <= 0 {
+			return nil
+		}
 		return tenantdb.MustScoped(tx, tenantID).Model(&models.ProjectionChange{}).
-			Where("knowledge_base_id = ? AND applied_at IS NULL AND epoch <= ?", knowledgeBaseID, generation.TargetEpoch).
+			Where("knowledge_base_id = ? AND applied_at IS NULL AND epoch <= ?", knowledgeBaseID, minAppliedEpoch).
 			Update("applied_at", now).Error
 	})
+	if err != nil {
+		return err
+	}
+	if drifted {
+		s.metrics.Inc("projection_activation_conflict_total", metrics.Labels("reason", "epoch_drifted"))
+		return fmt.Errorf("%w: generation %s target epoch %d drifted behind current epoch %d", apperror.ErrConflict, generation.ID, generation.TargetEpoch, driftedEpoch)
+	}
+	return nil
 }
 
 func archiveAbsentGenerationPages(tx *gorm.DB, tenantID, previousActive string, present map[string]bool, now time.Time) error {

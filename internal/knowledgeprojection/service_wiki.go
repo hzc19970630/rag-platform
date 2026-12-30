@@ -434,10 +434,10 @@ func (s *Service) validateSources(ctx context.Context, versionID string) error {
 		return fmt.Errorf("%w: page version has no source chunks", apperror.ErrConflict)
 	}
 	if err := s.db.WithContext(ctx).Table("wiki_page_sources s").
-		Joins("JOIN document_versions dv ON dv.id = s.document_version_id").
-		Joins("JOIN documents d ON d.id = s.document_id").
-		Joins("JOIN chunks c ON c.id = s.chunk_id").
-		Where("s.wiki_page_version_id = ? AND (d.latest_version_id <> s.document_version_id OR d.deleted_at IS NOT NULL OR d.status <> ? OR dv.status <> ? OR c.status <> ?)",
+		Joins("LEFT JOIN document_versions dv ON dv.id = s.document_version_id").
+		Joins("LEFT JOIN documents d ON d.id = s.document_id").
+		Joins("LEFT JOIN chunks c ON c.id = s.chunk_id").
+		Where("s.wiki_page_version_id = ? AND (d.id IS NULL OR dv.id IS NULL OR c.id IS NULL OR d.latest_version_id <> s.document_version_id OR d.deleted_at IS NOT NULL OR d.status <> ? OR dv.status <> ? OR c.status <> ?)",
 			versionID, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady).
 		Count(&invalid).Error; err != nil {
 		return err

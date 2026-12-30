@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 )
 
@@ -52,9 +53,11 @@ func (c wikiRecallChannel) Recall(ctx context.Context, request retrieval.RecallR
 				continue
 			}
 			src := item.Sources[0]
+			sourceChunkIDs := collectWikiSourceChunkIDs(item.Sources)
 			hits = append(hits, retrieval.Hit{
 				ChunkID:           src.ChunkID,
 				FusionKey:         "wiki:" + item.PageID,
+				SourceChunkIDs:    sourceChunkIDs,
 				DocumentID:        src.DocumentID,
 				DocumentVersionID: src.DocumentVersionID,
 				KnowledgeBaseID:   item.KnowledgeBaseID,
@@ -101,9 +104,11 @@ func (c relationRecallChannel) Recall(ctx context.Context, request retrieval.Rec
 				continue
 			}
 			src := edge.Sources[0]
+			sourceChunkIDs := collectGraphSourceChunkIDs(edge.Sources)
 			hits = append(hits, retrieval.Hit{
 				ChunkID:           src.ChunkID,
 				FusionKey:         "relation:" + edge.ID,
+				SourceChunkIDs:    sourceChunkIDs,
 				DocumentID:        src.DocumentID,
 				DocumentVersionID: src.DocumentVersionID,
 				KnowledgeBaseID:   kbID,
@@ -128,6 +133,38 @@ func effectiveRecallScope(request retrieval.RecallRequest) authz.AuthorizationSc
 		scope.KnowledgeBaseIDs = request.KnowledgeBaseIDs
 	}
 	return scope
+}
+
+func collectWikiSourceChunkIDs(sources []models.WikiPageSource) []string {
+	ids := make([]string, 0, len(sources))
+	seen := make(map[string]struct{}, len(sources))
+	for _, src := range sources {
+		if src.ChunkID == "" {
+			continue
+		}
+		if _, exists := seen[src.ChunkID]; exists {
+			continue
+		}
+		seen[src.ChunkID] = struct{}{}
+		ids = append(ids, src.ChunkID)
+	}
+	return ids
+}
+
+func collectGraphSourceChunkIDs(sources []GraphSource) []string {
+	ids := make([]string, 0, len(sources))
+	seen := make(map[string]struct{}, len(sources))
+	for _, src := range sources {
+		if src.ChunkID == "" {
+			continue
+		}
+		if _, exists := seen[src.ChunkID]; exists {
+			continue
+		}
+		seen[src.ChunkID] = struct{}{}
+		ids = append(ids, src.ChunkID)
+	}
+	return ids
 }
 
 func rankTrimHits(hits []retrieval.Hit, limit int) []retrieval.Hit {

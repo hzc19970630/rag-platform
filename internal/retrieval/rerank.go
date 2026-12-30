@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"math"
 	"strings"
 )
 
@@ -65,6 +66,26 @@ func orderScore(candidate Candidate) float64 {
 		return *candidate.RerankScore
 	}
 	return candidate.Score
+}
+
+// discountedRerankScore derives an expanded chunk's rerank-scale score from its
+// anchor so expanded context stays on the same scale as reranked anchors
+// (including zero scores and negative cross-encoder logits), always sorts
+// strictly below its own anchor, and preserves anchor-to-anchor ordering.
+func discountedRerankScore(anchor, scoreFactor float64) float64 {
+	if math.IsNaN(anchor) || math.IsInf(anchor, 0) {
+		return anchor
+	}
+	const minDelta = 1e-4
+	factor := scoreFactor
+	if factor <= 0 || factor >= 1 {
+		factor = 0.95
+	}
+	delta := math.Abs(anchor) * (1.0 - factor)
+	if delta < minDelta {
+		delta = minDelta
+	}
+	return anchor - delta
 }
 
 var rerankTermPattern = strings.NewReplacer(",", " ", ".", " ", "。", " ", "！", " ", "？", " ", "!", " ", "?", " ", ":", " ", ";", " ", "(", " ", ")", " ", "[", " ", "]", " ", "\n", " ", "\t", " ")

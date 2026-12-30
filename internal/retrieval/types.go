@@ -123,12 +123,18 @@ type Hit struct {
 	// and deduplication, preventing derived summaries from overwriting full chunk
 	// content while preserving the real ChunkID for authorization and citations.
 	FusionKey string
+	// SourceChunkIDs optionally lists every backing evidence chunk for a derived
+	// hit (such as a wiki page or relation edge synthesized from multiple chunks)
+	// so post-recall authorization re-checks enforce the intersection of all
+	// source permissions.
+	SourceChunkIDs []string
 }
 
 // Candidate is a fused evidence candidate with per-channel provenance.
 type Candidate struct {
 	ChunkID           string   `json:"chunkId"`
 	FusionKey         string   `json:"-"`
+	SourceChunkIDs    []string `json:"sourceChunkIds,omitempty"`
 	ChunkRevision     int      `json:"chunkRevision,omitempty"`
 	DocumentID        string   `json:"documentId"`
 	DocumentVersionID string   `json:"documentVersionId"`

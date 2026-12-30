@@ -251,3 +251,50 @@ func TestCapabilityRegistryIsEnumerableAndCaseInsensitive(t *testing.T) {
 		t.Fatal("unknown capability must fail the gate resolution")
 	}
 }
+
+type panickingChannel struct {
+	name string
+}
+
+func (p panickingChannel) Name() string { return p.name }
+
+func (p panickingChannel) Recall(context.Context, RecallRequest, Params) ([]Hit, error) {
+	panic("boom in recall")
+}
+
+func TestPlanExecutorRecoversChannelPanicAndPreservesSentinelErrors(t *testing.T) {
+	// One panicking channel degrades cleanly while the healthy channel survives.
+	executor := NewPlanExecutor([]RecallChannel{
+		panickingChannel{name: ChannelKeyword},
+		&fakeChannel{name: ChannelVector, hits: []Hit{{ChunkID: "vec-1", Score: 1}}},
+	}, nil)
+	candidates, err := executor.Execute(context.Background(), QueryPlan{Channels: []string{ChannelKeyword, ChannelVector}}, Params{RRFK: 60}, RecallRequest{})
+	if err != nil {
+		t.Fatalf("one panicking channel must not fail or crash retrieval: %v", err)
+	}
+	if len(candidates) != 1 || candidates[0].ChunkID != "vec-1" {
+		t.Fatalf("unexpected surviving candidates: %+v", candidates)
+	}
+
+	// All channels failing preserves sentinel errors via errors.Is.
+	timeoutExec := NewPlanExecutor([]RecallChannel{
+		&fakeChannel{name: ChannelKeyword, err: context.DeadlineExceeded},
+		&fakeChannel{name: ChannelVector, err: errors.New("vector unavailable")},
+	}, nil)
+	_, err = timeoutExec.Execute(context.Background(), QueryPlan{Channels: []string{ChannelKeyword, ChannelVector}}, Params{RRFK: 60}, RecallRequest{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("all-channel error must preserve sentinel DeadlineExceeded, got %v", err)
+	}
+
+	// A canceled context returns context.Canceled instead of silently degraded partial results.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	partialExec := NewPlanExecutor([]RecallChannel{
+		&fakeChannel{name: ChannelKeyword, hits: []Hit{{ChunkID: "kw-1", Score: 1}}},
+		&fakeChannel{name: ChannelVector, err: context.Canceled},
+	}, nil)
+	_, err = partialExec.Execute(canceledCtx, QueryPlan{Channels: []string{ChannelKeyword, ChannelVector}}, Params{RRFK: 60}, RecallRequest{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled execution must propagate context.Canceled, got %v", err)
+	}
+}

@@ -54,6 +54,14 @@ func (s *PostgresEventStore) Replay(ctx context.Context, tenantID, userID, reque
 }
 
 func (s *PostgresEventStore) Append(ctx context.Context, event models.StreamEvent) error {
+	if event.TenantID != "" {
+		return tenantdb.InTx(ctx, s.db, event.TenantID, func(tx *gorm.DB) error {
+			if err := tx.Create(&event).Error; err != nil {
+				return fmt.Errorf("persist stream event: %w", err)
+			}
+			return nil
+		})
+	}
 	if err := s.db.WithContext(ctx).Create(&event).Error; err != nil {
 		return fmt.Errorf("persist stream event: %w", err)
 	}

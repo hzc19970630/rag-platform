@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/contracts/tasks"
@@ -13,6 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/status"
 )
@@ -155,8 +158,10 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if !claimed {
 		return nil
 	}
+	runCtx, stopHeartbeat, leaseLost := s.startAnswerLeaseHeartbeat(ctx, &job)
+	defer stopHeartbeat()
 	principal := authz.Principal{SubjectID: task.SubjectID, TenantID: task.TenantID, RequestID: task.RequestID}
-	if recorded, ok, err := s.loadAnswer(ctx, principal, task.ConversationID, task.RequestID); err != nil {
+	if recorded, ok, err := s.loadAnswer(runCtx, principal, task.ConversationID, task.RequestID); err != nil {
 		return s.releaseAnswerJob(ctx, &job, err)
 	} else if ok {
 		return s.completeAnswerJob(ctx, &job, recorded.Status, recorded.ErrorCode)
@@ -166,14 +171,14 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
 	}
 	applyStoredPrincipalMeta(&principal, principalMeta)
-	conversation, err := s.loadConversation(ctx, principal, task.ConversationID)
+	conversation, err := s.loadConversation(runCtx, principal, task.ConversationID)
 	if err != nil {
 		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
 	}
 	// Rebuild the scope from current membership and intersect it with the scope
 	// recorded at acceptance. A revoked membership or API-key grant therefore
 	// narrows the worker's access instead of being replayed from the queue.
-	fresh, err := s.authorizedKnowledgeBase(ctx, principal, conversation.KnowledgeBaseID)
+	fresh, err := s.authorizedKnowledgeBase(runCtx, principal, conversation.KnowledgeBaseID)
 	if err != nil {
 		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
 	}
@@ -181,13 +186,13 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if !containsString(scope.KnowledgeBaseIDs, conversation.KnowledgeBaseID) {
 		return s.failAnswerJob(ctx, &job, CodeForbidden, apperror.ErrForbidden)
 	}
-	if err := s.checkModelBudget(ctx, principal, conversation.KnowledgeBaseID, task.RequestID); err != nil {
+	if err := s.checkModelBudget(runCtx, principal, conversation.KnowledgeBaseID, task.RequestID); err != nil {
 		if errors.Is(err, apperror.ErrQuotaExceeded) {
 			return s.failAnswerJob(ctx, &job, apperror.CodeQuotaExceeded, err)
 		}
 		return s.releaseAnswerJob(ctx, &job, err)
 	}
-	plan, err := s.resolveChatRoute(ctx, principal.TenantID, conversation.KnowledgeBaseID)
+	plan, err := s.resolveChatRoute(runCtx, principal.TenantID, conversation.KnowledgeBaseID)
 	if err != nil {
 		return s.releaseAnswerJob(ctx, &job, err)
 	}
@@ -199,11 +204,11 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if strings.TrimSpace(answerModel) == "" {
 		answerModel = s.chatName()
 	}
-	history, err := s.loadHistory(ctx, principal, conversation.ID)
+	history, err := s.loadHistory(runCtx, principal, conversation.ID)
 	if err != nil {
 		history = nil
 	}
-	query := s.conversationQuery(ctx, job, task)
+	query := s.conversationQuery(runCtx, job, task)
 	if strings.TrimSpace(query) == "" {
 		return s.failAnswerJob(ctx, &job, CodeJobInvalid, fmt.Errorf("answer job has no recorded question"))
 	}
@@ -213,19 +218,82 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		tagIDs:  normalizeAskTagIDs(task.TagIDs),
 		history: history, chatModel: chatModel, chatCandidates: plan.Candidates,
 		primaryChatModel: plan.Primary, preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
-		answerModel: answerModel, started: time.Now(),
+		answerModel: answerModel, started: time.Now(), asyncStream: true,
 		verifyLease: func(checkCtx context.Context) (bool, error) {
 			return s.verifyAnswerJobLease(checkCtx, &job)
 		},
 	}
-	result, execErr := s.execute(ctx, prepared, s.fencedJobEvents(ctx, &job, nil))
+	result, execErr := s.execute(runCtx, prepared, s.fencedJobEvents(runCtx, &job, nil))
 	if execErr != nil {
-		if errors.Is(execErr, errAnswerLeaseLost) {
+		if leaseLost() || errors.Is(execErr, errAnswerLeaseLost) {
 			return nil
 		}
 		return s.releaseAnswerJob(ctx, &job, execErr)
 	}
+	if leaseLost() {
+		return nil
+	}
 	return s.completeAnswerJob(ctx, &job, result.Status, result.ErrorCode)
+}
+
+// startAnswerLeaseHeartbeat periodically extends the claimed job's lease while
+// long retrieval/tool/LLM runs execute so the stale sweeper does not reclaim an
+// active worker mid-flight. If ownership is lost, it cancels runCtx immediately
+// so in-flight model work stops promptly without overwriting the new owner.
+func (s *Service) startAnswerLeaseHeartbeat(ctx context.Context, job *models.AnswerJob) (context.Context, func(), func() bool) {
+	renewer, ok := s.jobs.(leaseRenewingAnswerJobStore)
+	if !ok || job == nil || job.LeaseOwner == "" || s.leaseTTL <= 0 {
+		return ctx, func() {}, func() bool { return false }
+	}
+	interval := s.leaseTTL / 3
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	hbCtx, cancelHB := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var lost atomic.Bool
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				renewTimeout := terminalPersistTimeout
+				if interval*2 < renewTimeout {
+					renewTimeout = interval * 2
+				}
+				if renewTimeout < time.Second {
+					renewTimeout = time.Second
+				}
+				renewCtx, cancelRenew := context.WithTimeout(hbCtx, renewTimeout)
+				now := time.Now()
+				owned, err := renewer.RenewLease(renewCtx, job.ID, job.TenantID, job.LeaseOwner, now.Add(s.leaseTTL), now)
+				cancelRenew()
+				if hbCtx.Err() != nil {
+					return
+				}
+				if err != nil {
+					slog.Warn("answer_job_lease_renew_failed", "job_id", job.ID, "tenant_id", job.TenantID, "error", err)
+					continue
+				}
+				if !owned {
+					lost.Store(true)
+					cancelRun()
+					return
+				}
+			}
+		}
+	}()
+	stop := func() {
+		cancelHB()
+		<-done
+		cancelRun()
+	}
+	return runCtx, stop, lost.Load
 }
 
 // conversationQuery reads the question back from the user message persisted by
@@ -248,13 +316,21 @@ func (s *Service) SweepStaleAnswers(ctx context.Context, now time.Time, limit in
 	if err != nil {
 		return 0, err
 	}
+	var emitErrs []error
 	for _, row := range rows {
 		job := models.AnswerJob{ID: row.ID, TenantID: row.TenantID, UserID: row.UserID, RequestID: row.RequestID}
-		emit := s.jobEvents(ctx, &job, nil)
-		_ = emit(EventError, map[string]any{"code": CodeWorkerLost, "message": "the worker lease expired before the answer completed"})
-		_ = emit(EventComplete, map[string]any{"status": AnswerFailed, "code": CodeWorkerLost})
+		jobCtx := tenantdb.WithTenant(ctx, row.TenantID)
+		emit := s.jobEvents(jobCtx, &job, nil)
+		if err := emit(EventError, map[string]any{"code": CodeWorkerLost, "message": "the worker lease expired before the answer completed"}); err != nil {
+			slog.Warn("sweep_stale_answer_emit_error_failed", "job_id", row.ID, "tenant_id", row.TenantID, "error", err)
+			emitErrs = append(emitErrs, fmt.Errorf("emit stale error for job %s: %w", row.ID, err))
+		}
+		if err := emit(EventComplete, map[string]any{"status": AnswerFailed, "code": CodeWorkerLost}); err != nil {
+			slog.Warn("sweep_stale_answer_emit_complete_failed", "job_id", row.ID, "tenant_id", row.TenantID, "error", err)
+			emitErrs = append(emitErrs, fmt.Errorf("emit stale complete for job %s: %w", row.ID, err))
+		}
 	}
-	return int64(len(rows)), nil
+	return int64(len(rows)), errors.Join(emitErrs...)
 }
 
 // FailAnswerJob is the terminal hook for a queue task whose retry budget is

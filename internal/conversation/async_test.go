@@ -3,11 +3,13 @@ package conversation
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/contracts/tasks"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
 )
@@ -236,5 +238,171 @@ func TestIntersectAuthorizationScopeNarrowsToCurrentACL(t *testing.T) {
 	}
 	if scope.ACLVersion != "tenant:v2" {
 		t.Fatalf("only the fresh ACL version is valid, got %s", scope.ACLVersion)
+	}
+}
+
+type slowChatter struct {
+	started chan struct{}
+	delay   time.Duration
+	text    string
+}
+
+func (c *slowChatter) Name() string { return "slow-chat" }
+
+func (c *slowChatter) Complete(ctx context.Context, _ model.ChatRequest) (model.ChatResponse, error) {
+	if c.started != nil {
+		select {
+		case <-c.started:
+		default:
+			close(c.started)
+		}
+	}
+	select {
+	case <-time.After(c.delay):
+		return model.ChatResponse{Text: c.text, Model: "slow-chat", PromptTokens: 5, CompletionTokens: 3}, nil
+	case <-ctx.Done():
+		return model.ChatResponse{}, ctx.Err()
+	}
+}
+
+func TestRunAnswerLeaseHeartbeatKeepsLongRunningJobAlive(t *testing.T) {
+	chatter := &slowChatter{started: make(chan struct{}), delay: 260 * time.Millisecond, text: "The answer is 42 [1]."}
+	service, db, publisher := newFailureFixture(t, chatter, 5*time.Second)
+	service.leaseTTL = 120 * time.Millisecond
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	conv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "heartbeat"})
+	if err != nil {
+		t.Fatalf("create conversation: %v", err)
+	}
+	if _, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-hb",
+	}); err != nil {
+		t.Fatalf("prepare answer: %v", err)
+	}
+	task := publisher.tasks[0]
+
+	done := make(chan error, 1)
+	go func() { done <- service.RunAnswer(ctx, task) }()
+	<-chatter.started
+
+	// Wait past the initial lease TTL (120ms) and sweep: heartbeat renewals must
+	// keep lease_until fresh so SweepStaleAnswers does NOT fail the live worker.
+	time.Sleep(170 * time.Millisecond)
+	swept, err := service.SweepStaleAnswers(ctx, time.Now(), 10)
+	if err != nil {
+		t.Fatalf("SweepStaleAnswers: %v", err)
+	}
+	if swept != 0 {
+		t.Fatalf("heartbeat failed to renew lease: swept %d live jobs", swept)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("RunAnswer: %v", err)
+	}
+	var job models.AnswerJob
+	if err := db.First(&job, "id = ?", task.JobID).Error; err != nil {
+		t.Fatalf("load job: %v", err)
+	}
+	if job.Status != AnswerJobCompleted {
+		t.Fatalf("job status = %s, want %s", job.Status, AnswerJobCompleted)
+	}
+}
+
+func TestRunAnswerLeaseHeartbeatAbortsPromptlyWhenOwnershipLost(t *testing.T) {
+	chatter := &slowChatter{started: make(chan struct{}), delay: 5 * time.Second, text: "stale [1]."}
+	service, db, publisher := newFailureFixture(t, chatter, 5*time.Second)
+	service.leaseTTL = 90 * time.Millisecond
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	conv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "lost"})
+	if err != nil {
+		t.Fatalf("create conversation: %v", err)
+	}
+	if _, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-hb-lost",
+	}); err != nil {
+		t.Fatalf("prepare answer: %v", err)
+	}
+	task := publisher.tasks[0]
+
+	done := make(chan error, 1)
+	go func() { done <- service.RunAnswer(ctx, task) }()
+	<-chatter.started
+
+	// Simulate another worker taking ownership of the job lease.
+	if err := db.Model(&models.AnswerJob{}).Where("id = ?", task.JobID).
+		Update("lease_owner", "other-worker:token").Error; err != nil {
+		t.Fatalf("steal lease: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("lost-lease worker must exit with nil, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunAnswer did not abort promptly after heartbeat detected lost lease")
+	}
+	var job models.AnswerJob
+	if err := db.First(&job, "id = ?", task.JobID).Error; err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if job.LeaseOwner != "other-worker:token" || job.Status != AnswerJobRunning {
+		t.Fatalf("lost-lease worker clobbered new owner: %+v", job)
+	}
+	var msgCount int64
+	if err := db.Model(&models.Message{}).Where("request_id = ? AND role = ?", task.RequestID, MessageRoleAssistant).Count(&msgCount).Error; err != nil {
+		t.Fatalf("count assistant messages: %v", err)
+	}
+	if msgCount != 0 {
+		t.Fatalf("lost-lease worker must not persist assistant message, got %d", msgCount)
+	}
+}
+
+func TestRunAnswerCoalescesRapidDeltas(t *testing.T) {
+	chunks := make([]string, 0, 121)
+	for i := 0; i < 120; i++ {
+		chunks = append(chunks, "ab")
+	}
+	chunks = append(chunks, " [1].")
+	expectedText := strings.Join(chunks, "")
+
+	chatter := &streamingFixtureChatter{chunks: chunks, model: "async-stream-chat"}
+	service, _, publisher := newFailureFixture(t, chatter, 5*time.Second)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	conv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "async-stream"})
+	if err != nil {
+		t.Fatalf("create conversation: %v", err)
+	}
+	if _, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-async-stream",
+	}); err != nil {
+		t.Fatalf("prepare answer: %v", err)
+	}
+	if err := service.RunAnswer(ctx, publisher.tasks[0]); err != nil {
+		t.Fatalf("run answer: %v", err)
+	}
+
+	events, err := service.ReplayEvents(ctx, principal, "req-async-stream", 0)
+	if err != nil {
+		t.Fatalf("replay events: %v", err)
+	}
+	var deltaChunks []string
+	for idx, ev := range events {
+		if idx > 0 && ev.Sequence != events[idx-1].Sequence+1 {
+			t.Fatalf("non-contiguous sequence at %d: %+v", idx, events)
+		}
+		if ev.Type == EventDelta {
+			deltaChunks = append(deltaChunks, ev.Data["delta"].(string))
+		}
+	}
+	if len(deltaChunks) == 0 || len(deltaChunks) > 10 {
+		t.Fatalf("expected rapid 121 single-token chunks to coalesce into 1..10 DB delta events, got %d", len(deltaChunks))
+	}
+	if got := strings.Join(deltaChunks, ""); got != expectedText {
+		t.Fatalf("reconstructed async delta text len=%d, want len=%d", len(got), len(expectedText))
+	}
+	if events[len(events)-1].Type != EventComplete || events[len(events)-2].Type != EventAnswer {
+		t.Fatalf("expected answer + complete terminal events, got tail %+v", events[len(events)-2:])
 	}
 }

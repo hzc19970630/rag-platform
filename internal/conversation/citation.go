@@ -3,6 +3,7 @@ package conversation
 import (
 	"regexp"
 	"sort"
+	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 )
@@ -62,11 +63,14 @@ func (r *Registry) Indexes() []int {
 }
 
 // ExtractIndexes returns the citation ids referenced by an answer, in first
-// appearance order and without duplicates.
+// appearance order and without duplicates. Markdown fenced code blocks (``` or
+// ~~~) are ignored so array subscripts or status literals like arr[200] inside
+// code snippets are not mistaken for invented citations.
 func ExtractIndexes(answer string) []int {
+	prose := stripFencedCodeBlocks(answer)
 	seen := map[int]bool{}
 	var indexes []int
-	for _, match := range citationPattern.FindAllStringSubmatch(answer, -1) {
+	for _, match := range citationPattern.FindAllStringSubmatch(prose, -1) {
 		index := 0
 		for _, digit := range match[1] {
 			index = index*10 + int(digit-'0')
@@ -78,6 +82,74 @@ func ExtractIndexes(answer string) []int {
 		indexes = append(indexes, index)
 	}
 	return indexes
+}
+
+// stripFencedCodeBlocks removes CommonMark fenced code blocks (``` or ~~~)
+// while keeping surrounding prose intact.
+func stripFencedCodeBlocks(text string) string {
+	if !strings.Contains(text, "```") && !strings.Contains(text, "~~~") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	var out strings.Builder
+	out.Grow(len(text))
+	var fenceChar byte
+	fenceLen := 0
+	for i, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmedLeft := strings.TrimLeft(line, " \t")
+		if fenceLen == 0 {
+			if ch, count, ok := parseOpeningFence(trimmedLeft); ok {
+				fenceChar = ch
+				fenceLen = count
+				continue
+			}
+			if i > 0 {
+				out.WriteByte('\n')
+			}
+			out.WriteString(rawLine)
+		} else if isClosingFence(trimmedLeft, fenceChar, fenceLen) {
+			fenceChar = 0
+			fenceLen = 0
+		}
+	}
+	return out.String()
+}
+
+func parseOpeningFence(trimmedLeft string) (byte, int, bool) {
+	if len(trimmedLeft) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmedLeft[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	count := 0
+	for count < len(trimmedLeft) && trimmedLeft[count] == ch {
+		count++
+	}
+	if count < 3 {
+		return 0, 0, false
+	}
+	// CommonMark: backtick fence info strings cannot contain backticks.
+	if ch == '`' && strings.IndexByte(trimmedLeft[count:], '`') >= 0 {
+		return 0, 0, false
+	}
+	return ch, count, true
+}
+
+func isClosingFence(trimmedLeft string, fenceChar byte, minLen int) bool {
+	if len(trimmedLeft) < minLen || trimmedLeft[0] != fenceChar {
+		return false
+	}
+	count := 0
+	for count < len(trimmedLeft) && trimmedLeft[count] == fenceChar {
+		count++
+	}
+	if count < minLen {
+		return false
+	}
+	return strings.TrimSpace(trimmedLeft[count:]) == ""
 }
 
 // Validate checks the answer against the registered citations and the evidence

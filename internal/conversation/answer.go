@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
@@ -43,6 +44,7 @@ type preparedAnswer struct {
 	preFlightReason  string
 	answerModel      string
 	started          time.Time
+	asyncStream      bool
 	verifyLease      func(context.Context) (bool, error)
 }
 
@@ -243,6 +245,23 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		if content, items, ok := s.tableFallback.Answer(ctx, principal, conversation.KnowledgeBaseID, query); ok {
 			_ = content
 			for _, item := range items {
+				if s.dlp != nil && item.Text != "" {
+					kbID := item.KnowledgeBaseID
+					if kbID == "" {
+						kbID = conversation.KnowledgeBaseID
+					}
+					masked, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, kbID, principal.SubjectID, item.Text)
+					if dlpErr != nil {
+						validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: 0}
+						return finish(finishInput{
+							conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+							query: query, started: started, evidence: retrieval.EvidenceSet{}, validation: validation,
+							content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
+							model: answerModel, message: dlpErr.Error(),
+						})
+					}
+					item.Text = masked
+				}
 				candidate := toolCandidate(principal, conversation.KnowledgeBaseID, "fallback", item)
 				evidence.Items = append(evidence.Items, candidate)
 			}
@@ -291,15 +310,37 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	if len(call.candidates) == 0 {
 		call.candidates = []string{chatModel}
 	}
+	var coalescer *deltaCoalescer
+	if !toolMode && emitEvent != nil && s.canStreamDeltas(ctx, principal.TenantID, conversation.KnowledgeBaseID) {
+		coalescer = newDeltaCoalescer(prepared.asyncStream, func(chunk string) error {
+			return emitEvent(EventDelta, map[string]any{"delta": chunk})
+		})
+		call.onDelta = coalescer.Push
+	}
 	response, evidence, generateErr := s.generateAnswerWithCall(
 		generateCtx, query, registry, evidence, history, chatModel,
 		principal, scope, conversation.KnowledgeBaseID, toolMode, emitEvent, call,
 	)
+	if generateErr == nil && coalescer != nil {
+		generateErr = coalescer.Flush()
+	}
 	cancel()
 	if strings.TrimSpace(response.Model) != "" {
 		answerModel = response.Model
 	}
 	if generateErr != nil {
+		if errors.Is(generateErr, errAnswerLeaseLost) {
+			return AnswerResult{}, generateErr
+		}
+		if errors.Is(generateErr, apperror.ErrDLPBlocked) {
+			validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: registry.Len()}
+			return finish(finishInput{
+				conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+				query: query, started: started, evidence: evidence, validation: validation,
+				content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
+				model: answerModel, message: generateErr.Error(),
+			})
+		}
 		code := CodeModelError
 		if errors.Is(generateErr, context.DeadlineExceeded) {
 			code = CodeTimeout
@@ -527,11 +568,101 @@ func (s *Service) generateWithCall(ctx context.Context, query string, registry *
 	if !ok {
 		return model.ChatResponse{}, fmt.Errorf("context template is not configured")
 	}
-	response, _, err := s.completeWithFallback(ctx, call, model.ChatRequest{
+	response, _, err := s.completeWithFallbackStream(ctx, call, model.ChatRequest{
 		SystemInstruction: systemInstruction, ContextTemplate: contextTemplate,
 		Query: query, Evidence: items, History: history, Model: chatModel,
-	})
+	}, call.onDelta)
 	return response, err
+}
+
+const (
+	syncDeltaMinRunes     = 16
+	syncDeltaMinInterval  = 40 * time.Millisecond
+	asyncDeltaMinRunes    = 48
+	asyncDeltaMinInterval = 150 * time.Millisecond
+)
+
+// canStreamDeltas reports whether provisional token deltas may be emitted
+// before post-generation DLP screening. When a DLPGuard is attached, delta
+// streaming is allowed only if the guard explicitly confirms output DLP is
+// inactive for this tenant/KB; any active policy or lookup error fails closed.
+func (s *Service) canStreamDeltas(ctx context.Context, tenantID, kbID string) bool {
+	if s.dlp == nil {
+		return true
+	}
+	checker, ok := s.dlp.(DLPOutputPolicyChecker)
+	if !ok {
+		return false
+	}
+	active, err := checker.OutputDLPActive(ctx, tenantID, kbID)
+	if err != nil {
+		return false
+	}
+	return !active
+}
+
+// deltaCoalescer batches rapid single-token LLM deltas into smooth SSE frames
+// so PostgreSQL stream_events is not flooded with hundreds of tiny rows per
+// answer while keeping time-to-first-token immediate.
+type deltaCoalescer struct {
+	minRunes       int
+	minInterval    time.Duration
+	immediateFirst bool
+	emit           func(string) error
+	now            func() time.Time
+
+	buf        strings.Builder
+	bufRunes   int
+	emittedAny bool
+	lastEmit   time.Time
+}
+
+func newDeltaCoalescer(async bool, emit func(string) error) *deltaCoalescer {
+	if async {
+		return &deltaCoalescer{
+			minRunes:       asyncDeltaMinRunes,
+			minInterval:    asyncDeltaMinInterval,
+			immediateFirst: false,
+			emit:           emit,
+			now:            time.Now,
+			lastEmit:       time.Now(),
+		}
+	}
+	return &deltaCoalescer{
+		minRunes:       syncDeltaMinRunes,
+		minInterval:    syncDeltaMinInterval,
+		immediateFirst: true,
+		emit:           emit,
+		now:            time.Now,
+	}
+}
+
+func (c *deltaCoalescer) Push(delta string) error {
+	if delta == "" {
+		return nil
+	}
+	c.buf.WriteString(delta)
+	c.bufRunes += utf8.RuneCountInString(delta)
+	now := c.now()
+	shouldFlush := (c.immediateFirst && !c.emittedAny) ||
+		c.bufRunes >= c.minRunes ||
+		(!c.lastEmit.IsZero() && now.Sub(c.lastEmit) >= c.minInterval)
+	if !shouldFlush {
+		return nil
+	}
+	return c.Flush()
+}
+
+func (c *deltaCoalescer) Flush() error {
+	if c.buf.Len() == 0 {
+		return nil
+	}
+	chunk := c.buf.String()
+	c.buf.Reset()
+	c.bufRunes = 0
+	c.emittedAny = true
+	c.lastEmit = c.now()
+	return c.emit(chunk)
 }
 
 func (s *Service) systemInstruction(evidence retrieval.EvidenceSet) (string, error) {
@@ -578,7 +709,20 @@ func (s *Service) resolveCitations(ctx context.Context, scope authz.Authorizatio
 		return nil, 0, nil
 	}
 	refs := make([]authz.ResourceRef, 0, len(indexes))
+	seenRefs := make(map[string]struct{}, len(indexes))
+	addRef := func(kbID, chunkID string) {
+		if chunkID == "" {
+			return
+		}
+		key := kbID + "\x00" + chunkID
+		if _, exists := seenRefs[key]; exists {
+			return
+		}
+		seenRefs[key] = struct{}{}
+		refs = append(refs, authz.ResourceRef{TenantID: scope.TenantID, KnowledgeBaseID: kbID, ResourceID: chunkID, ResourceType: "chunk"})
+	}
 	views := make([]CitationView, 0, len(indexes))
+	candidates := make([]retrieval.Candidate, 0, len(indexes))
 	for rank, index := range indexes {
 		candidate, ok := registry.Lookup(index)
 		if !ok {
@@ -587,26 +731,45 @@ func (s *Service) resolveCitations(ctx context.Context, scope authz.Authorizatio
 		citation := citationView(index, candidate)
 		citation.Rank = rank + 1
 		views = append(views, citation)
+		candidates = append(candidates, candidate)
 		// Tool executors already enforced KB access for row evidence; there is
 		// no chunk row to re-check through the chunk authorization port.
 		if candidate.TableAssetID != "" {
 			continue
 		}
-		refs = append(refs, authz.ResourceRef{TenantID: scope.TenantID, KnowledgeBaseID: candidate.KnowledgeBaseID, ResourceID: candidate.ChunkID, ResourceType: "chunk"})
+		addRef(candidate.KnowledgeBaseID, candidate.ChunkID)
+		for _, sourceID := range candidate.SourceChunkIDs {
+			addRef(candidate.KnowledgeBaseID, sourceID)
+		}
 	}
 	readable, err := s.authz.FilterReadable(ctx, scope, refs)
 	if err != nil {
 		return nil, 0, err
 	}
-	allowed := map[string]bool{}
+	allowed := make(map[string]bool, len(readable))
 	for _, ref := range readable {
 		allowed[ref.ResourceID] = true
 	}
 	kept := make([]CitationView, 0, len(views))
-	for _, view := range views {
+	for idx, view := range views {
 		// Table rows were authorized by the tool executor and have no chunk
-		// row to re-check; chunk citations still go through the ACL filter.
-		if view.TableAssetID != "" || allowed[view.ChunkID] {
+		// row to re-check; chunk citations (and every backing source chunk of a
+		// derived wiki/relation candidate) still go through the ACL filter.
+		if view.TableAssetID != "" {
+			kept = append(kept, view)
+			continue
+		}
+		if !allowed[view.ChunkID] {
+			continue
+		}
+		allSourcesAllowed := true
+		for _, sourceID := range candidates[idx].SourceChunkIDs {
+			if sourceID != "" && !allowed[sourceID] {
+				allSourcesAllowed = false
+				break
+			}
+		}
+		if allSourcesAllowed {
 			kept = append(kept, view)
 		}
 	}

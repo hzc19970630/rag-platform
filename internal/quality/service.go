@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -34,6 +35,10 @@ const (
 	regressionThreshold = 0.02
 )
 
+// comparedMetrics lists the M3 release-gate metrics checked for regressions.
+// Every metric here is higher-is-better: in particular, refusalRate measures
+// the fraction of expectRefusal (unanswerable) eval cases that were correctly
+// refused (target >= 1.0, see docs/evaluation.md and scripts/m3_eval.py).
 var comparedMetrics = []string{
 	"documentHitRate", "recallAtK", "citationAccuracy", "groundedness", "refusalRate", "permissionNegativeDenials",
 }
@@ -106,6 +111,11 @@ func (s *Service) RecordEvalRun(ctx context.Context, tenantID string, input Eval
 	if len(input.Metrics) == 0 {
 		return models.RetrievalEvalRun{}, apperror.Invalidf("eval metrics are required")
 	}
+	for key, value := range input.Metrics {
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return models.RetrievalEvalRun{}, apperror.Invalidf("eval metric %q must be a finite number", key)
+		}
+	}
 	if len(input.Report) == 0 {
 		input.Report = json.RawMessage(`{}`)
 	}
@@ -114,7 +124,7 @@ func (s *Service) RecordEvalRun(ctx context.Context, tenantID string, input Eval
 	}
 	var previous models.RetrievalEvalRun
 	previousQuery := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("tenant_id = ? AND kind = ? AND knowledge_base_id = ?", tenantID, kind, input.KnowledgeBaseID).
-		Order("created_at DESC")
+		Order("created_at DESC, id DESC")
 	if err := previousQuery.Take(&previous).Error; err != nil && err != gorm.ErrRecordNotFound {
 		return models.RetrievalEvalRun{}, fmt.Errorf("load previous eval run: %w", err)
 	}
@@ -187,7 +197,7 @@ func (s *Service) LatestEvalRun(ctx context.Context, tenantID, knowledgeBaseID, 
 	if kind != "" {
 		query = query.Where("kind = ?", kind)
 	}
-	if err := query.Order("created_at DESC").Take(&row).Error; err != nil {
+	if err := query.Order("created_at DESC, id DESC").Take(&row).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return nil, nil
 		}

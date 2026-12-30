@@ -37,11 +37,12 @@ func (s *PostgresMessageStore) Create(ctx context.Context, message models.Messag
 }
 
 func (s *PostgresMessageStore) CreateCitations(ctx context.Context, citations []models.MessageCitation) error {
-	for _, citation := range citations {
-		row := citation
-		if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
-			return fmt.Errorf("persist citation: %w", err)
-		}
+	if len(citations) == 0 {
+		return nil
+	}
+	rows := append([]models.MessageCitation(nil), citations...)
+	if err := s.db.WithContext(ctx).CreateInBatches(&rows, 100).Error; err != nil {
+		return fmt.Errorf("persist citations: %w", err)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package modelregistry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -381,5 +382,91 @@ func TestResolveChatAndVisionFallbackChainsAndBindingProtection(t *testing.T) {
 	// modelIsBound protects models referenced only in fallback chains from provider deletion.
 	if err := reg.DeleteProvider(ctx, "tenant-a", Actor{ID: "admin-a"}, "mp-backup"); !errors.Is(err, apperror.ErrConflict) {
 		t.Fatalf("expected ErrConflict deleting provider bound via fallback chain, got %v", err)
+	}
+}
+
+func TestDeploymentModelPricingAndMapEvictionBounds(t *testing.T) {
+	db := openB41TestDB(t)
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+
+	// Invalid negative pricing on deployment model is rejected at construction.
+	if _, err := New(db, Options{
+		Models: []Model{{Name: "bad-price", Provider: "local", Capabilities: []model.Capability{model.CapabilityChat}, InputCostPerMillionUSD: -1}},
+	}); err == nil {
+		t.Fatal("expected negative InputCostPerMillionUSD to be rejected")
+	}
+
+	reg, err := New(db, Options{
+		Models: []Model{
+			{
+				Name: "deploy-priced", Provider: "local",
+				Capabilities:            []model.Capability{model.CapabilityChat},
+				InputCostPerMillionUSD:  3.0,
+				OutputCostPerMillionUSD: 6.0,
+			},
+		},
+		Defaults:          map[model.Capability]string{model.CapabilityChat: "deploy-priced"},
+		RequestsPerMinute: 100,
+		HealthTTL:         30 * time.Second,
+		Now:               func() time.Time { return now },
+		ProbeProvider:     func(context.Context, ProviderRoute) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-a")
+
+	// ListCatalog surfaces deployment pricing hints.
+	catalog, err := reg.ListCatalog(ctx, "tenant-a")
+	if err != nil || len(catalog) == 0 {
+		t.Fatalf("ListCatalog = (%+v, %v)", catalog, err)
+	}
+	if catalog[0].InputCostPerMillionUSD != 3.0 || catalog[0].OutputCostPerMillionUSD != 6.0 {
+		t.Fatalf("deployment catalog pricing = (%v, %v), want (3.0, 6.0)", catalog[0].InputCostPerMillionUSD, catalog[0].OutputCostPerMillionUSD)
+	}
+
+	// RecordUsage estimates non-zero USD cost for deployment model:
+	// 1000 * $3/1M ($0.003) + 500 * $6/1M ($0.003) = $0.006.
+	if err := reg.RecordUsage(ctx, UsageRecordInput{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1", Operation: "chat",
+		Model: "deploy-priced", PromptTokens: 1000, CompletionTokens: 500, RequestID: "req-dp1",
+	}); err != nil {
+		t.Fatalf("RecordUsage deployment model: %v", err)
+	}
+	summary, err := reg.UsageSummary(ctx, "tenant-a", "kb-a1", 30)
+	if err != nil {
+		t.Fatalf("UsageSummary: %v", err)
+	}
+	if summary.Today.EstimatedCostUSD < 0.0059 || summary.Today.EstimatedCostUSD > 0.0061 {
+		t.Fatalf("deployment model EstimatedCostUSD = %f, want 0.006", summary.Today.EstimatedCostUSD)
+	}
+
+	// Map eviction bounds r.usage and r.providerHealth under churn.
+	origUsageCap, origHealthCap := maxUsageWindowEntries, maxProviderHealthEntries
+	maxUsageWindowEntries = 8
+	maxProviderHealthEntries = 8
+	t.Cleanup(func() {
+		maxUsageWindowEntries = origUsageCap
+		maxProviderHealthEntries = origHealthCap
+	})
+
+	for i := 0; i < 25; i++ {
+		now = now.Add(time.Second)
+		if err := reg.consumeQuota(fmt.Sprintf("tenant-%02d", i), model.CapabilityChat); err != nil {
+			t.Fatalf("consumeQuota %d: %v", i, err)
+		}
+		prov := models.ModelProvider{ID: fmt.Sprintf("mp-%02d", i), UpdatedAt: now}
+		entry := models.ModelCatalogEntry{Model: "m", Capability: "chat", Enabled: true}
+		reg.probeProviderHealth(ctx, prov, []models.ModelCatalogEntry{entry})
+	}
+	reg.mu.Lock()
+	usageLen := len(reg.usage)
+	healthLen := len(reg.providerHealth)
+	reg.mu.Unlock()
+	if usageLen > 8 {
+		t.Fatalf("r.usage grew unboundedly: len=%d, want <= 8", usageLen)
+	}
+	if healthLen > 8 {
+		t.Fatalf("r.providerHealth grew unboundedly: len=%d, want <= 8", healthLen)
 	}
 }

@@ -52,7 +52,7 @@ func (g *turnOutputGuard) markEvent(eventType string, data map[string]any) {
 		if content, _ := data["content"].(string); len(content) > 0 {
 			g.contentBytesEmitted = true
 		}
-	case "delta", "token", "chunk", "content_delta":
+	case EventDelta, "token", "chunk", "content_delta":
 		g.contentBytesEmitted = true
 	}
 }
@@ -195,6 +195,7 @@ type chatCallContext struct {
 	candidates         []string
 	guard              *turnOutputGuard
 	allowNoToolsBackup bool
+	onDelta            func(string) error
 }
 
 // completeWithFallback executes one chat completion across the ordered
@@ -205,6 +206,16 @@ type chatCallContext struct {
 //     (guard.CanFallback() == false), switching models is strictly forbidden.
 //   - Client cancellations and non-429 4xx errors never trigger fallback.
 func (s *Service) completeWithFallback(ctx context.Context, call chatCallContext, request model.ChatRequest) (model.ChatResponse, string, error) {
+	return s.completeWithFallbackStream(ctx, call, request, nil)
+}
+
+// completeWithFallbackStream executes one chat completion across the ordered
+// candidate chain, streaming incremental deltas when the active chatter
+// implements model.StreamingChatter, no tools are requested, and onDelta is
+// non-nil. As soon as the first non-empty delta is forwarded, turnOutputGuard
+// forbids cross-model failover so mid-stream failures never produce garbled
+// dual answers.
+func (s *Service) completeWithFallbackStream(ctx context.Context, call chatCallContext, request model.ChatRequest, onDelta func(string) error) (model.ChatResponse, string, error) {
 	if s.chat == nil {
 		return model.ChatResponse{}, "", errors.New("no generation adapter is configured")
 	}
@@ -212,6 +223,7 @@ func (s *Service) completeWithFallback(ctx context.Context, call chatCallContext
 	if len(candidates) == 0 {
 		candidates = []string{request.Model}
 	}
+	streamer, canStream := s.chat.(model.StreamingChatter)
 	callCtx := withOutputGuard(ctx, call.guard)
 	var lastErr error
 	for idx, candidate := range candidates {
@@ -227,13 +239,27 @@ func (s *Service) completeWithFallback(ctx context.Context, call chatCallContext
 			}
 		}
 
-		response, err := s.chat.Complete(callCtx, attemptReq)
-		if err != nil && attemptReq.ToolChoice == "required" {
-			// Preserve DeepSeek/reasoning-model compatibility: a 400 rejecting
-			// forced tool_choice degrades to "auto" on the SAME model only.
-			if _, eligible := resilience.FallbackReason(err); !eligible && !errors.Is(err, context.Canceled) {
-				attemptReq.ToolChoice = "auto"
-				response, err = s.chat.Complete(callCtx, attemptReq)
+		var (
+			response model.ChatResponse
+			err      error
+		)
+		if canStream && onDelta != nil && len(attemptReq.Tools) == 0 {
+			response, err = streamer.StreamComplete(callCtx, attemptReq, func(delta string) error {
+				if delta == "" {
+					return nil
+				}
+				call.guard.MarkContentBytesEmitted()
+				return onDelta(delta)
+			})
+		} else {
+			response, err = s.chat.Complete(callCtx, attemptReq)
+			if err != nil && attemptReq.ToolChoice == "required" {
+				// Preserve DeepSeek/reasoning-model compatibility: a 400 rejecting
+				// forced tool_choice degrades to "auto" on the SAME model only.
+				if _, eligible := resilience.FallbackReason(err); !eligible && !errors.Is(err, context.Canceled) {
+					attemptReq.ToolChoice = "auto"
+					response, err = s.chat.Complete(callCtx, attemptReq)
+				}
 			}
 		}
 		if err == nil {

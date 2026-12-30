@@ -504,14 +504,19 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		if providerName == "" {
 			providerName = entry.Provider
 		}
-	} else if r.hasTable(r.db, &models.ModelCatalogEntry{}, "model_catalog_entries") {
+		inputCost = entry.InputCostPerMillionUSD
+		outputCost = entry.OutputCostPerMillionUSD
+	}
+	if (inputCost == 0 && outputCost == 0 || providerName == "") && r.hasTable(r.db, &models.ModelCatalogEntry{}, "model_catalog_entries") {
 		var entry models.ModelCatalogEntry
 		if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
 			Select("provider_id", "input_cost_per_million_usd", "output_cost_per_million_usd").
 			Where("model = ?", modelName).
 			Take(&entry).Error; err == nil {
-			inputCost = entry.InputCostPerMillionUSD
-			outputCost = entry.OutputCostPerMillionUSD
+			if inputCost == 0 && outputCost == 0 {
+				inputCost = entry.InputCostPerMillionUSD
+				outputCost = entry.OutputCostPerMillionUSD
+			}
 			if providerName == "" && entry.ProviderID != "" {
 				var provider models.ModelProvider
 				if pErr := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).

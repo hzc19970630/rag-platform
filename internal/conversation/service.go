@@ -63,6 +63,14 @@ type DLPGuard interface {
 	ProcessOutput(ctx context.Context, tenantID, kbID, actorID, text string) (string, error)
 }
 
+// DLPOutputPolicyChecker is an optional extension on DLPGuard that reports
+// whether output DLP screening is active for the given tenant/KB. When a
+// DLPGuard does not implement this interface (or returns true or an error),
+// raw token delta streaming is disabled so unscreened output cannot bypass DLP.
+type DLPOutputPolicyChecker interface {
+	OutputDLPActive(ctx context.Context, tenantID, kbID string) (bool, error)
+}
+
 func (s *Service) SetDLPGuard(guard DLPGuard) {
 	s.dlp = guard
 }

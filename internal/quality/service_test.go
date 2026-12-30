@@ -3,6 +3,7 @@ package quality
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -234,5 +235,65 @@ func TestRequireRecentEvalRejectsFailedAndRegressedRuns(t *testing.T) {
 	}
 	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-3"); !errors.Is(err, apperror.ErrConflict) {
 		t.Fatalf("newer failed eval must close gate despite older passed run, got %v", err)
+	}
+}
+
+func TestEvalRunRefusalRateHigherIsBetterAndRejectsNonFiniteMetrics(t *testing.T) {
+	db := openQualityDB(t)
+	service := NewService(db)
+	ctx := context.Background()
+
+	// refusalRate measures the fraction of expectRefusal (unanswerable) cases
+	// that were correctly refused (higher is better, target >= 1.0).
+	baseline, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-refusal", Status: EvalStatusPassed,
+		Metrics: map[string]float64{"refusalRate": 1.0, "documentHitRate": 0.92},
+		Report:  []byte(`{}`),
+	})
+	if err != nil || baseline.Status != EvalStatusPassed {
+		t.Fatalf("baseline = (%+v, %v)", baseline, err)
+	}
+
+	// Dropping refusalRate from 1.0 -> 0.83 (unanswerable questions answered
+	// instead of refused) MUST be marked regressed.
+	regressed, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-refusal", Status: EvalStatusPassed,
+		Metrics: map[string]float64{"refusalRate": 0.83, "documentHitRate": 0.92},
+		Report:  []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("record regressed refusalRate: %v", err)
+	}
+	if regressed.Status != EvalStatusRegressed {
+		t.Fatalf("dropped refusalRate status = %q, want %q", regressed.Status, EvalStatusRegressed)
+	}
+
+	// Recovering refusalRate from 0.83 -> 1.0 MUST pass cleanly.
+	recovered, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-refusal", Status: EvalStatusPassed,
+		Metrics: map[string]float64{"refusalRate": 1.0, "documentHitRate": 0.92},
+		Report:  []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("record recovered refusalRate: %v", err)
+	}
+	if recovered.Status != EvalStatusPassed {
+		t.Fatalf("recovered refusalRate status = %q, want %q", recovered.Status, EvalStatusPassed)
+	}
+
+	// Non-finite metrics must be rejected as validation errors.
+	if _, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-refusal", Status: EvalStatusPassed,
+		Metrics: map[string]float64{"documentHitRate": math.NaN()},
+		Report:  []byte(`{}`),
+	}); err == nil {
+		t.Fatal("expected NaN metric to be rejected")
+	}
+	if _, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-refusal", Status: EvalStatusPassed,
+		Metrics: map[string]float64{"documentHitRate": math.Inf(1)},
+		Report:  []byte(`{}`),
+	}); err == nil {
+		t.Fatal("expected Inf metric to be rejected")
 	}
 }

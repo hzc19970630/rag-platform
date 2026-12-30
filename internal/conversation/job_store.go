@@ -73,6 +73,12 @@ type fencedAnswerJobStore interface {
 	VerifyLease(ctx context.Context, jobID, tenantID, leaseOwner string) (bool, error)
 }
 
+// leaseRenewingAnswerJobStore is an optional extension on AnswerJobStore
+// allowing a worker to extend its lease while long tool/LLM runs are in flight.
+type leaseRenewingAnswerJobStore interface {
+	RenewLease(ctx context.Context, jobID, tenantID, leaseOwner string, leaseUntil, now time.Time) (bool, error)
+}
+
 func newClaimToken(jobID string) (string, error) {
 	buf := make([]byte, 12)
 	if _, err := rand.Read(buf); err != nil {
@@ -207,6 +213,26 @@ func (s *PostgresAnswerJobStore) VerifyLease(ctx context.Context, jobID, tenantI
 		return false, fmt.Errorf("verify answer job lease %s: %w", jobID, err)
 	}
 	return owned, nil
+}
+
+func (s *PostgresAnswerJobStore) RenewLease(ctx context.Context, jobID, tenantID, leaseOwner string, leaseUntil, now time.Time) (bool, error) {
+	if leaseOwner == "" {
+		return false, nil
+	}
+	var renewed bool
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		res := tenantdb.MustScoped(tx, tenantID).Model(&models.AnswerJob{}).
+			Where("id = ? AND status = ? AND lease_owner = ?", jobID, AnswerJobRunning, leaseOwner).
+			Updates(map[string]any{"lease_until": leaseUntil, "updated_at": now})
+		if res.Error != nil {
+			return fmt.Errorf("renew answer job lease %s: %w", jobID, res.Error)
+		}
+		renewed = res.RowsAffected > 0
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	return renewed, nil
 }
 
 func (s *PostgresAnswerJobStore) SweepStale(ctx context.Context, now time.Time, limit int) ([]StaleJob, error) {
