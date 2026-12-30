@@ -4,7 +4,7 @@
 
 盘点范围：随交付物分发的容器镜像、编译产物、Python 服务（`docreader`、`tablehouse`）与前端构建/静态资源。版本以仓库当前锁定值为准；升级镜像或依赖后必须重新盘点。
 
-**盘点日期：2026-12-30（对应 `v0.14.0`）。** 本次运行环境直接核对：PostgreSQL `17.9`（ParadeDB `v0.22.6-pg17`）、Valkey `8.1.13`（`valkey/valkey:8.1-alpine`，已从 RSALv2/SSPLv1 的 Redis 7.4 迁移至 BSD-3-Clause 的 Valkey）、MinIO `RELEASE.2026-08-04T00-00-00Z`（`pgsty/minio`，镜像内 `/licenses/LICENSE` 已实测核验为 `GNU AGPLv3`）、`docreader`（`tesseract 5.5.0` 与 WPS/PDF Python 依赖）与 `tablehouse`（`duckdb 1.1.3`/`pyarrow 23.0.1` 等）；Keycloak 仍作为本地可选 OIDC fixture，以固定 digest 的镜像 tag `26.0` 为准。
+**盘点日期：2026-12-30（对应 `v0.14.0`）。** 本次运行环境直接核对：PostgreSQL `17.9`（ParadeDB `v0.22.6-pg17`）、Valkey `8.1.13`（`valkey/valkey:8.1-alpine`，已从 RSALv2/SSPLv1 的 Redis 7.4 迁移至 BSD-3-Clause 的 Valkey）、MinIO `RELEASE.2026-08-04T00-00-00Z`（`pgsty/minio`，镜像内 `/licenses/LICENSE` 已实测核验为 `GNU AGPLv3`）、`docreader`（`tesseract 5.5.0` 与 WPS/PDF Python 依赖）与 `tablehouse`（`duckdb 1.1.3`/`pyarrow 26.0.1` 等）；Keycloak 仍作为本地可选 OIDC fixture，以固定 digest 的镜像 tag `26.0` 为准。
 
 ## 1. 高关注组件与交付镜像基线
 
@@ -29,7 +29,7 @@
 | Go（`go.mod`） | Gin、GORM、Asynq、go-redis、minio-go/v7、OpenTelemetry、Casbin、`github.com/emmansun/gmsm`（v0.45.7，SM2/SM3/SM4） | MIT / MIT / MIT / BSD-2-Clause / Apache-2.0 / Apache-2.0 / Apache-2.0 / MIT |
 | Python `docreader` | `grpcio==1.84.0`、`grpcio-tools==1.84.0`、`protobuf==7.37.1`、`pypdf==7.2.0` | Apache-2.0 / Apache-2.0 / BSD-3-Clause / BSD-3-Clause |
 | Python `docreader`（B7a / B42） | `pypdfium2==5.15.2`、`pillow==13.0.0`、`olefile==0.47`、`xlrd==2.0.2`、`tesseract-ocr 5.5.0` | BSD-3-Clause & Apache-2.0 / MIT-CMU / BSD / BSD / Apache-2.0 |
-| Python `tablehouse`（B39） | `fastapi==0.168.4`、`starlette==1.11.2`、`uvicorn==0.34.0`、`pyarrow==23.0.1`、`duckdb==1.1.3` | MIT / BSD-3-Clause / BSD-3-Clause / Apache-2.0 / MIT |
+| Python `tablehouse`（B39） | `fastapi==0.168.4`、`starlette==1.11.2`、`uvicorn==0.34.0`、`pyarrow==26.0.1`、`duckdb==1.1.3` | MIT / BSD-3-Clause / BSD-3-Clause / Apache-2.0 / MIT |
 | 前端（`web/package.json`） | React、Ant Design、TanStack Query、TanStack Virtual、Zustand、i18next、Vite、`openapi-typescript` | MIT |
 
 完整清单以锁定文件为准：
@@ -54,7 +54,7 @@ grep -rn "image:" deploy/docker-compose/ deploy/helm/rag-platform/values.yaml Do
 - Valkey：`Valkey server v=8.1.13`（BSD-3-Clause，已替代原 RSALv2/SSPLv1 的 Redis 7.4）
 - MinIO：`RELEASE.2026-08-04T00-00-00Z`（`commit-id=d88f46ccee345a9c2fabe2d221d9a9e56bc11aec`，`pgsty/minio` 基于 `ubi9/ubi-micro` 构建，镜像内 `/licenses/LICENSE` 确认为 `GNU AGPLv3`）
 - `docreader`：`tesseract 5.5.0` / `leptonica-1.84.1`、`grpcio==1.84.0`、`grpcio-tools==1.84.0`、`protobuf==7.37.1`、`pypdf==7.2.0`、`pypdfium2==5.15.2`、`pillow==13.0.0`、`olefile==0.47`、`xlrd==2.0.2`
-- `tablehouse`：`fastapi==0.168.4`、`starlette==1.11.2`、`uvicorn==0.34.0`、`pyarrow==23.0.1`、`duckdb==1.1.3`
+- `tablehouse`：`fastapi==0.168.4`、`starlette==1.11.2`、`uvicorn==0.34.0`、`pyarrow==26.0.1`、`duckdb==1.1.3`
 - Keycloak：以镜像 tag `26.0` 为准（本次本地开发栈未启用 Keycloak，仅校对固定 digest）
 
 可追溯证据：

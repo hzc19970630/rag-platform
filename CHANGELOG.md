@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 在 [internal/platform/persistence/auditchain.go](internal/platform/persistence/auditchain.go)、[internal/provenance](internal/provenance) 与 [internal/legalhold/ediscovery.go](internal/legalhold/ediscovery.go) 接入 `SM3` / `HMAC-SM3` 审计哈希链（复用既有 `VARCHAR(64)` 字段，支持历史 SHA-256 与新 SM3 混合链校验）、`SM2-with-SM3` 审计链锚点与 PROV-O / 审计导出签名及 eDiscovery `manifest.sm3`；新增零第三方依赖 Python 离线验签工具 [scripts/gm_verify.py](scripts/gm_verify.py) 并扩展 [scripts/verify_audit_export.py](scripts/verify_audit_export.py) 与 [scripts/verify_provo_export.py](scripts/verify_provo_export.py)。
   - 扩展 `/api/v1/compliance/status` 密码算法态势（同步 OpenAPI、`sdk/typescript`、`web/src/api/generated.ts`、Helm Chart 与前端 [ComplianceHardeningTab.tsx](web/src/features/admin/ComplianceHardeningTab.tsx) 展示）；新增可选 GM/T 0024（TLCP 1.1）双证书 Tengine+Tongsuo 网关模板（[deploy/tls/gm/](deploy/tls/gm/)）、证书签发与握手验真脚本、信创文档 [docs/xinchuang-and-gm.md](docs/xinchuang-and-gm.md) 及实栈验收 [scripts/b31_acceptance.sh](scripts/b31_acceptance.sh)（`make b31-acceptance`）。
 
+### Security
+
+- 将 `tablehouse` 依赖 [services/tablehouse/requirements.txt](services/tablehouse/requirements.txt) 中的 `pyarrow` 从 `23.0.1` 升级至 `26.0.1`，修复 Trivy 扫描告警的 `CVE-2026-111497`（CRITICAL，Google Brotli Decoder 越界写），并同步更新 [docs/licensing.md](docs/licensing.md)。
+
 ## [0.14.0] - 2026-12-30
 
 ### Added
