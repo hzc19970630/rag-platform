@@ -13,6 +13,7 @@ M7 可以在 quickstart 栈上重新生成；M3 的拒答门禁需要真实生�
 | --- | --- | --- | --- | --- |
 | M3 | `tests/eval/m3_eval_set.json` | `EvaluationSetV1` | 17 fixtures / 49 cases | fact 18、cross_document 8、no_answer 6、injection 5、conflict 5、permission_negative 7 |
 | M7 | `tests/eval/m7_qa_set.json` | `M7EvaluationSetV2` | 30 fixtures / 34 cases / 135 chunks | multi-hop 20、single-hop 6、branch 2、negative 6 |
+| Realistic（反作弊企业多格式基准） | `tests/eval/realistic/eval_set.json` | `EvaluationSetV1` | 11 fixtures / 36 cases（26,237 字符，均值 2,385 字符/篇） | fact、cross_document、no_answer、injection、conflict、permission_negative（0 `sessionOverride`） |
 
 语料是手工编写的运维/产品说明，角色覆盖手册、运行手册、身份、摄取、队列、存储、可观测性、投影、安全等主题，并包含用于注入与冲突检测的不可信段落。语料全部是合成文本，不包含客户数据。
 
@@ -260,3 +261,18 @@ python3 scripts/eval_suite.py --auth api-key \
 | gpt-6.1-sol | baseline | 8/3/4 | n/a | 0.67 | 0.0 | 0.67 | 39.0s | 4678/248 |
 
 解读：deepseek-flash 在工具模式下四道表题（12 次）工具选择、答案、表行引用与 groundedness 全部通过，导航题 1 次经 `search_knowledge` 完成、2 次按预期拒答，解释题 3/3 不误用表工具；基线只能靠展开的文本 chunk 答对表题，且不产生表行引用（`tableRow=0` 为设计差异）。`gpt-6.1-sol` 走第三方中转网关：聚合题 3/3 正确且带行引用，但查找题全部因 `ungrounded_answer` 拒答，33 次里 9 次服务端超时（消息 `TIMEOUT`、`validation.reason=timeout`），平均 95s，不适合做工具轮的主模型。该差异说明“支持 tools 声明”不等于可用，选型应以本矩阵为准。
+
+## 8. 真实多格式基准与评测反作弊校验（`realistic` + `integrity.py`）
+
+合成短文档与用例级 `sessionOverride` 容易掩盖真实企业检索退化。仓库现内置独立的评测完整性校验器 `scripts/evalkit/integrity.py` 与零作弊长文企业基准 `tests/eval/realistic/eval_set.json`：
+
+- **反作弊扫描（`scripts/evalkit/integrity.py`）**：自动检查并扣分/拦截 `vector_threshold >= 0.90` 等阈值作弊、`embedding_top_k == 0` 等检索通道关闭、夹具中残留 `[[subject|predicate|object]]` 合成三元组快捷标记，以及文档过短或过度依赖 `sessionOverride` 的评测集。
+- **真实多格式基准（`tests/eval/realistic/eval_set.json`）**：11 篇贴近企业真实分布的长文夹具（共 26,237 字符、均长 2,385 字符，覆盖财务年报、合规政策、技术架构、Markdown 表格、扫描件风格工单与中英双语冲突段落），36 个用例全部使用生产默认检索设置（零 `sessionOverride`），在 `--strict` 模式下满分 `100/100`。
+
+```bash
+# 离线反作弊与基准完整性严格门禁（已接入 make eval-validate）
+python3 -m scripts.evalkit.integrity tests/eval/realistic/eval_set.json --strict
+
+# 使用真实模型针对 realistic 基准运行 M3 评估流水线
+python3 scripts/m3_eval.py --dataset tests/eval/realistic/eval_set.json --base-url http://localhost:8082
+```

@@ -118,18 +118,18 @@ docker compose --env-file .env \
 
 ## 五、国产数据库（openGauss / KingbaseES）诚实兼容性评估矩阵
 
-当前官方支持的数据库基线为 **PostgreSQL 16/17 + `pgvector` + ParadeDB `pg_search`（BM25）**。平台**不承诺**现有迁移脚本直接无修改跑通 openGauss 或人大金仓 KingbaseES；下表给出逐项诚实评估与定制替代路径，供信创项目评审评估改造工作量：
+当前官方支持的数据库基线为 **PostgreSQL 16/17 + `pgvector` + 可选关键词检索后端（默认 ParadeDB `pg_search` BM25，或零扩展标准 SQL `SEARCH_BACKEND=postgres_fts` / 外置 `opensearch`）**。平台**不承诺**现有迁移脚本直接无修改跑通 openGauss 或人大金仓 KingbaseES；下表给出逐项诚实评估与定制替代路径，供信创项目评审评估改造工作量：
 
 | 平台数据库能力 | PostgreSQL 17（当前基线） | openGauss（PG 9.2 分支演进） | KingbaseES V8/V9（PG 兼容模式） | 差距等级与推荐改造路径 |
 | --- | --- | --- | --- | --- |
 | 基础表结构、JSONB、事务与唯一约束 | 原生支持 | 大部分兼容；部分 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` / `CREATE UNIQUE INDEX ... WHERE` 细节需按目标小版本回归 | PG 兼容模式下兼容性高；少量保留字与类型隐式转换需校验 | **低**（按目标库版本做 SQL 迁移适配分支） |
-| 75 张租户表 `ENABLE + FORCE ROW LEVEL SECURITY` | 原生支持（含 `NOBYPASSRLS` 角色隔离与影子违规触发器） | 支持基础 RLS，但 `FORCE ROW LEVEL SECURITY`、`current_setting(..., true)` 缺失键行为及策略下推性能存在版本差异 | V8R6/V9 支持 RLS，需实测 `FORCE RLS` 与触发器交互及 `SET LOCAL app.tenant_id` 连接池复用语义 | **中**（必须针对目标库重跑 `m13-rls-acceptance` 全量隔离验证） |
+| 76 张受保护表（72 租户表 + 4 子表）`ENABLE + FORCE ROW LEVEL SECURITY` | 原生支持（含 `NOBYPASSRLS` 角色隔离与影子违规触发器） | 支持基础 RLS，但 `FORCE ROW LEVEL SECURITY`、`current_setting(..., true)` 缺失键行为及策略下推性能存在版本差异 | V8R6/V9 支持 RLS，需实测 `FORCE RLS` 与触发器交互及 `SET LOCAL app.tenant_id` 连接池复用语义 | **中**（必须针对目标库重跑 `m13-rls-acceptance` 全量隔离验证） |
 | 向量检索（`pgvector` HNSW + 维度检查） | `pgvector` `vector(N)` + HNSW | 无原生 `pgvector`，需改接 openGauss **DataVec**（语法与算子操作符 `<=>`、`hnsw` 索引参数不同） | 需启用 KingbaseES 向量插件（兼容 `pgvector` 子集，需核验维度上限与 HNSW 参数） | **高**（通过 `internal/platform/vector` 适配器抽象隔离，需新增目标库驱动实现） |
-| 关键词全文检索（ParadeDB `pg_search` BM25） | ParadeDB `pg_search` Rust 扩展 | **不可用**（ParadeDB 为原生 PG 扩展） | **不可用**（ParadeDB 为原生 PG 扩展） | **高**（改造路线：① 国产库内置中文分词 `zhparser`/GIN `tsvector` + 倒排评分；② 经 `internal/platform/search` 端口外接独立检索引擎如 OpenSearch / ZnSearch） |
+| 关键词全文检索（`SEARCH_BACKEND` 端口） | 默认 ParadeDB `pg_search` BM25；支持零扩展 `postgres_fts` 与外置 `opensearch` | **已提供零扩展路径**：启用 `SEARCH_BACKEND=postgres_fts`（标准 SQL GIN `to_tsvector('simple', ...)` + CJK 双字 `strpos` 回退，见迁移 `0063`）或外接 `opensearch` | **已提供零扩展路径**：启用 `SEARCH_BACKEND=postgres_fts` 或外接 `opensearch`，不再依赖 ParadeDB Rust 扩展 | **低/中**（[docs/search-backends.md](./search-backends.md) 已落地标准 SQL 与 OpenSearch 双路径；仅需在目标国产库回归 `0063` GIN 索引与 CJK 召回性能） |
 | 并发锁（`pg_advisory_xact_lock`）与审计不可变触发器 | 原生支持 | `pg_advisory_xact_lock` 与 PL/pgSQL 触发器基本兼容，需验证 `CREATE OR REPLACE FUNCTION` 权限与事务回滚行为 | 基本兼容，需实测并发审计链插入无死锁 | **中低** |
 | 驱动与 GORM 方言 | `pgx/v5` + `gorm.io/driver/postgres` | 需评估 `opengauss-driver-go` 或 PG 兼容协议开关（密码认证需支持 `sha256`/SM3 `scram`） | 需使用金仓官方 Go 驱动或 PG 协议兼容模式 | **中** |
 
-**诚实结论**：若客户信创项目强制要求替换 PostgreSQL 为 openGauss / KingbaseES，核心改造量集中在 **`vector` 端口适配器 + `search` BM25 替代实现 + 迁移方言回归**（业务域代码因 `cmd/checkdeps` 已强制解耦底层存储驱动，无需改写业务层）；在完成目标库真机适配与 `m13-rls-acceptance` 全量通过前，生产建议保持 PostgreSQL 16/17 基线。
+**诚实结论**：随着 `SEARCH_BACKEND=postgres_fts` / `opensearch` 的落地，原最大的“ParadeDB 不可用”障碍已被消除；若客户信创项目强制要求替换 PostgreSQL 为 openGauss / KingbaseES，剩余核心改造量聚焦在 **`vector` 端口适配器（DataVec / 金仓向量插件）+ 目标库迁移方言与 `0063` 索引回归 + RLS 隔离复核**（业务域代码因 `cmd/checkdeps` 已强制解耦底层存储驱动，无需改写业务层）；在完成目标库真机适配与 `m13-rls-acceptance` 全量通过前，生产建议保持 PostgreSQL 16/17 基线。
 
 ---
 

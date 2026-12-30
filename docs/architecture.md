@@ -18,7 +18,7 @@ in [DESIGN.md](https://github.com/hzc19970630/rag-platform/blob/main/DESIGN.md).
 
 - Arbitrary agent workflow canvas, sandboxed code execution marketplace, or IM channel bots in the current release.
 - A plugin for every storage or model vendor.
-- Multi-region active-active clustering, external graph databases (Neo4j), or OpenSearch/Milvus before capacity evidence (`M8`).
+- Multi-region active-active clustering, external graph databases (Neo4j), or external vector databases (Milvus) before capacity evidence (`M8`). (Pluggable keyword search via `SEARCH_BACKEND=paradedb|postgres_fts|opensearch` is supported as an opt-in adapter; default remains `paradedb`.)
 - Treating Wiki or graph projections as required for basic evidence RAG.
 
 ## Components
@@ -68,9 +68,9 @@ flowchart TB
 | `web` | React SPA: knowledge bases, documents, chat, administration, operations | Static/CDN in production |
 | `api` | Authentication, authorization, knowledge-base APIs, search, chat/SSE, operations, distributed Valkey rate limit | Stateless replicas |
 | `worker` | Parse orchestration, vision OCR calls, chunking, embedding, indexing, projections, cleanup | Per queue |
-| `docreader` | Restricted streaming document parsing over gRPC plus JPEG rendering for image/scanned pages | Stateless, bounded by `/spool` |
+| `docreader` | Restricted streaming document parsing over gRPC plus JPEG rendering / offline CPU OCR, with optional `ParserRouter` delegation to external heavy layout parsers (`mineru`/`docling`/`generic_layout`) | Stateless, bounded by `/spool` |
 | `tablehouse` | Stateless S3 Parquet (`part-*.parquet` + `_manifest.json`) materialization and isolated DuckDB read-only SQL/filtering | Stateless replicas |
-| PostgreSQL | Metadata, evidence, vectors, BM25, projections, audit, outbox/inbox | Vertical first; replicas/partitioning later |
+| PostgreSQL / Search | Metadata, evidence, vectors (`pgvector` HNSW incl. `0062` knowledge-index partial HNSW), keyword search (`paradedb` BM25 default, zero-AGPL `postgres_fts` GIN `0063`, or optional external `opensearch` via `MultiWriter`), projections, audit, outbox/inbox | Vertical first; replicas/OpenSearch scale-out as needed |
 | Valkey/Asynq | Task queues, distributed rate limiting, authorization cache invalidation | Managed Valkey/Redis-compatible |
 | S3/MinIO | Original files, multipart uploads, tablehouse Parquet partitions | Versioned object storage |
 
@@ -150,9 +150,7 @@ sequenceDiagram
   unresolvable or unauthorized citations are rejected.
 - Insufficient evidence produces a refusal with `insufficient_evidence`, not a
   general-knowledge answer.
-- Async answers persist events before streaming them. Clients can resume from
-  `after`/`Last-Event-ID`; a worker restart produces a terminal event instead of a
-  stream that never ends.
+- Async and interactive answers support end-to-end token-level SSE streaming (`EventDelta` over `StreamingChatter`), with fail-closed `DLPOutputPolicyChecker` buffering whenever DLP `mask`/`block` policies are active and `turnOutputGuard` preventing silent fallback switching after the first token is emitted. Clients can abort in-flight streams or resume from `after`/`Last-Event-ID`; a worker restart produces a terminal event instead of a stream that never ends.
 
 ## Tenant isolation
 
@@ -217,12 +215,12 @@ Upgrade order is migrate → docreader → worker → api. See
 
 ## Capability boundaries
 
-- Vision OCR (configured in Organization Model Services or via deployment `OCR_VISION_MODEL` fallback) alongside bundled air-gapped offline CPU OCR (`OCR_OFFLINE_MODE`, Tesseract 5 + optional RapidOCR ONNX, `B42`) supports scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, `.wps`/`.et`/`.dps`, embedded media images, and image-slide PPTX with `ocr_cache` and a page-by-page OCR review / single-page retry drawer (`B7a`); DeepDoc-level layout reconstruction and the `B7a-3` real finance/healthcare corpus quality gate remain pending.
+- Vision OCR (configured in Organization Model Services or via deployment `OCR_VISION_MODEL` fallback), bundled air-gapped offline CPU OCR (`OCR_OFFLINE_MODE`, Tesseract 5 + optional RapidOCR ONNX, `B42`), and an optional external heavy layout `ParserRouter` (`EXTERNAL_PARSER_PROVIDER=mineru|docling|generic_layout`, guarded by `egress`/`resilience` with automatic local sandbox fallback) support scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, `.wps`/`.et`/`.dps`, embedded media images, and image-slide PPTX with `ocr_cache` and a page-by-page OCR review / single-page retry drawer (`B7a`); the `B7a-3` real finance/healthcare corpus quality gate and audio/ASR ingestion remain pending.
 - One active embedding model/dimension per knowledge base at a time; switching uses a managed migration (build → verify → cutover → rollback). Ordered per-KB Chat/OCR fallback chains and non-billing token/cost budgets are supported (`B41`).
 - Rerank is opt-in and off by default; built-in table tools auto-trigger when table assets exist.
-- Four built-in connectors (`http_manifest`, `s3`, `enterprise_dms` with Weaver OA / Landray OA / Documentum REST presets, and `webdav`) plus out-of-process `connector-plugin/v1` HTTP plugins (`D4`) support incremental sync, optional `targetFolderId` (inheriting `B6-c` subtree folder ACLs and `B6-d` department/IdP-group principals), 3-mode source ACL mapping (`knowledge_base`, `external_group_mapping`, and fail-closed per-document `source_item_acl` enforced across retrieval, chat, preview, tables, projections, and provenance), encrypted credentials (via KMS `v3` / `v3-sm4` envelopes), and `B32` legal-hold-resilient tombstones; concrete SaaS/IM connector plugin implementations and explicit deny semantics remain out of scope for the core bundle.
-- `B8` financial minimum compliance (KMS, S3 SSE, tamper-evident audit hash chain, PII/DLP, model egress/IMDS allowlist), `B18` signed W3C PROV-O export & point-in-time snapshots, `B25` default-off break-glass local bootstrap admin (`cmd/adminctl`), `B26` paired FAQ first-class evidence entries, `B31` pure-Go domestic GM cryptography (`CRYPTO_PROFILE=sm`, `SM2/SM3/SM4`, `KMS_PROVIDER=sm2`, streaming `S3_SSE_MODE=sm4`, GM/T 0024 gateway template), `B32` legal holds/eDiscovery, and `B33` access reviews are built in; hardware HSM / GM/T 0018 SDF integration, certified domestic DBs (openGauss/Kingbase), `B23-V` vertical packs, and `A2` ParadeDB/MinIO AGPL commercial legal review remain customer-triggered.
-- Unified MCP (`stdio` + hosted remote Streamable HTTP & Legacy SSE, 21 tools incl. `search_federated` and 7 opt-in gated write tools, `allowedMcpTools` per-key allowlist) and TypeScript/Python SDKs are supported; Kafka, OpenSearch, and Neo4j are not part of the current runtime.
+- Four built-in connectors (`http_manifest`, `s3`, `enterprise_dms` with Weaver OA / Landray OA / Documentum REST presets, and `webdav`) plus out-of-process `connector-plugin/v2` HTTP plugins (`D4`, cursor pagination, `deletedExternalIds`, HMAC-SHA256 signing, per-plugin circuit breaker, 100% `v1` compatible, with 4 zero-dependency reference enterprise plugins in `examples/connector-plugins/` for Feishu, WeCom, DingTalk, and Confluence/SharePoint) support incremental sync, optional `targetFolderId` (inheriting `B6-c` subtree folder ACLs and `B6-d` department/IdP-group principals), 3-mode source ACL mapping (`knowledge_base`, `external_group_mapping`, and fail-closed per-document `source_item_acl` enforced across retrieval, chat, preview, tables, projections, and provenance), encrypted credentials (via KMS `v3` / `v3-sm4` envelopes), and `B32` legal-hold-resilient tombstones; explicit deny semantics remain out of scope for the core bundle.
+- `B8` financial minimum compliance (KMS, S3 SSE, tamper-evident audit hash chain, PII/DLP, model egress/IMDS allowlist), `B18` signed W3C PROV-O export & point-in-time snapshots, `B25` default-off break-glass local bootstrap admin (`cmd/adminctl`), `B26` paired FAQ first-class evidence entries, `B31` pure-Go domestic GM cryptography (`CRYPTO_PROFILE=sm`, `SM2/SM3/SM4`, `KMS_PROVIDER=sm2`, streaming `S3_SSE_MODE=sm4`, GM/T 0024 gateway template), `B32` legal holds/eDiscovery, and `B33` access reviews are built in; hardware HSM / GM/T 0018 SDF integration, certified domestic DBs (openGauss/Kingbase), `B23-V` vertical packs, and `A2` AGPL commercial legal review (when retaining ParadeDB/MinIO/Grafana; zero-AGPL `SEARCH_BACKEND=postgres_fts`/`opensearch` and S3/SeaweedFS are available) remain customer-triggered.
+- Unified MCP (`stdio` + hosted remote Streamable HTTP & Legacy SSE, 21 tools incl. `search_federated` and 7 opt-in gated write tools, `allowedMcpTools` per-key allowlist) and TypeScript/Python SDKs are supported; Kafka, Milvus, and Neo4j are not part of the current runtime (external OpenSearch keyword search is opt-in via `SEARCH_BACKEND=opensearch`, see [Search Backends](search-backends.md)).
 
 These boundaries are intentional: the platform prefers a small, testable core over
 feature-count parity.

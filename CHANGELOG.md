@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **可插拔关键词检索引擎（去 AGPL 与信创/扩展路径）**：
+  - 新增 `SEARCH_BACKEND=paradedb|postgres_fts|opensearch` 工厂与配置校验（[internal/platform/search](internal/platform/search)、[internal/config/search.go](internal/config/search.go)、[internal/app/search.go](internal/app/search.go)、[internal/confighealth](internal/confighealth)），同步提供 [docs/search-backends.md](docs/search-backends.md)。
+  - 新增零扩展/零 AGPL 原生 `postgres_fts` 后端与迁移 `0063_postgres_fts_indexes.sql`（标准 PostgreSQL GIN `to_tsvector('simple', content)` + CJK 双字 `strpos` 回退，完整下推租户/知识库/目录 ACL/D4 源 ACL/标签过滤），解除托管 PG 与 openGauss/KingbaseES 对 ParadeDB `pg_search` 的硬依赖。
+  - 新增 Apache-2.0 `opensearch` 外部检索后端与写入侧 `evidenceindex.MultiWriter`（PG 提交后双写 `_bulk`/`_delete_by_query`，支持 `resilience.Guard` 熔断重试、多节点容灾及 Fail-Closed ACL 下推），并经 `KnowledgeKeywordSearcher` 端口解耦 `knowledgeprojection` 对具体 BM25 驱动的依赖。
+- **外部重型版面解析路由器（`docreader.ParserRouter`）**：
+  - 新增 `EXTERNAL_PARSER_PROVIDER=mineru|docling|generic_layout` 与 [internal/platform/docreader/external_parser.go](internal/platform/docreader/external_parser.go)、[router.go](internal/platform/docreader/router.go)，可将复杂跨页表格/多栏版面/公式 PDF/图片路由至 MinerU、Docling 或 PaddleOCR-VL 等外部解析服务，内置 `egress` SSRF 防护、`resilience` 熔断重试、按扩展名/文件体积阈值路由及外部不可用时自动回退本地受限沙箱。
+- **端到端 Token 级 SSE 流式输出**：
+  - 在 `contracts/model.StreamingChatter`、`internal/platform/llm`（OpenAI/Ollama SSE 流式解码）、`internal/conversation`（`EventDelta`、`turnOutputGuard` 增量发射后禁止隐式切换备模型、`DLPOutputPolicyChecker` 在 `block`/`mask` 策略下 Fail-Closed 缓冲防流式明文泄密）与 `web/` 前端（流式逐字渲染 + 停止生成 `AbortController` 按钮）全链路贯通低首字延迟流式问答。
+- **`connector-plugin/v2` 与 4 套企业参考连接器插件**：
+  - 升级 [internal/datasource/plugin_http.go](internal/datasource/plugin_http.go) 与 [plugin_loader.go](internal/datasource/plugin_loader.go) 支持 `connector-plugin/v2`（游标分页防环、`deletedExternalIds`、`X-RAG-Timestamp`/`X-RAG-Signature` 跨语言 HMAC-SHA256 验签、`RequireTLS`、每插件独立熔断器及 `/v2/schema`，100% 兼容 `v1`）；在 [examples/connector-plugins/](examples/connector-plugins/) 新增飞书、企业微信、钉钉与 Confluence/SharePoint 4 套零第三方依赖可运行参考插件与单测。
+- **真实多格式评测基准与反作弊校验**：
+  - 新增 [scripts/evalkit/integrity.py](scripts/evalkit/integrity.py) 自动扫描阈值作弊、禁用检索通道及合成快捷标记，并纳入 `make eval-validate`；新增零 `sessionOverride` 真实多格式企业基准 [tests/eval/realistic/eval_set.json](tests/eval/realistic/eval_set.json)（11 篇多格式长文共 26,237 字符、36 个用例，`--strict` 100/100）。
+- **数据库性能索引与运维脚手架**：
+  - 新增迁移 `0062_knowledge_index_vector_hnsw.sql`，为 `knowledge_index_records` 补齐按模型与维度的部分 HNSW 向量索引（消除顺序扫描）。
+  - 新增共享 Shell 库 [scripts/lib/common.sh](scripts/lib/common.sh) 并归档过时脚本至 [scripts/archive/](scripts/archive/)。
+
+### Changed
+
+- **核心模块解耦与复杂度收敛**：
+  - 收敛 `identity`/`authz`/`accessreview` 等 4 处重复成员退租逻辑为单一事务函数 `authz.DeprovisionTenantMemberTx`（原子清理成员、知识库角色、部门归属、目录 ACL、会话与 API Key）。
+  - 将分散在 `config`/`configschema`/`knowledgebase`/`retrieval`/`views` 的 17 项检索参数默认值与范围校验收敛至单一事实源 `internal/configschema`。
+  - 拆分治理与入库大文件：`internal/identity/scim*.go`、`internal/legalhold/ediscovery*.go`、`internal/provenance/builder*.go`、`internal/ingestion/{service,worker,documents,upload_sessions,chunks,folders,tags,parse_helpers}*.go`。
+  - 收敛 `cmd/api`/`cmd/worker` 启动与清理样板至 `internal/app/bootstrap.go`。
+
+### Security
+
+- **安全与租户隔离纵深加固**：
+  - 前端渲染移除潜在 XSS 风险并收敛 `Math.random()`；修复 `web` 登录/登出与刷新并发竞态；修复 `sdk/typescript` SSE 解析器在 UTF-8 跨块与无尾换行流下的截断边界，消除 `packages/mcp-npm` 与 `packages/mcp-python` 的命令/校验边角问题。
+  - 修复 `cmd/mcp` 与远程 MCP 路径清洗与会话归属边界；加固 `internal/platform/secrets`（KMS/keyring 错误处理与缓存边界）、`auditchain`（零拷贝链校验）与 `egress`/SSRF 校验；加强 `archtest` 静态租户门禁覆盖范围。
+  - Helm Chart 生产加固：强制生产 `JWT_SIGNING_KEYS` fail-fast、关闭生产 `hooks.seed.enabled`、注入 `TABLEHOUSE_AUTH_TOKEN`、修复 `LLM_RERANK_MODEL` 与 `values.schema.json`、新增 `app.s3.useWorkloadIdentity`（IRSA）及 Hook Job/`tablehouse` 自定义 CA 挂载；`THIRD_PARTY_NOTICES.md` 与 `docs/licensing.md` 补全 Grafana 12.0.0（AGPL-3.0）、OpenLDAP 与 MPL-2.0 依赖清单。
+
+### Fixed
+
+- **检索、表格问答与 Python 解析服务稳定性修复**：
+  - 修复 `services/docreader` 带淡水印/页码的扫描 PDF 误跳过 OCR（非空字符 `<20` 且含大图时触发 OCR）、RapidOCR 结果按 bbox 阅读顺序排序、`.txt`/`.md` GB18030 解码及并发信号量锁问题；加固 `services/tablehouse` 认证中间件、只读 SQL 护栏与资源清理。
+  - 修复 `internal/retrieval`、`internal/tableqa`、`internal/conversation`、`internal/embeddingmigration` 与 `internal/pipeline` 中的并发取消、重试预算、参数校验与错误处理边角问题。
+  - 修复 `internal/platform/queue`、`ratelimit`、`resilience`、`storage`、`tenantdb` 中的超时、降级与连接清理细节。
+
+### Performance
+
+- **前端国际化按语言懒加载分包**：将原 1,452 行单体 `web/src/i18n.ts` 拆分为共享入口与独立 `zh-CN`/`en-US` 异步分包，主入口国际化代码体积减少约 87%，提升首屏加载性能。
+
 ## [0.17.0] - 2026-12-30
 
 ### Added
@@ -49,7 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **B31 国密算法（SM2/SM3/SM4）与信创适配**:
   - 新增纯 Go 密码敏捷层 [internal/platform/cryptoagile](internal/platform/cryptoagile)（引入 MIT 协议 `github.com/emmansun/gmsm v0.45.7`，零外部 C 依赖，完整通过 GM/T 0002 / 0003 / 0004 / 0009 标准测试向量与并发单测），支持通过 `CRYPTO_PROFILE=standard|sm` 零迁移切换国密套件。
   - 在 [internal/platform/secrets](internal/platform/secrets) 与 [internal/platform/storage](internal/platform/storage) 实现 `SM4-GCM` 凭据加密（`v2-sm4:` / `v3-sm4:`）、`KMS_PROVIDER=sm2`（SM2 C1C3C2 DEK 封装与密钥 ID 强校验、明文 DEK 内存清零）、以及 `S3_SSE_MODE=sm4` 流式分块 SM4-GCM 对象加密（`RAGSM401` 64 KiB 帧，$O(n)$ 时间 / $O(1)$ 内存，兼容大文件分片上传与历史明文透明读取）；同步适配 `tablehouse` 的 `S3_SSE_MODE=sm4` 降级策略。
-  - 在 [internal/platform/persistence/auditchain.go](internal/platform/persistence/auditchain.go)、[internal/provenance](internal/provenance) 与 [internal/legalhold/ediscovery.go](internal/legalhold/ediscovery.go) 接入 `SM3` / `HMAC-SM3` 审计哈希链（复用既有 `VARCHAR(64)` 字段，支持历史 SHA-256 与新 SM3 混合链校验）、`SM2-with-SM3` 审计链锚点与 PROV-O / 审计导出签名及 eDiscovery `manifest.sm3`；新增零第三方依赖 Python 离线验签工具 [scripts/gm_verify.py](scripts/gm_verify.py) 并扩展 [scripts/verify_audit_export.py](scripts/verify_audit_export.py) 与 [scripts/verify_provo_export.py](scripts/verify_provo_export.py)。
+  - 在 [internal/platform/persistence/auditchain.go](internal/platform/persistence/auditchain.go)、[internal/provenance](internal/provenance) 与 [internal/legalhold/ediscovery_service.go](internal/legalhold/ediscovery_service.go) 接入 `SM3` / `HMAC-SM3` 审计哈希链（复用既有 `VARCHAR(64)` 字段，支持历史 SHA-256 与新 SM3 混合链校验）、`SM2-with-SM3` 审计链锚点与 PROV-O / 审计导出签名及 eDiscovery `manifest.sm3`；新增零第三方依赖 Python 离线验签工具 [scripts/gm_verify.py](scripts/gm_verify.py) 并扩展 [scripts/verify_audit_export.py](scripts/verify_audit_export.py) 与 [scripts/verify_provo_export.py](scripts/verify_provo_export.py)。
   - 扩展 `/api/v1/compliance/status` 密码算法态势（同步 OpenAPI、`sdk/typescript`、`web/src/api/generated.ts`、Helm Chart 与前端 [ComplianceHardeningTab.tsx](web/src/features/admin/ComplianceHardeningTab.tsx) 展示）；新增可选 GM/T 0024（TLCP 1.1）双证书 Tengine+Tongsuo 网关模板（[deploy/tls/gm/](deploy/tls/gm/)）、证书签发与握手验真脚本、信创文档 [docs/xinchuang-and-gm.md](docs/xinchuang-and-gm.md) 及实栈验收 [scripts/b31_acceptance.sh](scripts/b31_acceptance.sh)（`make b31-acceptance`）。
 
 ### Security
