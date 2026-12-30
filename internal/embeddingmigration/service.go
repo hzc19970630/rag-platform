@@ -150,6 +150,9 @@ func (s *Service) Start(ctx context.Context, principal authz.Principal, knowledg
 	if target == source {
 		return models.EmbeddingMigration{}, apperror.Invalidf("knowledge base is already bound to %s/%d", target.Model, target.Dimension)
 	}
+	if target.Model == source.Model {
+		return models.EmbeddingMigration{}, apperror.Invalidf("cannot migrate in place between dimensions for the same embedding model %q; register a distinct target model name", target.Model)
+	}
 	var active int64
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.EmbeddingMigration{}).
 		Where("knowledge_base_id = ? AND status IN ?", knowledgeBaseID, activeStatuses).Count(&active).Error; err != nil {
@@ -524,9 +527,11 @@ func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowl
 			Updates(map[string]any{"embedding_model": job.SourceModel, "embedding_dimension": job.SourceDimension, "updated_at": now}).Error; err != nil {
 			return err
 		}
-		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
-			Delete(&models.ChunkEmbedding{}).Error; err != nil {
-			return err
+		if job.TargetModel != job.SourceModel {
+			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
+				Delete(&models.ChunkEmbedding{}).Error; err != nil {
+				return err
+			}
 		}
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusRolledBack, "finished_at": now, "updated_at": now}).Error; err != nil {
@@ -566,9 +571,11 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, knowled
 		if job.Status == StatusCancelled || job.Status == StatusRolledBack || job.Status == StatusFailed {
 			return nil
 		}
-		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
-			Delete(&models.ChunkEmbedding{}).Error; err != nil {
-			return err
+		if job.TargetModel != job.SourceModel {
+			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
+				Delete(&models.ChunkEmbedding{}).Error; err != nil {
+				return err
+			}
 		}
 		now := time.Now()
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
@@ -606,9 +613,11 @@ func (s *Service) Finalize(ctx context.Context, principal authz.Principal, knowl
 		if job.Status != StatusCutover {
 			return apperror.Invalidf("migration is %s, only a cut-over migration can be finalized", job.Status)
 		}
-		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.SourceModel).
-			Delete(&models.ChunkEmbedding{}).Error; err != nil {
-			return err
+		if job.TargetModel != job.SourceModel {
+			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.SourceModel).
+				Delete(&models.ChunkEmbedding{}).Error; err != nil {
+				return err
+			}
 		}
 		now := time.Now()
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).

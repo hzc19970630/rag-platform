@@ -319,4 +319,18 @@ func TestFuseRankedListsCombinesAndBreaksTiesDeterministically(t *testing.T) {
 	if len(tied) != 2 || tied[0].Key != "a" || tied[1].Key != "z" {
 		t.Fatalf("unexpected tie-break order: %+v", tied)
 	}
+	// Edge cases: empty lists, nil key func, non-positive rrfK/rank, and duplicate keys within one list.
+	if empty := FuseRankedLists[item](nil, 60, func(it item) string { return it.id }); len(empty) != 0 {
+		t.Fatalf("expected empty result for nil lists, got %+v", empty)
+	}
+	if nilKey := FuseRankedLists([][]item{listA}, 60, nil); len(nilKey) != 0 {
+		t.Fatalf("expected empty result for nil key func, got %+v", nilKey)
+	}
+	if s := RRFScore(-10, 0); s != 1.0 {
+		t.Fatalf("RRFScore(-10, 0) = %v, want 1.0 (safe clamp without div-by-zero)", s)
+	}
+	dupSingle := FuseRankedLists([][]item{{{id: "dup"}, {id: "dup"}, {id: "other"}}}, 60, func(it item) string { return it.id })
+	if len(dupSingle) != 2 || dupSingle[0].Key != "dup" || dupSingle[0].Score != RRFScore(60, 1) {
+		t.Fatalf("duplicate key in one list must not double-count: %+v", dupSingle)
+	}
 }

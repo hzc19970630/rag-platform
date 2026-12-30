@@ -259,6 +259,49 @@ func TestExtractIndexesIgnoresFencedCodeBlocks(t *testing.T) {
 	}
 }
 
+func TestExtractIndexesHandlesInlineCodeSpansIndentedFencesAndTildeStrikethrough(t *testing.T) {
+	ev := evidence(candidate("c1", "d1", "alpha"), candidate("c2", "d2", "beta"))
+
+	// 1. Inline code spans with array/status subscripts must not trigger false refusal.
+	inline := "Return `codes[200]` or ``matrix[99]`` and ```arr[404]``` per policy [1]."
+	if got := ExtractIndexes(inline); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("inline code ExtractIndexes = %v, want [1]", got)
+	}
+	if v := Validate(inline, ev); !v.Valid {
+		t.Fatalf("inline code subscripts caused false refusal: %+v", v)
+	}
+
+	// 2. A stray unmatched backtick must not swallow trailing citations.
+	stray := "Note: `unclosed backtick before answer [1]."
+	if got := ExtractIndexes(stray); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("stray backtick swallowed citation: %v", got)
+	}
+
+	// 3. Citation placed ONLY inside an inline code span must not ground the answer.
+	inlineOnly := "Example `[1]` without prose citation."
+	if v := Validate(inlineOnly, ev); v.Valid || !v.Ungrounded {
+		t.Fatalf("inline-code-only citation must not ground answer: %+v", v)
+	}
+
+	// 4. Single-line triple-tilde strikethrough must not open an unclosed fence.
+	tilde := "~~~deprecated~~~ replaced by new policy [1]."
+	if got := ExtractIndexes(tilde); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("inline triple-tilde swallowed citation: %v", got)
+	}
+
+	// 5. A 4-space indented fence inside a 0-indented outer fence must not prematurely close it.
+	indentedInner := "Ref [1]:\n```markdown\nExample:\n    ```\narr[200]\n```\nFinal [2]."
+	if got := ExtractIndexes(indentedInner); len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("indented inner fence prematurely closed outer fence: %v", got)
+	}
+
+	// 6. List-nested indented fence opens and closes at matching indentation.
+	listNested := "1. Code:\n    ```go\n    arr[200]\n    ```\n   See [1]."
+	if got := ExtractIndexes(listNested); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("list-nested fence ExtractIndexes = %v, want [1]", got)
+	}
+}
+
 func TestResolveCitationsEnforcesAllMultiSourceChunks(t *testing.T) {
 	service, db, _ := newAskFixture(t, "Answer [1].")
 	now := time.Now().UTC()

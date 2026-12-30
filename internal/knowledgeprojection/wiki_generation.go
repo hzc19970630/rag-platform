@@ -293,6 +293,7 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 		}
 		pages = append(pages, rollbackPage{page: page, version: version, record: record})
 	}
+	alreadyActive := false
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		var dbState models.KnowledgeProjectionState
 		if err := tenantdb.MustScoped(tx, principal.TenantID).
@@ -301,13 +302,28 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 			First(&dbState).Error; err != nil {
 			return err
 		}
+		if dbState.ActiveWikiGenerationID != nil && *dbState.ActiveWikiGenerationID == generation.ID {
+			alreadyActive = true
+			return nil
+		}
+		var currentKB models.KnowledgeBase
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Select("acl_version").
+			Where("id = ?", knowledgeBaseID).
+			First(&currentKB).Error; err != nil {
+			return err
+		}
+		if currentKB.ACLVersion != knowledgeBase.ACLVersion {
+			return fmt.Errorf("%w: acl_changed: knowledge base ACL version changed concurrently during rollback", apperror.ErrConflict)
+		}
 		if dbState.ActiveWikiGenerationID != nil && *dbState.ActiveWikiGenerationID != generation.ID {
-			if err := tx.Model(&models.WikiGeneration{}).Where("id = ?", *dbState.ActiveWikiGenerationID).
+			if err := tx.Model(&models.WikiGeneration{}).Where("id = ? AND tenant_id = ? AND knowledge_base_id = ?", *dbState.ActiveWikiGenerationID, principal.TenantID, knowledgeBaseID).
 				Updates(map[string]any{"status": status.Superseded, "updated_at": now}).Error; err != nil {
 				return err
 			}
 		}
-		claim := tx.Model(&models.WikiGeneration{}).Where("id = ?", generation.ID).
+		claim := tx.Model(&models.WikiGeneration{}).
+			Where("id = ? AND tenant_id = ? AND knowledge_base_id = ? AND status IN ?", generation.ID, principal.TenantID, knowledgeBaseID, []string{status.Active, status.Superseded, status.GenerationReady}).
 			Updates(map[string]any{"status": status.Active, "updated_at": now})
 		if claim.Error != nil {
 			return claim.Error
@@ -373,6 +389,10 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 	})
 	if err != nil {
 		return models.WikiGeneration{}, err
+	}
+	if alreadyActive {
+		generation.Status = status.Active
+		return generation, nil
 	}
 	s.recordAuditResource(ctx, principal, knowledgeBaseID, "wiki_generation", generation.ID, "wiki_generation_rollback")
 	generation.Status = status.Active

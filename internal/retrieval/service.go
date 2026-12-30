@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -558,13 +559,13 @@ func dedupe(candidates []Candidate) []Candidate {
 	return result
 }
 
-// aboveRerankThreshold drops candidates the reranker scored below the floor.
-// Candidates without a rerank score are kept: only the reranker's own verdict
-// can exclude a candidate, not the absence of one.
+// aboveRerankThreshold drops candidates the reranker scored below the floor
+// (including NaN scores). Candidates without a rerank score are kept: only the
+// reranker's own verdict can exclude a candidate, not the absence of one.
 func aboveRerankThreshold(candidates []Candidate, threshold float64) []Candidate {
 	kept := make([]Candidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if candidate.RerankScore != nil && *candidate.RerankScore < threshold {
+		if candidate.RerankScore != nil && (math.IsNaN(*candidate.RerankScore) || *candidate.RerankScore < threshold) {
 			continue
 		}
 		kept = append(kept, candidate)
@@ -619,6 +620,9 @@ func captureRerankAnchors(candidates []Candidate) rerankAnchorIndex {
 			continue
 		}
 		score := *candidate.RerankScore
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			continue
+		}
 		if !idx.hasScores || score < idx.minScore {
 			idx.minScore = score
 		}
@@ -696,7 +700,12 @@ func SortCandidates(candidates []Candidate) {
 		if leftScored != rightScored {
 			return leftScored
 		}
-		if left, right := orderScore(candidates[i]), orderScore(candidates[j]); left != right {
+		left, right := orderScore(candidates[i]), orderScore(candidates[j])
+		leftNaN, rightNaN := math.IsNaN(left), math.IsNaN(right)
+		if leftNaN != rightNaN {
+			return !leftNaN
+		}
+		if !leftNaN && left != right {
 			return left > right
 		}
 		if candidates[i].ChunkID != candidates[j].ChunkID {
@@ -768,17 +777,31 @@ func (s *Service) recheckAuthorization(ctx context.Context, scope authz.Authoriz
 		return nil, 0, err
 	}
 	allowed := make(map[string]bool, len(readable))
+	allowedAnyKB := make(map[string]bool)
 	for _, ref := range readable {
-		allowed[ref.ResourceID] = true
+		if ref.KnowledgeBaseID != "" {
+			allowed[ref.KnowledgeBaseID+"\x00"+ref.ResourceID] = true
+		} else {
+			allowedAnyKB[ref.ResourceID] = true
+		}
+	}
+	isAllowed := func(kbID, chunkID string) bool {
+		if chunkID == "" {
+			return false
+		}
+		if allowed[kbID+"\x00"+chunkID] {
+			return true
+		}
+		return allowedAnyKB[chunkID]
 	}
 	kept := make([]Candidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if !allowed[candidate.ChunkID] {
+		if !isAllowed(candidate.KnowledgeBaseID, candidate.ChunkID) {
 			continue
 		}
 		allSourcesAllowed := true
 		for _, sourceID := range candidate.SourceChunkIDs {
-			if sourceID != "" && !allowed[sourceID] {
+			if sourceID != "" && !isAllowed(candidate.KnowledgeBaseID, sourceID) {
 				allSourcesAllowed = false
 				break
 			}

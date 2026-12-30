@@ -145,6 +145,15 @@ func (s *Service) searchScope(ctx context.Context, scope authz.AuthorizationScop
 	}
 	if keywordErr != nil {
 		keywordHits = nil
+	} else if s.keywordSearcher != nil && len(keywordHits) > 0 {
+		// Pluggable backends (such as OpenSearch) may lag behind Postgres
+		// publication, archival, or ACL version bumps; verify every returned
+		// page/version is still PUBLISHED on this KB at the current acl_version
+		// before fusing it into ranking.
+		keywordHits, err = s.filterPublishedKnowledgeHits(ctx, knowledgeBase, keywordHits)
+		if err != nil {
+			return SearchResult{}, err
+		}
 	}
 	if vectorErr != nil {
 		vectorHits = nil
@@ -265,6 +274,61 @@ func (s *Service) filterKnowledgeCandidates(ctx context.Context, scope authz.Aut
 	return items, nil
 }
 
+func (s *Service) filterPublishedKnowledgeHits(ctx context.Context, knowledgeBase models.KnowledgeBase, hits []KnowledgeHit) ([]KnowledgeHit, error) {
+	if len(hits) == 0 {
+		return hits, nil
+	}
+	pageIDs := make([]string, 0, len(hits))
+	seen := make(map[string]struct{}, len(hits))
+	for _, hit := range hits {
+		if hit.PageID == "" || hit.VersionID == "" {
+			continue
+		}
+		if hit.KnowledgeBaseID != "" && hit.KnowledgeBaseID != knowledgeBase.ID {
+			continue
+		}
+		if _, dup := seen[hit.PageID]; dup {
+			continue
+		}
+		seen[hit.PageID] = struct{}{}
+		pageIDs = append(pageIDs, hit.PageID)
+	}
+	if len(pageIDs) == 0 {
+		return nil, nil
+	}
+	var pages []models.WikiPage
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), knowledgeBase.TenantID).
+		Select("id, published_version_id, acl_version, status").
+		Where("knowledge_base_id = ? AND id IN ? AND status = ? AND acl_version = ?",
+			knowledgeBase.ID, pageIDs, PagePublished, knowledgeBase.ACLVersion).
+		Find(&pages).Error; err != nil {
+		return nil, fmt.Errorf("validate published wiki pages: %w", err)
+	}
+	publishedVersionByPage := make(map[string]string, len(pages))
+	for _, page := range pages {
+		if page.PublishedVersionID != nil && *page.PublishedVersionID != "" {
+			publishedVersionByPage[page.ID] = *page.PublishedVersionID
+		}
+	}
+	kept := make([]KnowledgeHit, 0, len(hits))
+	for _, hit := range hits {
+		if hit.PageID == "" || hit.VersionID == "" {
+			continue
+		}
+		if hit.KnowledgeBaseID != "" && hit.KnowledgeBaseID != knowledgeBase.ID {
+			continue
+		}
+		if publishedVersionByPage[hit.PageID] != hit.VersionID {
+			continue
+		}
+		if hit.KnowledgeBaseID == "" {
+			hit.KnowledgeBaseID = knowledgeBase.ID
+		}
+		kept = append(kept, hit)
+	}
+	return kept, nil
+}
+
 func (s *Service) searchKnowledgeKeyword(ctx context.Context, tenantID, knowledgeBaseID, query string, limit int) ([]KnowledgeHit, error) {
 	if s.keywordSearcher != nil {
 		return s.keywordSearcher.SearchKnowledgeKeyword(ctx, tenantID, knowledgeBaseID, query, limit)
@@ -353,9 +417,17 @@ func (s *Service) validSourceChunks(ctx context.Context, sources []models.WikiPa
 	}
 	versionIDs := make([]string, 0, len(sources))
 	chunkIDs := make([]string, 0, len(sources))
+	tenantIDs := make([]string, 0, 1)
 	seenVer := make(map[string]struct{}, len(sources))
 	seenChunk := make(map[string]struct{}, len(sources))
+	seenTenant := make(map[string]struct{}, 1)
 	for _, source := range sources {
+		if source.TenantID != "" {
+			if _, ok := seenTenant[source.TenantID]; !ok {
+				seenTenant[source.TenantID] = struct{}{}
+				tenantIDs = append(tenantIDs, source.TenantID)
+			}
+		}
 		if source.DocumentVersionID != "" {
 			if _, ok := seenVer[source.DocumentVersionID]; !ok {
 				seenVer[source.DocumentVersionID] = struct{}{}
@@ -376,15 +448,18 @@ func (s *Service) validSourceChunks(ctx context.Context, sources []models.WikiPa
 		DocumentVersionID string
 		ChunkID           string
 	}
-	if err := s.db.WithContext(ctx).Table("wiki_page_sources s").
+	query := s.db.WithContext(ctx).Table("wiki_page_sources s").
 		Select("s.document_version_id, s.chunk_id").
 		Joins("JOIN document_versions dv ON dv.id = s.document_version_id").
 		Joins("JOIN documents d ON d.id = s.document_id").
-		Joins("JOIN chunks c ON c.id = s.chunk_id").
+		Joins("JOIN chunks c ON c.id = s.chunk_id AND c.document_version_id = s.document_version_id").
 		Where("s.document_version_id IN ? AND s.chunk_id IN ?", versionIDs, chunkIDs).
 		Where("d.latest_version_id = s.document_version_id AND d.deleted_at IS NULL").
-		Where("d.status = ? AND dv.status = ? AND c.status = ?", status.EvidenceReady, status.EvidenceReady, status.EvidenceReady).
-		Scan(&rows).Error; err != nil {
+		Where("d.status = ? AND dv.status = ? AND c.status = ?", status.EvidenceReady, status.EvidenceReady, status.EvidenceReady)
+	if len(tenantIDs) > 0 {
+		query = query.Where("s.tenant_id IN ? AND d.tenant_id = s.tenant_id AND dv.tenant_id = s.tenant_id AND c.tenant_id = s.tenant_id", tenantIDs)
+	}
+	if err := query.Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("validate knowledge sources: %w", err)
 	}
 	for _, row := range rows {

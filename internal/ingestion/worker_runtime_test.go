@@ -308,4 +308,54 @@ func TestWorkerStageTimeoutsDeriveFromLeaseContextNotShorterProcessTimeout(t *te
 			t.Fatalf("StageParse OCR must honor ocrBudget from leaseCtx, not shorter w.timeout: %v", err)
 		}
 	})
+
+	t.Run("ocrBudget exceeds shorter explicit parseTimeout", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		worker.timeout = 40 * time.Millisecond
+		worker.parseTimeout = 40 * time.Millisecond
+		worker.streamChunkBytes = 1024
+		worker.reader = slowOCRReader{}
+		worker.SetOCR(slowOCRTranscriber{delay: 100 * time.Millisecond}, 400*time.Millisecond)
+
+		if err := runStage(t, worker, db, StageParse); err != nil {
+			t.Fatalf("StageParse OCR must not be killed by shorter parseTimeout when ocrBudget is larger: %v", err)
+		}
+	})
+
+	t.Run("ocrBudget exhaustion degrades cleanly instead of failing parseCtx", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		worker.timeout = 200 * time.Millisecond
+		worker.parseTimeout = 200 * time.Millisecond
+		worker.streamChunkBytes = 1024
+		worker.reader = partialOCRReader{}
+		worker.SetOCR(slowOCRTranscriber{delay: 150 * time.Millisecond}, 40*time.Millisecond)
+
+		if err := runStage(t, worker, db, StageParse); err != nil {
+			t.Fatalf("OCR budget exhaustion must complete with partial text instead of failing parseCtx: %v", err)
+		}
+	})
+}
+
+type partialOCRReader struct{}
+
+func (partialOCRReader) Parse(context.Context, SourceObject, []byte) (ParseResult, error) {
+	return ParseResult{}, errors.New("unexpected unary call")
+}
+
+func (partialOCRReader) ParseStream(context.Context, SourceObject, io.Reader, int64, int64) (ParseResult, error) {
+	return ParseResult{}, errors.New("unexpected ParseStream call")
+}
+
+func (partialOCRReader) ParseBlocksStreamOCR(ctx context.Context, _ SourceObject, _ io.Reader, _, _ int64, _ func(TableRowBatch) error, onOCR func(OCRPage) error) (ParseResult, error) {
+	if err := onOCR(OCRPage{PageNumber: 1, MimeType: "image/png", Content: []byte("img")}); err != nil {
+		return ParseResult{}, err
+	}
+	if ctx.Err() != nil {
+		return ParseResult{}, ctx.Err()
+	}
+	return ParseResult{
+		Title:         "Mixed",
+		ParserVersion: "v1",
+		Blocks:        []DocumentBlock{{BlockID: "b1", Kind: "paragraph", PageNumber: 2, Text: "native text layer"}},
+	}, nil
 }

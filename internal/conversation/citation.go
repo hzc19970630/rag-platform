@@ -64,10 +64,11 @@ func (r *Registry) Indexes() []int {
 
 // ExtractIndexes returns the citation ids referenced by an answer, in first
 // appearance order and without duplicates. Markdown fenced code blocks (``` or
-// ~~~) are ignored so array subscripts or status literals like arr[200] inside
-// code snippets are not mistaken for invented citations.
+// ~~~) and matched inline code spans (`...`) are ignored so array subscripts or
+// status literals like arr[200] inside code snippets are not mistaken for
+// invented citations.
 func ExtractIndexes(answer string) []int {
-	prose := stripFencedCodeBlocks(answer)
+	prose := stripInlineCodeSpans(stripFencedCodeBlocks(answer))
 	seen := map[int]bool{}
 	var indexes []int
 	for _, match := range citationPattern.FindAllStringSubmatch(prose, -1) {
@@ -95,25 +96,46 @@ func stripFencedCodeBlocks(text string) string {
 	out.Grow(len(text))
 	var fenceChar byte
 	fenceLen := 0
+	openIndent := 0
 	for i, rawLine := range lines {
 		line := strings.TrimSuffix(rawLine, "\r")
-		trimmedLeft := strings.TrimLeft(line, " \t")
+		indent, trimmedLeft := splitLeadingIndent(line)
 		if fenceLen == 0 {
 			if ch, count, ok := parseOpeningFence(trimmedLeft); ok {
 				fenceChar = ch
 				fenceLen = count
+				openIndent = indent
 				continue
 			}
 			if i > 0 {
 				out.WriteByte('\n')
 			}
 			out.WriteString(rawLine)
-		} else if isClosingFence(trimmedLeft, fenceChar, fenceLen) {
+		} else if indent <= openIndent+3 && isClosingFence(trimmedLeft, fenceChar, fenceLen) {
 			fenceChar = 0
 			fenceLen = 0
+			openIndent = 0
 		}
 	}
 	return out.String()
+}
+
+func splitLeadingIndent(line string) (int, string) {
+	indent := 0
+	pos := 0
+	for pos < len(line) {
+		switch line[pos] {
+		case ' ':
+			indent++
+			pos++
+		case '\t':
+			indent += 4
+			pos++
+		default:
+			return indent, line[pos:]
+		}
+	}
+	return indent, ""
 }
 
 func parseOpeningFence(trimmedLeft string) (byte, int, bool) {
@@ -131,8 +153,13 @@ func parseOpeningFence(trimmedLeft string) (byte, int, bool) {
 	if count < 3 {
 		return 0, 0, false
 	}
-	// CommonMark: backtick fence info strings cannot contain backticks.
+	// CommonMark: backtick fence info strings cannot contain backticks; also
+	// reject single-line triple-tilde inline spans (e.g. ~~~old~~~ [1]) so they
+	// do not open an unclosed fence that swallows subsequent prose.
 	if ch == '`' && strings.IndexByte(trimmedLeft[count:], '`') >= 0 {
+		return 0, 0, false
+	}
+	if ch == '~' && strings.Contains(trimmedLeft[count:], "~~~") {
 		return 0, 0, false
 	}
 	return ch, count, true
@@ -150,6 +177,62 @@ func isClosingFence(trimmedLeft string, fenceChar byte, minLen int) bool {
 		return false
 	}
 	return strings.TrimSpace(trimmedLeft[count:]) == ""
+}
+
+// stripInlineCodeSpans removes matched CommonMark inline backtick code spans
+// (`...`, “...“, etc.) within each paragraph. Unmatched stray backticks are
+// preserved literally so a lone backtick cannot swallow trailing citations.
+func stripInlineCodeSpans(text string) string {
+	if !strings.ContainsRune(text, '`') {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	n := len(text)
+	i := 0
+	for i < n {
+		if text[i] != '`' {
+			out.WriteByte(text[i])
+			i++
+			continue
+		}
+		openStart := i
+		for i < n && text[i] == '`' {
+			i++
+		}
+		delimLen := i - openStart
+		// Search within the current paragraph (stop at blank line \n\n or \r\n\r\n).
+		j := i
+		matchedEnd := -1
+		for j < n {
+			if text[j] == '\n' {
+				if j+1 < n && (text[j+1] == '\n' || (text[j+1] == '\r' && j+2 < n && text[j+2] == '\n')) {
+					break
+				}
+				j++
+				continue
+			}
+			if text[j] != '`' {
+				j++
+				continue
+			}
+			closeStart := j
+			for j < n && text[j] == '`' {
+				j++
+			}
+			if j-closeStart == delimLen {
+				matchedEnd = j
+				break
+			}
+		}
+		if matchedEnd >= 0 {
+			out.WriteByte(' ')
+			i = matchedEnd
+		} else {
+			out.WriteString(text[openStart:i])
+		}
+	}
+	return out.String()
 }
 
 // Validate checks the answer against the registered citations and the evidence

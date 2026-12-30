@@ -3,6 +3,7 @@ package conversation
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -440,5 +441,38 @@ func TestAskStreamingInvalidCitationsStillRefusesAnswer(t *testing.T) {
 	}
 	if assistant.Status != AnswerRefused || assistant.ErrorCode != CodeCitationRejected {
 		t.Fatalf("refusal was not persisted: %+v", assistant)
+	}
+}
+
+func TestDeltaCoalescerConcurrentPushAndFlush(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		emitted strings.Builder
+	)
+	coalescer := newDeltaCoalescer(false, func(chunk string) error {
+		mu.Lock()
+		emitted.WriteString(chunk)
+		mu.Unlock()
+		return nil
+	})
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if err := coalescer.Push("ab"); err != nil {
+					t.Errorf("Push: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := coalescer.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := len(emitted.String()); got != 8*50*2 {
+		t.Fatalf("emitted bytes = %d, want %d", got, 8*50*2)
 	}
 }

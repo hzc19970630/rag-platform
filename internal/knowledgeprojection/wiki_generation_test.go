@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/projectioncache"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/status"
+	"gorm.io/gorm"
 )
 
 func TestBuildGenerationCarriesForwardAndActivates(t *testing.T) {
@@ -795,5 +796,76 @@ func TestValidateSourcesCatchesHardDeletedDocument(t *testing.T) {
 	}
 	if err := service.validateSources(ctx, "wv1"); !errors.Is(err, apperror.ErrConflict) {
 		t.Fatalf("validateSources after hard delete = %v, want ErrConflict", err)
+	}
+}
+
+func TestRollbackGenerationRejectsConcurrentACLBumpInTx(t *testing.T) {
+	service, db := newTriggerFixture(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	if err := db.Model(&models.WikiPageVersion{}).Where("id = ?", "wv1").Update("review_status", ReviewApproved).Error; err != nil {
+		t.Fatalf("approve wv1: %v", err)
+	}
+	if err := db.Create(&[]models.WikiGeneration{
+		{ID: "gen-old", TenantID: "t1", KnowledgeBaseID: "kb1", GenerationNo: 1, Status: status.Superseded, TargetEpoch: 1, CreatedAt: now, UpdatedAt: now},
+		{ID: "gen-cur", TenantID: "t1", KnowledgeBaseID: "kb1", GenerationNo: 2, Status: status.Active, TargetEpoch: 2, CreatedAt: now, UpdatedAt: now},
+	}).Error; err != nil {
+		t.Fatalf("seed generations: %v", err)
+	}
+	if err := db.Create(&models.WikiGenerationPage{
+		TenantID: "t1", KnowledgeBaseID: "kb1", GenerationID: "gen-old", WikiPageID: "wp1",
+		WikiPageVersionID: stringPtr("wv1"), Status: status.GenerationPageGenerated, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed gen-old page: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeIndexRecord{
+		ID: "kir-old", TenantID: "t1", KnowledgeBaseID: "kb1", WikiPageID: "wp1", WikiPageVersionID: "wv1",
+		Title: "Page", Content: "old", Status: IndexActive, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kir-old: %v", err)
+	}
+	if err := db.Where("tenant_id = ? AND knowledge_base_id = ?", "t1", "kb1").Delete(&models.KnowledgeProjectionState{}).Error; err != nil {
+		t.Fatalf("clear state: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeProjectionState{
+		TenantID: "t1", KnowledgeBaseID: "kb1", ActiveWikiGenerationID: stringPtr("gen-cur"),
+		TargetEpoch: 2, WikiAppliedEpoch: 2, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	// Simulate an ACL version bump landing right before RollbackGeneration's
+	// transaction re-reads knowledge_bases.acl_version under lock.
+	bumped := false
+	const cbName = "test:concurrent_acl_bump_rollback"
+	if err := db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+		if bumped || tx.Statement == nil || tx.Statement.Table != "knowledge_projection_states" {
+			return
+		}
+		if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx {
+			return
+		}
+		bumped = true
+		if err := tx.Session(&gorm.Session{NewDB: true}).Exec(
+			`UPDATE knowledge_bases SET acl_version = acl_version + 1 WHERE id = 'kb1'`,
+		).Error; err != nil {
+			_ = tx.AddError(err)
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Query().Remove(cbName) }()
+
+	principal := authz.Principal{SubjectID: "u1", TenantID: "t1", CredentialType: "session"}
+	if _, err := service.RollbackGeneration(ctx, principal, "kb1", "gen-old"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("RollbackGeneration after concurrent ACL bump = %v, want ErrConflict", err)
+	}
+	var state models.KnowledgeProjectionState
+	if err := db.First(&state, "knowledge_base_id = ?", "kb1").Error; err != nil {
+		t.Fatalf("reload state: %v", err)
+	}
+	if state.ActiveWikiGenerationID == nil || *state.ActiveWikiGenerationID != "gen-cur" {
+		t.Fatalf("concurrent ACL bump rollback still mutated active generation: %+v", state)
 	}
 }

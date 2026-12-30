@@ -40,8 +40,14 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 	if parseBudget <= 0 {
 		parseBudget = w.timeout
 	}
-	if ocrEnabled && w.parseTimeout <= 0 && w.ocrBudget > parseBudget {
-		parseBudget = w.ocrBudget
+	if ocrEnabled && w.ocrBudget > 0 {
+		if parseBudget > 0 {
+			// Give the streaming parse RPC its own base parse window plus the
+			// full OCR budget so ocrBudget > parseTimeout is honored and
+			// graceful OCRSkipBudgetExhausted completion never races with
+			// parseCtx cancellation.
+			parseBudget += w.ocrBudget
+		}
 	}
 	parseCtx := ctx
 	if parseBudget > 0 {

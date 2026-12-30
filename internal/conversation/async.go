@@ -160,41 +160,62 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	}
 	runCtx, stopHeartbeat, leaseLost := s.startAnswerLeaseHeartbeat(ctx, &job)
 	defer stopHeartbeat()
+	finalizeRelease := func(cause error) error {
+		stopHeartbeat()
+		if leaseLost() {
+			return nil
+		}
+		return s.releaseAnswerJob(ctx, &job, cause)
+	}
+	finalizeFail := func(code string, cause error) error {
+		stopHeartbeat()
+		if leaseLost() {
+			return nil
+		}
+		return s.failAnswerJob(ctx, &job, code, cause)
+	}
+	finalizeComplete := func(answerStatus, code string) error {
+		stopHeartbeat()
+		if leaseLost() {
+			return nil
+		}
+		return s.completeAnswerJob(ctx, &job, answerStatus, code)
+	}
 	principal := authz.Principal{SubjectID: task.SubjectID, TenantID: task.TenantID, RequestID: task.RequestID}
 	if recorded, ok, err := s.loadAnswer(runCtx, principal, task.ConversationID, task.RequestID); err != nil {
-		return s.releaseAnswerJob(ctx, &job, err)
+		return finalizeRelease(err)
 	} else if ok {
-		return s.completeAnswerJob(ctx, &job, recorded.Status, recorded.ErrorCode)
+		return finalizeComplete(recorded.Status, recorded.ErrorCode)
 	}
 	stored, principalMeta, err := decodeAuthorizationScope(job.ScopeJSON)
 	if err != nil {
-		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
+		return finalizeFail(CodeForbidden, err)
 	}
 	applyStoredPrincipalMeta(&principal, principalMeta)
 	conversation, err := s.loadConversation(runCtx, principal, task.ConversationID)
 	if err != nil {
-		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
+		return finalizeFail(CodeForbidden, err)
 	}
 	// Rebuild the scope from current membership and intersect it with the scope
 	// recorded at acceptance. A revoked membership or API-key grant therefore
 	// narrows the worker's access instead of being replayed from the queue.
 	fresh, err := s.authorizedKnowledgeBase(runCtx, principal, conversation.KnowledgeBaseID)
 	if err != nil {
-		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
+		return finalizeFail(CodeForbidden, err)
 	}
 	scope := intersectAuthorizationScope(fresh, stored)
 	if !containsString(scope.KnowledgeBaseIDs, conversation.KnowledgeBaseID) {
-		return s.failAnswerJob(ctx, &job, CodeForbidden, apperror.ErrForbidden)
+		return finalizeFail(CodeForbidden, apperror.ErrForbidden)
 	}
 	if err := s.checkModelBudget(runCtx, principal, conversation.KnowledgeBaseID, task.RequestID); err != nil {
 		if errors.Is(err, apperror.ErrQuotaExceeded) {
-			return s.failAnswerJob(ctx, &job, apperror.CodeQuotaExceeded, err)
+			return finalizeFail(apperror.CodeQuotaExceeded, err)
 		}
-		return s.releaseAnswerJob(ctx, &job, err)
+		return finalizeRelease(err)
 	}
 	plan, err := s.resolveChatRoute(runCtx, principal.TenantID, conversation.KnowledgeBaseID)
 	if err != nil {
-		return s.releaseAnswerJob(ctx, &job, err)
+		return finalizeRelease(err)
 	}
 	chatModel := ""
 	if len(plan.Candidates) > 0 {
@@ -210,7 +231,7 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	}
 	query := s.conversationQuery(runCtx, job, task)
 	if strings.TrimSpace(query) == "" {
-		return s.failAnswerJob(ctx, &job, CodeJobInvalid, fmt.Errorf("answer job has no recorded question"))
+		return finalizeFail(CodeJobInvalid, fmt.Errorf("answer job has no recorded question"))
 	}
 	prepared := preparedAnswer{
 		conversation: conversation, principal: principal, scope: scope,
@@ -225,15 +246,13 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	}
 	result, execErr := s.execute(runCtx, prepared, s.fencedJobEvents(runCtx, &job, nil))
 	if execErr != nil {
-		if leaseLost() || errors.Is(execErr, errAnswerLeaseLost) {
+		if errors.Is(execErr, errAnswerLeaseLost) {
+			stopHeartbeat()
 			return nil
 		}
-		return s.releaseAnswerJob(ctx, &job, execErr)
+		return finalizeRelease(execErr)
 	}
-	if leaseLost() {
-		return nil
-	}
-	return s.completeAnswerJob(ctx, &job, result.Status, result.ErrorCode)
+	return finalizeComplete(result.Status, result.ErrorCode)
 }
 
 // startAnswerLeaseHeartbeat periodically extends the claimed job's lease while

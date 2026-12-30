@@ -169,7 +169,7 @@ func (s *Service) RecordEvalRun(ctx context.Context, tenantID string, input Eval
 // run in the window passed.
 func (s *Service) RequireRecentEval(ctx context.Context, tenantID, knowledgeBaseID string) error {
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
-	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.RetrievalEvalRun{})
+	query := tenantdb.MustScoped(tenantdb.FromContext(ctx, s.db), tenantID).Model(&models.RetrievalEvalRun{})
 	if knowledgeBaseID != "" {
 		query = query.Where("knowledge_base_id = '' OR knowledge_base_id = ?", knowledgeBaseID)
 	}

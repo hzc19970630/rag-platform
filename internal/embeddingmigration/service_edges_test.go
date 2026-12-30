@@ -828,3 +828,18 @@ func TestRollbackDeletesTargetEmbeddingsNotFoundMappingAndConsistentLockOrder(t 
 		t.Fatalf("post-rollback chunk_embeddings: t1Target=%d t1Source=%d t2Target=%d (want 0, 1, 1)", t1Target, t1Source, t2Target)
 	}
 }
+
+func TestStartRejectsSameModelDifferentDimension(t *testing.T) {
+	db := openTestDB(t)
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	seedMigrationFixture(t, db, 1)
+	sameModelDiffDim := newServiceWith(t, db, func(options *Options) {
+		options.Models = fixedCatalog{binding: embedding.Binding{Model: "source-embed", Dimension: 8}}
+	})
+	_, err := sameModelDiffDim.Start(context.Background(), authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}, "kb-1", "source-embed")
+	if err == nil || !strings.Contains(err.Error(), "distinct target model name") {
+		t.Fatalf("same model different dimension must be rejected to protect chunk_embeddings PK, got err=%v", err)
+	}
+}

@@ -3,6 +3,7 @@ package retrieval
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -341,5 +342,80 @@ func TestRecheckAuthorizationBackfillsBeforeTopKAndChecksMultiSourceChunks(t *te
 	}
 	if len(set.Items) != 2 || set.Items[0].ChunkID != "c4-ok" || set.Items[1].ChunkID != "c5-ok" {
 		t.Fatalf("post-authz backfill failed before TopK: got %+v, want [c4-ok c5-ok]", set.Items)
+	}
+}
+
+type kbScopedAuthorizer struct {
+	allowed map[string]bool // "kbID\x00chunkID"
+}
+
+func (a kbScopedAuthorizer) FilterReadable(_ context.Context, _ authz.AuthorizationScope, refs []authz.ResourceRef) ([]authz.ResourceRef, error) {
+	kept := make([]authz.ResourceRef, 0, len(refs))
+	for _, ref := range refs {
+		if a.allowed[ref.KnowledgeBaseID+"\x00"+ref.ResourceID] {
+			kept = append(kept, ref)
+		}
+	}
+	return kept, nil
+}
+
+func TestRerankNaNSafetyAndCrossKBRecheckAuthorization(t *testing.T) {
+	// 1. discountedRerankScore must not emit NaN when scoreFactor is NaN or Inf.
+	for _, badFactor := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 0, 1, -0.5} {
+		got := discountedRerankScore(0.8, badFactor)
+		if math.IsNaN(got) || math.IsInf(got, 0) || got >= 0.8 {
+			t.Fatalf("discountedRerankScore(0.8, %v) = %v, want finite < 0.8", badFactor, got)
+		}
+	}
+
+	// 2. aboveRerankThreshold must drop NaN rerank scores.
+	nanScore := math.NaN()
+	goodScore := 0.5
+	filtered := aboveRerankThreshold([]Candidate{
+		{ChunkID: "nan-c", RerankScore: &nanScore},
+		{ChunkID: "good-c", RerankScore: &goodScore},
+	}, 0.1)
+	if len(filtered) != 1 || filtered[0].ChunkID != "good-c" {
+		t.Fatalf("aboveRerankThreshold failed to drop NaN score: %+v", filtered)
+	}
+
+	// 3. captureRerankAnchors ignores NaN/Inf so expanded chunks are not poisoned.
+	infScore := math.Inf(1)
+	anchors := captureRerankAnchors([]Candidate{
+		{ChunkID: "nan-c", DocumentID: "d1", RerankScore: &nanScore},
+		{ChunkID: "inf-c", DocumentID: "d1", RerankScore: &infScore},
+		{ChunkID: "good-c", DocumentID: "d1", RerankScore: &goodScore},
+	})
+	if !anchors.hasScores || math.IsNaN(anchors.minScore) || anchors.minScore != 0.5 {
+		t.Fatalf("captureRerankAnchors poisoned by NaN/Inf: %+v", anchors)
+	}
+
+	// 4. SortCandidates maintains strict weak ordering with NaN scores ranked last.
+	lowScore := -1.0
+	list := []Candidate{
+		{ChunkID: "c-nan", RerankScore: &nanScore},
+		{ChunkID: "c-low", RerankScore: &lowScore},
+		{ChunkID: "c-good", RerankScore: &goodScore},
+	}
+	SortCandidates(list)
+	if list[0].ChunkID != "c-good" || list[1].ChunkID != "c-low" || list[2].ChunkID != "c-nan" {
+		t.Fatalf("SortCandidates order with NaN = [%s %s %s], want [c-good c-low c-nan]", list[0].ChunkID, list[1].ChunkID, list[2].ChunkID)
+	}
+
+	// 5. recheckAuthorization scopes allowed checks by (KnowledgeBaseID, ChunkID).
+	svc := NewService(Options{
+		Authz: kbScopedAuthorizer{allowed: map[string]bool{"kb-a\x00shared-id": true}},
+	})
+	kept, dropped, err := svc.recheckAuthorization(context.Background(), authz.AuthorizationScope{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-a", "kb-b"},
+	}, []Candidate{
+		{ChunkID: "shared-id", KnowledgeBaseID: "kb-a"},
+		{ChunkID: "shared-id", KnowledgeBaseID: "kb-b"},
+	})
+	if err != nil {
+		t.Fatalf("recheckAuthorization: %v", err)
+	}
+	if dropped != 1 || len(kept) != 1 || kept[0].KnowledgeBaseID != "kb-a" {
+		t.Fatalf("cross-KB chunk id collision bypassed authorization: kept=%+v dropped=%d", kept, dropped)
 	}
 }

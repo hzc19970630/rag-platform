@@ -15,6 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/quality"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -242,7 +243,8 @@ func openConfigurationTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(4)
-	if err := db.AutoMigrate(&models.Membership{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Document{}, &models.AuthorizationRevision{}, &models.AuditLog{}); err != nil {
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&models.Membership{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Document{}, &models.AuthorizationRevision{}, &models.AuditLog{}, &models.RetrievalEvalRun{}); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	now := time.Now().UTC()
@@ -383,5 +385,48 @@ func TestUpdateEnforcesQualityGateOnRetrievalConfig(t *testing.T) {
 	}
 	if !strings.Contains(updated.RetrievalConfig, `"rerank_enabled":true`) {
 		t.Fatalf("retrieval_config did not persist rerank_enabled: %s", updated.RetrievalConfig)
+	}
+}
+
+func TestReplaceRetrievalConfigQualityGateTOCTOUWithRealQualityService(t *testing.T) {
+	db := openConfigurationTestDB(t)
+	seedAuthorization(t, db)
+	ctx := context.Background()
+	service := NewService(db, mustAuthorizer(t, db), EmbeddingBinding{Model: "test-embedding", Dimension: 3})
+	// Use the real *quality.Service to verify RequireRecentEval reuses the tx via tenantdb.FromContext without deadlocking.
+	service.SetQualityGate(quality.NewService(db))
+	principal := authz.Principal{SubjectID: "editor", TenantID: "tenant-1"}
+
+	// Seed KB with rerank_enabled=true so the pre-tx check sees no false->true transition.
+	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb-1").
+		Update("retrieval_config", `{"rerank_enabled":true}`).Error; err != nil {
+		t.Fatalf("seed rerank_enabled=true: %v", err)
+	}
+
+	// Simulate a concurrent writer flipping rerank_enabled to false right before
+	// ReplaceRetrievalConfig's transaction reloads the KB row.
+	flipped := false
+	const cbName = "test:concurrent_disable_rerank"
+	if err := db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+		if flipped || tx.Statement == nil || tx.Statement.Table != "knowledge_bases" {
+			return
+		}
+		if _, inTx := tx.Statement.ConnPool.(gorm.TxCommitter); !inTx {
+			return
+		}
+		flipped = true
+		if err := tx.Session(&gorm.Session{NewDB: true}).Exec(
+			`UPDATE knowledge_bases SET retrieval_config = '{"rerank_enabled":false}' WHERE id = 'kb-1'`,
+		).Error; err != nil {
+			_ = tx.AddError(err)
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Query().Remove(cbName) }()
+
+	rerankOn := true
+	if _, err := service.ReplaceRetrievalConfig(ctx, principal, "kb-1", retrieval.ParamsOverride{RerankEnabled: &rerankOn}); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("ReplaceRetrievalConfig TOCTOU bypassed quality gate: got err=%v, want ErrConflict", err)
 	}
 }

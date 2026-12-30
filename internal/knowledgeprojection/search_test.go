@@ -164,3 +164,78 @@ func TestSearchPropagatesPluggableKeywordSearcherErrorWhenAllChannelsFail(t *tes
 		t.Fatalf("expected combined recall error containing %q, got %v", boom.Error(), err)
 	}
 }
+
+func TestSearchPluggableKeywordSearcherFiltersStaleArchivedAndCrossKBHits(t *testing.T) {
+	service, db := newWikiSecurityFixture(t)
+	if err := db.AutoMigrate(&models.EvidencePackage{}, &models.ProjectionRun{}); err != nil {
+		t.Fatalf("migrate join tables: %v", err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// KB is at ACLVersion=2 with wiki enabled.
+	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb1").
+		Updates(map[string]any{
+			"acl_version":       2,
+			"indexing_strategy": `{"vector_enabled":true,"keyword_enabled":true,"wiki_enabled":true}`,
+		}).Error; err != nil {
+		t.Fatalf("enable wiki: %v", err)
+	}
+	// wp1 is PUBLISHED at wv1 with matching ACLVersion=2 (valid!).
+	if err := db.Model(&models.WikiPage{}).Where("id = ?", "wp1").
+		Updates(map[string]any{"status": PagePublished, "published_version_id": "wv1", "acl_version": 2}).Error; err != nil {
+		t.Fatalf("publish wp1: %v", err)
+	}
+	// wp-arch is ARCHIVED (must be dropped even though its source chunk c1 is valid).
+	if err := db.Create(&models.WikiPage{
+		ID: "wp-arch", TenantID: "t1", KnowledgeBaseID: "kb1", PageType: "document", Slug: "arch",
+		Title: "Archived", Status: PageArchived, PublishedVersionID: stringPtr("wv-arch"), ACLVersion: 2, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed wp-arch: %v", err)
+	}
+	if err := db.Create(&models.WikiPageSource{
+		TenantID: "t1", KnowledgeBaseID: "kb1", WikiPageVersionID: "wv-arch",
+		DocumentID: "d1", DocumentVersionID: "dv1", ChunkID: "c1", SourcePath: "d.md",
+	}).Error; err != nil {
+		t.Fatalf("seed wv-arch source: %v", err)
+	}
+	// wp-stale-acl is PUBLISHED but at stale ACLVersion=1 (< KB's ACLVersion=2).
+	if err := db.Create(&models.WikiPage{
+		ID: "wp-stale-acl", TenantID: "t1", KnowledgeBaseID: "kb1", PageType: "document", Slug: "stale",
+		Title: "Stale ACL", Status: PagePublished, PublishedVersionID: stringPtr("wv-stale"), ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed wp-stale-acl: %v", err)
+	}
+	if err := db.Create(&models.WikiPageSource{
+		TenantID: "t1", KnowledgeBaseID: "kb1", WikiPageVersionID: "wv-stale",
+		DocumentID: "d1", DocumentVersionID: "dv1", ChunkID: "c1", SourcePath: "d.md",
+	}).Error; err != nil {
+		t.Fatalf("seed wv-stale source: %v", err)
+	}
+
+	service.SetKeywordSearcher(&mockKnowledgeKeywordSearcher{
+		hits: []KnowledgeHit{
+			// Archived page from eventual-consistency backend
+			{PageID: "wp-arch", VersionID: "wv-arch", KnowledgeBaseID: "kb1", Title: "Archived", Content: "old", Score: 10.0},
+			// Superseded version of wp1 (published_version_id is wv1, not wv0)
+			{PageID: "wp1", VersionID: "wv0", KnowledgeBaseID: "kb1", Title: "Old Version", Content: "old", Score: 9.5},
+			// Stale ACL version page
+			{PageID: "wp-stale-acl", VersionID: "wv-stale", KnowledgeBaseID: "kb1", Title: "Stale ACL", Content: "stale", Score: 9.0},
+			// Cross-KB hit returned by buggy backend
+			{PageID: "wp-other", VersionID: "wv-other", KnowledgeBaseID: "kb-other", Title: "Other KB", Content: "other", Score: 8.5},
+			// Legitimate current published hit
+			{PageID: "wp1", VersionID: "wv1", KnowledgeBaseID: "kb1", Title: "Page", Content: "current", Score: 8.0},
+		},
+	})
+	res, err := service.Search(ctx, authz.Principal{SubjectID: "u1", TenantID: "t1"}, SearchOptions{
+		KnowledgeBaseID: "kb1",
+		Query:           "policy",
+		Limit:           5,
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].PageID != "wp1" || res.Items[0].VersionID != "wv1" {
+		t.Fatalf("stale/archived/cross-KB hits leaked through pluggable keyword searcher: %+v", res.Items)
+	}
+}

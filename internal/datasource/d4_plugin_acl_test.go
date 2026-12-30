@@ -967,3 +967,135 @@ func TestConnectorPluginV2RequireTLSAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("open circuit breaker must not send requests: before=%d after=%d", hitsAfterTrip, hits.Load())
 	}
 }
+
+func TestConnectorPluginV2ExplicitDeletesOnTruncatedManifestAndItemCapCursor(t *testing.T) {
+	ctx := context.Background()
+	db, svc, _ := setupD4TestEnv(t)
+
+	var phase atomic.Int32
+	phase.Store(1)
+	pluginServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/manifest":
+			var req pluginV2ManifestRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch phase.Load() {
+			case 1:
+				_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+					Items: []ManifestItem{
+						{ExternalID: "keep-unreached", Path: "k.md", Version: "1"},
+						{ExternalID: "del-by-list", Path: "d1.md", Version: "1"},
+						{ExternalID: "del-by-flag", Path: "d2.md", Version: "1"},
+					},
+					HasMore: false,
+				})
+			case 2:
+				// Truncated delta sync: keep-unreached is NOT returned, while
+				// del-by-list (deletedExternalIds) and del-by-flag (deleted=true)
+				// are explicit tombstones that MUST still be honored!
+				_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+					Items: []ManifestItem{
+						{ExternalID: "del-by-flag", Path: "d2.md", Version: "2", Deleted: true},
+					},
+					DeletedExternalIDs: []string{"del-by-list"},
+					Truncated:          true,
+					HasMore:            false,
+					NextCursor:         "resume-cursor",
+				})
+			case 3:
+				// Mid-page itemCap test: page 1 has 1 item -> page 2 (cursor="c2") has 2 items + nextCursor="c3".
+				// With MaxItemsPerRun=2, item 2 of page 2 triggers hitItemCap, so NextCursor MUST stay "c2" (NOT "c3")!
+				if req.Cursor == "" {
+					_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+						Items:      []ManifestItem{{ExternalID: "cap-1", Path: "1.md", Version: "1"}},
+						HasMore:    true,
+						NextCursor: "c2",
+					})
+				} else {
+					_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+						Items: []ManifestItem{
+							{ExternalID: "cap-2", Path: "2.md", Version: "1"},
+							{ExternalID: "cap-3", Path: "3.md", Version: "1"},
+						},
+						HasMore:    true,
+						NextCursor: "c3",
+					})
+				}
+			}
+		case "/v2/fetch":
+			w.Header().Set("Content-Type", "text/markdown")
+			_, _ = w.Write([]byte("# Doc Content"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer pluginServer.Close()
+
+	const pluginType = "v2_explicit_del_cap"
+	defer UnregisterConnectorType(pluginType)
+	manifestJSON, _ := json.Marshal(PluginManifest{
+		SchemaVersion: pluginSchemaVersionV2,
+		Type:          pluginType,
+		DisplayName:   "V2 Explicit Delete And Cap",
+		Endpoint:      pluginServer.URL,
+		PageSize:      10,
+		MaxPages:      5,
+	})
+	if _, err := LoadExternalPlugins(PluginLoadOptions{PluginsJSON: string(manifestJSON)}); err != nil {
+		t.Fatalf("LoadExternalPlugins: %v", err)
+	}
+
+	owner := authz.Principal{SubjectID: "u-owner", TenantID: "t1", CredentialType: "session"}
+	conn, err := svc.Connectors().Create(ctx, owner, "kb1", CreateConnectorInput{
+		Name:   "Explicit Del Cap",
+		Type:   pluginType,
+		Config: ConnectorConfig{MaxItemsPerRun: 50},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Sync 1: all 3 items become ACTIVE.
+	run1, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 1: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run1.ID}); err != nil {
+		t.Fatalf("ProcessSync 1: %v", err)
+	}
+
+	// Sync 2: truncated manifest with explicit tombstones.
+	phase.Store(2)
+	run2, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 2: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run2.ID}); err != nil {
+		t.Fatalf("ProcessSync 2: %v", err)
+	}
+	checkStatus := func(extID, want string) {
+		t.Helper()
+		var item models.ConnectorItem
+		if err := db.Where("connector_id = ? AND external_id = ?", conn.ID, extID).First(&item).Error; err != nil {
+			t.Fatalf("load %s: %v", extID, err)
+		}
+		if item.Status != want {
+			t.Fatalf("item %s status = %q, want %q", extID, item.Status, want)
+		}
+	}
+	checkStatus("keep-unreached", ItemActive)
+	checkStatus("del-by-list", ItemTombstoned)
+	checkStatus("del-by-flag", ItemTombstoned)
+
+	// Phase 3: mid-page itemCap keeps cursor="c2" so dropped "cap-3" is not skipped on resume.
+	phase.Store(3)
+	rawConn, _ := ConnectorFor(pluginType)
+	manifest, _, err := rawConn.FetchManifest(ctx, svc.fetcher, conn.ID, ConnectorConfig{MaxItemsPerRun: 2}, nil)
+	if err != nil {
+		t.Fatalf("FetchManifest phase 3: %v", err)
+	}
+	if !manifest.Truncated || len(manifest.Items) != 2 || manifest.NextCursor != "c2" {
+		t.Fatalf("mid-page itemCap must keep truncated page cursor c2: got truncated=%v len=%d nextCursor=%q", manifest.Truncated, len(manifest.Items), manifest.NextCursor)
+	}
+}

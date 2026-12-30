@@ -672,11 +672,10 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 
 		nextCursor := strings.TrimSpace(resp.NextCursor)
 		if hitItemCap {
-			if nextCursor != "" {
-				lastNextCursor = nextCursor
-			} else {
-				lastNextCursor = cursor
-			}
+			// Retain the cursor of the partially consumed page rather than
+			// advancing to nextCursor so resuming does not skip dropped items
+			// from this page.
+			lastNextCursor = cursor
 			break
 		}
 		lastNextCursor = nextCursor

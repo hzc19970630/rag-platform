@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -605,6 +606,7 @@ func (s *Service) canStreamDeltas(ctx context.Context, tenantID, kbID string) bo
 // so PostgreSQL stream_events is not flooded with hundreds of tiny rows per
 // answer while keeping time-to-first-token immediate.
 type deltaCoalescer struct {
+	mu             sync.Mutex
 	minRunes       int
 	minInterval    time.Duration
 	immediateFirst bool
@@ -641,6 +643,8 @@ func (c *deltaCoalescer) Push(delta string) error {
 	if delta == "" {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.buf.WriteString(delta)
 	c.bufRunes += utf8.RuneCountInString(delta)
 	now := c.now()
@@ -650,10 +654,16 @@ func (c *deltaCoalescer) Push(delta string) error {
 	if !shouldFlush {
 		return nil
 	}
-	return c.Flush()
+	return c.flushLocked()
 }
 
 func (c *deltaCoalescer) Flush() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.flushLocked()
+}
+
+func (c *deltaCoalescer) flushLocked() error {
 	if c.buf.Len() == 0 {
 		return nil
 	}
@@ -747,8 +757,22 @@ func (s *Service) resolveCitations(ctx context.Context, scope authz.Authorizatio
 		return nil, 0, err
 	}
 	allowed := make(map[string]bool, len(readable))
+	allowedAnyKB := make(map[string]bool)
 	for _, ref := range readable {
-		allowed[ref.ResourceID] = true
+		if ref.KnowledgeBaseID != "" {
+			allowed[ref.KnowledgeBaseID+"\x00"+ref.ResourceID] = true
+		} else {
+			allowedAnyKB[ref.ResourceID] = true
+		}
+	}
+	isAllowed := func(kbID, chunkID string) bool {
+		if chunkID == "" {
+			return false
+		}
+		if allowed[kbID+"\x00"+chunkID] {
+			return true
+		}
+		return allowedAnyKB[chunkID]
 	}
 	kept := make([]CitationView, 0, len(views))
 	for idx, view := range views {
@@ -759,12 +783,13 @@ func (s *Service) resolveCitations(ctx context.Context, scope authz.Authorizatio
 			kept = append(kept, view)
 			continue
 		}
-		if !allowed[view.ChunkID] {
+		kbID := candidates[idx].KnowledgeBaseID
+		if !isAllowed(kbID, view.ChunkID) {
 			continue
 		}
 		allSourcesAllowed := true
 		for _, sourceID := range candidates[idx].SourceChunkIDs {
-			if sourceID != "" && !allowed[sourceID] {
+			if sourceID != "" && !isAllowed(kbID, sourceID) {
 				allSourcesAllowed = false
 				break
 			}

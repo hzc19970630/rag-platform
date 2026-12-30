@@ -485,7 +485,7 @@ func (s *Service) Update(ctx context.Context, principal authz.Principal, id stri
 			}
 			merged := existing.Overlay(*input.RetrievalConfig)
 			if !qualityPassed {
-				if _, err := s.checkRetrievalQualityGate(ctx, principal.TenantID, id, row.RetrievalConfig, merged); err != nil {
+				if _, err := s.checkRetrievalQualityGate(tenantdb.WithTx(ctx, tx), principal.TenantID, id, row.RetrievalConfig, merged); err != nil {
 					return err
 				}
 			}

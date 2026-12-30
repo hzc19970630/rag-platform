@@ -147,6 +147,12 @@ type RRFRankedItem[T any] struct {
 
 // RRFScore returns the reciprocal rank fusion contribution for a 1-based rank.
 func RRFScore(rrfK, rank int) float64 {
+	if rrfK < 0 {
+		rrfK = 0
+	}
+	if rank < 1 {
+		rank = 1
+	}
 	return 1.0 / float64(rrfK+rank)
 }
 
@@ -154,10 +160,21 @@ func RRFScore(rrfK, rank int) float64 {
 // deduplicating by key(item) and sorting descending by combined RRF score with
 // deterministic ascending key tie-breaking.
 func FuseRankedLists[T any](lists [][]T, rrfK int, key func(T) string) []RRFRankedItem[T] {
+	if len(lists) == 0 || key == nil {
+		return []RRFRankedItem[T]{}
+	}
 	byKey := make(map[string]*RRFRankedItem[T])
 	for _, list := range lists {
+		if len(list) == 0 {
+			continue
+		}
+		seenInList := make(map[string]struct{}, len(list))
 		for index, item := range list {
 			k := key(item)
+			if _, dup := seenInList[k]; dup {
+				continue
+			}
+			seenInList[k] = struct{}{}
 			entry, exists := byKey[k]
 			if !exists {
 				entry = &RRFRankedItem[T]{Key: k, Item: item}

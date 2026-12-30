@@ -130,10 +130,12 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer releaseCancel()
 			now := time.Now().UTC()
-			if relErr := tenantdb.MustScoped(w.db.WithContext(releaseCtx), exec.connector.TenantID).
-				Model(&models.SyncRun{}).
-				Where("id = ? AND status = ? AND attempts = ?", exec.run.ID, StatusRunning, exec.run.Attempts).
-				Updates(map[string]any{"lease_until": &now, "updated_at": now}).Error; relErr != nil {
+			if relErr := tenantdb.InTx(releaseCtx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+				return tenantdb.MustScoped(tx, exec.connector.TenantID).
+					Model(&models.SyncRun{}).
+					Where("id = ? AND status = ? AND attempts = ?", exec.run.ID, StatusRunning, exec.run.Attempts).
+					Updates(map[string]any{"lease_until": &now, "updated_at": now}).Error
+			}); relErr != nil {
 				slog.Warn("datasource worker failed to release sync lease on retryable error",
 					"tenant_id", exec.connector.TenantID,
 					"run_id", exec.run.ID,
@@ -146,10 +148,12 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 		bumpCtx, bumpCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer bumpCancel()
 		if w.db != nil && w.db.Migrator().HasTable(&models.KnowledgeBase{}) {
-			if aclErr := tenantdb.MustScoped(w.db.WithContext(bumpCtx), exec.connector.TenantID).
-				Model(&models.KnowledgeBase{}).
-				Where("id = ?", exec.connector.KnowledgeBaseID).
-				UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error; aclErr != nil {
+			if aclErr := tenantdb.InTx(bumpCtx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+				return tenantdb.MustScoped(tx, exec.connector.TenantID).
+					Model(&models.KnowledgeBase{}).
+					Where("id = ?", exec.connector.KnowledgeBaseID).
+					UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error
+			}); aclErr != nil {
 				slog.Warn("datasource worker failed to bump knowledge base acl_version after ACL changes",
 					"tenant_id", exec.connector.TenantID,
 					"knowledge_base_id", exec.connector.KnowledgeBaseID,
@@ -552,18 +556,31 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 }
 
 func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, manifest Manifest, mappings map[string]*models.ConnectorItem) error {
-	if manifest.Truncated {
-		slog.Warn("datasource worker skipping tombstone reconciliation for truncated manifest",
-			"tenant_id", exec.connector.TenantID,
-			"connector_id", exec.connector.ID,
-			"run_id", exec.run.ID,
-			"items", len(manifest.Items))
-		return nil
+	explicitDeletes := make(map[string]struct{}, len(manifest.DeletedExternalIDs))
+	for _, rawID := range manifest.DeletedExternalIDs {
+		if id := strings.TrimSpace(rawID); id != "" {
+			explicitDeletes[id] = struct{}{}
+		}
 	}
 	present := make(map[string]struct{}, len(manifest.Items))
 	for _, item := range manifest.Items {
-		if !item.Deleted {
+		if item.Deleted {
+			explicitDeletes[item.ExternalID] = struct{}{}
+			continue
+		}
+		if _, explicitlyDeleted := explicitDeletes[item.ExternalID]; !explicitlyDeleted {
 			present[item.ExternalID] = struct{}{}
+		}
+	}
+	if manifest.Truncated {
+		slog.Warn("datasource worker skipping implicit tombstone reconciliation for truncated manifest",
+			"tenant_id", exec.connector.TenantID,
+			"connector_id", exec.connector.ID,
+			"run_id", exec.run.ID,
+			"items", len(manifest.Items),
+			"explicit_deletes", len(explicitDeletes))
+		if len(explicitDeletes) == 0 {
+			return nil
 		}
 	}
 	exec.state.Phase = cursorPhaseTombstones
@@ -576,7 +593,11 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 		if mapping == nil || mapping.Status != ItemActive {
 			continue
 		}
-		if _, exists := present[mapping.ExternalID]; exists {
+		if manifest.Truncated {
+			if _, explicitlyDeleted := explicitDeletes[mapping.ExternalID]; !explicitlyDeleted {
+				continue
+			}
+		} else if _, exists := present[mapping.ExternalID]; exists {
 			continue
 		}
 		if cancelled, err := w.cancelRequested(ctx, exec.connector.TenantID, exec.run.ID); err != nil {
@@ -706,7 +727,9 @@ func (w *Worker) finishRun(ctx context.Context, connector models.Connector, run 
 }
 
 func (w *Worker) saveProgress(ctx context.Context, tenantID, runID string, attempts int, state cursorState, counters syncCounters, summary string) error {
-	return w.saveProgressTx(w.db.WithContext(ctx), tenantID, runID, attempts, state, counters, summary)
+	return tenantdb.InTx(ctx, w.db, tenantID, func(tx *gorm.DB) error {
+		return w.saveProgressTx(tx, tenantID, runID, attempts, state, counters, summary)
+	})
 }
 
 func (w *Worker) saveProgressTx(tx *gorm.DB, tenantID, runID string, attempts int, state cursorState, counters syncCounters, summary string) error {

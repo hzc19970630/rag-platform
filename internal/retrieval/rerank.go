@@ -78,7 +78,7 @@ func discountedRerankScore(anchor, scoreFactor float64) float64 {
 	}
 	const minDelta = 1e-4
 	factor := scoreFactor
-	if factor <= 0 || factor >= 1 {
+	if math.IsNaN(factor) || math.IsInf(factor, 0) || factor <= 0 || factor >= 1 {
 		factor = 0.95
 	}
 	delta := math.Abs(anchor) * (1.0 - factor)

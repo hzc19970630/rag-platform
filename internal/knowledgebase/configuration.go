@@ -3,8 +3,10 @@ package knowledgebase
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
@@ -14,6 +16,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const SchemaKnowledgeBaseConfigurationV1 = "KnowledgeBaseConfigurationV1"
@@ -331,24 +334,47 @@ func (s *Service) writeRetrievalConfig(ctx context.Context, principal authz.Prin
 	if err := retrieval.ValidateOverride(override); err != nil {
 		return models.KnowledgeBase{}, err
 	}
-	var row models.KnowledgeBase
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", id).First(&row).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+	var initial models.KnowledgeBase
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", id).First(&initial).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return models.KnowledgeBase{}, apperror.ErrNotFound
 		}
 		return models.KnowledgeBase{}, fmt.Errorf("load knowledge base: %w", err)
 	}
-	if _, err := s.checkRetrievalQualityGate(ctx, principal.TenantID, id, row.RetrievalConfig, override); err != nil {
+	qualityPassed, err := s.checkRetrievalQualityGate(ctx, principal.TenantID, id, initial.RetrievalConfig, override)
+	if err != nil {
 		return models.KnowledgeBase{}, err
 	}
 	encoded, err := json.Marshal(override)
 	if err != nil {
 		return models.KnowledgeBase{}, fmt.Errorf("encode retrieval config: %w", err)
 	}
-	if err := s.db.WithContext(ctx).Model(&row).Update("retrieval_config", string(encoded)).Error; err != nil {
-		return models.KnowledgeBase{}, fmt.Errorf("replace retrieval config: %w", err)
+	var row models.KnowledgeBase
+	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		query := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", id)
+		if tx.Dialector.Name() == "postgres" {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := query.First(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return fmt.Errorf("load knowledge base: %w", err)
+		}
+		if !qualityPassed {
+			if _, err := s.checkRetrievalQualityGate(tenantdb.WithTx(ctx, tx), principal.TenantID, id, row.RetrievalConfig, override); err != nil {
+				return err
+			}
+		}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.KnowledgeBase{}).Where("id = ?", id).
+			Updates(map[string]any{"retrieval_config": string(encoded), "updated_at": time.Now().UTC()}).Error; err != nil {
+			return fmt.Errorf("replace retrieval config: %w", err)
+		}
+		return tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", id).First(&row).Error
+	})
+	if err != nil {
+		return models.KnowledgeBase{}, err
 	}
-	row.RetrievalConfig = string(encoded)
 	if err := s.recordRetrievalConfigAudit(ctx, principal, id, row.RetrievalConfig); err != nil {
 		return models.KnowledgeBase{}, err
 	}
