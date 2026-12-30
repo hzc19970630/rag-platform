@@ -272,7 +272,7 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 		if terminal {
 			return w.finishInbox(ctx, task.IdempotencyKey, inboxFailed, processErr)
 		}
-		if err := pipeline.RetainFailedInbox(ctx, w.db, task.IdempotencyKey, processErr.Error()); err != nil {
+		if err := w.runtime().RetainFailedInbox(ctx, task.IdempotencyKey, processErr.Error()); err != nil {
 			return err
 		}
 		retainOnReturn = true

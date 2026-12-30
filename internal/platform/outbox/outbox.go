@@ -146,38 +146,78 @@ func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
 	if len(events) == 0 {
 		return 0, nil
 	}
-	now := time.Now()
-	base := tenantdb.Unscoped(p.options.DB.WithContext(ctx), "outbox publisher: drain events across tenants")
+
 	publishedIDs := make([]uint64, 0, len(events))
+	flushPublished := func() error {
+		if len(publishedIDs) == 0 {
+			return nil
+		}
+		markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		publishedAt := time.Now()
+		markDB := tenantdb.Unscoped(p.options.DB.WithContext(markCtx), "outbox publisher: drain events across tenants")
+		if err := markDB.Model(&models.OutboxEvent{}).
+			Where("id IN ? AND published_at IS NULL", publishedIDs).
+			Updates(map[string]any{
+				"published_at": &publishedAt, "attempts": gorm.Expr("attempts + 1"), "last_error": "", "next_attempt_at": nil,
+			}).Error; err != nil {
+			return fmt.Errorf("%s: mark published: %w", p.options.Label, err)
+		}
+		return nil
+	}
+
+	var firstPublishErr error
 	for _, event := range events {
+		if ctx.Err() != nil {
+			if flushErr := flushPublished(); flushErr != nil {
+				return len(publishedIDs), flushErr
+			}
+			return len(publishedIDs), ctx.Err()
+		}
 		task, decodeErr := p.options.Decode([]byte(event.Payload))
 		if decodeErr != nil {
-			if markErr := base.Model(&models.OutboxEvent{}).Where("id = ?", event.ID).Updates(map[string]any{
-				"attempts": p.options.MaxAttempts, "last_error": "malformed payload: " + decodeErr.Error(),
-			}).Error; markErr != nil {
+			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			markDB := tenantdb.Unscoped(p.options.DB.WithContext(markCtx), "outbox publisher: drain events across tenants")
+			markErr := markDB.Model(&models.OutboxEvent{}).
+				Where("id = ? AND published_at IS NULL", event.ID).
+				Updates(map[string]any{
+					"attempts": p.options.MaxAttempts, "last_error": "malformed payload: " + decodeErr.Error(),
+				}).Error
+			cancel()
+			if markErr != nil {
+				_ = flushPublished()
 				return len(publishedIDs), fmt.Errorf("%s: park malformed event %d: %w", p.options.Label, event.ID, markErr)
 			}
 			continue
 		}
 		if publishErr := p.options.Publish(ctx, event, task); publishErr != nil {
+			if firstPublishErr == nil {
+				firstPublishErr = publishErr
+			}
 			attempts := event.Attempts + 1
 			backoff := time.Duration(1<<min(attempts, 6)) * time.Second
-			next := now.Add(backoff)
-			if markErr := base.Model(&models.OutboxEvent{}).Where("id = ?", event.ID).Updates(map[string]any{
-				"attempts": attempts, "next_attempt_at": &next, "last_error": publishErr.Error(),
-			}).Error; markErr != nil {
+			next := time.Now().Add(backoff)
+			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			markDB := tenantdb.Unscoped(p.options.DB.WithContext(markCtx), "outbox publisher: drain events across tenants")
+			markErr := markDB.Model(&models.OutboxEvent{}).
+				Where("id = ? AND published_at IS NULL", event.ID).
+				Updates(map[string]any{
+					"attempts": attempts, "next_attempt_at": &next, "last_error": publishErr.Error(),
+				}).Error
+			cancel()
+			if markErr != nil {
+				_ = flushPublished()
 				return len(publishedIDs), fmt.Errorf("%s: record failure for event %d: %w", p.options.Label, event.ID, markErr)
 			}
 			continue
 		}
 		publishedIDs = append(publishedIDs, event.ID)
 	}
-	if len(publishedIDs) > 0 {
-		if err := base.Model(&models.OutboxEvent{}).Where("id IN ?", publishedIDs).Updates(map[string]any{
-			"published_at": &now, "attempts": gorm.Expr("attempts + 1"), "last_error": "", "next_attempt_at": nil,
-		}).Error; err != nil {
-			return len(publishedIDs), fmt.Errorf("%s: mark published: %w", p.options.Label, err)
-		}
+	if err := flushPublished(); err != nil {
+		return len(publishedIDs), err
+	}
+	if len(publishedIDs) == 0 && firstPublishErr != nil {
+		return 0, fmt.Errorf("%s: publish batch failed: %w", p.options.Label, firstPublishErr)
 	}
 	return len(publishedIDs), nil
 }

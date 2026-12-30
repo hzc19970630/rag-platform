@@ -88,10 +88,13 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
+		target, err := presetTargetPath(*dir, manifest.Name, manifest.Version)
+		if err != nil {
+			fatal(err)
+		}
 		if err := os.MkdirAll(*dir, 0o755); err != nil {
 			fatal(err)
 		}
-		target := filepath.Join(*dir, fmt.Sprintf("%s-%s.json", manifest.Name, manifest.Version))
 		raw, err := json.MarshalIndent(manifest, "", "  ")
 		if err != nil {
 			fatal(err)
@@ -119,6 +122,45 @@ func resolve(catalog *presets.Catalog, args []string) (presets.Manifest, error) 
 		name, version = before, after
 	}
 	return catalog.Get(name, version)
+}
+
+func validatePresetPathComponent(label, value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed != value {
+		return fmt.Errorf("invalid preset %s %q: must be non-empty without surrounding whitespace", label, value)
+	}
+	if value == "." || value == ".." || strings.Contains(value, "..") || strings.ContainsAny(value, `/\:`+"\x00") {
+		return fmt.Errorf("invalid preset %s %q: path separators and traversal tokens are not allowed", label, value)
+	}
+	if filepath.Base(value) != value {
+		return fmt.Errorf("invalid preset %s %q: must be a single path component", label, value)
+	}
+	return nil
+}
+
+func presetTargetPath(dir, name, version string) (string, error) {
+	if err := validatePresetPathComponent("name", name); err != nil {
+		return "", err
+	}
+	if err := validatePresetPathComponent("version", version); err != nil {
+		return "", err
+	}
+	filename := fmt.Sprintf("%s-%s.json", name, version)
+	cleanDir := filepath.Clean(dir)
+	target := filepath.Join(cleanDir, filename)
+	absDir, err := filepath.Abs(cleanDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve destination directory: %w", err)
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("resolve target path: %w", err)
+	}
+	rel, err := filepath.Rel(absDir, absTarget)
+	if err != nil || rel != filename || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("preset output path %q escapes destination directory %q", target, dir)
+	}
+	return target, nil
 }
 
 func fatal(err error) {

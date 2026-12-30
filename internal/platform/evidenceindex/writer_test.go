@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -113,6 +114,23 @@ func TestIndexVersionFindsEmbeddedChunks(t *testing.T) {
 	writer := New(db)
 	if err := writer.IndexVersion(context.Background(), chunk.DocumentVersionID); err != nil {
 		t.Fatalf("embedded chunk = %v", err)
+	}
+}
+
+func TestIndexVersionAcceptsAlreadyEvidenceReadyChunksForCrashReplay(t *testing.T) {
+	db := openIndexDB(t)
+	now := time.Now()
+	if err := db.Create(&models.Chunk{
+		ID: "chunk-ready", TenantID: "tenant-1", KnowledgeBaseID: "kb-1",
+		DocumentVersionID: "version-ready", ParentID: "parent-1",
+		Content: "ready content", ContentHash: "hash", Status: status.EvidenceReady,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create ready chunk: %v", err)
+	}
+	writer := New(db)
+	if err := writer.IndexVersion(context.Background(), "version-ready"); err != nil {
+		t.Fatalf("IndexVersion must accept EVIDENCE_READY chunks on crash replay, got: %v", err)
 	}
 }
 

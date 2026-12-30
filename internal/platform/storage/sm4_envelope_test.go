@@ -5,14 +5,21 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/xml"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 )
@@ -277,5 +284,277 @@ func TestSM4EnvelopeStrictDowngradeProtectionAndChunkSizeCap(t *testing.T) {
 	// extractPlainSize handles both UserMetadata and Metadata X-Amz-Meta-Rag-Plain-Size.
 	if got := extractPlainSize(minio.ObjectInfo{Size: 999, Metadata: http.Header{"X-Amz-Meta-Rag-Plain-Size": []string{"42"}}}); got != 42 {
 		t.Fatalf("extractPlainSize from Metadata = %d, want 42", got)
+	}
+}
+
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
+
+func decodeAWSChunked(raw []byte) []byte {
+	var out bytes.Buffer
+	rest := raw
+	for len(rest) > 0 {
+		idx := bytes.Index(rest, []byte("\r\n"))
+		if idx < 0 {
+			break
+		}
+		header := string(rest[:idx])
+		if semi := strings.IndexByte(header, ';'); semi >= 0 {
+			header = header[:semi]
+		}
+		chunkLen, err := strconv.ParseInt(strings.TrimSpace(header), 16, 64)
+		if err != nil || chunkLen <= 0 {
+			break
+		}
+		rest = rest[idx+2:]
+		if int64(len(rest)) < chunkLen {
+			out.Write(rest)
+			break
+		}
+		out.Write(rest[:chunkLen])
+		rest = rest[chunkLen:]
+		rest = bytes.TrimPrefix(rest, []byte("\r\n"))
+	}
+	return out.Bytes()
+}
+
+type memS3Object struct {
+	data    []byte
+	headers http.Header
+	modTime time.Time
+}
+
+func newMockS3Server(t *testing.T) (*httptest.Server, *sync.Mutex, map[string]memS3Object) {
+	t.Helper()
+	var mu sync.Mutex
+	objects := map[string]memS3Object{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/")
+		parts := strings.SplitN(path, "/", 2)
+		if len(parts) == 1 || parts[1] == "" {
+			// Bucket-level ListObjectsV2 or HEAD bucket.
+			if r.Method == http.MethodHead {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			prefix := r.URL.Query().Get("prefix")
+			type s3Content struct {
+				Key          string `xml:"Key"`
+				LastModified string `xml:"LastModified"`
+				ETag         string `xml:"ETag"`
+				Size         int    `xml:"Size"`
+			}
+			type listBucketResult struct {
+				XMLName     xml.Name    `xml:"ListBucketResult"`
+				Name        string      `xml:"Name"`
+				Prefix      string      `xml:"Prefix"`
+				KeyCount    int         `xml:"KeyCount"`
+				IsTruncated bool        `xml:"IsTruncated"`
+				Contents    []s3Content `xml:"Contents"`
+			}
+			mu.Lock()
+			keys := make([]string, 0, len(objects))
+			for k := range objects {
+				if strings.HasPrefix(k, prefix) {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+			res := listBucketResult{Name: parts[0], Prefix: prefix}
+			for _, k := range keys {
+				obj := objects[k]
+				res.Contents = append(res.Contents, s3Content{
+					Key:          k,
+					LastModified: obj.modTime.UTC().Format(time.RFC3339),
+					ETag:         `"etag"`,
+					Size:         len(obj.data),
+				})
+			}
+			mu.Unlock()
+			res.KeyCount = len(res.Contents)
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_ = xml.NewEncoder(w).Encode(res)
+			return
+		}
+		key := parts[1]
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+				body = decodeAWSChunked(body)
+			}
+			hdrs := http.Header{}
+			for k, vals := range r.Header {
+				if strings.HasPrefix(strings.ToLower(k), "x-amz-meta-") || strings.EqualFold(k, "Content-Type") {
+					hdrs[k] = append([]string(nil), vals...)
+				}
+			}
+			mu.Lock()
+			objects[key] = memS3Object{data: body, headers: hdrs, modTime: time.Now().UTC()}
+			mu.Unlock()
+			w.Header().Set("ETag", `"etag"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodHead, http.MethodGet:
+			mu.Lock()
+			obj, ok := objects[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			for k, vals := range obj.headers {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("ETag", `"etag"`)
+			w.Header().Set("Last-Modified", obj.modTime.UTC().Format(http.TimeFormat))
+			w.Header().Set("Content-Length", strconv.Itoa(len(obj.data)))
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				_, _ = w.Write(obj.data)
+			}
+		case http.MethodDelete:
+			mu.Lock()
+			delete(objects, key)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	return srv, &mu, objects
+}
+
+func TestS3StoreOpenPlaintextStartingWithRAGSM401Magic(t *testing.T) {
+	ctx := context.Background()
+	wrapper := newTestSM4Cipher(t)
+	srv, mu, objects := newMockS3Server(t)
+	defer srv.Close()
+
+	// Build a crafted plaintext payload that starts with RAGSM401 + valid header fields + bogus DEK.
+	craftedPlain := make([]byte, 0, 80)
+	craftedPlain = append(craftedPlain, SM4EnvelopeMagic...)
+	craftedPlain = binary.BigEndian.AppendUint32(craftedPlain, 64)
+	craftedPlain = binary.BigEndian.AppendUint64(craftedPlain, 10)
+	craftedPlain = binary.BigEndian.AppendUint16(craftedPlain, 12)
+	craftedPlain = append(craftedPlain, []byte("not-a-valid!")...)
+	craftedPlain = append(craftedPlain, bytes.Repeat([]byte("N"), sm4GCMNonceSize)...)
+	craftedPlain = append(craftedPlain, bytes.Repeat([]byte("X"), 4+10+sm4GCMTagSize)...)
+
+	cases := map[string][]byte{
+		"plain/short.txt":   []byte("RAGSM401\n\n"),
+		"plain/doc.md":      []byte("RAGSM401 is the documented magic prefix for our object envelope."),
+		"plain/crafted.bin": craftedPlain,
+	}
+	mu.Lock()
+	for k, v := range cases {
+		objects[k] = memS3Object{data: v, headers: http.Header{"Content-Type": []string{"text/plain"}}, modTime: time.Now().UTC()}
+	}
+	mu.Unlock()
+
+	store, err := NewS3WithSSE(strings.TrimPrefix(srv.URL, "http://"), "", "ak", "sk", "us-east-1", "bucket", false, true, 1<<20, SSEOptions{
+		Mode:   SSEModeSM4,
+		Cipher: wrapper,
+	})
+	if err != nil {
+		t.Fatalf("NewS3WithSSE: %v", err)
+	}
+
+	// Unencrypted objects without Rag-Enc metadata starting with "RAGSM401" must pass through untouched.
+	for k, want := range cases {
+		got, err := store.Get(ctx, k)
+		if err != nil {
+			t.Fatalf("Get(%s) misclassified plaintext starting with RAGSM401: %v", k, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get(%s) = %q, want %q", k, got, want)
+		}
+	}
+
+	// Genuine SM4 ciphertext without metadata still decrypts cleanly.
+	wantSecret := []byte("real encrypted payload without metadata")
+	encR, _, err := NewSM4EnvelopeEncryptReader(ctx, "enc/nometa.bin", bytes.NewReader(wantSecret), int64(len(wantSecret)), sm4DefaultChunkSize, wrapper)
+	if err != nil {
+		t.Fatalf("NewSM4EnvelopeEncryptReader: %v", err)
+	}
+	ct, err := io.ReadAll(encR)
+	if err != nil {
+		t.Fatalf("read ct: %v", err)
+	}
+	mu.Lock()
+	objects["enc/nometa.bin"] = memS3Object{data: ct, headers: http.Header{"Content-Type": []string{"application/octet-stream"}}, modTime: time.Now().UTC()}
+	mu.Unlock()
+	gotSecret, err := store.Get(ctx, "enc/nometa.bin")
+	if err != nil || !bytes.Equal(gotSecret, wantSecret) {
+		t.Fatalf("Get(enc/nometa.bin) = (%q, %v), want %q", gotSecret, err, wantSecret)
+	}
+}
+
+func TestPutSM4PartPreservesExistingPartOnRetryFailureAndCleansStaleOnSuccess(t *testing.T) {
+	ctx := context.Background()
+	wrapper := newTestSM4Cipher(t)
+	srv, mu, objects := newMockS3Server(t)
+	defer srv.Close()
+
+	store, err := NewS3WithSSE(strings.TrimPrefix(srv.URL, "http://"), "", "ak", "sk", "us-east-1", "bucket", false, true, 1<<20, SSEOptions{
+		Mode:   SSEModeSM4,
+		Cipher: wrapper,
+	})
+	if err != nil {
+		t.Fatalf("NewS3WithSSE: %v", err)
+	}
+
+	uploadID, err := store.NewMultipart(ctx, "docs/report.bin", "application/octet-stream")
+	if err != nil {
+		t.Fatalf("NewMultipart: %v", err)
+	}
+	part1Orig, err := store.PutPart(ctx, "docs/report.bin", uploadID, 1, bytes.NewReader([]byte("original-part-1")), 15)
+	if err != nil {
+		t.Fatalf("PutPart 1 initial: %v", err)
+	}
+
+	// Retry part 1 with a failing reader: the prior uploaded part MUST survive intact!
+	if _, err := store.PutPart(ctx, "docs/report.bin", uploadID, 1, failingReader{err: errors.New("network reset")}, 15); err == nil {
+		t.Fatal("expected failed retry upload to return error")
+	}
+	partsAfterFail, err := store.ListParts(ctx, "docs/report.bin", uploadID)
+	if err != nil {
+		t.Fatalf("ListParts after failed retry: %v", err)
+	}
+	if len(partsAfterFail) != 1 || partsAfterFail[0].ETag != part1Orig.ETag {
+		t.Fatalf("failed retry destroyed prior valid part: got %+v, want etag %s", partsAfterFail, part1Orig.ETag)
+	}
+
+	// Successful retry uploads replacement first and cleans up the stale old part.
+	part1New, err := store.PutPart(ctx, "docs/report.bin", uploadID, 1, bytes.NewReader([]byte("replaced-part-1")), 15)
+	if err != nil {
+		t.Fatalf("PutPart 1 replacement: %v", err)
+	}
+	mu.Lock()
+	part1Keys := 0
+	for k := range objects {
+		if strings.HasPrefix(k, sm4PartKeyPrefix(uploadID, 1)) {
+			part1Keys++
+		}
+	}
+	mu.Unlock()
+	if part1Keys != 1 {
+		t.Fatalf("expected stale part 1 to be cleaned after replacement, found %d keys", part1Keys)
+	}
+
+	size, err := store.CompleteMultipart(ctx, "docs/report.bin", uploadID, []ports.MultipartPart{part1New})
+	if err != nil || size != 15 {
+		t.Fatalf("CompleteMultipart = (%d, %v), want (15, nil)", size, err)
+	}
+	got, err := store.Get(ctx, "docs/report.bin")
+	if err != nil || string(got) != "replaced-part-1" {
+		t.Fatalf("completed multipart content = (%q, %v), want replaced-part-1", got, err)
 	}
 }

@@ -94,9 +94,17 @@ func New(cfg Config) *Guard {
 	}
 }
 
-// Do runs one provider operation under the breaker, the tenant bulkhead and
+// Do runs one provider operation under the tenant bulkhead, the breaker and
 // the retry policy. Retryable errors are wrapped with Retryable by the adapter.
 func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
+	// Acquire the per-tenant bulkhead BEFORE claiming a half-open probe slot so
+	// one tenant queued on its own bulkhead never pins the global breaker probe.
+	release, err := g.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	allowed, isProbe := g.breaker.AllowProbe()
 	if !allowed {
 		return ErrCircuitOpen
@@ -107,12 +115,6 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 			g.breaker.Release()
 		}
 	}()
-
-	release, err := g.acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer release()
 
 	var last error
 	for attempt := 1; attempt <= g.cfg.MaxAttempts; attempt++ {
@@ -132,12 +134,15 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 		}
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		// Caller-supplied cancellation or caller deadline exhaustion must not
+		// trip the process-wide circuit breaker for all other callers/tenants.
 		if errors.Is(ctxErr, context.Canceled) {
 			return ctxErr
 		}
 		if last == nil || !errors.Is(last, ctxErr) {
 			last = ctxErr
 		}
+		return last
 	}
 	if !countsAsBreakerFailure(last) {
 		return last

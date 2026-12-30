@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -299,13 +300,18 @@ func parseTableAskSQLPlan(text string, header []string, maxRows int) (TableAskSQ
 		}
 		plan.Filters[index].Column = column
 		plan.Filters[index].Op = strings.ToLower(strings.TrimSpace(plan.Filters[index].Op))
-		switch plan.Filters[index].Op {
-		case "eq", "ne", "contains":
-		default:
-			return TableAskSQLPlan{}, fmt.Errorf("unsupported filter op %q", plan.Filters[index].Op)
-		}
 		if strings.TrimSpace(plan.Filters[index].Value) == "" {
 			return TableAskSQLPlan{}, fmt.Errorf("filter %q has an empty value", column)
+		}
+		switch plan.Filters[index].Op {
+		case "eq", "ne", "contains":
+		case "gt", "gte", "lt", "lte":
+			number, err := strconv.ParseFloat(strings.TrimSpace(plan.Filters[index].Value), 64)
+			if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
+				return TableAskSQLPlan{}, fmt.Errorf("numeric filter %q on column %q is not a finite number", plan.Filters[index].Value, column)
+			}
+		default:
+			return TableAskSQLPlan{}, fmt.Errorf("unsupported filter op %q", plan.Filters[index].Op)
 		}
 	}
 	if plan.Operation == tableqa.OpTop {

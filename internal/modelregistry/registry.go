@@ -31,7 +31,10 @@ const defaultHealthTTL = 30 * time.Second
 var (
 	maxProviderHealthEntries = 4096
 	maxUsageWindowEntries    = 4096
+	maxWarnedBudgetEntries   = 4096
 )
+
+const budgetLockShards = 256
 
 // Model is one adapter this deployment can route to. Probe reports provider
 // health; nil means the adapter has no remote dependency and is always healthy.
@@ -127,14 +130,30 @@ type Registry struct {
 	probeProvider         func(context.Context, ProviderRoute) error
 	metrics               metrics.Recorder
 
-	mu             sync.Mutex
-	models         map[string]Model
-	defaults       map[model.Capability]string
-	health         map[string]healthEntry
-	providerHealth map[string]healthEntry
-	usage          map[string]usageWindow
-	warnedBudgets  map[string]struct{}
-	knownTables    sync.Map
+	mu                 sync.Mutex
+	models             map[string]Model
+	defaults           map[model.Capability]string
+	health             map[string]healthEntry
+	providerHealth     map[string]healthEntry
+	probeInFlight      map[string]*probeCall
+	usage              map[string]usageWindow
+	warnedBudgets      map[string]time.Time
+	budgetLocks        [budgetLockShards]sync.Mutex
+	budgetReservations map[string][]budgetReservation
+	knownTables        sync.Map
+}
+
+type probeCall struct {
+	done   chan struct{}
+	result healthEntry
+}
+
+type budgetReservation struct {
+	requestID string
+	operation string
+	tokens    int64
+	costUSD   float64
+	expiresAt time.Time
 }
 
 type healthEntry struct {
@@ -185,8 +204,10 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 		defaults:              make(map[model.Capability]string, len(options.Defaults)),
 		health:                make(map[string]healthEntry),
 		providerHealth:        make(map[string]healthEntry),
+		probeInFlight:         make(map[string]*probeCall),
 		usage:                 make(map[string]usageWindow),
-		warnedBudgets:         make(map[string]struct{}),
+		warnedBudgets:         make(map[string]time.Time),
+		budgetReservations:    make(map[string][]budgetReservation),
 	}
 	for _, entry := range options.Models {
 		entry.Name = strings.TrimSpace(entry.Name)
@@ -518,31 +539,94 @@ func (r *Registry) loadTenantEntry(ctx context.Context, tenantID, name string) (
 	return entry, provider, nil
 }
 
+// runDedupedProbe checks the health cache, coalesces concurrent probes for the
+// same key on TTL expiry to prevent thundering herds, and stamps checked AFTER
+// the probe finishes so slow probes do not immediately expire their own TTL.
+func (r *Registry) runDedupedProbe(
+	ctx context.Context,
+	inflightKey string,
+	lookup func(now time.Time) (healthEntry, bool),
+	store func(entry healthEntry, finishedAt time.Time),
+	probe func(context.Context) error,
+) healthEntry {
+	now := r.now()
+	r.mu.Lock()
+	if cached, ok := lookup(now); ok {
+		r.mu.Unlock()
+		return cached
+	}
+	if r.probeInFlight == nil {
+		r.probeInFlight = make(map[string]*probeCall)
+	}
+	if call, inFlight := r.probeInFlight[inflightKey]; inFlight {
+		r.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.result
+		case <-ctx.Done():
+			err := ctx.Err()
+			return healthEntry{
+				healthy:  false,
+				timedOut: probeTimedOut(err) || errors.Is(err, context.DeadlineExceeded),
+				err:      err.Error(),
+				checked:  r.now(),
+			}
+		}
+	}
+	call := &probeCall{done: make(chan struct{})}
+	r.probeInFlight[inflightKey] = call
+	r.mu.Unlock()
+
+	err := probe(ctx)
+	finishedAt := r.now()
+	next := healthEntry{healthy: err == nil, timedOut: probeTimedOut(err), checked: finishedAt}
+	if err != nil {
+		next.err = err.Error()
+	}
+
+	r.mu.Lock()
+	delete(r.probeInFlight, inflightKey)
+	if ctx.Err() == nil {
+		store(next, finishedAt)
+	}
+	call.result = next
+	close(call.done)
+	r.mu.Unlock()
+	return next
+}
+
 // probeProviderHealth caches per provider revision: a catalog edit bumps
 // updated_at, which invalidates the cached verdict. The first enabled entry
 // supplies the endpoint identity; probing is provider-level.
 func (r *Registry) probeProviderHealth(ctx context.Context, provider models.ModelProvider, entries []models.ModelCatalogEntry) (healthy, timedOut bool) {
+	healthy, timedOut, _ = r.probeProviderHealthDetail(ctx, provider, entries)
+	return healthy, timedOut
+}
+
+func (r *Registry) probeProviderHealthDetail(ctx context.Context, provider models.ModelProvider, entries []models.ModelCatalogEntry) (healthy, timedOut bool, errMsg string) {
 	if r.probeProvider == nil {
-		return true, false
+		return true, false, ""
 	}
 	key := provider.ID + "@" + provider.UpdatedAt.UTC().Format(time.RFC3339Nano)
-	r.mu.Lock()
-	cached, ok := r.providerHealth[key]
-	r.mu.Unlock()
-	now := r.now()
-	if ok && now.Sub(cached.checked) < r.healthTTL {
-		return cached.healthy, cached.timedOut
-	}
-	err := r.probeProviderRow(ctx, provider, entries)
-	next := healthEntry{healthy: err == nil, timedOut: probeTimedOut(err), checked: now}
-	if err != nil {
-		next.err = err.Error()
-	}
-	r.mu.Lock()
-	r.evictProviderHealthLocked(now, key)
-	r.providerHealth[key] = next
-	r.mu.Unlock()
-	return next.healthy, next.timedOut
+	entry := r.runDedupedProbe(
+		ctx,
+		"provider:"+key,
+		func(now time.Time) (healthEntry, bool) {
+			cached, ok := r.providerHealth[key]
+			if ok && now.Sub(cached.checked) < r.healthTTL {
+				return cached, true
+			}
+			return healthEntry{}, false
+		},
+		func(next healthEntry, finishedAt time.Time) {
+			r.evictProviderHealthLocked(finishedAt, key)
+			r.providerHealth[key] = next
+		},
+		func(probeCtx context.Context) error {
+			return r.probeProviderRow(probeCtx, provider, entries)
+		},
+	)
+	return entry.healthy, entry.timedOut, entry.err
 }
 
 // evictProviderHealthLocked keeps r.providerHealth strictly bounded: expired
@@ -664,22 +748,22 @@ func (r *Registry) probeHealth(ctx context.Context, entry Model) (healthy, timed
 	if entry.Probe == nil {
 		return true, false
 	}
-	r.mu.Lock()
-	cached, ok := r.health[entry.Name]
-	r.mu.Unlock()
-	now := r.now()
-	if ok && now.Sub(cached.checked) < r.healthTTL {
-		return cached.healthy, cached.timedOut
-	}
-	err := entry.Probe(ctx)
-	next := healthEntry{healthy: err == nil, timedOut: probeTimedOut(err), checked: now}
-	if err != nil {
-		next.err = err.Error()
-	}
-	r.mu.Lock()
-	r.health[entry.Name] = next
-	r.mu.Unlock()
-	return next.healthy, next.timedOut
+	res := r.runDedupedProbe(
+		ctx,
+		"deploy:"+entry.Name,
+		func(now time.Time) (healthEntry, bool) {
+			cached, ok := r.health[entry.Name]
+			if ok && now.Sub(cached.checked) < r.healthTTL {
+				return cached, true
+			}
+			return healthEntry{}, false
+		},
+		func(next healthEntry, _ time.Time) {
+			r.health[entry.Name] = next
+		},
+		entry.Probe,
+	)
+	return res.healthy, res.timedOut
 }
 
 func probeTimedOut(err error) bool {
@@ -846,11 +930,13 @@ func (r *Registry) Health(ctx context.Context) []HealthStatus {
 		}
 	}
 	for _, group := range providerCache {
-		healthy, _ := r.probeProviderHealth(ctx, group.row, group.entries)
+		healthy, _, probeErr := r.probeProviderHealthDetail(ctx, group.row, group.entries)
 		for _, entry := range group.entries {
 			status := HealthStatus{Model: entry.Model, Provider: group.row.Name, Capability: entry.Capability, Source: "tenant", Version: entry.Version, Healthy: healthy && entry.Enabled && group.row.Enabled, CheckedAt: r.now()}
 			if !entry.Enabled || !group.row.Enabled {
 				status.Error = "disabled"
+			} else if !healthy {
+				status.Error = probeErr
 			}
 			statuses = append(statuses, status)
 		}

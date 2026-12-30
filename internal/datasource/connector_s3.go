@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -20,7 +21,32 @@ import (
 var (
 	s3MaxScannedMultiplier = 20
 	s3MinMaxScanned        = 50000
+	newMinioClient         = minio.New
 )
+
+type s3ClientCache struct {
+	mu     sync.Mutex
+	key    string
+	client *minio.Client
+}
+
+func newS3ClientCache() *s3ClientCache {
+	return &s3ClientCache{}
+}
+
+func s3ClientCacheKey(cfg *S3ConnectorConfig, fetcher *Fetcher, credential *Credentials) string {
+	h := sha256.New()
+	if fetcher != nil && fetcher.Transport() != nil {
+		_, _ = fmt.Fprintf(h, "%p\x00", fetcher.Transport())
+	} else {
+		_, _ = fmt.Fprint(h, "nil\x00")
+	}
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%t\x00%t\x00", cfg.Endpoint, cfg.Region, cfg.UseTLS, cfg.ForcePathStyle)
+	if credential != nil && credential.Type == CredS3Static {
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s", credential.Type, credential.AccessKey, credential.SecretKey, credential.SessionToken)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // S3ConnectorConfig configures an S3-compatible bucket connector (MinIO, Ceph,
 // Aliyun OSS, Huawei OBS, AWS S3, or in-house financial object archive).
@@ -45,7 +71,9 @@ func (c *S3ConnectorConfig) skipUnsupported() bool {
 
 // S3Connector incrementally syncs documents from an S3-compatible bucket in
 // single-pass O(n) streaming ListObjects order behind Fetcher's SSRF transport.
-type S3Connector struct{}
+type S3Connector struct {
+	clients *s3ClientCache
+}
 
 func (S3Connector) Type() string { return TypeS3 }
 
@@ -137,9 +165,20 @@ func (S3Connector) ValidateCredential(credential *Credentials) error {
 	return nil
 }
 
-func (S3Connector) newClient(cfg *S3ConnectorConfig, fetcher *Fetcher, credential *Credentials) (*minio.Client, error) {
+func (c S3Connector) newClient(cfg *S3ConnectorConfig, fetcher *Fetcher, credential *Credentials) (*minio.Client, error) {
 	if cfg == nil {
 		return nil, apperror.Invalidf("s3 configuration is required")
+	}
+	var cacheKey string
+	if c.clients != nil {
+		cacheKey = s3ClientCacheKey(cfg, fetcher, credential)
+		c.clients.mu.Lock()
+		if c.clients.client != nil && c.clients.key == cacheKey {
+			client := c.clients.client
+			c.clients.mu.Unlock()
+			return client, nil
+		}
+		c.clients.mu.Unlock()
 	}
 	opts := &minio.Options{
 		Secure: cfg.UseTLS,
@@ -154,9 +193,15 @@ func (S3Connector) newClient(cfg *S3ConnectorConfig, fetcher *Fetcher, credentia
 	if fetcher != nil && fetcher.Transport() != nil {
 		opts.Transport = fetcher.Transport()
 	}
-	client, err := minio.New(cfg.Endpoint, opts)
+	client, err := newMinioClient(cfg.Endpoint, opts)
 	if err != nil {
 		return nil, fmt.Errorf("create s3 connector client: %w", err)
+	}
+	if c.clients != nil {
+		c.clients.mu.Lock()
+		c.clients.key = cacheKey
+		c.clients.client = client
+		c.clients.mu.Unlock()
 	}
 	return client, nil
 }
@@ -401,7 +446,7 @@ func matchesAnyPrefix(key string, prefixes []string) bool {
 }
 
 func init() {
-	_ = RegisterConnectorDescriptor(func() Connector { return S3Connector{} }, ConnectorDescriptor{
+	_ = RegisterConnectorDescriptor(func() Connector { return S3Connector{clients: newS3ClientCache()} }, ConnectorDescriptor{
 		Type:                     TypeS3,
 		DisplayName:              "S3 / Object Storage",
 		Description:              "Sync objects from S3-compatible buckets (MinIO, Ceph, OSS, OBS, AWS S3) with optional path-prefix ACL mapping.",

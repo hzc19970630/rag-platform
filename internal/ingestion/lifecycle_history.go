@@ -489,6 +489,7 @@ func (s *Service) ActivateVersion(ctx context.Context, principal authz.Principal
 	if err != nil {
 		return DocumentView{}, fmt.Errorf("activate document version: %w", err)
 	}
+	s.syncVersionIndex(ctx, principal.TenantID, document.ID, target.ID)
 	if err := s.recordDocumentAudit(ctx, principal, "rollback", document.ID); err != nil {
 		return DocumentView{}, err
 	}

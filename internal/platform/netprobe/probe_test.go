@@ -40,6 +40,8 @@ func TestCheckClassifiesProviderStatusesUnderGuardedClient(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound) // reachable provider
 		case "/unauth":
 			w.WriteHeader(http.StatusUnauthorized)
+		case "/ratelimit":
+			w.WriteHeader(http.StatusTooManyRequests)
 		case "/down":
 			w.WriteHeader(http.StatusBadGateway)
 		}
@@ -58,6 +60,9 @@ func TestCheckClassifiesProviderStatusesUnderGuardedClient(t *testing.T) {
 	}
 	if err := Check(context.Background(), server.URL+"/unauth", "tok"); err == nil {
 		t.Fatal("401 must fail probe")
+	}
+	if err := Check(context.Background(), server.URL+"/ratelimit", "tok"); err == nil {
+		t.Fatal("429 must fail probe")
 	}
 	if err := Check(context.Background(), server.URL+"/down", "tok"); err == nil {
 		t.Fatal("502 must fail probe")

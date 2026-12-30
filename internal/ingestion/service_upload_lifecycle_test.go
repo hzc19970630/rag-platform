@@ -10,6 +10,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
 
 func ownerPrincipal() authz.Principal {
@@ -387,5 +388,133 @@ func TestTombstoneExternal(t *testing.T) {
 	}
 	if document.DeletedAt == nil {
 		t.Fatalf("document was not tombstoned: %+v", document)
+	}
+}
+
+// tenantCheckingIndexWriter mimics MultiWriter's requirement that a tenant ID
+// must be present in context (especially on background retention purge where
+// document_versions rows have already been deleted).
+type tenantCheckingIndexWriter struct {
+	deleted [][2]string
+	indexed [][2]string
+}
+
+func (w *tenantCheckingIndexWriter) IndexChunks(context.Context, string, []ChunkDocument) error {
+	return nil
+}
+
+func (w *tenantCheckingIndexWriter) WriteEmbeddings(context.Context, string, string, []EmbeddingRecord) error {
+	return nil
+}
+
+func (w *tenantCheckingIndexWriter) IndexVersion(ctx context.Context, versionID string) error {
+	tenantID, ok := tenantdb.TenantFrom(ctx)
+	if !ok || tenantID == "" {
+		return errors.New("IndexVersion called without tenant in context")
+	}
+	w.indexed = append(w.indexed, [2]string{tenantID, versionID})
+	return nil
+}
+
+func (w *tenantCheckingIndexWriter) DeleteVersion(ctx context.Context, versionID string) error {
+	tenantID, ok := tenantdb.TenantFrom(ctx)
+	if !ok || tenantID == "" {
+		return errors.New("DeleteVersion called without tenant in context")
+	}
+	w.deleted = append(w.deleted, [2]string{tenantID, versionID})
+	return nil
+}
+
+func TestExternalIndexSyncAcrossDeleteRestoreRollbackMoveTagAndPurgeExpired(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	idx := &tenantCheckingIndexWriter{}
+	service.SetIndexWriter(idx)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	// 1. Soft-delete must remove version from external index with tenant context.
+	if err := service.Delete(ctx, principal, "doc-a"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if len(idx.deleted) != 1 || idx.deleted[0] != [2]string{"tenant-a", "ver-1"} {
+		t.Fatalf("soft-delete external deletes = %+v, want [tenant-a ver-1]", idx.deleted)
+	}
+
+	// 2. Restore of ready document must re-index into external index with tenant context.
+	if _, err := service.Restore(ctx, principal, "doc-a"); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if len(idx.indexed) != 1 || idx.indexed[0] != [2]string{"tenant-a", "ver-1"} {
+		t.Fatalf("restore external indexes = %+v, want [tenant-a ver-1]", idx.indexed)
+	}
+
+	// 3. BatchMove, BatchTag, BatchUntag on ready document must resync external index.
+	folder, err := service.CreateFolder(ctx, principal, "kb-a", "Synced", "")
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	if _, err := service.BatchDocuments(ctx, principal, "kb-a", BatchInput{
+		Action: BatchMove, DocumentIDs: []string{"doc-a"}, FolderID: folder.ID,
+	}); err != nil {
+		t.Fatalf("BatchMove: %v", err)
+	}
+	tag, err := service.CreateTag(ctx, principal, "kb-a", "Important")
+	if err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+	if _, err := service.BatchDocuments(ctx, principal, "kb-a", BatchInput{
+		Action: BatchTag, DocumentIDs: []string{"doc-a"}, TagIDs: []string{tag.ID},
+	}); err != nil {
+		t.Fatalf("BatchTag: %v", err)
+	}
+	if _, err := service.BatchDocuments(ctx, principal, "kb-a", BatchInput{
+		Action: BatchUntag, DocumentIDs: []string{"doc-a"}, TagIDs: []string{tag.ID},
+	}); err != nil {
+		t.Fatalf("BatchUntag: %v", err)
+	}
+	if len(idx.indexed) != 4 {
+		t.Fatalf("expected index sync after restore + move + tag + untag (4 calls), got %d: %+v", len(idx.indexed), idx.indexed)
+	}
+
+	// 4. ActivateVersion (rollback) must resync the activated version.
+	now := time.Now().UTC()
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-2", DocumentID: "doc-a", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 2, ContentHash: "h2", SizeBytes: 10, SourceObjectKey: "source-key",
+		Status: StatusEvidenceReady, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed ver-2: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-2", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-2",
+		ContentHash: "h2", ACLVersion: 1, Status: StatusEvidenceReady, PackageJSON: "{}", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed pkg-2: %v", err)
+	}
+	if _, err := service.ActivateVersion(ctx, principal, "doc-a", "ver-2"); err != nil {
+		t.Fatalf("ActivateVersion: %v", err)
+	}
+	if len(idx.indexed) != 5 || idx.indexed[4] != [2]string{"tenant-a", "ver-2"} {
+		t.Fatalf("ActivateVersion external indexes = %+v", idx.indexed)
+	}
+
+	// 5. Background PurgeExpired (no tenant in ctx!) MUST still pass tenant context to DeleteVersion.
+	markDocumentDeleted(t, db, "doc-a")
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").
+		Update("purge_after", now.Add(-time.Hour)).Error; err != nil {
+		t.Fatalf("expire doc-a: %v", err)
+	}
+	idx.deleted = nil
+	purged, err := service.PurgeExpired(context.Background(), 10)
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeExpired = (%d, %v), want (1, nil)", purged, err)
+	}
+	if len(idx.deleted) != 2 {
+		t.Fatalf("PurgeExpired external deletes = %+v, want both ver-1 and ver-2 with tenant-a context", idx.deleted)
+	}
+	for _, entry := range idx.deleted {
+		if entry[0] != "tenant-a" {
+			t.Fatalf("PurgeExpired deleted with wrong tenant %+v", entry)
+		}
 	}
 }

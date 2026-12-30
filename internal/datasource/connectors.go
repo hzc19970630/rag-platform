@@ -86,7 +86,7 @@ func (s *ConnectorManager) Create(ctx context.Context, principal authz.Principal
 		next := now.Add(time.Duration(input.SyncIntervalSeconds) * time.Second)
 		connector.NextSyncAt = &next
 	}
-	if err := s.db.WithContext(ctx).Create(&connector).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Create(&connector).Error; err != nil {
 		if isUniqueViolation(err) {
 			return ConnectorView{}, fmt.Errorf("%w: a connector with this name already exists", apperror.ErrConflict)
 		}
@@ -106,7 +106,7 @@ func (s *ConnectorManager) List(ctx context.Context, principal authz.Principal, 
 		return nil, err
 	}
 	var rows []models.Connector
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ?", principal.TenantID, knowledgeBaseID).Order("created_at DESC").Find(&rows).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("knowledge_base_id = ?", knowledgeBaseID).Order("created_at DESC").Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list connectors: %w", err)
 	}
 	views := make([]ConnectorView, 0, len(rows))
@@ -283,19 +283,21 @@ func (s *ConnectorManager) Delete(ctx context.Context, principal authz.Principal
 	if err != nil {
 		return err
 	}
-	var active int64
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.SyncRun{}).Where("connector_id = ? AND status IN ?", connector.ID, []string{StatusPending, StatusRunning}).Count(&active).Error; err != nil {
-		return fmt.Errorf("check active sync runs: %w", err)
-	}
-	if active > 0 {
-		return fmt.Errorf("%w: cancel the active sync run before deleting the connector", apperror.ErrConflict)
-	}
-	// Atomically revoke connector-managed folder grants and delete the
-	// connector (shrinking access, fail-closed) while intentionally preserving
-	// document_source_acls so previously synced confidential docs never become
-	// public.
+	// Atomically verify no active sync runs exist, revoke connector-managed
+	// folder grants, and delete the connector (shrinking access, fail-closed)
+	// while intentionally preserving document_source_acls so previously synced
+	// confidential docs never become public.
 	var removed int64
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		var active int64
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.SyncRun{}).
+			Where("connector_id = ? AND status IN ?", connector.ID, []string{StatusPending, StatusRunning}).
+			Count(&active).Error; err != nil {
+			return fmt.Errorf("check active sync runs: %w", err)
+		}
+		if active > 0 {
+			return fmt.Errorf("%w: cancel the active sync run before deleting the connector", apperror.ErrConflict)
+		}
 		var revErr error
 		removed, revErr = revokeConnectorFolderACLsTx(tx, principal.TenantID, connector.ID)
 		if revErr != nil {
@@ -303,6 +305,9 @@ func (s *ConnectorManager) Delete(ctx context.Context, principal authz.Principal
 		}
 		return tenantdb.MustScoped(tx, principal.TenantID).Delete(&models.Connector{}, "id = ?", connector.ID).Error
 	}); err != nil {
+		if errors.Is(err, apperror.ErrConflict) {
+			return err
+		}
 		return fmt.Errorf("delete connector: %w", err)
 	}
 	if removed > 0 && s.authz != nil {
@@ -331,7 +336,7 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 		return PermissionMappingView{}, err
 	}
 	var knowledgeBase models.KnowledgeBase
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", principal.TenantID, connector.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", connector.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return PermissionMappingView{}, apperror.ErrNotFound
 		}
@@ -377,7 +382,7 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 		Members:         views,
 	}
 
-	if s.db.Migrator().HasTable(&models.FolderACLEntry{}) {
+	if hasTableCached(s.db, &models.FolderACLEntry{}, "folder_acl_entries") {
 		var managed []models.FolderACLEntry
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 			Where("source_connector_id = ?", connector.ID).
@@ -412,7 +417,7 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 		}
 	}
 
-	if aclMode == ACLModeSourceItemACL && s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+	if aclMode == ACLModeSourceItemACL && hasTableCached(s.db, &models.DocumentSourceACL{}, "document_source_acls") {
 		summary := &ItemACLSummaryView{}
 		if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 			if err := tx.Table("connector_items ci").

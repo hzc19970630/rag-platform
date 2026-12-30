@@ -172,6 +172,7 @@ func (s *Service) moveDocument(ctx context.Context, principal authz.Principal, k
 	if err != nil {
 		return fmt.Errorf("move document: %w", err)
 	}
+	s.syncDocumentIndex(ctx, principal.TenantID, documentID)
 	return s.recordDocumentBatchAudit(ctx, principal, documentID, map[string]any{"action": BatchMove, "folderId": folderID})
 }
 
@@ -186,6 +187,7 @@ func (s *Service) tagDocument(ctx context.Context, principal authz.Principal, kn
 	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
 		return fmt.Errorf("tag document: %w", err)
 	}
+	s.syncDocumentIndex(ctx, principal.TenantID, documentID)
 	return s.recordDocumentBatchAudit(ctx, principal, documentID, map[string]any{"action": BatchTag, "tagIds": tagIDs})
 }
 
@@ -195,6 +197,7 @@ func (s *Service) untagDocument(ctx context.Context, principal authz.Principal, 
 		Delete(&models.DocumentTag{}).Error; err != nil {
 		return fmt.Errorf("untag document: %w", err)
 	}
+	s.syncDocumentIndex(ctx, principal.TenantID, documentID)
 	return s.recordDocumentBatchAudit(ctx, principal, documentID, map[string]any{"action": BatchUntag, "tagIds": tagIDs})
 }
 

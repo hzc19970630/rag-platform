@@ -3,6 +3,7 @@ package observability
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -207,5 +208,65 @@ func TestWritePrometheusExpositionValidWithMultiLabelHistogramsAndEscaping(t *te
 	firstMaxType := strings.Index(output, "# TYPE api_latency_ms_max gauge")
 	if lastHistSum > firstMaxType {
 		t.Fatalf("histogram samples were interleaved after # TYPE api_latency_ms_max gauge:\n%s", output)
+	}
+}
+
+func TestCollisionFreeMetricKeyAndSafeRounding(t *testing.T) {
+	// 1. Distinct label maps with embedded commas and equals signs must never collide.
+	reg := New()
+	reg.Inc("collision_test_total", Labels("a", "1,b=2"))
+	reg.Add("collision_test_total", 4, Labels("a", "1", "b", "2"))
+	reg.SetGauge("collision_gauge", Labels("a", "1,b=2"), -1.2346)
+	reg.SetGauge("collision_gauge", Labels("a", "1", "b", "2"), 1e18)
+
+	var buf bytes.Buffer
+	if err := reg.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`collision_test_total{a="1,b=2"} 1`,
+		`collision_test_total{a="1",b="2"} 4`,
+		`collision_gauge{a="1,b=2"} -1.235`,
+		`collision_gauge{a="1",b="2"} 1e+18`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("prometheus output missing %q:\n%s", want, out)
+		}
+	}
+
+	// Snapshot must keep both series distinct as well.
+	snap := reg.Snapshot()
+	counters := snap["counters"].(map[string]int64)
+	if len(counters) != 2 {
+		t.Fatalf("expected 2 distinct counter series in Snapshot, got %#v", counters)
+	}
+
+	// 2. round() handles negative values, huge magnitudes (no int64 overflow), NaN, and Inf safely.
+	if got := round(-1.2346); got != -1.235 {
+		t.Fatalf("round(-1.2346) = %v, want -1.235", got)
+	}
+	if got := round(-1.2344); got != -1.234 {
+		t.Fatalf("round(-1.2344) = %v, want -1.234", got)
+	}
+	if got := round(-0.0001); got != 0 || math.Signbit(got) {
+		t.Fatalf("round(-0.0001) = %v (signbit=%t), want +0", got, math.Signbit(got))
+	}
+	if got := round(1e18); got != 1e18 || got < 0 {
+		t.Fatalf("round(1e18) overflowed: got %v", got)
+	}
+	if !math.IsNaN(round(math.NaN())) {
+		t.Fatal("round(NaN) must remain NaN")
+	}
+	if !math.IsInf(round(math.Inf(1)), 1) {
+		t.Fatal("round(+Inf) must remain +Inf")
+	}
+
+	// 3. Add ignores negative increments and saturates without signed overflow.
+	reg.Add("overflow_counter", -5, nil)
+	reg.Add("overflow_counter", math.MaxInt64-2, nil)
+	reg.Add("overflow_counter", 10, nil)
+	if got := reg.Snapshot()["counters"].(map[string]int64)["overflow_counter"]; got != math.MaxInt64 {
+		t.Fatalf("expected saturated MaxInt64 counter, got %d", got)
 	}
 }

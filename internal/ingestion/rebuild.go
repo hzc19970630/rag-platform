@@ -53,7 +53,7 @@ func RebuildEmbeddings(ctx context.Context, db *gorm.DB, writer EvidenceIndexWri
 	model := embedder.Name()
 	result := RebuildResult{}
 	if err := db.WithContext(ctx).Table("chunks").
-		Where("parent_id IS NOT NULL AND status IN ?", activeChildChunkStatuses).
+		Where("parent_id IS NOT NULL AND status IN ? AND COALESCE(index_role, '') <> ?", activeChildChunkStatuses, IndexRoleKeyword).
 		Count(&result.Scanned).Error; err != nil {
 		return result, fmt.Errorf("count active chunks: %w", err)
 	}
@@ -97,7 +97,7 @@ func knowledgeBasesNeedingRebuild(ctx context.Context, db *gorm.DB, model string
 	}
 	var staleChunks []string
 	if err := db.WithContext(ctx).Table("chunks").
-		Where("parent_id IS NOT NULL AND status IN ? AND (embedding_dimension <> ? OR embedding_model <> ?)", activeChildChunkStatuses, dimension, model).
+		Where("parent_id IS NOT NULL AND status IN ? AND COALESCE(index_role, '') <> ? AND (embedding_dimension <> ? OR embedding_model <> ?)", activeChildChunkStatuses, IndexRoleKeyword, dimension, model).
 		Distinct().Pluck("knowledge_base_id", &staleChunks).Error; err != nil {
 		return nil, fmt.Errorf("list knowledge bases with stale chunks: %w", err)
 	}
@@ -124,7 +124,7 @@ func rebuildKnowledgeBaseEmbeddings(ctx context.Context, db *gorm.DB, writer Evi
 		var chunks []chunkToEmbed
 		if err := db.WithContext(ctx).Table("chunks").
 			Select("id, document_version_id, content").
-			Where("knowledge_base_id = ? AND parent_id IS NOT NULL AND status IN ? AND (embedding_dimension <> ? OR embedding_model <> ?)", knowledgeBaseID, activeChildChunkStatuses, dimension, model).
+			Where("knowledge_base_id = ? AND parent_id IS NOT NULL AND status IN ? AND COALESCE(index_role, '') <> ? AND (embedding_dimension <> ? OR embedding_model <> ?)", knowledgeBaseID, activeChildChunkStatuses, IndexRoleKeyword, dimension, model).
 			Order("id").Limit(batchSize).Scan(&chunks).Error; err != nil {
 			return nil, 0, fmt.Errorf("load chunks needing re-embedding for KB %s: %w", knowledgeBaseID, err)
 		}
@@ -162,7 +162,7 @@ func rebuildKnowledgeBaseEmbeddings(ctx context.Context, db *gorm.DB, writer Evi
 		// every published version in this KB before flipping the binding.
 		var versions []string
 		if err := db.WithContext(ctx).Table("chunks").
-			Where("knowledge_base_id = ? AND parent_id IS NOT NULL AND status IN ?", knowledgeBaseID, activeChildChunkStatuses).
+			Where("knowledge_base_id = ? AND parent_id IS NOT NULL AND status IN ? AND COALESCE(index_role, '') <> ?", knowledgeBaseID, activeChildChunkStatuses, IndexRoleKeyword).
 			Distinct().Pluck("document_version_id", &versions).Error; err != nil {
 			return nil, 0, fmt.Errorf("load versions for KB %s: %w", knowledgeBaseID, err)
 		}
@@ -185,7 +185,7 @@ func VerifyEmbeddings(ctx context.Context, db *gorm.DB, model string, dimension 
 	}
 	var leftover int64
 	if err := db.WithContext(ctx).Table("chunks").
-		Where("parent_id IS NOT NULL AND status IN ? AND (embedding_dimension <> ? OR embedding_model <> ?)", activeChildChunkStatuses, dimension, model).
+		Where("parent_id IS NOT NULL AND status IN ? AND COALESCE(index_role, '') <> ? AND (embedding_dimension <> ? OR embedding_model <> ?)", activeChildChunkStatuses, IndexRoleKeyword, dimension, model).
 		Count(&leftover).Error; err != nil {
 		return 0, fmt.Errorf("count chunks with stale embeddings: %w", err)
 	}
@@ -261,6 +261,7 @@ func BackfillEmbeddingVariants(ctx context.Context, db *gorm.DB, batchSize int) 
 		FROM chunks c
 		WHERE c.parent_id IS NOT NULL
 		  AND c.status IN ?
+		  AND COALESCE(c.index_role, '') <> 'keyword'
 		  AND c.embedding IS NOT NULL
 		  AND c.embedding_model <> ''
 		  AND c.embedding_dimension > 0

@@ -2,11 +2,18 @@ package embeddingmigration
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hibiken/asynq"
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -259,5 +266,234 @@ func TestWritePermissionIsRequired(t *testing.T) {
 	service, _, _, _ := newTestService(t, db, false)
 	if _, err := service.Start(context.Background(), authz.Principal{SubjectID: "viewer", TenantID: "tenant-1"}, "kb-1", "target-embed"); err == nil {
 		t.Fatal("expected forbidden")
+	}
+}
+
+// asynqStrictQueuePublisher mirrors Asynq's TaskID uniqueness guarantee:
+// while a task with ID "migrationID:attempt" is active or queued, enqueuing the
+// same TaskID returns asynq.ErrTaskIDConflict (which queue.Publisher swallows
+// and previously caused a permanent stall after batch 1).
+type asynqStrictQueuePublisher struct {
+	mu       sync.Mutex
+	activeID string
+	queued   []string
+	seenIDs  map[string]bool
+	swallow  bool
+}
+
+func (p *asynqStrictQueuePublisher) EnqueueEmbeddingMigration(_ context.Context, _, migrationID string, attempt int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	taskID := migrationID + ":" + strconv.Itoa(attempt)
+	if p.activeID == taskID || p.seenIDs[taskID] {
+		if p.swallow {
+			return nil
+		}
+		return fmt.Errorf("enqueue %s: %w", taskID, asynq.ErrTaskIDConflict)
+	}
+	if p.seenIDs == nil {
+		p.seenIDs = map[string]bool{}
+	}
+	p.seenIDs[taskID] = true
+	p.queued = append(p.queued, taskID)
+	return nil
+}
+
+func (p *asynqStrictQueuePublisher) popNext() (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.queued) == 0 {
+		return "", false
+	}
+	id := p.queued[0]
+	p.queued = p.queued[1:]
+	p.activeID = id
+	return id, true
+}
+
+func (p *asynqStrictQueuePublisher) finishActive() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.activeID = ""
+}
+
+func TestMigrationCompletesMultiBatchWithoutAsynqTaskIDCollision(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 4) // 4 chunks with BatchSize=1 -> 4+ batches!
+	pub := &asynqStrictQueuePublisher{swallow: false}
+	indexer := &testIndexer{}
+	writer := &dbWriter{db: db}
+	service, err := NewService(Options{
+		DB: db, Authz: allowAuthz{allowed: true},
+		Models:          fixedCatalog{binding: embedding.Binding{Model: "target-embed", Dimension: 8}},
+		EmbedderFactory: testFactory{embedder: testEmbedder{name: "target-embed", dimension: 8}},
+		Writer:          writer, Indexer: indexer, Publisher: pub, BatchSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	steps := 0
+	for {
+		taskID, ok := pub.popNext()
+		if !ok {
+			break
+		}
+		steps++
+		if steps > 20 {
+			t.Fatalf("too many steps (%d), possible infinite loop", steps)
+		}
+		// Step executes WHILE taskID is still active in Asynq!
+		if err := service.Step(ctx, job.ID); err != nil {
+			t.Fatalf("step %d (active task %s) failed: %v", steps, taskID, err)
+		}
+		pub.finishActive()
+	}
+
+	final, err := service.load(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("load final job: %v", err)
+	}
+	if final.Status != StatusReady {
+		t.Fatalf("migration stalled before Ready: status=%s done=%d/%d steps=%d", final.Status, final.DoneChunks, final.TotalChunks, steps)
+	}
+	if final.DoneChunks != 4 || writer.rows != 4 {
+		t.Fatalf("expected 4 migrated chunks, got done=%d writer.rows=%d", final.DoneChunks, writer.rows)
+	}
+	if len(pub.seenIDs) < 6 {
+		t.Fatalf("expected distinct TaskIDs for start + build + 4 batches + verify, got %d (%v)", len(pub.seenIDs), pub.seenIDs)
+	}
+}
+
+func TestCutoverRejectsMissingTargetEmbeddingsInsideLockedTx(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 2)
+	service, _, _, _ := newTestService(t, db, true)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		if err := service.Step(ctx, job.ID); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		loaded, _ := service.load(ctx, job.ID)
+		if loaded.Status == StatusReady {
+			break
+		}
+	}
+	// Remove one target variant after StatusReady to simulate drift/missing vector.
+	if err := db.Where("chunk_id = ? AND model = ?", "chunk-a", "target-embed").Delete(&models.ChunkEmbedding{}).Error; err != nil {
+		t.Fatalf("delete variant: %v", err)
+	}
+	if _, err := service.Cutover(ctx, principal, "kb-1", job.ID); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("cutover with missing target embedding = %v, want ErrConflict", err)
+	}
+	var kb models.KnowledgeBase
+	if err := db.First(&kb, "id = ?", "kb-1").Error; err != nil {
+		t.Fatalf("reload kb: %v", err)
+	}
+	if kb.EmbeddingModel != "source-embed" || kb.EmbeddingDimension != 4 {
+		t.Fatalf("kb binding must not flip when target vectors are missing: %s/%d", kb.EmbeddingModel, kb.EmbeddingDimension)
+	}
+}
+
+type blockingIndexer struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *blockingIndexer) EnsureIndex(context.Context, int) error {
+	if b.calls.Add(1) == 1 {
+		close(b.started)
+	}
+	<-b.release
+	return nil
+}
+
+func TestEnsureIndexGuardsConcurrentDuplicateDelivery(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 1)
+	indexer := &blockingIndexer{started: make(chan struct{}), release: make(chan struct{})}
+	service, err := NewService(Options{
+		DB: db, Authz: allowAuthz{allowed: true},
+		Models:          fixedCatalog{binding: embedding.Binding{Model: "target-embed", Dimension: 8}},
+		EmbedderFactory: testFactory{embedder: testEmbedder{name: "target-embed", dimension: 8}},
+		Writer:          &dbWriter{db: db}, Indexer: indexer, Publisher: &testPublisher{}, BatchSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	ctx := context.Background()
+	job, err := service.Start(ctx, authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+	go func() {
+		defer wg.Done()
+		errCh <- service.Step(ctx, job.ID)
+	}()
+	<-indexer.started
+	// Duplicate delivery arrives while first Step is in StatusBuilding inside EnsureIndex.
+	go func() {
+		defer wg.Done()
+		errCh <- service.Step(ctx, job.ID)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(indexer.release)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent Step error: %v", err)
+		}
+	}
+	if calls := indexer.calls.Load(); calls != 1 {
+		t.Fatalf("EnsureIndex called %d times, want 1 (must serialize and prevent double index build)", calls)
+	}
+}
+
+func TestReconcileStalledReenqueuesOldActiveJobs(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 2)
+	service, _, publisher, _ := newTestService(t, db, true)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	before := len(publisher.attempts)
+	// Fresh job is NOT stalled yet.
+	if n, err := service.ReconcileStalled(ctx, time.Minute); err != nil || n != 0 {
+		t.Fatalf("fresh reconcile = (%d, %v), want (0, nil)", n, err)
+	}
+	// Age updated_at past stale threshold.
+	old := time.Now().UTC().Add(-10 * time.Minute)
+	if err := db.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).
+		Updates(map[string]any{"status": StatusReembedding, "updated_at": old}).Error; err != nil {
+		t.Fatalf("age migration: %v", err)
+	}
+	n, err := service.ReconcileStalled(ctx, 5*time.Minute)
+	if err != nil || n != 1 {
+		t.Fatalf("stale reconcile = (%d, %v), want (1, nil)", n, err)
+	}
+	if len(publisher.attempts) != before+1 || publisher.attempts[len(publisher.attempts)-1] <= 0 {
+		t.Fatalf("expected stalled job to be re-enqueued with positive attempt, got %v", publisher.attempts)
 	}
 }

@@ -146,8 +146,12 @@ func (s *S3Store) putOptions(contentType string) (minio.PutObjectOptions, error)
 // Ready reports whether the configured bucket is reachable. A TCP check on the
 // endpoint passes even when credentials are wrong or the bucket was removed.
 func (s *S3Store) Ready(ctx context.Context) error {
-	if _, err := s.client.BucketExists(ctx, s.bucket); err != nil {
+	exists, err := s.client.BucketExists(ctx, s.bucket)
+	if err != nil {
 		return fmt.Errorf("check object bucket: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("s3 bucket %q does not exist", s.bucket)
 	}
 	return nil
 }
@@ -378,7 +382,9 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 		return object, nil
 	}
 	wrapped, err := OpenSM4EnvelopeStreamWithOptions(ctx, key, object, s.cipher, SM4OpenOptions{
-		RequireEncrypted: requireEncrypted,
+		RequireEncrypted:  requireEncrypted,
+		PlaintextFallback: !requireEncrypted,
+		ObjectSize:        info.Size,
 	})
 	if err != nil {
 		_ = object.Close()

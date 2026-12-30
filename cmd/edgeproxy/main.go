@@ -23,29 +23,48 @@ import (
 	"time"
 )
 
+const (
+	defaultResponseHeaderTimeout = 300 * time.Second
+	defaultUnhealthyThreshold    = 3
+)
+
 type config struct {
-	listenAddr     string
-	upstreams      []string
-	healthPath     string
-	healthInterval time.Duration
-	healthTimeout  time.Duration
-	preserveHost   bool
+	listenAddr            string
+	upstreams             []string
+	healthPath            string
+	healthInterval        time.Duration
+	healthTimeout         time.Duration
+	responseHeaderTimeout time.Duration
+	unhealthyThreshold    int
+	preserveHost          bool
+}
+
+type balancerOptions struct {
+	upstreams             []string
+	healthPath            string
+	healthTimeout         time.Duration
+	responseHeaderTimeout time.Duration
+	unhealthyThreshold    int
+	preserveHost          bool
+	logger                *slog.Logger
 }
 
 type upstream struct {
-	target  *url.URL
-	rawURL  string
-	proxy   *httputil.ReverseProxy
-	healthy atomic.Bool
+	target              *url.URL
+	rawURL              string
+	proxy               *httputil.ReverseProxy
+	healthy             atomic.Bool
+	consecutiveFailures atomic.Int32
 }
 
 type balancer struct {
-	upstreams     []*upstream
-	healthPath    string
-	healthTimeout time.Duration
-	probeClient   *http.Client
-	logger        *slog.Logger
-	cursor        atomic.Uint64
+	upstreams          []*upstream
+	healthPath         string
+	healthTimeout      time.Duration
+	unhealthyThreshold int32
+	probeClient        *http.Client
+	logger             *slog.Logger
+	cursor             atomic.Uint64
 }
 
 type dialErrorKey struct{}
@@ -75,17 +94,40 @@ func (b *readTrackingBody) Close() error {
 }
 
 func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Duration, preserveHost bool, logger *slog.Logger) (*balancer, error) {
+	return newBalancerWithOptions(balancerOptions{
+		upstreams:             rawUpstreams,
+		healthPath:            healthPath,
+		healthTimeout:         healthTimeout,
+		responseHeaderTimeout: defaultResponseHeaderTimeout,
+		unhealthyThreshold:    defaultUnhealthyThreshold,
+		preserveHost:          preserveHost,
+		logger:                logger,
+	})
+}
+
+func newBalancerWithOptions(opts balancerOptions) (*balancer, error) {
+	logger := opts.logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	healthPath := opts.healthPath
 	if strings.TrimSpace(healthPath) == "" {
 		healthPath = "/readyz"
 	}
 	if !strings.HasPrefix(healthPath, "/") {
 		healthPath = "/" + healthPath
 	}
+	healthTimeout := opts.healthTimeout
 	if healthTimeout <= 0 {
 		healthTimeout = 1500 * time.Millisecond
+	}
+	responseHeaderTimeout := opts.responseHeaderTimeout
+	if responseHeaderTimeout <= 0 {
+		responseHeaderTimeout = defaultResponseHeaderTimeout
+	}
+	unhealthyThreshold := opts.unhealthyThreshold
+	if unhealthyThreshold <= 0 {
+		unhealthyThreshold = defaultUnhealthyThreshold
 	}
 
 	dialer := &net.Dialer{
@@ -93,15 +135,16 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 		KeepAlive: 30 * time.Second,
 	}
 	b := &balancer{
-		healthPath:    healthPath,
-		healthTimeout: healthTimeout,
+		healthPath:         healthPath,
+		healthTimeout:      healthTimeout,
+		unhealthyThreshold: int32(unhealthyThreshold),
 		probeClient: &http.Client{
 			Timeout: healthTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
+				Proxy:                 nil,
 				DialContext:           dialer.DialContext,
 				DisableKeepAlives:     true,
 				TLSHandshakeTimeout:   10 * time.Second,
@@ -111,7 +154,7 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 		logger: logger,
 	}
 
-	for _, raw := range rawUpstreams {
+	for _, raw := range opts.upstreams {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
@@ -125,7 +168,7 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 			rawURL: trimmed,
 		}
 		transport := &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			Proxy: nil,
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				conn, err := dialer.DialContext(ctx, network, addr)
 				if err != nil {
@@ -138,7 +181,7 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 			},
 			MaxIdleConnsPerHost:   64,
 			IdleConnTimeout:       30 * time.Second,
-			ResponseHeaderTimeout: 60 * time.Second,
+			ResponseHeaderTimeout: responseHeaderTimeout,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 		}
@@ -146,12 +189,16 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(parsed)
 				pr.SetXForwarded()
-				if preserveHost {
+				if opts.preserveHost {
 					pr.Out.Host = pr.In.Host
 				}
 			},
 			Transport:     transport,
 			FlushInterval: -1,
+			ModifyResponse: func(*http.Response) error {
+				u.consecutiveFailures.Store(0)
+				return nil
+			},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				// Client-initiated cancellation or request deadline expiration
 				// is not an upstream health failure and must not evict healthy
@@ -159,7 +206,7 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 				if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
 					return
 				}
-				u.setHealthy(b.logger, u.rawURL, false, err.Error())
+				u.recordFailure(b.logger, b.unhealthyThreshold, err.Error())
 				if marker, ok := r.Context().Value(dialErrorKey{}).(*transportErr); ok && marker != nil && marker.err != nil {
 					if tracker, hasTracker := r.Context().Value(bodyReadKey{}).(*readTrackingBody); !hasTracker || tracker == nil || !tracker.consumed.Load() {
 						// Pre-write TCP dial failed before headers or body left the proxy;
@@ -168,11 +215,13 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 						return
 					}
 				}
+				if b.logger != nil {
+					b.logger.Warn("edgeproxy_upstream_error", "upstream", u.rawURL, "error", err)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadGateway)
 				_ = json.NewEncoder(w).Encode(map[string]string{
-					"error":    "upstream_unavailable",
-					"upstream": u.rawURL,
+					"error": "upstream_unavailable",
 				})
 			},
 		}
@@ -186,7 +235,20 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 	return b, nil
 }
 
+func (u *upstream) recordFailure(logger *slog.Logger, threshold int32, reason string) {
+	if threshold <= 0 {
+		threshold = defaultUnhealthyThreshold
+	}
+	failures := u.consecutiveFailures.Add(1)
+	if failures >= threshold {
+		u.setHealthy(logger, u.rawURL, false, fmt.Sprintf("%s (consecutive_failures=%d)", reason, failures))
+	}
+}
+
 func (u *upstream) setHealthy(logger *slog.Logger, rawURL string, next bool, reason string) {
+	if next {
+		u.consecutiveFailures.Store(0)
+	}
 	prev := u.healthy.Swap(next)
 	if prev == next || logger == nil {
 		return
@@ -322,17 +384,27 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	responseHeaderTimeout, err := parseDurationEnv("EDGEPROXY_RESPONSE_HEADER_TIMEOUT", defaultResponseHeaderTimeout)
+	if err != nil {
+		return config{}, err
+	}
+	unhealthyThreshold, err := parsePositiveIntEnv("EDGEPROXY_UNHEALTHY_THRESHOLD", defaultUnhealthyThreshold)
+	if err != nil {
+		return config{}, err
+	}
 	preserveHost, err := parseBoolEnv("EDGEPROXY_PRESERVE_HOST", true)
 	if err != nil {
 		return config{}, err
 	}
 	return config{
-		listenAddr:     envOr("EDGEPROXY_LISTEN_ADDR", ":8080"),
-		upstreams:      strings.Split(os.Getenv("EDGEPROXY_UPSTREAMS"), ","),
-		healthPath:     envOr("EDGEPROXY_HEALTH_PATH", "/readyz"),
-		healthInterval: healthInterval,
-		healthTimeout:  healthTimeout,
-		preserveHost:   preserveHost,
+		listenAddr:            envOr("EDGEPROXY_LISTEN_ADDR", ":8080"),
+		upstreams:             strings.Split(os.Getenv("EDGEPROXY_UPSTREAMS"), ","),
+		healthPath:            envOr("EDGEPROXY_HEALTH_PATH", "/readyz"),
+		healthInterval:        healthInterval,
+		healthTimeout:         healthTimeout,
+		responseHeaderTimeout: responseHeaderTimeout,
+		unhealthyThreshold:    unhealthyThreshold,
+		preserveHost:          preserveHost,
 	}, nil
 }
 
@@ -353,6 +425,18 @@ func parseDurationEnv(key string, fallback time.Duration) (time.Duration, error)
 		return 0, fmt.Errorf("%s must be a positive duration, got %q", key, raw)
 	}
 	return d, nil
+}
+
+func parsePositiveIntEnv(key string, fallback int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", key, raw)
+	}
+	return n, nil
 }
 
 func parseBoolEnv(key string, fallback bool) (bool, error) {
@@ -384,7 +468,15 @@ func main() {
 		logger.Error("edgeproxy_config_invalid", "error", err)
 		os.Exit(1)
 	}
-	bal, err := newBalancer(cfg.upstreams, cfg.healthPath, cfg.healthTimeout, cfg.preserveHost, logger)
+	bal, err := newBalancerWithOptions(balancerOptions{
+		upstreams:             cfg.upstreams,
+		healthPath:            cfg.healthPath,
+		healthTimeout:         cfg.healthTimeout,
+		responseHeaderTimeout: cfg.responseHeaderTimeout,
+		unhealthyThreshold:    cfg.unhealthyThreshold,
+		preserveHost:          cfg.preserveHost,
+		logger:                logger,
+	})
 	if err != nil {
 		logger.Error("edgeproxy_config_invalid", "error", err)
 		os.Exit(1)

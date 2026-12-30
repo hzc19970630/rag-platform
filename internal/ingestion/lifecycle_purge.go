@@ -314,8 +314,9 @@ func (s *Service) purgeDocumentContentKeepMetadata(ctx context.Context, document
 	// rollback never causes irreversible object loss.
 	s.deletePurgedObjects(ctx, document.TenantID, document.ID, versions)
 	if s.index != nil {
+		indexCtx := tenantdb.WithTenant(ctx, document.TenantID)
 		for _, versionID := range versionIDs {
-			if err := s.index.DeleteVersion(ctx, versionID); err != nil {
+			if err := s.index.DeleteVersion(indexCtx, versionID); err != nil {
 				slog.Warn("index_delete_failed", "document_id", document.ID, "document_version_id", versionID, "error", err)
 			}
 		}
@@ -425,8 +426,9 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 	// remove the version. A failure here is logged rather than resurrecting a
 	// document whose database rows are already gone.
 	if s.index != nil {
+		indexCtx := tenantdb.WithTenant(ctx, tenantID)
 		for _, versionID := range versionIDs {
-			if err := s.index.DeleteVersion(ctx, versionID); err != nil {
+			if err := s.index.DeleteVersion(indexCtx, versionID); err != nil {
 				slog.Warn("index_delete_failed", "document_id", documentID, "document_version_id", versionID, "error", err)
 			}
 		}

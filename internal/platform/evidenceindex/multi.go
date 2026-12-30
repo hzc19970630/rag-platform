@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -27,12 +28,31 @@ type ExternalSearchSink interface {
 // method executes against Postgres first and forwards to the external sink only
 // after Postgres succeeds.
 type MultiWriter struct {
-	pg       *Writer
-	external ExternalSearchSink
+	pg         *Writer
+	external   ExternalSearchSink
+	tableMu    sync.RWMutex
+	tableCache map[string]bool
 }
 
 func NewMultiWriter(pg *Writer, external ExternalSearchSink) *MultiWriter {
-	return &MultiWriter{pg: pg, external: external}
+	return &MultiWriter{pg: pg, external: external, tableCache: make(map[string]bool, 8)}
+}
+
+func (w *MultiWriter) hasTable(tx *gorm.DB, name string) bool {
+	w.tableMu.RLock()
+	exists, ok := w.tableCache[name]
+	w.tableMu.RUnlock()
+	if ok {
+		return exists
+	}
+	exists = tx.Migrator().HasTable(name)
+	w.tableMu.Lock()
+	if w.tableCache == nil {
+		w.tableCache = make(map[string]bool, 8)
+	}
+	w.tableCache[name] = exists
+	w.tableMu.Unlock()
+	return exists
 }
 
 var _ ports.EvidenceIndexWriter = (*MultiWriter)(nil)
@@ -275,7 +295,7 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 	revisions := make(map[string]int, len(chunkIDs))
 
 	err := tenantdb.InTx(ctx, w.pg.db, version.TenantID, func(tx *gorm.DB) error {
-		if tx.Migrator().HasTable(&models.Document{}) {
+		if w.hasTable(tx, "documents") {
 			var doc models.Document
 			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Document{}).
 				Where("id = ?", version.DocumentID).
@@ -287,7 +307,7 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			}
 		}
 
-		if meta.folderID != "" && tx.Migrator().HasTable(&models.Folder{}) {
+		if meta.folderID != "" && w.hasTable(tx, "folders") {
 			var folder models.Folder
 			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Folder{}).
 				Where("id = ?", meta.folderID).
@@ -298,7 +318,7 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			}
 		}
 
-		if tx.Migrator().HasTable(&models.DocumentTag{}) {
+		if w.hasTable(tx, "document_tags") {
 			var tagIDs []string
 			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.DocumentTag{}).
 				Where("document_id = ?", version.DocumentID).
@@ -309,7 +329,7 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			meta.tagIDs = tagIDs
 		}
 
-		if meta.sourceACLEnforced && tx.Migrator().HasTable("document_source_acls") {
+		if meta.sourceACLEnforced && w.hasTable(tx, "document_source_acls") {
 			var aclRows []struct {
 				PrincipalType string
 				PrincipalID   string
@@ -337,7 +357,7 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			meta.allowedPrincipals = principals
 		}
 
-		if len(chunkIDs) > 0 && tx.Migrator().HasTable(&models.Chunk{}) {
+		if len(chunkIDs) > 0 && w.hasTable(tx, "chunks") {
 			var revRows []struct {
 				ID              string
 				CurrentRevision int

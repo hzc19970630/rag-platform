@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -15,6 +17,16 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+)
+
+var (
+	// In-flight hard-cap reservation defaults bound concurrent burst overshoot
+	// between CheckBudget and RecordUsage. Package-level vars allow deterministic
+	// concurrency and TTL regression tests.
+	budgetReservationTokens  int64 = 1000
+	budgetReservationCostUSD       = 0.01
+	budgetReservationTTL           = 2 * time.Minute
+	maxBudgetReservationKeys       = 4096
 )
 
 const (
@@ -290,6 +302,9 @@ func (r *Registry) UpsertBudgetPolicy(ctx context.Context, tenantID string, acto
 	if err != nil {
 		return BudgetPolicy{}, err
 	}
+	if !saved.Enabled {
+		r.clearBudgetReservations(tenantID, kbID)
+	}
 	return budgetPolicyView(saved, kbName), nil
 }
 
@@ -300,7 +315,7 @@ func (r *Registry) DeleteBudgetPolicy(ctx context.Context, tenantID string, acto
 		return apperror.Invalidf("model registry database is not configured")
 	}
 	kbID := strings.TrimSpace(knowledgeBaseID)
-	return tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
 		result := tenantdb.MustScoped(tx, tenantID).
 			Where("knowledge_base_id = ?", kbID).
 			Delete(&models.ModelBudgetPolicy{})
@@ -329,6 +344,10 @@ func (r *Registry) DeleteBudgetPolicy(ctx context.Context, tenantID string, acto
 			UserAgent:    actor.UserAgent,
 		}).Error
 	})
+	if err == nil {
+		r.clearBudgetReservations(tenantID, kbID)
+	}
+	return err
 }
 
 // CheckBudget evaluates applicable tenant-wide and knowledge-base budget
@@ -346,7 +365,17 @@ func (r *Registry) CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, o
 	}
 	kbID := strings.TrimSpace(knowledgeBaseID)
 	now := r.now().UTC()
-	alerts, blockedAlert, err := r.evaluateScopedBudgets(ctx, tenantID, kbID, now)
+
+	// Serialize hard-cap check + in-flight reservation per tenant so concurrent
+	// requests cannot all read below-cap DB usage and overshoot a hard limit.
+	lock := r.budgetLock(tenantID)
+	lock.Lock()
+	alerts, blockedAlert, tenantRes, kbRes, err := r.evaluateScopedBudgets(ctx, tenantID, kbID, now, false)
+	if err == nil && blockedAlert == nil && (tenantRes.active() || kbRes.active()) {
+		r.reserveBudget(tenantID, kbID, operation, requestID, now, tenantRes, kbRes)
+	}
+	lock.Unlock()
+
 	if err != nil {
 		return BudgetCheckResult{}, err
 	}
@@ -393,10 +422,60 @@ func (r *Registry) CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, o
 	return BudgetCheckResult{Status: status, Warning: warning, Alerts: alerts}, nil
 }
 
+type scopeReservationAmount struct {
+	tokens  int64
+	costUSD float64
+}
+
+func (a scopeReservationAmount) active() bool {
+	return a.tokens > 0 || a.costUSD > 0
+}
+
+func reservationAmountForPolicy(policy models.ModelBudgetPolicy) scopeReservationAmount {
+	var amt scopeReservationAmount
+	var minTokLimit int64
+	if policy.DailyTokenLimit > 0 {
+		minTokLimit = policy.DailyTokenLimit
+	}
+	if policy.MonthlyTokenLimit > 0 && (minTokLimit == 0 || policy.MonthlyTokenLimit < minTokLimit) {
+		minTokLimit = policy.MonthlyTokenLimit
+	}
+	if minTokLimit > 0 {
+		capTok := minTokLimit / 4
+		if capTok < 1 {
+			capTok = 1
+		}
+		amt.tokens = budgetReservationTokens
+		if amt.tokens <= 0 || amt.tokens > capTok {
+			amt.tokens = capTok
+		}
+	}
+	var minCostLimit float64
+	if policy.DailyCostLimitUSD > 0 {
+		minCostLimit = policy.DailyCostLimitUSD
+	}
+	if policy.MonthlyCostLimitUSD > 0 && (minCostLimit == 0 || policy.MonthlyCostLimitUSD < minCostLimit) {
+		minCostLimit = policy.MonthlyCostLimitUSD
+	}
+	if minCostLimit > 0 {
+		capCost := roundUSD(minCostLimit / 4)
+		if capCost < 0.000001 {
+			capCost = 0.000001
+		}
+		amt.costUSD = budgetReservationCostUSD
+		if amt.costUSD <= 0 || amt.costUSD > capCost {
+			amt.costUSD = capCost
+		}
+	}
+	return amt
+}
+
 // evaluateScopedBudgets loads active tenant/KB budget policies and computes
 // daily + monthly usage for both scopes in ONE transaction and ONE conditional
-// SQL aggregation query (O(1) DB round-trips, zero N+1).
-func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID string, now time.Time) ([]BudgetAlert, *BudgetAlert, error) {
+// SQL aggregation query (O(1) DB round-trips, zero N+1). When warningsOnly is
+// true (post-write warning check), policies without an unwarned warning
+// threshold are skipped so no redundant usage scan runs.
+func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID string, now time.Time, warningsOnly bool) ([]BudgetAlert, *BudgetAlert, scopeReservationAmount, scopeReservationAmount, error) {
 	scopes := []string{""}
 	if kbID != "" {
 		scopes = append(scopes, kbID)
@@ -404,6 +483,7 @@ func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID str
 	dayStart, monthStart := utcWindowStarts(now)
 	var alerts []BudgetAlert
 	var blockedAlert *BudgetAlert
+	var tenantRes, kbRes scopeReservationAmount
 
 	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
 		var policies []models.ModelBudgetPolicy
@@ -413,10 +493,30 @@ func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID str
 			return fmt.Errorf("load model budget policies: %w", err)
 		}
 		activePolicies := make([]models.ModelBudgetPolicy, 0, len(policies))
-		needTenant, needKB := false, false
+		needTenant, needKB, needMonthly := false, false, false
 		for _, policy := range policies {
-			if !hasAnyThreshold(policy) {
-				continue
+			if warningsOnly {
+				if !r.hasUnwarnedWarningThreshold(tenantID, policy, now) {
+					continue
+				}
+				if policy.MonthlyTokenWarn > 0 || policy.MonthlyCostWarnUSD > 0 {
+					needMonthly = true
+				}
+			} else {
+				if !hasAnyThreshold(policy) {
+					continue
+				}
+				if hasMonthlyThreshold(policy) {
+					needMonthly = true
+				}
+				if hasHardLimit(policy) {
+					amt := reservationAmountForPolicy(policy)
+					if policy.KnowledgeBaseID == "" {
+						tenantRes = amt
+					} else {
+						kbRes = amt
+					}
+				}
 			}
 			activePolicies = append(activePolicies, policy)
 			if policy.KnowledgeBaseID == "" {
@@ -428,21 +528,33 @@ func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID str
 		if len(activePolicies) == 0 {
 			return nil
 		}
-		usage, err := sumPolicyUsage(tx, tenantID, kbID, dayStart, monthStart, needTenant, needKB)
+		usage, err := sumPolicyUsage(tx, tenantID, kbID, dayStart, monthStart, needTenant, needKB, needMonthly)
 		if err != nil {
 			return err
 		}
+		var pendingTenantTokens, pendingKBTokens int64
+		var pendingTenantCost, pendingKBCost float64
+		if !warningsOnly && (tenantRes.active() || kbRes.active()) {
+			if tenantRes.active() {
+				pendingTenantTokens, pendingTenantCost = r.pendingBudgetUsage(tenantID, "", now)
+			}
+			if kbRes.active() && kbID != "" {
+				pendingKBTokens, pendingKBCost = r.pendingBudgetUsage(tenantID, kbID, now)
+			}
+		}
 		for _, policy := range activePolicies {
-			var dTokens, mTokens int64
-			var dCost, mCost float64
+			var dTokens, mTokens, pendTokens int64
+			var dCost, mCost, pendCost float64
 			if policy.KnowledgeBaseID == "" {
 				dTokens, mTokens = usage.TenantDailyTokens, usage.TenantMonthlyTokens
 				dCost, mCost = usage.TenantDailyCost, usage.TenantMonthlyCost
+				pendTokens, pendCost = pendingTenantTokens, pendingTenantCost
 			} else {
 				dTokens, mTokens = usage.KBDailyTokens, usage.KBMonthlyTokens
 				dCost, mCost = usage.KBDailyCost, usage.KBMonthlyCost
+				pendTokens, pendCost = pendingKBTokens, pendingKBCost
 			}
-			status, scopeAlerts := evaluatePolicy(policy, dTokens, mTokens, dCost, mCost)
+			status, scopeAlerts := evaluatePolicyWithPending(policy, dTokens, mTokens, dCost, mCost, pendTokens, pendCost)
 			alerts = append(alerts, scopeAlerts...)
 			if status == BudgetStatusExceeded && blockedAlert == nil {
 				for index := range scopeAlerts {
@@ -457,9 +569,9 @@ func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID str
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, scopeReservationAmount{}, scopeReservationAmount{}, err
 	}
-	return alerts, blockedAlert, nil
+	return alerts, blockedAlert, tenantRes, kbRes, nil
 }
 
 // RecordUsage persists one model invocation's tokens and estimated USD cost,
@@ -545,14 +657,22 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		RequestID:        strings.TrimSpace(input.RequestID),
 		CreatedAt:        createdAt,
 	}
-	if err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+	lock := r.budgetLock(tenantID)
+	lock.Lock()
+	insertErr := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
 		return tx.Create(&row).Error
-	}); err != nil {
-		return fmt.Errorf("record model usage: %w", err)
+	})
+	if insertErr == nil {
+		r.releaseBudgetReservation(tenantID, row.KnowledgeBaseID, operation, row.RequestID, r.now().UTC())
+	}
+	lock.Unlock()
+	if insertErr != nil {
+		return fmt.Errorf("record model usage: %w", insertErr)
 	}
 
 	// Best-effort post-write warning evaluation so the very first request that
-	// crosses a warning threshold immediately emits an alert metric & audit row.
+	// crosses a warning threshold immediately emits an alert metric & audit row,
+	// while skipping SQL usage aggregation when no unwarned warning policy applies.
 	r.evaluatePostWriteWarnings(ctx, tenantID, row.KnowledgeBaseID, operation, row.RequestID, input.ActorID)
 	return nil
 }
@@ -562,7 +682,7 @@ func (r *Registry) evaluatePostWriteWarnings(ctx context.Context, tenantID, kbID
 		return
 	}
 	now := r.now().UTC()
-	alerts, _, err := r.evaluateScopedBudgets(ctx, tenantID, kbID, now)
+	alerts, _, _, _, err := r.evaluateScopedBudgets(ctx, tenantID, kbID, now, true)
 	if err != nil || len(alerts) == 0 {
 		return
 	}
@@ -729,7 +849,7 @@ func (r *Registry) UsageSummary(ctx context.Context, tenantID, knowledgeBaseID s
 		if filterKB != "" {
 			for _, p := range policies {
 				if p.KnowledgeBaseID == "" {
-					usage, err := sumPolicyUsage(tx, tenantID, "", dayStart, monthStart, true, false)
+					usage, err := sumPolicyUsage(tx, tenantID, "", dayStart, monthStart, true, false, true)
 					if err != nil {
 						return err
 					}
@@ -893,22 +1013,234 @@ func (r *Registry) addCounter(name string, value int64, labels map[string]string
 	r.metrics.Inc(name, labels)
 }
 
-func (r *Registry) markBudgetWarned(tenantID string, alert BudgetAlert, now time.Time) bool {
+func budgetWarnKey(tenantID, scope, kbID, window, metric string, now time.Time) string {
 	period := now.UTC().Format("2006-01-02")
-	if alert.Window == "monthly" {
+	if window == "monthly" {
 		period = now.UTC().Format("2006-01")
 	}
-	key := fmt.Sprintf("%s|%s|%s|%s|%s|%s", tenantID, alert.Scope, alert.KnowledgeBaseID, alert.Window, alert.Metric, period)
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s", tenantID, scope, kbID, window, metric, period)
+}
+
+func (r *Registry) isBudgetWarned(tenantID, scope, kbID, window, metric string, now time.Time) bool {
+	key := budgetWarnKey(tenantID, scope, kbID, window, metric, now)
+	r.mu.Lock()
+	_, exists := r.warnedBudgets[key]
+	r.mu.Unlock()
+	return exists
+}
+
+func (r *Registry) hasUnwarnedWarningThreshold(tenantID string, policy models.ModelBudgetPolicy, now time.Time) bool {
+	scope := "tenant"
+	if policy.KnowledgeBaseID != "" {
+		scope = "knowledge_base"
+	}
+	if policy.DailyTokenWarn > 0 && !r.isBudgetWarned(tenantID, scope, policy.KnowledgeBaseID, "daily", "tokens", now) {
+		return true
+	}
+	if policy.MonthlyTokenWarn > 0 && !r.isBudgetWarned(tenantID, scope, policy.KnowledgeBaseID, "monthly", "tokens", now) {
+		return true
+	}
+	if policy.DailyCostWarnUSD > 0 && !r.isBudgetWarned(tenantID, scope, policy.KnowledgeBaseID, "daily", "cost", now) {
+		return true
+	}
+	if policy.MonthlyCostWarnUSD > 0 && !r.isBudgetWarned(tenantID, scope, policy.KnowledgeBaseID, "monthly", "cost", now) {
+		return true
+	}
+	return false
+}
+
+func (r *Registry) markBudgetWarned(tenantID string, alert BudgetAlert, now time.Time) bool {
+	key := budgetWarnKey(tenantID, alert.Scope, alert.KnowledgeBaseID, alert.Window, alert.Metric, now)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.warnedBudgets) > 4096 {
-		r.warnedBudgets = make(map[string]struct{}, 64)
+	if r.warnedBudgets == nil {
+		r.warnedBudgets = make(map[string]time.Time)
 	}
 	if _, exists := r.warnedBudgets[key]; exists {
 		return false
 	}
-	r.warnedBudgets[key] = struct{}{}
+	limit := maxWarnedBudgetEntries
+	if limit > 0 && len(r.warnedBudgets) >= limit {
+		r.evictWarnedBudgetsLocked(limit)
+	}
+	r.warnedBudgets[key] = now
 	return true
+}
+
+// evictWarnedBudgetsLocked prunes the oldest half of warnedBudgets so recent
+// warning deduplication state survives capacity pressure instead of wiping all
+// entries at once. Caller must hold r.mu.
+func (r *Registry) evictWarnedBudgetsLocked(limit int) {
+	type entry struct {
+		key string
+		at  time.Time
+	}
+	items := make([]entry, 0, len(r.warnedBudgets))
+	for k, at := range r.warnedBudgets {
+		items = append(items, entry{key: k, at: at})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].at.Equal(items[j].at) {
+			return items[i].at.Before(items[j].at)
+		}
+		return items[i].key < items[j].key
+	})
+	keep := limit / 2
+	if keep < 0 {
+		keep = 0
+	}
+	evictCount := len(items) - keep
+	for i := 0; i < evictCount && i < len(items); i++ {
+		delete(r.warnedBudgets, items[i].key)
+	}
+}
+
+func (r *Registry) budgetLock(tenantID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(tenantID))
+	return &r.budgetLocks[h.Sum32()%budgetLockShards]
+}
+
+func budgetReservationKey(tenantID, kbID string) string {
+	return tenantID + "\x00" + kbID
+}
+
+func (r *Registry) pendingBudgetUsage(tenantID, kbID string, now time.Time) (int64, float64) {
+	key := budgetReservationKey(tenantID, kbID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entries := r.budgetReservations[key]
+	if len(entries) == 0 {
+		return 0, 0
+	}
+	active := entries[:0]
+	var tokens int64
+	var cost float64
+	for _, entry := range entries {
+		if !entry.expiresAt.After(now) {
+			continue
+		}
+		active = append(active, entry)
+		tokens += entry.tokens
+		cost += entry.costUSD
+	}
+	if len(active) == 0 {
+		delete(r.budgetReservations, key)
+	} else {
+		r.budgetReservations[key] = active
+	}
+	return tokens, roundUSD(cost)
+}
+
+func (r *Registry) reserveBudget(tenantID, kbID, operation, requestID string, now time.Time, tenantRes, kbRes scopeReservationAmount) {
+	ttl := budgetReservationTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Minute
+	}
+	expiresAt := now.Add(ttl)
+	reqID := strings.TrimSpace(requestID)
+	op := strings.TrimSpace(operation)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.budgetReservations == nil {
+		r.budgetReservations = make(map[string][]budgetReservation)
+	}
+	if len(r.budgetReservations) >= maxBudgetReservationKeys {
+		for k, list := range r.budgetReservations {
+			filtered := list[:0]
+			for _, item := range list {
+				if item.expiresAt.After(now) {
+					filtered = append(filtered, item)
+				}
+			}
+			if len(filtered) == 0 {
+				delete(r.budgetReservations, k)
+			} else {
+				r.budgetReservations[k] = filtered
+			}
+		}
+	}
+	if tenantRes.active() {
+		key := budgetReservationKey(tenantID, "")
+		r.budgetReservations[key] = append(r.budgetReservations[key], budgetReservation{
+			requestID: reqID,
+			operation: op,
+			tokens:    tenantRes.tokens,
+			costUSD:   tenantRes.costUSD,
+			expiresAt: expiresAt,
+		})
+	}
+	if kbRes.active() && kbID != "" {
+		key := budgetReservationKey(tenantID, kbID)
+		r.budgetReservations[key] = append(r.budgetReservations[key], budgetReservation{
+			requestID: reqID,
+			operation: op,
+			tokens:    kbRes.tokens,
+			costUSD:   kbRes.costUSD,
+			expiresAt: expiresAt,
+		})
+	}
+}
+
+func (r *Registry) releaseBudgetReservation(tenantID, kbID, operation, requestID string, now time.Time) {
+	reqID := strings.TrimSpace(requestID)
+	op := strings.TrimSpace(operation)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	releaseOne := func(scopeKB string) {
+		key := budgetReservationKey(tenantID, scopeKB)
+		entries := r.budgetReservations[key]
+		if len(entries) == 0 {
+			return
+		}
+		active := entries[:0]
+		for _, entry := range entries {
+			if entry.expiresAt.After(now) {
+				active = append(active, entry)
+			}
+		}
+		if len(active) == 0 {
+			delete(r.budgetReservations, key)
+			return
+		}
+		removeIdx := -1
+		if reqID != "" {
+			for i, entry := range active {
+				if entry.requestID == reqID {
+					removeIdx = i
+					break
+				}
+			}
+		}
+		if removeIdx < 0 && op != "" {
+			for i, entry := range active {
+				if entry.operation == op {
+					removeIdx = i
+					break
+				}
+			}
+		}
+		if removeIdx < 0 {
+			removeIdx = 0
+		}
+		active = append(active[:removeIdx], active[removeIdx+1:]...)
+		if len(active) == 0 {
+			delete(r.budgetReservations, key)
+		} else {
+			r.budgetReservations[key] = active
+		}
+	}
+	releaseOne("")
+	if kbID != "" {
+		releaseOne(kbID)
+	}
+}
+
+func (r *Registry) clearBudgetReservations(tenantID, kbID string) {
+	key := budgetReservationKey(tenantID, kbID)
+	r.mu.Lock()
+	delete(r.budgetReservations, key)
+	r.mu.Unlock()
 }
 
 func (r *Registry) recordBudgetAudit(ctx context.Context, tenantID, actorID, requestID, action string, allowed bool, alert BudgetAlert, operation string) {
@@ -989,7 +1321,21 @@ func hasAnyThreshold(policy models.ModelBudgetPolicy) bool {
 		policy.MonthlyCostWarnUSD > 0 || policy.MonthlyCostLimitUSD > 0
 }
 
+func hasHardLimit(policy models.ModelBudgetPolicy) bool {
+	return policy.DailyTokenLimit > 0 || policy.MonthlyTokenLimit > 0 ||
+		policy.DailyCostLimitUSD > 0 || policy.MonthlyCostLimitUSD > 0
+}
+
+func hasMonthlyThreshold(policy models.ModelBudgetPolicy) bool {
+	return policy.MonthlyTokenWarn > 0 || policy.MonthlyTokenLimit > 0 ||
+		policy.MonthlyCostWarnUSD > 0 || policy.MonthlyCostLimitUSD > 0
+}
+
 func evaluatePolicy(policy models.ModelBudgetPolicy, dailyTokens, monthlyTokens int64, dailyCost, monthlyCost float64) (string, []BudgetAlert) {
+	return evaluatePolicyWithPending(policy, dailyTokens, monthlyTokens, dailyCost, monthlyCost, 0, 0)
+}
+
+func evaluatePolicyWithPending(policy models.ModelBudgetPolicy, dailyTokens, monthlyTokens int64, dailyCost, monthlyCost float64, pendingTokens int64, pendingCost float64) (string, []BudgetAlert) {
 	scope := "tenant"
 	if policy.KnowledgeBaseID != "" {
 		scope = "knowledge_base"
@@ -997,32 +1343,33 @@ func evaluatePolicy(policy models.ModelBudgetPolicy, dailyTokens, monthlyTokens 
 	var alerts []BudgetAlert
 	status := BudgetStatusOK
 
-	check := func(window, metric string, current, warn, limit float64) {
-		if limit > 0 && current >= limit {
+	check := func(window, metric string, actual, pending, warn, limit float64) {
+		effective := actual + pending
+		if limit > 0 && effective >= limit {
 			status = BudgetStatusExceeded
 			alerts = append(alerts, BudgetAlert{
 				Scope: scope, KnowledgeBaseID: policy.KnowledgeBaseID,
 				Window: window, Metric: metric, Level: BudgetStatusExceeded,
-				Current: current, Threshold: limit,
+				Current: effective, Threshold: limit,
 			})
 			return
 		}
-		if warn > 0 && current >= warn {
+		if warn > 0 && actual >= warn {
 			if status == BudgetStatusOK {
 				status = BudgetStatusWarning
 			}
 			alerts = append(alerts, BudgetAlert{
 				Scope: scope, KnowledgeBaseID: policy.KnowledgeBaseID,
 				Window: window, Metric: metric, Level: BudgetStatusWarning,
-				Current: current, Threshold: warn,
+				Current: actual, Threshold: warn,
 			})
 		}
 	}
 
-	check("daily", "tokens", float64(dailyTokens), float64(policy.DailyTokenWarn), float64(policy.DailyTokenLimit))
-	check("monthly", "tokens", float64(monthlyTokens), float64(policy.MonthlyTokenWarn), float64(policy.MonthlyTokenLimit))
-	check("daily", "cost", roundUSD(dailyCost), policy.DailyCostWarnUSD, policy.DailyCostLimitUSD)
-	check("monthly", "cost", roundUSD(monthlyCost), policy.MonthlyCostWarnUSD, policy.MonthlyCostLimitUSD)
+	check("daily", "tokens", float64(dailyTokens), float64(pendingTokens), float64(policy.DailyTokenWarn), float64(policy.DailyTokenLimit))
+	check("monthly", "tokens", float64(monthlyTokens), float64(pendingTokens), float64(policy.MonthlyTokenWarn), float64(policy.MonthlyTokenLimit))
+	check("daily", "cost", roundUSD(dailyCost), roundUSD(pendingCost), policy.DailyCostWarnUSD, policy.DailyCostLimitUSD)
+	check("monthly", "cost", roundUSD(monthlyCost), roundUSD(pendingCost), policy.MonthlyCostWarnUSD, policy.MonthlyCostLimitUSD)
 	return status, alerts
 }
 
@@ -1037,41 +1384,71 @@ type dualScopeUsage struct {
 	KBMonthlyCost       float64 `gorm:"column:kb_monthly_cost"`
 }
 
-// sumPolicyUsage aggregates daily and monthly tokens + cost for the requested
-// tenant and/or knowledge-base scope in a single SQL pass (dayStart >= monthStart).
-func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart time.Time, needTenant, needKB bool) (dualScopeUsage, error) {
+// sumPolicyUsage aggregates daily and (when needMonthly is true) monthly tokens
+// + cost for the requested tenant and/or knowledge-base scope in a single SQL
+// pass. Daily-only policies scan only rows since dayStart instead of the whole
+// month.
+func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart time.Time, needTenant, needKB, needMonthly bool) (dualScopeUsage, error) {
 	var row dualScopeUsage
 	base := tenantdb.MustScoped(tx, tenantID).Table("model_usage_events")
+	windowStart := monthStart
+	if !needMonthly {
+		windowStart = dayStart
+	}
 	var q *gorm.DB
 	switch {
 	case !needTenant && needKB:
-		q = base.Select(
-			`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
-			 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
-			 COALESCE(SUM(total_tokens), 0) AS kb_monthly_tokens,
-			 COALESCE(SUM(estimated_cost_usd), 0) AS kb_monthly_cost`,
-			dayStart, dayStart,
-		).Where("knowledge_base_id = ? AND created_at >= ?", kbID, monthStart)
+		if !needMonthly {
+			q = base.Select(
+				`COALESCE(SUM(total_tokens), 0) AS kb_daily_tokens,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS kb_daily_cost`,
+			).Where("knowledge_base_id = ? AND created_at >= ?", kbID, windowStart)
+		} else {
+			q = base.Select(
+				`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
+				 COALESCE(SUM(total_tokens), 0) AS kb_monthly_tokens,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS kb_monthly_cost`,
+				dayStart, dayStart,
+			).Where("knowledge_base_id = ? AND created_at >= ?", kbID, windowStart)
+		}
 	case needTenant && !needKB:
-		q = base.Select(
-			`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS tenant_daily_tokens,
-			 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS tenant_daily_cost,
-			 COALESCE(SUM(total_tokens), 0) AS tenant_monthly_tokens,
-			 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost`,
-			dayStart, dayStart,
-		).Where("created_at >= ?", monthStart)
+		if !needMonthly {
+			q = base.Select(
+				`COALESCE(SUM(total_tokens), 0) AS tenant_daily_tokens,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_daily_cost`,
+			).Where("created_at >= ?", windowStart)
+		} else {
+			q = base.Select(
+				`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS tenant_daily_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS tenant_daily_cost,
+				 COALESCE(SUM(total_tokens), 0) AS tenant_monthly_tokens,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost`,
+				dayStart, dayStart,
+			).Where("created_at >= ?", windowStart)
+		}
 	default:
-		q = base.Select(
-			`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS tenant_daily_tokens,
-			 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS tenant_daily_cost,
-			 COALESCE(SUM(total_tokens), 0) AS tenant_monthly_tokens,
-			 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost,
-			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
-			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
-			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN total_tokens ELSE 0 END), 0) AS kb_monthly_tokens,
-			 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_monthly_cost`,
-			dayStart, dayStart, kbID, dayStart, kbID, dayStart, kbID, kbID,
-		).Where("created_at >= ?", monthStart)
+		if !needMonthly {
+			q = base.Select(
+				`COALESCE(SUM(total_tokens), 0) AS tenant_daily_tokens,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_daily_cost,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost`,
+				kbID, kbID,
+			).Where("created_at >= ?", windowStart)
+		} else {
+			q = base.Select(
+				`COALESCE(SUM(CASE WHEN created_at >= ? THEN total_tokens ELSE 0 END), 0) AS tenant_daily_tokens,
+				 COALESCE(SUM(CASE WHEN created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS tenant_daily_cost,
+				 COALESCE(SUM(total_tokens), 0) AS tenant_monthly_tokens,
+				 COALESCE(SUM(estimated_cost_usd), 0) AS tenant_monthly_cost,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN total_tokens ELSE 0 END), 0) AS kb_daily_tokens,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? AND created_at >= ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_daily_cost,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN total_tokens ELSE 0 END), 0) AS kb_monthly_tokens,
+				 COALESCE(SUM(CASE WHEN knowledge_base_id = ? THEN estimated_cost_usd ELSE 0 END), 0) AS kb_monthly_cost`,
+				dayStart, dayStart, kbID, dayStart, kbID, dayStart, kbID, kbID,
+			).Where("created_at >= ?", windowStart)
+		}
 	}
 	if err := q.Scan(&row).Error; err != nil {
 		return dualScopeUsage{}, fmt.Errorf("aggregate model usage window: %w", err)

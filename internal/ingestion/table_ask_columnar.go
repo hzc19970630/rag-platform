@@ -3,6 +3,7 @@ package ingestion
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,7 +76,7 @@ func columnarWhere(header []string, filters []TableFilter) (string, []any, error
 			params = append(params, "%"+escapeLikeValue(strings.ToLower(value))+"%")
 		case "gt", "gte", "lt", "lte":
 			number, err := strconv.ParseFloat(value, 64)
-			if err != nil {
+			if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
 				return "", nil, fmt.Errorf("numeric filter %q is not a number", value)
 			}
 			operator := map[string]string{"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[strings.ToLower(filter.Op)]

@@ -165,7 +165,7 @@ func (s *Service) Preview(ctx context.Context, principal authz.Principal, input 
 
 	switch input.Scope {
 	case ScopeTenant:
-		return s.previewTenant(ctx, principal, currentTenant, currentRetrieval, currentChunking, input)
+		return s.previewTenant(ctx, principal, currentTenant, currentRetrieval, currentChunking, input, retrievalSpecified, chunkingSpecified)
 	case ScopeKnowledgeBase:
 		return s.previewKnowledgeBase(ctx, principal, currentTenant, currentRetrieval, currentChunking, input, retrievalSpecified, chunkingSpecified)
 	default:
@@ -173,7 +173,7 @@ func (s *Service) Preview(ctx context.Context, principal authz.Principal, input 
 	}
 }
 
-func (s *Service) previewTenant(ctx context.Context, principal authz.Principal, tenant models.Tenant, currentRetrieval, currentChunking map[string]json.RawMessage, input Input) (Preview, error) {
+func (s *Service) previewTenant(ctx context.Context, principal authz.Principal, tenant models.Tenant, currentRetrieval, currentChunking map[string]json.RawMessage, input Input, retrievalSpecified, chunkingSpecified bool) (Preview, error) {
 	if err := s.authz.RequireTenantOperator(ctx, principal); err != nil {
 		return Preview{}, err
 	}
@@ -181,21 +181,30 @@ func (s *Service) previewTenant(ctx context.Context, principal authz.Principal, 
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Select("id, retrieval_config, chunking_config").Order("id ASC").Find(&kbs).Error; err != nil {
 		return Preview{}, fmt.Errorf("load knowledge bases: %w", err)
 	}
-	retrievalChanges, retrievalAffected, err := diffTenant(configschema.DomainRetrieval, s.deployment.Retrieval, currentRetrieval, input.Retrieval, kbs)
-	if err != nil {
-		return Preview{}, err
-	}
-	chunkingChanges, chunkingAffected, err := diffTenant(configschema.DomainChunking, s.deployment.Chunking, currentChunking, input.Chunking, kbs)
-	if err != nil {
-		return Preview{}, err
-	}
-	changes := append(retrievalChanges, chunkingChanges...)
+	changes := make([]Change, 0)
 	affectedIDs := map[string]bool{}
-	for id := range retrievalAffected {
-		affectedIDs[id] = true
+	if retrievalSpecified {
+		retrievalChanges, retrievalAffected, err := diffTenant(configschema.DomainRetrieval, s.deployment.Retrieval, currentRetrieval, input.Retrieval, kbs)
+		if err != nil {
+			return Preview{}, err
+		}
+		changes = append(changes, retrievalChanges...)
+		for id := range retrievalAffected {
+			affectedIDs[id] = true
+		}
 	}
-	for id := range chunkingAffected {
-		affectedIDs[id] = true
+	if chunkingSpecified {
+		if err := validateEffectiveChunking(s.deployment.Chunking, input.Chunking, nil); err != nil {
+			return Preview{}, err
+		}
+		chunkingChanges, chunkingAffected, err := diffTenant(configschema.DomainChunking, s.deployment.Chunking, currentChunking, input.Chunking, kbs)
+		if err != nil {
+			return Preview{}, err
+		}
+		changes = append(changes, chunkingChanges...)
+		for id := range chunkingAffected {
+			affectedIDs[id] = true
+		}
 	}
 	embeddingChanges, embeddingBlocker, err := embeddingDiff(s.embedding, s.dimension, input.EmbeddingModel, input.EmbeddingDimension)
 	if err != nil {
@@ -263,6 +272,9 @@ func (s *Service) previewKnowledgeBase(ctx context.Context, principal authz.Prin
 		changed = changed || retrievalChanged
 	}
 	if chunkingSpecified {
+		if err := validateEffectiveChunking(s.deployment.Chunking, currentChunking, input.Chunking); err != nil {
+			return Preview{}, err
+		}
 		currentKBChunking, err := parseMap(kb.ChunkingConfig)
 		if err != nil {
 			return Preview{}, err
@@ -312,29 +324,50 @@ func (s *Service) previewKnowledgeBase(ctx context.Context, principal authz.Prin
 	return summarize(ScopeKnowledgeBase, kb.ID, changes, blockers, affected), nil
 }
 
+func validateEffectiveChunking(deployment configschema.Tier, tenantValues, kbValues map[string]json.RawMessage) error {
+	resolved := configschema.Resolve(configschema.DomainChunking, deployment, tenantValues, kbValues, nil)
+	effective := make(map[string]json.RawMessage, len(resolved))
+	for key, state := range resolved {
+		effective[key] = state.Value
+	}
+	return configschema.Validate(configschema.DomainChunking, effective)
+}
+
 func diffTenant(domain string, deployment configschema.Tier, current, proposed map[string]json.RawMessage, kbs []models.KnowledgeBase) ([]Change, map[string]bool, error) {
+	oldTenantStates := configschema.Resolve(domain, deployment, current, nil, nil)
+	newTenantStates := configschema.Resolve(domain, deployment, proposed, nil, nil)
 	changes := make([]Change, 0)
-	affected := map[string]bool{}
+	changedKeys := make([]string, 0)
 	for _, field := range configschema.FieldsFor(domain) {
-		oldState := configschema.Resolve(domain, deployment, current, nil, nil)[field.Key]
-		newState := configschema.Resolve(domain, deployment, proposed, nil, nil)[field.Key]
+		oldState := oldTenantStates[field.Key]
+		newState := newTenantStates[field.Key]
 		if sameJSON(oldState.Value, newState.Value) {
 			continue
 		}
 		changes = append(changes, changeOf(field, oldState.Value, newState.Value, newState.Source))
-		for _, kb := range kbs {
-			rawKB := kb.RetrievalConfig
-			if domain == configschema.DomainChunking {
-				rawKB = kb.ChunkingConfig
-			}
-			kbValues, err := parseMap(rawKB)
-			if err != nil {
-				return nil, nil, fmt.Errorf("knowledge base %s %s config: %w", kb.ID, domain, err)
-			}
-			oldKB := configschema.Resolve(domain, deployment, current, kbValues, nil)[field.Key]
-			newKB := configschema.Resolve(domain, deployment, proposed, kbValues, nil)[field.Key]
-			if !sameJSON(oldKB.Value, newKB.Value) {
+		changedKeys = append(changedKeys, field.Key)
+	}
+	affected := map[string]bool{}
+	if len(changedKeys) == 0 {
+		return changes, affected, nil
+	}
+	// Parse and resolve each knowledge base config once across all changed
+	// fields instead of re-unmarshaling JSON in an O(F*K) inner loop.
+	for _, kb := range kbs {
+		rawKB := kb.RetrievalConfig
+		if domain == configschema.DomainChunking {
+			rawKB = kb.ChunkingConfig
+		}
+		kbValues, err := parseMap(rawKB)
+		if err != nil {
+			return nil, nil, fmt.Errorf("knowledge base %s %s config: %w", kb.ID, domain, err)
+		}
+		oldKBStates := configschema.Resolve(domain, deployment, current, kbValues, nil)
+		newKBStates := configschema.Resolve(domain, deployment, proposed, kbValues, nil)
+		for _, key := range changedKeys {
+			if !sameJSON(oldKBStates[key].Value, newKBStates[key].Value) {
 				affected[kb.ID] = true
+				break
 			}
 		}
 	}
@@ -342,10 +375,12 @@ func diffTenant(domain string, deployment configschema.Tier, current, proposed m
 }
 
 func diffKnowledgeBase(domain string, deployment configschema.Tier, tenantValues, currentKB, proposedKB map[string]json.RawMessage) ([]Change, bool, error) {
+	oldStates := configschema.Resolve(domain, deployment, tenantValues, currentKB, nil)
+	newStates := configschema.Resolve(domain, deployment, tenantValues, proposedKB, nil)
 	changes := make([]Change, 0)
 	for _, field := range configschema.FieldsFor(domain) {
-		oldState := configschema.Resolve(domain, deployment, tenantValues, currentKB, nil)[field.Key]
-		newState := configschema.Resolve(domain, deployment, tenantValues, proposedKB, nil)[field.Key]
+		oldState := oldStates[field.Key]
+		newState := newStates[field.Key]
 		if sameJSON(oldState.Value, newState.Value) {
 			continue
 		}
@@ -486,8 +521,10 @@ func summarize(scope, knowledgeBaseID string, changes []Change, blockers []Block
 			preview.Impact = change.Impact
 		}
 	}
-	if len(blockers) > 0 {
-		preview.RebuildRequired = true
+	for _, blocker := range blockers {
+		if blocker.Code == BlockerEmbeddingContract || blocker.Code == "rebuild_required" {
+			preview.RebuildRequired = true
+		}
 	}
 	switch preview.Impact {
 	case ImpactNextIngest:
@@ -517,6 +554,9 @@ func actionsFor(preview Preview) []string {
 			}
 		}
 		return []string{ActionRebuildRequired}
+	}
+	if len(preview.Blockers) > 0 {
+		return []string{}
 	}
 	if preview.Impact == ImpactNextIngest {
 		return []string{ActionApplyNow, ActionRebuildOptional}

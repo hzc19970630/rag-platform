@@ -504,18 +504,23 @@ type rateLimiter struct {
 }
 
 func (r *rateLimiter) wait(ctx context.Context) error {
-	r.mu.Lock()
-	now := time.Now()
-	if r.next.Before(now) {
-		r.next = now
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		now := time.Now()
+		if !r.next.After(now) {
+			r.next = now.Add(r.interval)
+			r.mu.Unlock()
+			return nil
+		}
+		wait := r.next.Sub(now)
+		r.mu.Unlock()
+		if err := sleepContext(ctx, wait); err != nil {
+			return err
+		}
 	}
-	wait := r.next.Sub(now)
-	r.next = r.next.Add(r.interval)
-	r.mu.Unlock()
-	if wait <= 0 {
-		return nil
-	}
-	return sleepContext(ctx, wait)
 }
 
 // ssrfGuard validates the address that will actually be dialed. Resolving name
@@ -533,6 +538,9 @@ var connectorMetadataPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fd00:ec2::254/128"),
 }
 
+var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+var nat64LocalUsePrefix = netip.MustParsePrefix("64:ff9b:1::/48")
+
 var extraBlockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("127.0.0.0/8"),
 	netip.MustParsePrefix("::1/128"),
@@ -541,6 +549,8 @@ var extraBlockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 }
 
 func isConnectorMetadataIP(ip net.IP) bool {
@@ -552,6 +562,34 @@ func isConnectorMetadataIP(ip net.IP) bool {
 	for _, prefix := range connectorMetadataPrefixes {
 		if prefix.Contains(addr) {
 			return true
+		}
+	}
+	if addr.Is6() {
+		raw := addr.As16()
+		if nat64WellKnownPrefix.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
+			for _, prefix := range connectorMetadataPrefixes {
+				if prefix.Contains(embedded) {
+					return true
+				}
+			}
+		}
+		// RFC 8215 local-use NAT64 prefix (64:ff9b:1::/48) can embed IPv4 at RFC 6052 offsets.
+		if nat64LocalUsePrefix.Contains(addr) {
+			candidates := [][4]byte{
+				{raw[12], raw[13], raw[14], raw[15]},
+				{raw[9], raw[10], raw[11], raw[12]},
+				{raw[7], raw[9], raw[10], raw[11]},
+				{raw[6], raw[7], raw[9], raw[10]},
+			}
+			for _, octets := range candidates {
+				embedded := netip.AddrFrom4(octets)
+				for _, prefix := range connectorMetadataPrefixes {
+					if prefix.Contains(embedded) {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false

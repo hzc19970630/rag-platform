@@ -55,6 +55,9 @@ func (s *MaintenanceManager) ScheduleDue(ctx context.Context, limit int) (int, e
 
 // ExpireStaleRuns recovers work that Redis lost after the run row was written.
 // Without it the one-active-run index would block that connector forever.
+// Runs whose lease was cleanly released to NULL for Asynq exponential backoff
+// receive the full 1-hour retry grace window instead of the 5-minute
+// crashed-worker threshold.
 func (s *MaintenanceManager) ExpireStaleRuns(ctx context.Context, now time.Time) (int, error) {
 	result := tenantdb.Unscoped(s.db.WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
 		Where("status = ? AND lease_until IS NOT NULL AND lease_until < ?", StatusRunning, now.Add(-5*time.Minute)).
@@ -63,6 +66,13 @@ func (s *MaintenanceManager) ExpireStaleRuns(ctx context.Context, now time.Time)
 		return 0, fmt.Errorf("expire stale sync runs: %w", result.Error)
 	}
 	expired := int(result.RowsAffected)
+	staleRetrying := tenantdb.Unscoped(s.db.WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
+		Where("status = ? AND lease_until IS NULL AND updated_at < ?", StatusRunning, now.Add(-time.Hour)).
+		Updates(map[string]any{"status": StatusFailed, "error_summary": "sync retry timed out", "finished_at": &now, "updated_at": now})
+	if staleRetrying.Error != nil {
+		return expired, fmt.Errorf("expire stale retrying sync runs: %w", staleRetrying.Error)
+	}
+	expired += int(staleRetrying.RowsAffected)
 	stalePending := tenantdb.Unscoped(s.db.WithContext(ctx), "connector maintenance: expire stale sync runs across tenants").Model(&models.SyncRun{}).
 		Where("status = ? AND created_at < ?", StatusPending, now.Add(-time.Hour)).
 		Updates(map[string]any{"status": StatusFailed, "error_summary": "sync dispatch timed out", "finished_at": &now, "updated_at": now})
@@ -83,7 +93,7 @@ func (s *MaintenanceManager) FailRun(ctx context.Context, task SyncTask, cause e
 		message = truncate("sync worker exhausted retries: "+cause.Error(), 2000)
 	}
 	now := time.Now()
-	return s.db.WithContext(ctx).Model(&models.SyncRun{}).
-		Where("id = ? AND tenant_id = ? AND status IN ?", task.SyncRunID, task.TenantID, []string{StatusPending, StatusRunning}).
+	return tenantdb.MustScoped(s.db.WithContext(ctx), task.TenantID).Model(&models.SyncRun{}).
+		Where("id = ? AND status IN ?", task.SyncRunID, []string{StatusPending, StatusRunning}).
 		Updates(map[string]any{"status": StatusFailed, "error_summary": message, "finished_at": &now, "updated_at": now}).Error
 }

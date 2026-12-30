@@ -407,7 +407,7 @@ func ensureDocumentIdleForMutation(ctx context.Context, db *gorm.DB, tenantID, d
 	var migrating int64
 	if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).Table("embedding_migrations").
 		Where("knowledge_base_id = ? AND status IN ?", knowledgeBaseID,
-			[]string{"pending", "building_index", "reembedding", "verifying", "ready"}).
+			[]string{"pending", "building_index", "reembedding", "verifying", "ready", "cutover"}).
 		Count(&migrating).Error; err != nil {
 		return fmt.Errorf("check embedding migration: %w", err)
 	}

@@ -335,3 +335,48 @@ func TestInboxRecoveryHelpersShareTheTerminalShape(t *testing.T) {
 		t.Fatalf("settled inbox = %+v", row)
 	}
 }
+
+func TestRuntimeSplitBrainFencingPreventsStaleOwnerCommit(t *testing.T) {
+	db := newTestDB(t)
+	workerA := NewRuntime(db, nil, time.Minute)
+	if claimed, err := workerA.Claim(context.Background(), "run:parse", "ingestion", 1); err != nil || !claimed {
+		t.Fatalf("workerA claim = %v, %v", claimed, err)
+	}
+	// Simulate workerA's lease expiring and workerB taking ownership.
+	if err := db.Model(&models.TaskInbox{}).Where("idempotency_key = ?", "run:parse").
+		Update("lease_owner", "worker-b").Error; err != nil {
+		t.Fatalf("transfer lease to worker-b: %v", err)
+	}
+
+	// Stale workerA Complete must fail with ErrLeaseLost and roll back outbox writes.
+	stage := &fakeStage{next: &models.OutboxEvent{
+		TenantID: "tenant-a", AggregateType: "pipeline_run", AggregateID: "run-1",
+		EventType: "document.normalize", IdempotencyKey: "run:normalize", Payload: `{"stage":"normalize"}`,
+	}}
+	if err := workerA.Complete(context.Background(), "run:parse", stage); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale Complete = %v, want ErrLeaseLost", err)
+	}
+	var outboxCount int64
+	if err := db.Model(&models.OutboxEvent{}).Where("idempotency_key = ?", "run:normalize").Count(&outboxCount).Error; err != nil {
+		t.Fatalf("count outbox: %v", err)
+	}
+	if outboxCount != 0 {
+		t.Fatalf("stale Complete leaked %d outbox events", outboxCount)
+	}
+	row := loadInbox(t, db, "run:parse")
+	if row.Status != InboxProcessing || row.LeaseOwner != "worker-b" {
+		t.Fatalf("stale Complete clobbered worker-b lease: %+v", row)
+	}
+
+	// Stale workerA FinishInbox and RetainFailedInbox must not clobber worker-b either.
+	if err := workerA.FinishInbox(context.Background(), "run:parse", InboxFailed, errors.New("stale fail")); err != nil {
+		t.Fatalf("stale FinishInbox: %v", err)
+	}
+	if err := workerA.RetainFailedInbox(context.Background(), "run:parse", "stale retain"); err != nil {
+		t.Fatalf("stale RetainFailedInbox: %v", err)
+	}
+	row = loadInbox(t, db, "run:parse")
+	if row.Status != InboxProcessing || row.LeaseOwner != "worker-b" || row.LastError != "" {
+		t.Fatalf("stale workerA mutated worker-b inbox row: %+v", row)
+	}
+}

@@ -400,3 +400,78 @@ func TestQualityBlockerFailsClosedOnRealDatabaseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestTenantPreviewRespectsOmittedDomainsAndQualityEvalDoesNotRequireRebuild(t *testing.T) {
+	db := openPreviewDB(t)
+	if err := db.AutoMigrate(&models.RetrievalEvalRun{}); err != nil {
+		t.Fatalf("migrate retrieval_eval_runs: %v", err)
+	}
+	// Seed non-default tenant overrides for both retrieval and chunking.
+	if err := db.Model(&models.Tenant{}).Where("id = ?", "tenant-1").Updates(map[string]any{
+		"retrieval_config": `{"top_k":12}`,
+		"chunking_config":  `{"size":600,"overlap":60}`,
+	}).Error; err != nil {
+		t.Fatalf("seed tenant overrides: %v", err)
+	}
+
+	svc := service(t, db, true)
+	ctx := context.Background()
+	principal := authz.Principal{TenantID: "tenant-1"}
+
+	// 1. Tenant embedding-only preview must NOT falsely preview deleting retrieval or chunking overrides!
+	embPreview, err := svc.Preview(ctx, principal, Input{
+		Scope:          ScopeTenant,
+		EmbeddingModel: "embed-b",
+	})
+	if err != nil {
+		t.Fatalf("embedding-only tenant preview: %v", err)
+	}
+	if len(embPreview.Changes) != 1 || embPreview.Changes[0].Domain != "embedding" || embPreview.Changes[0].Key != "model" {
+		t.Fatalf("embedding-only tenant preview reported spurious override deletions: %+v", embPreview.Changes)
+	}
+	if !embPreview.RebuildRequired {
+		t.Fatalf("embedding contract change must require rebuild: %+v", embPreview)
+	}
+
+	// 2. Tenant chunking-only preview must NOT falsely preview deleting tenant retrieval override (top_k=12)!
+	chunkOnly, err := svc.Preview(ctx, principal, Input{
+		Scope:    ScopeTenant,
+		Chunking: raw(t, map[string]any{"size": 500, "overlap": 50}),
+	})
+	if err != nil {
+		t.Fatalf("chunking-only tenant preview: %v", err)
+	}
+	for _, ch := range chunkOnly.Changes {
+		if ch.Domain == configschema.DomainRetrieval {
+			t.Fatalf("chunking-only tenant preview falsely reported retrieval change: %+v", chunkOnly.Changes)
+		}
+	}
+
+	// 3. Enabling rerank without passed eval triggers quality_eval_required blocker,
+	//    but RebuildRequired MUST be false (rerank is a hot query-time parameter, not a rebuild!).
+	rerankPreview, err := svc.Preview(ctx, principal, Input{
+		Scope:     ScopeTenant,
+		Retrieval: raw(t, map[string]any{"top_k": 12, "rerank_enabled": true}),
+	})
+	if err != nil {
+		t.Fatalf("rerank preview: %v", err)
+	}
+	if len(rerankPreview.Blockers) != 1 || rerankPreview.Blockers[0].Code != "quality_eval_required" {
+		t.Fatalf("expected quality_eval_required blocker, got %+v", rerankPreview.Blockers)
+	}
+	if rerankPreview.RebuildRequired {
+		t.Fatalf("quality_eval_required must NOT set RebuildRequired=true: %+v", rerankPreview)
+	}
+	if len(rerankPreview.Actions) != 0 {
+		t.Fatalf("blocked quality_eval_required change must not advertise apply_now or rebuild_required, got %v", rerankPreview.Actions)
+	}
+
+	// 4. Partial KB chunking overlap update exceeding effective tenant size (600) must be rejected.
+	if _, err := svc.Preview(ctx, principal, Input{
+		Scope:           ScopeKnowledgeBase,
+		KnowledgeBaseID: "kb-1",
+		Chunking:        raw(t, map[string]any{"overlap": 700}),
+	}); err == nil {
+		t.Fatal("expected partial KB overlap >= tenant effective size (600) to be rejected")
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 
@@ -178,6 +179,39 @@ type SM4OpenOptions struct {
 	// RequireEncrypted disables legacy plaintext passthrough and fails closed
 	// if the stream does not begin with SM4EnvelopeMagic ("RAGSM401").
 	RequireEncrypted bool
+	// PlaintextFallback, when true and RequireEncrypted is false, validates the
+	// SM4 envelope header (chunk size, exact object length when ObjectSize > 0,
+	// and wrapped DEK authentication) before committing to decryption. If the
+	// stream is not a valid SM4 envelope, all peeked bytes plus the remainder of
+	// src are passed through untouched so arbitrary unencrypted files starting
+	// with "RAGSM401" are never misclassified as ciphertext.
+	PlaintextFallback bool
+	// ObjectSize is the optional known byte length of src (for example from S3
+	// Stat). When positive, it is cross-checked against the exact expected SM4
+	// envelope length before unwrapping the DEK.
+	ObjectSize int64
+}
+
+func expectedSM4EnvelopeSize(chunkSize int, plainSize uint64, wrappedLen int) (int64, bool) {
+	if chunkSize <= 0 || chunkSize > sm4MaxChunkSize || wrappedLen <= 0 || plainSize > uint64(math.MaxInt64) {
+		return 0, false
+	}
+	headerLen := int64(len(SM4EnvelopeMagic) + 4 + 8 + 2 + wrappedLen + sm4GCMNonceSize)
+	var numFrames uint64 = 1
+	if plainSize > 0 {
+		cs := uint64(chunkSize)
+		numFrames = (plainSize-1)/cs + 1
+	}
+	const perFrameOverhead = uint64(4 + sm4GCMTagSize)
+	if numFrames > uint64(math.MaxInt64)/perFrameOverhead {
+		return 0, false
+	}
+	overhead := int64(numFrames * perFrameOverhead)
+	plain := int64(plainSize)
+	if headerLen > math.MaxInt64-overhead || headerLen+overhead > math.MaxInt64-plain {
+		return 0, false
+	}
+	return headerLen + overhead + plain, true
 }
 
 // OpenSM4EnvelopeStream inspects the first 8 bytes of src. If it matches
@@ -217,31 +251,71 @@ func OpenSM4EnvelopeStreamWithOptions(ctx context.Context, objectKey string, src
 		return nil, fmt.Errorf("sm4 encrypted object requires a configured credential cipher")
 	}
 
+	allowFallback := opts.PlaintextFallback && !opts.RequireEncrypted
+	peeked := make([]byte, 0, len(SM4EnvelopeMagic)+14)
+	peeked = append(peeked, magic[:]...)
+	passthrough := func() io.ReadCloser {
+		return &passthroughReadCloser{Reader: io.MultiReader(bytes.NewReader(peeked), src), closer: src}
+	}
+
 	var fixed [4 + 8 + 2]byte
-	if _, err := io.ReadFull(src, fixed[:]); err != nil {
+	fn, err := io.ReadFull(src, fixed[:])
+	peeked = append(peeked, fixed[:fn]...)
+	if err != nil {
+		if allowFallback && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return passthrough(), nil
+		}
 		return nil, fmt.Errorf("read sm4 object header: %w", err)
 	}
 	chunkSize := int(binary.BigEndian.Uint32(fixed[0:4]))
 	plainSize := binary.BigEndian.Uint64(fixed[4:12])
 	wrappedLen := int(binary.BigEndian.Uint16(fixed[12:14]))
 	if chunkSize <= 0 || chunkSize > sm4MaxChunkSize {
+		if allowFallback {
+			return passthrough(), nil
+		}
 		return nil, fmt.Errorf("invalid sm4 object chunk size %d", chunkSize)
 	}
 	if wrappedLen == 0 {
+		if allowFallback {
+			return passthrough(), nil
+		}
 		return nil, fmt.Errorf("invalid sm4 object wrapped dek length 0")
+	}
+	if opts.ObjectSize > 0 {
+		expectedSize, ok := expectedSM4EnvelopeSize(chunkSize, plainSize, wrappedLen)
+		if !ok || expectedSize != opts.ObjectSize {
+			if allowFallback {
+				return passthrough(), nil
+			}
+			return nil, fmt.Errorf("sm4 object size %d does not match envelope header", opts.ObjectSize)
+		}
 	}
 
 	wrappedBytes := make([]byte, wrappedLen)
-	if _, err := io.ReadFull(src, wrappedBytes); err != nil {
+	wn, err := io.ReadFull(src, wrappedBytes)
+	peeked = append(peeked, wrappedBytes[:wn]...)
+	if err != nil {
+		if allowFallback && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return passthrough(), nil
+		}
 		return nil, fmt.Errorf("read sm4 wrapped dek: %w", err)
 	}
 	var baseNonce [sm4GCMNonceSize]byte
-	if _, err := io.ReadFull(src, baseNonce[:]); err != nil {
+	bn, err := io.ReadFull(src, baseNonce[:])
+	peeked = append(peeked, baseNonce[:bn]...)
+	if err != nil {
+		if allowFallback && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return passthrough(), nil
+		}
 		return nil, fmt.Errorf("read sm4 base nonce: %w", err)
 	}
 
 	dek, err := wrapper.DecryptContext(ctx, string(wrappedBytes))
 	if err != nil {
+		if allowFallback {
+			return passthrough(), nil
+		}
 		return nil, fmt.Errorf("unwrap object sm4 dek: %w", err)
 	}
 	defer clear(dek)
@@ -526,18 +600,33 @@ func (s *S3Store) putSM4Part(ctx context.Context, key, uploadID string, part int
 	if !isValidSM4UploadID(uploadID) || part <= 0 || size < 0 {
 		return ports.MultipartPart{}, fmt.Errorf("invalid sm4 multipart part %d", part)
 	}
-	// Replace any previous upload for the same part number so retries stay clean.
-	_ = s.DeletePrefix(ctx, sm4PartKeyPrefix(uploadID, part))
 	var tagBytes [12]byte
 	if _, err := rand.Read(tagBytes[:]); err != nil {
 		return ports.MultipartPart{}, fmt.Errorf("generate part tag: %w", err)
 	}
 	etag := hex.EncodeToString(tagBytes[:])
-	partKey := fmt.Sprintf("%s%d-%s", sm4PartKeyPrefix(uploadID, part), size, etag)
+	partPrefix := sm4PartKeyPrefix(uploadID, part)
+	partKey := fmt.Sprintf("%s%d-%s", partPrefix, size, etag)
+	// Upload the replacement part FIRST so a failed retry never destroys a
+	// previously uploaded valid part.
 	if err := s.putSM4(ctx, partKey, body, size, "application/octet-stream"); err != nil {
 		return ports.MultipartPart{}, fmt.Errorf("put sm4 part %d of %s: %w", part, key, err)
 	}
+	// Best-effort cleanup of any stale prior attempts for the same part number.
+	s.deleteStaleSM4Parts(ctx, partPrefix, partKey)
 	return ports.MultipartPart{Number: part, Size: size, ETag: etag}, nil
+}
+
+func (s *S3Store) deleteStaleSM4Parts(ctx context.Context, partPrefix, keepKey string) {
+	for object := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: partPrefix, Recursive: true}) {
+		if object.Err != nil {
+			return
+		}
+		if object.Key == keepKey {
+			continue
+		}
+		_ = s.Delete(ctx, object.Key)
+	}
 }
 
 func (s *S3Store) listSM4Parts(ctx context.Context, _ string, uploadID string) ([]ports.MultipartPart, error) {
@@ -546,7 +635,12 @@ func (s *S3Store) listSM4Parts(ctx context.Context, _ string, uploadID string) (
 	}
 	prefix := sm4StagingPrefix(uploadID)
 	hasManifest := false
-	parts := make([]ports.MultipartPart, 0, 8)
+	type latestPart struct {
+		part    ports.MultipartPart
+		modTime time.Time
+		key     string
+	}
+	byPart := make(map[int]latestPart, 8)
 	for object := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		if object.Err != nil {
 			return nil, fmt.Errorf("list sm4 multipart %s: %w", uploadID, object.Err)
@@ -556,11 +650,22 @@ func (s *S3Store) listSM4Parts(ctx context.Context, _ string, uploadID string) (
 			continue
 		}
 		if num, sz, etag, ok := parseSM4PartObjectKey(prefix, object.Key); ok {
-			parts = append(parts, ports.MultipartPart{Number: num, Size: sz, ETag: etag})
+			prev, exists := byPart[num]
+			if !exists || object.LastModified.After(prev.modTime) || (object.LastModified.Equal(prev.modTime) && object.Key > prev.key) {
+				byPart[num] = latestPart{
+					part:    ports.MultipartPart{Number: num, Size: sz, ETag: etag},
+					modTime: object.LastModified,
+					key:     object.Key,
+				}
+			}
 		}
 	}
 	if !hasManifest {
 		return nil, apperror.ErrNotFound
+	}
+	parts := make([]ports.MultipartPart, 0, len(byPart))
+	for _, entry := range byPart {
+		parts = append(parts, entry.part)
 	}
 	sort.Slice(parts, func(i, j int) bool { return parts[i].Number < parts[j].Number })
 	return parts, nil
@@ -589,21 +694,21 @@ func (s *S3Store) completeSM4Multipart(ctx context.Context, key, uploadID string
 	}
 
 	prefix := sm4StagingPrefix(uploadID)
-	byPart := make(map[int]struct {
-		key  string
-		size int64
-		etag string
-	}, len(parts))
+	type stagingPart struct {
+		key     string
+		size    int64
+		etag    string
+		modTime time.Time
+	}
+	byPart := make(map[int][]stagingPart, len(parts))
 	for object := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		if object.Err != nil {
 			return 0, fmt.Errorf("list sm4 staging parts: %w", object.Err)
 		}
 		if num, sz, etag, ok := parseSM4PartObjectKey(prefix, object.Key); ok {
-			byPart[num] = struct {
-				key  string
-				size int64
-				etag string
-			}{key: object.Key, size: sz, etag: etag}
+			byPart[num] = append(byPart[num], stagingPart{
+				key: object.Key, size: sz, etag: etag, modTime: object.LastModified,
+			})
 		}
 	}
 
@@ -617,12 +722,30 @@ func (s *S3Store) completeSM4Multipart(ctx context.Context, key, uploadID string
 			return 0, fmt.Errorf("duplicate sm4 staging part %d", want.Number)
 		}
 		seenParts[want.Number] = struct{}{}
-		found, ok := byPart[want.Number]
-		if !ok {
+		candidates := byPart[want.Number]
+		if len(candidates) == 0 {
 			return 0, fmt.Errorf("missing sm4 staging part %d", want.Number)
 		}
-		if want.ETag != "" && want.ETag != found.etag {
-			return 0, fmt.Errorf("etag mismatch for sm4 staging part %d", want.Number)
+		var found stagingPart
+		matched := false
+		if want.ETag != "" {
+			for _, cand := range candidates {
+				if cand.etag == want.ETag {
+					found = cand
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return 0, fmt.Errorf("etag mismatch for sm4 staging part %d", want.Number)
+			}
+		} else {
+			found = candidates[0]
+			for _, cand := range candidates[1:] {
+				if cand.modTime.After(found.modTime) || (cand.modTime.Equal(found.modTime) && cand.key > found.key) {
+					found = cand
+				}
+			}
 		}
 		if found.size > math.MaxInt64-totalPlain {
 			return 0, fmt.Errorf("sm4 multipart total size overflow")

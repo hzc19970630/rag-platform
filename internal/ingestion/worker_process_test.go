@@ -995,3 +995,115 @@ func TestWorkerIndexBulkUpdatesChildChunksWithoutNPlusOne(t *testing.T) {
 		t.Fatalf("ready child chunks = %d, want 5", readyChildren)
 	}
 }
+
+type hookIndexWriter struct {
+	*recordingIndexWriter
+	onIndexVersion func(ctx context.Context, versionID string) error
+}
+
+func (w *hookIndexWriter) IndexVersion(ctx context.Context, versionID string) error {
+	w.indexedVersions = append(w.indexedVersions, versionID)
+	if w.onIndexVersion != nil {
+		return w.onIndexVersion(ctx, versionID)
+	}
+	return w.indexVersionErr
+}
+
+// Regression test for Task 2: StageIndex must run IndexVersion OUTSIDE the DB
+// transaction (after EVIDENCE_READY is committed), failStageRecords must never
+// clobber an already-EVIDENCE_READY DocumentVersion back to FAILED, and a
+// subsequent retry must succeed idempotently.
+func TestWorkerIndexRetryPreservesEvidenceReadyAndRunsOutsideDBTx(t *testing.T) {
+	worker, db, _, baseWriter, _ := newWorkerFixture(t)
+	seedEmbeddableChunks(t, db, StatusEmbedded, StatusEmbedded)
+
+	attempt := 0
+	var versionStatusDuringIndex string
+	writer := &hookIndexWriter{
+		recordingIndexWriter: baseWriter,
+		onIndexVersion: func(ctx context.Context, versionID string) error {
+			attempt++
+			// Because IndexVersion runs OUTSIDE the Postgres transaction, a
+			// fresh read sees the already-committed EVIDENCE_READY version.
+			var ver models.DocumentVersion
+			if err := db.First(&ver, "id = ?", versionID).Error; err != nil {
+				return err
+			}
+			versionStatusDuringIndex = ver.Status
+			if attempt == 1 {
+				return errors.New("opensearch transient timeout")
+			}
+			return nil
+		},
+	}
+	worker.indexWriter = writer
+
+	// First attempt: Postgres commits EVIDENCE_READY, then external IndexVersion fails.
+	if err := runStage(t, worker, db, StageIndex); err == nil || !strings.Contains(err.Error(), "keyword_index_error") {
+		t.Fatalf("first StageIndex attempt = %v, want keyword_index_error", err)
+	}
+	if versionStatusDuringIndex != StatusEvidenceReady {
+		t.Fatalf("DocumentVersion status during IndexVersion = %q, want %q (must commit before external I/O)", versionStatusDuringIndex, StatusEvidenceReady)
+	}
+	// failStageRecords MUST NOT clobber DocumentVersion back to FAILED!
+	var ver models.DocumentVersion
+	if err := db.First(&ver, "id = ?", "ver-1").Error; err != nil {
+		t.Fatalf("load version after index failure: %v", err)
+	}
+	if ver.Status != StatusEvidenceReady {
+		t.Fatalf("DocumentVersion clobbered to %q after transient external index failure, want %q", ver.Status, StatusEvidenceReady)
+	}
+
+	// Expire retained failed inbox lease so retry can claim and replay StageIndex.
+	if err := db.Model(&models.TaskInbox{}).Where("idempotency_key = ?", "run-1:"+StageIndex).
+		Updates(map[string]any{"lease_owner": "", "lease_until": nil}).Error; err != nil {
+		t.Fatalf("clear lease for retry: %v", err)
+	}
+	if err := runStage(t, worker, db, StageIndex); err != nil {
+		t.Fatalf("retry StageIndex after crash/transient failure: %v", err)
+	}
+	var pipe models.PipelineRun
+	if err := db.First(&pipe, "id = ?", "run-1").Error; err != nil {
+		t.Fatalf("load pipeline: %v", err)
+	}
+	if pipe.Status != StatusEvidenceReady {
+		t.Fatalf("pipeline status after retry = %q, want %q", pipe.Status, StatusEvidenceReady)
+	}
+}
+
+func TestStageChunkCoalescesShortSiblingParagraphBlocks(t *testing.T) {
+	worker, db, objects, _, _ := newWorkerFixture(t)
+	worker.chunker = NewRuneChunker(RuneChunkerOptions{Size: 200, Overlap: 0})
+	normalized := NormalizedDocument{
+		SchemaVersion: SchemaNormalizedDocument,
+		Blocks: []DocumentBlock{
+			{BlockID: "b1", Kind: "paragraph", Text: "Line one.", HeadingPath: "Guide / Setup", PageNumber: 1, StartOffset: 0, EndOffset: 9},
+			{BlockID: "b2", Kind: "paragraph", Text: "Line two.", HeadingPath: "Guide / Setup", PageNumber: 1, StartOffset: 10, EndOffset: 19},
+			{BlockID: "b3", Kind: "paragraph", Text: "Line three.", HeadingPath: "Guide / Setup", PageNumber: 1, StartOffset: 20, EndOffset: 31},
+			{BlockID: "b4", Kind: "paragraph", Text: "Line four.", HeadingPath: "Guide / Setup", PageNumber: 1, StartOffset: 32, EndOffset: 42},
+			{BlockID: "b5", Kind: "paragraph", Text: "Line five.", HeadingPath: "Guide / Setup", PageNumber: 1, StartOffset: 43, EndOffset: 53},
+		},
+	}
+	data, err := json.Marshal(normalized)
+	if err != nil {
+		t.Fatalf("marshal normalized: %v", err)
+	}
+	objects.data["normalized-key"] = data
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").
+		Updates(map[string]any{"normalized_key": "normalized-key", "status": StatusNormalized}).Error; err != nil {
+		t.Fatalf("set normalized key: %v", err)
+	}
+	if err := runStage(t, worker, db, StageChunk); err != nil {
+		t.Fatalf("StageChunk: %v", err)
+	}
+	var children []models.Chunk
+	if err := db.Where("document_version_id = ? AND parent_id IS NOT NULL", "ver-1").Find(&children).Error; err != nil {
+		t.Fatalf("load child chunks: %v", err)
+	}
+	if len(children) != 1 {
+		t.Fatalf("expected 5 short sibling paragraphs to coalesce into 1 child chunk, got %d", len(children))
+	}
+	if !strings.Contains(children[0].Content, "Line one.") || !strings.Contains(children[0].Content, "Line five.") {
+		t.Fatalf("coalesced chunk missing content: %q", children[0].Content)
+	}
+}

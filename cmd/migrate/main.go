@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +22,11 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/logging"
 )
 
-const defaultMigrationDir = "migrations/postgres"
+const (
+	defaultMigrationDir       = "migrations/postgres"
+	defaultMigrateLockTimeout = 60 * time.Second
+	defaultPingAttemptTimeout = 5 * time.Second
+)
 
 // migrationAdvisoryLockKey is an arbitrary stable key ("rag_mig") shared by
 // every migrator process. PostgreSQL scopes advisory locks to the database.
@@ -52,7 +58,10 @@ func main() {
 	ctx := context.Background()
 	var pingErr error
 	for attempt := 1; attempt <= 30; attempt++ {
-		if pingErr = database.PingContext(ctx); pingErr == nil {
+		pingCtx, cancel := context.WithTimeout(ctx, defaultPingAttemptTimeout)
+		pingErr = database.PingContext(pingCtx)
+		cancel()
+		if pingErr == nil {
 			break
 		}
 		time.Sleep(time.Second)
@@ -133,18 +142,44 @@ type migrationFile struct {
 	checksum string
 }
 
+func migrateLockTimeout() (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv("MIGRATE_LOCK_TIMEOUT_SECONDS"))
+	if raw == "" {
+		return defaultMigrateLockTimeout, nil
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds <= 0 {
+		return 0, fmt.Errorf("MIGRATE_LOCK_TIMEOUT_SECONDS must be a positive integer, got %q", raw)
+	}
+	return time.Duration(seconds) * time.Second, nil
+}
+
 // lockMigrations takes a session-level advisory lock on a dedicated
-// connection. It must not use the pool: advisory locks belong to one session,
+// connection with a bounded timeout so a stuck session never hangs deployments
+// indefinitely. It must not use the pool: advisory locks belong to one session,
 // and the pool could hand later statements to a different connection, which
 // would leave the lock held by an idle session instead of the migration.
 func lockMigrations(ctx context.Context, database *sql.DB, logger *slog.Logger) (func(), error) {
-	connection, err := database.Conn(ctx)
+	lockTimeout, err := migrateLockTimeout()
+	if err != nil {
+		return nil, err
+	}
+	return lockMigrationsWithTimeout(ctx, database, lockTimeout, logger)
+}
+
+func lockMigrationsWithTimeout(ctx context.Context, database *sql.DB, lockTimeout time.Duration, logger *slog.Logger) (func(), error) {
+	if lockTimeout <= 0 {
+		lockTimeout = defaultMigrateLockTimeout
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, lockTimeout)
+	defer cancel()
+	connection, err := database.Conn(lockCtx)
 	if err != nil {
 		return nil, fmt.Errorf("acquire migration connection: %w", err)
 	}
-	if _, err := connection.ExecContext(ctx, "SELECT pg_advisory_lock($1)", migrationAdvisoryLockKey); err != nil {
+	if _, err := connection.ExecContext(lockCtx, "SELECT pg_advisory_lock($1)", migrationAdvisoryLockKey); err != nil {
 		_ = connection.Close()
-		return nil, fmt.Errorf("acquire migration advisory lock: %w", err)
+		return nil, fmt.Errorf("acquire migration advisory lock (timeout %s): %w", lockTimeout, err)
 	}
 	logger.Info("migration_lock_acquired")
 	return func() {
@@ -157,12 +192,84 @@ func lockMigrations(ctx context.Context, database *sql.DB, logger *slog.Logger) 
 	}, nil
 }
 
+// checkMigrations verifies that every local migration file is applied and
+// unmodified without executing any DDL, writes, or advisory locks.
+func checkMigrations(ctx context.Context, database *sql.DB, directory string, logger *slog.Logger) error {
+	files, err := readMigrationFiles(directory)
+	if err != nil {
+		return err
+	}
+
+	var tableExists bool
+	if err := database.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations')",
+	).Scan(&tableExists); err != nil {
+		return fmt.Errorf("check schema_migrations table existence: %w", err)
+	}
+	if !tableExists {
+		if len(files) == 0 {
+			return nil
+		}
+		return fmt.Errorf("migration %s is not applied", files[0].version)
+	}
+
+	var hasChecksum bool
+	if err := database.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'schema_migrations' AND column_name = 'checksum')",
+	).Scan(&hasChecksum); err != nil {
+		return fmt.Errorf("check schema_migrations.checksum column existence: %w", err)
+	}
+
+	applied := map[string]string{}
+	query := "SELECT version, '' FROM schema_migrations ORDER BY version"
+	if hasChecksum {
+		query = "SELECT version, COALESCE(checksum, '') FROM schema_migrations ORDER BY version"
+	}
+	rows, err := database.QueryContext(ctx, query)
+	if err != nil {
+		return fmt.Errorf("list applied migrations: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var version, checksum string
+		if err := rows.Scan(&version, &checksum); err != nil {
+			return fmt.Errorf("scan applied migration: %w", err)
+		}
+		applied[version] = checksum
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("list applied migrations: %w", err)
+	}
+
+	migrated := map[string]bool{}
+	for _, file := range files {
+		migrated[file.version] = true
+		stored, exists := applied[file.version]
+		if !exists {
+			return fmt.Errorf("migration %s is not applied", file.version)
+		}
+		if stored != "" && stored != file.checksum {
+			return fmt.Errorf("migration %s checksum mismatch: applied %s, file %s", file.version, stored, file.checksum)
+		}
+		logger.Info("migration_skipped", "version", file.version)
+	}
+	for version := range applied {
+		if !migrated[version] {
+			return fmt.Errorf("migration %s is applied but missing from %s", version, directory)
+		}
+	}
+	return nil
+}
+
 // runMigrations applies pending files and records a sha256 of each. In check
-// mode it only verifies that every local file is applied and unmodified, which
-// is what a deployment gate needs before rolling new code onto an old schema.
+// mode it stays strictly read-only and verifies that every local file is
+// applied and unmodified without acquiring locks or running DDL.
 // A session-level advisory lock serializes concurrent migrators: without it two
 // replicas can both decide the same file is pending and race on schema_migrations.
 func runMigrations(ctx context.Context, database *sql.DB, directory string, logger *slog.Logger, checkOnly bool) error {
+	if checkOnly {
+		return checkMigrations(ctx, database, directory, logger)
+	}
 	releaseLock, err := lockMigrations(ctx, database, logger)
 	if err != nil {
 		return err
@@ -201,14 +308,9 @@ func runMigrations(ctx context.Context, database *sql.DB, directory string, logg
 		return fmt.Errorf("list applied migrations: %w", err)
 	}
 
-	migrated := map[string]bool{}
 	for _, file := range files {
-		migrated[file.version] = true
 		stored, exists := applied[file.version]
 		if !exists {
-			if checkOnly {
-				return fmt.Errorf("migration %s is not applied", file.version)
-			}
 			if err := applyMigration(ctx, database, file); err != nil {
 				return err
 			}
@@ -218,26 +320,16 @@ func runMigrations(ctx context.Context, database *sql.DB, directory string, logg
 		if stored == "" {
 			// Rows applied before checksum tracking are backfilled once; from then
 			// on any edit to an applied file is reported as drift.
-			if !checkOnly {
-				if _, err := database.ExecContext(ctx, "UPDATE schema_migrations SET checksum = $1 WHERE version = $2", file.checksum, file.version); err != nil {
-					return fmt.Errorf("backfill checksum for %s: %w", file.version, err)
-				}
-				logger.Info("migration_checksum_recorded", "version", file.version)
+			if _, err := database.ExecContext(ctx, "UPDATE schema_migrations SET checksum = $1 WHERE version = $2", file.checksum, file.version); err != nil {
+				return fmt.Errorf("backfill checksum for %s: %w", file.version, err)
 			}
+			logger.Info("migration_checksum_recorded", "version", file.version)
 			continue
 		}
 		if stored != file.checksum {
 			return fmt.Errorf("migration %s checksum mismatch: applied %s, file %s", file.version, stored, file.checksum)
 		}
 		logger.Info("migration_skipped", "version", file.version)
-	}
-
-	if checkOnly {
-		for version := range applied {
-			if !migrated[version] {
-				return fmt.Errorf("migration %s is applied but missing from %s", version, directory)
-			}
-		}
 	}
 	return nil
 }
@@ -280,7 +372,7 @@ func readMigrationFiles(directory string) ([]migrationFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read migration %s: %w", entry.Name(), err)
 		}
-		sum := sha256.Sum256(content)
+		sum := sha256.Sum256(normalizeLineEndings(content))
 		files = append(files, migrationFile{
 			version:  strings.TrimSuffix(entry.Name(), filepath.Ext(entry.Name())),
 			path:     path,
@@ -289,6 +381,12 @@ func readMigrationFiles(directory string) ([]migrationFile, error) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].version < files[j].version })
 	return files, nil
+}
+
+// normalizeLineEndings canonicalizes CRLF to LF before checksumming so Windows
+// and Linux checkouts of the same SQL file always produce identical hashes.
+func normalizeLineEndings(content []byte) []byte {
+	return bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
 }
 
 func migrationDir() string {

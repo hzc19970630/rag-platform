@@ -137,7 +137,7 @@ func failStageRecords(tx *gorm.DB, task Task, code, message string, now time.Tim
 	}).Error; err != nil {
 		return err
 	}
-	return tx.Model(&models.DocumentVersion{}).Where("id = ? AND tenant_id = ? AND status <> ?", task.DocumentVersionID, task.TenantID, StatusCancelled).Updates(map[string]any{
+	return tx.Model(&models.DocumentVersion{}).Where("id = ? AND tenant_id = ? AND status NOT IN ?", task.DocumentVersionID, task.TenantID, []string{StatusEvidenceReady, StatusCancelled}).Updates(map[string]any{
 		"status": StatusFailed, "error_code": code, "error_message": message, "updated_at": now,
 	}).Error
 }

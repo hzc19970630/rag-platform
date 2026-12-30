@@ -13,6 +13,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/vecutil"
+	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -128,7 +129,7 @@ func writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.E
 func (w *Writer) IndexVersion(ctx context.Context, versionID string) error {
 	var count int64
 	if err := w.db.WithContext(ctx).Table("chunks").
-		Where("document_version_id = ? AND parent_id IS NOT NULL AND status = ?", versionID, ports.StatusEmbedded).
+		Where("document_version_id = ? AND parent_id IS NOT NULL AND status IN ?", versionID, []string{ports.StatusEmbedded, status.EvidenceReady}).
 		Count(&count).Error; err != nil {
 		return err
 	}

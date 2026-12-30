@@ -38,6 +38,8 @@ type cursorState struct {
 	Position     int      `json:"position"`
 	Phase        string   `json:"phase,omitempty"`
 	UnmappedKeys []string `json:"unmappedKeys,omitempty"`
+	StartCursor  string   `json:"startCursor,omitempty"`
+	NextCursor   string   `json:"nextCursor,omitempty"`
 }
 
 type syncCounters struct {
@@ -124,9 +126,10 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 	}
 	defer func() {
 		if retErr != nil && !errors.Is(retErr, errSyncLeaseLost) {
-			// Release our active lease so Asynq retries can reclaim the run
-			// immediately without waiting for syncLease to expire, while keeping
-			// lease_until non-null so ExpireStaleRuns still reaps abandoned runs.
+			// Release our active lease to NULL so Asynq retries can reclaim the
+			// run immediately on any backoff schedule without ExpireStaleRuns
+			// killing the run after the 5-minute crashed-worker grace window.
+			// ExpireStaleRuns still reaps abandoned released runs after 1 hour.
 			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer releaseCancel()
 			now := time.Now().UTC()
@@ -134,7 +137,7 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 				return tenantdb.MustScoped(tx, exec.connector.TenantID).
 					Model(&models.SyncRun{}).
 					Where("id = ? AND status = ? AND attempts = ?", exec.run.ID, StatusRunning, exec.run.Attempts).
-					Updates(map[string]any{"lease_until": &now, "updated_at": now}).Error
+					Updates(map[string]any{"lease_until": nil, "updated_at": now}).Error
 			}); relErr != nil {
 				slog.Warn("datasource worker failed to release sync lease on retryable error",
 					"tenant_id", exec.connector.TenantID,
@@ -147,7 +150,7 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 		}
 		bumpCtx, bumpCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer bumpCancel()
-		if w.db != nil && w.db.Migrator().HasTable(&models.KnowledgeBase{}) {
+		if hasTableCached(w.db, &models.KnowledgeBase{}, "knowledge_bases") {
 			if aclErr := tenantdb.InTx(bumpCtx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
 				return tenantdb.MustScoped(tx, exec.connector.TenantID).
 					Model(&models.KnowledgeBase{}).
@@ -179,7 +182,13 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 				"error", auditErr)
 		}
 	}()
-	manifest, hash, err := port.FetchManifest(ctx, w.fetcher, exec.connector.ID, exec.config, exec.credential)
+	startCursor, err := w.resolveStartCursor(ctx, exec)
+	if err != nil {
+		return err
+	}
+	exec.state.StartCursor = startCursor
+	fetchConfig := configWithCursor(exec.config, startCursor)
+	manifest, hash, err := port.FetchManifest(ctx, w.fetcher, exec.connector.ID, fetchConfig, exec.credential)
 	if err != nil {
 		if IsRetryable(err) {
 			return err
@@ -191,7 +200,7 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 			fmt.Sprintf("manifest contains %d items, above the configured limit of %d", len(manifest.Items), exec.config.MaxItemsPerRun))
 	}
 	if exec.state.ManifestHash != hash || exec.state.Position < 0 || exec.state.Position > len(manifest.Items) {
-		exec.state = cursorState{ManifestHash: hash, Phase: cursorPhaseItems}
+		exec.state = cursorState{ManifestHash: hash, Phase: cursorPhaseItems, StartCursor: startCursor}
 	}
 	if exec.state.Phase == "" {
 		exec.state.Phase = cursorPhaseItems
@@ -235,13 +244,61 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 		return err
 	}
 	exec.state.Phase = cursorPhaseDone
+	finalStatus := finalSyncStatus(exec.counters)
+	if finalStatus == StatusSucceeded || finalStatus == StatusPartial {
+		exec.state.NextCursor = strings.TrimSpace(manifest.NextCursor)
+	}
 	if err := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary); err != nil {
 		if errors.Is(err, errSyncLeaseLost) {
 			return nil
 		}
 		return err
 	}
-	return w.finishRun(ctx, exec.connector, exec.run, finalSyncStatus(exec.counters), exec.state, exec.counters, exec.summary, true)
+	return w.finishRun(ctx, exec.connector, exec.run, finalStatus, exec.state, exec.counters, exec.summary, true)
+}
+
+func (w *Worker) resolveStartCursor(ctx context.Context, exec *syncExecution) (string, error) {
+	if trimmed := strings.TrimSpace(exec.state.StartCursor); trimmed != "" {
+		return trimmed, nil
+	}
+	// If this run already fetched a manifest on an earlier attempt with an
+	// empty start cursor, keep it stable so mid-run retries resume cleanly.
+	if strings.TrimSpace(exec.state.ManifestHash) != "" {
+		return "", nil
+	}
+	if w.db != nil {
+		var prev models.SyncRun
+		err := tenantdb.MustScoped(w.db.WithContext(ctx), exec.connector.TenantID).
+			Select("id, cursor, finished_at").
+			Where("connector_id = ? AND id <> ? AND status IN ?",
+				exec.connector.ID, exec.run.ID, []string{StatusSucceeded, StatusPartial}).
+			Order("finished_at DESC, created_at DESC, id DESC").
+			First(&prev).Error
+		if err == nil {
+			prevState := decodeCursor(prev.Cursor)
+			if next := strings.TrimSpace(prevState.NextCursor); next != "" {
+				return next, nil
+			}
+			return stringFromConfigMap(exec.config.PluginConfig, "cursor"), nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", fmt.Errorf("load previous sync cursor: %w", err)
+		}
+	}
+	return stringFromConfigMap(exec.config.PluginConfig, "cursor"), nil
+}
+
+func configWithCursor(cfg ConnectorConfig, cursor string) ConnectorConfig {
+	if cursor == "" {
+		return cfg
+	}
+	cloned := make(map[string]any, len(cfg.PluginConfig)+1)
+	for k, v := range cfg.PluginConfig {
+		cloned[k] = v
+	}
+	cloned["cursor"] = cursor
+	cfg.PluginConfig = cloned
+	return cfg
 }
 
 func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExecution, Connector, bool, error) {
@@ -249,7 +306,7 @@ func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExec
 		return nil, nil, false, fmt.Errorf("sync task is missing its run identity")
 	}
 	var run models.SyncRun
-	if err := w.db.WithContext(ctx).Where("id = ? AND tenant_id = ? AND connector_id = ?", task.SyncRunID, task.TenantID, task.ConnectorID).First(&run).Error; err != nil {
+	if err := tenantdb.MustScoped(w.db.WithContext(ctx), task.TenantID).Where("id = ? AND connector_id = ?", task.SyncRunID, task.ConnectorID).First(&run).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil, false, nil
 		}
@@ -259,7 +316,7 @@ func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExec
 		return nil, nil, false, nil
 	}
 	var connector models.Connector
-	if err := w.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", task.TenantID, task.ConnectorID).First(&connector).Error; err != nil {
+	if err := tenantdb.MustScoped(w.db.WithContext(ctx), task.TenantID).Where("id = ?", task.ConnectorID).First(&connector).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// The connector and its runs are gone; nothing left to do.
 			return nil, nil, false, nil
@@ -311,6 +368,11 @@ func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExec
 	if err != nil || !claimed {
 		return nil, nil, false, err
 	}
+	// Refresh mutable run fields from the freshly claimed row so retries never
+	// proceed with stale cursor/counter state from before the claim.
+	exec.state = decodeCursor(exec.run.Cursor)
+	exec.counters = countersFrom(exec.run)
+	exec.summary = exec.run.ErrorSummary
 	if cancelled, err := w.cancelRequested(ctx, connector.TenantID, exec.run.ID); err != nil {
 		return nil, nil, false, err
 	} else if cancelled {
@@ -322,30 +384,39 @@ func (w *Worker) prepareExecution(ctx context.Context, task SyncTask) (*syncExec
 func (w *Worker) claimSyncRun(ctx context.Context, run *models.SyncRun) (bool, error) {
 	now := time.Now().UTC()
 	lease := now.Add(syncLease)
-	claim := tenantdb.MustScoped(w.db.WithContext(ctx), run.TenantID).Model(&models.SyncRun{}).
-		Where("id = ? AND (status = ? OR (status = ? AND (lease_until IS NULL OR lease_until <= ?)))",
-			run.ID, StatusPending, StatusRunning, now).
-		Updates(map[string]any{
-			"status": StatusRunning, "lease_until": &lease, "attempts": gorm.Expr("attempts + 1"), "updated_at": now,
-		})
-	if claim.Error != nil {
-		return false, fmt.Errorf("claim sync run: %w", claim.Error)
-	}
-	if claim.RowsAffected == 0 {
-		return false, nil
-	}
-	if run.StartedAt == nil {
-		if err := tenantdb.MustScoped(w.db.WithContext(ctx), run.TenantID).Model(&models.SyncRun{}).
-			Where("id = ? AND started_at IS NULL", run.ID).
-			Update("started_at", &now).Error; err != nil {
-			return false, fmt.Errorf("record sync start: %w", err)
+	claimed := false
+	err := tenantdb.InTx(ctx, w.db, run.TenantID, func(tx *gorm.DB) error {
+		claim := tenantdb.MustScoped(tx, run.TenantID).Model(&models.SyncRun{}).
+			Where("id = ? AND (status = ? OR (status = ? AND (lease_until IS NULL OR lease_until <= ?)))",
+				run.ID, StatusPending, StatusRunning, now).
+			Updates(map[string]any{
+				"status": StatusRunning, "lease_until": &lease, "attempts": gorm.Expr("attempts + 1"), "updated_at": now,
+			})
+		if claim.Error != nil {
+			return fmt.Errorf("claim sync run: %w", claim.Error)
 		}
-		run.StartedAt = &now
-	}
-	run.Status = StatusRunning
-	run.LeaseUntil = &lease
-	run.Attempts++
-	return true, nil
+		if claim.RowsAffected == 0 {
+			return nil
+		}
+		if run.StartedAt == nil {
+			if err := tenantdb.MustScoped(tx, run.TenantID).Model(&models.SyncRun{}).
+				Where("id = ? AND started_at IS NULL", run.ID).
+				Update("started_at", &now).Error; err != nil {
+				return fmt.Errorf("record sync start: %w", err)
+			}
+		}
+		// Re-read the committed row inside the claim transaction so run.Attempts
+		// matches the exact post-increment DB value and never causes spurious
+		// errSyncLeaseLost on saveProgressTx after a concurrent reclaim.
+		var updated models.SyncRun
+		if err := tenantdb.MustScoped(tx, run.TenantID).Where("id = ?", run.ID).Take(&updated).Error; err != nil {
+			return fmt.Errorf("reload claimed sync run: %w", err)
+		}
+		*run = updated
+		claimed = true
+		return nil
+	})
+	return claimed, err
 }
 
 func (w *Worker) syncManifestItems(ctx context.Context, exec *syncExecution, port Connector, manifest Manifest, mappings map[string]*models.ConnectorItem) error {
@@ -477,7 +548,7 @@ func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mappi
 }
 
 func (w *Worker) recordACLSyncAudit(ctx context.Context, exec *syncExecution) error {
-	if w.db == nil || !w.db.Migrator().HasTable(&models.AuditLog{}) {
+	if !hasTableCached(w.db, &models.AuditLog{}, "audit_logs") {
 		return nil
 	}
 	return tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
@@ -588,7 +659,7 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 	if err := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary); err != nil {
 		return err
 	}
-	hasSourceACLTable := w.db.Migrator().HasTable(&models.DocumentSourceACL{})
+	hasSourceACLTable := hasTableCached(w.db, &models.DocumentSourceACL{}, "document_source_acls")
 	for _, mapping := range mappings {
 		if mapping == nil || mapping.Status != ItemActive {
 			continue

@@ -319,6 +319,13 @@ func (c *ExternalParserClient) MaxFileBytes() int64 {
 	return c.maxFileBytes
 }
 
+func (c *ExternalParserClient) Timeout() time.Duration {
+	if c == nil || c.timeout <= 0 {
+		return defaultExternalParserTimeout
+	}
+	return c.timeout
+}
+
 // Supports reports whether this external parser handles the given filename
 // (or fallback MIME type when the filename has no extension).
 func (c *ExternalParserClient) Supports(filename, mimeType string) bool {
@@ -559,7 +566,10 @@ func parseMinerUResponse(raw []byte, source ports.SourceObject, content []byte) 
 	}
 
 	result := baseExternalParseResult(ProviderMinerU, source, content)
-	items, _ := decodeMinerUContentList(doc.ContentList)
+	items, decodeErr := decodeMinerUContentList(doc.ContentList)
+	if decodeErr != nil {
+		return ports.ParseResult{}, fmt.Errorf("decode mineru content_list: %w", decodeErr)
+	}
 
 	var headings headingStack
 	offset := 0
@@ -762,7 +772,17 @@ func parseDoclingResponse(raw []byte, source ports.SourceObject, content []byte)
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return ports.ParseResult{}, fmt.Errorf("decode docling response: %w", err)
 	}
+	statusLower := strings.ToLower(strings.TrimSpace(env.Status))
+	if statusLower != "" && statusLower != "success" && statusLower != "partial_success" {
+		if detail := formatDoclingErrors(env.Errors); detail != "" {
+			return ports.ParseResult{}, fmt.Errorf("docling conversion failed (status=%s): %s", env.Status, detail)
+		}
+		return ports.ParseResult{}, fmt.Errorf("docling conversion failed (status=%s)", env.Status)
+	}
 	if env.Document == nil {
+		if detail := formatDoclingErrors(env.Errors); detail != "" {
+			return ports.ParseResult{}, fmt.Errorf("docling response missing document payload: %s", detail)
+		}
 		return ports.ParseResult{}, fmt.Errorf("docling response missing document payload")
 	}
 	result := baseExternalParseResult(ProviderDocling, source, content)
@@ -1004,7 +1024,32 @@ func parseDoclingResponse(raw []byte, source ports.SourceObject, content []byte)
 			appendMarkdownBlocks(&result, ProviderDocling, md)
 		}
 	}
+	if len(result.Blocks) == 0 && len(env.Errors) > 0 {
+		return ports.ParseResult{}, fmt.Errorf("docling returned no blocks: %s", formatDoclingErrors(env.Errors))
+	}
 	return result, nil
+}
+
+func formatDoclingErrors(errs []any) string {
+	if len(errs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(errs))
+	for _, item := range errs {
+		switch v := item.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		default:
+			if encoded, err := json.Marshal(v); err == nil {
+				if trimmed := strings.TrimSpace(string(encoded)); trimmed != "" && trimmed != "null" {
+					parts = append(parts, trimmed)
+				}
+			}
+		}
+	}
+	return truncateText(strings.Join(parts, "; "), 512)
 }
 
 func decodeDoclingJSON(raw json.RawMessage) (doclingJSONDoc, bool) {
@@ -1242,7 +1287,7 @@ func (h *headingStack) push(level int, title string) {
 }
 
 func (h *headingStack) path() string {
-	return strings.Join(h.levels, " > ")
+	return strings.Join(h.levels, " / ")
 }
 
 func formatLayoutSourcePath(provider string, page int, bbox []float64, confidence *float64) string {
@@ -1381,13 +1426,31 @@ func indexHTMLOpenTag(lower string, pos int, tag string) int {
 	return -1
 }
 
+const (
+	maxHTMLCellSpan  = 64
+	maxHTMLTableCols = 256
+)
+
+type htmlTableCell struct {
+	text    string
+	colspan int
+	rowspan int
+}
+
+type htmlRowSpanCarry struct {
+	remaining int
+	text      string
+}
+
 // parseHTMLTable extracts rows/cells from HTML table markup without external
 // dependencies. It handles <tr>, <th>, <td> (including unclosed HTML5 tags),
-// strips inner markup, and unescapes HTML entities.
+// expands colspan and rowspan so downstream columns never shift, strips inner
+// markup, and unescapes HTML entities.
 func parseHTMLTable(raw string) [][]string {
 	var rows [][]string
 	lower := asciiLower(raw)
 	pos := 0
+	pending := map[int]htmlRowSpanCarry{}
 	for pos < len(raw) {
 		trAbs := indexHTMLOpenTag(lower, pos, "tr")
 		if trAbs < 0 {
@@ -1413,15 +1476,66 @@ func parseHTMLTable(raw string) [][]string {
 			pos = len(raw)
 		}
 		cells := parseHTMLRowCells(rowContent)
-		if len(cells) > 0 {
-			rows = append(rows, cells)
+		if len(cells) == 0 {
+			continue
+		}
+		row := make([]string, 0, len(cells))
+		col := 0
+		emitPendingAt := func(c int) bool {
+			carry, ok := pending[c]
+			if !ok || carry.remaining <= 0 {
+				return false
+			}
+			row = append(row, carry.text)
+			carry.remaining--
+			if carry.remaining == 0 {
+				delete(pending, c)
+			} else {
+				pending[c] = carry
+			}
+			return true
+		}
+		for _, cell := range cells {
+			for col < maxHTMLTableCols && emitPendingAt(col) {
+				col++
+			}
+			for spanIdx := 0; spanIdx < cell.colspan && col < maxHTMLTableCols; spanIdx++ {
+				if spanIdx > 0 && emitPendingAt(col) {
+					col++
+					continue
+				}
+				val := cell.text
+				if spanIdx > 0 {
+					val = ""
+				}
+				row = append(row, val)
+				if cell.rowspan > 1 {
+					pending[col] = htmlRowSpanCarry{remaining: cell.rowspan - 1, text: val}
+				}
+				col++
+			}
+		}
+		maxPendingCol := -1
+		for c, carry := range pending {
+			if carry.remaining > 0 && c > maxPendingCol {
+				maxPendingCol = c
+			}
+		}
+		for col <= maxPendingCol && col < maxHTMLTableCols {
+			if !emitPendingAt(col) {
+				row = append(row, "")
+			}
+			col++
+		}
+		if len(row) > 0 {
+			rows = append(rows, row)
 		}
 	}
 	return rows
 }
 
-func parseHTMLRowCells(rowHTML string) []string {
-	var cells []string
+func parseHTMLRowCells(rowHTML string) []htmlTableCell {
+	var cells []htmlTableCell
 	lower := asciiLower(rowHTML)
 	pos := 0
 	for pos < len(rowHTML) {
@@ -1444,6 +1558,9 @@ func parseHTMLRowCells(rowHTML string) []string {
 		if tagEnd < 0 {
 			break
 		}
+		openTagLower := lower[nextAbs : nextAbs+tagEnd+1]
+		colspan := parseHTMLSpanAttr(openTagLower, "colspan")
+		rowspan := parseHTMLSpanAttr(openTagLower, "rowspan")
 		cellStart := nextAbs + tagEnd + 1
 		cellEnd := strings.Index(lower[cellStart:], closeTag)
 		// Handle omitted HTML5 closing </td>/</th> before the next sibling cell.
@@ -1465,9 +1582,59 @@ func parseHTMLRowCells(rowHTML string) []string {
 			inner = rowHTML[cellStart:]
 			pos = len(rowHTML)
 		}
-		cells = append(cells, cleanTableCell(stripHTMLTags(inner)))
+		cells = append(cells, htmlTableCell{
+			text:    cleanTableCell(stripHTMLTags(inner)),
+			colspan: colspan,
+			rowspan: rowspan,
+		})
 	}
 	return cells
+}
+
+func parseHTMLSpanAttr(openTagLower, attr string) int {
+	n := len(openTagLower)
+	for i := 0; i+len(attr) < n; i++ {
+		if i > 0 && !isHTMLAttrSep(openTagLower[i-1]) {
+			continue
+		}
+		if !strings.HasPrefix(openTagLower[i:], attr) {
+			continue
+		}
+		j := i + len(attr)
+		for j < n && isHTMLAttrSep(openTagLower[j]) {
+			j++
+		}
+		if j >= n || openTagLower[j] != '=' {
+			continue
+		}
+		j++
+		for j < n && isHTMLAttrSep(openTagLower[j]) {
+			j++
+		}
+		if j < n && (openTagLower[j] == '"' || openTagLower[j] == '\'') {
+			j++
+		}
+		start := j
+		for j < n && openTagLower[j] >= '0' && openTagLower[j] <= '9' {
+			j++
+		}
+		if j == start {
+			return 1
+		}
+		v, err := strconv.Atoi(openTagLower[start:j])
+		if err != nil || v <= 1 {
+			return 1
+		}
+		if v > maxHTMLCellSpan {
+			return maxHTMLCellSpan
+		}
+		return v
+	}
+	return 1
+}
+
+func isHTMLAttrSep(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 func stripHTMLTags(s string) string {
@@ -1736,4 +1903,105 @@ func truncateText(value string, limit int) string {
 		return value
 	}
 	return value[:limit]
+}
+
+// enrichExternalTableSheets assigns stable sheet names and SheetMeta entries to
+// structured table blocks produced by an external layout parser and builds
+// corresponding TableRowBatch payloads so Tablehouse materialization keeps
+// working when MinerU/Docling/generic_layout is enabled.
+func enrichExternalTableSheets(result *ports.ParseResult) []ports.TableRowBatch {
+	if result == nil || len(result.Blocks) == 0 {
+		return nil
+	}
+	existingSheets := make(map[string]struct{}, len(result.Sheets))
+	for _, s := range result.Sheets {
+		if s.Name != "" {
+			existingSheets[s.Name] = struct{}{}
+		}
+	}
+	var batches []ports.TableRowBatch
+	tableIdx := 0
+	for i := range result.Blocks {
+		block := &result.Blocks[i]
+		if block.Kind != "table" || block.Table == nil {
+			continue
+		}
+		rows := parseMarkdownTableRows(block.Text)
+		if len(rows) == 0 {
+			continue
+		}
+		tableIdx++
+		sheet := strings.TrimSpace(block.Table.Sheet)
+		if sheet == "" {
+			sheet = fmt.Sprintf("table_%d", tableIdx)
+			block.Table.Sheet = sheet
+		}
+		colCount := block.Table.ColumnCount
+		for _, r := range rows {
+			if len(r) > colCount {
+				colCount = len(r)
+			}
+		}
+		if colCount == 0 {
+			continue
+		}
+		pad := func(r []string) []string {
+			out := make([]string, colCount)
+			copy(out, r)
+			return out
+		}
+		header := pad(rows[0])
+		dataRows := make([][]string, 0, max(len(rows)-1, 0))
+		for _, r := range rows[1:] {
+			dataRows = append(dataRows, pad(r))
+		}
+		if _, exists := existingSheets[sheet]; !exists {
+			existingSheets[sheet] = struct{}{}
+			sampleLimit := min(len(dataRows), 20)
+			samples := make([]string, 0, sampleLimit)
+			for _, r := range dataRows[:sampleLimit] {
+				samples = append(samples, strings.Join(r, " | "))
+			}
+			result.Sheets = append(result.Sheets, ports.SheetMeta{
+				Name:        sheet,
+				Header:      append([]string(nil), header...),
+				TotalRows:   int64(len(dataRows)),
+				ParsedRows:  int64(len(dataRows)),
+				ColumnCount: colCount,
+				HeaderRow:   1,
+				ParseStatus: "parsed",
+				SampleRows:  samples,
+				SourcePath:  block.SourcePath,
+			})
+			result.TotalSheets++
+			result.IndexedSheets++
+			result.TotalRows += int64(len(dataRows))
+			result.IndexedRows += int64(len(dataRows))
+			if result.StorageMode == "" {
+				result.StorageMode = "full"
+			}
+		}
+		if len(dataRows) > 0 {
+			batches = append(batches, ports.TableRowBatch{
+				Sheet:       sheet,
+				Header:      header,
+				RowStart:    2,
+				Rows:        dataRows,
+				ParsedRows:  int64(len(dataRows)),
+				SheetDone:   true,
+				ContentHash: hashExternalTableRows(header, dataRows),
+			})
+		}
+	}
+	return batches
+}
+
+func hashExternalTableRows(header []string, rows [][]string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(strings.Join(header, "\x1f")))
+	for _, r := range rows {
+		_, _ = h.Write([]byte{'\n'})
+		_, _ = h.Write([]byte(strings.Join(r, "\x1f")))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

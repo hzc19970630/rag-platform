@@ -288,3 +288,49 @@ func TestMultiWriterIndexVersionDeletesSupersededVersions(t *testing.T) {
 		t.Fatalf("expected superseded ver-1 to be deleted from external index, got %+v", sink.deleted)
 	}
 }
+
+func TestMultiWriterIndexVersionIdempotentReplayAndCachesHasTable(t *testing.T) {
+	db := openFullMultiDB(t)
+	seedMultiVersion(t, db)
+	// Simulate crash replay after Postgres already promoted chunks to EVIDENCE_READY.
+	if err := db.Model(&models.Chunk{}).Where("document_version_id = ?", "ver-1").
+		Update("status", status.EvidenceReady).Error; err != nil {
+		t.Fatalf("promote chunks: %v", err)
+	}
+
+	sink := &spyExternalSink{}
+	mw := NewMultiWriter(New(db), sink)
+	ctx := tenantdb.WithTenant(context.Background(), "t1")
+
+	if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
+		t.Fatalf("first IndexVersion replay: %v", err)
+	}
+	// Verify HasTable results were cached after the first call.
+	mw.tableMu.RLock()
+	cachedCount := len(mw.tableCache)
+	mw.tableMu.RUnlock()
+	if cachedCount < 4 {
+		t.Fatalf("expected cached HasTable entries, got %d", cachedCount)
+	}
+
+	schemaQueries := 0
+	const cbName = "test:count_schema_queries"
+	if err := db.Callback().Raw().Before("gorm:raw").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && strings.Contains(strings.ToLower(tx.Statement.SQL.String()), "sqlite_master") {
+			schemaQueries++
+		}
+	}); err != nil {
+		t.Fatalf("register raw callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Raw().Remove(cbName) }()
+
+	if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
+		t.Fatalf("second IndexVersion replay: %v", err)
+	}
+	if schemaQueries != 0 {
+		t.Fatalf("expected 0 HasTable catalog queries after warm cache, got %d", schemaQueries)
+	}
+	if len(sink.indexed) != 2 {
+		t.Fatalf("expected both IndexVersion replays to mirror chunks, got %d batches", len(sink.indexed))
+	}
+}

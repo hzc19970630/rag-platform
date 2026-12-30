@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -91,6 +92,7 @@ func (s *Service) effectiveRetentionWindow(ctx context.Context, tenantID, knowle
 
 func (s *Service) softDelete(ctx context.Context, document models.Document, actorID string) error {
 	if document.DeletedAt != nil {
+		s.deleteDocumentFromIndex(ctx, document)
 		return s.invalidateDeletedDocument(ctx, document)
 	}
 	retentionWindow := s.effectiveRetentionWindow(ctx, document.TenantID, document.KnowledgeBaseID)
@@ -100,7 +102,67 @@ func (s *Service) softDelete(ctx context.Context, document models.Document, acto
 	if err != nil {
 		return fmt.Errorf("delete document: %w", err)
 	}
+	s.deleteDocumentFromIndex(ctx, document)
 	return s.invalidateDeletedDocument(ctx, document)
+}
+
+// deleteDocumentFromIndex removes all versions of a soft-deleted document from
+// derived external search indexes (best-effort) so deleted documents are never
+// served by search engines that do not join documents.deleted_at.
+func (s *Service) deleteDocumentFromIndex(ctx context.Context, document models.Document) {
+	if s.index == nil {
+		return
+	}
+	var versionIDs []string
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), document.TenantID).
+		Model(&models.DocumentVersion{}).
+		Where("document_id = ?", document.ID).
+		Pluck("id", &versionIDs).Error; err != nil {
+		slog.Warn("index_delete_load_versions_failed", "document_id", document.ID, "error", err)
+		if document.LatestVersionID != "" {
+			versionIDs = []string{document.LatestVersionID}
+		}
+	}
+	indexCtx := tenantdb.WithTenant(ctx, document.TenantID)
+	for _, versionID := range versionIDs {
+		if versionID == "" {
+			continue
+		}
+		if err := s.index.DeleteVersion(indexCtx, versionID); err != nil {
+			slog.Warn("index_delete_failed", "document_id", document.ID, "document_version_id", versionID, "error", err)
+		}
+	}
+}
+
+// syncVersionIndex refreshes one published document version in external search
+// indexes (best-effort) after restore, rollback, or metadata/ACL updates.
+func (s *Service) syncVersionIndex(ctx context.Context, tenantID, documentID, versionID string) {
+	if s.index == nil || versionID == "" {
+		return
+	}
+	if err := s.index.IndexVersion(tenantdb.WithTenant(ctx, tenantID), versionID); err != nil {
+		slog.Warn("index_sync_failed", "document_id", documentID, "document_version_id", versionID, "error", err)
+	}
+}
+
+// syncDocumentIndex refreshes a live EVIDENCE_READY document's latest version
+// in external search indexes (best-effort) after folder/tag metadata changes.
+func (s *Service) syncDocumentIndex(ctx context.Context, tenantID, documentID string) {
+	if s.index == nil || documentID == "" {
+		return
+	}
+	var doc models.Document
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Select("id, status, latest_version_id, deleted_at").
+		Where("id = ?", documentID).
+		First(&doc).Error; err != nil {
+		slog.Warn("index_sync_load_document_failed", "document_id", documentID, "error", err)
+		return
+	}
+	if doc.DeletedAt != nil || doc.Status != StatusEvidenceReady || doc.LatestVersionID == "" {
+		return
+	}
+	s.syncVersionIndex(ctx, tenantID, doc.ID, doc.LatestVersionID)
 }
 
 // invalidateDeletedDocument hides wiki pages and graph snapshots sourced from
@@ -213,6 +275,9 @@ func (s *Service) Restore(ctx context.Context, principal authz.Principal, docume
 	var restored models.Document
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).First(&restored, "id = ?", document.ID).Error; err != nil {
 		return models.Document{}, err
+	}
+	if restored.Status == StatusEvidenceReady && restored.LatestVersionID != "" {
+		s.syncVersionIndex(ctx, principal.TenantID, restored.ID, restored.LatestVersionID)
 	}
 	return restored, nil
 }

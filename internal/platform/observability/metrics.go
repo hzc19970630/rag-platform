@@ -7,6 +7,7 @@ package observability
 import (
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,13 +15,18 @@ import (
 	"time"
 )
 
+type seriesMeta struct {
+	name   string
+	labels map[string]string
+}
+
 type Registry struct {
-	mu        sync.Mutex
-	counters  map[string]int64
-	gauges    map[string]float64
-	timings   map[string]*Timing
-	labelSets map[string]map[string]string
-	started   time.Time
+	mu       sync.Mutex
+	counters map[string]int64
+	gauges   map[string]float64
+	timings  map[string]*Timing
+	series   map[string]seriesMeta
+	started  time.Time
 }
 
 type Timing struct {
@@ -39,11 +45,11 @@ var defaultRegistry = New()
 
 func New() *Registry {
 	return &Registry{
-		counters:  map[string]int64{},
-		gauges:    map[string]float64{},
-		timings:   map[string]*Timing{},
-		labelSets: map[string]map[string]string{},
-		started:   time.Now(),
+		counters: map[string]int64{},
+		gauges:   map[string]float64{},
+		timings:  map[string]*Timing{},
+		series:   map[string]seriesMeta{},
+		started:  time.Now(),
 	}
 }
 
@@ -59,38 +65,44 @@ func Labels(kv ...string) map[string]string {
 	return labels
 }
 
-func (r *Registry) recordLabelsLocked(key string, labels map[string]string) {
-	if len(labels) == 0 {
+func (r *Registry) recordSeriesLocked(key, name string, labels map[string]string) {
+	if _, exists := r.series[key]; exists {
 		return
 	}
-	if _, exists := r.labelSets[key]; exists {
-		return
+	var copied map[string]string
+	if len(labels) > 0 {
+		copied = make(map[string]string, len(labels))
+		for k, v := range labels {
+			copied[k] = v
+		}
 	}
-	copied := make(map[string]string, len(labels))
-	for k, v := range labels {
-		copied[k] = v
-	}
-	r.labelSets[key] = copied
+	r.series[key] = seriesMeta{name: name, labels: copied}
 }
 
 func (r *Registry) Inc(name string, labels map[string]string) {
 	key := metricKey(name, labels)
 	r.mu.Lock()
-	r.recordLabelsLocked(key, labels)
-	r.counters[key]++
+	r.recordSeriesLocked(key, name, labels)
+	if r.counters[key] < math.MaxInt64 {
+		r.counters[key]++
+	}
 	r.mu.Unlock()
 }
 
 // Add increments a counter by a batch size. It mirrors metrics.Adder so the
 // projection cache can report package counts in one lock acquisition.
 func (r *Registry) Add(name string, value int64, labels map[string]string) {
-	if value == 0 {
+	if value <= 0 {
 		return
 	}
 	key := metricKey(name, labels)
 	r.mu.Lock()
-	r.recordLabelsLocked(key, labels)
-	r.counters[key] += value
+	r.recordSeriesLocked(key, name, labels)
+	if r.counters[key] > math.MaxInt64-value {
+		r.counters[key] = math.MaxInt64
+	} else {
+		r.counters[key] += value
+	}
 	r.mu.Unlock()
 }
 
@@ -100,16 +112,19 @@ func (r *Registry) Add(name string, value int64, labels map[string]string) {
 func (r *Registry) SetGauge(name string, labels map[string]string, value float64) {
 	key := metricKey(name, labels)
 	r.mu.Lock()
-	r.recordLabelsLocked(key, labels)
+	r.recordSeriesLocked(key, name, labels)
 	r.gauges[key] = value
 	r.mu.Unlock()
 }
 
 func (r *Registry) Observe(name string, duration time.Duration, labels map[string]string) {
+	if duration < 0 {
+		duration = 0
+	}
 	key := metricKey(name, labels)
 	milliseconds := float64(duration.Microseconds()) / 1000.0
 	r.mu.Lock()
-	r.recordLabelsLocked(key, labels)
+	r.recordSeriesLocked(key, name, labels)
 	timing, ok := r.timings[key]
 	if !ok {
 		timing = &Timing{Buckets: make([]int64, len(timingBucketBoundsMS))}
@@ -130,13 +145,20 @@ func (r *Registry) Observe(name string, duration time.Duration, labels map[strin
 
 func (r *Registry) Snapshot() map[string]any {
 	r.mu.Lock()
+	displayKey := func(canonicalKey string) string {
+		if meta, ok := r.series[canonicalKey]; ok {
+			return snapshotMetricKey(meta.name, meta.labels)
+		}
+		name, labels := splitMetricKey(canonicalKey)
+		return snapshotMetricKey(name, labels)
+	}
 	counters := make(map[string]int64, len(r.counters))
 	for key, value := range r.counters {
-		counters[key] = value
+		counters[displayKey(key)] = value
 	}
 	gauges := make(map[string]float64, len(r.gauges))
 	for key, value := range r.gauges {
-		gauges[key] = value
+		gauges[displayKey(key)] = value
 	}
 	timings := make(map[string]any, len(r.timings))
 	for key, value := range r.timings {
@@ -147,7 +169,7 @@ func (r *Registry) Snapshot() map[string]any {
 		if value.Count > 0 {
 			entry["avgMs"] = round(value.SumMS / float64(value.Count))
 		}
-		timings[key] = entry
+		timings[displayKey(key)] = entry
 	}
 	started := r.started
 	r.mu.Unlock()
@@ -159,7 +181,37 @@ func (r *Registry) Snapshot() map[string]any {
 	}
 }
 
+// metricKey constructs a collision-free length-prefixed canonical internal key
+// separated by NUL bytes so arbitrary label values containing ',', '=', '{',
+// '}', or '\x00' can never collide across distinct label sets.
 func metricKey(name string, labels map[string]string) string {
+	var b strings.Builder
+	b.WriteString(strconv.Itoa(len(name)))
+	b.WriteByte(':')
+	b.WriteString(name)
+	if len(labels) == 0 {
+		return b.String()
+	}
+	keys := make([]string, 0, len(labels))
+	for key := range labels {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		val := labels[key]
+		b.WriteByte('\x00')
+		b.WriteString(strconv.Itoa(len(key)))
+		b.WriteByte(':')
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(strconv.Itoa(len(val)))
+		b.WriteByte(':')
+		b.WriteString(val)
+	}
+	return b.String()
+}
+
+func snapshotMetricKey(name string, labels map[string]string) string {
 	if len(labels) == 0 {
 		return name
 	}
@@ -170,13 +222,29 @@ func metricKey(name string, labels map[string]string) string {
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%s", key, labels[key]))
+		val := labels[key]
+		if strings.ContainsAny(val, ",={}\\\"\n\r\x00") || strings.ContainsAny(key, ",={}\\\"\n\r\x00") {
+			parts = append(parts, fmt.Sprintf("%s=%s", key, strconv.Quote(val)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=%s", key, val))
+		}
 	}
 	return name + "{" + strings.Join(parts, ",") + "}"
 }
 
 func round(value float64) float64 {
-	return float64(int64(value*1000+0.5)) / 1000
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return value
+	}
+	scaled := value * 1000
+	if math.IsInf(scaled, 0) {
+		return value
+	}
+	rounded := math.Round(scaled) / 1000
+	if rounded == 0 {
+		return 0
+	}
+	return rounded
 }
 
 // WritePrometheus renders the process-local registry in the Prometheus text
@@ -199,19 +267,22 @@ func (r *Registry) WritePrometheus(writer io.Writer) error {
 		copied.Buckets = append([]int64(nil), value.Buckets...)
 		timings[key] = copied
 	}
-	labelSets := make(map[string]map[string]string, len(r.labelSets))
-	for key, labels := range r.labelSets {
-		copied := make(map[string]string, len(labels))
-		for k, v := range labels {
-			copied[k] = v
+	series := make(map[string]seriesMeta, len(r.series))
+	for key, meta := range r.series {
+		var copiedLabels map[string]string
+		if len(meta.labels) > 0 {
+			copiedLabels = make(map[string]string, len(meta.labels))
+			for k, v := range meta.labels {
+				copiedLabels[k] = v
+			}
 		}
-		labelSets[key] = copied
+		series[key] = seriesMeta{name: meta.name, labels: copiedLabels}
 	}
 	r.mu.Unlock()
 
 	resolveKey := func(key string) (string, map[string]string) {
-		if labels, ok := labelSets[key]; ok {
-			return metricNameFromKey(key), labels
+		if meta, ok := series[key]; ok {
+			return meta.name, meta.labels
 		}
 		return splitMetricKey(key)
 	}
@@ -219,7 +290,7 @@ func (r *Registry) WritePrometheus(writer io.Writer) error {
 	var lines []string
 	declared := map[string]bool{}
 
-	for _, group := range groupKeysByMetric(gauges) {
+	for _, group := range groupKeysByMetric(gauges, series) {
 		if !declared[group.name] {
 			lines = append(lines, "# TYPE "+group.name+" gauge")
 			declared[group.name] = true
@@ -230,7 +301,7 @@ func (r *Registry) WritePrometheus(writer io.Writer) error {
 		}
 	}
 
-	for _, group := range groupKeysByMetric(counters) {
+	for _, group := range groupKeysByMetric(counters, series) {
 		if !declared[group.name] {
 			lines = append(lines, "# TYPE "+group.name+" counter")
 			declared[group.name] = true
@@ -241,7 +312,7 @@ func (r *Registry) WritePrometheus(writer io.Writer) error {
 		}
 	}
 
-	timingGroups := groupKeysByMetric(timings)
+	timingGroups := groupKeysByMetric(timings, series)
 	// Pass 1: emit all histogram families contiguously (never interleaving
 	// # TYPE <name>_max gauge mid-histogram across multiple label sets).
 	for _, group := range timingGroups {
@@ -290,10 +361,13 @@ type metricGroup struct {
 	keys []string
 }
 
-func groupKeysByMetric[V any](series map[string]V) []metricGroup {
+func groupKeysByMetric[V any](series map[string]V, meta map[string]seriesMeta) []metricGroup {
 	byName := make(map[string][]string)
 	for key := range series {
 		name := metricNameFromKey(key)
+		if m, ok := meta[key]; ok {
+			name = m.name
+		}
 		byName[name] = append(byName[name], key)
 	}
 	names := make([]string, 0, len(byName))
@@ -311,6 +385,11 @@ func groupKeysByMetric[V any](series map[string]V) []metricGroup {
 }
 
 func metricNameFromKey(key string) string {
+	if colon := strings.IndexByte(key, ':'); colon > 0 {
+		if n, err := strconv.Atoi(key[:colon]); err == nil && colon+1+n <= len(key) {
+			return key[colon+1 : colon+1+n]
+		}
+	}
 	if open := strings.IndexByte(key, '{'); open >= 0 && strings.HasSuffix(key, "}") {
 		return key[:open]
 	}

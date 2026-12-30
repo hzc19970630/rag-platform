@@ -123,3 +123,45 @@ func TestAskTableSQLFallsBackAndRejectsUnsafePlans(t *testing.T) {
 		t.Fatalf("no planner = %+v, %v", noPlanner, err)
 	}
 }
+
+func TestAskTableSQLRangeFilters(t *testing.T) {
+	header := []string{"订单号", "客户", "数量"}
+	for _, op := range []string{"gt", "gte", "lt", "lte"} {
+		raw := `{"operation":"sum","column":"数量","filters":[{"column":"数量","op":"` + op + `","value":"10.5"}],"confidence":0.95}`
+		plan, err := parseTableAskSQLPlan(raw, header, 50)
+		if err != nil {
+			t.Fatalf("parseTableAskSQLPlan(%s) rejected valid range filter: %v", op, err)
+		}
+		if len(plan.Filters) != 1 || plan.Filters[0].Op != op || plan.Filters[0].Value != "10.5" {
+			t.Fatalf("parsed plan(%s) = %+v", op, plan)
+		}
+		compiled, err := compileColumnarPlan(header, plan)
+		if err != nil {
+			t.Fatalf("compileColumnarPlan(%s): %v", op, err)
+		}
+		if !strings.Contains(compiled.SQL, "TRY_CAST") {
+			t.Fatalf("compiled SQL(%s) = %q, want TRY_CAST range predicate", op, compiled.SQL)
+		}
+	}
+
+	// Non-numeric and non-finite range filter values must be rejected cleanly.
+	for _, badVal := range []string{"abc", "NaN", "Inf", "-Inf"} {
+		raw := `{"operation":"sum","column":"数量","filters":[{"column":"数量","op":"gte","value":"` + badVal + `"}],"confidence":0.95}`
+		if _, err := parseTableAskSQLPlan(raw, header, 50); err == nil {
+			t.Fatalf("expected non-finite numeric filter %q to be rejected", badVal)
+		}
+	}
+
+	// End-to-end AskTableSQL preview with range filter succeeds without falling back.
+	chatter := &scriptedChatter{reply: `{"operation":"sum","column":"数量","filters":[{"column":"数量","op":"gte","value":"2"}],"confidence":0.95}`}
+	service, _ := newTableSQLFixture(t, chatter)
+	preview, err := service.AskTableSQL(context.Background(), ownerPrincipal(), "kb-a", TableAskSQLInput{
+		Question: "数量大于等于2的总和是多少", AssetID: "asset-orders", Preview: true,
+	})
+	if err != nil {
+		t.Fatalf("AskTableSQL range preview: %v", err)
+	}
+	if preview.Fallback || !strings.Contains(preview.SQL, ">=") {
+		t.Fatalf("range filter preview unexpectedly fell back or dropped operator: %+v", preview)
+	}
+}

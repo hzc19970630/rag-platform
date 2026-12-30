@@ -236,6 +236,26 @@ func (s *Service) UpdateFolder(ctx context.Context, principal authz.Principal, f
 		if err := s.bumpAuthorization(ctx, principal.TenantID); err != nil {
 			return models.Folder{}, err
 		}
+		if s.index != nil {
+			updatedFolder, loadErr := s.loadFolderByID(ctx, principal.TenantID, folder.ID)
+			if loadErr == nil {
+				var folderIDs []string
+				if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+					Model(&models.Folder{}).
+					Where("knowledge_base_id = ? AND path LIKE ?", updatedFolder.KnowledgeBaseID, updatedFolder.Path+"%").
+					Pluck("id", &folderIDs).Error; err == nil && len(folderIDs) > 0 {
+					var docs []models.Document
+					if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+						Select("id, latest_version_id").
+						Where("knowledge_base_id = ? AND folder_id IN ? AND deleted_at IS NULL AND status = ?", updatedFolder.KnowledgeBaseID, folderIDs, StatusEvidenceReady).
+						Find(&docs).Error; err == nil {
+						for _, doc := range docs {
+							s.syncVersionIndex(ctx, principal.TenantID, doc.ID, doc.LatestVersionID)
+						}
+					}
+				}
+			}
+		}
 	}
 	return s.loadFolderByID(ctx, principal.TenantID, folder.ID)
 }
@@ -464,6 +484,7 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 		return fmt.Errorf("%w: folder contents changed concurrently during delete authorization", apperror.ErrConflict)
 	}
 	for _, document := range deletedDocuments {
+		s.deleteDocumentFromIndex(ctx, document)
 		if err := s.invalidateDeletedDocument(ctx, document); err != nil {
 			return err
 		}

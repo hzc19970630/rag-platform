@@ -8,6 +8,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -27,7 +28,68 @@ const (
 	maxPathACLRules         = 100
 	maxPrincipalsPerItem    = 200
 	maxUnmappedKeysReported = 50
+	maxTableCacheDBs        = 128
 )
+
+var (
+	// aclUserBatchSize caps IN-clause bind parameters when loading tenant users
+	// so large tenants (>65,535 users) never hit PostgreSQL's 65,535 param limit.
+	aclUserBatchSize = 1000
+
+	tablePresenceCache = struct {
+		mu   sync.RWMutex
+		byDB map[any]map[string]bool
+	}{
+		byDB: make(map[any]map[string]bool),
+	}
+)
+
+func dbCacheIdentity(db *gorm.DB) any {
+	if db == nil {
+		return nil
+	}
+	if sqlDB, err := db.DB(); err == nil && sqlDB != nil {
+		return sqlDB
+	}
+	if db.Config != nil {
+		return db.Config
+	}
+	return db
+}
+
+// hasTableCached memoizes positive Migrator().HasTable checks per underlying
+// database pool so sync runs do not issue repeated information_schema queries
+// (including once per document in reconcileDocumentSourceACLsTx), while still
+// discovering tables migrated lazily in unit tests.
+func hasTableCached(db *gorm.DB, model any, tableName string) bool {
+	if db == nil {
+		return false
+	}
+	id := dbCacheIdentity(db)
+	if id != nil {
+		tablePresenceCache.mu.RLock()
+		if tables, ok := tablePresenceCache.byDB[id]; ok && tables[tableName] {
+			tablePresenceCache.mu.RUnlock()
+			return true
+		}
+		tablePresenceCache.mu.RUnlock()
+	}
+	if !db.Migrator().HasTable(model) {
+		return false
+	}
+	if id != nil {
+		tablePresenceCache.mu.Lock()
+		if _, ok := tablePresenceCache.byDB[id]; !ok {
+			if len(tablePresenceCache.byDB) >= maxTableCacheDBs {
+				tablePresenceCache.byDB = make(map[any]map[string]bool, 16)
+			}
+			tablePresenceCache.byDB[id] = make(map[string]bool, 8)
+		}
+		tablePresenceCache.byDB[id][tableName] = true
+		tablePresenceCache.mu.Unlock()
+	}
+	return true
+}
 
 // SourceACLPrincipal describes one subject entry emitted by a remote source or
 // configured on a connector path rule.
@@ -474,7 +536,7 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 	if db == nil || strings.TrimSpace(tenantID) == "" {
 		return res, nil
 	}
-	if db.Migrator().HasTable(&models.Department{}) {
+	if hasTableCached(db, &models.Department{}, "departments") {
 		var depts []models.Department
 		if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).
 			Select("id, name, external_group_key").
@@ -489,7 +551,7 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 			}
 		}
 	}
-	if db.Migrator().HasTable(&models.SCIMGroup{}) {
+	if hasTableCached(db, &models.SCIMGroup{}, "scim_groups") {
 		var groups []models.SCIMGroup
 		if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).
 			Select("id, external_id, display_name").
@@ -509,7 +571,7 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 			}
 		}
 	}
-	if db.Migrator().HasTable(&models.Membership{}) {
+	if hasTableCached(db, &models.Membership{}, "memberships") {
 		var memberships []models.Membership
 		if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).
 			Select("user_id").
@@ -526,21 +588,31 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 				userIDs = append(userIDs, m.UserID)
 			}
 		}
-		if len(userIDs) > 0 && db.Migrator().HasTable(&models.User{}) {
-			var users []models.User
-			if err := db.WithContext(ctx).Select("id, email, display_name").Where("id IN ?", userIDs).Find(&users).Error; err != nil {
-				return nil, fmt.Errorf("load tenant user emails for acl resolver: %w", err)
+		if len(userIDs) > 0 && hasTableCached(db, &models.User{}, "users") {
+			batchSize := aclUserBatchSize
+			if batchSize <= 0 || batchSize > 1000 {
+				batchSize = 1000
 			}
-			for _, u := range users {
-				if email := strings.ToLower(strings.TrimSpace(u.Email)); email != "" {
-					res.userByEmail[email] = u.ID
+			for start := 0; start < len(userIDs); start += batchSize {
+				end := start + batchSize
+				if end > len(userIDs) {
+					end = len(userIDs)
 				}
-				name := strings.TrimSpace(u.DisplayName)
-				if name == "" {
-					name = strings.TrimSpace(u.Email)
+				var users []models.User
+				if err := db.WithContext(ctx).Select("id, email, display_name").Where("id IN ?", userIDs[start:end]).Find(&users).Error; err != nil {
+					return nil, fmt.Errorf("load tenant user emails for acl resolver: %w", err)
 				}
-				if name != "" {
-					res.userNameByID[u.ID] = name
+				for _, u := range users {
+					if email := strings.ToLower(strings.TrimSpace(u.Email)); email != "" {
+						res.userByEmail[email] = u.ID
+					}
+					name := strings.TrimSpace(u.DisplayName)
+					if name == "" {
+						name = strings.TrimSpace(u.Email)
+					}
+					if name != "" {
+						res.userNameByID[u.ID] = name
+					}
 				}
 			}
 		}
@@ -899,7 +971,7 @@ func (r *tenantPrincipalResolver) resolveItemGrants(cfg *ACLMappingConfig, item 
 // reconcileConnectorFolderACLs syncs connector-managed folder_acl_entries on
 // targetFolderID while strictly preserving manual admin entries.
 func reconcileConnectorFolderACLs(ctx context.Context, db *gorm.DB, tenantID, knowledgeBaseID, connectorID, folderID string, desired []resolvedGrant) (bool, error) {
-	if db == nil || !db.Migrator().HasTable(&models.FolderACLEntry{}) || strings.TrimSpace(folderID) == "" {
+	if db == nil || !hasTableCached(db, &models.FolderACLEntry{}, "folder_acl_entries") || strings.TrimSpace(folderID) == "" {
 		return false, nil
 	}
 	now := time.Now().UTC()
@@ -991,7 +1063,7 @@ func revokeConnectorFolderACLs(ctx context.Context, db *gorm.DB, tenantID, conne
 }
 
 func revokeConnectorFolderACLsTx(tx *gorm.DB, tenantID, connectorID string) (int64, error) {
-	if tx == nil || !tx.Migrator().HasTable(&models.FolderACLEntry{}) {
+	if tx == nil || !hasTableCached(tx, &models.FolderACLEntry{}, "folder_acl_entries") {
 		return 0, nil
 	}
 	res := tenantdb.MustScoped(tx, tenantID).
@@ -1012,7 +1084,7 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 	}
 	changed := false
 	docIDSet := map[string]struct{}{}
-	if tx.Migrator().HasTable(&models.ConnectorItem{}) {
+	if hasTableCached(tx, &models.ConnectorItem{}, "connector_items") {
 		var itemDocIDs []string
 		if err := tenantdb.MustScoped(tx, tenantID).
 			Model(&models.ConnectorItem{}).
@@ -1033,7 +1105,7 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 			return false, fmt.Errorf("clear connector item acl hashes: %w", err)
 		}
 	}
-	hasSourceACL := tx.Migrator().HasTable(&models.DocumentSourceACL{})
+	hasSourceACL := hasTableCached(tx, &models.DocumentSourceACL{}, "document_source_acls")
 	if hasSourceACL {
 		var aclDocIDs []string
 		if err := tenantdb.MustScoped(tx, tenantID).
@@ -1058,7 +1130,7 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 			changed = true
 		}
 	}
-	if len(docIDSet) > 0 && tx.Migrator().HasTable(&models.Document{}) {
+	if len(docIDSet) > 0 && hasTableCached(tx, &models.Document{}, "documents") {
 		docIDs := make([]string, 0, len(docIDSet))
 		for id := range docIDSet {
 			docIDs = append(docIDs, id)
@@ -1092,7 +1164,7 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 // reconcileDocumentSourceACLsTx atomically enables source_acl_enforced on the
 // document and syncs its exact document_source_acls grant set in O(K).
 func reconcileDocumentSourceACLsTx(tx *gorm.DB, tenantID, knowledgeBaseID, connectorID, documentID string, desired []resolvedGrant, now time.Time) (bool, error) {
-	if tx == nil || !tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
+	if tx == nil || !hasTableCached(tx, &models.DocumentSourceACL{}, "document_source_acls") {
 		return false, nil
 	}
 	changed := false

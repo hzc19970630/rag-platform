@@ -181,9 +181,6 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 		if len(chunks) == 0 {
 			return apperror.Terminalf("empty_document", "no embedded chunks to index")
 		}
-		if err := w.indexWriter.IndexVersion(ctx, version.ID); err != nil {
-			return fmt.Errorf("keyword_index_error: %w", err)
-		}
 		if err := tx.Table("knowledge_bases").Select("acl_version").Where("id = ?", version.KnowledgeBaseID).Scan(&knowledgeBase).Error; err != nil {
 			return fmt.Errorf("load knowledge base acl: %w", err)
 		}
@@ -225,6 +222,14 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 	})
 	if err != nil {
 		return err
+	}
+	// Run derived/external index publication strictly AFTER the PostgreSQL
+	// transaction commits so FOR UPDATE locks are never held across external
+	// search HTTP I/O. Retries after a transient external index failure are
+	// idempotent because both Postgres and external IndexVersion accept
+	// EVIDENCE_READY chunks.
+	if err := w.indexWriter.IndexVersion(tenantdb.WithTenant(ctx, version.TenantID), version.ID); err != nil {
+		return fmt.Errorf("keyword_index_error: %w", err)
 	}
 	w.triggerProjection(ctx, version.TenantID, version.KnowledgeBaseID, packageID, knowledgeBase.ACLVersion)
 	return nil

@@ -231,7 +231,11 @@ func (c *HTTPPluginConnector) doPluginHTTP(ctx context.Context, fetcher *Fetcher
 			retryAfter      string
 			oversized       bool
 		)
-		callErr := guard.Do(ctx, func(callCtx context.Context) error {
+		// Each retry attempt gets a fresh timeout bounded by the parent ctx so
+		// an attempt that timed out does not leave subsequent attempts with an
+		// already-expired context.
+		attemptCtx, attemptCancel := c.pluginContext(ctx)
+		callErr := guard.Do(attemptCtx, func(callCtx context.Context) error {
 			var bodyReader io.Reader
 			if len(payload) > 0 {
 				bodyReader = bytes.NewReader(payload)
@@ -287,6 +291,7 @@ func (c *HTTPPluginConnector) doPluginHTTP(ctx context.Context, fetcher *Fetcher
 			retryAfter = response.Header.Get("Retry-After")
 			return resilience.ProviderStatusError(response.StatusCode, "")
 		})
+		attemptCancel()
 
 		if callErr == nil {
 			return respBody, respContentType, nil
@@ -432,10 +437,8 @@ func (c *HTTPPluginConnector) FetchSchema(ctx context.Context) (map[string]any, 
 		}
 		schemaPath = defaultPluginSchemaPath
 	}
-	reqCtx, cancel := c.pluginContext(ctx)
-	defer cancel()
 	body, _, err := c.doPluginHTTP(
-		reqCtx, nil, c.descriptor.Type, http.MethodGet, schemaPath, "application/json",
+		ctx, nil, c.descriptor.Type, http.MethodGet, schemaPath, "application/json",
 		nil, 0, maxPluginSchemaBytes,
 	)
 	if err != nil {
@@ -453,8 +456,6 @@ func (c *HTTPPluginConnector) FetchSchema(ctx context.Context) (map[string]any, 
 
 func (c *HTTPPluginConnector) TestConnection(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (TestResult, error) {
 	started := time.Now()
-	reqCtx, cancel := c.pluginContext(ctx)
-	defer cancel()
 	payload, err := json.Marshal(pluginRequestEnvelope{
 		ConnectorID: connectorID,
 		Config:      config.PluginConfig,
@@ -473,7 +474,7 @@ func (c *HTTPPluginConnector) TestConnection(ctx context.Context, fetcher *Fetch
 		testPath = "/v2/test"
 	}
 	body, _, err := c.doPluginRequest(
-		reqCtx, fetcher, connectorID, testPath, "application/json",
+		ctx, fetcher, connectorID, testPath, "application/json",
 		payload, config.RequestsPerSecond, maxBytes,
 	)
 	checkedAt := time.Now().UTC()
@@ -512,8 +513,6 @@ func (c *HTTPPluginConnector) FetchManifest(ctx context.Context, fetcher *Fetche
 }
 
 func (c *HTTPPluginConnector) fetchManifestV1(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error) {
-	reqCtx, cancel := c.pluginContext(ctx)
-	defer cancel()
 	payload, err := json.Marshal(pluginRequestEnvelope{
 		ConnectorID: connectorID,
 		Config:      config.PluginConfig,
@@ -528,7 +527,7 @@ func (c *HTTPPluginConnector) fetchManifestV1(ctx context.Context, fetcher *Fetc
 		maxBytes = fetcher.MaxManifestBytes()
 	}
 	body, _, err := c.doPluginRequest(
-		reqCtx, fetcher, connectorID, "/v1/manifest", "application/json",
+		ctx, fetcher, connectorID, "/v1/manifest", "application/json",
 		payload, config.RequestsPerSecond, maxBytes,
 	)
 	if err != nil {
@@ -597,7 +596,6 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 	lastNextCursor := ""
 
 	for page := 0; page < maxPages; page++ {
-		pageCtx, cancel := c.pluginContext(ctx)
 		payload, err := json.Marshal(pluginV2ManifestRequest{
 			ConnectorID: connectorID,
 			Config:      config.PluginConfig,
@@ -608,14 +606,12 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 			Since:       since,
 		})
 		if err != nil {
-			cancel()
 			return Manifest{}, "", fmt.Errorf("encode plugin v2 manifest request: %w", err)
 		}
 		body, _, err := c.doPluginRequest(
-			pageCtx, fetcher, connectorID, "/v2/manifest", "application/json",
+			ctx, fetcher, connectorID, "/v2/manifest", "application/json",
 			payload, config.RequestsPerSecond, maxBytes,
 		)
-		cancel()
 		if err != nil {
 			return Manifest{}, "", fmt.Errorf("plugin %s fetch v2 manifest page %d: %w", c.descriptor.Type, page+1, err)
 		}
@@ -747,8 +743,6 @@ func stringFromConfigMap(cfg map[string]any, key string) string {
 }
 
 func (c *HTTPPluginConnector) FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, item ManifestItem, credential *Credentials) (RemoteFile, error) {
-	reqCtx, cancel := c.pluginContext(ctx)
-	defer cancel()
 	itemCopy := item
 	payload, err := json.Marshal(pluginRequestEnvelope{
 		ConnectorID: connectorID,
@@ -768,7 +762,7 @@ func (c *HTTPPluginConnector) FetchFile(ctx context.Context, fetcher *Fetcher, c
 		fetchPath = "/v2/fetch"
 	}
 	body, contentType, err := c.doPluginRequest(
-		reqCtx, fetcher, connectorID, fetchPath, "*/*",
+		ctx, fetcher, connectorID, fetchPath, "*/*",
 		payload, config.RequestsPerSecond, maxBytes,
 	)
 	if err != nil {

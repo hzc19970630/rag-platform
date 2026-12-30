@@ -422,13 +422,13 @@ func validateRange(field Field, value float64, integer bool) error {
 }
 
 func validateChunkingRelations(values map[string]any) error {
-	size, hasSize := values["size"]
-	if !hasSize {
-		return nil
-	}
-	sizeValue, ok := size.(int64)
-	if !ok {
-		return nil
+	sizeValue := int64(IntDefault("size"))
+	if size, hasSize := values["size"]; hasSize {
+		parsed, ok := size.(int64)
+		if !ok {
+			return nil
+		}
+		sizeValue = parsed
 	}
 	if overlap, ok := values["overlap"].(int64); ok && overlap >= sizeValue {
 		return apperror.Invalidf("overlap must be smaller than size, got %d and %d", overlap, sizeValue)

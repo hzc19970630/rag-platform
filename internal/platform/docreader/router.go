@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 )
@@ -73,8 +74,11 @@ func (r *ParserRouter) Parse(ctx context.Context, source ports.SourceObject, con
 		}
 		return r.local.Parse(ctx, source, content)
 	}
-	res, err := r.external.Parse(ctx, source, content)
+	extCtx, cancel := r.externalContext(ctx)
+	res, err := r.external.Parse(extCtx, source, content)
+	cancel()
 	if err == nil {
+		enrichExternalTableSheets(&res)
 		return res, nil
 	}
 	if !r.canFallback(ctx, err) {
@@ -90,25 +94,25 @@ func (r *ParserRouter) Parse(ctx context.Context, source ports.SourceObject, con
 }
 
 func (r *ParserRouter) ParseStream(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64) (ports.ParseResult, error) {
-	return r.routeStream(ctx, source, content, sizeBytes, func(body io.Reader, sz int64) (ports.ParseResult, error) {
+	return r.routeStream(ctx, source, content, sizeBytes, nil, func(body io.Reader, sz int64) (ports.ParseResult, error) {
 		return r.local.ParseStream(ctx, source, body, sz, chunkBytes)
 	})
 }
 
 func (r *ParserRouter) ParseBlocksStream(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64) (ports.ParseResult, error) {
-	return r.routeStream(ctx, source, content, sizeBytes, func(body io.Reader, sz int64) (ports.ParseResult, error) {
+	return r.routeStream(ctx, source, content, sizeBytes, nil, func(body io.Reader, sz int64) (ports.ParseResult, error) {
 		return r.local.ParseBlocksStream(ctx, source, body, sz, chunkBytes)
 	})
 }
 
 func (r *ParserRouter) ParseBlocksStreamRows(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(ports.TableRowBatch) error) (ports.ParseResult, error) {
-	return r.routeStream(ctx, source, content, sizeBytes, func(body io.Reader, sz int64) (ports.ParseResult, error) {
+	return r.routeStream(ctx, source, content, sizeBytes, onRows, func(body io.Reader, sz int64) (ports.ParseResult, error) {
 		return r.local.ParseBlocksStreamRows(ctx, source, body, sz, chunkBytes, onRows)
 	})
 }
 
 func (r *ParserRouter) ParseBlocksStreamOCR(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes, chunkBytes int64, onRows func(ports.TableRowBatch) error, onOCR func(ports.OCRPage) error) (ports.ParseResult, error) {
-	return r.routeStream(ctx, source, content, sizeBytes, func(body io.Reader, sz int64) (ports.ParseResult, error) {
+	return r.routeStream(ctx, source, content, sizeBytes, onRows, func(body io.Reader, sz int64) (ports.ParseResult, error) {
 		return r.local.ParseBlocksStreamOCR(ctx, source, body, sz, chunkBytes, onRows, onOCR)
 	})
 }
@@ -129,6 +133,27 @@ func (r *ParserRouter) RecognizePage(ctx context.Context, page ports.OCRPage, en
 	return r.local.RecognizePage(ctx, page, engine, languages)
 }
 
+// externalContext derives an independent bounded sub-timeout for the external
+// layout parser so a hanging external service times out while the caller's
+// parent context still has budget left for local docreader fallback.
+func (r *ParserRouter) externalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := r.external.Timeout()
+	if r.fallbackToLocal && r.local != nil {
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			if remaining := time.Until(deadline); remaining > 0 {
+				half := remaining / 2
+				if half > 0 && (budget <= 0 || half < budget) {
+					budget = half
+				}
+			}
+		}
+	}
+	if budget > 0 {
+		return context.WithTimeout(ctx, budget)
+	}
+	return ctx, func() {}
+}
+
 func (r *ParserRouter) canFallback(ctx context.Context, err error) bool {
 	if !r.fallbackToLocal || r.local == nil {
 		return false
@@ -142,7 +167,7 @@ func (r *ParserRouter) canFallback(ctx context.Context, err error) bool {
 	return true
 }
 
-func (r *ParserRouter) routeStream(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes int64, callLocal func(io.Reader, int64) (ports.ParseResult, error)) (ports.ParseResult, error) {
+func (r *ParserRouter) routeStream(ctx context.Context, source ports.SourceObject, content io.Reader, sizeBytes int64, onRows func(ports.TableRowBatch) error, callLocal func(io.Reader, int64) (ports.ParseResult, error)) (ports.ParseResult, error) {
 	if !r.shouldRouteExternal(source) {
 		if r.local == nil {
 			return ports.ParseResult{}, fmt.Errorf("local docreader client is not configured")
@@ -192,8 +217,18 @@ func (r *ParserRouter) routeStream(ctx context.Context, source ports.SourceObjec
 		return callLocal(io.MultiReader(bytes.NewReader(payload), content), sizeBytes)
 	}
 
-	res, err := r.external.Parse(ctx, source, payload)
+	extCtx, cancel := r.externalContext(ctx)
+	res, err := r.external.Parse(extCtx, source, payload)
+	cancel()
 	if err == nil {
+		batches := enrichExternalTableSheets(&res)
+		if onRows != nil {
+			for _, batch := range batches {
+				if rowErr := onRows(batch); rowErr != nil {
+					return ports.ParseResult{}, rowErr
+				}
+			}
+		}
 		return res, nil
 	}
 	if !r.canFallback(ctx, err) {

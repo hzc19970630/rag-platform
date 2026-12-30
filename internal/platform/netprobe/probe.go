@@ -44,10 +44,11 @@ func clientForGuard(guard *egress.Guard) *http.Client {
 }
 
 // Check reports whether endpoint answered. 401/403 is a failure because the
-// configured credential was rejected; 5xx is a failure because the provider
-// itself reports it cannot serve; any other status below 500 counts as
-// reachable. When a process-wide model egress guard is active, Check enforces
-// the same allowlist, DNS-rebinding and redirect rules as model calls.
+// configured credential was rejected; 429 is a failure because the provider is
+// actively rate limiting; 5xx is a failure because the provider itself reports
+// it cannot serve; any other status below 500 counts as reachable. When a
+// process-wide model egress guard is active, Check enforces the same allowlist,
+// DNS-rebinding and redirect rules as model calls.
 func Check(ctx context.Context, endpoint, apiKey string) error {
 	httpClient := clientForGuard(egress.DefaultGuard())
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -66,6 +67,8 @@ func Check(ctx context.Context, endpoint, apiKey string) error {
 	switch {
 	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
 		return fmt.Errorf("probe %s: provider rejected the configured credential with %d", endpoint, response.StatusCode)
+	case response.StatusCode == http.StatusTooManyRequests:
+		return fmt.Errorf("probe %s: provider is rate limiting with %d", endpoint, response.StatusCode)
 	case response.StatusCode >= http.StatusInternalServerError:
 		return fmt.Errorf("probe %s: provider returned %d", endpoint, response.StatusCode)
 	default:

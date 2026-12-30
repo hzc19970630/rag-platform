@@ -190,13 +190,33 @@ func NewService(options Options) *Service {
 // caller's tenant; the deployment tier is the same for everyone.
 func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 	now := s.now().UTC()
+	var modelStatuses []modelregistry.HealthStatus
+	if s.models != nil {
+		healthCtx := ctx
+		if tenantID != "" {
+			healthCtx = tenantdb.WithTenant(ctx, tenantID)
+		}
+		modelStatuses = s.models.Health(healthCtx)
+	}
+	var (
+		cachedIndexReport IndexReport
+		cachedIndexErr    error
+		hasIndexReport    bool
+	)
+	loadIndexReport := func() (IndexReport, error) {
+		if !hasIndexReport {
+			cachedIndexReport, cachedIndexErr = s.checkIndexes(ctx)
+			hasIndexReport = true
+		}
+		return cachedIndexReport, cachedIndexErr
+	}
 	checks := []Check{
-		s.modelCheck(ctx, now, model.CapabilityChat),
-		s.modelCheck(ctx, now, model.CapabilityEmbedding),
-		s.modelCheck(ctx, now, model.CapabilityRerank),
-		s.tenantModelCheck(ctx, tenantID, now),
-		s.indexCheck(ctx, now),
-		s.dimensionCheck(ctx, tenantID, now),
+		s.modelCheckFromStatuses(modelStatuses, now, model.CapabilityChat),
+		s.modelCheckFromStatuses(modelStatuses, now, model.CapabilityEmbedding),
+		s.modelCheckFromStatuses(modelStatuses, now, model.CapabilityRerank),
+		s.tenantModelCheckFromStatuses(modelStatuses, tenantID, now),
+		s.indexCheckWith(now, loadIndexReport),
+		s.dimensionCheckWith(ctx, tenantID, now, loadIndexReport),
 		s.rlsCheck(now),
 		s.backupCheck(now),
 		s.licenseCheck(now),
@@ -302,11 +322,17 @@ func parseCapability(value string) (model.Capability, bool) {
 }
 
 func (s *Service) modelCheck(ctx context.Context, now time.Time, capability model.Capability) Check {
+	if s.models == nil {
+		return s.modelCheckFromStatuses(nil, now, capability)
+	}
+	return s.modelCheckFromStatuses(s.models.Health(ctx), now, capability)
+}
+
+func (s *Service) modelCheckFromStatuses(statuses []modelregistry.HealthStatus, now time.Time, capability model.Capability) Check {
 	id := "model." + string(capability)
 	if s.models == nil {
 		return newCheck(id, StatusUnknown, SeverityInfo, "模型目录不可用", "", "确认 API 进程已完成模型装配", now)
 	}
-	statuses := s.models.Health(ctx)
 	relevant := make([]modelregistry.HealthStatus, 0, len(statuses))
 	for _, status := range statuses {
 		if status.Source == "deployment" && status.Capability == string(capability) {
@@ -338,6 +364,13 @@ func (s *Service) modelCheck(ctx context.Context, now time.Time, capability mode
 }
 
 func (s *Service) tenantModelCheck(ctx context.Context, tenantID string, now time.Time) Check {
+	if s.models == nil || tenantID == "" {
+		return s.tenantModelCheckFromStatuses(nil, tenantID, now)
+	}
+	return s.tenantModelCheckFromStatuses(s.models.Health(tenantdb.WithTenant(ctx, tenantID)), tenantID, now)
+}
+
+func (s *Service) tenantModelCheckFromStatuses(statuses []modelregistry.HealthStatus, tenantID string, now time.Time) Check {
 	id := "model.tenant_providers"
 	if s.models == nil {
 		return newCheck(id, StatusSkipped, SeverityInfo, "租户模型供应商不可用", "", "", now)
@@ -345,7 +378,6 @@ func (s *Service) tenantModelCheck(ctx context.Context, tenantID string, now tim
 	if tenantID == "" {
 		return newCheck(id, StatusSkipped, SeverityInfo, "无租户上下文", "", "", now)
 	}
-	statuses := s.models.Health(tenantdb.WithTenant(ctx, tenantID))
 	tenantStatuses := make([]modelregistry.HealthStatus, 0)
 	for _, status := range statuses {
 		// Deployment entries keep the provider source; tenant entries name the
@@ -379,11 +411,17 @@ func modelNames(statuses []modelregistry.HealthStatus) []string {
 }
 
 func (s *Service) indexCheck(ctx context.Context, now time.Time) Check {
+	return s.indexCheckWith(now, func() (IndexReport, error) {
+		return s.checkIndexes(ctx)
+	})
+}
+
+func (s *Service) indexCheckWith(now time.Time, loadIndexes func() (IndexReport, error)) Check {
 	const id = "index.valid"
 	if s.db == nil {
 		return newCheck(id, StatusUnknown, SeverityInfo, "无法检查向量索引", "数据库不可用", "", now)
 	}
-	report, err := s.checkIndexes(ctx)
+	report, err := loadIndexes()
 	if err != nil {
 		return newCheck(id, StatusUnknown, SeverityHigh, "无法检查向量索引", err.Error(), "确认数据库连接与 pgvector 扩展", now)
 	}
@@ -403,6 +441,12 @@ func (s *Service) indexCheck(ctx context.Context, now time.Time) Check {
 }
 
 func (s *Service) dimensionCheck(ctx context.Context, tenantID string, now time.Time) Check {
+	return s.dimensionCheckWith(ctx, tenantID, now, func() (IndexReport, error) {
+		return s.checkIndexes(ctx)
+	})
+}
+
+func (s *Service) dimensionCheckWith(ctx context.Context, tenantID string, now time.Time, loadIndexes func() (IndexReport, error)) Check {
 	const id = "embedding.dimension"
 	if s.db == nil {
 		return newCheck(id, StatusUnknown, SeverityInfo, "无法检查 embedding 维度", "数据库不可用", "", now)
@@ -443,7 +487,7 @@ func (s *Service) dimensionCheck(ctx context.Context, tenantID string, now time.
 		}
 		return newCheck(id, StatusOK, SeverityInfo, "embedding 维度一致", fmt.Sprintf("维度 %d", indexDimension), "", now)
 	}
-	report, err := s.checkIndexes(ctx)
+	report, err := loadIndexes()
 	if err != nil {
 		return newCheck(id, StatusUnknown, SeverityHigh, "无法读取向量索引", err.Error(), "确认 pgvector 索引目录可读", now)
 	}
@@ -609,9 +653,10 @@ func (s *Service) storedDriftCheck(ctx context.Context, tenantID string, now tim
 	}
 	var knowledgeBases []models.KnowledgeBase
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.KnowledgeBase{}).
-		Select("id, retrieval_config").Find(&knowledgeBases).Error; err == nil {
+		Select("id, retrieval_config, chunking_config").Find(&knowledgeBases).Error; err == nil {
 		for _, knowledgeBase := range knowledgeBases {
 			problems = append(problems, validateStored("knowledge_base."+knowledgeBase.ID, configschema.DomainRetrieval, knowledgeBase.RetrievalConfig)...)
+			problems = append(problems, validateStored("knowledge_base."+knowledgeBase.ID+".chunking", configschema.DomainChunking, knowledgeBase.ChunkingConfig)...)
 		}
 	}
 	if len(problems) > 0 {

@@ -108,7 +108,7 @@ func (p *Publisher) EnqueueEmbeddingMigration(ctx context.Context, tenantID, mig
 		asynq.TaskID(migrationID+":"+strconv.Itoa(attempt)),
 		asynq.MaxRetry(5),
 	)
-	if err != nil && err != asynq.ErrTaskIDConflict {
+	if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
 		return fmt.Errorf("enqueue embedding migration: %w", err)
 	}
 	return nil
@@ -132,7 +132,7 @@ func (p *Publisher) EnqueueEDiscoveryExport(ctx context.Context, tenantID, expor
 		asynq.TaskID("ediscovery:"+exportID),
 		asynq.MaxRetry(3),
 	)
-	if err != nil && err != asynq.ErrTaskIDConflict {
+	if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
 		return fmt.Errorf("enqueue ediscovery export: %w", err)
 	}
 	return nil
@@ -149,7 +149,7 @@ func (p *Publisher) Publish(ctx context.Context, task tasks.Ingestion) error {
 		return fmt.Errorf("marshal ingestion task: %w", err)
 	}
 	_, err = p.client.EnqueueContext(ctx, asynq.NewTask(TaskTypeIngestion, payload), asynq.Queue(poolFor(task)), asynq.TaskID(task.IdempotencyKey), asynq.MaxRetry(5))
-	if err != nil && err != asynq.ErrTaskIDConflict {
+	if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
 		return fmt.Errorf("enqueue ingestion task: %w", err)
 	}
 	return nil
@@ -164,7 +164,7 @@ func (p *Publisher) PublishSync(ctx context.Context, task tasks.Sync) error {
 		return fmt.Errorf("marshal connector sync task: %w", err)
 	}
 	_, err = p.client.EnqueueContext(ctx, asynq.NewTask(TaskTypeSync, payload), asynq.Queue(QueueMaintenance), asynq.TaskID(task.IdempotencyKey), asynq.MaxRetry(5))
-	if err != nil && err != asynq.ErrTaskIDConflict {
+	if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
 		return fmt.Errorf("enqueue connector sync task: %w", err)
 	}
 	return nil
@@ -179,7 +179,7 @@ func (p *Publisher) PublishWiki(ctx context.Context, task tasks.Projection) erro
 		return fmt.Errorf("marshal wiki projection task: %w", err)
 	}
 	_, err = p.client.EnqueueContext(ctx, asynq.NewTask(TaskTypeWiki, payload), asynq.Queue(QueueProjection), asynq.TaskID(task.QueueID()), asynq.MaxRetry(5))
-	if err != nil && err != asynq.ErrTaskIDConflict {
+	if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
 		return fmt.Errorf("enqueue wiki projection task: %w", err)
 	}
 	return nil
@@ -194,7 +194,7 @@ func (p *Publisher) PublishRelation(ctx context.Context, task tasks.Projection) 
 		return fmt.Errorf("marshal relation projection task: %w", err)
 	}
 	_, err = p.client.EnqueueContext(ctx, asynq.NewTask(TaskTypeRelation, payload), asynq.Queue(QueueProjection), asynq.TaskID(task.QueueID()), asynq.MaxRetry(5))
-	if err != nil && err != asynq.ErrTaskIDConflict {
+	if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
 		return fmt.Errorf("enqueue relation projection task: %w", err)
 	}
 	return nil
@@ -210,7 +210,7 @@ func (p *Publisher) PublishAnswer(ctx context.Context, task tasks.Answer) error 
 		return fmt.Errorf("marshal answer task: %w", err)
 	}
 	_, err = p.client.EnqueueContext(ctx, asynq.NewTask(TaskTypeAnswer, payload), asynq.Queue(QueueInteractive), asynq.TaskID(task.JobID), asynq.MaxRetry(3))
-	if err != nil && err != asynq.ErrTaskIDConflict {
+	if err != nil && !errors.Is(err, asynq.ErrTaskIDConflict) {
 		return fmt.Errorf("enqueue answer task: %w", err)
 	}
 	return nil

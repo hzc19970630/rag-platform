@@ -289,3 +289,19 @@ func TestGetOCRReviewCoveragePriorityAndEmbeddedChunkFallback(t *testing.T) {
 		t.Fatalf("page 2 skip source clobbered: %+v", review.Pages[1])
 	}
 }
+
+func TestEnsureDocumentIdleForMutationBlocksDuringCutoverWindow(t *testing.T) {
+	service, db, _, _ := newOCRReviewFixture(t)
+	now := time.Now().UTC()
+	if err := db.Create(&models.EmbeddingMigration{
+		ID: "emig-cutover", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Status: "cutover",
+		SourceModel: "old", SourceDimension: 4, TargetModel: "new", TargetDimension: 8,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed cutover migration: %v", err)
+	}
+	err := ensureDocumentIdleForMutation(context.Background(), service.db, "tenant-a", "doc-scan", "kb-a", "ver-scan")
+	if !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("expected ErrConflict during cutover migration window, got %v", err)
+	}
+}

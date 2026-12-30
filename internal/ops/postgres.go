@@ -12,6 +12,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 )
 
@@ -47,14 +48,14 @@ func (s *PostgresStore) Snapshot(ctx context.Context, tenantID string, since tim
 			return err
 		}
 		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.Message{}).
-			Where("role = ? AND status = ? AND created_at >= ?", "assistant", "FAILED", since).
+			Where("role = ? AND status = ? AND created_at >= ?", "assistant", status.Failed, since).
 			Count(&modelErrors).Error; err != nil {
 			return err
 		}
 		if err := tenantdb.MustScoped(tx, tenantID).
 			Table("task_dead_letters").
 			Select("status, count(*) AS total").
-			Where("status IN ?", []string{"PENDING", "RETRYING"}).
+			Where("status IN ?", []string{status.Pending, status.Retrying}).
 			Group("status").
 			Scan(&letterRows).Error; err != nil {
 			return err
@@ -77,10 +78,12 @@ func (s *PostgresStore) Snapshot(ctx context.Context, tenantID string, since tim
 		stages[row.Stage][strings.ToLower(row.Status)] = row.Total
 	}
 	parse := stages["parse"]
-	denominator := parse["succeeded"] + parse["failed"]
+	succeededKey := strings.ToLower(status.Succeeded)
+	failedKey := strings.ToLower(status.Failed)
+	denominator := parse[succeededKey] + parse[failedKey]
 	failureRate := 0.0
 	if denominator > 0 {
-		failureRate = float64(parse["failed"]) / float64(denominator)
+		failureRate = float64(parse[failedKey]) / float64(denominator)
 	}
 
 	deadLetters := map[string]int64{}
@@ -113,11 +116,11 @@ func (s *PostgresStore) PlatformSnapshot(ctx context.Context, now time.Time, out
 		return PlatformSnapshot{}, fmt.Errorf("count outbox backlog: %w", err)
 	}
 	if err := unscoped().Model(&models.TaskInbox{}).
-		Where("status = ? AND lease_until IS NOT NULL AND lease_until < ?", "PROCESSING", now).
+		Where("status = ? AND lease_until IS NOT NULL AND lease_until < ?", status.Processing, now).
 		Count(&snapshot.InboxExpiredLeases).Error; err != nil {
 		return PlatformSnapshot{}, fmt.Errorf("count expired inbox leases: %w", err)
 	}
-	terminal := []string{"WIKI_READY", "RELATION_READY", "FAILED_WIKI", "FAILED_RELATION", "CANCELLED"}
+	terminal := []string{status.WikiReady, status.RelationReady, status.WikiFailed, status.RelationFailed, status.Cancelled, status.Superseded}
 	if err := unscoped().Model(&models.ProjectionRun{}).
 		Where("status NOT IN ?", terminal).
 		Count(&snapshot.ProjectionPendingRuns).Error; err != nil {

@@ -4,11 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 )
 
 type fakeEmbedder struct {
@@ -255,5 +257,70 @@ func TestHealthReportsSearchBackendAndExternalParser(t *testing.T) {
 	}
 	if c := byID["parser.external"]; c.Status != StatusWarning || c.Severity != SeverityWarning {
 		t.Fatalf("expected warning for unknown parser.external, got %+v", c)
+	}
+}
+
+func TestHealthCallsModelsHealthAndCheckIndexesOnceAndChecksKBChunkingDrift(t *testing.T) {
+	db := newCheckDB(t)
+	now := time.Now().UTC()
+	if err := db.Create(&models.Tenant{
+		ID: "tenant-1", Name: "T1", RetrievalConfig: "{}", ChunkingConfig: "{}", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-chunk-drift", TenantID: "tenant-1", OwnerID: "u1", Name: "KB",
+		EmbeddingDimension: 8, RetrievalConfig: "{}", ChunkingConfig: `{"overlap":1000}`,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kb: %v", err)
+	}
+
+	var chatProbeCalls, embedProbeCalls, rerankProbeCalls, indexCheckCalls int
+	reg, err := modelregistry.New(db, modelregistry.Options{
+		Models: []modelregistry.Model{
+			{Name: "chat-m", Provider: "local", Capabilities: []model.Capability{model.CapabilityChat}, Probe: func(context.Context) error { chatProbeCalls++; return nil }},
+			{Name: "embed-m", Provider: "local", Capabilities: []model.Capability{model.CapabilityEmbedding}, Dimension: 8, Probe: func(context.Context) error { embedProbeCalls++; return nil }},
+			{Name: "rerank-m", Provider: "local", Capabilities: []model.Capability{model.CapabilityRerank}, Probe: func(context.Context) error { rerankProbeCalls++; return nil }},
+		},
+		HealthTTL: time.Nanosecond,
+		Now:       func() time.Time { return time.Now() },
+	})
+	if err != nil {
+		t.Fatalf("new modelregistry: %v", err)
+	}
+
+	svc := NewService(Options{
+		DB:                 db,
+		EmbeddingDimension: 8,
+		Models:             reg,
+		CheckIndexes: func(context.Context) (IndexReport, error) {
+			indexCheckCalls++
+			return IndexReport{Indexes: []IndexStatus{{Name: "idx_8", Dimension: 8, Valid: true}}}, nil
+		},
+		Now: func() time.Time { return now },
+	})
+
+	report, err := svc.Health(context.Background(), "tenant-1")
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if chatProbeCalls != 1 || embedProbeCalls != 1 || rerankProbeCalls != 1 {
+		t.Fatalf("expected s.models.Health called ONCE (1 probe each), got chat=%d embed=%d rerank=%d",
+			chatProbeCalls, embedProbeCalls, rerankProbeCalls)
+	}
+	if indexCheckCalls != 1 {
+		t.Fatalf("expected s.checkIndexes called ONCE per Health(), got %d", indexCheckCalls)
+	}
+
+	var drift *Check
+	for i := range report.Checks {
+		if report.Checks[i].ID == "drift.stored_config" {
+			drift = &report.Checks[i]
+			break
+		}
+	}
+	if drift == nil || drift.Status != StatusError || !strings.Contains(drift.Detail, "knowledge_base.kb-chunk-drift.chunking") {
+		t.Fatalf("expected storedDriftCheck to flag invalid kb.ChunkingConfig, got %+v", drift)
 	}
 }

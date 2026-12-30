@@ -17,7 +17,12 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/logging"
 )
 
-const defaultSeedDir = "migrations/seeds"
+const (
+	defaultSeedDir            = "migrations/seeds"
+	defaultPingAttemptTimeout = 5 * time.Second
+	defaultPingAttempts       = 30
+	defaultPingRetryDelay     = time.Second
+)
 
 func main() {
 	cfg := config.Load()
@@ -34,14 +39,7 @@ func main() {
 	}
 	defer database.Close()
 	ctx := context.Background()
-	var pingErr error
-	for attempt := 1; attempt <= 30; attempt++ {
-		if pingErr = database.PingContext(ctx); pingErr == nil {
-			break
-		}
-		time.Sleep(time.Second)
-	}
-	if pingErr != nil {
+	if pingErr := pingWithRetry(ctx, database, defaultPingAttempts, defaultPingAttemptTimeout, defaultPingRetryDelay); pingErr != nil {
 		logger.Error("seed_database_ping_failed", "error", pingErr)
 		os.Exit(1)
 	}
@@ -49,6 +47,37 @@ func main() {
 		logger.Error("seed_failed", "error", err)
 		os.Exit(1)
 	}
+}
+
+func pingWithRetry(ctx context.Context, database *sql.DB, attempts int, attemptTimeout, retryDelay time.Duration) error {
+	if attempts <= 0 {
+		attempts = 1
+	}
+	if attemptTimeout <= 0 {
+		attemptTimeout = defaultPingAttemptTimeout
+	}
+	var pingErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		pingCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		pingErr = database.PingContext(pingCtx)
+		cancel()
+		if pingErr == nil {
+			return nil
+		}
+		if attempt == attempts {
+			break
+		}
+		if retryDelay > 0 {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return pingErr
 }
 
 func seed(ctx context.Context, database *sql.DB, directory string, logger *slog.Logger) error {

@@ -160,3 +160,44 @@ func TestRebuildEmbeddingsRejectsWrongVectorDimension(t *testing.T) {
 		t.Fatalf("wrong dimension error = %v", err)
 	}
 }
+
+func TestRebuildAndVerifyExcludeKeywordOnlyChunks(t *testing.T) {
+	db := openRebuildDB(t)
+	seedRebuildKB(t, db)
+	now := time.Now().UTC()
+	// Seed keyword-only lexical table chunks with dimension=0, model='' (no vectors).
+	for _, id := range []string{"kw-1", "kw-2"} {
+		if err := db.Exec(`INSERT INTO chunks
+			(id, tenant_id, knowledge_base_id, document_version_id, parent_id, ordinal, content, content_hash, status, index_role, embedding_dimension, embedding_model, created_at, updated_at)
+			VALUES (?, 'tenant-a', 'kb-a', 'version-a', 'parent-a', 10, 'lexical row', 'hash', 'EVIDENCE_READY', 'keyword', 0, '', ?, ?)`,
+			id, now, now).Error; err != nil {
+			t.Fatalf("seed keyword chunk %s: %v", id, err)
+		}
+	}
+
+	embedder := rebuildEmbedder{dimension: 4, model: "new"}
+	writer := &rebuildWriter{db: db}
+	ctx := context.Background()
+
+	result, err := RebuildEmbeddings(ctx, db, writer, embedder, 10)
+	if err != nil {
+		t.Fatalf("RebuildEmbeddings: %v", err)
+	}
+	if result.Scanned != 2 || result.Reembedded != 2 {
+		t.Fatalf("RebuildEmbeddings = %+v, want Scanned=2 Reembedded=2 (must exclude keyword chunks)", result)
+	}
+	leftover, err := VerifyEmbeddings(ctx, db, "new", 4)
+	if err != nil {
+		t.Fatalf("VerifyEmbeddings: %v", err)
+	}
+	if leftover != 0 {
+		t.Fatalf("VerifyEmbeddings leftover = %d, want 0 (keyword-only chunks must not be counted as stale)", leftover)
+	}
+	var kwDim int
+	if err := db.Model(&models.Chunk{}).Select("embedding_dimension").Where("id = ?", "kw-1").Scan(&kwDim).Error; err != nil {
+		t.Fatalf("load kw-1: %v", err)
+	}
+	if kwDim != 0 {
+		t.Fatalf("keyword chunk kw-1 was unexpectedly embedded with dimension %d", kwDim)
+	}
+}

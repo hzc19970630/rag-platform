@@ -85,6 +85,19 @@ func TestValidateChunkingRejectsRelations(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "min_size must be smaller than size") {
 		t.Fatalf("min_size relation error = %v", err)
 	}
+	// Partial overlap/min_size updates without explicit size must validate against default effective size (900).
+	if err := Validate(DomainChunking, rawMap(t, map[string]any{"overlap": 200})); err != nil {
+		t.Fatalf("valid partial overlap rejected: %v", err)
+	}
+	for _, badOverlap := range []int{900, 1200} {
+		err := Validate(DomainChunking, rawMap(t, map[string]any{"overlap": badOverlap}))
+		if err == nil || !strings.Contains(err.Error(), "overlap must be smaller than size") {
+			t.Fatalf("partial overlap=%d must be rejected against default size 900, got %v", badOverlap, err)
+		}
+	}
+	if err := Validate(DomainChunking, rawMap(t, map[string]any{"min_size": 900})); err == nil || !strings.Contains(err.Error(), "min_size must be smaller than size") {
+		t.Fatalf("partial min_size=900 must be rejected against default size 900, got %v", err)
+	}
 }
 
 func TestResolveReportsSourceAndApplyMode(t *testing.T) {

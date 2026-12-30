@@ -78,3 +78,40 @@ func TestRuneChunkerEmptyInput(t *testing.T) {
 		t.Fatalf("expected nil for empty input")
 	}
 }
+
+func TestCoalesceShortParagraphBlocks(t *testing.T) {
+	chunker := NewRuneChunker(RuneChunkerOptions{Size: 40, Overlap: 0})
+	blocks := []DocumentBlock{
+		{BlockID: "h1", Kind: "heading", Text: "Intro", HeadingPath: "Intro", PageNumber: 1, StartOffset: 0, EndOffset: 5},
+		{BlockID: "p1", Kind: "paragraph", Text: "First short line.", HeadingPath: "Intro", PageNumber: 1, StartOffset: 6, EndOffset: 23},
+		{BlockID: "p2", Kind: "paragraph", Text: "Second line.", HeadingPath: "Intro", PageNumber: 1, StartOffset: 24, EndOffset: 36},
+		{BlockID: "p3", Kind: "paragraph", Text: "Third line exceeds forty.", HeadingPath: "Intro", PageNumber: 1, StartOffset: 37, EndOffset: 62},
+		{BlockID: "p4", Kind: "paragraph", Text: "Page two line.", HeadingPath: "Intro", PageNumber: 2, StartOffset: 63, EndOffset: 77},
+		{BlockID: "p5", Kind: "paragraph", Text: "Other heading.", HeadingPath: "Details", PageNumber: 2, StartOffset: 78, EndOffset: 92},
+		{BlockID: "p6", Kind: "paragraph", Text: "OCR text.", HeadingPath: "Details", PageNumber: 2, SourcePath: "ocr:page:2", StartOffset: 93, EndOffset: 102},
+		{BlockID: "t1", Kind: "table", Text: "a | b\n1 | 2", HeadingPath: "Details", PageNumber: 2, StartOffset: 103, EndOffset: 114},
+	}
+
+	merged := coalesceShortParagraphBlocks(blocks, chunker)
+	// p1 (17) + "\n\n" (2) + p2 (12) = 31 <= 40 -> merged!
+	// adding p3 (25) would be 58 > 40 -> separate block!
+	// p4 has different PageNumber -> separate!
+	// p5 has different HeadingPath -> separate!
+	// p6 has ocr: SourcePath -> separate from non-OCR p5!
+	// h1 and t1 are non-paragraph -> untouched!
+	if len(merged) != 7 {
+		t.Fatalf("coalesced blocks = %d, want 7: %+v", len(merged), merged)
+	}
+	if merged[0].Kind != "heading" || merged[0].Text != "Intro" {
+		t.Fatalf("heading block altered: %+v", merged[0])
+	}
+	if merged[1].Text != "First short line.\n\nSecond line." || merged[1].StartOffset != 6 || merged[1].EndOffset != 36 {
+		t.Fatalf("merged paragraph block = %+v", merged[1])
+	}
+	if merged[2].Text != "Third line exceeds forty." {
+		t.Fatalf("overflow paragraph block = %+v", merged[2])
+	}
+	if merged[3].PageNumber != 2 || merged[4].HeadingPath != "Details" || merged[5].SourcePath != "ocr:page:2" || merged[6].Kind != "table" {
+		t.Fatalf("boundary preservation failed: %+v", merged[3:])
+	}
+}

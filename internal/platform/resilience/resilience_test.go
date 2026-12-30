@@ -317,15 +317,12 @@ func TestStaleClosedCallCancelDoesNotClearActiveHalfOpenProbe(t *testing.T) {
 }
 
 func TestGuardDeadlineExceededTripsBreakerWhileCanceledDoesNot(t *testing.T) {
-	t.Run("deadline exceeded trips circuit breaker", func(t *testing.T) {
+	t.Run("upstream deadline exceeded trips circuit breaker when caller ctx is alive", func(t *testing.T) {
 		guard := New(Config{FailureThreshold: 2, Cooldown: time.Minute, MaxAttempts: 1})
 		for i := 0; i < 2; i++ {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
-			err := guard.Do(ctx, func(callCtx context.Context) error {
-				<-callCtx.Done()
-				return callCtx.Err()
+			err := guard.Do(context.Background(), func(context.Context) error {
+				return context.DeadlineExceeded
 			})
-			cancel()
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("attempt %d err = %v, want context.DeadlineExceeded", i+1, err)
 			}
@@ -336,7 +333,25 @@ func TestGuardDeadlineExceededTripsBreakerWhileCanceledDoesNot(t *testing.T) {
 			return nil
 		})
 		if !errors.Is(err, ErrCircuitOpen) || calls != 0 {
-			t.Fatalf("expected breaker to open after timeouts, got err=%v calls=%d", err, calls)
+			t.Fatalf("expected breaker to open after upstream timeouts, got err=%v calls=%d", err, calls)
+		}
+	})
+
+	t.Run("caller supplied deadline exceeded does not trip process-wide breaker", func(t *testing.T) {
+		guard := New(Config{FailureThreshold: 2, Cooldown: time.Minute, MaxAttempts: 1})
+		for i := 0; i < 4; i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+			err := guard.Do(ctx, func(callCtx context.Context) error {
+				<-callCtx.Done()
+				return callCtx.Err()
+			})
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("attempt %d err = %v, want context.DeadlineExceeded", i+1, err)
+			}
+		}
+		if err := guard.Do(context.Background(), func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("caller deadline expiry must not open circuit breaker for other callers, got %v", err)
 		}
 	})
 
@@ -356,6 +371,48 @@ func TestGuardDeadlineExceededTripsBreakerWhileCanceledDoesNot(t *testing.T) {
 			t.Fatalf("canceled requests must not open circuit breaker, got %v", err)
 		}
 	})
+}
+
+func TestGuardBulkheadWaitDoesNotPinHalfOpenProbeSlot(t *testing.T) {
+	var clockNano atomic.Int64
+	baseTime := time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC)
+	clockNano.Store(baseTime.UnixNano())
+	guard := newGuardWithFakeClock(Config{
+		FailureThreshold:       1,
+		Cooldown:               10 * time.Second,
+		MaxConcurrentPerTenant: 1,
+		MaxAttempts:            1,
+	}, func() time.Time { return time.Unix(0, clockNano.Load()) })
+
+	// Open the breaker and advance past cooldown so it enters half-open state.
+	_ = guard.Do(context.Background(), func(context.Context) error {
+		return ProviderStatusError(503, "down")
+	})
+	clockNano.Store(baseTime.Add(15 * time.Second).UnixNano())
+
+	// Saturate tenant-a's bulkhead and launch a queued call on tenant-a.
+	ctxA := tenantdb.WithTenant(context.Background(), "tenant-a")
+	releaseA, err := guard.acquire(ctxA)
+	if err != nil {
+		t.Fatalf("acquire tenant-a: %v", err)
+	}
+	queuedCtxA, cancelA := context.WithCancel(ctxA)
+	doneA := make(chan error, 1)
+	go func() {
+		doneA <- guard.Do(queuedCtxA, func(context.Context) error { return nil })
+	}()
+	// Give goroutine A time to enter acquire() and block on tenant-a's bulkhead.
+	time.Sleep(25 * time.Millisecond)
+
+	// While tenant-a is blocked on its bulkhead, tenant-b must NOT see ErrCircuitOpen:
+	// tenant-a must not have pinned the global half-open probe slot before acquiring its bulkhead.
+	ctxB := tenantdb.WithTenant(context.Background(), "tenant-b")
+	if err := guard.Do(ctxB, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("tenant-b blocked by tenant-a pinning half-open probe: %v", err)
+	}
+	cancelA()
+	releaseA()
+	<-doneA
 }
 
 func TestRetryBackoffAppliesBoundedJitterWithoutOverflow(t *testing.T) {

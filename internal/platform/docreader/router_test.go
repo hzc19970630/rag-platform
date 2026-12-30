@@ -751,3 +751,160 @@ func strconvItoa(v int) string {
 	}
 	return string(digits)
 }
+
+func TestHeadingStackUsesSlashSeparator(t *testing.T) {
+	var h headingStack
+	h.push(1, "Chapter 1")
+	h.push(2, "Section 1.1")
+	if got := h.path(); got != "Chapter 1 / Section 1.1" {
+		t.Fatalf("headingStack.path() = %q, want %q", got, "Chapter 1 / Section 1.1")
+	}
+	h.push(2, "Section 1.2")
+	if got := h.path(); got != "Chapter 1 / Section 1.2" {
+		t.Fatalf("headingStack.path() after sibling = %q, want %q", got, "Chapter 1 / Section 1.2")
+	}
+}
+
+func TestParseHTMLTableExpandsColspanAndRowspan(t *testing.T) {
+	raw := `<table>
+		<tr><th rowspan="2">Region</th><th colspan="2">2026</th></tr>
+		<tr><th>Q1</th><th>Q2</th></tr>
+		<tr><td rowspan="2">North</td><td>100</td><td>200</td></tr>
+		<tr><td>150</td><td>250</td></tr>
+	</table>`
+	rows := parseHTMLTable(raw)
+	if len(rows) != 4 {
+		t.Fatalf("rows = %d, want 4: %#v", len(rows), rows)
+	}
+	if len(rows[0]) != 3 || rows[0][0] != "Region" || rows[0][1] != "2026" || rows[0][2] != "" {
+		t.Fatalf("row 0 = %#v", rows[0])
+	}
+	if len(rows[1]) != 3 || rows[1][0] != "Region" || rows[1][1] != "Q1" || rows[1][2] != "Q2" {
+		t.Fatalf("row 1 = %#v (columns shifted!)", rows[1])
+	}
+	if len(rows[2]) != 3 || rows[2][0] != "North" || rows[2][1] != "100" || rows[2][2] != "200" {
+		t.Fatalf("row 2 = %#v", rows[2])
+	}
+	if len(rows[3]) != 3 || rows[3][0] != "North" || rows[3][1] != "150" || rows[3][2] != "250" {
+		t.Fatalf("row 3 = %#v (rowspan dropped!)", rows[3])
+	}
+
+	// Trailing rowspan in last column and huge colspan DoS guard.
+	trailing := `<table><tr><td>A</td><td rowspan="2">B</td></tr><tr><td>C</td></tr></table>`
+	tRows := parseHTMLTable(trailing)
+	if len(tRows) != 2 || len(tRows[1]) != 2 || tRows[1][0] != "C" || tRows[1][1] != "B" {
+		t.Fatalf("trailing rowspan rows = %#v", tRows)
+	}
+	huge := `<table><tr><td colspan="999999">Wide</td></tr></table>`
+	hRows := parseHTMLTable(huge)
+	if len(hRows) != 1 || len(hRows[0]) != maxHTMLCellSpan {
+		t.Fatalf("huge colspan produced %d cols, want capped at %d", len(hRows[0]), maxHTMLCellSpan)
+	}
+}
+
+func TestParseDoclingStatusErrorsAndMinerUMalformedContentList(t *testing.T) {
+	// Docling failure status must return error even with HTTP 200 and non-nil document.
+	doclingFail, _ := json.Marshal(map[string]any{
+		"status":   "failure",
+		"errors":   []any{"corrupt xref table"},
+		"document": map[string]any{"md_content": ""},
+	})
+	if _, err := parseDoclingResponse(doclingFail, ports.SourceObject{Filename: "bad.pdf"}, []byte("x")); err == nil || !strings.Contains(err.Error(), "corrupt xref table") {
+		t.Fatalf("docling failure status error = %v, want error containing corrupt xref table", err)
+	}
+
+	// MinerU malformed content_list must return decode error instead of silently swallowing it.
+	mineruBad := []byte(`{"content_list": "not-valid-json", "md_content": ""}`)
+	if _, err := parseMinerUResponse(mineruBad, ports.SourceObject{Filename: "bad.pdf"}, []byte("x")); err == nil || !strings.Contains(err.Error(), "decode mineru content_list") {
+		t.Fatalf("mineru malformed content_list error = %v", err)
+	}
+}
+
+func TestParserRouterSubTimeoutFallsBackToLocalWhenExternalHangs(t *testing.T) {
+	unblock := make(chan struct{})
+	hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+	}))
+	defer hangingSrv.Close()
+	defer close(unblock)
+
+	local, tracker := startLocalTestDocreader(t)
+	ext, err := NewExternalParserClient(ExternalParserOptions{
+		Provider:        ProviderMinerU,
+		Endpoint:        hangingSrv.URL,
+		Timeout:         120 * time.Second, // Much longer than caller ctx!
+		FallbackToLocal: true,
+		Guard:           resilience.New(resilience.Config{MaxAttempts: 1, FailureThreshold: 5}),
+	})
+	if err != nil {
+		t.Fatalf("NewExternalParserClient: %v", err)
+	}
+	router := NewParserRouter(local, ext)
+	defer router.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	src := ports.SourceObject{
+		Envelope: evidence.Envelope{DocumentVersionID: "ver-hang"},
+		Filename: "slow.pdf",
+		MimeType: "application/pdf",
+	}
+	res, err := router.ParseBlocksStreamRows(ctx, src, bytes.NewReader([]byte("%PDF-1.7")), 8, 64, nil)
+	if err != nil {
+		t.Fatalf("expected sub-timeout fallback to local docreader, got error: %v", err)
+	}
+	if res.ParserVersion != "local:docreader-blocks" || tracker.blockStreamCalls.Load() != 1 {
+		t.Fatalf("expected fallback to local block stream, got version=%q localCalls=%d", res.ParserVersion, tracker.blockStreamCalls.Load())
+	}
+}
+
+func TestParserRouterEmitsTableRowBatchesAndSheetMetaForExternalTables(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content_list": []map[string]any{
+				{"type": "title", "text": "Financial Summary", "text_level": 1, "page_idx": 0},
+				{"type": "table", "table_body": "<table><tr><th>Item</th><th>Value</th></tr><tr><td>Revenue</td><td>100</td></tr><tr><td>Cost</td><td>40</td></tr></table>", "page_idx": 0},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	local, _ := startLocalTestDocreader(t)
+	ext, err := NewExternalParserClient(ExternalParserOptions{
+		Provider:        ProviderMinerU,
+		Endpoint:        srv.URL,
+		FallbackToLocal: false,
+	})
+	if err != nil {
+		t.Fatalf("NewExternalParserClient: %v", err)
+	}
+	router := NewParserRouter(local, ext)
+	defer router.Close()
+
+	var batches []ports.TableRowBatch
+	src := ports.SourceObject{
+		Envelope: evidence.Envelope{DocumentVersionID: "ver-tbl"},
+		Filename: "report.pdf",
+		MimeType: "application/pdf",
+	}
+	res, err := router.ParseBlocksStreamRows(context.Background(), src, bytes.NewReader([]byte("%PDF")), 4, 64, func(batch ports.TableRowBatch) error {
+		batches = append(batches, batch)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ParseBlocksStreamRows: %v", err)
+	}
+	if len(batches) != 1 {
+		t.Fatalf("expected 1 TableRowBatch emitted for Tablehouse, got %d", len(batches))
+	}
+	if batches[0].Sheet != "table_1" || !batches[0].SheetDone || batches[0].ParsedRows != 2 || len(batches[0].Rows) != 2 {
+		t.Fatalf("unexpected emitted batch: %+v", batches[0])
+	}
+	if len(res.Sheets) != 1 || res.Sheets[0].Name != "table_1" || res.Sheets[0].TotalRows != 2 || res.TotalSheets != 1 {
+		t.Fatalf("expected SheetMeta populated on ParseResult, got sheets=%+v totalSheets=%d", res.Sheets, res.TotalSheets)
+	}
+}

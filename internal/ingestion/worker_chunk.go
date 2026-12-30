@@ -288,6 +288,54 @@ func (w *PipelineWorker) resolveChunker(ctx context.Context, tenantID, knowledge
 	return w.chunker, nil
 }
 
+// coalesceShortParagraphBlocks merges consecutive short sibling paragraph
+// blocks that share the same PageNumber, HeadingPath, and OCR provenance up to
+// the chunker's target ChunkSize, preventing one-line fragmentation without
+// crossing page, section, or non-paragraph block boundaries.
+func coalesceShortParagraphBlocks(blocks []DocumentBlock, chunker Chunker) []DocumentBlock {
+	sized, ok := chunker.(SizedChunker)
+	if !ok || sized.ChunkSize() <= 0 || len(blocks) <= 1 {
+		return blocks
+	}
+	maxRunes := sized.ChunkSize()
+	const sep = "\n\n"
+	sepRunes := len([]rune(sep))
+
+	isMergeableParagraph := func(b DocumentBlock) bool {
+		return b.Kind == "paragraph" && b.Table == nil && strings.TrimSpace(b.Text) != ""
+	}
+	canMerge := func(cur, next DocumentBlock, curRunes, nextRunes int) bool {
+		if !isMergeableParagraph(cur) || !isMergeableParagraph(next) {
+			return false
+		}
+		if cur.PageNumber != next.PageNumber || cur.HeadingPath != next.HeadingPath {
+			return false
+		}
+		if strings.HasPrefix(cur.SourcePath, "ocr:") != strings.HasPrefix(next.SourcePath, "ocr:") {
+			return false
+		}
+		return curRunes+sepRunes+nextRunes <= maxRunes
+	}
+
+	out := make([]DocumentBlock, 0, len(blocks))
+	curRunes := 0
+	for _, block := range blocks {
+		nextRunes := len([]rune(block.Text))
+		if len(out) > 0 && canMerge(out[len(out)-1], block, curRunes, nextRunes) {
+			last := &out[len(out)-1]
+			last.Text += sep + block.Text
+			if block.EndOffset > last.EndOffset {
+				last.EndOffset = block.EndOffset
+			}
+			curRunes += sepRunes + nextRunes
+			continue
+		}
+		out = append(out, block)
+		curRunes = nextRunes
+	}
+	return out
+}
+
 func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 	var version models.DocumentVersion
 	if err := w.db.WithContext(ctx).First(&version, "id = ?", task.DocumentVersionID).Error; err != nil {
@@ -327,6 +375,7 @@ func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 	tableBlocks := normalized.Blocks
 	tableSheets := normalized.Sheets
 	coverageDoc := normalized
+	var blocksToChunk []DocumentBlock
 	if len(extracted.pairs) > 0 {
 		tableBlocks = filterNonFAQTableBlocks(normalized.Blocks, extracted.consumedBlocks)
 		tableSheets = filterNonFAQSheets(normalized.Sheets, extracted.consumedSheets)
@@ -335,6 +384,10 @@ func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 			coverageDoc.StorageMode = StorageModeFull
 			coverageDoc.Truncated = false
 		}
+		blocksToChunk = normalized.Blocks
+	} else {
+		blocksToChunk = coalesceShortParagraphBlocks(normalized.Blocks, chunker)
+		tableBlocks = blocksToChunk
 	}
 
 	indexMode := resolveIndexMode(documentMode, tableBlocks)
@@ -356,9 +409,9 @@ func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 	if len(extracted.pairs) > 0 {
 		rows = buildFAQChunkRows(version, normalized.Blocks, extracted, blockAsset, assetByID, indexMode, chunker, emittedSummary, &coverage)
 	} else {
-		rows = make([]chunkRow, 0, len(normalized.Blocks)*2)
+		rows = make([]chunkRow, 0, len(blocksToChunk)*2)
 		childOrdinal := 0
-		for blockIndex, block := range normalized.Blocks {
+		for blockIndex, block := range blocksToChunk {
 			assetID := blockAsset[blockIndex]
 			parentID := stableID("parent", version.ID, fmt.Sprint(blockIndex), block.Text)
 			rows = append(rows, chunkRow{ID: parentID, Content: block.Text, ContentHash: hashString(block.Text), HeadingPath: block.HeadingPath, PageNumber: block.PageNumber, SourcePath: block.SourcePath, StartOffset: block.StartOffset, EndOffset: block.EndOffset, Ordinal: blockIndex, IndexRole: IndexRoleBoth, TableAssetID: assetID})

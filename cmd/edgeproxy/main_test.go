@@ -263,15 +263,18 @@ func TestNewBalancerRejectsNonHTTPSchemesAndConfiguresTimeouts(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *http.Transport on upstream proxy")
 	}
-	if transport.ResponseHeaderTimeout != 60*time.Second ||
+	if transport.ResponseHeaderTimeout != defaultResponseHeaderTimeout ||
 		transport.TLSHandshakeTimeout != 10*time.Second ||
 		transport.ExpectContinueTimeout != time.Second {
 		t.Fatalf("unexpected upstream transport timeouts: header=%v tls=%v expect=%v",
 			transport.ResponseHeaderTimeout, transport.TLSHandshakeTimeout, transport.ExpectContinueTimeout)
 	}
+	if transport.Proxy != nil {
+		t.Fatalf("expected upstream transport Proxy to be nil (must not inherit HTTP_PROXY)")
+	}
 	probeTransport, ok := bal.probeClient.Transport.(*http.Transport)
-	if !ok || probeTransport.Proxy == nil {
-		t.Fatalf("expected probeClient transport with ProxyFromEnvironment configured")
+	if !ok || probeTransport.Proxy != nil {
+		t.Fatalf("expected probeClient transport Proxy to be nil")
 	}
 	srv := newHTTPServer(":8080", bal.handler())
 	if srv.ReadHeaderTimeout != 10*time.Second || srv.IdleTimeout != 120*time.Second || srv.MaxHeaderBytes != 1<<20 {
@@ -406,5 +409,95 @@ func TestClientCancellationDoesNotEvictHealthyUpstream(t *testing.T) {
 	bal.handler().ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/__edgeproxy/readyz", nil))
 	if readyRec.Code != http.StatusOK {
 		t.Fatalf("/__edgeproxy/readyz status = %d, want 200", readyRec.Code)
+	}
+}
+
+func TestConsecutiveErrorThresholdNoTopologyLeakAndEnvConfig(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+	t.Setenv("EDGEPROXY_HEALTH_INTERVAL", "2s")
+	t.Setenv("EDGEPROXY_HEALTH_TIMEOUT", "1s")
+	t.Setenv("EDGEPROXY_RESPONSE_HEADER_TIMEOUT", "180s")
+	t.Setenv("EDGEPROXY_UNHEALTHY_THRESHOLD", "3")
+	t.Setenv("EDGEPROXY_PRESERVE_HOST", "true")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.responseHeaderTimeout != 180*time.Second || cfg.unhealthyThreshold != 3 {
+		t.Fatalf("unexpected loaded config: header=%v threshold=%d", cfg.responseHeaderTimeout, cfg.unhealthyThreshold)
+	}
+
+	t.Setenv("EDGEPROXY_RESPONSE_HEADER_TIMEOUT", "0s")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected loadConfig error on zero EDGEPROXY_RESPONSE_HEADER_TIMEOUT")
+	}
+	t.Setenv("EDGEPROXY_RESPONSE_HEADER_TIMEOUT", "180s")
+	t.Setenv("EDGEPROXY_UNHEALTHY_THRESHOLD", "0")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected loadConfig error on zero EDGEPROXY_UNHEALTHY_THRESHOLD")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	bal, err := newBalancerWithOptions(balancerOptions{
+		upstreams:             []string{srv.URL},
+		healthPath:            "/readyz",
+		healthTimeout:         time.Second,
+		responseHeaderTimeout: 180 * time.Second,
+		unhealthyThreshold:    3,
+		logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("newBalancerWithOptions: %v", err)
+	}
+	tr := bal.upstreams[0].proxy.Transport.(*http.Transport)
+	if tr.ResponseHeaderTimeout != 180*time.Second || tr.Proxy != nil {
+		t.Fatalf("transport config mismatch: header=%v proxyNil=%t", tr.ResponseHeaderTimeout, tr.Proxy == nil)
+	}
+
+	invokeError := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/query", nil)
+		rec := httptest.NewRecorder()
+		bal.upstreams[0].proxy.ErrorHandler(rec, req, fmt.Errorf("upstream EOF"))
+		return rec
+	}
+
+	// Errors 1 and 2 MUST NOT evict the healthy replica, and 502 JSON must never leak upstream URL.
+	for i := 1; i <= 2; i++ {
+		rec := invokeError()
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("error %d status = %d, want 502", i, rec.Code)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, srv.URL) || strings.Contains(body, `"upstream"`) {
+			t.Fatalf("502 error response leaked internal upstream topology: %s", body)
+		}
+		if !strings.Contains(body, `"upstream_unavailable"`) {
+			t.Fatalf("502 response missing error code: %s", body)
+		}
+		if !bal.upstreams[0].healthy.Load() {
+			t.Fatalf("replica evicted prematurely after %d error(s), threshold=3", i)
+		}
+	}
+
+	// A healthy response resets consecutive failure count back to 0.
+	if err := bal.upstreams[0].proxy.ModifyResponse(&http.Response{StatusCode: http.StatusOK}); err != nil {
+		t.Fatalf("ModifyResponse: %v", err)
+	}
+	invokeError()
+	invokeError()
+	if !bal.upstreams[0].healthy.Load() {
+		t.Fatal("consecutive failure counter was not reset after successful response")
+	}
+
+	// 3rd consecutive error marks replica unhealthy.
+	invokeError()
+	if bal.upstreams[0].healthy.Load() {
+		t.Fatal("expected replica marked unhealthy on 3rd consecutive error")
 	}
 }

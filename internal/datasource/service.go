@@ -393,7 +393,7 @@ func (s *Service) authorizedConnector(ctx context.Context, principal authz.Princ
 
 func (s *Service) loadConnector(ctx context.Context, tenantID, id string) (models.Connector, error) {
 	var connector models.Connector
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", tenantID, id).First(&connector).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id = ?", id).First(&connector).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return models.Connector{}, apperror.ErrNotFound
 		}
@@ -402,16 +402,16 @@ func (s *Service) loadConnector(ctx context.Context, tenantID, id string) (model
 	return connector, nil
 }
 
-func (s *Service) reloadRun(ctx context.Context, id string) (models.SyncRun, error) {
+func (s *Service) reloadRun(ctx context.Context, tenantID, id string) (models.SyncRun, error) {
 	var run models.SyncRun
-	if err := s.db.WithContext(ctx).First(&run, "id = ?", id).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).First(&run, "id = ?", id).Error; err != nil {
 		return models.SyncRun{}, fmt.Errorf("reload sync run: %w", err)
 	}
 	return run, nil
 }
 
 func (s *Service) audit(ctx context.Context, principal authz.Principal, action, connectorID, reason string) error {
-	return s.db.WithContext(ctx).Create(&models.AuditLog{
+	return tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Create(&models.AuditLog{
 		TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: action,
 		ResourceType: "connector", ResourceID: connectorID, Allowed: true, Reason: reason,
 		RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent,

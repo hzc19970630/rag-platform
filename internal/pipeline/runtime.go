@@ -21,6 +21,10 @@ import (
 // retried later instead of being acknowledged as a duplicate.
 var ErrLeaseRetained = errors.New("inbox lease retained until retry backoff")
 
+// ErrLeaseLost reports that the worker's inbox lease expired or was claimed by
+// another worker before this attempt could commit its outcome.
+var ErrLeaseLost = errors.New("inbox lease lost")
+
 const (
 	InboxProcessing = inboxlease.StatusProcessing
 	InboxSucceeded  = inboxlease.StatusSucceeded
@@ -118,12 +122,26 @@ func (r *Runtime) Heartbeat(ctx context.Context, key string) (context.Context, f
 // intact. The next claim cannot start before the lease expires, so a fast retry
 // cannot bypass the queue's exponential backoff.
 func RetainFailedInbox(ctx context.Context, db *gorm.DB, key, message string) error {
+	return retainFailedInbox(ctx, db, key, "", message)
+}
+
+// RetainFailedInbox marks a retryable failure while fencing the update to this
+// runtime's lease owner so a stalled worker cannot overwrite another worker's
+// active lease.
+func (r *Runtime) RetainFailedInbox(ctx context.Context, key, message string) error {
+	return retainFailedInbox(ctx, r.db, key, r.owner.Peek(), message)
+}
+
+func retainFailedInbox(ctx context.Context, db *gorm.DB, key, owner, message string) error {
 	now := time.Now()
-	return db.WithContext(ctx).Model(&models.TaskInbox{}).
-		Where("idempotency_key = ? AND status = ?", key, InboxProcessing).
-		Updates(map[string]any{
-			"status": InboxFailed, "last_error": message, "updated_at": now,
-		}).Error
+	query := db.WithContext(ctx).Model(&models.TaskInbox{}).
+		Where("idempotency_key = ? AND status = ?", key, InboxProcessing)
+	if owner != "" {
+		query = query.Where("lease_owner = ?", owner)
+	}
+	return query.Updates(map[string]any{
+		"status": InboxFailed, "last_error": message, "updated_at": now,
+	}).Error
 }
 
 func (r *Runtime) Start(ctx context.Context, stage Stage) error {
@@ -134,9 +152,12 @@ func (r *Runtime) Start(ctx context.Context, stage Stage) error {
 }
 
 // Complete commits the stage outcome, the inbox SUCCEEDED row and, when the
-// domain returns one, the next stage's event in a single transaction.
+// domain returns one, the next stage's event in a single transaction. When this
+// runtime claimed the lease, the inbox update is fenced by lease_owner so a
+// split-brain worker whose lease expired rolls back cleanly with ErrLeaseLost.
 func (r *Runtime) Complete(ctx context.Context, key string, stage Stage) error {
 	now := time.Now()
+	owner := r.owner.Peek()
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var events []models.OutboxEvent
 		if multi, ok := stage.(MultiStage); ok {
@@ -154,10 +175,18 @@ func (r *Runtime) Complete(ctx context.Context, key string, stage Stage) error {
 				events = []models.OutboxEvent{*next}
 			}
 		}
-		if err := tx.Model(&models.TaskInbox{}).Where("idempotency_key = ?", key).Updates(map[string]any{
+		inboxQuery := tx.Model(&models.TaskInbox{}).Where("idempotency_key = ?", key)
+		if owner != "" {
+			inboxQuery = inboxQuery.Where("lease_owner = ?", owner)
+		}
+		res := inboxQuery.Updates(map[string]any{
 			"status": InboxSucceeded, "processed_at": &now, "lease_owner": "", "lease_until": nil, "updated_at": now,
-		}).Error; err != nil {
-			return err
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if owner != "" && res.RowsAffected == 0 {
+			return ErrLeaseLost
 		}
 		for index := range events {
 			if err := ReopenEvent(tx, events[index]); err != nil {
@@ -176,8 +205,11 @@ func (r *Runtime) Fail(ctx context.Context, stage Stage, code, message string) e
 }
 
 func (r *Runtime) FinishInbox(ctx context.Context, key, status string, processErr error) error {
-	return r.db.WithContext(ctx).Model(&models.TaskInbox{}).Where("idempotency_key = ?", key).
-		Updates(inboxFinishValues(status, processErr, time.Now())).Error
+	query := r.db.WithContext(ctx).Model(&models.TaskInbox{}).Where("idempotency_key = ?", key)
+	if owner := r.owner.Peek(); owner != "" {
+		query = query.Where("lease_owner = ?", owner)
+	}
+	return query.Updates(inboxFinishValues(status, processErr, time.Now())).Error
 }
 
 // SettleInbox marks a row finished from a recovery path that repaired work

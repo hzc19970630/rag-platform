@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -294,7 +295,8 @@ func (r *Registry) CreateProvider(ctx context.Context, tenantID string, actor Ac
 }
 
 // UpdateProvider replaces the provider fields and its model list. Entries the
-// knowledge bases still bind cannot be removed or re-typed.
+// knowledge bases or tenant vision settings still bind cannot be removed or
+// re-typed.
 func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Actor, id string, input ProviderInput) (Provider, error) {
 	var current models.ModelProvider
 	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("id = ?", id).Take(&current).Error; err != nil {
@@ -307,50 +309,9 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 	if err != nil {
 		return Provider{}, err
 	}
-	var existing []models.ModelCatalogEntry
-	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("provider_id = ?", id).Find(&existing).Error; err != nil {
-		return Provider{}, fmt.Errorf("load catalog entries: %w", err)
-	}
 	nextByModel := make(map[string]models.ModelCatalogEntry, len(entries))
 	for _, entry := range entries {
 		nextByModel[entry.Model] = entry
-	}
-	var boundModels map[string]struct{}
-	ensureBoundModels := func() (map[string]struct{}, error) {
-		if boundModels != nil {
-			return boundModels, nil
-		}
-		loaded, loadErr := r.boundModelSet(ctx, tenantID)
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		boundModels = loaded
-		return boundModels, nil
-	}
-	for _, old := range existing {
-		nextEntry, kept := nextByModel[old.Model]
-		if !kept {
-			bound, err := ensureBoundModels()
-			if err != nil {
-				return Provider{}, err
-			}
-			if _, isBound := bound[old.Model]; isBound {
-				return Provider{}, fmt.Errorf("%w: model %q is bound to a knowledge base", apperror.ErrConflict, old.Model)
-			}
-			continue
-		}
-		// A bound entry keeps its meaning: capability and the embedding
-		// dimension define what the stored vectors and prompts mean.
-		if nextEntry.Capability == old.Capability && nextEntry.Dimension == old.Dimension {
-			continue
-		}
-		bound, err := ensureBoundModels()
-		if err != nil {
-			return Provider{}, err
-		}
-		if _, isBound := bound[old.Model]; isBound {
-			return Provider{}, fmt.Errorf("%w: model %q is bound to a knowledge base; only its version may change", apperror.ErrConflict, old.Model)
-		}
 	}
 	now := r.now().UTC()
 	current.Name = normalized.Name
@@ -363,6 +324,47 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 		current.APIKeyCipher = *keyCipher
 	}
 	err = tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		var existing []models.ModelCatalogEntry
+		if err := tenantdb.MustScoped(tx, tenantID).Where("provider_id = ?", id).Find(&existing).Error; err != nil {
+			return fmt.Errorf("load catalog entries: %w", err)
+		}
+		var boundModels map[string]struct{}
+		ensureBoundModels := func() (map[string]struct{}, error) {
+			if boundModels != nil {
+				return boundModels, nil
+			}
+			loaded, loadErr := r.boundModelSetTx(tx, tenantID)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			boundModels = loaded
+			return boundModels, nil
+		}
+		for _, old := range existing {
+			nextEntry, kept := nextByModel[old.Model]
+			if !kept {
+				bound, err := ensureBoundModels()
+				if err != nil {
+					return err
+				}
+				if _, isBound := bound[old.Model]; isBound {
+					return fmt.Errorf("%w: model %q is bound to a knowledge base or vision setting", apperror.ErrConflict, old.Model)
+				}
+				continue
+			}
+			// A bound entry keeps its meaning: capability and the embedding
+			// dimension define what the stored vectors and prompts mean.
+			if nextEntry.Capability == old.Capability && nextEntry.Dimension == old.Dimension {
+				continue
+			}
+			bound, err := ensureBoundModels()
+			if err != nil {
+				return err
+			}
+			if _, isBound := bound[old.Model]; isBound {
+				return fmt.Errorf("%w: model %q is bound to a knowledge base or vision setting; only its version may change", apperror.ErrConflict, old.Model)
+			}
+		}
 		if err := tx.Save(&current).Error; err != nil {
 			return err
 		}
@@ -390,9 +392,10 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 				}
 				continue
 			}
-			entry.ID, err = newProviderID("mm")
-			if err != nil {
-				return err
+			var genErr error
+			entry.ID, genErr = newProviderID("mm")
+			if genErr != nil {
+				return genErr
 			}
 			entry.CreatedAt = now
 			if err := tx.Create(entry).Error; err != nil {
@@ -402,6 +405,9 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, apperror.ErrConflict) {
+			return Provider{}, err
+		}
 		return Provider{}, fmt.Errorf("update model provider: %w", err)
 	}
 	if err := r.recordProviderAudit(ctx, tenantID, actor, "model_provider_updated", id, fmt.Sprintf("name=%s kind=%s models=%d", current.Name, current.Kind, len(entries))); err != nil {
@@ -410,32 +416,39 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 	return providerView(current, catalogEntryViews(entries)), nil
 }
 
-// DeleteProvider removes a provider once no knowledge base binds its models.
+// DeleteProvider removes a provider once no knowledge base or tenant vision
+// setting binds its models.
 func (r *Registry) DeleteProvider(ctx context.Context, tenantID string, actor Actor, id string) error {
 	var row models.ModelProvider
-	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("id = ?", id).Take(&row).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return apperror.ErrNotFound
+	err := tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, tenantID).Where("id = ?", id).Take(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return fmt.Errorf("load model provider: %w", err)
 		}
-		return fmt.Errorf("load model provider: %w", err)
-	}
-	var entries []models.ModelCatalogEntry
-	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("provider_id = ?", id).Find(&entries).Error; err != nil {
-		return fmt.Errorf("load catalog entries: %w", err)
-	}
-	if len(entries) > 0 {
-		boundModels, err := r.boundModelSet(ctx, tenantID)
-		if err != nil {
-			return err
+		var entries []models.ModelCatalogEntry
+		if err := tenantdb.MustScoped(tx, tenantID).Where("provider_id = ?", id).Find(&entries).Error; err != nil {
+			return fmt.Errorf("load catalog entries: %w", err)
 		}
-		for _, entry := range entries {
-			if _, bound := boundModels[entry.Model]; bound {
-				return fmt.Errorf("%w: model %q is bound to a knowledge base", apperror.ErrConflict, entry.Model)
+		if len(entries) > 0 {
+			boundModels, err := r.boundModelSetTx(tx, tenantID)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if _, bound := boundModels[entry.Model]; bound {
+					return fmt.Errorf("%w: model %q is bound to a knowledge base or vision setting", apperror.ErrConflict, entry.Model)
+				}
 			}
 		}
-	}
-	if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).Where("id = ?", id).Delete(&models.ModelProvider{}).Error; err != nil {
-		return fmt.Errorf("delete model provider: %w", err)
+		if err := tenantdb.MustScoped(tx, tenantID).Where("id = ?", id).Delete(&models.ModelProvider{}).Error; err != nil {
+			return fmt.Errorf("delete model provider: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	return r.recordProviderAudit(ctx, tenantID, actor, "model_provider_deleted", id, "name="+row.Name)
 }
@@ -664,18 +677,19 @@ func (r *Registry) buildEntries(ctx context.Context, tenantID, providerID string
 	return entries, nil
 }
 
-// boundModelSet loads all model names currently referenced by any knowledge base
-// in the tenant (primary bindings or Chat/OCR fallback chains) in a single DB
-// query and O(K) pass so provider mutations check every entry in O(1).
-func (r *Registry) boundModelSet(ctx context.Context, tenantID string) (map[string]struct{}, error) {
+// boundModelSetTx loads all model names currently referenced by any knowledge
+// base in the tenant (primary bindings or Chat/OCR fallback chains) as well as
+// the tenant's active ocr_vision_model inside the caller's transaction so
+// provider updates/deletes are atomic and never leave dangling vision bindings.
+func (r *Registry) boundModelSetTx(tx *gorm.DB, tenantID string) (map[string]struct{}, error) {
 	var rows []models.KnowledgeBase
-	err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
+	err := tenantdb.MustScoped(tx, tenantID).
 		Select("id", "chat_model", "rerank_model", "embedding_model", "chat_fallback_models", "ocr_fallback_models").
 		Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("check model binding: %w", err)
 	}
-	bound := make(map[string]struct{}, len(rows)*3)
+	bound := make(map[string]struct{}, len(rows)*3+1)
 	for _, row := range rows {
 		if row.ChatModel != "" {
 			bound[row.ChatModel] = struct{}{}
@@ -691,6 +705,17 @@ func (r *Registry) boundModelSet(ctx context.Context, tenantID string) (map[stri
 		}
 		for _, fallback := range ParseFallbackList(row.OCRFallbackModels) {
 			bound[fallback] = struct{}{}
+		}
+	}
+	if r.hasTable(tx, &models.Tenant{}, "tenants") {
+		var tenant models.Tenant
+		if tErr := tx.Select("id", "ocr_vision_model").Where("id = ?", tenantID).Take(&tenant).Error; tErr == nil {
+			vision := strings.TrimSpace(tenant.OCRVisionModel)
+			if vision != "" && vision != visionModelDisabledSentinel && vision != visionModelOfflineSentinel && !IsOfflineOCRModel(vision) {
+				bound[vision] = struct{}{}
+			}
+		} else if !errors.Is(tErr, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("check tenant vision model binding: %w", tErr)
 		}
 	}
 	return bound, nil

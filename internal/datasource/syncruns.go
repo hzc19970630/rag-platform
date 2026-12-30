@@ -7,6 +7,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"strings"
 	"time"
@@ -49,7 +50,7 @@ func (s *SyncRunManager) ListRuns(ctx context.Context, principal authz.Principal
 		limit = 50
 	}
 	var runs []models.SyncRun
-	if err := s.db.WithContext(ctx).Where("connector_id = ?", connector.ID).Order("created_at DESC").Limit(limit).Find(&runs).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("connector_id = ?", connector.ID).Order("created_at DESC").Limit(limit).Find(&runs).Error; err != nil {
 		return nil, fmt.Errorf("list sync runs: %w", err)
 	}
 	views := make([]RunView, 0, len(runs))
@@ -68,7 +69,7 @@ func (s *SyncRunManager) GetRun(ctx context.Context, principal authz.Principal, 
 		return RunView{}, err
 	}
 	var run models.SyncRun
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND connector_id = ? AND id = ?", principal.TenantID, connector.ID, runID).First(&run).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("connector_id = ? AND id = ?", connector.ID, runID).First(&run).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return RunView{}, apperror.ErrNotFound
 		}
@@ -86,7 +87,7 @@ func (s *SyncRunManager) RetryRun(ctx context.Context, principal authz.Principal
 		return RunView{}, err
 	}
 	var source models.SyncRun
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND connector_id = ? AND id = ?", principal.TenantID, connector.ID, runID).First(&source).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("connector_id = ? AND id = ?", connector.ID, runID).First(&source).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return RunView{}, apperror.ErrNotFound
 		}
@@ -120,7 +121,7 @@ func (s *SyncRunManager) CancelRun(ctx context.Context, principal authz.Principa
 		return RunView{}, err
 	}
 	var run models.SyncRun
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND connector_id = ? AND id = ?", principal.TenantID, connector.ID, runID).First(&run).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("connector_id = ? AND id = ?", connector.ID, runID).First(&run).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return RunView{}, apperror.ErrNotFound
 		}
@@ -129,12 +130,12 @@ func (s *SyncRunManager) CancelRun(ctx context.Context, principal authz.Principa
 	now := time.Now()
 	switch run.Status {
 	case StatusPending:
-		if err := s.db.WithContext(ctx).Model(&models.SyncRun{}).Where("id = ? AND status = ?", run.ID, StatusPending).
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.SyncRun{}).Where("id = ? AND status = ?", run.ID, StatusPending).
 			Updates(map[string]any{"status": StatusCancelled, "cancel_requested": true, "finished_at": &now, "updated_at": now}).Error; err != nil {
 			return RunView{}, fmt.Errorf("cancel sync run: %w", err)
 		}
 	case StatusRunning:
-		if err := s.db.WithContext(ctx).Model(&models.SyncRun{}).Where("id = ? AND status = ?", run.ID, StatusRunning).
+		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.SyncRun{}).Where("id = ? AND status = ?", run.ID, StatusRunning).
 			Updates(map[string]any{"cancel_requested": true, "updated_at": now}).Error; err != nil {
 			return RunView{}, fmt.Errorf("cancel sync run: %w", err)
 		}
@@ -142,7 +143,7 @@ func (s *SyncRunManager) CancelRun(ctx context.Context, principal authz.Principa
 	if err := s.audit(ctx, principal, "write", connector.ID, "sync_cancelled:"+run.ID); err != nil {
 		return RunView{}, err
 	}
-	run, err = s.reloadRun(ctx, run.ID)
+	run, err = s.reloadRun(ctx, principal.TenantID, run.ID)
 	if err != nil {
 		return RunView{}, err
 	}
@@ -175,7 +176,7 @@ func (s *SyncRunManager) CancelKnowledgeBase(ctx context.Context, principal auth
 		return 0, err
 	}
 	var ids []string
-	if err := s.db.WithContext(ctx).Model(&models.Connector{}).Where("tenant_id = ? AND knowledge_base_id = ?", principal.TenantID, knowledgeBaseID).Pluck("id", &ids).Error; err != nil {
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Model(&models.Connector{}).Where("knowledge_base_id = ?", knowledgeBaseID).Pluck("id", &ids).Error; err != nil {
 		return 0, fmt.Errorf("list knowledge base connectors: %w", err)
 	}
 	count, err := s.cancelActiveRuns(ctx, principal.TenantID, ids)

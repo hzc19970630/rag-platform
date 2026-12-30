@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -24,18 +26,20 @@ import (
 )
 
 const (
-	StatusPending     = "pending"
-	StatusBuilding    = "building_index"
-	StatusReembedding = "reembedding"
-	StatusVerifying   = "verifying"
-	StatusReady       = "ready"
-	StatusCutover     = "cutover"
-	StatusFinalized   = "finalized"
-	StatusRolledBack  = "rolled_back"
-	StatusCancelled   = "cancelled"
-	StatusFailed      = "failed"
-	defaultBatchSize  = 256
-	indexRoleKeyword  = "keyword"
+	StatusPending        = "pending"
+	StatusBuilding       = "building_index"
+	StatusReembedding    = "reembedding"
+	StatusVerifying      = "verifying"
+	StatusReady          = "ready"
+	StatusCutover        = "cutover"
+	StatusFinalized      = "finalized"
+	StatusRolledBack     = "rolled_back"
+	StatusCancelled      = "cancelled"
+	StatusFailed         = "failed"
+	defaultBatchSize     = 256
+	indexRoleKeyword     = "keyword"
+	defaultStaleAfter    = 5 * time.Minute
+	ensureIndexLockToken = "embedding_migration_ensure_index"
 )
 
 var activeStatuses = []string{StatusPending, StatusBuilding, StatusReembedding, StatusVerifying, StatusReady, StatusCutover}
@@ -103,6 +107,8 @@ type Service struct {
 	indexer         IndexEnsurer
 	publisher       Publisher
 	batchSize       int
+	indexMu         sync.Mutex
+	lastAttempt     atomic.Int64
 }
 
 func NewService(options Options) (*Service, error) {
@@ -229,11 +235,8 @@ func (s *Service) Step(ctx context.Context, migrationID string) error {
 	}
 	switch job.Status {
 	case StatusPending:
-		if err := s.indexer.EnsureIndex(ctx, job.TargetDimension); err != nil {
-			return fmt.Errorf("build target index: %w", err)
-		}
-		advanced, err := s.transitionStatus(ctx, job.ID, job.TenantID, StatusPending, func(now time.Time) map[string]any {
-			return map[string]any{"status": StatusReembedding, "started_at": now, "updated_at": now}
+		advanced, _, err := s.transitionStatus(ctx, job.ID, job.TenantID, StatusPending, func(now time.Time) map[string]any {
+			return map[string]any{"status": StatusBuilding, "started_at": now, "updated_at": now}
 		})
 		if err != nil {
 			return err
@@ -241,16 +244,18 @@ func (s *Service) Step(ctx context.Context, migrationID string) error {
 		if !advanced {
 			return nil
 		}
-		return s.enqueueNext(ctx, job, 0)
+		return s.buildTargetIndexAndAdvance(ctx, job)
+	case StatusBuilding:
+		return s.buildTargetIndexAndAdvance(ctx, job)
 	case StatusReembedding:
-		_, advanced, err := s.reembedBatch(ctx, job)
+		_, advanced, updatedAt, err := s.reembedBatch(ctx, job)
 		if err != nil {
 			return err
 		}
 		if !advanced {
 			return nil
 		}
-		return s.enqueueNext(ctx, job, 0)
+		return s.enqueueNext(ctx, job, s.nextStepAttempt(updatedAt))
 	case StatusVerifying:
 		total, missing, err := s.verifyCounts(ctx, job)
 		if err != nil {
@@ -261,7 +266,7 @@ func (s *Service) Step(ctx context.Context, migrationID string) error {
 			if done < 0 {
 				done = 0
 			}
-			advanced, err := s.transitionStatus(ctx, job.ID, job.TenantID, StatusVerifying, func(now time.Time) map[string]any {
+			advanced, updatedAt, err := s.transitionStatus(ctx, job.ID, job.TenantID, StatusVerifying, func(now time.Time) map[string]any {
 				return map[string]any{
 					"status":          StatusReembedding,
 					"cursor_chunk_id": "",
@@ -276,9 +281,9 @@ func (s *Service) Step(ctx context.Context, migrationID string) error {
 			if !advanced {
 				return nil
 			}
-			return s.enqueueNext(ctx, job, 0)
+			return s.enqueueNext(ctx, job, s.nextStepAttempt(updatedAt))
 		}
-		_, err = s.transitionStatus(ctx, job.ID, job.TenantID, StatusVerifying, func(now time.Time) map[string]any {
+		_, _, err = s.transitionStatus(ctx, job.ID, job.TenantID, StatusVerifying, func(now time.Time) map[string]any {
 			return map[string]any{
 				"status":       StatusReady,
 				"done_chunks":  total,
@@ -294,8 +299,101 @@ func (s *Service) Step(ctx context.Context, migrationID string) error {
 	}
 }
 
-func (s *Service) transitionStatus(ctx context.Context, migrationID, tenantID, expectedStatus string, fields func(time.Time) map[string]any) (bool, error) {
+// buildTargetIndexAndAdvance serializes EnsureIndex and the Building ->
+// Reembedding status transition under the same lock so a racing duplicate
+// delivery or concurrent migration never sees StatusBuilding after EnsureIndex
+// finishes and never drops an in-progress CONCURRENTLY index while it is still
+// marked INVALID in Postgres.
+func (s *Service) buildTargetIndexAndAdvance(ctx context.Context, job models.EmbeddingMigration) error {
+	advanced, updatedAt, err := s.ensureIndexGuarded(ctx, job.ID, job.TenantID, job.TargetDimension)
+	if err != nil {
+		return err
+	}
+	if !advanced {
+		return nil
+	}
+	return s.enqueueNext(ctx, job, s.nextStepAttempt(updatedAt))
+}
+
+func (s *Service) ensureIndexGuarded(ctx context.Context, migrationID, tenantID string, dimension int) (bool, time.Time, error) {
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+
+	if s.db.Dialector.Name() == "postgres" {
+		sqlDB, err := s.db.DB()
+		if err != nil {
+			return false, time.Time{}, fmt.Errorf("acquire db handle for index lock: %w", err)
+		}
+		conn, err := sqlDB.Conn(ctx)
+		if err != nil {
+			return false, time.Time{}, fmt.Errorf("acquire db connection for index lock: %w", err)
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock(hashtext($1))", ensureIndexLockToken); err != nil {
+			return false, time.Time{}, fmt.Errorf("acquire embedding index lock: %w", err)
+		}
+		defer func() {
+			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock(hashtext($1))", ensureIndexLockToken)
+		}()
+	}
+
+	var current models.EmbeddingMigration
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id = ?", migrationID).Take(&current).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, time.Time{}, nil
+		}
+		return false, time.Time{}, fmt.Errorf("recheck migration before index build: %w", err)
+	}
+	if current.Status != StatusBuilding {
+		return false, time.Time{}, nil
+	}
+
+	if err := s.indexer.EnsureIndex(ctx, dimension); err != nil {
+		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _, _ = s.transitionStatus(revertCtx, migrationID, tenantID, StatusBuilding, func(now time.Time) map[string]any {
+			return map[string]any{"status": StatusPending, "updated_at": now}
+		})
+		return false, time.Time{}, fmt.Errorf("build target index: %w", err)
+	}
+	return s.transitionStatus(ctx, migrationID, tenantID, StatusBuilding, func(now time.Time) map[string]any {
+		return map[string]any{"status": StatusReembedding, "updated_at": now}
+	})
+}
+
+// ReconcileStalled re-enqueues active in-progress migrations whose updated_at
+// has not advanced within staleAfter, recovering jobs stranded by a worker
+// crash between DB commit and Asynq enqueue.
+func (s *Service) ReconcileStalled(ctx context.Context, staleAfter time.Duration) (int, error) {
+	if s.publisher == nil {
+		return 0, nil
+	}
+	if staleAfter <= 0 {
+		staleAfter = defaultStaleAfter
+	}
+	cutoff := time.Now().Add(-staleAfter)
+	var stalled []models.EmbeddingMigration
+	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "embedding migration reconcile: re-enqueue stalled jobs across tenants").
+		Where("status IN ? AND updated_at <= ?", []string{StatusPending, StatusBuilding, StatusReembedding, StatusVerifying}, cutoff).
+		Order("updated_at ASC").
+		Find(&stalled).Error; err != nil {
+		return 0, fmt.Errorf("list stalled embedding migrations: %w", err)
+	}
+	requeued := 0
+	for _, job := range stalled {
+		if err := s.enqueueNext(ctx, job, s.nextStepAttempt(time.Now())); err != nil {
+			return requeued, fmt.Errorf("re-enqueue stalled migration %s: %w", job.ID, err)
+		}
+		requeued++
+	}
+	return requeued, nil
+}
+
+func (s *Service) transitionStatus(ctx context.Context, migrationID, tenantID, expectedStatus string, fields func(time.Time) map[string]any) (bool, time.Time, error) {
 	advanced := false
+	var nextTime time.Time
 	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		var current models.EmbeddingMigration
 		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", migrationID, tenantID).Take(&current).Error; err != nil {
@@ -304,19 +402,20 @@ func (s *Service) transitionStatus(ctx context.Context, migrationID, tenantID, e
 		if current.Status != expectedStatus {
 			return nil
 		}
+		nextTime = monotonicNow(current.UpdatedAt)
 		result := tx.Model(&models.EmbeddingMigration{}).
 			Where("id = ? AND tenant_id = ? AND status = ?", migrationID, tenantID, expectedStatus).
-			Updates(fields(time.Now()))
+			Updates(fields(nextTime))
 		if result.Error != nil {
 			return result.Error
 		}
 		advanced = result.RowsAffected > 0
 		return nil
 	})
-	return advanced, err
+	return advanced, nextTime, err
 }
 
-func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigration) (bool, bool, error) {
+func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigration) (bool, bool, time.Time, error) {
 	var chunks []struct {
 		ID      string
 		Content string
@@ -328,10 +427,11 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 			Where("NOT EXISTS (SELECT 1 FROM chunk_embeddings e WHERE e.tenant_id = c.tenant_id AND e.chunk_id = c.id AND e.model = ?)", job.TargetModel).
 			Order("c.id").Limit(s.batchSize).Scan(&chunks).Error
 	}); err != nil {
-		return false, false, fmt.Errorf("load migration batch: %w", err)
+		return false, false, time.Time{}, fmt.Errorf("load migration batch: %w", err)
 	}
 	if len(chunks) == 0 {
 		advanced := false
+		var nextTime time.Time
 		err := tenantdb.InTx(ctx, s.db, job.TenantID, func(tx *gorm.DB) error {
 			var current models.EmbeddingMigration
 			if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", job.ID, job.TenantID).Take(&current).Error; err != nil {
@@ -340,23 +440,24 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 			if current.Status != StatusReembedding || current.CursorChunkID != job.CursorChunkID {
 				return nil
 			}
+			nextTime = monotonicNow(current.UpdatedAt)
 			result := tx.Model(&models.EmbeddingMigration{}).
 				Where("id = ? AND tenant_id = ? AND status = ? AND cursor_chunk_id = ?", job.ID, job.TenantID, StatusReembedding, job.CursorChunkID).
-				Updates(map[string]any{"status": StatusVerifying, "updated_at": time.Now()})
+				Updates(map[string]any{"status": StatusVerifying, "updated_at": nextTime})
 			if result.Error != nil {
 				return result.Error
 			}
 			advanced = result.RowsAffected > 0
 			return nil
 		})
-		return false, advanced, err
+		return false, advanced, nextTime, err
 	}
 	binding, adapter, err := s.embedderFactory.EmbedderForModel(ctx, job.TenantID, job.TargetModel)
 	if err != nil {
-		return false, false, err
+		return false, false, time.Time{}, err
 	}
 	if binding.Model != job.TargetModel || binding.Dimension != job.TargetDimension {
-		return false, false, fmt.Errorf("target model %q resolved to %s/%d, migration expects %d dimensions", job.TargetModel, binding.Model, binding.Dimension, job.TargetDimension)
+		return false, false, time.Time{}, fmt.Errorf("target model %q resolved to %s/%d, migration expects %d dimensions", job.TargetModel, binding.Model, binding.Dimension, job.TargetDimension)
 	}
 	texts := make([]string, len(chunks))
 	for i := range chunks {
@@ -364,15 +465,15 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 	}
 	vectors, err := adapter.Embed(ctx, texts)
 	if err != nil {
-		return false, false, fmt.Errorf("embed migration batch: %w", err)
+		return false, false, time.Time{}, fmt.Errorf("embed migration batch: %w", err)
 	}
 	if len(vectors) != len(chunks) {
-		return false, false, fmt.Errorf("embed migration batch returned %d vectors for %d chunks", len(vectors), len(chunks))
+		return false, false, time.Time{}, fmt.Errorf("embed migration batch returned %d vectors for %d chunks", len(vectors), len(chunks))
 	}
 	records := make([]VariantRecord, len(chunks))
 	for i := range chunks {
 		if len(vectors[i]) != job.TargetDimension {
-			return false, false, fmt.Errorf("chunk %s has dimension %d, migration expects %d", chunks[i].ID, len(vectors[i]), job.TargetDimension)
+			return false, false, time.Time{}, fmt.Errorf("chunk %s has dimension %d, migration expects %d", chunks[i].ID, len(vectors[i]), job.TargetDimension)
 		}
 		records[i] = VariantRecord{
 			ChunkID: chunks[i].ID, TenantID: job.TenantID, KnowledgeBaseID: job.KnowledgeBaseID,
@@ -383,17 +484,18 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 	// already-advanced duplicate delivery avoids redundant/stale writes.
 	var latest models.EmbeddingMigration
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), job.TenantID).Where("id = ?", job.ID).Take(&latest).Error; err != nil {
-		return false, false, fmt.Errorf("recheck migration before write: %w", err)
+		return false, false, time.Time{}, fmt.Errorf("recheck migration before write: %w", err)
 	}
 	if latest.Status != StatusReembedding || latest.CursorChunkID != job.CursorChunkID {
-		return false, false, nil
+		return false, false, time.Time{}, nil
 	}
 	if err := s.writer.WriteVariants(ctx, job.TargetModel, records); err != nil {
-		return false, false, err
+		return false, false, time.Time{}, err
 	}
 	last := chunks[len(chunks)-1].ID
 	more := len(chunks) == s.batchSize
 	advanced := false
+	var nextTime time.Time
 	if err := tenantdb.InTx(ctx, s.db, job.TenantID, func(tx *gorm.DB) error {
 		var current models.EmbeddingMigration
 		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", job.ID, job.TenantID).Take(&current).Error; err != nil {
@@ -402,10 +504,11 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 		if current.Status != StatusReembedding || current.CursorChunkID != job.CursorChunkID {
 			return nil
 		}
+		nextTime = monotonicNow(current.UpdatedAt)
 		updates := map[string]any{
 			"cursor_chunk_id": last,
 			"done_chunks":     gorm.Expr("done_chunks + ?", len(chunks)),
-			"updated_at":      time.Now(),
+			"updated_at":      nextTime,
 		}
 		if !more {
 			updates["status"] = StatusVerifying
@@ -419,9 +522,9 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 		advanced = result.RowsAffected > 0
 		return nil
 	}); err != nil {
-		return false, false, err
+		return false, false, time.Time{}, err
 	}
-	return more, advanced, nil
+	return more, advanced, nextTime, nil
 }
 
 func (s *Service) verifyCounts(ctx context.Context, job models.EmbeddingMigration) (int64, int64, error) {
@@ -454,7 +557,36 @@ func (s *Service) enqueueNext(ctx context.Context, job models.EmbeddingMigration
 	if s.publisher == nil {
 		return nil
 	}
-	return s.publisher.EnqueueEmbeddingMigration(ctx, job.TenantID, job.ID, attempt+1)
+	if attempt <= 0 {
+		attempt = s.nextStepAttempt(time.Now())
+	}
+	return s.publisher.EnqueueEmbeddingMigration(ctx, job.TenantID, job.ID, attempt)
+}
+
+func (s *Service) nextStepAttempt(ts time.Time) int {
+	cand := ts.UnixMicro()
+	if cand <= 0 {
+		cand = 1
+	}
+	for {
+		prev := s.lastAttempt.Load()
+		next := cand
+		if next <= prev {
+			next = prev + 1
+		}
+		if s.lastAttempt.CompareAndSwap(prev, next) {
+			return int(next)
+		}
+	}
+}
+
+func monotonicNow(prev time.Time) time.Time {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	prevTrunc := prev.UTC().Truncate(time.Microsecond)
+	if !now.After(prevTrunc) {
+		return prevTrunc.Add(time.Microsecond)
+	}
+	return now
 }
 
 // Cutover flips the binding after verification. The target rows already exist,
@@ -479,6 +611,16 @@ func (s *Service) Cutover(ctx context.Context, principal authz.Principal, knowle
 		}
 		if job.Status != StatusReady {
 			return apperror.Invalidf("migration is %s, only a ready migration can be cut over", job.Status)
+		}
+		var missing int64
+		if err := tenantdb.MustScoped(tx, job.TenantID).Table("chunks AS c").
+			Where("c.knowledge_base_id = ? AND c.parent_id IS NOT NULL AND c.status IN ? AND c.index_role <> ?", job.KnowledgeBaseID, chunkStatuses, indexRoleKeyword).
+			Where("NOT EXISTS (SELECT 1 FROM chunk_embeddings e WHERE e.tenant_id = c.tenant_id AND e.chunk_id = c.id AND e.model = ?)", job.TargetModel).
+			Count(&missing).Error; err != nil {
+			return fmt.Errorf("verify migration before cutover: %w", err)
+		}
+		if missing > 0 {
+			return fmt.Errorf("%w: %d chunks are still missing target embeddings for %s", apperror.ErrConflict, missing, job.TargetModel)
 		}
 		now := time.Now()
 		if err := tx.Model(&models.KnowledgeBase{}).Where("id = ? AND tenant_id = ?", knowledgeBaseID, principal.TenantID).

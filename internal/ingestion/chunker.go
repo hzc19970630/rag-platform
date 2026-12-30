@@ -9,6 +9,13 @@ type Chunker interface {
 	Split(block string) []string
 }
 
+// SizedChunker is optionally implemented by chunkers that have a configured
+// target maximum chunk length in runes. The chunk stage uses it to coalesce
+// consecutive short sibling paragraph blocks before splitting.
+type SizedChunker interface {
+	ChunkSize() int
+}
+
 // RuneChunkerOptions mirrors the configurable chunking policy.
 type RuneChunkerOptions struct {
 	// Size is the target maximum chunk length in runes.
@@ -58,6 +65,9 @@ func NewRuneChunker(opts RuneChunkerOptions) RuneChunker {
 // Strategy identifies the split policy so results can be attributed when
 // chunking settings change between runs.
 func (c RuneChunker) Strategy() string { return c.strategy }
+
+// ChunkSize reports the target maximum chunk size in runes.
+func (c RuneChunker) ChunkSize() int { return c.size }
 
 func (c RuneChunker) Split(block string) []string {
 	if block == "" {

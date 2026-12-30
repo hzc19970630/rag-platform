@@ -276,6 +276,9 @@ func (r *Registry) ResolveVisionChain(ctx context.Context, tenantID, knowledgeBa
 			Candidates: []string{offlineModel},
 		}, nil
 	}
+	if setting.EffectiveSource == "none" || strings.TrimSpace(setting.EffectiveModel) == "" {
+		return VisionRoutePlan{}, nil
+	}
 	requested := make([]string, 0, 2+MaxFallbackModels)
 	if strings.TrimSpace(setting.EffectiveModel) != "" && !IsOfflineOCRModel(setting.EffectiveModel) {
 		requested = append(requested, strings.TrimSpace(setting.EffectiveModel))
