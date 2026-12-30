@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { abortUploadSession, uploadSessionPart } from "../../api/client";
 import { createUploadJobs, resumeKey, summarizeJobs, useUploadQueue } from "./useUploadQueue";
 
 vi.mock("../../api/client", () => ({
@@ -71,5 +72,60 @@ describe("upload queue helpers", () => {
     await waitFor(() => expect(result.current.summary.done).toBe(3), { timeout: 3000 });
     expect(result.current.summary.failed).toBe(0);
     expect(onUploaded).toHaveBeenCalledTimes(3);
+  });
+
+  it("aborts active upload controllers on unmount", async () => {
+    let activeSignal: AbortSignal | undefined;
+    vi.mocked(uploadSessionPart).mockImplementationOnce((_session, _part, _url, _blob, _onProgress, signal) => {
+      activeSignal = signal;
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    });
+
+    const { result, unmount } = renderHook(() => useUploadQueue({ knowledgeBaseId: "kb-1", folderId: "", onUploaded: vi.fn() }));
+    await act(async () => {
+      result.current.enqueue([makeFile("slow.pdf", 16)]);
+    });
+
+    await waitFor(() => expect(activeSignal).toBeDefined());
+    expect(activeSignal?.aborted).toBe(false);
+
+    unmount();
+    expect(activeSignal?.aborted).toBe(true);
+  });
+
+  it("removes resumeKey from localStorage on cancel and allows discarding canceled jobs cleanly", async () => {
+    vi.mocked(abortUploadSession).mockClear();
+    vi.mocked(uploadSessionPart).mockImplementationOnce((_session, _part, _url, _blob, _onProgress, signal) => {
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    });
+
+    const file = makeFile("cancel-me.pdf", 32);
+    const key = resumeKey("kb-1", file);
+    const { result } = renderHook(() => useUploadQueue({ knowledgeBaseId: "kb-1", folderId: "", onUploaded: vi.fn() }));
+
+    await act(async () => {
+      result.current.enqueue([file]);
+    });
+
+    await waitFor(() => expect(localStorage.getItem(key)).toBe("upl-cancel-me.pdf"));
+    const jobId = result.current.jobs[0].id;
+
+    await act(async () => {
+      result.current.cancel(jobId);
+    });
+
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(vi.mocked(abortUploadSession)).toHaveBeenCalledWith("upl-cancel-me.pdf");
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe("canceled"));
+
+    // Calling cancel again (or remove) on a canceled job discards it from the queue.
+    await act(async () => {
+      result.current.cancel(jobId);
+    });
+    expect(result.current.jobs).toHaveLength(0);
   });
 });

@@ -2,7 +2,7 @@ import { Alert, App, Button, Empty, Flex, Space, Typography } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api } from "../../api/client";
+import { api, jsonInit } from "../../api/client";
 import { queryKeys, useConnectors, useConnectorTypes, useFolders } from "../../api/hooks";
 import type { Connector, ConnectorTestResult, ConnectorTypeInfo, ConnectorUpdateRequest } from "../../api/types";
 import { LoadingBlock, QueryFallback } from "../../components/QueryFallback";
@@ -111,7 +111,7 @@ export function DataSourceSettings({ knowledgeBaseId, knowledgeBaseName, canOper
     setToggling(connector.id);
     try {
       const payload: ConnectorUpdateRequest = { enabled: !connector.enabled };
-      await api(`/connectors/${encodeURIComponent(connector.id)}`, { method: "PATCH", body: JSON.stringify(payload) });
+      await api(`/connectors/${encodeURIComponent(connector.id)}`, jsonInit(payload, "PATCH"));
       message.success(t("dataSource.toggleSuccess"));
       await queryClient.invalidateQueries({ queryKey: queryKeys.connectors(knowledgeBaseId) });
     } catch (cause) {

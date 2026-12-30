@@ -1,5 +1,5 @@
 import { App } from "antd";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import type { TableAskResult, TableAskSQLResult } from "../../api/types";
@@ -127,5 +127,26 @@ describe("TableQaDrawer", () => {
     expect(await screen.findByText("已回退到确定性筛选")).toBeInTheDocument();
     expect(screen.getByText(/low_confidence/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /执行 SQL/ })).not.toBeInTheDocument();
+  });
+
+  it("ignores Enter during CJK IME composition and submits on confirmed Enter", async () => {
+    mocked.mockResolvedValue(answer);
+    renderDrawer();
+    const textarea = screen.getByPlaceholderText(/例如/);
+    fireEvent.change(textarea, { target: { value: "张三的数量总和" } });
+
+    const composingEnter = createEvent.keyDown(textarea, { key: "Enter", isComposing: true });
+    fireEvent(textarea, composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(false);
+
+    const keyCode229Enter = createEvent.keyDown(textarea, { key: "Enter", keyCode: 229 });
+    fireEvent(textarea, keyCode229Enter);
+    expect(keyCode229Enter.defaultPrevented).toBe(false);
+    expect(mocked).not.toHaveBeenCalled();
+
+    const confirmedEnter = createEvent.keyDown(textarea, { key: "Enter" });
+    fireEvent(textarea, confirmedEnter);
+    expect(confirmedEnter.defaultPrevented).toBe(true);
+    await waitFor(() => expect(mocked).toHaveBeenCalledTimes(1));
   });
 });

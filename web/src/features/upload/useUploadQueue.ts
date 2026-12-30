@@ -82,36 +82,56 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
   const controllers = useRef(new Map<string, AbortController>());
   const running = useRef(new Set<string>());
   const started = useRef(new Set<string>());
+  const mounted = useRef(true);
+  const jobsRef = useRef<UploadJob[]>(jobs);
+  jobsRef.current = jobs;
   const callbacks = useRef({ knowledgeBaseId, folderId, onUploaded });
   callbacks.current = { knowledgeBaseId, folderId, onUploaded };
 
+  useEffect(() => {
+    mounted.current = true;
+    const activeControllers = controllers.current;
+    return () => {
+      mounted.current = false;
+      for (const controller of activeControllers.values()) {
+        controller.abort();
+      }
+      activeControllers.clear();
+    };
+  }, []);
+
   const patch = useCallback((jobId: string, changes: Partial<UploadJob>) => {
+    if (!mounted.current) return;
     setJobs((current) => current.map((job) => (job.id === jobId ? { ...job, ...changes } : job)));
   }, []);
 
   const runJob = useCallback(async (job: UploadJob) => {
     const { knowledgeBaseId: kbId, folderId: currentFolder, onUploaded: uploaded } = callbacks.current;
+    const key = resumeKey(kbId, job.file, job.tagNames);
     const controller = new AbortController();
     controllers.current.set(job.id, controller);
     running.current.add(job.id);
     patch(job.id, { status: "running", progress: 0, uploadedBytes: 0, error: "" });
     let session: UploadSession | undefined;
     try {
-      const storedId = job.uploadId || localStorage.getItem(resumeKey(kbId, job.file, job.tagNames)) || "";
-      localStorage.removeItem(resumeKey(kbId, job.file, job.tagNames));
+      const storedId = job.uploadId || localStorage.getItem(key) || "";
+      localStorage.removeItem(key);
       if (storedId) {
         try {
           const resumed = await getUploadSession(storedId);
+          if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
           if (resumed.status === "completed") {
             patch(job.id, { status: "done", progress: 1, uploadedBytes: job.size });
             await uploaded();
             return;
           }
           if (["pending", "uploading", "completing"].includes(resumed.status)) session = resumed;
-        } catch {
+        } catch (cause) {
+          if (controller.signal.aborted) throw cause;
           session = undefined;
         }
       }
+      if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
       if (!session) {
         session = await createUploadSession(kbId, {
           filename: job.file.name,
@@ -120,10 +140,15 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
           folderId: currentFolder || undefined,
           tagNames: job.tagNames && job.tagNames.length > 0 ? job.tagNames : undefined,
         }, `web-${randomUUID()}`);
+        if (controller.signal.aborted) {
+          void abortUploadSession(session.id).catch(() => undefined);
+          throw new DOMException("upload aborted", "AbortError");
+        }
       }
-      localStorage.setItem(resumeKey(kbId, job.file, job.tagNames), session.id);
+      localStorage.setItem(key, session.id);
       patch(job.id, { uploadId: session.id });
       let parts = session.parts ?? (await getUploadSession(session.id)).parts ?? [];
+      if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
       if (session.transport === "direct" && parts.some((part) => !part.uploaded && !part.url)) {
         session = await refreshUploadPartURLs(session.id);
         parts = session.parts ?? [];
@@ -153,20 +178,25 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
         uploadedBytes += part.sizeBytes;
         patch(job.id, { uploadedBytes, progress: job.size > 0 ? uploadedBytes / job.size : 0 });
       }
+      if (controller.signal.aborted) throw new DOMException("upload aborted", "AbortError");
       await completeUploadSession(session.id);
-      localStorage.removeItem(resumeKey(kbId, job.file, job.tagNames));
+      localStorage.removeItem(key);
       patch(job.id, { status: "done", progress: 1, uploadedBytes: job.size });
-      await uploaded();
+      if (mounted.current) await uploaded();
     } catch (cause) {
-      if (controller.signal.aborted || (cause instanceof DOMException && cause.name === "AbortError")) {
-        patch(job.id, { status: "canceled", error: "" });
-      } else {
-        patch(job.id, { status: "failed", error: errorMessage(cause) });
+      if (controllers.current.get(job.id) === controller) {
+        if (controller.signal.aborted || (cause instanceof DOMException && cause.name === "AbortError")) {
+          patch(job.id, { status: "canceled", error: "", uploadId: "" });
+        } else {
+          patch(job.id, { status: "failed", error: errorMessage(cause) });
+        }
       }
     } finally {
-      running.current.delete(job.id);
-      controllers.current.delete(job.id);
-      setScheduleTick((tick) => tick + 1);
+      if (controllers.current.get(job.id) === controller) {
+        running.current.delete(job.id);
+        controllers.current.delete(job.id);
+        if (mounted.current) setScheduleTick((tick) => tick + 1);
+      }
     }
   }, [patch]);
 
@@ -185,16 +215,40 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
     setOpen(true);
   }, []);
 
-  const cancel = useCallback((jobId: string) => {
-    controllers.current.get(jobId)?.abort();
-    setJobs((current) => {
-      const job = current.find((candidate) => candidate.id === jobId);
-      if (job?.uploadId) void abortUploadSession(job.uploadId).catch(() => undefined);
-      return current.map((candidate) => candidate.id === jobId
-        ? { ...candidate, status: candidate.status === "done" ? candidate.status : "canceled" }
-        : candidate);
-    });
+  const cleanupJobSession = useCallback((job: UploadJob | undefined) => {
+    if (!job) return;
+    localStorage.removeItem(resumeKey(callbacks.current.knowledgeBaseId, job.file, job.tagNames));
+    if (job.uploadId) {
+      void abortUploadSession(job.uploadId).catch(() => undefined);
+    }
   }, []);
+
+  const remove = useCallback((jobId: string) => {
+    const job = jobsRef.current.find((candidate) => candidate.id === jobId);
+    controllers.current.get(jobId)?.abort();
+    cleanupJobSession(job);
+    started.current.delete(jobId);
+    setJobs((current) => current.filter((candidate) => candidate.id !== jobId));
+  }, [cleanupJobSession]);
+
+  const cancel = useCallback((jobId: string) => {
+    const job = jobsRef.current.find((candidate) => candidate.id === jobId);
+    controllers.current.get(jobId)?.abort();
+    cleanupJobSession(job);
+    if (!job || job.status === "canceled" || job.status === "failed") {
+      started.current.delete(jobId);
+      setJobs((current) => current.filter((candidate) => candidate.id !== jobId));
+      return;
+    }
+    setJobs((current) => current.map((candidate) => candidate.id === jobId
+      ? {
+        ...candidate,
+        status: candidate.status === "done" ? candidate.status : "canceled",
+        uploadId: candidate.status === "done" ? candidate.uploadId : "",
+        error: "",
+      }
+      : candidate));
+  }, [cleanupJobSession]);
 
   const retry = useCallback((jobId: string) => {
     started.current.delete(jobId);
@@ -204,8 +258,13 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
   }, []);
 
   const clearFinished = useCallback(() => {
+    for (const job of jobsRef.current) {
+      if (job.status !== "running" && job.status !== "queued") {
+        started.current.delete(job.id);
+      }
+    }
     setJobs((current) => current.filter((job) => job.status === "running" || job.status === "queued"));
   }, []);
 
-  return { jobs, open, setOpen, enqueue, cancel, retry, clearFinished, summary: summarizeJobs(jobs) };
+  return { jobs, open, setOpen, enqueue, cancel, remove, retry, clearFinished, summary: summarizeJobs(jobs) };
 }

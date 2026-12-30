@@ -386,13 +386,53 @@ export function uploadSessionPart(
   );
 }
 
+const SAFE_INLINE_PREVIEW_MIMES = new Set([
+  "application/pdf",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/bmp",
+  "text/plain",
+]);
+
+function normalizeMimeType(raw: string): string {
+  return raw.split(";")[0].trim().toLowerCase();
+}
+
+export function isSafeInlinePreviewMime(mimeType: string): boolean {
+  return SAFE_INLINE_PREVIEW_MIMES.has(normalizeMimeType(mimeType));
+}
+
+function sanitizeDownloadFilename(name: string): string {
+  return name.replace(/[/\\]/g, "_").trim() || "download.bin";
+}
+
 export function openDocumentPreview(documentId: string): Promise<void> {
   return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS }, async (timedInit) => {
     const response = await request(`/documents/${encodeURIComponent(documentId)}/preview`, timedInit);
     if (!response.ok) throw await toApiError(response);
     const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    window.open(url, "_blank", "noopener");
+    const headerMime = normalizeMimeType(response.headers.get("Content-Type") ?? "");
+    const blobMime = normalizeMimeType(blob.type ?? "");
+    const effectiveMime = blobMime || headerMime;
+    const mimeMismatch = Boolean(blobMime && headerMime && blobMime !== headerMime);
+    if (!effectiveMime || mimeMismatch || !SAFE_INLINE_PREVIEW_MIMES.has(effectiveMime)) {
+      const disposition = response.headers.get("Content-Disposition") ?? "";
+      const safeId = documentId.replace(/[^a-zA-Z0-9._-]/g, "_") || "document";
+      const filename = sanitizeDownloadFilename(
+        parseContentDispositionFilename(disposition) ?? inferDownloadFilename(effectiveMime, `document-${safeId}`),
+      );
+      // Force application/octet-stream attachment download so active document types
+      // (such as HTML, XHTML, and SVG) can never execute scripts on the app origin.
+      const safeBlob = blob.slice(0, blob.size, "application/octet-stream");
+      triggerBlobDownload(safeBlob, filename);
+      return;
+    }
+    const inlineBlob = blobMime === effectiveMime
+      ? blob
+      : blob.slice(0, blob.size, headerMime === effectiveMime ? (response.headers.get("Content-Type") || effectiveMime) : effectiveMime);
+    const url = URL.createObjectURL(inlineBlob);
+    window.open(url, "_blank", "noopener,noreferrer");
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   });
 }
@@ -412,7 +452,8 @@ export function downloadDocument(documentId: string, filename: string): Promise<
     const response = await request(`/documents/${encodeURIComponent(documentId)}/preview`, timedInit);
     if (!response.ok) throw await toApiError(response);
     const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
+    const safeBlob = blob.slice(0, blob.size, "application/octet-stream");
+    const url = URL.createObjectURL(safeBlob);
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = filename;

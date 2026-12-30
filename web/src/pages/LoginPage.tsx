@@ -12,13 +12,32 @@ import {
 import { Alert, Button, Card, Divider, Dropdown, Flex, Input, Space, Spin, Tooltip, Typography } from "antd";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Navigate } from "react-router-dom";
+import { Navigate, useLocation } from "react-router-dom";
 import { api, apiBase, ApiError, jsonInit } from "../api/client";
 import { useAuthConfig, useMe } from "../api/hooks";
 import { usePreferences, type Language, type ThemeMode } from "../store/preferences";
 
+export function resolvePostLoginRedirect(from: unknown, fallback = "/knowledge-bases"): string {
+  if (typeof from !== "string") return fallback;
+  const trimmed = from.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
+    return fallback;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return fallback;
+  try {
+    const parsed = new URL(trimmed, "https://app.local");
+    if (parsed.origin !== "https://app.local") return fallback;
+    if (parsed.pathname === "/login" || parsed.pathname.startsWith("/login/")) return fallback;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return fallback;
+  }
+}
+
 export function LoginPage() {
   const { t } = useTranslation();
+  const location = useLocation();
+  const redirectTo = resolvePostLoginRedirect((location.state as { from?: unknown } | null)?.from);
   const authConfig = useAuthConfig();
   const me = useMe();
   const themeMode = usePreferences((state) => state.themeMode);
@@ -41,7 +60,7 @@ export function LoginPage() {
     setLdapError("");
     try {
       await api("/auth/ldap/login", jsonInit({ username: ldapUsername.trim(), password: ldapPassword }));
-      window.location.assign("/knowledge-bases");
+      window.location.assign(redirectTo);
     } catch (cause) {
       setLdapError(cause instanceof Error ? cause.message : t("auth.ldapFailed"));
     } finally {
@@ -56,7 +75,7 @@ export function LoginPage() {
     setLocalError("");
     try {
       await api("/auth/local/login", jsonInit({ email: localEmail.trim(), password: localPassword }));
-      window.location.assign("/knowledge-bases");
+      window.location.assign(redirectTo);
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : t("auth.localFailed"));
     } finally {
@@ -67,7 +86,7 @@ export function LoginPage() {
   if (me.isLoading) {
     return <div className="login-shell"><Spin size="large" /></div>;
   }
-  if (me.data) return <Navigate to="/knowledge-bases" replace />;
+  if (me.data) return <Navigate to={redirectTo} replace />;
   const meErrorStatus = me.error instanceof ApiError ? me.error.status : 0;
   const showMeError = Boolean(me.error) && meErrorStatus !== 401;
   const themeIcon = themeMode === "dark" ? <MoonOutlined /> : themeMode === "light" ? <SunOutlined /> : <DesktopOutlined />;
@@ -229,7 +248,7 @@ export function LoginPage() {
           <>
             <Divider />
             <Typography.Paragraph type="secondary">{t("auth.devHint")}</Typography.Paragraph>
-            <Button data-testid="login-dev-continue" block href="/knowledge-bases" onClick={(event) => { event.preventDefault(); window.location.assign("/knowledge-bases"); }}>
+            <Button data-testid="login-dev-continue" block href={redirectTo} onClick={(event) => { event.preventDefault(); window.location.assign(redirectTo); }}>
               {t("login.continueDev")}
             </Button>
           </>

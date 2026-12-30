@@ -665,7 +665,15 @@ export function KbDocumentsTab({
 
       <Modal open={tagManagerOpen} title={t("tag.manage")} onCancel={() => setTagManagerOpen(false)} footer={null}>
         <Space.Compact style={{ width: "100%" }}>
-          <Input value={tagName} onChange={(event) => setTagName(event.target.value)} placeholder={t("tag.name")} onPressEnter={() => void createTag()} />
+          <Input
+            value={tagName}
+            onChange={(event) => setTagName(event.target.value)}
+            placeholder={t("tag.name")}
+            onPressEnter={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              void createTag();
+            }}
+          />
           <Button type="primary" loading={tagBusy === "create"} disabled={tagBusy !== ""} onClick={() => void createTag()}>{t("tag.create")}</Button>
         </Space.Compact>
         <div className="tag-manager-list">

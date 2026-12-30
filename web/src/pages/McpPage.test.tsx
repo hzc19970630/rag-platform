@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App as AntdApp } from "antd";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
@@ -10,6 +10,7 @@ import {
   buildMcpClientConfig,
   buildMcpRemoteConfig,
   evidenceCount,
+  MCP_PROBE_TIMEOUT_MS,
   McpPage,
   mcpDefaultKeyName,
   mcpExpiry,
@@ -33,6 +34,7 @@ function renderPage(capabilities: string[]) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("mcp key request", () => {
@@ -250,5 +252,70 @@ describe("mcp page access", () => {
     expect(await screen.findByText(new RegExp(i18n.t("mcp.checkToolDisabled", { tool: "list_documents" })))).toBeInTheDocument();
     expect(await screen.findByText(new RegExp(i18n.t("mcp.checkSearchOk", { count: 1 })))).toBeInTheDocument();
     expect(await screen.findByText(new RegExp(i18n.t("mcp.checkRemoteOk", { protocol: "2025-03-26" })))).toBeInTheDocument();
+  });
+
+  it("aborts in-flight self-check probes on unmount and enforces probe timeout", async () => {
+    let probeSignal: AbortSignal | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/knowledge-bases")) {
+        return new Response(JSON.stringify({ items: [{ id: "kb-1", name: "Demo handbook" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      probeSignal = init?.signal ?? undefined;
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    }));
+
+    const view = renderPage(["knowledge_base:read", "tenant:admin"]);
+    await screen.findByPlaceholderText("mcp-Demo handbook");
+
+    fireEvent.click(screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) }));
+    fireEvent.change(await screen.findByPlaceholderText(i18n.t("mcp.pasteKey")), {
+      target: { value: "rk_hang_123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("mcp.runSelfCheck") }));
+
+    await waitFor(() => expect(probeSignal).toBeDefined());
+    expect(probeSignal?.aborted).toBe(false);
+
+    view.unmount();
+    expect(probeSignal?.aborted).toBe(true);
+    expect(MCP_PROBE_TIMEOUT_MS).toBeGreaterThan(0);
+  });
+
+  it("fails a stalled self-check probe with timeout error when MCP_PROBE_TIMEOUT_MS elapses", async () => {
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/knowledge-bases")) {
+        return Promise.resolve(new Response(JSON.stringify({ items: [{ id: "kb-1", name: "Demo handbook" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }));
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    }));
+
+    renderPage(["knowledge_base:read", "tenant:admin"]);
+    await screen.findByPlaceholderText("mcp-Demo handbook");
+
+    fireEvent.click(screen.getByRole("tab", { name: new RegExp(i18n.t("mcp.configStepTitle")) }));
+    fireEvent.change(await screen.findByPlaceholderText(i18n.t("mcp.pasteKey")), {
+      target: { value: "rk_timeout_123" },
+    });
+
+    vi.useFakeTimers();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("mcp.runSelfCheck") }));
+      await vi.advanceTimersByTimeAsync(MCP_PROBE_TIMEOUT_MS + 50);
+    });
+    vi.useRealTimers();
+
+    expect(await screen.findByText(new RegExp(i18n.t("errors.timeout")))).toBeInTheDocument();
   });
 });

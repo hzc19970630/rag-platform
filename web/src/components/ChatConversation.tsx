@@ -4,6 +4,7 @@ import {
   FileTextOutlined,
   LikeOutlined,
   SendOutlined,
+  StopOutlined,
 } from "@ant-design/icons";
 import {
   Alert,
@@ -20,7 +21,7 @@ import {
   Typography,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { randomUUID } from "../utils/uuid";
 import { useNavigate } from "react-router-dom";
@@ -46,6 +47,12 @@ type ToolCallView = {
   state: "running" | "done" | "error";
   evidence?: number;
   truncated?: boolean;
+};
+
+type StreamErrorState = {
+  message: string;
+  code?: string;
+  baselineMessageId: string;
 };
 
 type ChatRow =
@@ -78,12 +85,14 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   const [pendingUser, setPendingUser] = useState("");
   const [streamed, setStreamed] = useState<StreamedAnswer>();
   const [toolCalls, setToolCalls] = useState<ToolCallView[]>([]);
-  const [streamError, setStreamError] = useState("");
+  const [streamError, setStreamError] = useState<StreamErrorState | null>(null);
   const [streamPhase, setStreamPhase] = useState<AnswerStreamPhase>();
   const [citationDrawer, setCitationDrawer] = useState<{ title: string; citations: Citation[] }>();
   const [provenanceMessageId, setProvenanceMessageId] = useState<string | undefined>(undefined);
   const mounted = useRef(true);
   const activeStream = useRef<AbortController | null>(null);
+  const pinnedToBottomRef = useRef(true);
+  const history = messages.data ?? noMessages;
 
   useEffect(() => {
     mounted.current = true;
@@ -99,28 +108,70 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
 
   useEffect(() => {
     activeStream.current?.abort();
+    activeStream.current = null;
+    pinnedToBottomRef.current = true;
     setAsking(false);
     setPendingUser("");
     setStates([]);
     setStreamed(undefined);
     setToolCalls([]);
-    setStreamError("");
+    setStreamError(null);
     setStreamPhase(undefined);
   }, [conversation.id]);
+
+  const streamErrorCoveredByHistory = useMemo(() => {
+    if (!streamError) return false;
+    let newItems = history;
+    if (streamError.baselineMessageId) {
+      const baseIndex = history.findIndex((item) => item.message.id === streamError.baselineMessageId);
+      if (baseIndex < 0) return false;
+      newItems = history.slice(baseIndex + 1);
+    }
+    for (let i = newItems.length - 1; i >= 0; i -= 1) {
+      const msg = newItems[i].message;
+      if (msg.role === "assistant" && msg.errorCode) {
+        if (!streamError.code || msg.errorCode === streamError.code || msg.status === "FAILED") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }, [history, streamError]);
+
+  useEffect(() => {
+    if (streamErrorCoveredByHistory) {
+      setStreamError(null);
+    }
+  }, [streamErrorCoveredByHistory]);
+
+  function stop() {
+    activeStream.current?.abort();
+    activeStream.current = null;
+    setAsking(false);
+    setPendingUser("");
+    setStates([]);
+    setStreamed(undefined);
+    setToolCalls([]);
+    setStreamPhase(undefined);
+    void queryClient.invalidateQueries({ queryKey: queryKeys.messages(conversation.id) });
+  }
 
   async function send() {
     const query = question.trim();
     if (!query || asking) return;
+    const baselineMessageId = history.length > 0 ? history[history.length - 1].message.id : "";
     const controller = new AbortController();
     activeStream.current?.abort();
     activeStream.current = controller;
+    pinnedToBottomRef.current = true;
     setQuestion("");
     setAsking(true);
     setStates([]);
     setStreamed(undefined);
     setToolCalls([]);
-    setStreamError("");
+    setStreamError(null);
     setPendingUser(query);
+    const isActive = () => mounted.current && !controller.signal.aborted && activeStream.current === controller;
     try {
       await streamAnswer({
         conversationId: conversation.id,
@@ -128,8 +179,12 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
         requestId: randomUUID(),
         tagIds: validSelectedTagIds.length > 0 ? validSelectedTagIds : undefined,
         signal: controller.signal,
-        onStatus: setStreamPhase,
+        onStatus: (phase) => {
+          if (!isActive()) return;
+          setStreamPhase(phase);
+        },
         onEvent: (event: StreamEvent) => {
+          if (!isActive()) return;
           if (event.type === "status") {
             const state = String(event.data?.state ?? "");
             if (state) setStates((existing) => (existing.includes(state) ? existing : [...existing, state]));
@@ -149,6 +204,16 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
                 truncated: Boolean(event.data?.truncated),
               }
               : call));
+          } else if (event.type === "delta") {
+            const rawDelta = event.data?.delta ?? event.data?.content ?? event.data?.text;
+            const delta = typeof rawDelta === "string" ? rawDelta : "";
+            if (delta) {
+              setStreamed((existing) => ({
+                content: (existing?.content ?? "") + delta,
+                citations: existing?.citations ?? [],
+                status: existing?.status ?? "GENERATING",
+              }));
+            }
           } else if (event.type === "answer") {
             setStreamed({
               content: String(event.data?.content ?? ""),
@@ -160,26 +225,39 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
               ? { ...existing, status: String(event.data?.status ?? existing.status) }
               : existing);
           } else if (event.type === "error") {
-            setStreamError(String(event.data?.message ?? event.data?.code ?? t("chat.failed")));
+            const code = typeof event.data?.code === "string" && event.data.code ? event.data.code : undefined;
+            setStreamed(undefined);
+            setStreamError({
+              message: String(event.data?.message ?? event.data?.code ?? t("chat.failed")),
+              code,
+              baselineMessageId,
+            });
           }
         },
       });
-      if (!mounted.current) return;
+      if (!isActive()) return;
       setPendingUser("");
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.messages(conversation.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.conversations }),
       ]);
+      if (!isActive()) return;
       setStreamed(undefined);
       setStates([]);
     } catch (cause) {
-      if (controller.signal.aborted || !mounted.current) return;
-      setStreamError(cause instanceof Error ? cause.message : t("chat.failed"));
+      if (!isActive()) return;
+      setStreamed(undefined);
+      setStreamError({
+        message: cause instanceof Error ? cause.message : t("chat.failed"),
+        baselineMessageId,
+      });
     } finally {
-      if (activeStream.current === controller) activeStream.current = null;
-      if (mounted.current) {
-        setAsking(false);
-        setStreamPhase(undefined);
+      if (activeStream.current === controller) {
+        activeStream.current = null;
+        if (mounted.current) {
+          setAsking(false);
+          setStreamPhase(undefined);
+        }
       }
     }
   }
@@ -190,7 +268,22 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     navigate(`/documents/${citation.documentId}?chunk=${encodeURIComponent(citation.chunkId)}${rev}${from}`);
   }
 
-  const history = messages.data ?? noMessages;
+  function handleScrollCapture(event: UIEvent<HTMLDivElement>) {
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !target.classList.contains("chat-scroll")) return;
+    const distanceFromBottom = target.scrollHeight - target.scrollTop - target.clientHeight;
+    pinnedToBottomRef.current = distanceFromBottom <= 64;
+  }
+
+  const streamedLengthBucket = streamed?.content ? Math.floor(streamed.content.length / 80) + 1 : 0;
+  const candidateScrollKey = `${history.length}:${pendingUser}:${asking}:${states.length}:${streamedLengthBucket}`;
+  const [autoScrollKey, setAutoScrollKey] = useState(candidateScrollKey);
+  useEffect(() => {
+    if (pinnedToBottomRef.current) {
+      setAutoScrollKey(candidateScrollKey);
+    }
+  }, [candidateScrollKey]);
+
   const messageRows = useMemo<ChatRow[]>(() => {
     const rows: ChatRow[] = [];
     if (messages.isLoading) rows.push({ key: "loading", kind: "loading" });
@@ -199,15 +292,18 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     for (const item of history) rows.push({ key: `message:${item.message.id}`, kind: "message", item });
     if (pendingUser) rows.push({ key: "pending", kind: "pending", content: pendingUser });
     if (asking) rows.push({ key: "asking", kind: "asking" });
-    if (streamError) rows.push({ key: "stream-error", kind: "stream-error", message: streamError });
+    if (streamError && !streamErrorCoveredByHistory) rows.push({ key: "stream-error", kind: "stream-error", message: streamError.message });
     return rows;
-  }, [messages.isLoading, messages.error, history, pendingUser, asking, streamError]);
+  }, [messages.isLoading, messages.error, history, pendingUser, asking, streamError, streamErrorCoveredByHistory]);
 
   return (
-    <div className={compact ? "chat-conversation compact" : "chat-conversation"}>
+    <div
+      className={compact ? "chat-conversation compact" : "chat-conversation"}
+      onScrollCapture={handleScrollCapture}
+    >
       <VirtualMessageList
         rows={messageRows}
-        autoScrollKey={`${history.length}:${pendingUser}:${asking}:${states.length}:${streamed?.content ? 1 : 0}`}
+        autoScrollKey={autoScrollKey}
         renderRow={(row) => {
           switch (row.kind) {
             case "loading":
@@ -282,8 +378,8 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
             onChange={(event) => setQuestion(event.target.value)}
             onKeyDown={(event) => {
               if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
-              event.preventDefault();
               if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
               if (!event.repeat) void send();
             }}
             autoSize={{ minRows: 2, maxRows: 6 }}
@@ -291,15 +387,25 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
             aria-label={t("chat.question")}
             disabled={asking}
           />
-          <Button
-            type="primary"
-            icon={<SendOutlined />}
-            loading={asking}
-            disabled={!question.trim() || asking}
-            onClick={() => void send()}
-          >
-            {asking ? t("chat.asking") : t("chat.ask")}
-          </Button>
+          {asking ? (
+            <Button
+              danger
+              icon={<StopOutlined />}
+              onClick={stop}
+              data-testid="chat-stop-btn"
+            >
+              {t("chat.stop")}
+            </Button>
+          ) : (
+            <Button
+              type="primary"
+              icon={<SendOutlined />}
+              disabled={!question.trim()}
+              onClick={() => void send()}
+            >
+              {t("chat.ask")}
+            </Button>
+          )}
         </div>
         <div className="chat-composer-hint" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <span>{t("chat.composerHint", { defaultValue: "Enter 发送 · Shift+Enter 换行" })}</span>
@@ -331,8 +437,8 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
         {citationDrawer && citationDrawer.citations.length === 0 && <Empty description={t("chat.noCitations")} />}
         {citationDrawer && citationDrawer.citations.length > 0 && (
           <ul className="citation-list" style={{ borderTop: 0, paddingTop: 0, marginTop: 0 }}>
-            {citationDrawer.citations.map((citation) => (
-              <li key={citation.index}>
+            {citationDrawer.citations.map((citation, idx) => (
+              <li key={`${citation.index}-${citation.chunkId || citation.documentId || "ref"}-${idx}`}>
                 <Flex vertical gap={6} className="citation-drawer-item">
                   <Space size={8} wrap>
                     <Tag>[{citation.index}]</Tag>
@@ -465,8 +571,8 @@ export function CitationList(props: { citations: Citation[]; onOpen: (citation: 
   const { t } = useTranslation();
   return (
     <ul className="citation-list" data-testid="citation-list">
-      {props.citations.map((citation) => (
-        <li key={citation.chunkId}>
+      {props.citations.map((citation, idx) => (
+        <li key={`${citation.index}-${citation.chunkId || citation.documentId || "ref"}-${idx}`}>
           <Button type="link" className="citation-link" onClick={() => props.onOpen(citation)}>
             [{citation.index}] {citation.headingPath || t("chat.citationFallback")}
           </Button>

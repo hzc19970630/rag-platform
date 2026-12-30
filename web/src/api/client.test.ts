@@ -9,6 +9,8 @@ import {
   devHeaders,
   fetchDocumentPageImage,
   getUploadSession,
+  isSafeInlinePreviewMime,
+  openDocumentPreview,
   resolveApiBase,
   streamGet,
   uploadSessionPart,
@@ -177,7 +179,7 @@ describe("api client", () => {
       .fn()
       .mockResolvedValueOnce(jsonResponse({ id: "u1" }))
       .mockResolvedValueOnce(jsonResponse({ id: "u1" }))
-      .mockResolvedValueOnce(new Response(new Blob(["img"]), { status: 200 }));
+      .mockResolvedValueOnce(new Response("img", { status: 200, headers: { "Content-Type": "image/png" } }));
     vi.stubGlobal("fetch", fetchMock);
 
     await createUploadSession("kb/a?b#c", { filename: "a.pdf", sizeBytes: 10 }, "idem-1");
@@ -187,6 +189,87 @@ describe("api client", () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain("/knowledge-bases/kb%2Fa%3Fb%23c/uploads");
     expect(String(fetchMock.mock.calls[1][0])).toContain("/uploads/up%2F1%3Fx%3D2");
     expect(String(fetchMock.mock.calls[2][0])).toContain("/documents/doc%2F1%23frag/pages/3/image");
+  });
+
+  it("forces safe attachment download for active MIME types (HTML/SVG/XHTML) and only opens allowlisted previews inline", async () => {
+    expect(isSafeInlinePreviewMime("application/pdf")).toBe(true);
+    expect(isSafeInlinePreviewMime("text/plain; charset=utf-8")).toBe(true);
+    expect(isSafeInlinePreviewMime("text/html; charset=utf-8")).toBe(false);
+    expect(isSafeInlinePreviewMime("image/svg+xml")).toBe(false);
+    expect(isSafeInlinePreviewMime("application/xhtml+xml")).toBe(false);
+
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    const createdBlobs: Blob[] = [];
+    const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
+      createdBlobs.push(obj as Blob);
+      return `blob:mock-${createdBlobs.length}`;
+    });
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+
+    const clickedDownloads: Array<{ href: string; download: string }> = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      clickedDownloads.push({ href: this.href, download: this.download });
+    });
+
+    try {
+      vi.stubGlobal("fetch", vi
+        .fn()
+        .mockResolvedValueOnce(new Response("<script>alert(1)</script>", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Disposition": 'inline; filename="evil.html"',
+          },
+        }))
+        .mockResolvedValueOnce(new Response("<svg onload=alert(1)></svg>", {
+          status: 200,
+          headers: {
+            "Content-Type": "image/svg+xml",
+            "Content-Disposition": 'inline; filename="diagram.svg"',
+          },
+        }))
+        .mockResolvedValueOnce(new Response("<html xmlns='http://www.w3.org/1999/xhtml'/>", {
+          status: 200,
+          headers: { "Content-Type": "application/xhtml+xml" },
+        }))
+        .mockResolvedValueOnce(new Response("%PDF-1.7", {
+          status: 200,
+          headers: { "Content-Type": "application/pdf" },
+        }))
+        .mockResolvedValueOnce(new Response("中文纯文本内容", {
+          status: 200,
+          headers: { "Content-Type": "text/plain; charset=utf-8" },
+        })));
+
+      await openDocumentPreview("doc-html");
+      await openDocumentPreview("doc-svg");
+      await openDocumentPreview("doc-xhtml");
+
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(clickedDownloads).toEqual([
+        { href: "blob:mock-1", download: "evil.html" },
+        { href: "blob:mock-2", download: "diagram.svg" },
+        { href: "blob:mock-3", download: "document-doc-xhtml" },
+      ]);
+      expect(createdBlobs.slice(0, 3).map((b) => b.type)).toEqual([
+        "application/octet-stream",
+        "application/octet-stream",
+        "application/octet-stream",
+      ]);
+
+      await openDocumentPreview("doc-pdf");
+      await openDocumentPreview("doc-txt");
+      expect(openSpy).toHaveBeenCalledTimes(2);
+      expect(openSpy).toHaveBeenNthCalledWith(1, "blob:mock-4", "_blank", "noopener,noreferrer");
+      expect(openSpy).toHaveBeenNthCalledWith(2, "blob:mock-5", "_blank", "noopener,noreferrer");
+      expect(createdBlobs[3].type).toBe("application/pdf");
+      expect(createdBlobs[4].type).toBe("text/plain;charset=utf-8");
+      expect(createUrlSpy).toHaveBeenCalledTimes(5);
+    } finally {
+      openSpy.mockRestore();
+      createUrlSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
   });
 
   it("configures xhrPut with withCredentials, timeout, encoded URL, and cleans up abort listener (R6)", async () => {

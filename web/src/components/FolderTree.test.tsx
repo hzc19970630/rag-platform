@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FolderTree } from "./FolderTree";
 
@@ -70,13 +70,38 @@ describe("FolderTree", () => {
     expect(screen.getByText("已选 0 项")).toBeInTheDocument();
   });
 
-  it("filters folders by name", () => {
+  it("filters folders by name and only shows empty message when zero folders match", () => {
     renderTree({ folders: [folder] });
     const search = screen.getByPlaceholderText("搜索文件夹");
     fireEvent.change(search, { target: { value: "zzz" } });
     expect(screen.getByText("没有匹配的文件夹。")).toBeInTheDocument();
+    expect(screen.queryByText("Contracts")).toBeNull();
+
     fireEvent.change(search, { target: { value: "con" } });
     expect(screen.getByText("Contracts")).toBeInTheDocument();
+    expect(screen.queryByText("没有匹配的文件夹。")).toBeNull();
+  });
+
+  it("does not preventDefault or submit inline folder creation during IME composition", async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    renderTree({ onCreate });
+    fireEvent.click(screen.getByRole("button", { name: "新建文件夹" }));
+    const input = screen.getByRole("textbox", { name: "新建文件夹" });
+    fireEvent.change(input, { target: { value: "财务" } });
+
+    const composingEnter = createEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent(input, composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(false);
+
+    const keyCode229Enter = createEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    fireEvent(input, keyCode229Enter);
+    expect(keyCode229Enter.defaultPrevented).toBe(false);
+    expect(onCreate).not.toHaveBeenCalled();
+
+    const confirmedEnter = createEvent.keyDown(input, { key: "Enter" });
+    fireEvent(input, confirmedEnter);
+    expect(confirmedEnter.defaultPrevented).toBe(true);
+    await waitFor(() => expect(onCreate).toHaveBeenCalledWith("", "财务"));
   });
 
   it("mounts orphan folders at root, blocks root selection when restricted, and exposes folder ACL trigger", async () => {

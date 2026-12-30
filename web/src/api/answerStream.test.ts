@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiError } from "./client";
 import { streamAnswer, type AnswerStreamPhase } from "./answerStream";
 import type { StreamEvent } from "./types";
 
@@ -218,5 +219,153 @@ describe("streamAnswer", () => {
     expect(phases).toContain("reconnecting");
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[1][0])).toContain("/requests/req-1/events?stream=1&after=1");
+  });
+
+  it("throws immediately on structured API 5xx during POST without probing replay", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: "queue_unavailable", message: "queue down" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      streamAnswer({
+        conversationId: "conv-1",
+        query: "question",
+        requestId: "req-1",
+        signal: new AbortController().signal,
+        reconnectDelaysMs: [0],
+        onEvent: () => undefined,
+      }),
+    ).rejects.toMatchObject({ status: 503, code: "queue_unavailable" });
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-throws the original gateway 502 error instead of masking it as 404 when replay returns 404 on sequence 0", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("Bad Gateway", { status: 502, statusText: "Bad Gateway" }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "not_found", message: "request not found" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const err = await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-1",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0],
+      onEvent: () => undefined,
+    }).catch((cause: unknown) => cause);
+
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(502);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-throws the original network error when POST fails with a network drop and replay returns 404", async () => {
+    const networkErr = new TypeError("Failed to fetch");
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(networkErr)
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "not_found", message: "request not found" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      streamAnswer({
+        conversationId: "conv-1",
+        query: "question",
+        requestId: "req-1",
+        signal: new AbortController().signal,
+        reconnectDelaysMs: [0],
+        onEvent: () => undefined,
+      }),
+    ).rejects.toBe(networkErr);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("recovers via replay when POST fails with a network drop after backend persisted the request", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("connection reset"))
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(1, "answer", { content: "recovered", status: "COMPLETED" }),
+          eventBlock(2, "complete", { status: "COMPLETED" }),
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-1",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0],
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(events.map((event) => event.type)).toEqual(["answer", "complete"]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("delivers incremental delta events with accumulated text and deduplicates across reconnect", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(1, "status", { state: "GENERATING" }),
+          eventBlock(2, "delta", { delta: "Hello " }),
+          eventBlock(3, "delta", { delta: "" }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(2, "delta", { delta: "Hello " }),
+          eventBlock(4, "delta", { delta: "world [1]." }),
+          eventBlock(5, "answer", { content: "Hello world [1].", citations: [], status: "COMPLETED" }),
+          eventBlock(6, "complete", { status: "COMPLETED" }),
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    const phases: AnswerStreamPhase[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-1",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0],
+      onEvent: (event) => events.push(event),
+      onStatus: (phase) => phases.push(phase),
+    });
+
+    expect(events.map((event) => ({ seq: event.sequence, type: event.type }))).toEqual([
+      { seq: 1, type: "status" },
+      { seq: 2, type: "delta" },
+      { seq: 4, type: "delta" },
+      { seq: 5, type: "answer" },
+      { seq: 6, type: "complete" },
+    ]);
+    expect(events[1].data).toMatchObject({ delta: "Hello ", accumulated: "Hello " });
+    expect(events[2].data).toMatchObject({ delta: "world [1].", accumulated: "Hello world [1]." });
+    expect(phases).toContain("streaming");
+    expect(phases).toContain("reconnecting");
+    expect(String(fetchMock.mock.calls[1][0])).toContain("/requests/req-1/events?stream=1&after=3");
   });
 });

@@ -112,14 +112,16 @@ export function FolderTree(props: Props) {
     });
   }, [folders]);
 
-  const treeData = useMemo<DataNode[]>(() => {
+  const { treeData, matchedFolderCount } = useMemo<{ treeData: DataNode[]; matchedFolderCount: number }>(() => {
     const knownIDs = new Set(folders.map((folder) => folder.id));
     const visible = new Set<string>();
     const needle = query.trim().toLowerCase();
+    let matchedCount = 0;
     if (needle) {
       const byID = new Map(folders.map((folder) => [folder.id, folder]));
       for (const folder of folders) {
         if (!folder.name.toLowerCase().includes(needle)) continue;
+        matchedCount += 1;
         visible.add(folder.id);
         let parent = folder.parentId && knownIDs.has(folder.parentId) ? folder.parentId : "";
         while (parent) {
@@ -152,6 +154,7 @@ export function FolderTree(props: Props) {
               aria-label={t("folder.create")}
               onChange={(event) => setCreateName(event.target.value)}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 if (event.key === "Escape") {
                   event.preventDefault();
                   cancelCreate();
@@ -159,7 +162,6 @@ export function FolderTree(props: Props) {
                 }
                 if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
                 event.preventDefault();
-                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 void submitCreate();
               }}
             />
@@ -286,7 +288,7 @@ export function FolderTree(props: Props) {
       disableCheckbox: true,
       children: build(""),
     };
-    return [allNode, rootNode];
+    return { treeData: [allNode, rootNode], matchedFolderCount: matchedCount };
   }, [folders, knowledgeBaseName, query, editing, canWrite, folderRestricted, canWriteFolder, canDeleteFolder, canManageACL, onManageACL, createParent, createName, createBusy, onCreate, onDelete, onMove, onRename, t]);
 
   const parentID = selectedKey === FOLDER_ALL || selectedKey === FOLDER_ROOT ? "" : selectedKey;
@@ -374,7 +376,7 @@ export function FolderTree(props: Props) {
           />
         </div>
       )}
-      {query.trim() !== "" && treeData.length <= 2 && (
+      {query.trim() !== "" && matchedFolderCount === 0 && (
         <Typography.Paragraph type="secondary" className="folder-search-empty">{t("folder.noMatch")}</Typography.Paragraph>
       )}
       <div className="folder-tree-scroll">

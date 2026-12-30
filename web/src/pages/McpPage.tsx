@@ -20,7 +20,7 @@ import {
   type TableColumnsType,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router-dom";
 import { api, apiBase, jsonInit } from "../api/client";
@@ -31,6 +31,8 @@ import { QueryFallback } from "../components/QueryFallback";
 import { usePermissions } from "../session";
 import { MCP_TOOLS, type McpToolSpec } from "../utils/enums";
 import { formatTime } from "../utils/format";
+
+export const MCP_PROBE_TIMEOUT_MS = 15_000;
 
 export const mcpCapabilities = ["knowledge_base:read", "chat"] as const;
 
@@ -217,7 +219,18 @@ export function McpPage() {
   const [pastedKey, setPastedKey] = useState("");
   const [checking, setChecking] = useState(false);
   const [checks, setChecks] = useState<SelfCheckResult[]>([]);
+  const mounted = useRef(true);
+  const selfCheckController = useRef<AbortController | null>(null);
   const firstKnowledgeBaseId = knowledgeBases.data?.[0]?.id;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      selfCheckController.current?.abort();
+      selfCheckController.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (knowledgeBaseIds.length === 0 && firstKnowledgeBaseId) setKnowledgeBaseIds([firstKnowledgeBaseId]);
@@ -332,11 +345,24 @@ export function McpPage() {
     )));
   }
 
-  async function probe(path: string, token: string, init?: RequestInit) {
+  async function probe(path: string, token: string, parentSignal: AbortSignal, init?: RequestInit) {
     const started = performance.now();
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, MCP_PROBE_TIMEOUT_MS);
+    const onParentAbort = () => controller.abort();
+    if (parentSignal.aborted) {
+      clearTimeout(timer);
+      return { ok: false, aborted: true, status: 0, ms: 0, detail: "", body: undefined };
+    }
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
     try {
       const response = await fetch(`${apiBase}${path}`, {
         ...init,
+        signal: controller.signal,
         credentials: "omit",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -351,12 +377,26 @@ export function McpPage() {
       } catch {
         body = undefined;
       }
-      if (response.ok) return { ok: true, status: response.status, ms, detail: `HTTP ${response.status}`, body };
+      if (response.ok) return { ok: true, aborted: false, status: response.status, ms, detail: `HTTP ${response.status}`, body };
       const error = body as { error?: string; message?: string } | undefined;
       const detail = [error?.error, error?.message].filter(Boolean).join(": ") || `HTTP ${response.status}`;
-      return { ok: false, status: response.status, ms, detail: `${detail} ${checkHint(response.status)}`.trim(), body };
+      return { ok: false, aborted: false, status: response.status, ms, detail: `${detail} ${checkHint(response.status)}`.trim(), body };
     } catch {
-      return { ok: false, status: 0, ms: Math.round(performance.now() - started), detail: t("mcp.checkNetworkError"), body: undefined };
+      const ms = Math.round(performance.now() - started);
+      if (parentSignal.aborted) {
+        return { ok: false, aborted: true, status: 0, ms, detail: "", body: undefined };
+      }
+      return {
+        ok: false,
+        aborted: false,
+        status: 0,
+        ms,
+        detail: timedOut ? t("errors.timeout") : t("mcp.checkNetworkError"),
+        body: undefined,
+      };
+    } finally {
+      clearTimeout(timer);
+      parentSignal.removeEventListener("abort", onParentAbort);
     }
   }
 
@@ -373,11 +413,24 @@ export function McpPage() {
     return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
   }
 
-  async function probeRemoteMcp(token: string) {
+  async function probeRemoteMcp(token: string, parentSignal: AbortSignal) {
     const started = performance.now();
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, MCP_PROBE_TIMEOUT_MS);
+    const onParentAbort = () => controller.abort();
+    if (parentSignal.aborted) {
+      clearTimeout(timer);
+      return { ok: false, aborted: true, skipped: false, ms: 0, detail: "" };
+    }
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
     try {
       const response = await fetch(`${apiBase}/mcp`, {
         method: "POST",
+        signal: controller.signal,
         credentials: "omit",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -398,23 +451,39 @@ export function McpPage() {
       const ms = Math.round(performance.now() - started);
       const sessionId = response.headers.get("Mcp-Session-Id");
       if (sessionId) {
+        const cleanupController = new AbortController();
+        const cleanupTimer = setTimeout(() => cleanupController.abort(), 5_000);
         void fetch(`${apiBase}/mcp`, {
           method: "DELETE",
+          signal: cleanupController.signal,
           credentials: "omit",
           headers: { Authorization: `Bearer ${token}`, "Mcp-Session-Id": sessionId },
-        }).catch(() => undefined);
+        }).catch(() => undefined).finally(() => clearTimeout(cleanupTimer));
       }
       if (response.status === 404) {
-        return { ok: true, skipped: true, ms, detail: t("mcp.checkRemoteDisabled") };
+        return { ok: true, aborted: false, skipped: true, ms, detail: t("mcp.checkRemoteDisabled") };
       }
       if (!response.ok) {
-        return { ok: false, skipped: false, ms, detail: `HTTP ${response.status} ${checkHint(response.status)}`.trim() };
+        return { ok: false, aborted: false, skipped: false, ms, detail: `HTTP ${response.status} ${checkHint(response.status)}`.trim() };
       }
       const rawText = await response.text();
       const match = rawText.match(/"protocolVersion"\s*:\s*"([^"]+)"/);
-      return { ok: true, skipped: false, ms, detail: t("mcp.checkRemoteOk", { protocol: match?.[1] ?? "2025-03-26" }) };
+      return { ok: true, aborted: false, skipped: false, ms, detail: t("mcp.checkRemoteOk", { protocol: match?.[1] ?? "2025-03-26" }) };
     } catch {
-      return { ok: false, skipped: false, ms: Math.round(performance.now() - started), detail: t("mcp.checkNetworkError") };
+      const ms = Math.round(performance.now() - started);
+      if (parentSignal.aborted) {
+        return { ok: false, aborted: true, skipped: false, ms, detail: "" };
+      }
+      return {
+        ok: false,
+        aborted: false,
+        skipped: false,
+        ms,
+        detail: timedOut ? t("errors.timeout") : t("mcp.checkNetworkError"),
+      };
+    } finally {
+      clearTimeout(timer);
+      parentSignal.removeEventListener("abort", onParentAbort);
     }
   }
 
@@ -428,6 +497,10 @@ export function McpPage() {
       message.warning(t("mcp.pasteKeyFirst"));
       return;
     }
+    selfCheckController.current?.abort();
+    const controller = new AbortController();
+    selfCheckController.current = controller;
+    const isActive = () => mounted.current && !controller.signal.aborted && selfCheckController.current === controller;
     setChecking(true);
     setChecks([
       { key: "key", status: "running", detail: "" },
@@ -436,7 +509,8 @@ export function McpPage() {
       { key: "remote", status: "running", detail: "" },
     ]);
     try {
-      const me = await probe("/me", trimmed);
+      const me = await probe("/me", trimmed, controller.signal);
+      if (!isActive() || me.aborted) return;
       updateCheck("key", { status: me.ok ? "ok" : "error", detail: me.detail, ms: me.ms });
       if (!me.ok) {
         skipAfter(0);
@@ -450,7 +524,8 @@ export function McpPage() {
         let documentsOk = true;
         let documentsDetail = t("mcp.checkDocumentsOk", { count: kbIds.length });
         for (const id of kbIds) {
-          const result = await probe(`/knowledge-bases/${id}/documents?limit=1`, trimmed);
+          const result = await probe(`/knowledge-bases/${encodeURIComponent(id)}/documents?limit=1`, trimmed, controller.signal);
+          if (!isActive() || result.aborted) return;
           if (!result.ok) {
             const name = knowledgeBases.data?.find((kb) => kb.id === id)?.name ?? id;
             documentsDetail = `${name}: ${result.detail}`;
@@ -471,10 +546,11 @@ export function McpPage() {
         const searchBody = kbIds.length > 1 && (allowedTools.length === 0 || allowedTools.includes("search_federated"))
           ? { query: "hybrid recall", knowledgeBaseIds: kbIds }
           : { query: "hybrid recall", knowledgeBaseId: kbIds[0] };
-        const search = await probe("/search", trimmed, {
+        const search = await probe("/search", trimmed, controller.signal, {
           method: "POST",
           body: JSON.stringify(searchBody),
         });
+        if (!isActive() || search.aborted) return;
         updateCheck("search", {
           status: search.ok ? "ok" : "error",
           ms: search.ms,
@@ -482,14 +558,18 @@ export function McpPage() {
         });
       }
 
-      const remoteRes = await probeRemoteMcp(trimmed);
+      const remoteRes = await probeRemoteMcp(trimmed, controller.signal);
+      if (!isActive() || remoteRes.aborted) return;
       updateCheck("remote", {
         status: remoteRes.skipped ? "skipped" : (remoteRes.ok ? "ok" : "error"),
         ms: remoteRes.ms,
         detail: remoteRes.detail,
       });
     } finally {
-      setChecking(false);
+      if (selfCheckController.current === controller) {
+        selfCheckController.current = null;
+        if (mounted.current) setChecking(false);
+      }
     }
   }
 

@@ -6,6 +6,7 @@ import { api, jsonInit } from "../../api/client";
 import { queryKeys, useDocumentIndexEstimate, useDocumentStatus } from "../../api/hooks";
 import { TableQaDrawer } from "./TableQaDrawer";
 import { tableMaterializeLabel, tableMaterializeTone, tableParseStatusLabel, tableStorageLabel, ocrSkipReasonLabel } from "../../utils/enums";
+import { formatSize } from "../../utils/format";
 
 const LABELS: Record<string, string> = {
   standard: "indexCoverage.modeStandard",
@@ -31,19 +32,6 @@ type PageRow = {
   reason?: string;
   model?: string;
 };
-
-function formatBytes(value: number): string {
-  if (!value || value <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let size = value;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit++;
-  }
-  const digits = size >= 10 || unit === 0 ? 0 : 1;
-  return `${size.toFixed(digits)} ${units[unit]}`;
-}
 
 export function IndexCoverageCard({
   documentId,
@@ -196,7 +184,7 @@ export function IndexCoverageCard({
       key: "materializeRows",
       render: (_: unknown, row: SheetRow) =>
         row.materializeStatus === "ready" || row.materializeStatus === "partial"
-          ? `${row.materializedRows} · ${formatBytes(row.byteSize)}`
+          ? `${row.materializedRows} · ${formatSize(row.byteSize)}`
           : "-",
     },
     {
@@ -287,7 +275,7 @@ export function IndexCoverageCard({
             ready: readySheets,
             total: totalSheets,
             rows: data.materializeRows,
-            size: formatBytes(data.materializeBytes),
+            size: formatSize(data.materializeBytes),
           })}
           {(partialSheets > 0 || failedSheets > 0 || missingSheets > 0) && (
             <Typography.Text type="secondary">

@@ -359,6 +359,7 @@ describe("DataSourceSettings (B7b)", () => {
     expect(directPayload.config?.enterpriseDms?.skipUnsupportedFiles).toBe(false);
 
     let capturedPatchBody: Record<string, unknown> | undefined;
+    let capturedPatchContentType: string | undefined;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
@@ -375,6 +376,7 @@ describe("DataSourceSettings (B7b)", () => {
         return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       if (url.endsWith("/connectors/conn-dms-acl") && method === "PATCH") {
+        capturedPatchContentType = (init?.headers as Record<string, string> | undefined)?.["Content-Type"];
         capturedPatchBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         return new Response(JSON.stringify(existingConnector), { status: 200, headers: { "Content-Type": "application/json" } });
       }
@@ -393,6 +395,7 @@ describe("DataSourceSettings (B7b)", () => {
     fireEvent.click(screen.getByRole("button", { name: /确\s*定|OK/ }));
 
     await waitFor(() => expect(capturedPatchBody).toBeDefined());
+    expect(capturedPatchContentType).toBe("application/json");
     const savedConfig = (capturedPatchBody?.config ?? {}) as Record<string, unknown>;
     const savedDms = (savedConfig.enterpriseDms ?? {}) as Record<string, unknown>;
     const savedAcl = (savedConfig.aclMapping ?? {}) as Record<string, unknown>;

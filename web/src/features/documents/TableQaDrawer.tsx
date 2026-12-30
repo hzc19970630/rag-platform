@@ -45,13 +45,6 @@ export function TableQaDrawer({
       .map((asset) => ({ value: asset.id ?? "", label: `${asset.sheet} · ${asset.rowCount ?? 0}` }));
   })();
 
-  function resetResults() {
-    setError("");
-    setAnswer(null);
-    setPreview(null);
-    setExecuted(null);
-  }
-
   async function run(kind: Action) {
     if (!question.trim()) {
       message.warning(t("tableQa.questionRequired"));
@@ -152,7 +145,8 @@ export function TableQaDrawer({
           placeholder={t("tableQa.placeholder")}
           onChange={(event) => setQuestion(event.target.value)}
           onPressEnter={(event) => {
-            if (!event.shiftKey) {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
               event.preventDefault();
               void run("ask");
             }

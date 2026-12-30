@@ -1,7 +1,7 @@
 import { App, Divider, Flex, Form, Input, InputNumber, Modal, Select, Switch } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { api } from "../../../api/client";
+import { api, jsonInit } from "../../../api/client";
 import { useDepartments, useIdentityGroups, useTenantMembers } from "../../../api/hooks";
 import type { Connector, ConnectorTypeInfo, Folder } from "../../../api/types";
 import { FOLDER_ROOT } from "../../../components/FolderTree";
@@ -142,10 +142,10 @@ export function ConnectorFormModal({
     try {
       if (connector) {
         const body = buildConnectorPayload(values, connector);
-        await api(`/connectors/${encodeURIComponent(connector.id)}`, { method: "PATCH", body: JSON.stringify(body) });
+        await api(`/connectors/${encodeURIComponent(connector.id)}`, jsonInit(body, "PATCH"));
       } else {
         const body = buildConnectorPayload(values);
-        await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/connectors`, { method: "POST", body: JSON.stringify(body) });
+        await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/connectors`, jsonInit(body, "POST"));
       }
       message.success(t("dataSource.saveSuccess"));
       await onSaved();

@@ -22,8 +22,10 @@ const defaultReconnectDelays = [250, 500, 1000, 2000, 4000];
 export async function streamAnswer(options: AnswerStreamOptions): Promise<void> {
   let lastSequence = 0;
   let complete = false;
+  let accumulatedDelta = "";
 
   const handle = (event: StreamEvent) => {
+    if (options.signal.aborted) return;
     const isError = event.type === "error";
     // tail_timeout is a non-terminal transport hint emitted with sequence=0 when
     // the server-side SSE tail budget expires; ignore it so the reconnect loop
@@ -33,6 +35,22 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     if (event.sequence > lastSequence) {
       lastSequence = event.sequence;
     }
+    if (event.type === "delta") {
+      const rawDelta = event.data?.delta ?? event.data?.content ?? event.data?.text;
+      const delta = typeof rawDelta === "string" ? rawDelta : "";
+      options.onStatus?.("streaming");
+      if (!delta) return;
+      accumulatedDelta += delta;
+      options.onEvent({
+        ...event,
+        data: {
+          ...event.data,
+          delta,
+          accumulated: accumulatedDelta,
+        },
+      });
+      return;
+    }
     if (event.type === "complete" || isError) {
       complete = true;
     } else {
@@ -41,6 +59,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     options.onEvent(event);
   };
 
+  let postError: unknown;
   options.onStatus?.("connecting");
   try {
     await streamPost(
@@ -56,6 +75,12 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   } catch (cause) {
     if (options.signal.aborted) throw cause;
     if (isClientError(cause)) throw cause;
+    // Before any event has arrived, only attempt replay if the failure could
+    // have occurred after the backend persisted the request (network drop or
+    // proxy/unstructured 5xx). A structured API 5xx response means the handler
+    // rejected the request before starting the stream.
+    if (lastSequence === 0 && !couldHavePersisted(cause)) throw cause;
+    postError = cause;
   }
   if (complete) return;
 
@@ -74,17 +99,27 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
       });
     } catch (cause) {
       if (options.signal.aborted) throw cause;
+      if (cause instanceof ApiError && cause.status === 404 && lastSequence === 0 && postError !== undefined) {
+        throw postError;
+      }
       if (isClientError(cause)) throw cause;
       lastError = cause;
     }
     if (complete) return;
   }
-  if (lastError) throw lastError;
+  if (lastError !== undefined) throw lastError;
+  if (postError !== undefined) throw postError;
   throw new Error("answer stream ended before a terminal event");
 }
 
 function isClientError(cause: unknown): boolean {
   return cause instanceof ApiError && cause.status >= 400 && cause.status < 500;
+}
+
+function couldHavePersisted(cause: unknown): boolean {
+  if (!(cause instanceof ApiError)) return true;
+  if (cause.status === 502 || cause.status === 504) return true;
+  return cause.status >= 500 && !cause.code;
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {

@@ -4,13 +4,13 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ForcePasswordChangeView } from "../components/ForcePasswordChangeView";
 import i18n from "../i18n";
-import { LoginPage } from "./LoginPage";
+import { LoginPage, resolvePostLoginRedirect } from "./LoginPage";
 
-function renderLogin() {
+function renderLogin(initialEntries: Array<string | { pathname: string; state?: unknown }> = ["/login"]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={initialEntries}>
         <LoginPage />
       </MemoryRouter>
     </QueryClientProvider>,
@@ -99,5 +99,49 @@ describe("ldap login form", () => {
       expect.stringContaining("/auth/local/change-password"),
       expect.objectContaining({ method: "POST" }),
     );
+  });
+
+  it("validates post-login redirect paths to honor safe relative URLs and block open redirects", () => {
+    expect(resolvePostLoginRedirect("/documents/doc-1?chunk=c1")).toBe("/documents/doc-1?chunk=c1");
+    expect(resolvePostLoginRedirect("/chat/conv-9#latest")).toBe("/chat/conv-9#latest");
+    expect(resolvePostLoginRedirect("https://evil.example/phish")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("//evil.example/phish")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("/\\evil.example/phish")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("javascript:alert(1)")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("/login?next=/admin")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect("/\t/evil.example")).toBe("/knowledge-bases");
+    expect(resolvePostLoginRedirect(undefined)).toBe("/knowledge-bases");
+  });
+
+  it("redirects to validated location.state.from after local login", async () => {
+    const assignMock = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign: assignMock });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/auth/config")) {
+        return new Response(JSON.stringify({
+          oidcEnabled: false,
+          oidcIssuer: "",
+          ldapEnabled: false,
+          scimEnabled: false,
+          localAdminEnabled: true,
+          devAuthEnabled: false,
+          sessionCookie: "rag_session",
+          sessionTTLHours: 1,
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/auth/local/login") && init?.method === "POST") {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "unauthenticated" }), { status: 401 });
+    }));
+
+    renderLogin([{ pathname: "/login", state: { from: "/documents/doc-9?chunk=c2" } }]);
+
+    fireEvent.change(await screen.findByPlaceholderText(i18n.t("auth.localEmail")), { target: { value: "admin@bank.local" } });
+    fireEvent.change(screen.getByPlaceholderText(i18n.t("auth.password")), { target: { value: "StrongPass#2026!" } });
+    fireEvent.click(screen.getByTestId("local-admin-login-submit"));
+
+    await waitFor(() => expect(assignMock).toHaveBeenCalledWith("/documents/doc-9?chunk=c2"));
   });
 });

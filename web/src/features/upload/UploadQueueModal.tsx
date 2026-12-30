@@ -42,11 +42,13 @@ export function UploadQueueModal({ queue }: { queue: UploadQueue }) {
             />
             {job.error && <Typography.Text type="danger">{job.error}</Typography.Text>}
             <Space size={4}>
-              {job.status === "running" && <Button size="small" onClick={() => queue.cancel(job.id)}>{t("upload.cancel")}</Button>}
+              {(job.status === "running" || job.status === "queued") && (
+                <Button size="small" onClick={() => queue.cancel(job.id)}>{t("upload.cancel")}</Button>
+              )}
               {(job.status === "failed" || job.status === "canceled") && (
                 <>
                   <Button size="small" onClick={() => queue.retry(job.id)}>{t("common.retry")}</Button>
-                  <Button size="small" onClick={() => queue.cancel(job.id)}>{t("upload.discard")}</Button>
+                  <Button size="small" onClick={() => queue.remove(job.id)}>{t("upload.discard")}</Button>
                 </>
               )}
             </Space>

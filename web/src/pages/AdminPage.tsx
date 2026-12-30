@@ -96,51 +96,6 @@ export function quotaPatchFrom(draft: QuotaDraft): TenantQuotaUpdateRequest {
   return patch;
 }
 
-function csvCell(value: unknown): string {
-  const raw = value === null || value === undefined ? "" : String(value);
-  // Audit fields such as reason and user-agent are request-controlled; keep a
-  // spreadsheet from treating them as formulas.
-  const text = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
-}
-
-export function buildAuditCsv(rows: AuditEvent[]): string {
-  const header = [
-    "id",
-    "createdAt",
-    "tenantId",
-    "actorId",
-    "action",
-    "resourceType",
-    "resourceId",
-    "allowed",
-    "reason",
-    "requestId",
-    "ipAddress",
-    "userAgent",
-  ];
-  const lines = [header.join(",")];
-  for (const row of rows) {
-    lines.push(
-      [
-        row.id,
-        row.createdAt,
-        row.tenantId,
-        row.actorId,
-        row.action,
-        row.resourceType,
-        row.resourceId,
-        row.allowed,
-        row.reason,
-        row.requestId,
-        row.ipAddress,
-        row.userAgent,
-      ].map(csvCell).join(","),
-    );
-  }
-  return `\uFEFF${lines.join("\r\n")}`;
-}
-
 function formatQuotaValue(value: number, unlimited: string, formatter: (value: number) => string): string {
   return value <= 0 ? unlimited : formatter(value);
 }
