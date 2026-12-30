@@ -98,7 +98,9 @@ func (s *Service) authorizedKnowledgeBase(ctx context.Context, principal authz.P
 func (s *Service) touchConversation(ctx context.Context, conversation models.Conversation, query string) error {
 	values := map[string]any{"updated_at": time.Now()}
 	if strings.TrimSpace(conversation.Title) == "" {
-		values["title"] = s.titleFor(ctx, query)
+		if title := s.titleForConversation(ctx, conversation, query); title != "" {
+			values["title"] = title
+		}
 	}
 	return s.sessions.Touch(ctx, conversation.TenantID, conversation.ID, values)
 }

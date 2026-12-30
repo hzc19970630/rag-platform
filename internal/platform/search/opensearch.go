@@ -22,11 +22,13 @@ import (
 )
 
 const (
-	defaultOpenSearchIndexPrefix = "rag_platform"
-	defaultOpenSearchTimeout     = 10 * time.Second
-	maxOpenSearchResponseBytes   = 8 << 20 // 8 MiB response ceiling
-	maxOpenSearchErrorSnippet    = 512
-	maxOpenSearchBulkBatch       = 500
+	defaultOpenSearchIndexPrefix            = "rag_platform"
+	defaultOpenSearchTimeout                = 10 * time.Second
+	defaultOpenSearchMaxConcurrentPerTenant = 32
+	maxOpenSearchResponseBytes              = 8 << 20 // 8 MiB response ceiling
+	maxOpenSearchErrorSnippet               = 512
+	maxOpenSearchBulkBatch                  = 500
+	maxOpenSearchTermsBatch                 = 10000
 )
 
 // openSearchIndexNamePattern enforces lowercase ASCII OpenSearch/Elasticsearch
@@ -141,7 +143,9 @@ func NewOpenSearchSearcher(opts OpenSearchOptions) (*OpenSearchSearcher, error) 
 	}
 	guard := opts.Guard
 	if guard == nil {
-		guard = resilience.New(resilience.DefaultConfig())
+		cfg := resilience.DefaultConfig()
+		cfg.MaxConcurrentPerTenant = defaultOpenSearchMaxConcurrentPerTenant
+		guard = resilience.New(cfg)
 	}
 	return &OpenSearchSearcher{
 		endpoints:              endpoints,
@@ -360,7 +364,7 @@ func (s *OpenSearchSearcher) buildChunkACLFilter(ctx context.Context, request po
 			}
 			docIDs = uniqueNonEmptyStrings(docIDs)
 			if len(docIDs) > 0 {
-				sourceMatchClause = map[string]any{"terms": map[string]any{"document_id": docIDs}}
+				sourceMatchClause = buildOpenSearchTermsFilter("document_id", docIDs)
 				hasSourceMatch = true
 			}
 		} else {
@@ -505,6 +509,26 @@ func (s *OpenSearchSearcher) buildChunkACLFilter(ctx context.Context, request po
 			"minimum_should_match": 1,
 		},
 	}, false, nil
+}
+
+func buildOpenSearchTermsFilter(field string, values []string) map[string]any {
+	if len(values) <= maxOpenSearchTermsBatch {
+		return map[string]any{"terms": map[string]any{field: values}}
+	}
+	should := make([]map[string]any, 0, (len(values)+maxOpenSearchTermsBatch-1)/maxOpenSearchTermsBatch)
+	for start := 0; start < len(values); start += maxOpenSearchTermsBatch {
+		end := start + maxOpenSearchTermsBatch
+		if end > len(values) {
+			end = len(values)
+		}
+		should = append(should, map[string]any{"terms": map[string]any{field: values[start:end]}})
+	}
+	return map[string]any{
+		"bool": map[string]any{
+			"should":               should,
+			"minimum_should_match": 1,
+		},
+	}
 }
 
 func buildOpenSearchFolderClause(folderIDs, folderPaths []string) (map[string]any, bool) {
@@ -722,41 +746,10 @@ func (s *OpenSearchSearcher) IndexKnowledgeRecords(ctx context.Context, records 
 }
 
 func (s *OpenSearchSearcher) execBulk(ctx context.Context, indexName string, ndjson []byte) error {
-	return s.guard.Do(ctx, func(attemptCtx context.Context) error {
-		endpoint := s.pickEndpoint()
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint+"/"+indexName+"/_bulk", bytes.NewReader(ndjson))
-		if err != nil {
-			return fmt.Errorf("build opensearch bulk request: %w", err)
+	return s.doRequest(ctx, http.MethodPost, "/"+indexName+"/_bulk", "application/x-ndjson", ndjson, "opensearch bulk "+indexName, func(statusCode int, respBytes []byte) error {
+		if statusCode < 200 || statusCode >= 300 {
+			return resilience.ProviderStatusError(statusCode, truncateSnippet(respBytes))
 		}
-		req.Header.Set("Content-Type", "application/x-ndjson")
-		s.applyAuth(req)
-
-		resp, err := s.client.Do(req)
-		if err != nil {
-			if attemptCtx.Err() != nil {
-				return attemptCtx.Err()
-			}
-			if errors.Is(err, apperror.ErrEgressDenied) {
-				return err
-			}
-			return resilience.Retryable(fmt.Errorf("opensearch bulk %s: %w", indexName, err))
-		}
-		defer resp.Body.Close()
-
-		respBytes, err := readBoundedOpenSearchBody(resp.Body)
-		if err != nil {
-			if attemptCtx.Err() != nil {
-				return attemptCtx.Err()
-			}
-			if errors.Is(err, errOpenSearchResponseTooLarge) {
-				return fmt.Errorf("read opensearch bulk response: %w", err)
-			}
-			return resilience.Retryable(fmt.Errorf("read opensearch bulk response: %w", err))
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return resilience.ProviderStatusError(resp.StatusCode, truncateSnippet(respBytes))
-		}
-
 		var parsed openSearchBulkResponse
 		if err := json.Unmarshal(respBytes, &parsed); err != nil {
 			return fmt.Errorf("decode opensearch bulk response: %w", err)
@@ -820,9 +813,21 @@ func (s *OpenSearchSearcher) DeleteDocumentVersion(ctx context.Context, tenantID
 }
 
 // EnsureIndexes idempotently creates `<prefix>_chunks` and `<prefix>_knowledge`
-// with explicit keyword/text/boolean mappings.
+// with CJK-aware analysis settings and explicit keyword/text/boolean mappings.
 func (s *OpenSearchSearcher) EnsureIndexes(ctx context.Context) error {
+	cjkSettings := map[string]any{
+		"analysis": map[string]any{
+			"analyzer": map[string]any{
+				"rag_cjk": map[string]any{
+					"type":      "custom",
+					"tokenizer": "standard",
+					"filter":    []string{"cjk_width", "lowercase", "cjk_bigram"},
+				},
+			},
+		},
+	}
 	chunksMapping := map[string]any{
+		"settings": cjkSettings,
 		"mappings": map[string]any{
 			"properties": map[string]any{
 				"chunk_id":            map[string]any{"type": "keyword"},
@@ -833,9 +838,9 @@ func (s *OpenSearchSearcher) EnsureIndexes(ctx context.Context) error {
 				"document_version_id": map[string]any{"type": "keyword"},
 				"parent_id":           map[string]any{"type": "keyword"},
 				"ordinal":             map[string]any{"type": "integer"},
-				"content":             map[string]any{"type": "text"},
+				"content":             map[string]any{"type": "text", "analyzer": "rag_cjk"},
 				"content_hash":        map[string]any{"type": "keyword"},
-				"heading_path":        map[string]any{"type": "text"},
+				"heading_path":        map[string]any{"type": "text", "analyzer": "rag_cjk"},
 				"page_number":         map[string]any{"type": "integer"},
 				"source_path":         map[string]any{"type": "keyword"},
 				"status":              map[string]any{"type": "keyword"},
@@ -848,14 +853,15 @@ func (s *OpenSearchSearcher) EnsureIndexes(ctx context.Context) error {
 		},
 	}
 	knowledgeMapping := map[string]any{
+		"settings": cjkSettings,
 		"mappings": map[string]any{
 			"properties": map[string]any{
 				"page_id":           map[string]any{"type": "keyword"},
 				"version_id":        map[string]any{"type": "keyword"},
 				"tenant_id":         map[string]any{"type": "keyword"},
 				"knowledge_base_id": map[string]any{"type": "keyword"},
-				"title":             map[string]any{"type": "text"},
-				"content":           map[string]any{"type": "text"},
+				"title":             map[string]any{"type": "text", "analyzer": "rag_cjk"},
+				"content":           map[string]any{"type": "text", "analyzer": "rag_cjk"},
 				"acl_version":       map[string]any{"type": "long"},
 				"status":            map[string]any{"type": "keyword"},
 			},
@@ -872,50 +878,44 @@ func (s *OpenSearchSearcher) ensureSingleIndex(ctx context.Context, indexName st
 	if err != nil {
 		return fmt.Errorf("encode mapping for %s: %w", indexName, err)
 	}
-	return s.guard.Do(ctx, func(attemptCtx context.Context) error {
-		endpoint := s.pickEndpoint()
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, endpoint+"/"+indexName, bytes.NewReader(payload))
-		if err != nil {
-			return fmt.Errorf("build ensure index request: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		s.applyAuth(req)
-
-		resp, err := s.client.Do(req)
-		if err != nil {
-			if attemptCtx.Err() != nil {
-				return attemptCtx.Err()
-			}
-			if errors.Is(err, apperror.ErrEgressDenied) {
-				return err
-			}
-			return resilience.Retryable(fmt.Errorf("opensearch ensure index %s: %w", indexName, err))
-		}
-		defer resp.Body.Close()
-
-		body, err := readBoundedOpenSearchBody(resp.Body)
-		if err != nil {
-			if attemptCtx.Err() != nil {
-				return attemptCtx.Err()
-			}
-			if errors.Is(err, errOpenSearchResponseTooLarge) {
-				return fmt.Errorf("read ensure index response: %w", err)
-			}
-			return resilience.Retryable(fmt.Errorf("read ensure index response: %w", err))
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	return s.doRequest(ctx, http.MethodPut, "/"+indexName, "application/json", payload, "opensearch ensure index "+indexName, func(statusCode int, body []byte) error {
+		if statusCode >= 200 && statusCode < 300 {
 			return nil
 		}
-		if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "resource_already_exists_exception") {
+		if statusCode == http.StatusBadRequest && strings.Contains(string(body), "resource_already_exists_exception") {
 			return nil
 		}
-		return resilience.ProviderStatusError(resp.StatusCode, truncateSnippet(body))
+		return resilience.ProviderStatusError(statusCode, truncateSnippet(body))
 	})
 }
 
 func (s *OpenSearchSearcher) doJSON(ctx context.Context, method, path, contentType string, payload []byte, allowNotFound bool) ([]byte, error) {
 	var result []byte
-	err := s.guard.Do(ctx, func(attemptCtx context.Context) error {
+	err := s.doRequest(ctx, method, path, contentType, payload, "opensearch http request", func(statusCode int, body []byte) error {
+		if allowNotFound && statusCode == http.StatusNotFound {
+			result = nil
+			return nil
+		}
+		if statusCode < 200 || statusCode >= 300 {
+			return resilience.ProviderStatusError(statusCode, truncateSnippet(body))
+		}
+		result = body
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *OpenSearchSearcher) doRequest(
+	ctx context.Context,
+	method, path, contentType string,
+	payload []byte,
+	opLabel string,
+	handle func(statusCode int, body []byte) error,
+) error {
+	return s.guard.Do(ctx, func(attemptCtx context.Context) error {
 		endpoint := s.pickEndpoint()
 		var bodyReader io.Reader
 		if len(payload) > 0 {
@@ -923,7 +923,7 @@ func (s *OpenSearchSearcher) doJSON(ctx context.Context, method, path, contentTy
 		}
 		req, err := http.NewRequestWithContext(attemptCtx, method, endpoint+path, bodyReader)
 		if err != nil {
-			return fmt.Errorf("build opensearch request: %w", err)
+			return fmt.Errorf("build %s: %w", opLabel, err)
 		}
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
@@ -938,7 +938,7 @@ func (s *OpenSearchSearcher) doJSON(ctx context.Context, method, path, contentTy
 			if errors.Is(err, apperror.ErrEgressDenied) {
 				return err
 			}
-			return resilience.Retryable(fmt.Errorf("opensearch http request: %w", err))
+			return resilience.Retryable(fmt.Errorf("%s: %w", opLabel, err))
 		}
 		defer resp.Body.Close()
 
@@ -948,24 +948,12 @@ func (s *OpenSearchSearcher) doJSON(ctx context.Context, method, path, contentTy
 				return attemptCtx.Err()
 			}
 			if errors.Is(err, errOpenSearchResponseTooLarge) {
-				return fmt.Errorf("read opensearch response: %w", err)
+				return fmt.Errorf("read %s response: %w", opLabel, err)
 			}
-			return resilience.Retryable(fmt.Errorf("read opensearch response: %w", err))
+			return resilience.Retryable(fmt.Errorf("read %s response: %w", opLabel, err))
 		}
-		if allowNotFound && resp.StatusCode == http.StatusNotFound {
-			result = nil
-			return nil
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return resilience.ProviderStatusError(resp.StatusCode, truncateSnippet(body))
-		}
-		result = body
-		return nil
+		return handle(resp.StatusCode, body)
 	})
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
 }
 
 func (s *OpenSearchSearcher) pickEndpoint() string {

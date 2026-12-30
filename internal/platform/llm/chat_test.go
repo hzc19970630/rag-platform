@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 )
 
 func TestLocalCharterCitesOnlyGivenEvidence(t *testing.T) {
@@ -226,10 +227,10 @@ func TestRemoteChatterSendsImagePartsAndRejectsUnsupported(t *testing.T) {
 	if response.Text != "page text" {
 		t.Fatalf("response text = %q", response.Text)
 	}
-	if len(received.Messages) != 2 || received.Messages[1].Role != "user" {
-		t.Fatalf("messages = %+v, want system + one user turn", received.Messages)
+	if len(received.Messages) != 1 || received.Messages[0].Role != "user" {
+		t.Fatalf("messages = %+v, want only one user turn when SystemInstruction is empty", received.Messages)
 	}
-	parts, ok := received.Messages[1].Content.([]any)
+	parts, ok := received.Messages[0].Content.([]any)
 	if !ok || len(parts) != 2 {
 		t.Fatalf("content parts = %#v, want text + image", received.Messages[1].Content)
 	}
@@ -284,15 +285,15 @@ func TestRemoteChatterFeedsToolHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	if len(received.Messages) != 4 {
-		t.Fatalf("messages = %d, want system + assistant + tool + user", len(received.Messages))
+	if len(received.Messages) != 3 {
+		t.Fatalf("messages = %d, want assistant + tool + user when SystemInstruction is empty", len(received.Messages))
 	}
-	if received.Messages[1].Role != "assistant" || len(received.Messages[1].ToolCalls) != 1 {
-		t.Fatalf("assistant tool call not replayed: %+v", received.Messages[1])
+	if received.Messages[0].Role != "assistant" || len(received.Messages[0].ToolCalls) != 1 {
+		t.Fatalf("assistant tool call not replayed: %+v", received.Messages[0])
 	}
-	toolContent, _ := received.Messages[2].Content.(string)
-	if received.Messages[2].Role != "tool" || received.Messages[2].ToolCallID != "call_1" || toolContent != `{"value":300}` {
-		t.Fatalf("tool result not replayed: %+v", received.Messages[2])
+	toolContent, _ := received.Messages[1].Content.(string)
+	if received.Messages[1].Role != "tool" || received.Messages[1].ToolCallID != "call_1" || toolContent != `{"value":300}` {
+		t.Fatalf("tool result not replayed: %+v", received.Messages[1])
 	}
 }
 
@@ -528,4 +529,112 @@ func TestLocalChatterStreamCompleteEmitsIncrementalDeltas(t *testing.T) {
 	if strings.Join(deltas, "") != resp.Text || !strings.Contains(resp.Text, "[1]") {
 		t.Fatalf("concatenated deltas %q != final text %q", strings.Join(deltas, ""), resp.Text)
 	}
+}
+
+func TestRemoteChatterOmitsEmptySystemInstruction(t *testing.T) {
+	var received []chatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		received = append(received, req)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"test","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	chatter, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "test", Timeout: time.Second})
+	if err != nil {
+		t.Fatalf("NewRemoteChatter: %v", err)
+	}
+	if _, err := chatter.Complete(context.Background(), model.ChatRequest{SystemInstruction: "   \n\t ", Query: "hi"}); err != nil {
+		t.Fatalf("complete empty system: %v", err)
+	}
+	if _, err := chatter.Complete(context.Background(), model.ChatRequest{SystemInstruction: "Be concise.", Query: "hi"}); err != nil {
+		t.Fatalf("complete non-empty system: %v", err)
+	}
+	if len(received) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(received))
+	}
+	if len(received[0].Messages) != 1 || received[0].Messages[0].Role != "user" {
+		t.Fatalf("blank SystemInstruction must omit system role, got %+v", received[0].Messages)
+	}
+	if len(received[1].Messages) != 2 || received[1].Messages[0].Role != "system" || received[1].Messages[0].Content != "Be concise." {
+		t.Fatalf("non-empty SystemInstruction must prepend system role, got %+v", received[1].Messages)
+	}
+}
+
+func TestRemoteChatterStreamingSupportsLongStreamsAndHeaderTimeout(t *testing.T) {
+	t.Run("long SSE stream exceeding header timeout completes cleanly", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{"part-1 ", "part-2 ", "part-3 [1]"}
+			for _, part := range chunks {
+				_, _ = w.Write([]byte(`data: {"model":"stream-m","choices":[{"delta":{"content":"` + part + `"}}]}` + "\n\n"))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(35 * time.Millisecond)
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		defer server.Close()
+
+		// Timeout=50ms applies to ResponseHeaderTimeout for streaming, NOT total
+		// stream lifetime (total stream takes ~105ms > 50ms).
+		chatter, err := NewRemoteChatter(RemoteChatterOptions{
+			BaseURL: server.URL, Model: "stream-m", Timeout: 50 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteChatter: %v", err)
+		}
+		var deltas []string
+		resp, err := chatter.StreamComplete(context.Background(), model.ChatRequest{Query: "q"}, func(delta string) error {
+			deltas = append(deltas, delta)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("long stream must not be killed by client timeout: %v", err)
+		}
+		if resp.Text != "part-1 part-2 part-3 [1]" || len(deltas) != 3 {
+			t.Fatalf("unexpected stream result: resp=%q deltas=%v", resp.Text, deltas)
+		}
+	})
+
+	t.Run("stalled response headers fail with header timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		}))
+		// Register server.Close() BEFORE close(release) so LIFO closes release
+		// first and unblocks any open handler before server.Close() waits.
+		defer server.Close()
+		defer close(release)
+
+		chatter, err := NewRemoteChatter(RemoteChatterOptions{
+			BaseURL: server.URL, Model: "stream-m", Timeout: 40 * time.Millisecond,
+			Guard: resilience.New(resilience.Config{MaxAttempts: 1}),
+		})
+		if err != nil {
+			t.Fatalf("NewRemoteChatter: %v", err)
+		}
+		start := time.Now()
+		_, err = chatter.StreamComplete(context.Background(), model.ChatRequest{Query: "q"}, nil)
+		if err == nil {
+			t.Fatal("expected stalled headers to fail")
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("stalled headers did not respect ResponseHeaderTimeout: elapsed=%v", time.Since(start))
+		}
+	})
 }

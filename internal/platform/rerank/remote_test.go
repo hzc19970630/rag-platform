@@ -110,7 +110,7 @@ func TestRemoteRerankerRetriesTransientErrorsAndTripsCircuitBreaker(t *testing.T
 		}
 	})
 
-	t.Run("opens circuit breaker on persistent failures and timeouts", func(t *testing.T) {
+	t.Run("opens circuit breaker on persistent failures and provider timeouts", func(t *testing.T) {
 		var calls int32
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			atomic.AddInt32(&calls, 1)
@@ -124,21 +124,28 @@ func TestRemoteRerankerRetriesTransientErrorsAndTripsCircuitBreaker(t *testing.T
 
 		guard := resilience.New(resilience.Config{FailureThreshold: 1, Cooldown: time.Minute, MaxAttempts: 1})
 		reranker, err := NewRemoteReranker(RemoteRerankerOptions{
-			BaseURL: server.URL, Model: "rerank-v1", Timeout: time.Second, Guard: guard,
+			BaseURL: server.URL, Model: "rerank-v1", Timeout: 25 * time.Millisecond, Guard: guard,
 		})
 		if err != nil {
 			t.Fatalf("NewRemoteReranker: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		// A caller-supplied short deadline must return DeadlineExceeded without
+		// poisoning the shared process-wide circuit breaker.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 		defer cancel()
-		if _, err := reranker.Rerank(ctx, "q", []ports.Candidate{{ChunkID: "c1", Content: "text"}}); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("first call err = %v, want DeadlineExceeded", err)
+		if _, err := reranker.Rerank(shortCtx, "q", []ports.Candidate{{ChunkID: "c1", Content: "text"}}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("caller deadline err = %v, want DeadlineExceeded", err)
+		}
+		// A provider timeout (exceeding reranker's own Timeout while caller ctx
+		// is still alive) trips the circuit breaker.
+		if _, err := reranker.Rerank(context.Background(), "q", []ports.Candidate{{ChunkID: "c1", Content: "text"}}); err == nil {
+			t.Fatal("expected provider timeout error")
 		}
 		if _, err := reranker.Rerank(context.Background(), "q", []ports.Candidate{{ChunkID: "c1", Content: "text"}}); !errors.Is(err, resilience.ErrCircuitOpen) {
-			t.Fatalf("second call err = %v, want ErrCircuitOpen", err)
+			t.Fatalf("post-failure call err = %v, want ErrCircuitOpen", err)
 		}
-		if atomic.LoadInt32(&calls) != 1 {
-			t.Fatalf("provider calls = %d, want 1 while circuit is open", calls)
+		if atomic.LoadInt32(&calls) != 2 {
+			t.Fatalf("provider calls = %d, want 2 while circuit is open", calls)
 		}
 	})
 }
@@ -201,4 +208,55 @@ func containsStr(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestRemoteRerankerIncludesHeadingPathAndDisablesReturnDocuments(t *testing.T) {
+	var rawBody map[string]any
+	var received rerankRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf []byte
+		buf, _ = json.Marshal(nil)
+		_ = buf
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&rawBody); err != nil {
+			t.Errorf("decode raw request: %v", err)
+			return
+		}
+		reencoded, _ := json.Marshal(rawBody)
+		_ = json.Unmarshal(reencoded, &received)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{
+				{"index": 0, "relevance_score": 0.92},
+				{"index": 1, "relevance_score": 0.40},
+			},
+		})
+	}))
+	defer server.Close()
+
+	reranker, err := NewRemoteReranker(RemoteRerankerOptions{
+		BaseURL: server.URL, Model: "bge-reranker", Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteReranker: %v", err)
+	}
+	_, err = reranker.Rerank(context.Background(), "storage architecture", []ports.Candidate{
+		{ChunkID: "c1", HeadingPath: "Architecture > Storage", Content: "Uses PostgreSQL and S3."},
+		{ChunkID: "c2", Content: "Plain chunk without heading."},
+	})
+	if err != nil {
+		t.Fatalf("Rerank: %v", err)
+	}
+	retDocs, present := rawBody["return_documents"]
+	if !present || retDocs != false {
+		t.Fatalf("expected explicit return_documents=false in JSON payload, got %#v", rawBody)
+	}
+	if len(received.Documents) != 2 {
+		t.Fatalf("documents count = %d, want 2", len(received.Documents))
+	}
+	if received.Documents[0].Text != "Architecture > Storage\nUses PostgreSQL and S3." {
+		t.Fatalf("document[0].text = %q, want heading + newline + content", received.Documents[0].Text)
+	}
+	if received.Documents[1].Text != "Plain chunk without heading." {
+		t.Fatalf("document[1].text = %q, want plain content", received.Documents[1].Text)
+	}
 }

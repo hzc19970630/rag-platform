@@ -46,7 +46,7 @@ func (s *Service) GetGraphRun(ctx context.Context, principal authz.Principal, ru
 	}
 	detail := GraphRunDetail{Run: run, Stages: stages}
 	if s.store != nil {
-		snapshot, err := s.store.SnapshotByRun(ctx, run.ID)
+		snapshot, err := s.store.SnapshotByRun(tenantdb.WithTenant(ctx, principal.TenantID), run.ID)
 		if err == nil {
 			model := snapshotToModel(*snapshot)
 			detail.Snapshot = &model

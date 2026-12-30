@@ -33,7 +33,7 @@ func NewPostgresMessageStore(db *gorm.DB) *PostgresMessageStore {
 }
 
 func (s *PostgresMessageStore) Create(ctx context.Context, message models.Message) error {
-	return s.db.WithContext(ctx).Create(&message).Error
+	return tenantdb.FromContext(ctx, s.db).Create(&message).Error
 }
 
 func (s *PostgresMessageStore) CreateCitations(ctx context.Context, citations []models.MessageCitation) error {
@@ -41,7 +41,7 @@ func (s *PostgresMessageStore) CreateCitations(ctx context.Context, citations []
 		return nil
 	}
 	rows := append([]models.MessageCitation(nil), citations...)
-	if err := s.db.WithContext(ctx).CreateInBatches(&rows, 100).Error; err != nil {
+	if err := tenantdb.FromContext(ctx, s.db).CreateInBatches(&rows, 100).Error; err != nil {
 		return fmt.Errorf("persist citations: %w", err)
 	}
 	return nil

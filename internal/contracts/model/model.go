@@ -148,12 +148,16 @@ func RenderContext(item EvidenceItem) string {
 	return fmt.Sprintf("[%d] (%s) %s", item.Index, heading, item.Text)
 }
 
-// ApplyContextTemplate fills the injected context template.
+// ApplyContextTemplate fills the injected context template in a single pass so
+// untrusted document evidence containing "{{query}}" (or a query containing
+// "{{evidence}}") cannot undergo secondary template substitution.
 func ApplyContextTemplate(template, query string, evidence []EvidenceItem) string {
 	blocks := make([]string, 0, len(evidence))
 	for _, item := range evidence {
 		blocks = append(blocks, RenderContext(item))
 	}
-	rendered := strings.ReplaceAll(template, "{{evidence}}", strings.Join(blocks, "\n\n"))
-	return strings.ReplaceAll(rendered, "{{query}}", query)
+	return strings.NewReplacer(
+		"{{evidence}}", strings.Join(blocks, "\n\n"),
+		"{{query}}", query,
+	).Replace(template)
 }

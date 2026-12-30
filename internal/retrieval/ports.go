@@ -62,6 +62,12 @@ type PlanInput struct {
 	Strategy               IndexingStrategy
 	Params                 Params
 	History                []HistoryTurn
+	// CapabilityStatuses optionally carries per-KB readiness already fetched
+	// during capability enforcement so AdaptivePlanner avoids duplicate calls.
+	CapabilityStatuses map[string]CapabilityStatus
+	// TargetStrategies optionally carries per-KB indexing strategies loaded
+	// during federated configuration resolution.
+	TargetStrategies map[string]IndexingStrategy
 }
 
 // KeywordSearcher performs BM25 recall over the Evidence Index.

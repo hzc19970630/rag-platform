@@ -40,6 +40,11 @@ var (
 	extremeTopTable = regexp.MustCompile(`(?i)(?:最高|最大|最多|最低|最小|最少)的?\s*([0-9]+|[一二三四五六七八九十百两]+)\s*(?:名|个|条|行|位)`)
 	ascendingTable  = regexp.MustCompile(`(?i)最低|最小|最少|升序|从小到|ascending|\basc\b`)
 	lookupTable     = regexp.MustCompile(`(?i)哪(个|些|一|张|条|行|位)|谁|何时|什么时候|哪里|在哪|找出|查找|查询|列出|显示|包含|有没有|是否|是多少|叫什么|which|who|when|where|list|show|find|lookup`)
+	// strongTableCue matches explicit tabular/structured-data cues so ordinary
+	// prose questions containing generic interrogatives (who/when/where/which/
+	// list/show/find/谁/哪里/哪/是否/有没有/是多少) stay low-confidence lookup
+	// instead of forcing tool_choice="required".
+	strongTableCue = regexp.MustCompile(`(?i)表格|工作表|数据表|统计表|明细表|汇总表|台账|报表|记录|明细|清单|行号|列|字段|表头|表里|表中|这张表|该表|哪张表|\btable(s)?\b|\bsheet(s)?\b|\bspreadsheet(s)?\b|\brows?\b|\bcolumns?\b|\brecords?\b|\bcsv\b|\bxlsx?\b|\bexcel\b`)
 )
 
 // Classification is the routing decision for one question. MatchedRules is
@@ -88,9 +93,47 @@ func Classify(question string) Classification {
 		return withExtraRules(Classification{Route: RouteAggregate, Operation: op, Confidence: confidence, MatchedRules: []string{rule}}, text, rule)
 	}
 	if lookupTable.MatchString(text) {
-		return withExtraRules(Classification{Route: RouteLookup, Operation: OpRows, Confidence: 0.75, MatchedRules: []string{"lookup"}}, text, "lookup")
+		if strongTableCue.MatchString(text) {
+			return withExtraRules(Classification{Route: RouteLookup, Operation: OpRows, Confidence: 0.80, MatchedRules: []string{"lookup", "lookup.table"}}, text, "lookup")
+		}
+		return withExtraRules(Classification{Route: RouteLookup, Operation: OpRows, Confidence: 0.55, MatchedRules: []string{"lookup"}}, text, "lookup")
+	}
+	if strongTableCue.MatchString(text) {
+		return withExtraRules(Classification{Route: RouteLookup, Operation: OpRows, Confidence: 0.80, MatchedRules: []string{"lookup.table"}}, text, "lookup.table")
 	}
 	return withExtraRules(Classification{Route: RouteLookup, Operation: OpRows, Confidence: 0.4, MatchedRules: []string{"default.lookup"}}, text, "default.lookup")
+}
+
+// ShouldForceTool reports whether question carries a strong tabular,
+// aggregation, ranking, or explicit table/record lookup signal that warrants
+// forcing tool_choice="required". Generic prose questions (who/where/which/
+// list/是否/有没有/是多少 without tabular cues) return false so normal RAG
+// answers keep tool_choice="auto" and stream tokens smoothly.
+func ShouldForceTool(question string) bool {
+	classification := Classify(question)
+	if classification.Route == RouteAggregate && classification.Confidence >= 0.75 {
+		return true
+	}
+	if classification.Route == RouteLookup && classification.Confidence >= 0.75 {
+		return true
+	}
+	if classification.Route == RouteExplain && schemaTable.MatchString(strings.ToLower(strings.TrimSpace(question))) {
+		return true
+	}
+	return false
+}
+
+// HasTableSignal reports whether question explicitly refers to tabular
+// structures, schema, aggregations, or table records.
+func HasTableSignal(question string) bool {
+	text := strings.ToLower(strings.TrimSpace(question))
+	if text == "" {
+		return false
+	}
+	if strongTableCue.MatchString(text) || schemaTable.MatchString(text) {
+		return true
+	}
+	return ShouldForceTool(text)
 }
 
 func topClassification(text string, match []string) Classification {

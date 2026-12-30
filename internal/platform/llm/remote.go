@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -35,6 +36,7 @@ type RemoteChatter struct {
 	supportsTools  bool
 	supportsVision bool
 	client         *http.Client
+	streamClient   *http.Client
 	guard          *resilience.Guard
 }
 
@@ -98,6 +100,7 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 			httpClient = &http.Client{Timeout: opts.Timeout}
 		}
 	}
+	streamClient := buildStreamingHTTPClient(httpClient, opts.Timeout)
 	return &RemoteChatter{
 		baseURL:        baseURL,
 		apiKey:         opts.APIKey,
@@ -107,8 +110,91 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 		supportsTools:  supportsTools,
 		supportsVision: supportsVision,
 		client:         httpClient,
+		streamClient:   streamClient,
 		guard:          guard,
 	}, nil
+}
+
+// buildStreamingHTTPClient creates a dedicated streaming client with Timeout=0
+// so long SSE generations are governed by the caller's request context rather
+// than a fixed whole-request http.Client.Timeout, while ResponseHeaderTimeout
+// still bounds stalled providers that never send response headers.
+func buildStreamingHTTPClient(base *http.Client, headerTimeout time.Duration) *http.Client {
+	client := &http.Client{
+		Timeout:       0,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
+	}
+	switch tr := base.Transport.(type) {
+	case nil:
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			cloned := dt.Clone()
+			cloned.ResponseHeaderTimeout = headerTimeout
+			client.Transport = cloned
+		} else {
+			client.Transport = &http.Transport{ResponseHeaderTimeout: headerTimeout}
+		}
+	case *http.Transport:
+		cloned := tr.Clone()
+		if headerTimeout > 0 && (cloned.ResponseHeaderTimeout == 0 || cloned.ResponseHeaderTimeout > headerTimeout) {
+			cloned.ResponseHeaderTimeout = headerTimeout
+		}
+		client.Transport = cloned
+	default:
+		client.Transport = &headerTimeoutRoundTripper{
+			base:          tr,
+			headerTimeout: headerTimeout,
+		}
+	}
+	return client
+}
+
+type headerTimeoutRoundTripper struct {
+	base          http.RoundTripper
+	headerTimeout time.Duration
+}
+
+type cancelOnCloseBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnCloseBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	return err
+}
+
+func (rt *headerTimeoutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.headerTimeout <= 0 {
+		return rt.base.RoundTrip(req)
+	}
+	reqCtx, cancel := context.WithCancel(req.Context())
+	var state atomic.Int32 // 0=pending, 1=headers received, 2=header timeout
+	timer := time.AfterFunc(rt.headerTimeout, func() {
+		if state.CompareAndSwap(0, 2) {
+			cancel()
+		}
+	})
+	resp, err := rt.base.RoundTrip(req.WithContext(reqCtx))
+	timer.Stop()
+	if !state.CompareAndSwap(0, 1) {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		cancel()
+		return nil, fmt.Errorf("awaiting response headers: %w", context.DeadlineExceeded)
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	if resp != nil && resp.Body != nil {
+		resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	} else {
+		cancel()
+	}
+	return resp, nil
 }
 
 func (c *RemoteChatter) Name() string { return c.model }
@@ -369,7 +455,11 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 		if c.apiKey != "" {
 			httpRequest.Header.Set("Authorization", "Bearer "+c.apiKey)
 		}
-		httpResponse, err := c.client.Do(httpRequest)
+		streamClient := c.streamClient
+		if streamClient == nil {
+			streamClient = c.client
+		}
+		httpResponse, err := streamClient.Do(httpRequest)
 		if err != nil {
 			if attemptCtx.Err() != nil {
 				return attemptCtx.Err()
@@ -510,11 +600,12 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 
 func (c *RemoteChatter) marshalChatRequest(request model.ChatRequest, modelName string, maxTokens int, stream bool) ([]byte, error) {
 	messages := make([]chatRequestMessage, 0, len(request.History)+2)
-	system := chatRequestMessage{Role: "system"}
 	if strings.TrimSpace(request.SystemInstruction) != "" {
-		system.Content = request.SystemInstruction
+		messages = append(messages, chatRequestMessage{
+			Role:    "system",
+			Content: request.SystemInstruction,
+		})
 	}
-	messages = append(messages, system)
 	for _, turn := range request.History {
 		messages = append(messages, turnRequestMessage(turn))
 	}

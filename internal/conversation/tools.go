@@ -78,16 +78,16 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	activeCall := call
 	totalPromptTokens := 0
 	totalCompletionTokens := 0
-	classification := tableqa.Classify(query)
+	forceTool := tableqa.ShouldForceTool(query)
 	maxRounds := s.toolRounds
 	if maxRounds <= 0 {
 		maxRounds = 1
 	}
 	for round := 0; round < maxRounds; round++ {
 		toolChoice := "auto"
-		if round == 0 && (classification.Route == tableqa.RouteLookup || classification.Route == tableqa.RouteAggregate) && classification.Confidence >= 0.75 {
-			// High-confidence table questions must go through the structured
-			// path instead of trusting whatever row snippets retrieval returned.
+		if round == 0 && forceTool {
+			// High-confidence table/aggregate questions must go through the
+			// structured path instead of trusting retrieved row snippets.
 			toolChoice = "required"
 		}
 		request := model.ChatRequest{
@@ -136,8 +136,16 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 				continue
 			}
 			calls++
+			eventArgs := toolCall.Arguments
+			if s.dlp != nil && eventArgs != "" {
+				maskedArgs, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, knowledgeBaseID, principal.SubjectID, eventArgs)
+				if dlpErr != nil {
+					return model.ChatResponse{}, evidence, dlpErr
+				}
+				eventArgs = maskedArgs
+			}
 			if err := emitEvent(EventToolCall, map[string]any{
-				"tool": toolCall.Name, "callId": toolCall.ID, "arguments": truncateRunes(toolCall.Arguments, 512),
+				"tool": toolCall.Name, "callId": toolCall.ID, "arguments": truncateRunes(eventArgs, 512),
 			}); err != nil {
 				return model.ChatResponse{}, evidence, err
 			}

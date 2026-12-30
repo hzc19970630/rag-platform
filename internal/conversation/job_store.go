@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -77,6 +78,13 @@ type fencedAnswerJobStore interface {
 // allowing a worker to extend its lease while long tool/LLM runs are in flight.
 type leaseRenewingAnswerJobStore interface {
 	RenewLease(ctx context.Context, jobID, tenantID, leaseOwner string, leaseUntil, now time.Time) (bool, error)
+}
+
+// leaseFencedTxStore is an optional extension on AnswerJobStore that locks the
+// owned answer_jobs lease row for the duration of a single transaction so
+// terminal message, citation, and event persistence cannot race a lease loss.
+type leaseFencedTxStore interface {
+	WithOwnedLeaseTx(ctx context.Context, jobID, tenantID, leaseOwner string, fn func(txCtx context.Context) error) (bool, error)
 }
 
 func newClaimToken(jobID string) (string, error) {
@@ -233,6 +241,33 @@ func (s *PostgresAnswerJobStore) RenewLease(ctx context.Context, jobID, tenantID
 		return false, err
 	}
 	return renewed, nil
+}
+
+func (s *PostgresAnswerJobStore) WithOwnedLeaseTx(ctx context.Context, jobID, tenantID, leaseOwner string, fn func(txCtx context.Context) error) (bool, error) {
+	if leaseOwner == "" {
+		return false, nil
+	}
+	owned := false
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var job models.AnswerJob
+		q := tenantdb.MustScoped(tx, tenantID)
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.Where("id = ? AND status = ? AND lease_owner = ?", jobID, AnswerJobRunning, leaseOwner).First(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return fmt.Errorf("lock answer job lease %s: %w", jobID, err)
+		}
+		owned = true
+		txCtx := tenantdb.WithTxTenant(tenantdb.WithTx(ctx, tx), tenantID)
+		return fn(txCtx)
+	})
+	if err != nil {
+		return false, err
+	}
+	return owned, nil
 }
 
 func (s *PostgresAnswerJobStore) SweepStale(ctx context.Context, now time.Time, limit int) ([]StaleJob, error) {

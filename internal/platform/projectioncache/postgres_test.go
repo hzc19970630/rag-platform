@@ -2,12 +2,19 @@ package projectioncache
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	cachecontract "github.com/hzc19970630/rag-platform/internal/contracts/projectioncache"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -125,5 +132,96 @@ func TestPurgeOrphansKeepsLivePackages(t *testing.T) {
 	}
 	if _, ok, _ := store.Get(ctx, testKey("pkg-orphan", "hash-1")); ok {
 		t.Fatalf("orphan package cache must be removed")
+	}
+}
+
+type fakeCacheStats struct {
+	begins     int
+	commits    int
+	setConfigs int
+}
+
+type fakeCacheConnector struct{ stats *fakeCacheStats }
+
+func (c *fakeCacheConnector) Connect(context.Context) (driver.Conn, error) {
+	return &fakeCacheConn{stats: c.stats}, nil
+}
+func (c *fakeCacheConnector) Driver() driver.Driver { return fakeCacheDriver{} }
+
+type fakeCacheDriver struct{}
+
+func (fakeCacheDriver) Open(string) (driver.Conn, error) { return nil, errors.New("not used") }
+
+type fakeCacheConn struct{ stats *fakeCacheStats }
+
+func (c *fakeCacheConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not used") }
+func (c *fakeCacheConn) Close() error                        { return nil }
+func (c *fakeCacheConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+func (c *fakeCacheConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	c.stats.begins++
+	return &fakeCacheTx{stats: c.stats}, nil
+}
+func (c *fakeCacheConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(strings.ToLower(query), "set_config") {
+		c.stats.setConfigs++
+	}
+	return driver.RowsAffected(1), nil
+}
+func (c *fakeCacheConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(strings.ToLower(query), "set_config") {
+		c.stats.setConfigs++
+	}
+	return &emptyCacheRows{}, nil
+}
+
+type fakeCacheTx struct{ stats *fakeCacheStats }
+
+func (t *fakeCacheTx) Commit() error   { t.stats.commits++; return nil }
+func (t *fakeCacheTx) Rollback() error { return nil }
+
+type emptyCacheRows struct{}
+
+func (emptyCacheRows) Columns() []string         { return []string{"id"} }
+func (emptyCacheRows) Close() error              { return nil }
+func (emptyCacheRows) Next([]driver.Value) error { return io.EOF }
+
+func TestProjectionCacheRLSEnforceScoping(t *testing.T) {
+	if err := tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeEnforce)); err != nil {
+		t.Fatalf("configure enforce mode: %v", err)
+	}
+	defer func() { _ = tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeShadow)) }()
+
+	stats := &fakeCacheStats{}
+	sqlDB := sql.OpenDB(&fakeCacheConnector{stats: stats})
+	defer sqlDB.Close()
+
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB, PreferSimpleProtocol: true}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+	tenantdb.InstallOperationTxCallbacks(db)
+	store := New(db)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"Get", func() error { _, _, err := store.Get(ctx, testKey("pkg-1", "h1")); return err }},
+		{"Put", func() error { return store.Put(ctx, testKey("pkg-1", "h1"), []byte(`{}`)) }},
+		{"DeleteScope", func() error { return store.DeleteScope(ctx, "t1", "kb-1", "wiki") }},
+	} {
+		*stats = fakeCacheStats{}
+		if err := tc.fn(); err != nil {
+			t.Fatalf("%s under enforce: %v", tc.name, err)
+		}
+		if stats.begins != 1 || stats.commits != 1 || stats.setConfigs != 1 {
+			t.Fatalf("%s under enforce must issue 1 BEGIN/COMMIT/set_config, got %+v", tc.name, stats)
+		}
 	}
 }

@@ -239,3 +239,21 @@ func TestChunkExpanderSkipsNeighboursForFAQChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestChunkExpanderUsesBoundedInOrdinalsForSparseAnchors(t *testing.T) {
+	// Sparse anchors at ordinals 2 and 500 with perSide=1 must compute ONLY
+	// [1, 2, 3, 499, 500, 501] rather than scanning BETWEEN 1 AND 501.
+	targets := neighbourOrdinals([]int{500, 2}, 1)
+	want := []int{1, 2, 3, 499, 500, 501}
+	if len(targets) != len(want) {
+		t.Fatalf("neighbourOrdinals = %v, want %v", targets, want)
+	}
+	for i := range want {
+		if targets[i] != want[i] {
+			t.Fatalf("neighbourOrdinals[%d] = %d, want %d (%v)", i, targets[i], want[i], targets)
+		}
+	}
+	if !strings.Contains(neighbourChunksQuery, "c.ordinal IN ?") || strings.Contains(neighbourChunksQuery, "BETWEEN") {
+		t.Fatalf("neighbourChunksQuery must use bounded IN clause instead of BETWEEN:\n%s", neighbourChunksQuery)
+	}
+}

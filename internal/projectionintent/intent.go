@@ -107,9 +107,20 @@ func RecordTx(tx *gorm.DB, input Input) (int64, error) {
 	}).Error; err != nil {
 		return 0, fmt.Errorf("ensure projection state: %w", err)
 	}
+	// Serialize concurrent intents for the same knowledge base before checking
+	// idempotency_key so two racing callers with identical keys cannot both miss
+	// the lookup and double-increment target_epoch.
+	var state models.KnowledgeProjectionState
+	stateQuery := tenantdb.MustScoped(tx, input.TenantID).Where("knowledge_base_id = ?", input.KnowledgeBaseID)
+	if tx.Dialector.Name() == "postgres" {
+		stateQuery = stateQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := stateQuery.First(&state).Error; err != nil {
+		return 0, fmt.Errorf("lock projection state: %w", err)
+	}
 	var existing models.ProjectionChange
-	lookup := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND idempotency_key = ?",
-		input.TenantID, input.KnowledgeBaseID, key).First(&existing)
+	lookup := tenantdb.MustScoped(tx, input.TenantID).
+		Where("knowledge_base_id = ? AND idempotency_key = ?", input.KnowledgeBaseID, key).First(&existing)
 	if lookup.Error == nil {
 		return existing.Epoch, nil
 	}

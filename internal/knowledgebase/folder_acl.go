@@ -174,7 +174,7 @@ func (s *Service) ListFolderACL(ctx context.Context, principal authz.Principal, 
 	ancestors := make(map[string]models.Folder)
 	ancestorIDs := make([]string, 0)
 	for _, candidate := range kbFolders {
-		if candidate.ID != folder.ID && strings.HasPrefix(folder.Path, candidate.Path) {
+		if candidate.ID != folder.ID && isAncestorFolderPath(folder.Path, candidate.Path) {
 			ancestors[candidate.ID] = candidate
 			ancestorIDs = append(ancestorIDs, candidate.ID)
 		}
@@ -362,6 +362,12 @@ func (s *Service) SetFolderACL(ctx context.Context, principal authz.Principal, f
 		}).Create(&entry).Error; err != nil {
 			return err
 		}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Model(&models.KnowledgeBase{}).
+			Where("id = ?", folder.KnowledgeBaseID).
+			UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error; err != nil {
+			return fmt.Errorf("update acl version: %w", err)
+		}
 		return tenantdb.MustScoped(tx, principal.TenantID).
 			Where("folder_id = ? AND principal_type = ? AND principal_id = ?", folder.ID, pType, pID).
 			First(&entry).Error
@@ -369,6 +375,9 @@ func (s *Service) SetFolderACL(ctx context.Context, principal authz.Principal, f
 		return models.FolderACLEntry{}, fmt.Errorf("save folder acl entry: %w", err)
 	}
 	if err := s.authz.BumpRevision(ctx, principal.TenantID); err != nil {
+		return models.FolderACLEntry{}, err
+	}
+	if err := s.projectionInvalidate(ctx, principal.TenantID, folder.KnowledgeBaseID, "folder_acl_changed"); err != nil {
 		return models.FolderACLEntry{}, err
 	}
 	if err := s.recordFolderACLAudit(ctx, principal, "set_folder_acl", folder.ID, fmt.Sprintf("kb=%s %s=%s role=%s", folder.KnowledgeBaseID, pType, pID, role)); err != nil {
@@ -398,24 +407,58 @@ func (s *Service) DeleteFolderACL(ctx context.Context, principal authz.Principal
 	if _, err := s.authorizedScope(ctx, principal, folder.KnowledgeBaseID, "manage_members"); err != nil {
 		return err
 	}
-	q := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		Where("knowledge_base_id = ? AND folder_id = ?", folder.KnowledgeBaseID, folder.ID)
-	if pType == models.FolderACLPrincipalUser {
-		q = q.Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", pType, pID, pID)
-	} else {
-		q = q.Where("principal_type = ? AND principal_id = ?", pType, pID)
-	}
-	result := q.Delete(&models.FolderACLEntry{})
-	if result.Error != nil {
-		return fmt.Errorf("delete folder acl entry: %w", result.Error)
-	}
-	if result.RowsAffected == 0 {
-		return apperror.ErrNotFound
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		q := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("knowledge_base_id = ? AND folder_id = ?", folder.KnowledgeBaseID, folder.ID)
+		if pType == models.FolderACLPrincipalUser {
+			q = q.Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", pType, pID, pID)
+		} else {
+			q = q.Where("principal_type = ? AND principal_id = ?", pType, pID)
+		}
+		result := q.Delete(&models.FolderACLEntry{})
+		if result.Error != nil {
+			return fmt.Errorf("delete folder acl entry: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return apperror.ErrNotFound
+		}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Model(&models.KnowledgeBase{}).
+			Where("id = ?", folder.KnowledgeBaseID).
+			UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error; err != nil {
+			return fmt.Errorf("update acl version: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	if err := s.authz.BumpRevision(ctx, principal.TenantID); err != nil {
 		return err
 	}
+	if err := s.projectionInvalidate(ctx, principal.TenantID, folder.KnowledgeBaseID, "folder_acl_changed"); err != nil {
+		return err
+	}
 	return s.recordFolderACLAudit(ctx, principal, "delete_folder_acl", folder.ID, fmt.Sprintf("kb=%s %s=%s", folder.KnowledgeBaseID, pType, pID))
+}
+
+func isAncestorFolderPath(folderPath, candidatePath string) bool {
+	folderNorm := normalizeFolderPrefix(folderPath)
+	candidateNorm := normalizeFolderPrefix(candidatePath)
+	if candidateNorm == "" || folderNorm == "" || candidateNorm == folderNorm {
+		return false
+	}
+	return strings.HasPrefix(folderNorm, candidateNorm)
+}
+
+func normalizeFolderPrefix(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasSuffix(trimmed, "/") {
+		trimmed += "/"
+	}
+	return trimmed
 }
 
 func (s *Service) loadFolder(ctx context.Context, tenantID, folderID string) (models.Folder, error) {

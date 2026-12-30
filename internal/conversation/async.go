@@ -125,7 +125,7 @@ func (s *Service) PrepareAnswer(ctx context.Context, principal authz.Principal, 
 		}{
 			{EventStatus, map[string]any{"state": AnswerReceived}},
 			{EventStatus, map[string]any{"state": AnswerAuthorized, "scope": prepared.scope.ACLVersion, "knowledgeBaseId": prepared.conversation.KnowledgeBaseID}},
-			{EventStatus, map[string]any{"state": AnswerPlanned, "intent": retrieval.IntentFact, "mode": retrieval.ModeEvidence}},
+			{EventStatus, map[string]any{"state": AnswerPlanned, "intent": retrieval.IntentFact, "mode": retrieval.ModeEvidence, "model": prepared.answerModel}},
 		} {
 			if err := emit(event.eventType, event.data); err != nil {
 				return PreparedAnswer{}, s.abortAnswerJob(ctx, &job, CodeQueueUnavailable, err)
@@ -233,18 +233,29 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if strings.TrimSpace(query) == "" {
 		return finalizeFail(CodeJobInvalid, fmt.Errorf("answer job has no recorded question"))
 	}
+	emitCtx := s.fencedJobEventsInCtx(&job, nil)
+	var withOwnedLeaseTx func(context.Context, func(context.Context) error) (bool, error)
+	if txStore, ok := s.jobs.(leaseFencedTxStore); ok && job.LeaseOwner != "" {
+		withOwnedLeaseTx = func(txCheckCtx context.Context, fn func(context.Context) error) (bool, error) {
+			return txStore.WithOwnedLeaseTx(txCheckCtx, job.ID, job.TenantID, job.LeaseOwner, fn)
+		}
+	}
 	prepared := preparedAnswer{
 		conversation: conversation, principal: principal, scope: scope,
 		requestID: task.RequestID, query: query, sessionOverride: task.SessionOverride,
 		tagIDs:  normalizeAskTagIDs(task.TagIDs),
 		history: history, chatModel: chatModel, chatCandidates: plan.Candidates,
 		primaryChatModel: plan.Primary, preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
-		answerModel: answerModel, started: time.Now(), asyncStream: true,
+		answerModel: answerModel, started: time.Now(), queryDLPScreened: s.dlp != nil, asyncStream: true,
 		verifyLease: func(checkCtx context.Context) (bool, error) {
 			return s.verifyAnswerJobLease(checkCtx, &job)
 		},
+		withOwnedLeaseTx: withOwnedLeaseTx,
+		emitEventInCtx:   emitCtx,
 	}
-	result, execErr := s.execute(runCtx, prepared, s.fencedJobEvents(runCtx, &job, nil))
+	result, execErr := s.execute(runCtx, prepared, func(eventType string, data map[string]any) error {
+		return emitCtx(runCtx, eventType, data)
+	})
 	if execErr != nil {
 		if errors.Is(execErr, errAnswerLeaseLost) {
 			stopHeartbeat()
@@ -563,44 +574,57 @@ func (s *Service) jobEvents(ctx context.Context, job *models.AnswerJob, emit Emi
 // job lease, returning errAnswerLeaseLost if another worker or stale sweeper
 // took over.
 func (s *Service) fencedJobEvents(ctx context.Context, job *models.AnswerJob, emit Emitter) func(string, map[string]any) error {
-	return s.jobEventsWithFencing(ctx, job, emit, true)
+	emitCtx := s.fencedJobEventsInCtx(job, emit)
+	return func(eventType string, data map[string]any) error {
+		return emitCtx(ctx, eventType, data)
+	}
+}
+
+func (s *Service) fencedJobEventsInCtx(job *models.AnswerJob, emit Emitter) func(context.Context, string, map[string]any) error {
+	return func(ctx context.Context, eventType string, data map[string]any) error {
+		return s.appendJobEvent(ctx, job, emit, true, eventType, data)
+	}
 }
 
 func (s *Service) jobEventsWithFencing(ctx context.Context, job *models.AnswerJob, emit Emitter, fenceLease bool) func(string, map[string]any) error {
 	return func(eventType string, data map[string]any) error {
-		sequenceCtx := ctx
-		cancel := func() {}
-		// A canceled client or shutting-down worker must still allocate the
-		// terminal sequence: the durable answer is already being written.
-		if eventType == EventAnswer || eventType == EventComplete || eventType == EventError {
-			sequenceCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
-		}
-		defer cancel()
-		var (
-			sequence int
-			err      error
-		)
-		if fenceLease && job.LeaseOwner != "" {
-			if fenced, ok := s.jobs.(fencedAnswerJobStore); ok {
-				var owned bool
-				sequence, owned, err = fenced.NextSequenceIfOwned(sequenceCtx, job.ID, job.TenantID, job.LeaseOwner)
-				if err != nil {
-					return err
-				}
-				if !owned {
-					return errAnswerLeaseLost
-				}
-			} else {
-				sequence, err = s.nextAnswerSequence(sequenceCtx, job.ID, job.TenantID)
+		return s.appendJobEvent(ctx, job, emit, fenceLease, eventType, data)
+	}
+}
+
+func (s *Service) appendJobEvent(ctx context.Context, job *models.AnswerJob, emit Emitter, fenceLease bool, eventType string, data map[string]any) error {
+	sequenceCtx := ctx
+	cancel := func() {}
+	// A canceled client or shutting-down worker must still allocate the
+	// terminal sequence: the durable answer is already being written.
+	if eventType == EventAnswer || eventType == EventComplete || eventType == EventError {
+		sequenceCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
+	}
+	defer cancel()
+	var (
+		sequence int
+		err      error
+	)
+	if fenceLease && job.LeaseOwner != "" {
+		if fenced, ok := s.jobs.(fencedAnswerJobStore); ok {
+			var owned bool
+			sequence, owned, err = fenced.NextSequenceIfOwned(sequenceCtx, job.ID, job.TenantID, job.LeaseOwner)
+			if err != nil {
+				return err
+			}
+			if !owned {
+				return errAnswerLeaseLost
 			}
 		} else {
 			sequence, err = s.nextAnswerSequence(sequenceCtx, job.ID, job.TenantID)
 		}
-		if err != nil {
-			return err
-		}
-		return s.appendEventAt(ctx, job.RequestID, job.TenantID, job.UserID, sequence, eventType, data, emit)
+	} else {
+		sequence, err = s.nextAnswerSequence(sequenceCtx, job.ID, job.TenantID)
 	}
+	if err != nil {
+		return err
+	}
+	return s.appendEventAt(ctx, job.RequestID, job.TenantID, job.UserID, sequence, eventType, data, emit)
 }
 
 func (s *Service) nextAnswerSequence(ctx context.Context, jobID, tenantID string) (int, error) {

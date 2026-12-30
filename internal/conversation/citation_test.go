@@ -150,8 +150,76 @@ func TestValidateDoesNotFlagOrdinaryDocuments(t *testing.T) {
 
 func TestExtractIndexesHandlesRepeatsAndOrder(t *testing.T) {
 	indexes := ExtractIndexes("first [2] then [1] and again [2] and [0]")
-	if len(indexes) != 2 || indexes[0] != 2 || indexes[1] != 1 {
+	if len(indexes) != 3 || indexes[0] != 2 || indexes[1] != 1 || indexes[2] != 0 {
 		t.Fatalf("unexpected extraction: %v", indexes)
+	}
+}
+
+func TestValidateRejectsZeroIndexAndSupportsMultiCitationLists(t *testing.T) {
+	ev := evidence(
+		candidate("c1", "d1", "First fact about SLA."),
+		candidate("c2", "d2", "Second fact about backup."),
+	)
+
+	// [0] is invalid (citations are 1-indexed) and must be rejected explicitly.
+	zeroOnly := Validate("Zero citation [0].", ev)
+	if zeroOnly.Valid || zeroOnly.Reason != CodeCitationRejected || len(zeroOnly.InvalidIndexes) != 1 || zeroOnly.InvalidIndexes[0] != 0 {
+		t.Fatalf("[0] must be rejected as invalid index, got %+v", zeroOnly)
+	}
+	mixedZero := Validate("Valid [1] and invalid [0].", ev)
+	if mixedZero.Valid || mixedZero.Reason != CodeCitationRejected || len(mixedZero.InvalidIndexes) != 1 || mixedZero.InvalidIndexes[0] != 0 {
+		t.Fatalf("mixed [1] and [0] must reject [0], got %+v", mixedZero)
+	}
+
+	// Multi-citation lists like [1, 2], [1,2], and full-width [1，2] must parse cleanly.
+	for _, answer := range []string{
+		"Both facts hold [1, 2].",
+		"Both facts hold [1,2].",
+		"两者均成立 [1，2]。",
+	} {
+		res := Validate(answer, ev)
+		if !res.Valid || len(res.CitedIndexes) != 2 || res.CitedIndexes[0] != 1 || res.CitedIndexes[1] != 2 {
+			t.Fatalf("multi-citation %q should validate with [1, 2], got %+v", answer, res)
+		}
+	}
+
+	// Out-of-range index inside a multi-citation list must still be rejected.
+	badList := Validate("Claim [1, 9].", ev)
+	if badList.Valid || badList.Reason != CodeCitationRejected || len(badList.InvalidIndexes) != 1 || badList.InvalidIndexes[0] != 9 {
+		t.Fatalf("out-of-range multi-citation must be rejected, got %+v", badList)
+	}
+}
+
+func TestConflictSuspectedAvoidsRRFFalsePositivesAndHandlesLogits(t *testing.T) {
+	scoredCand := func(chunkID, docID, content string, score float64) retrieval.Candidate {
+		c := candidate(chunkID, docID, content)
+		c.Score = score
+		return c
+	}
+
+	// Typical RRF scores (~0.016) from a single-doc answer must NOT false-positive.
+	rrfRes := Validate("主结论 [1]。", evidence(
+		scoredCand("c1", "d1", "primary doc", 0.01639),
+		scoredCand("c2", "d2", "secondary low-confidence doc", 0.01612),
+	))
+	if !rrfRes.Valid || rrfRes.ConflictSuspected {
+		t.Fatalf("RRF-scale scores must not trigger conflict false-positive: %+v", rrfRes)
+	}
+
+	// Negative rerank logits: close competing uncited doc flags conflict, distant doc does not.
+	logitClose := Validate("主结论 [1]。", evidence(
+		scoredCand("c1", "d1", "policy A", -0.20),
+		scoredCand("c2", "d2", "policy B", -0.25),
+	))
+	if !logitClose.Valid || !logitClose.ConflictSuspected {
+		t.Fatalf("close negative rerank logits should flag conflict: %+v", logitClose)
+	}
+	logitFar := Validate("主结论 [1]。", evidence(
+		scoredCand("c1", "d1", "policy A", -0.20),
+		scoredCand("c2", "d2", "unrelated", -1.50),
+	))
+	if !logitFar.Valid || logitFar.ConflictSuspected {
+		t.Fatalf("distant negative rerank logits must not flag conflict: %+v", logitFar)
 	}
 }
 

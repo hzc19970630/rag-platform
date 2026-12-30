@@ -674,3 +674,97 @@ type errReadCloser struct{ err error }
 
 func (e *errReadCloser) Read([]byte) (int, error) { return 0, e.err }
 func (e *errReadCloser) Close() error             { return nil }
+
+func TestOpenSearchEnsureIndexesIncludesCJKAnalyzer(t *testing.T) {
+	putBodies := map[string]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		putBodies[r.URL.Path] = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"acknowledged":true}`))
+	}))
+	defer srv.Close()
+
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{Endpoints: []string{srv.URL}, IndexPrefix: "cjktest"})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher: %v", err)
+	}
+	if err := searcher.EnsureIndexes(context.Background()); err != nil {
+		t.Fatalf("EnsureIndexes: %v", err)
+	}
+	for _, path := range []string{"/cjktest_chunks", "/cjktest_knowledge"} {
+		body := putBodies[path]
+		for _, needle := range []string{`"rag_cjk"`, `"cjk_bigram"`, `"cjk_width"`, `"analyzer":"rag_cjk"`} {
+			if !strings.Contains(body, needle) {
+				t.Fatalf("%s mapping missing CJK analyzer detail %s:\n%s", path, needle, body)
+			}
+		}
+	}
+}
+
+func TestOpenSearchBatchesLargeDocumentIDTermsFilter(t *testing.T) {
+	const totalDocs = maxOpenSearchTermsBatch + 5
+	docIDs := make([]string, totalDocs)
+	for i := range docIDs {
+		docIDs[i] = "doc-" + string(rune('a'+(i/10000))) + "-" + string(rune('a'+((i/1000)%26))) + "-" + string(rune('a'+((i/100)%26))) + "-" + string(rune('a'+((i/10)%26))) + "-" + string(rune('0'+(i%10)))
+	}
+
+	clause := buildOpenSearchTermsFilter("document_id", docIDs)
+	boolPart, ok := clause["bool"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected batched bool.should filter for >%d docIDs, got %#v", maxOpenSearchTermsBatch, clause)
+	}
+	should, ok := boolPart["should"].([]map[string]any)
+	if !ok || len(should) != 2 {
+		t.Fatalf("expected 2 terms batches for %d docIDs, got %#v", totalDocs, boolPart["should"])
+	}
+	firstBatch := should[0]["terms"].(map[string]any)["document_id"].([]string)
+	secondBatch := should[1]["terms"].(map[string]any)["document_id"].([]string)
+	if len(firstBatch) != maxOpenSearchTermsBatch || len(secondBatch) != 5 {
+		t.Fatalf("batch sizes = (%d, %d), want (%d, 5)", len(firstBatch), len(secondBatch), maxOpenSearchTermsBatch)
+	}
+}
+
+func TestOpenSearchDefaultConcurrencyLimitIs32(t *testing.T) {
+	started := make(chan struct{}, 16)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":{"hits":[]}}`))
+	}))
+	defer srv.Close()
+
+	// Default guard (Guard == nil) must allow > 4 (up to 32) concurrent in-flight requests per tenant.
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{Endpoints: []string{srv.URL}})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher: %v", err)
+	}
+	const concurrent = 8
+	errs := make(chan error, concurrent)
+	for i := 0; i < concurrent; i++ {
+		go func() {
+			_, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+				TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "alpha", TopK: 5,
+				Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+			})
+			errs <- err
+		}()
+	}
+	deadline := time.After(2 * time.Second)
+	for i := 0; i < concurrent; i++ {
+		select {
+		case <-started:
+		case <-deadline:
+			close(release)
+			t.Fatalf("expected %d concurrent OpenSearch calls to enter simultaneously (limit=32), only %d started", concurrent, i)
+		}
+	}
+	close(release)
+	for i := 0; i < concurrent; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent search %d failed: %v", i, err)
+		}
+	}
+}

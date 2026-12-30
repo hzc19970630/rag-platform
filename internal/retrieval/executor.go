@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +39,13 @@ type FusionStrategy interface {
 type PlanExecutor struct {
 	channels map[string]RecallChannel
 	fusions  map[string]FusionStrategy
+	metrics  metrics.Recorder
+}
+
+// SetMetrics attaches an optional metrics recorder for degraded recall channel
+// observability. Passing nil disables metric emission.
+func (e *PlanExecutor) SetMetrics(recorder metrics.Recorder) {
+	e.metrics = recorder
 }
 
 func NewPlanExecutor(channels []RecallChannel, fusions []FusionStrategy) *PlanExecutor {
@@ -68,6 +76,11 @@ func (e *PlanExecutor) RegisterFusion(fusion FusionStrategy) {
 	e.fusions[strings.ToLower(fusion.Name())] = fusion
 }
 
+type channelFailure struct {
+	channel string
+	err     error
+}
+
 func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Params, request RecallRequest) ([]Candidate, error) {
 	selected := plan.recallChannels()
 	hits := map[string][]Hit{}
@@ -75,13 +88,16 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 		wait      sync.WaitGroup
 		mu        sync.Mutex
 		errs      []error
+		failures  []channelFailure
 		attempted int
 	)
 	run := func(channel RecallChannel) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				panicErr := fmt.Errorf("panic: %v", recovered)
 				mu.Lock()
-				errs = append(errs, fmt.Errorf("%s: panic: %v", channel.Name(), recovered))
+				errs = append(errs, fmt.Errorf("%s: %w", channel.Name(), panicErr))
+				failures = append(failures, channelFailure{channel: channel.Name(), err: panicErr})
 				mu.Unlock()
 			}
 		}()
@@ -90,6 +106,7 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 		defer mu.Unlock()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", channel.Name(), err))
+			failures = append(failures, channelFailure{channel: channel.Name(), err: err})
 			return
 		}
 		hits[channel.Name()] = result
@@ -129,6 +146,16 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 	}
 	if len(errs) == attempted {
 		return nil, fmt.Errorf("all retrieval channels failed: %w", errors.Join(errs...))
+	}
+	for _, failure := range failures {
+		slog.Warn("retrieval_channel_degraded",
+			"channel", failure.channel,
+			"tenant_id", request.TenantID,
+			"error", failure.err,
+		)
+		if e.metrics != nil {
+			e.metrics.Inc("retrieval_channel_errors_total", metrics.Labels("channel", failure.channel))
+		}
 	}
 	fusion, ok := e.fusions[strings.ToLower(defaultString(plan.Fusion, FusionRRF))]
 	if !ok {
@@ -238,12 +265,20 @@ func hitFusionKey(hit Hit) string {
 }
 
 func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int) {
+	seenInChannel := make(map[string]struct{}, len(hits))
 	for index, hit := range hits {
+		key := hitFusionKey(hit)
+		if key == "" {
+			continue
+		}
+		if _, dup := seenInChannel[key]; dup {
+			continue
+		}
+		seenInChannel[key] = struct{}{}
 		rank := hit.Rank
 		if rank <= 0 {
 			rank = index + 1
 		}
-		key := hitFusionKey(hit)
 		candidate, exists := byID[key]
 		if !exists {
 			candidate = &Candidate{

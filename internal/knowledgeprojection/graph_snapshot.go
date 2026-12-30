@@ -10,6 +10,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
 )
 
@@ -142,9 +143,10 @@ func (s *Service) ReviewGraphSnapshot(ctx context.Context, principal authz.Princ
 	if snapshot.TargetEpoch != state.TargetEpoch {
 		return models.GraphSnapshot{}, fmt.Errorf("%w: epoch_stale: evidence changed after this snapshot; rebuild and review again", apperror.ErrConflict)
 	}
+	tenantCtx := tenantdb.WithTenant(ctx, principal.TenantID)
 	status := models.GraphSnapshotRejected
 	if action == "approve" {
-		if err := s.validateSnapshotSources(ctx, snapshot.ID); err != nil {
+		if err := s.validateSnapshotSources(tenantCtx, snapshot.ID); err != nil {
 			return models.GraphSnapshot{}, err
 		}
 		status = models.GraphSnapshotActive
@@ -152,9 +154,9 @@ func (s *Service) ReviewGraphSnapshot(ctx context.Context, principal authz.Princ
 	now := time.Now()
 	update := relationstore.ReviewUpdate{Status: status, Note: input.Note, Reviewer: principal.SubjectID, At: now}
 	if action == "approve" {
-		err = s.store.Approve(ctx, principal.TenantID, snapshot.ID, snapshot.KnowledgeBaseID, update)
+		err = s.store.Approve(tenantCtx, principal.TenantID, snapshot.ID, snapshot.KnowledgeBaseID, update)
 	} else {
-		err = s.store.UpdateReview(ctx, snapshot.ID, update)
+		err = s.store.UpdateReview(tenantCtx, snapshot.ID, update)
 	}
 	if err != nil {
 		return models.GraphSnapshot{}, err

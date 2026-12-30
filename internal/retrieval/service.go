@@ -2,6 +2,7 @@ package retrieval
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -15,6 +16,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/circuitbreaker"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/platform/token"
 	"go.opentelemetry.io/otel/attribute"
@@ -45,6 +47,10 @@ type QueryInput struct {
 	// History is the recent conversation context. The default planner records
 	// only its size; a future planner can use it for follow-up rewriting.
 	History []HistoryTurn
+	// QueryDLPScreened indicates the caller (e.g. conversation.Service) already
+	// screened input.Query through DLP so retrieval should not double-fire
+	// query DLP audit logs and metrics.
+	QueryDLPScreened bool
 }
 
 // HistoryTurn is one prior user or assistant message. Only completed answers
@@ -104,8 +110,9 @@ type Options struct {
 	// RerankModels resolves the knowledge-base rerank binding. Nil keeps the
 	// adapter's configured model.
 	RerankModels RerankModelResolver
-	// RerankBreaker guards the rerank provider call. Nil uses the default
-	// 5-failure / 30s breaker.
+	// RerankBreaker optionally layers an outer circuit breaker around the
+	// rerank call. When nil, remote rerankers rely solely on their own internal
+	// resilience.Guard breaker without double-breaking.
 	RerankBreaker *circuitbreaker.Breaker
 	Authz         Authorizer
 	Join          KnowledgeJoin
@@ -139,10 +146,6 @@ func NewService(options Options) *Service {
 	if recorder == nil {
 		recorder = metrics.Nop{}
 	}
-	breaker := options.RerankBreaker
-	if breaker == nil {
-		breaker = circuitbreaker.New(circuitbreaker.Config{})
-	}
 	service := &Service{
 		db:            options.DB,
 		keyword:       options.Keyword,
@@ -150,7 +153,7 @@ func NewService(options Options) *Service {
 		expander:      options.Expander,
 		reranker:      reranker,
 		rerankModels:  options.RerankModels,
-		rerankBreaker: breaker,
+		rerankBreaker: options.RerankBreaker,
 		authz:         options.Authz,
 		join:          options.Join,
 		defaults:      options.Defaults,
@@ -169,6 +172,7 @@ func NewService(options Options) *Service {
 		})
 	}
 	service.executor = NewPlanExecutor(channels, options.Fusions)
+	service.executor.SetMetrics(service.metrics)
 	return service
 }
 
@@ -235,7 +239,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		return EvidenceSet{}, nil
 	}
 
-	if s.dlp != nil {
+	if s.dlp != nil && !input.QueryDLPScreened {
 		maskedQuery, dlpErr := s.dlp.ProcessQuery(ctx, scope.TenantID, singleKBID, scope.SubjectID, query)
 		if dlpErr != nil {
 			return EvidenceSet{}, dlpErr
@@ -256,11 +260,12 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 
 	effectiveInput := input
 	effectiveInput.KnowledgeBaseID = singleKBID
-	strategy, params, err := s.resolveConfig(ctx, scope, effectiveInput)
+	strategy, params, targetStrategies, err := s.resolveTargetConfig(ctx, scope, effectiveInput, targetIDs)
 	if err != nil {
 		return EvidenceSet{}, err
 	}
-	if err := s.enforceCapabilities(ctx, scope, targetIDs, strategy, singleKBID); err != nil {
+	capabilityStatuses, err := s.enforceCapabilitiesWithStatus(ctx, scope, targetIDs, strategy, singleKBID, targetStrategies)
+	if err != nil {
 		return EvidenceSet{}, err
 	}
 	if len(targetIDs) > 1 && input.MaxPerKnowledgeBase > 0 {
@@ -293,6 +298,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	plan, err := s.planner.Plan(ctx, PlanInput{
 		Scope: scope, Query: planQuery, TargetKnowledgeBaseIDs: targetIDs,
 		Strategy: strategy, Params: params, History: input.History,
+		CapabilityStatuses: capabilityStatuses, TargetStrategies: targetStrategies,
 	})
 	if err != nil {
 		return EvidenceSet{}, fmt.Errorf("build query plan: %w", err)
@@ -325,7 +331,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 		}
 		// Rerank never fails the query: recall and fusion already produced a
 		// usable evidence set, so an outage only loses the reordering.
-		if degradeReason == "" && !s.rerankBreaker.Allow() {
+		if degradeReason == "" && s.rerankBreaker != nil && !s.rerankBreaker.Allow() {
 			degradeReason = "breaker_open"
 			slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", singleKBID)
 		}
@@ -336,16 +342,27 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 				if modelLabel == "" {
 					modelLabel = s.reranker.Name()
 				}
-				degradeReason = "error"
-				s.metrics.Inc("model_errors_total", metrics.Labels("model", modelLabel, "stage", "rerank"))
-				if ctx.Err() != nil {
-					s.rerankBreaker.Release()
+				if errors.Is(err, resilience.ErrCircuitOpen) {
+					degradeReason = "breaker_open"
+					if s.rerankBreaker != nil {
+						s.rerankBreaker.Release()
+					}
 				} else {
-					s.rerankBreaker.Failure()
+					degradeReason = "error"
+					s.metrics.Inc("model_errors_total", metrics.Labels("model", modelLabel, "stage", "rerank"))
+					if s.rerankBreaker != nil {
+						if ctx.Err() != nil {
+							s.rerankBreaker.Release()
+						} else {
+							s.rerankBreaker.Failure()
+						}
+					}
 				}
 				slog.Warn("rerank_degraded", "reason", degradeReason, "model", modelLabel, "knowledge_base_id", singleKBID, "error", err)
 			} else {
-				s.rerankBreaker.Success()
+				if s.rerankBreaker != nil {
+					s.rerankBreaker.Success()
+				}
 				// rerank_threshold and rerank_top_k bound the reranked candidate set that
 				// goes on to context expansion. They only apply while rerank is actually
 				// running; top_k still bounds the final evidence list below.
@@ -814,33 +831,181 @@ func (s *Service) recheckAuthorization(ctx context.Context, scope authz.Authoriz
 }
 
 func (s *Service) resolveConfig(ctx context.Context, scope authz.AuthorizationScope, input QueryInput) (IndexingStrategy, Params, error) {
-	var knowledgeBase models.KnowledgeBase
+	var targetIDs []string
+	if input.KnowledgeBaseID != "" {
+		targetIDs = []string{input.KnowledgeBaseID}
+	}
+	strategy, params, _, err := s.resolveTargetConfig(ctx, scope, input, targetIDs)
+	return strategy, params, err
+}
+
+func (s *Service) resolveTargetConfig(ctx context.Context, scope authz.AuthorizationScope, input QueryInput, targetIDs []string) (IndexingStrategy, Params, map[string]IndexingStrategy, error) {
 	strategy := DefaultIndexingStrategy()
-	knowledgeBaseRaw := ""
+	var (
+		knowledgeBaseRaw string
+		federatedKB      *ParamsOverride
+		strategiesByKB   map[string]IndexingStrategy
+	)
 	if input.KnowledgeBaseID != "" && s.db != nil {
+		var knowledgeBase models.KnowledgeBase
 		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", scope.TenantID, input.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
-			return IndexingStrategy{}, Params{}, fmt.Errorf("load knowledge base retrieval config: %w", err)
+			return IndexingStrategy{}, Params{}, nil, fmt.Errorf("load knowledge base retrieval config: %w", err)
 		}
 		knowledgeBaseRaw = knowledgeBase.RetrievalConfig
 		parsed, err := ParseIndexingStrategy(knowledgeBase.IndexingStrategy)
 		if err != nil {
-			return IndexingStrategy{}, Params{}, err
+			return IndexingStrategy{}, Params{}, nil, err
 		}
 		strategy = parsed
+		strategiesByKB = map[string]IndexingStrategy{knowledgeBase.ID: parsed}
+	} else if len(targetIDs) > 1 && s.db != nil {
+		var rows []models.KnowledgeBase
+		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id IN ?", scope.TenantID, targetIDs).Find(&rows).Error; err != nil {
+			return IndexingStrategy{}, Params{}, nil, fmt.Errorf("load federated knowledge base config: %w", err)
+		}
+		if len(rows) > 0 {
+			strategiesByKB = make(map[string]IndexingStrategy, len(rows))
+			var (
+				aggStrategy IndexingStrategy
+				capSeen     = map[string]struct{}{}
+				merged      ParamsOverride
+				hasOverride bool
+			)
+			for _, row := range rows {
+				parsed, err := ParseIndexingStrategy(row.IndexingStrategy)
+				if err != nil {
+					return IndexingStrategy{}, Params{}, nil, err
+				}
+				strategiesByKB[row.ID] = parsed
+				aggStrategy.VectorEnabled = aggStrategy.VectorEnabled || parsed.VectorEnabled
+				aggStrategy.KeywordEnabled = aggStrategy.KeywordEnabled || parsed.KeywordEnabled
+				aggStrategy.WikiEnabled = aggStrategy.WikiEnabled || parsed.WikiEnabled
+				aggStrategy.GraphEnabled = aggStrategy.GraphEnabled || parsed.GraphEnabled
+				for _, capName := range parsed.RequiredCapabilities {
+					trimmed := strings.TrimSpace(capName)
+					if trimmed == "" {
+						continue
+					}
+					if _, ok := capSeen[trimmed]; !ok {
+						capSeen[trimmed] = struct{}{}
+						aggStrategy.RequiredCapabilities = append(aggStrategy.RequiredCapabilities, trimmed)
+					}
+				}
+				override, err := ParseOverride(row.RetrievalConfig)
+				if err != nil {
+					return IndexingStrategy{}, Params{}, nil, fmt.Errorf("knowledge base %s retrieval config: %w", row.ID, err)
+				}
+				if mergeFederatedOverride(&merged, override) {
+					hasOverride = true
+				}
+			}
+			if len(aggStrategy.RequiredCapabilities) == 0 {
+				aggStrategy.RequiredCapabilities = []string{CapabilityEvidence}
+			}
+			sort.Strings(aggStrategy.RequiredCapabilities)
+			strategy = aggStrategy
+			if hasOverride {
+				federatedKB = &merged
+			}
+		}
 	}
 	tenantRaw := ""
 	if s.tenantParams != nil {
 		raw, err := s.tenantParams.TenantRetrievalOverride(ctx, scope.TenantID)
 		if err != nil {
-			return IndexingStrategy{}, Params{}, err
+			return IndexingStrategy{}, Params{}, nil, err
 		}
 		tenantRaw = raw
 	}
+	if federatedKB != nil {
+		resolved := s.defaults
+		tenantOverride, err := ParseOverride(tenantRaw)
+		if err != nil {
+			return IndexingStrategy{}, Params{}, nil, fmt.Errorf("tenant retrieval config: %w", err)
+		}
+		resolved = tenantOverride.Apply(resolved)
+		resolved = federatedKB.Apply(resolved)
+		sessionOverride, err := ParseOverride(input.SessionOverride)
+		if err != nil {
+			return IndexingStrategy{}, Params{}, nil, err
+		}
+		resolved = sessionOverride.Apply(resolved)
+		if err := resolved.Validate(); err != nil {
+			return IndexingStrategy{}, Params{}, nil, err
+		}
+		return strategy, resolved, strategiesByKB, nil
+	}
 	params, err := ResolveParamsWithTenant(s.defaults, tenantRaw, knowledgeBaseRaw, input.SessionOverride)
 	if err != nil {
-		return IndexingStrategy{}, Params{}, err
+		return IndexingStrategy{}, Params{}, nil, err
 	}
-	return strategy, params, nil
+	return strategy, params, strategiesByKB, nil
+}
+
+// mergeFederatedOverride combines explicit per-KB retrieval overrides across
+// federated targets without dropping a target's recall budget or projection
+// settings: count/budget fields take the max, threshold floors take the min,
+// and boolean enhancements enable when any target enables them.
+func mergeFederatedOverride(dst *ParamsOverride, src ParamsOverride) bool {
+	changed := false
+	maxInt := func(target **int, val *int) {
+		if val == nil {
+			return
+		}
+		changed = true
+		if *target == nil || *val > **target {
+			v := *val
+			*target = &v
+		}
+	}
+	minFloat := func(target **float64, val *float64) {
+		if val == nil {
+			return
+		}
+		changed = true
+		if *target == nil || *val < **target {
+			v := *val
+			*target = &v
+		}
+	}
+	maxFloat := func(target **float64, val *float64) {
+		if val == nil {
+			return
+		}
+		changed = true
+		if *target == nil || *val > **target {
+			v := *val
+			*target = &v
+		}
+	}
+	orBool := func(target **bool, val *bool) {
+		if val == nil {
+			return
+		}
+		changed = true
+		if *target == nil || (!**target && *val) {
+			v := *val
+			*target = &v
+		}
+	}
+	maxInt(&dst.TopK, src.TopK)
+	maxInt(&dst.EmbeddingTopK, src.EmbeddingTopK)
+	maxInt(&dst.KeywordTopK, src.KeywordTopK)
+	minFloat(&dst.VectorThreshold, src.VectorThreshold)
+	minFloat(&dst.KeywordThreshold, src.KeywordThreshold)
+	orBool(&dst.RerankEnabled, src.RerankEnabled)
+	maxInt(&dst.RerankTopK, src.RerankTopK)
+	minFloat(&dst.RerankThreshold, src.RerankThreshold)
+	maxInt(&dst.VectorEFSearch, src.VectorEFSearch)
+	maxInt(&dst.VectorOversample, src.VectorOversample)
+	orBool(&dst.VectorIterativeScan, src.VectorIterativeScan)
+	maxInt(&dst.ContextTokenLimit, src.ContextTokenLimit)
+	maxInt(&dst.AdjacentExpansion, src.AdjacentExpansion)
+	maxInt(&dst.MaxAdjacentChunks, src.MaxAdjacentChunks)
+	maxInt(&dst.MaxPerDocument, src.MaxPerDocument)
+	maxInt(&dst.RRFK, src.RRFK)
+	maxFloat(&dst.ExpansionScoreFactor, src.ExpansionScoreFactor)
+	return changed
 }
 
 func normalizeQuery(query string) string {

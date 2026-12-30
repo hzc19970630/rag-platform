@@ -95,9 +95,10 @@ func (r *RemoteReranker) Probe(ctx context.Context) error {
 }
 
 type rerankRequest struct {
-	Model     string           `json:"model"`
-	Query     string           `json:"query"`
-	Documents []rerankDocument `json:"documents"`
+	Model           string           `json:"model"`
+	Query           string           `json:"query"`
+	Documents       []rerankDocument `json:"documents"`
+	ReturnDocuments bool             `json:"return_documents"`
 }
 
 type rerankDocument struct {
@@ -126,9 +127,14 @@ func (r *RemoteReranker) RerankWithModel(ctx context.Context, model, query strin
 	}
 	documents := make([]rerankDocument, 0, len(candidates))
 	for _, candidate := range candidates {
-		documents = append(documents, rerankDocument{Text: candidate.Content})
+		documents = append(documents, rerankDocument{Text: rerankDocumentText(candidate)})
 	}
-	payload, err := json.Marshal(rerankRequest{Model: model, Query: query, Documents: documents})
+	payload, err := json.Marshal(rerankRequest{
+		Model:           model,
+		Query:           query,
+		Documents:       documents,
+		ReturnDocuments: false,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("encode rerank request: %w", err)
 	}
@@ -205,6 +211,17 @@ func (r *RemoteReranker) RerankWithModel(ctx context.Context, model, query strin
 
 	ports.SortCandidates(scored)
 	return scored, nil
+}
+
+func rerankDocumentText(candidate ports.Candidate) string {
+	heading := strings.TrimSpace(candidate.HeadingPath)
+	if heading == "" {
+		return candidate.Content
+	}
+	if strings.TrimSpace(candidate.Content) == "" {
+		return heading
+	}
+	return heading + "\n" + candidate.Content
 }
 
 func contains(values []string, target string) bool {

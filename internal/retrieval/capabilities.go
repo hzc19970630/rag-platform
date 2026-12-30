@@ -156,18 +156,27 @@ func requiredProjectionGates(strategy IndexingStrategy) (map[string]bool, error)
 // a query that requires relation or graph needs a current relation run. A query
 // that declares no projection capability never consults the projections.
 func (s *Service) enforceCapabilities(ctx context.Context, scope authz.AuthorizationScope, targetIDs []string, single IndexingStrategy, singleID string) error {
+	_, err := s.enforceCapabilitiesWithStatus(ctx, scope, targetIDs, single, singleID, nil)
+	return err
+}
+
+func (s *Service) enforceCapabilitiesWithStatus(ctx context.Context, scope authz.AuthorizationScope, targetIDs []string, single IndexingStrategy, singleID string, loaded map[string]IndexingStrategy) (map[string]CapabilityStatus, error) {
 	strategies := map[string]IndexingStrategy{}
-	if singleID != "" {
+	if len(loaded) > 0 {
+		for id, st := range loaded {
+			strategies[id] = st
+		}
+	} else if singleID != "" {
 		strategies[singleID] = single
 	} else if s.db != nil {
 		var rows []models.KnowledgeBase
 		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id IN ?", scope.TenantID, targetIDs).Find(&rows).Error; err != nil {
-			return fmt.Errorf("load indexing strategies: %w", err)
+			return nil, fmt.Errorf("load indexing strategies: %w", err)
 		}
 		for _, row := range rows {
 			strategy, err := ParseIndexingStrategy(row.IndexingStrategy)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			strategies[row.ID] = strategy
 		}
@@ -177,30 +186,35 @@ func (s *Service) enforceCapabilities(ctx context.Context, scope authz.Authoriza
 			strategies[id] = single
 		}
 	}
+	var statuses map[string]CapabilityStatus
 	for knowledgeBaseID, strategy := range strategies {
 		if err := ValidateIndexingStrategy(strategy); err != nil {
-			return fmt.Errorf("%w: knowledge base %s: %v", apperror.ErrNotReady, knowledgeBaseID, err)
+			return nil, fmt.Errorf("%w: knowledge base %s: %v", apperror.ErrNotReady, knowledgeBaseID, err)
 		}
 		gates, err := requiredProjectionGates(strategy)
 		if err != nil {
-			return fmt.Errorf("%w: knowledge base %s: %v", apperror.ErrNotReady, knowledgeBaseID, err)
+			return nil, fmt.Errorf("%w: knowledge base %s: %v", apperror.ErrNotReady, knowledgeBaseID, err)
 		}
 		if len(gates) == 0 {
 			continue
 		}
 		if s.join == nil {
-			return fmt.Errorf("%w: knowledge projection join is not configured", apperror.ErrNotReady)
+			return nil, fmt.Errorf("%w: knowledge projection join is not configured", apperror.ErrNotReady)
 		}
 		status, err := s.join.CapabilityStatus(ctx, scope.TenantID, knowledgeBaseID)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		if statuses == nil {
+			statuses = make(map[string]CapabilityStatus, len(strategies))
+		}
+		statuses[knowledgeBaseID] = status
 		for projection := range gates {
 			gate, ok := projectionGates[projection]
 			if !ok || !gate.Ready(status) {
-				return fmt.Errorf("%w: %s projection is not ready for knowledge base %s", apperror.ErrNotReady, projection, knowledgeBaseID)
+				return nil, fmt.Errorf("%w: %s projection is not ready for knowledge base %s", apperror.ErrNotReady, projection, knowledgeBaseID)
 			}
 		}
 	}
-	return nil
+	return statuses, nil
 }

@@ -59,7 +59,7 @@ WHERE c.tenant_id = ?
   AND c.document_version_id = ?
   AND c.status = ?
   AND c.parent_id IS NOT NULL
-  AND c.ordinal BETWEEN ? AND ?
+  AND c.ordinal IN ?
   AND d.deleted_at IS NULL
   AND d.latest_version_id = dv.id
 ORDER BY c.ordinal`
@@ -161,32 +161,68 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 	if denyAll {
 		return nil
 	}
+	const maxNeighbourOrdinalBatch = 1000
 	for _, versionID := range versionIDs {
 		ordinals := ordinalsByVersion[versionID]
-		low, high := neighbourWindow(ordinals, options.PerSide)
-		query := neighbourChunksQuery
-		args := []any{request.TenantID, versionID, status.EvidenceReady, low, high}
-		if folderClause != "" {
-			query = strings.Replace(query, "ORDER BY c.ordinal", "  AND "+folderClause+"\nORDER BY c.ordinal", 1)
-			args = append(args, folderArgs...)
+		targets := neighbourOrdinals(ordinals, options.PerSide)
+		if len(targets) == 0 {
+			continue
 		}
-		hits, err := e.load(ctx, request.TenantID, query, args...)
-		if err != nil {
-			return err
-		}
-		for _, hit := range hits {
-			if added >= options.MaxTotal {
-				return nil
+		for start := 0; start < len(targets); start += maxNeighbourOrdinalBatch {
+			end := start + maxNeighbourOrdinalBatch
+			if end > len(targets) {
+				end = len(targets)
 			}
-			if seen[hit.ChunkID] || !withinWindow(hit.Ordinal, ordinals, options.PerSide) || strings.HasPrefix(hit.SourcePath, "faq:") {
-				continue
+			query := neighbourChunksQuery
+			args := []any{request.TenantID, versionID, status.EvidenceReady, targets[start:end]}
+			if folderClause != "" {
+				query = strings.Replace(query, "ORDER BY c.ordinal", "  AND "+folderClause+"\nORDER BY c.ordinal", 1)
+				args = append(args, folderArgs...)
 			}
-			anchor := bestAnchor(selected, hit.ChunkID, hit.DocumentVersionID, anchorScore)
-			appendExpanded(result, seen, hit, ports.ChannelNeighbor, anchor, options.ScoreFactor)
-			added++
+			hits, err := e.load(ctx, request.TenantID, query, args...)
+			if err != nil {
+				return err
+			}
+			for _, hit := range hits {
+				if added >= options.MaxTotal {
+					return nil
+				}
+				if seen[hit.ChunkID] || !withinWindow(hit.Ordinal, ordinals, options.PerSide) || strings.HasPrefix(hit.SourcePath, "faq:") {
+					continue
+				}
+				anchor := bestAnchor(selected, hit.ChunkID, hit.DocumentVersionID, anchorScore)
+				appendExpanded(result, seen, hit, ports.ChannelNeighbor, anchor, options.ScoreFactor)
+				added++
+			}
 		}
 	}
 	return nil
+}
+
+// neighbourOrdinals returns the exact sorted, deduplicated set of neighbour
+// ordinals within perSide of each anchor. Using IN (...) avoids scanning huge
+// intermediate ranges when anchors are far apart (e.g., ordinals 2 and 500).
+func neighbourOrdinals(ordinals []int, perSide int) []int {
+	if len(ordinals) == 0 || perSide < 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(ordinals)*(2*perSide+1))
+	out := make([]int, 0, len(ordinals)*(2*perSide+1))
+	for _, anchor := range ordinals {
+		for offset := -perSide; offset <= perSide; offset++ {
+			candidate := anchor + offset
+			if candidate < 0 && anchor >= 0 {
+				continue
+			}
+			if _, ok := seen[candidate]; ok {
+				continue
+			}
+			seen[candidate] = struct{}{}
+			out = append(out, candidate)
+		}
+	}
+	sort.Ints(out)
+	return out
 }
 
 // neighbourWindow is the ordinal span loaded around the selected chunks of one

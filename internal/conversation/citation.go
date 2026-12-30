@@ -8,8 +8,9 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 )
 
-// citationPattern matches the short citation ids the model is allowed to use.
-var citationPattern = regexp.MustCompile(`\[(\d{1,3})\]`)
+// citationPattern matches single citation ids like [1] as well as
+// comma-separated multi-citation lists like [1, 2] or [1,2].
+var citationPattern = regexp.MustCompile(`\[(\d{1,3}(?:\s*[,，]\s*\d{1,3})*)\]`)
 
 // injectionPatterns detect instruction-like text inside retrieved documents.
 // Document content is untrusted data: these patterns only raise a flag, they
@@ -72,17 +73,26 @@ func ExtractIndexes(answer string) []int {
 	seen := map[int]bool{}
 	var indexes []int
 	for _, match := range citationPattern.FindAllStringSubmatch(prose, -1) {
-		index := 0
-		for _, digit := range match[1] {
-			index = index*10 + int(digit-'0')
+		for _, part := range splitCitationList(match[1]) {
+			index := 0
+			for _, digit := range part {
+				index = index*10 + int(digit-'0')
+			}
+			if seen[index] {
+				continue
+			}
+			seen[index] = true
+			indexes = append(indexes, index)
 		}
-		if index == 0 || seen[index] {
-			continue
-		}
-		seen[index] = true
-		indexes = append(indexes, index)
 	}
 	return indexes
+}
+
+func splitCitationList(raw string) []string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	return parts
 }
 
 // stripFencedCodeBlocks removes CommonMark fenced code blocks (``` or ~~~)
@@ -293,36 +303,64 @@ func validate(answer string, evidence retrieval.EvidenceSet) Validation {
 	return validation
 }
 
-const conflictScoreRatioThreshold = 0.8
+const (
+	conflictScoreRatioThreshold = 0.90
+	conflictMinUncitedScore     = 0.50
+	conflictLogitMargin         = 0.15
+)
 
 func conflictSuspected(citedDocs, evidenceDocs []string, evidence retrieval.EvidenceSet) bool {
 	if len(evidenceDocs) <= 1 || len(citedDocs) != 1 {
 		return false
 	}
 	citedDoc := citedDocs[0]
-	citedMax := 0.0
-	uncitedMax := 0.0
-	hasScored := false
+	var (
+		citedMax    float64
+		uncitedMax  float64
+		hasCited    bool
+		hasUncited  bool
+		hasScored   bool
+		hasReranked bool
+	)
 	for _, item := range evidence.Items {
 		if item.DocumentID == "" {
 			continue
 		}
 		score := candidateScore(item)
-		if score > 0 {
+		if item.RerankScore != nil {
+			hasReranked = true
+			hasScored = true
+		} else if score != 0 {
 			hasScored = true
 		}
 		if item.DocumentID == citedDoc {
-			if score > citedMax {
+			if !hasCited || score > citedMax {
 				citedMax = score
+				hasCited = true
 			}
-		} else if score > uncitedMax {
-			uncitedMax = score
+		} else {
+			if !hasUncited || score > uncitedMax {
+				uncitedMax = score
+				hasUncited = true
+			}
 		}
 	}
-	if !hasScored || citedMax <= 0 {
+	if !hasUncited {
+		return false
+	}
+	if !hasScored {
 		return true
 	}
-	return uncitedMax >= citedMax*conflictScoreRatioThreshold
+	if !hasCited {
+		return uncitedMax >= conflictMinUncitedScore
+	}
+	if (hasReranked && citedMax <= 0) || citedMax < 0 {
+		return uncitedMax >= citedMax-conflictLogitMargin
+	}
+	if citedMax <= 0 {
+		return uncitedMax >= conflictMinUncitedScore
+	}
+	return uncitedMax >= conflictMinUncitedScore && uncitedMax >= citedMax*conflictScoreRatioThreshold
 }
 
 func candidateScore(item retrieval.Candidate) float64 {

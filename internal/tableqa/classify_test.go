@@ -122,3 +122,48 @@ func TestClassifyWithFallback(t *testing.T) {
 		t.Fatalf("a failing fallback must keep the rule decision: %+v", failing)
 	}
 }
+
+func TestShouldForceToolAndHasTableSignalAvoidProseOverTrigger(t *testing.T) {
+	proseQueries := []string{
+		"who owns the incident response runbook?",
+		"when was the security policy updated?",
+		"where are backups stored?",
+		"which services use Redis?",
+		"list the supported deployment architectures",
+		"show the onboarding checklist",
+		"find the escalation contact",
+		"谁负责审批变更单？",
+		"发布流程在哪里查看？",
+		"哪个团队维护网关？",
+		"是否支持离线部署？",
+		"有没有容灾演练手册？",
+		"SLA 目标是多少？",
+	}
+	for _, q := range proseQueries {
+		if ShouldForceTool(q) {
+			t.Fatalf("prose query %q must not force tool_choice=required", q)
+		}
+		if HasTableSignal(q) {
+			t.Fatalf("prose query %q must not trigger table signal", q)
+		}
+	}
+
+	forcedQueries := []string{
+		"各产品的数量总和是多少",
+		"金额最高的前5个订单",
+		"一共有多少行",
+		"top 10 amount",
+		"这张表有哪些列",
+		"show rows in the table for customer A",
+		"帮我找一下表格中编号 A-100 的记录",
+		"average revenue per quarter",
+	}
+	for _, q := range forcedQueries {
+		if !ShouldForceTool(q) {
+			t.Fatalf("tabular/aggregate query %q should force tool_choice=required", q)
+		}
+		if !HasTableSignal(q) {
+			t.Fatalf("tabular/aggregate query %q should have table signal", q)
+		}
+	}
+}

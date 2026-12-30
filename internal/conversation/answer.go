@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/token"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
+	"github.com/hzc19970630/rag-platform/internal/tableqa"
 )
 
 // answer.go owns this slice of the service. Behavior and external contracts are
@@ -45,8 +47,12 @@ type preparedAnswer struct {
 	preFlightReason  string
 	answerModel      string
 	started          time.Time
+	queryDLPScreened bool
 	asyncStream      bool
+	emitDelta        func(string) error
 	verifyLease      func(context.Context) (bool, error)
+	withOwnedLeaseTx func(context.Context, func(context.Context) error) (bool, error)
+	emitEventInCtx   func(context.Context, string, map[string]any) error
 }
 
 const maxAskTagFilters = 20
@@ -117,12 +123,14 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	if err := s.checkModelBudget(ctx, principal, conversation.KnowledgeBaseID, requestID); err != nil {
 		return preparedAnswer{}, nil, err
 	}
+	queryDLPScreened := false
 	if s.dlp != nil {
 		maskedQuery, dlpErr := s.dlp.ProcessQuery(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, query)
 		if dlpErr != nil {
 			return preparedAnswer{}, nil, dlpErr
 		}
 		query = maskedQuery
+		queryDLPScreened = true
 	}
 	plan, err := s.resolveChatRoute(ctx, principal.TenantID, conversation.KnowledgeBaseID)
 	if err != nil {
@@ -150,7 +158,7 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 		requestID: requestID, query: query, sessionOverride: input.SessionOverride, tagIDs: tagIDs, history: history,
 		chatModel: chatModel, chatCandidates: plan.Candidates, primaryChatModel: plan.Primary,
 		preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
-		answerModel: answerModel, started: started,
+		answerModel: answerModel, started: started, queryDLPScreened: queryDLPScreened,
 	}, nil, nil
 }
 
@@ -170,6 +178,21 @@ func (s *Service) Ask(ctx context.Context, principal authz.Principal, input AskI
 	emitEvent := func(eventType string, data map[string]any) error {
 		return s.appendEvent(ctx, prepared.requestID, principal.TenantID, principal.SubjectID, &sequence, eventType, data, emit)
 	}
+	if emit != nil {
+		// Unvalidated token deltas are streamed live ONLY over the ephemeral
+		// SSE callback and never written to durable stream_events, so replay
+		// can never serve rejected or unauthorized provisional text.
+		prepared.emitDelta = func(chunk string) error {
+			sequence++
+			return emit(Event{
+				EventID:   eventID(prepared.requestID, sequence),
+				RequestID: prepared.requestID,
+				Sequence:  sequence,
+				Type:      EventDelta,
+				Data:      map[string]any{"delta": chunk},
+			})
+		}
+	}
 	if _, err := s.persistMessage(ctx, models.Message{
 		ConversationID: prepared.conversation.ID, TenantID: principal.TenantID, KnowledgeBaseID: prepared.conversation.KnowledgeBaseID,
 		UserID: principal.SubjectID, RequestID: prepared.requestID, Role: MessageRoleUser, Content: prepared.query,
@@ -183,7 +206,7 @@ func (s *Service) Ask(ctx context.Context, principal authz.Principal, input AskI
 	if err := emitEvent(EventStatus, map[string]any{"state": AnswerAuthorized, "scope": prepared.scope.ACLVersion, "knowledgeBaseId": prepared.conversation.KnowledgeBaseID}); err != nil {
 		return AnswerResult{}, err
 	}
-	if err := emitEvent(EventStatus, map[string]any{"state": AnswerPlanned, "intent": retrieval.IntentFact, "mode": retrieval.ModeEvidence}); err != nil {
+	if err := emitEvent(EventStatus, map[string]any{"state": AnswerPlanned, "intent": retrieval.IntentFact, "mode": retrieval.ModeEvidence, "model": prepared.answerModel}); err != nil {
 		return AnswerResult{}, err
 	}
 	return s.execute(ctx, prepared, emitEvent)
@@ -205,6 +228,8 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	}
 	finish := func(in finishInput) (AnswerResult, error) {
 		in.verifyLease = prepared.verifyLease
+		in.withOwnedLeaseTx = prepared.withOwnedLeaseTx
+		in.emitEventInCtx = prepared.emitEventInCtx
 		return s.finishAnswer(ctx, emitEvent, in)
 	}
 	if prepared.preFlightFrom != "" && chatModel != "" && prepared.preFlightFrom != chatModel {
@@ -217,8 +242,9 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 
 	evidence, err := s.retrieval.Retrieve(ctx, scope, retrieval.QueryInput{
 		RequestID: requestID, Query: query, KnowledgeBaseID: conversation.KnowledgeBaseID, SessionOverride: prepared.sessionOverride,
-		TagIDs:  prepared.tagIDs,
-		History: retrievalHistory(history),
+		TagIDs:           prepared.tagIDs,
+		History:          retrievalHistory(history),
+		QueryDLPScreened: prepared.queryDLPScreened,
 	})
 	if err != nil {
 		if errors.Is(err, apperror.ErrDLPBlocked) {
@@ -238,11 +264,24 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 			model: answerModel, message: err.Error(),
 		})
 	}
+	if evidence.Plan.Intent != "" && evidence.Plan.Mode != "" &&
+		(evidence.Plan.Intent != retrieval.IntentFact || evidence.Plan.Mode != retrieval.ModeEvidence) {
+		if err := emitEvent(EventStatus, map[string]any{
+			"state": AnswerPlanned, "intent": evidence.Plan.Intent, "mode": evidence.Plan.Mode,
+			"channels": evidence.Plan.Channels, "model": answerModel,
+		}); err != nil {
+			return AnswerResult{}, err
+		}
+	}
 	// When the caller explicitly narrows an answer by tagIds, skip untagged
 	// table-tool and table-fallback paths so evidence cannot bypass tag scope.
+	// When tools are available and retrieval already returned relevant prose
+	// evidence with no tabular cues or table snippets, skip toolMode so ordinary
+	// questions stream tokens smoothly instead of falling back to non-streaming.
 	tagFiltered := len(prepared.tagIDs) > 0
-	toolMode := !tagFiltered && s.toolsEnabled(ctx, scope, conversation.KnowledgeBaseID, chatModel)
-	if !toolMode && !tagFiltered && !evidence.Relevance() && s.tableFallback != nil {
+	toolsAvailable := !tagFiltered && s.toolsEnabled(ctx, scope, conversation.KnowledgeBaseID, chatModel)
+	toolMode := toolsAvailable && (!evidence.Relevance() || hasTableEvidence(evidence) || tableqa.HasTableSignal(query))
+	if !toolMode && !toolsAvailable && !tagFiltered && !evidence.Relevance() && s.tableFallback != nil {
 		if content, items, ok := s.tableFallback.Answer(ctx, principal, conversation.KnowledgeBaseID, query); ok {
 			_ = content
 			for _, item := range items {
@@ -277,7 +316,14 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	if err := emitEvent(EventReferences, map[string]any{"citations": references, "tokenEstimate": evidence.TokenEstimate}); err != nil {
 		return AnswerResult{}, err
 	}
-	if err := emitEvent(EventStatus, map[string]any{"state": AnswerGrounded, "evidenceCount": len(evidence.Items), "rerankApplied": evidence.RerankApplied}); err != nil {
+	groundedData := map[string]any{"state": AnswerGrounded, "evidenceCount": len(evidence.Items), "rerankApplied": evidence.RerankApplied}
+	if evidence.Plan.Intent != "" {
+		groundedData["intent"] = evidence.Plan.Intent
+	}
+	if evidence.Plan.Mode != "" {
+		groundedData["mode"] = evidence.Plan.Mode
+	}
+	if err := emitEvent(EventStatus, groundedData); err != nil {
 		return AnswerResult{}, err
 	}
 
@@ -289,7 +335,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 			query: query, started: started, evidence: evidence, validation: validation,
 			content: s.fallbackText(), status: AnswerRefused, code: CodeInsufficientEvidence,
-			model: s.chatName(), message: "no authorized evidence matched the question",
+			model: answerModel, message: "no authorized evidence matched the question",
 		})
 	}
 
@@ -311,12 +357,29 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	if len(call.candidates) == 0 {
 		call.candidates = []string{chatModel}
 	}
-	var coalescer *deltaCoalescer
-	if !toolMode && emitEvent != nil && s.canStreamDeltas(ctx, principal.TenantID, conversation.KnowledgeBaseID) {
-		coalescer = newDeltaCoalescer(prepared.asyncStream, func(chunk string) error {
-			return emitEvent(EventDelta, map[string]any{"delta": chunk})
-		})
-		call.onDelta = coalescer.Push
+	var (
+		coalescer      *deltaCoalescer
+		bufferedDeltas []string
+	)
+	if !toolMode && s.canStreamDeltas(ctx, principal.TenantID, conversation.KnowledgeBaseID) {
+		if !prepared.asyncStream && prepared.emitDelta != nil {
+			// Live sync SSE: push provisional deltas ephemerally to the active
+			// connection only without persisting unvalidated text to stream_events.
+			coalescer = newDeltaCoalescer(false, func(chunk string) error {
+				guard.markEvent(EventDelta, map[string]any{"delta": chunk})
+				return prepared.emitDelta(chunk)
+			})
+			call.onDelta = coalescer.Push
+		} else if prepared.asyncStream {
+			// Async worker: coalesce deltas in memory and persist them ONLY
+			// after DLP, citation validation, and ACL re-checks all succeed.
+			coalescer = newDeltaCoalescer(true, func(chunk string) error {
+				guard.markEvent(EventDelta, map[string]any{"delta": chunk})
+				bufferedDeltas = append(bufferedDeltas, chunk)
+				return nil
+			})
+			call.onDelta = coalescer.Push
+		}
 	}
 	response, evidence, generateErr := s.generateAnswerWithCall(
 		generateCtx, query, registry, evidence, history, chatModel,
@@ -349,7 +412,11 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		if errors.Is(ctx.Err(), context.Canceled) {
 			code = CodeClientDisconnected
 		}
-		s.metrics.Inc("model_errors_total", metrics.Labels("model", s.chatName(), "stage", "generate", "code", code))
+		metricModel := answerModel
+		if metricModel == "" {
+			metricModel = s.chatName()
+		}
+		s.metrics.Inc("model_errors_total", metrics.Labels("model", metricModel, "stage", "generate", "code", code))
 		validation := Validation{Valid: false, Reason: code, RegisteredIndexes: registry.Len()}
 		result, finishErr := finish(finishInput{
 			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
@@ -383,8 +450,12 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	validation := Validate(response.Text, evidence)
 	if !validation.Valid {
 		// An answer with an unregistered, unauthorized or missing citation is
-		// rejected: the invalid text is never delivered.
-		_ = emitEvent(EventThinking, map[string]any{"reason": validation.Reason, "invalidIndexes": validation.InvalidIndexes, "ungrounded": validation.Ungrounded})
+		// rejected: unvalidated deltas are never persisted, and any live stream
+		// receives an explicit revocation marker alongside the refusal answer.
+		_ = emitEvent(EventThinking, map[string]any{
+			"reason": validation.Reason, "invalidIndexes": validation.InvalidIndexes,
+			"ungrounded": validation.Ungrounded, "revoked": true,
+		})
 		if validation.InjectionSuspected {
 			_ = emitEvent(EventThinking, map[string]any{"injectionSuspected": true})
 		}
@@ -404,7 +475,9 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	if dropped > 0 {
 		validation.Valid = false
 		validation.Reason = CodeCitationRejected
-		_ = emitEvent(EventThinking, map[string]any{"reason": CodeCitationRejected, "droppedCitations": dropped})
+		_ = emitEvent(EventThinking, map[string]any{
+			"reason": CodeCitationRejected, "droppedCitations": dropped, "revoked": true,
+		})
 		return finish(finishInput{
 			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 			query: query, started: started, evidence: evidence, validation: validation,
@@ -434,15 +507,34 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	if err := emitEvent(EventStatus, map[string]any{"state": AnswerDelivering, "citationCount": len(citations)}); err != nil {
 		return AnswerResult{}, err
 	}
+	if prepared.asyncStream && len(bufferedDeltas) > 0 && strings.Join(bufferedDeltas, "") == response.Text {
+		for _, chunk := range bufferedDeltas {
+			if err := emitEvent(EventDelta, map[string]any{"delta": chunk}); err != nil {
+				return AnswerResult{}, err
+			}
+		}
+	}
 	// The validated answer keeps its citation markers: they are all registered
 	// ids, and the client renders them as links into the chunk preview.
 	return finish(finishInput{
 		conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 		query: query, started: started, evidence: evidence, validation: validation,
 		content: response.Text, status: AnswerCompleted,
-		model: response.Model, citations: citations,
+		model: answerModel, citations: citations,
 		promptTokens: response.PromptTokens, completionTokens: response.CompletionTokens,
 	})
+}
+
+func hasTableEvidence(evidence retrieval.EvidenceSet) bool {
+	for _, item := range evidence.Items {
+		if item.TableAssetID != "" ||
+			item.EvidenceKind == retrieval.EvidenceKindSummary ||
+			item.EvidenceKind == retrieval.EvidenceKindRow ||
+			item.EvidenceKind == retrieval.EvidenceKindCoverage {
+			return true
+		}
+	}
+	return false
 }
 
 // finishAnswer persists the assistant message and its citations, then emits the
@@ -461,19 +553,10 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
 
-	// Fence async worker persistence: if another worker reclaimed the job or a
-	// stale sweep failed it while generation ran, abort before persisting a
-	// duplicate assistant message or terminal events.
-	if input.verifyLease != nil {
-		owned, err := input.verifyLease(writeCtx)
-		if err != nil {
-			return AnswerResult{}, err
-		}
-		if !owned {
-			return AnswerResult{}, errAnswerLeaseLost
-		}
-	}
-
+	// Fence async worker persistence: when the job store supports atomic lease
+	// locking, lock the owned answer_jobs row and persist the assistant message,
+	// citations, and terminal stream events inside one transaction so a concurrent
+	// lease expiry or reclaim can never interleave with terminal persistence.
 	assistant := models.Message{
 		ConversationID: input.conversation.ID, TenantID: input.principal.TenantID, KnowledgeBaseID: input.conversation.KnowledgeBaseID,
 		UserID: input.principal.SubjectID, RequestID: input.requestID, Role: MessageRoleAssistant,
@@ -482,35 +565,81 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 		Model: input.model, TokenUsage: jsonField(string(usageJSON)), LatencyMS: latency,
 		ErrorCode: input.code, ErrorMessage: input.message,
 	}
-	messageID, err := s.persistMessage(writeCtx, assistant)
-	if err != nil {
-		return AnswerResult{}, err
-	}
-	if err := s.persistCitations(writeCtx, messageID, input.principal, input.conversation, input.citations); err != nil {
-		// The message is already durable, so a silent error would leave the SSE
-		// tail waiting forever: terminate the stream explicitly.
-		_ = emitEvent(EventError, map[string]any{"code": "citation_persist_failed", "message": err.Error()})
-		return AnswerResult{}, err
-	}
-	if err := s.touchConversation(ctx, input.conversation, input.query); err != nil && ctx.Err() == nil {
-		return AnswerResult{}, err
-	}
 	// Emit an allocated list so a refusal is "citations": [] rather than null.
 	citations := input.citations
 	if citations == nil {
 		citations = []CitationView{}
 	}
-	if err := emitEvent(EventAnswer, map[string]any{
+	answerPayload := map[string]any{
 		"content": input.content, "citations": citations, "status": input.status,
 		"validation": input.validation, "evidenceChunkIds": evidenceChunkIDs(input.evidence),
-	}); err != nil {
-		return AnswerResult{}, err
 	}
-	if err := emitEvent(EventComplete, map[string]any{
+	completePayload := map[string]any{
 		"status": input.status, "code": input.code, "latencyMs": latency,
 		"promptTokens": input.promptTokens, "completionTokens": input.completionTokens,
-	}); err != nil {
-		return AnswerResult{}, err
+	}
+
+	var messageID string
+	if input.withOwnedLeaseTx != nil {
+		owned, err := input.withOwnedLeaseTx(writeCtx, func(txCtx context.Context) error {
+			id, err := s.persistMessage(txCtx, assistant)
+			if err != nil {
+				return err
+			}
+			messageID = id
+			if err := s.persistCitations(txCtx, messageID, input.principal, input.conversation, input.citations); err != nil {
+				return err
+			}
+			emitTx := emitEvent
+			if input.emitEventInCtx != nil {
+				emitTx = func(eventType string, data map[string]any) error {
+					return input.emitEventInCtx(txCtx, eventType, data)
+				}
+			}
+			if err := emitTx(EventAnswer, answerPayload); err != nil {
+				return err
+			}
+			return emitTx(EventComplete, completePayload)
+		})
+		if err != nil {
+			return AnswerResult{}, err
+		}
+		if !owned {
+			return AnswerResult{}, errAnswerLeaseLost
+		}
+		if err := s.touchConversation(ctx, input.conversation, input.query); err != nil && ctx.Err() == nil {
+			return AnswerResult{}, err
+		}
+	} else {
+		if input.verifyLease != nil {
+			owned, err := input.verifyLease(writeCtx)
+			if err != nil {
+				return AnswerResult{}, err
+			}
+			if !owned {
+				return AnswerResult{}, errAnswerLeaseLost
+			}
+		}
+		var err error
+		messageID, err = s.persistMessage(writeCtx, assistant)
+		if err != nil {
+			return AnswerResult{}, err
+		}
+		if err := s.persistCitations(writeCtx, messageID, input.principal, input.conversation, input.citations); err != nil {
+			// The message is already durable, so a silent error would leave the SSE
+			// tail waiting forever: terminate the stream explicitly.
+			_ = emitEvent(EventError, map[string]any{"code": "citation_persist_failed", "message": err.Error()})
+			return AnswerResult{}, err
+		}
+		if err := s.touchConversation(ctx, input.conversation, input.query); err != nil && ctx.Err() == nil {
+			return AnswerResult{}, err
+		}
+		if err := emitEvent(EventAnswer, answerPayload); err != nil {
+			return AnswerResult{}, err
+		}
+		if err := emitEvent(EventComplete, completePayload); err != nil {
+			return AnswerResult{}, err
+		}
 	}
 	return AnswerResult{
 		MessageID: messageID, RequestID: input.requestID, Status: input.status, Content: input.content,
@@ -887,21 +1016,38 @@ func (s *Service) chatName() string {
 // from a real generation adapter; the local adapter uses a deterministic
 // truncation so development runs stay offline and repeatable.
 func (s *Service) titleFor(ctx context.Context, query string) string {
+	return s.titleForConversation(ctx, models.Conversation{}, query)
+}
+
+func (s *Service) titleForConversation(ctx context.Context, conversation models.Conversation, query string) string {
 	fallback := truncateRunes(query, conversationTitleMaxRunes)
-	if s.chat == nil || s.prompts == nil || s.chat.Name() == localChatName {
-		return fallback
+	title := fallback
+	if s.chat != nil && s.prompts != nil && s.chat.Name() != localChatName {
+		if rawTemplate, ok := s.prompts.Raw(prompts.ConversationTitle); ok {
+			template := strings.ReplaceAll(rawTemplate, "{{max_chars}}", strconv.Itoa(conversationTitleMaxRunes))
+			titleCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			response, err := s.chat.Complete(titleCtx, model.ChatRequest{ContextTemplate: template, Query: query, MaxTokens: 32})
+			cancel()
+			if err == nil && strings.TrimSpace(response.Text) != "" {
+				title = truncateRunes(response.Text, conversationTitleMaxRunes)
+			}
+		}
 	}
-	template, ok := s.prompts.Raw(prompts.ConversationTitle)
-	if !ok {
-		return fallback
+	if s.dlp != nil && strings.TrimSpace(title) != "" {
+		masked, dlpErr := s.dlp.ProcessOutput(ctx, conversation.TenantID, conversation.KnowledgeBaseID, conversation.UserID, title)
+		if dlpErr == nil {
+			return truncateRunes(masked, conversationTitleMaxRunes)
+		}
+		// Never persist a DLP-blocked model title; try screening the fallback
+		// query title and drop it completely if that is blocked as well.
+		if title != fallback && strings.TrimSpace(fallback) != "" {
+			if maskedFallback, fbErr := s.dlp.ProcessOutput(ctx, conversation.TenantID, conversation.KnowledgeBaseID, conversation.UserID, fallback); fbErr == nil {
+				return truncateRunes(maskedFallback, conversationTitleMaxRunes)
+			}
+		}
+		return ""
 	}
-	titleCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	response, err := s.chat.Complete(titleCtx, model.ChatRequest{ContextTemplate: template, Query: query, MaxTokens: 32})
-	if err != nil || strings.TrimSpace(response.Text) == "" {
-		return fallback
-	}
-	return truncateRunes(response.Text, conversationTitleMaxRunes)
+	return title
 }
 
 const historyMessageMaxRunes = 2000

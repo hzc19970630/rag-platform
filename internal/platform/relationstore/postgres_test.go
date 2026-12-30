@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	port "github.com/hzc19970630/rag-platform/internal/relationstore"
@@ -100,6 +102,9 @@ func TestReplaceRunSnapshotAndActivate(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
+	if err := store.Update(ctx, snapshot.ID, port.SnapshotUpdate{Status: models.GraphSnapshotPending, At: now}); err != nil {
+		t.Fatalf("mark pending review: %v", err)
+	}
 	if err := store.Approve(ctx, "t1", snapshot.ID, "kb1", port.ReviewUpdate{Status: models.GraphSnapshotActive, Reviewer: "u1", At: now}); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
@@ -131,11 +136,17 @@ func TestApproveSupersedesPreviousActive(t *testing.T) {
 	if err := store.ReplaceRunSnapshot(ctx, testWrite("run1", "gs1")); err != nil {
 		t.Fatalf("write first snapshot: %v", err)
 	}
+	if err := store.Update(ctx, "gs1", port.SnapshotUpdate{Status: models.GraphSnapshotPending, At: now}); err != nil {
+		t.Fatalf("mark gs1 pending: %v", err)
+	}
 	if err := store.Approve(ctx, "t1", "gs1", "kb1", port.ReviewUpdate{Status: models.GraphSnapshotActive, Reviewer: "u1", At: now}); err != nil {
 		t.Fatalf("approve first snapshot: %v", err)
 	}
 	if err := store.ReplaceRunSnapshot(ctx, testWrite("run2", "gs2")); err != nil {
 		t.Fatalf("write second snapshot: %v", err)
+	}
+	if err := store.Update(ctx, "gs2", port.SnapshotUpdate{Status: models.GraphSnapshotPending, At: now}); err != nil {
+		t.Fatalf("mark gs2 pending: %v", err)
 	}
 	if err := store.Approve(ctx, "t1", "gs2", "kb1", port.ReviewUpdate{Status: models.GraphSnapshotActive, Reviewer: "u1", At: now}); err != nil {
 		t.Fatalf("approve second snapshot: %v", err)
@@ -203,6 +214,9 @@ func TestStaleSnapshotIDsDetectsACLAndSourceDrift(t *testing.T) {
 	seedEvidence(t, db, now)
 	if err := store.ReplaceRunSnapshot(ctx, testWrite("run1", "gs1")); err != nil {
 		t.Fatalf("replace run snapshot: %v", err)
+	}
+	if err := store.Update(ctx, "gs1", port.SnapshotUpdate{Status: models.GraphSnapshotPending, At: now}); err != nil {
+		t.Fatalf("mark pending: %v", err)
 	}
 	if err := store.Approve(ctx, "t1", "gs1", "kb1", port.ReviewUpdate{Status: models.GraphSnapshotActive, Reviewer: "u1", At: now}); err != nil {
 		t.Fatalf("approve: %v", err)
@@ -320,11 +334,11 @@ func (c *fakeRelConn) ExecContext(_ context.Context, query string, _ []driver.Na
 	return driver.RowsAffected(1), nil
 }
 func (c *fakeRelConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	if strings.Contains(query, "graph_snapshots") && strings.Contains(query, "tenant_id") && !strings.Contains(query, "COALESCE(MAX(version)") {
-		return &fakeSingleRow{cols: []string{"tenant_id"}, vals: []driver.Value{"t1"}}, nil
-	}
 	if strings.Contains(query, "count(") || strings.Contains(query, "COALESCE(MAX(version)") {
 		return &fakeSingleRow{cols: []string{"c"}, vals: []driver.Value{int64(0)}}, nil
+	}
+	if strings.Contains(query, "graph_snapshots") && strings.Contains(query, "tenant_id") {
+		return &fakeSingleRow{cols: []string{"tenant_id"}, vals: []driver.Value{"t1"}}, nil
 	}
 	return &fakeEmptyRows{}, nil
 }
@@ -398,5 +412,128 @@ func TestRelationStoreRLSEnforceSingleSetConfigInSourceRefsAndReplace(t *testing
 	}
 	if stats.begins != 1 || stats.commits != 1 || stats.setConfigs != 1 {
 		t.Fatalf("ReplaceRunSnapshot under enforce must issue 1 BEGIN/COMMIT/set_config, got %+v", stats)
+	}
+
+	// Read/count methods run inside tenantdb.InTx with 1 set_config under enforce mode.
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"ActiveSnapshot", func() error { _, err := store.ActiveSnapshot(context.Background(), "t1", "kb1", 1); return err }},
+		{"SnapshotByID", func() error {
+			_, err := store.SnapshotByID(context.Background(), "t1", "gs1")
+			if errors.Is(err, port.ErrNotFound) {
+				return nil
+			}
+			return err
+		}},
+		{"ListSnapshots", func() error { _, err := store.ListSnapshots(context.Background(), "t1", "kb1", 10); return err }},
+		{"Counts", func() error { _, err := store.Counts(context.Background(), "t1", "kb1"); return err }},
+	} {
+		*stats = fakePGStats{}
+		if err := tc.fn(); err != nil {
+			t.Fatalf("%s under enforce: %v", tc.name, err)
+		}
+		if stats.begins != 1 || stats.commits != 1 || stats.setConfigs != 1 {
+			t.Fatalf("%s under enforce must issue 1 BEGIN/COMMIT/set_config, got %+v", tc.name, stats)
+		}
+	}
+}
+
+func TestApproveAndUpdateReviewRejectNonPendingSnapshots(t *testing.T) {
+	db := openTestDB(t)
+	store := New(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Seed an ACTIVE snapshot gs-active and a STALE snapshot gs-stale.
+	if err := store.ReplaceRunSnapshot(ctx, testWrite("run1", "gs-active")); err != nil {
+		t.Fatalf("write gs-active: %v", err)
+	}
+	if err := store.Update(ctx, "gs-active", port.SnapshotUpdate{Status: models.GraphSnapshotPending, At: now}); err != nil {
+		t.Fatalf("pending gs-active: %v", err)
+	}
+	if err := store.Approve(ctx, "t1", "gs-active", "kb1", port.ReviewUpdate{Status: models.GraphSnapshotActive, Reviewer: "u1", At: now}); err != nil {
+		t.Fatalf("approve gs-active: %v", err)
+	}
+
+	if err := store.ReplaceRunSnapshot(ctx, testWrite("run2", "gs-stale")); err != nil {
+		t.Fatalf("write gs-stale: %v", err)
+	}
+	if err := store.Update(ctx, "gs-stale", port.SnapshotUpdate{Status: models.GraphSnapshotStale, At: now}); err != nil {
+		t.Fatalf("stale gs-stale: %v", err)
+	}
+
+	// Attempting to Approve a STALE snapshot must fail with ErrConflict and MUST
+	// NOT supersede the existing ACTIVE snapshot!
+	err := store.Approve(ctx, "t1", "gs-stale", "kb1", port.ReviewUpdate{Status: models.GraphSnapshotActive, Reviewer: "u1", At: now})
+	if !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("Approve(STALE) err = %v, want ErrConflict", err)
+	}
+	active, err := store.ActiveSnapshot(ctx, "t1", "kb1", 1)
+	if err != nil || active == nil || active.ID != "gs-active" {
+		t.Fatalf("existing active snapshot must remain untouched after rejected Approve, got %+v, err=%v", active, err)
+	}
+	staleSnap, err := store.SnapshotByID(ctx, "t1", "gs-stale")
+	if err != nil || staleSnap.Status != models.GraphSnapshotStale {
+		t.Fatalf("stale snapshot must remain STALE, got %+v, err=%v", staleSnap, err)
+	}
+
+	// UpdateReview on STALE must also fail with ErrConflict.
+	if err := store.UpdateReview(tenantdb.WithTenant(ctx, "t1"), "gs-stale", port.ReviewUpdate{
+		Status: models.GraphSnapshotRejected, Reviewer: "u1", At: now,
+	}); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("UpdateReview(STALE) err = %v, want ErrConflict", err)
+	}
+}
+
+func TestGraphLoadsMoreThan1000EntitiesAndRelationsInBatches(t *testing.T) {
+	db := openTestDB(t)
+	store := New(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	const count = 1105 // > maxRelationInBatch (1000)
+	write := port.SnapshotWrite{
+		Snapshot: port.Snapshot{
+			ID: "gs-large", TenantID: "t1", KnowledgeBaseID: "kb1", ProjectionRunID: "run-large",
+			Status: models.GraphSnapshotBuilding, SourceHash: "h", ACLVersion: 1,
+			Model: "m", PromptVersion: "p", Stats: "{}", CreatedAt: now, UpdatedAt: now,
+		},
+		Entities:  make([]port.Entity, 0, count),
+		Aliases:   make([]port.Alias, 0, count),
+		Relations: make([]port.Relation, 0, count),
+		Sources:   make([]port.Source, 0, count),
+	}
+	for i := 0; i < count; i++ {
+		eid := fmt.Sprintf("ge-%04d", i)
+		rid := fmt.Sprintf("gr-%04d", i)
+		write.Entities = append(write.Entities, port.Entity{
+			ID: eid, TenantID: "t1", KnowledgeBaseID: "kb1", CanonicalKey: eid, Name: eid,
+			EntityType: "component", Properties: map[string]string{}, ACLVersion: 1,
+		})
+		write.Aliases = append(write.Aliases, port.Alias{
+			TenantID: "t1", KnowledgeBaseID: "kb1", EntityID: eid,
+			Alias: "alias-" + eid, Normalized: "alias-" + eid, Rule: "declared",
+		})
+		write.Relations = append(write.Relations, port.Relation{
+			ID: rid, TenantID: "t1", KnowledgeBaseID: "kb1", SubjectID: eid, Predicate: "refs", ObjectID: eid,
+			Properties: map[string]string{}, Confidence: 0.9, ACLVersion: 1,
+		})
+		write.Sources = append(write.Sources, port.Source{
+			TenantID: "t1", KnowledgeBaseID: "kb1", RelationID: rid,
+			DocumentID: "d1", DocumentVersionID: "dv1", ChunkID: fmt.Sprintf("c-%04d", i), SourcePath: "a.md",
+		})
+	}
+	if err := store.ReplaceRunSnapshot(ctx, write); err != nil {
+		t.Fatalf("ReplaceRunSnapshot large: %v", err)
+	}
+	graph, err := store.Graph(tenantdb.WithTenant(ctx, "t1"), "gs-large")
+	if err != nil {
+		t.Fatalf("Graph large: %v", err)
+	}
+	if len(graph.Entities) != count || len(graph.Aliases) != count || len(graph.Relations) != count || len(graph.Sources) != count {
+		t.Fatalf("batched Graph mismatch: entities=%d aliases=%d relations=%d sources=%d, want %d each",
+			len(graph.Entities), len(graph.Aliases), len(graph.Relations), len(graph.Sources), count)
 	}
 }

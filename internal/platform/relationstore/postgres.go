@@ -11,12 +11,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+const maxRelationInBatch = 1000
 
 type Store struct {
 	db *gorm.DB
@@ -27,47 +31,86 @@ func New(db *gorm.DB) *Store { return &Store{db: db} }
 var _ relationstore.RelationStore = (*Store)(nil)
 
 func (s *Store) ActiveSnapshot(ctx context.Context, tenantID, knowledgeBaseID string, aclVersion int64) (*relationstore.Snapshot, error) {
-	var row models.GraphSnapshot
-	err := s.db.WithContext(ctx).
-		Where("tenant_id = ? AND knowledge_base_id = ? AND status = ? AND acl_version = ?", tenantID, knowledgeBaseID, models.GraphSnapshotActive, aclVersion).
-		Order("version DESC").First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if err != nil {
+	var (
+		row   models.GraphSnapshot
+		found bool
+	)
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		err := tenantdb.MustScoped(tx, tenantID).
+			Where("knowledge_base_id = ? AND status = ? AND acl_version = ?", knowledgeBaseID, models.GraphSnapshotActive, aclVersion).
+			Order("version DESC").First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("load active graph snapshot: %w", err)
+	}
+	if !found {
+		return nil, nil
 	}
 	snapshot := toSnapshot(row)
 	return &snapshot, nil
 }
 
 func (s *Store) SnapshotByID(ctx context.Context, tenantID, snapshotID string) (*relationstore.Snapshot, error) {
-	var row models.GraphSnapshot
-	err := s.db.WithContext(ctx).First(&row, "id = ? AND tenant_id = ?", snapshotID, tenantID).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, relationstore.ErrNotFound
-	}
-	if err != nil {
+	var (
+		row   models.GraphSnapshot
+		found bool
+	)
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		err := tenantdb.MustScoped(tx, tenantID).Where("id = ?", snapshotID).First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		return nil
+	}); err != nil {
 		return nil, fmt.Errorf("load graph snapshot: %w", err)
+	}
+	if !found {
+		return nil, relationstore.ErrNotFound
 	}
 	snapshot := toSnapshot(row)
 	return &snapshot, nil
 }
 
 func (s *Store) SnapshotByRun(ctx context.Context, runID string) (*relationstore.Snapshot, error) {
-	var row models.GraphSnapshot
-	query := s.db.WithContext(ctx)
+	var (
+		row   models.GraphSnapshot
+		found bool
+	)
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok {
-		query = tenantdb.MustScoped(query, tenantID)
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			err := tenantdb.MustScoped(tx, tenantID).Where("projection_run_id = ?", runID).First(&row).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			found = true
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("load graph snapshot for run: %w", err)
+		}
 	} else {
-		query = tenantdb.Unscoped(query, "relationstore: lookup snapshot by globally unique projection_run_id")
+		err := tenantdb.Unscoped(s.db.WithContext(ctx), "relationstore: lookup snapshot by globally unique projection_run_id").
+			Where("projection_run_id = ?", runID).First(&row).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("load graph snapshot for run: %w", err)
+		}
+		found = err == nil
 	}
-	err := query.Where("projection_run_id = ?", runID).First(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	if !found {
 		return nil, relationstore.ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("load graph snapshot for run: %w", err)
 	}
 	snapshot := toSnapshot(row)
 	return &snapshot, nil
@@ -102,9 +145,11 @@ func (s *Store) ListSnapshots(ctx context.Context, tenantID, knowledgeBaseID str
 		limit = 100
 	}
 	var rows []models.GraphSnapshot
-	if err := s.db.WithContext(ctx).
-		Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).
-		Order("version DESC").Limit(limit).Find(&rows).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).
+			Where("knowledge_base_id = ?", knowledgeBaseID).
+			Order("version DESC").Limit(limit).Find(&rows).Error
+	}); err != nil {
 		return nil, fmt.Errorf("list graph snapshots: %w", err)
 	}
 	snapshots := make([]relationstore.Snapshot, 0, len(rows))
@@ -124,58 +169,66 @@ func (s *Store) Graph(ctx context.Context, snapshotID string) (*relationstore.Gr
 		return graph, nil
 	}
 
-	var entities []models.GraphEntity
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("snapshot_id = ?", snapshotID).Order("id").Find(&entities).Error; err != nil {
-		return nil, fmt.Errorf("load graph entities: %w", err)
-	}
-	entityIDs := make([]string, 0, len(entities))
-	for _, entity := range entities {
-		graph.Entities = append(graph.Entities, relationstore.Entity{
-			ID: entity.ID, TenantID: entity.TenantID, KnowledgeBaseID: entity.KnowledgeBaseID,
-			CanonicalKey: entity.CanonicalKey, Name: entity.Name, EntityType: entity.EntityType,
-			Properties: decodeProperties(entity.Properties), ACLVersion: entity.ACLVersion,
-		})
-		entityIDs = append(entityIDs, entity.ID)
-	}
-	if len(entityIDs) > 0 {
-		var aliases []models.GraphEntityAlias
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("entity_id IN ?", entityIDs).Order("entity_id, normalized").Find(&aliases).Error; err != nil {
-			return nil, fmt.Errorf("load graph aliases: %w", err)
+	err = tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var entities []models.GraphEntity
+		if err := tenantdb.MustScoped(tx, tenantID).Where("snapshot_id = ?", snapshotID).Order("id").Find(&entities).Error; err != nil {
+			return fmt.Errorf("load graph entities: %w", err)
 		}
-		for _, alias := range aliases {
-			graph.Aliases = append(graph.Aliases, relationstore.Alias{
-				TenantID: alias.TenantID, KnowledgeBaseID: alias.KnowledgeBaseID,
-				EntityID: alias.EntityID, Alias: alias.Alias, Normalized: alias.Normalized,
-				Rule: alias.Rule, MergedKey: alias.MergedKey, CreatedAt: alias.CreatedAt,
+		entityIDs := make([]string, 0, len(entities))
+		for _, entity := range entities {
+			graph.Entities = append(graph.Entities, relationstore.Entity{
+				ID: entity.ID, TenantID: entity.TenantID, KnowledgeBaseID: entity.KnowledgeBaseID,
+				CanonicalKey: entity.CanonicalKey, Name: entity.Name, EntityType: entity.EntityType,
+				Properties: decodeProperties(entity.Properties), ACLVersion: entity.ACLVersion,
 			})
+			entityIDs = append(entityIDs, entity.ID)
 		}
-	}
+		for start := 0; start < len(entityIDs); start += maxRelationInBatch {
+			end := min(start+maxRelationInBatch, len(entityIDs))
+			var aliases []models.GraphEntityAlias
+			if err := tenantdb.MustScoped(tx, tenantID).Where("entity_id IN ?", entityIDs[start:end]).Order("entity_id, normalized").Find(&aliases).Error; err != nil {
+				return fmt.Errorf("load graph aliases: %w", err)
+			}
+			for _, alias := range aliases {
+				graph.Aliases = append(graph.Aliases, relationstore.Alias{
+					TenantID: alias.TenantID, KnowledgeBaseID: alias.KnowledgeBaseID,
+					EntityID: alias.EntityID, Alias: alias.Alias, Normalized: alias.Normalized,
+					Rule: alias.Rule, MergedKey: alias.MergedKey, CreatedAt: alias.CreatedAt,
+				})
+			}
+		}
 
-	var relations []models.GraphRelation
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("snapshot_id = ? AND status = ?", snapshotID, "ACTIVE").Order("id").Find(&relations).Error; err != nil {
-		return nil, fmt.Errorf("load graph relations: %w", err)
-	}
-	relationIDs := make([]string, 0, len(relations))
-	for _, relation := range relations {
-		graph.Relations = append(graph.Relations, relationstore.Relation{
-			ID: relation.ID, TenantID: relation.TenantID, KnowledgeBaseID: relation.KnowledgeBaseID,
-			SubjectID: relation.SubjectID, Predicate: relation.Predicate, ObjectID: relation.ObjectID,
-			Properties: decodeProperties(relation.Properties), Confidence: relation.Confidence, ACLVersion: relation.ACLVersion,
-		})
-		relationIDs = append(relationIDs, relation.ID)
-	}
-	if len(relationIDs) > 0 {
-		var sources []models.GraphRelationSource
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("relation_id IN ?", relationIDs).Order("relation_id, chunk_id").Find(&sources).Error; err != nil {
-			return nil, fmt.Errorf("load graph relation sources: %w", err)
+		var relations []models.GraphRelation
+		if err := tenantdb.MustScoped(tx, tenantID).Where("snapshot_id = ? AND status = ?", snapshotID, "ACTIVE").Order("id").Find(&relations).Error; err != nil {
+			return fmt.Errorf("load graph relations: %w", err)
 		}
-		for _, source := range sources {
-			graph.Sources = append(graph.Sources, relationstore.Source{
-				TenantID: source.TenantID, KnowledgeBaseID: source.KnowledgeBaseID, RelationID: source.RelationID,
-				DocumentID: source.DocumentID, DocumentVersionID: source.DocumentVersionID, ChunkID: source.ChunkID,
-				SourcePath: source.SourcePath, HeadingPath: source.HeadingPath, PageNumber: source.PageNumber,
+		relationIDs := make([]string, 0, len(relations))
+		for _, relation := range relations {
+			graph.Relations = append(graph.Relations, relationstore.Relation{
+				ID: relation.ID, TenantID: relation.TenantID, KnowledgeBaseID: relation.KnowledgeBaseID,
+				SubjectID: relation.SubjectID, Predicate: relation.Predicate, ObjectID: relation.ObjectID,
+				Properties: decodeProperties(relation.Properties), Confidence: relation.Confidence, ACLVersion: relation.ACLVersion,
 			})
+			relationIDs = append(relationIDs, relation.ID)
 		}
+		for start := 0; start < len(relationIDs); start += maxRelationInBatch {
+			end := min(start+maxRelationInBatch, len(relationIDs))
+			var sources []models.GraphRelationSource
+			if err := tenantdb.MustScoped(tx, tenantID).Where("relation_id IN ?", relationIDs[start:end]).Order("relation_id, chunk_id").Find(&sources).Error; err != nil {
+				return fmt.Errorf("load graph relation sources: %w", err)
+			}
+			for _, source := range sources {
+				graph.Sources = append(graph.Sources, relationstore.Source{
+					TenantID: source.TenantID, KnowledgeBaseID: source.KnowledgeBaseID, RelationID: source.RelationID,
+					DocumentID: source.DocumentID, DocumentVersionID: source.DocumentVersionID, ChunkID: source.ChunkID,
+					SourcePath: source.SourcePath, HeadingPath: source.HeadingPath, PageNumber: source.PageNumber,
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return graph, nil
 }
@@ -228,27 +281,30 @@ func (s *Store) SourceRefs(ctx context.Context, snapshotID string) (relationstor
 
 func (s *Store) Counts(ctx context.Context, tenantID, knowledgeBaseID string) (relationstore.Counts, error) {
 	var counts relationstore.Counts
-	if err := s.db.WithContext(ctx).Model(&models.GraphSnapshot{}).
-		Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).Count(&counts.Snapshots).Error; err != nil {
-		return counts, err
-	}
-	var active models.GraphSnapshot
-	activeErr := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, models.GraphSnapshotActive).
-		Order("version DESC").First(&active).Error
-	if activeErr == nil {
-		counts.ActiveSnapshot = active.ID
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.GraphEntity{}).Where("snapshot_id = ?", active.ID).Count(&counts.Entities).Error; err != nil {
-			return counts, err
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).
+			Where("knowledge_base_id = ?", knowledgeBaseID).Count(&counts.Snapshots).Error; err != nil {
+			return err
 		}
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.GraphRelation{}).Where("snapshot_id = ?", active.ID).Count(&counts.Relations).Error; err != nil {
-			return counts, err
+		var active models.GraphSnapshot
+		activeErr := tenantdb.MustScoped(tx, tenantID).
+			Where("knowledge_base_id = ? AND status = ?", knowledgeBaseID, models.GraphSnapshotActive).
+			Order("version DESC").First(&active).Error
+		if activeErr == nil {
+			counts.ActiveSnapshot = active.ID
+			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.GraphEntity{}).Where("snapshot_id = ?", active.ID).Count(&counts.Entities).Error; err != nil {
+				return err
+			}
+			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.GraphRelation{}).Where("snapshot_id = ?", active.ID).Count(&counts.Relations).Error; err != nil {
+				return err
+			}
+		} else if !errors.Is(activeErr, gorm.ErrRecordNotFound) {
+			return activeErr
 		}
-	} else if !errors.Is(activeErr, gorm.ErrRecordNotFound) {
-		return counts, activeErr
-	}
-	if err := s.db.WithContext(ctx).Model(&models.GraphSnapshot{}).
-		Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, models.GraphSnapshotPending).
-		Count(&counts.PendingReview).Error; err != nil {
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).
+			Where("knowledge_base_id = ? AND status = ?", knowledgeBaseID, models.GraphSnapshotPending).
+			Count(&counts.PendingReview).Error
+	}); err != nil {
 		return counts, err
 	}
 	return counts, nil
@@ -283,13 +339,15 @@ func (s *Store) ReplaceRunSnapshot(ctx context.Context, write relationstore.Snap
 			if err := tenantdb.MustScoped(tx, write.Snapshot.TenantID).Model(&models.GraphRelation{}).Where("snapshot_id IN ?", previous).Pluck("id", &relationIDs).Error; err != nil {
 				return err
 			}
-			if len(entityIDs) > 0 {
-				if err := tenantdb.MustScoped(tx, write.Snapshot.TenantID).Where("entity_id IN ?", entityIDs).Delete(&models.GraphEntityAlias{}).Error; err != nil {
+			for start := 0; start < len(entityIDs); start += maxRelationInBatch {
+				end := min(start+maxRelationInBatch, len(entityIDs))
+				if err := tenantdb.MustScoped(tx, write.Snapshot.TenantID).Where("entity_id IN ?", entityIDs[start:end]).Delete(&models.GraphEntityAlias{}).Error; err != nil {
 					return err
 				}
 			}
-			if len(relationIDs) > 0 {
-				if err := tenantdb.MustScoped(tx, write.Snapshot.TenantID).Where("relation_id IN ?", relationIDs).Delete(&models.GraphRelationSource{}).Error; err != nil {
+			for start := 0; start < len(relationIDs); start += maxRelationInBatch {
+				end := min(start+maxRelationInBatch, len(relationIDs))
+				if err := tenantdb.MustScoped(tx, write.Snapshot.TenantID).Where("relation_id IN ?", relationIDs[start:end]).Delete(&models.GraphRelationSource{}).Error; err != nil {
 					return err
 				}
 			}
@@ -419,11 +477,12 @@ func (s *Store) Update(ctx context.Context, snapshotID string, update relationst
 	if update.ACLVersion != nil {
 		fields["acl_version"] = *update.ACLVersion
 	}
-	query := s.db.WithContext(ctx)
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok {
-		query = tenantdb.MustScoped(query, tenantID)
+		return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).Where("id = ?", snapshotID).Updates(fields).Error
+		})
 	}
-	return query.Model(&models.GraphSnapshot{}).Where("id = ?", snapshotID).Updates(fields).Error
+	return s.db.WithContext(ctx).Model(&models.GraphSnapshot{}).Where("id = ?", snapshotID).Updates(fields).Error
 }
 
 func (s *Store) UpdateReview(ctx context.Context, snapshotID string, update relationstore.ReviewUpdate) error {
@@ -431,15 +490,28 @@ func (s *Store) UpdateReview(ctx context.Context, snapshotID string, update rela
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	query := s.db.WithContext(ctx)
-	if tenantID, ok := tenantdb.TenantFrom(ctx); ok {
-		query = tenantdb.MustScoped(query, tenantID)
+	values := map[string]any{
+		"status": update.Status, "review_note": update.Note, "reviewed_by": update.Reviewer,
+		"reviewed_at": &now, "updated_at": now,
 	}
-	return query.Model(&models.GraphSnapshot{}).Where("id = ?", snapshotID).
-		Updates(map[string]any{
-			"status": update.Status, "review_note": update.Note, "reviewed_by": update.Reviewer,
-			"reviewed_at": &now, "updated_at": now,
-		}).Error
+	apply := func(db *gorm.DB) error {
+		res := db.Model(&models.GraphSnapshot{}).
+			Where("id = ? AND status = ?", snapshotID, models.GraphSnapshotPending).
+			Updates(values)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("%w: graph snapshot %s is no longer pending review", apperror.ErrConflict, snapshotID)
+		}
+		return nil
+	}
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok {
+		return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return apply(tenantdb.MustScoped(tx, tenantID))
+		})
+	}
+	return apply(s.db.WithContext(ctx))
 }
 
 func (s *Store) Approve(ctx context.Context, tenantID, snapshotID, knowledgeBaseID string, update relationstore.ReviewUpdate) error {
@@ -448,6 +520,20 @@ func (s *Store) Approve(ctx context.Context, tenantID, snapshotID, knowledgeBase
 		now = time.Now().UTC()
 	}
 	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var target models.GraphSnapshot
+		lockQuery := tenantdb.MustScoped(tx, tenantID).Where("id = ? AND knowledge_base_id = ?", snapshotID, knowledgeBaseID)
+		if tx.Dialector.Name() == "postgres" {
+			lockQuery = lockQuery.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := lockQuery.First(&target).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: graph snapshot %s is no longer pending review", apperror.ErrConflict, snapshotID)
+			}
+			return err
+		}
+		if target.Status != models.GraphSnapshotPending {
+			return fmt.Errorf("%w: graph snapshot %s is %s, not pending review", apperror.ErrConflict, snapshotID, target.Status)
+		}
 		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).
 			Where("knowledge_base_id = ? AND status = ? AND id <> ?", knowledgeBaseID, models.GraphSnapshotActive, snapshotID).
 			Updates(map[string]any{"status": models.GraphSnapshotSuperseded, "updated_at": now}).Error; err != nil {
@@ -463,7 +549,16 @@ func (s *Store) Approve(ctx context.Context, tenantID, snapshotID, knowledgeBase
 		if update.Status == models.GraphSnapshotActive {
 			values["activated_at"] = &now
 		}
-		return tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).Where("id = ?", snapshotID).Updates(values).Error
+		res := tenantdb.MustScoped(tx, tenantID).Model(&models.GraphSnapshot{}).
+			Where("id = ? AND knowledge_base_id = ? AND status = ?", snapshotID, knowledgeBaseID, models.GraphSnapshotPending).
+			Updates(values)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return fmt.Errorf("%w: graph snapshot %s is no longer pending review", apperror.ErrConflict, snapshotID)
+		}
+		return nil
 	})
 }
 
@@ -471,8 +566,22 @@ func (s *Store) MarkStale(ctx context.Context, snapshotIDs []string, now time.Ti
 	if len(snapshotIDs) == 0 {
 		return nil
 	}
-	return s.db.WithContext(ctx).Model(&models.GraphSnapshot{}).Where("id IN ?", snapshotIDs).
-		Updates(map[string]any{"status": models.GraphSnapshotStale, "updated_at": now}).Error
+	updateBatch := func(db *gorm.DB) error {
+		for start := 0; start < len(snapshotIDs); start += maxRelationInBatch {
+			end := min(start+maxRelationInBatch, len(snapshotIDs))
+			if err := db.Model(&models.GraphSnapshot{}).Where("id IN ?", snapshotIDs[start:end]).
+				Updates(map[string]any{"status": models.GraphSnapshotStale, "updated_at": now}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok {
+		return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return updateBatch(tenantdb.MustScoped(tx, tenantID))
+		})
+	}
+	return updateBatch(tenantdb.Unscoped(s.db.WithContext(ctx), "maintenance sweep: mark stale graph snapshots across tenants"))
 }
 
 func (s *Store) MarkStaleByKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID string, now time.Time) error {

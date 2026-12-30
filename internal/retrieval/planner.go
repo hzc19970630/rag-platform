@@ -70,8 +70,8 @@ func (p AdaptivePlanner) Plan(ctx context.Context, input PlanInput) (QueryPlan, 
 
 	wikiReady := input.Strategy.WikiEnabled
 	relationReady := input.Strategy.GraphEnabled
-	if p.Join != nil && len(input.TargetKnowledgeBaseIDs) > 0 {
-		wikiReady, relationReady = p.readyProjections(ctx, input.Scope.TenantID, input.TargetKnowledgeBaseIDs, input.Strategy)
+	if (p.Join != nil || len(input.CapabilityStatuses) > 0) && len(input.TargetKnowledgeBaseIDs) > 0 {
+		wikiReady, relationReady = p.readyProjections(ctx, input.Scope.TenantID, input.TargetKnowledgeBaseIDs, input.Strategy, input.TargetStrategies, input.CapabilityStatuses)
 	}
 
 	switch intent {
@@ -99,16 +99,32 @@ func (p AdaptivePlanner) Plan(ctx context.Context, input PlanInput) (QueryPlan, 
 	return plan, nil
 }
 
-func (p AdaptivePlanner) readyProjections(ctx context.Context, tenantID string, kbIDs []string, strategy IndexingStrategy) (wikiReady, relationReady bool) {
+func (p AdaptivePlanner) readyProjections(ctx context.Context, tenantID string, kbIDs []string, strategy IndexingStrategy, targetStrategies map[string]IndexingStrategy, cached map[string]CapabilityStatus) (wikiReady, relationReady bool) {
 	for _, kbID := range kbIDs {
-		status, err := p.Join.CapabilityStatus(ctx, tenantID, kbID)
-		if err != nil {
+		kbStrategy := strategy
+		if len(targetStrategies) > 0 {
+			if specific, ok := targetStrategies[kbID]; ok {
+				kbStrategy = specific
+			}
+		}
+		if !kbStrategy.WikiEnabled && !kbStrategy.GraphEnabled {
 			continue
 		}
-		if strategy.WikiEnabled && status.WikiReady {
+		status, ok := cached[kbID]
+		if !ok {
+			if p.Join == nil {
+				continue
+			}
+			var err error
+			status, err = p.Join.CapabilityStatus(ctx, tenantID, kbID)
+			if err != nil {
+				continue
+			}
+		}
+		if kbStrategy.WikiEnabled && status.WikiReady {
 			wikiReady = true
 		}
-		if strategy.GraphEnabled && status.RelationReady {
+		if kbStrategy.GraphEnabled && status.RelationReady {
 			relationReady = true
 		}
 		if (!strategy.WikiEnabled || wikiReady) && (!strategy.GraphEnabled || relationReady) {

@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/pipeline"
+	"github.com/hzc19970630/rag-platform/internal/platform/evidencestore"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -159,6 +160,13 @@ func (s *Service) loadKnowledgeBase(ctx context.Context, tenantID, knowledgeBase
 	return knowledgeBase, err
 }
 
+// packageMetaReader is an optional lightweight read port implemented by
+// evidencestore.Store so online state checks and scheduling never load or
+// unmarshal full package_json payloads.
+type packageMetaReader interface {
+	CurrentPackageMeta(ctx context.Context, tenantID, knowledgeBaseID string) ([]evidencestore.PackageMeta, error)
+}
+
 // loadCurrentPackages returns only evidence packages that still describe the
 // current, evidence-ready, non-deleted document version. Projection consumes
 // nothing else.
@@ -169,13 +177,42 @@ func (s *Service) loadCurrentPackages(ctx context.Context, tenantID, knowledgeBa
 	return s.evidence.CurrentPackages(ctx, tenantID, knowledgeBaseID)
 }
 
-func packagesSourceHash(packages []ingestion.EvidencePackage, aclVersion int64, promptVersion, model string) (string, error) {
+// loadCurrentPackageMeta returns only (id, content_hash) for current evidence
+// packages without deserializing package_json when the evidence reader supports
+// packageMetaReader.
+func (s *Service) loadCurrentPackageMeta(ctx context.Context, tenantID, knowledgeBaseID string) ([]evidencestore.PackageMeta, error) {
+	if s.evidence == nil {
+		return nil, fmt.Errorf("evidence reader is not configured")
+	}
+	if reader, ok := s.evidence.(packageMetaReader); ok {
+		return reader.CurrentPackageMeta(ctx, tenantID, knowledgeBaseID)
+	}
+	packages, err := s.evidence.CurrentPackages(ctx, tenantID, knowledgeBaseID)
+	if err != nil {
+		return nil, err
+	}
+	metas := make([]evidencestore.PackageMeta, 0, len(packages))
+	for _, pkg := range packages {
+		metas = append(metas, evidencestore.PackageMeta{ID: pkg.ID, ContentHash: pkg.ContentHash})
+	}
+	return metas, nil
+}
+
+func packageMetaSourceHash(metas []evidencestore.PackageMeta, aclVersion int64, promptVersion, model string) (string, error) {
 	digest := sha256.New()
 	fmt.Fprintf(digest, "acl=%d\nprompt=%s\nmodel=%s\n", aclVersion, promptVersion, model)
-	for _, pkg := range packages {
-		fmt.Fprintf(digest, "%s=%s\n", pkg.ID, pkg.ContentHash)
+	for _, meta := range metas {
+		fmt.Fprintf(digest, "%s=%s\n", meta.ID, meta.ContentHash)
 	}
 	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+func packagesSourceHash(packages []ingestion.EvidencePackage, aclVersion int64, promptVersion, model string) (string, error) {
+	metas := make([]evidencestore.PackageMeta, 0, len(packages))
+	for _, pkg := range packages {
+		metas = append(metas, evidencestore.PackageMeta{ID: pkg.ID, ContentHash: pkg.ContentHash})
+	}
+	return packageMetaSourceHash(metas, aclVersion, promptVersion, model)
 }
 
 func splitError(err error) (string, string) {

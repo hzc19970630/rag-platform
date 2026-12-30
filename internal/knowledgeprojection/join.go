@@ -7,6 +7,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/hzc19970630/rag-platform/internal/relationstore"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
@@ -119,6 +120,13 @@ func (s *Service) evaluateJoin(ctx context.Context, knowledgeBase models.Knowled
 			return joinEvaluation{}, err
 		}
 		evaluation.wikiReady = projectionCurrent(latestWiki, state.WikiExpectedHash)
+		if evaluation.wikiReady {
+			activated, err := s.wikiProjectionActivated(ctx, knowledgeBase, state, latestWiki)
+			if err != nil {
+				return joinEvaluation{}, err
+			}
+			evaluation.wikiReady = activated
+		}
 	}
 	if strategy.GraphEnabled {
 		if s.relation != nil {
@@ -127,10 +135,92 @@ func (s *Service) evaluateJoin(ctx context.Context, knowledgeBase models.Knowled
 				return joinEvaluation{}, err
 			}
 			evaluation.relationReady = projectionCurrent(latestRelation, state.RelationExpectedHash)
+			if evaluation.relationReady && s.store != nil {
+				activated, err := s.relationProjectionActivated(ctx, knowledgeBase, state, latestRelation)
+				if err != nil {
+					return joinEvaluation{}, err
+				}
+				evaluation.relationReady = activated
+			}
+		} else {
+			evaluation.relationReady = false
 		}
 	}
 	evaluation.status = ComputeJoin(strategy.WikiEnabled, strategy.GraphEnabled, latestWiki, latestRelation, state.WikiExpectedHash, state.RelationExpectedHash)
+	if (strategy.WikiEnabled && !evaluation.wikiReady) || (strategy.GraphEnabled && !evaluation.relationReady) {
+		evaluation.status = JoinKnowledgePartial
+	}
 	return evaluation, nil
+}
+
+// wikiProjectionActivated verifies that a finished wiki projection run has an
+// ACTIVE generation rather than sitting in REVIEW or SUPERSEDED. Legacy
+// fixtures that seed only ProjectionRun rows without any WikiGeneration records
+// keep backward-compatible readiness.
+func (s *Service) wikiProjectionActivated(ctx context.Context, knowledgeBase models.KnowledgeBase, state models.KnowledgeProjectionState, latestWiki *models.ProjectionRun) (bool, error) {
+	if latestWiki == nil {
+		return false, nil
+	}
+	var generation models.WikiGeneration
+	err := tenantdb.MustScoped(s.db.WithContext(ctx), knowledgeBase.TenantID).
+		Where("knowledge_base_id = ? AND projection_run_id = ?", knowledgeBase.ID, latestWiki.ID).
+		Order("generation_no DESC, id DESC").First(&generation).Error
+	if err == nil {
+		return generation.Status == status.Active, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, err
+	}
+	var generationCount int64
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), knowledgeBase.TenantID).
+		Model(&models.WikiGeneration{}).
+		Where("knowledge_base_id = ?", knowledgeBase.ID).
+		Count(&generationCount).Error; err != nil {
+		return false, err
+	}
+	if generationCount == 0 && state.ActiveWikiGenerationID == nil {
+		return true, nil
+	}
+	if state.ActiveWikiGenerationID == nil {
+		return false, nil
+	}
+	var active models.WikiGeneration
+	err = tenantdb.MustScoped(s.db.WithContext(ctx), knowledgeBase.TenantID).
+		Where("knowledge_base_id = ? AND id = ? AND status = ?", knowledgeBase.ID, *state.ActiveWikiGenerationID, status.Active).
+		First(&active).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return active.SourceHash == state.WikiExpectedHash, nil
+}
+
+// relationProjectionActivated verifies that a finished relation projection run
+// has been approved into an ACTIVE graph snapshot matching the current ACL
+// version (PENDING_REVIEW, REJECTED, STALE, and SUPERSEDED snapshots are not
+// queryable and must not report KNOWLEDGE_READY).
+func (s *Service) relationProjectionActivated(ctx context.Context, knowledgeBase models.KnowledgeBase, state models.KnowledgeProjectionState, latestRelation *models.ProjectionRun) (bool, error) {
+	if latestRelation == nil {
+		return false, nil
+	}
+	tenantCtx := tenantdb.WithTenant(ctx, knowledgeBase.TenantID)
+	snapshot, err := s.store.SnapshotByRun(tenantCtx, latestRelation.ID)
+	if err == nil {
+		return snapshot.Status == models.GraphSnapshotActive && snapshot.ACLVersion == knowledgeBase.ACLVersion, nil
+	}
+	if !errors.Is(err, relationstore.ErrNotFound) {
+		return false, err
+	}
+	active, err := s.store.ActiveSnapshot(tenantCtx, knowledgeBase.TenantID, knowledgeBase.ID, knowledgeBase.ACLVersion)
+	if err != nil {
+		return false, err
+	}
+	if active == nil {
+		return false, nil
+	}
+	return active.SourceHash == state.RelationExpectedHash && active.ACLVersion == knowledgeBase.ACLVersion, nil
 }
 
 // ensureProjectionState returns a state row whose hashes match the current
@@ -159,14 +249,14 @@ func (s *Service) ensureProjectionState(ctx context.Context, knowledgeBase model
 		}
 	}
 
-	packages, err := s.loadCurrentPackages(ctx, knowledgeBase.TenantID, knowledgeBase.ID)
+	packages, err := s.loadCurrentPackageMeta(ctx, knowledgeBase.TenantID, knowledgeBase.ID)
 	if err != nil {
 		return models.KnowledgeProjectionState{}, err
 	}
 	if !found {
 		state = models.KnowledgeProjectionState{TenantID: knowledgeBase.TenantID, KnowledgeBaseID: knowledgeBase.ID}
 	}
-	// Packages were just loaded; always refresh all enabled expected hashes from
+	// Package metadata was just loaded; always refresh all enabled expected hashes from
 	// current evidence (and clear them when no packages remain) so a partial-state
 	// refresh never stamps UpdatedAt over a stale hash from another projection.
 	state.ACLVersion = knowledgeBase.ACLVersion
@@ -174,11 +264,11 @@ func (s *Service) ensureProjectionState(ctx context.Context, knowledgeBase model
 	state.RelationExpectedHash = ""
 	if len(packages) > 0 {
 		if strategy.WikiEnabled {
-			state.WikiExpectedHash, _ = packagesSourceHash(packages, knowledgeBase.ACLVersion, wikiPrompt, wikiModel)
+			state.WikiExpectedHash, _ = packageMetaSourceHash(packages, knowledgeBase.ACLVersion, wikiPrompt, wikiModel)
 			state.WikiPromptVersion, state.WikiModel = wikiPrompt, wikiModel
 		}
 		if strategy.GraphEnabled && s.relation != nil {
-			state.RelationExpectedHash = s.relationSourceHash(packages, knowledgeBase.ACLVersion)
+			state.RelationExpectedHash = s.relationMetaSourceHash(packages, knowledgeBase.ACLVersion)
 			state.RelationPromptVersion, state.RelationModel = relationPrompt, relationModel
 		}
 	}

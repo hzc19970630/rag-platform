@@ -317,10 +317,63 @@ func sanitizeTSQueryLexeme(term string) string {
 	return b.String()
 }
 
+const maxPostgresFTSCJKTerms = 16
+
+// boundFTSCJKTerms caps the number of CJK strpos predicates emitted into SQL
+// so long CJK queries do not evaluate 64 redundant strpos scans per row.
+// Whole CJK runs (> 2 runes, 2x weight) are kept first, followed by evenly
+// distributed bigrams spanning the query.
+func boundFTSCJKTerms(cjkTerms []string, limit int) []string {
+	if limit <= 0 || len(cjkTerms) <= limit {
+		return cjkTerms
+	}
+	var (
+		runs    []string
+		bigrams []string
+	)
+	for _, term := range cjkTerms {
+		if utf8.RuneCountInString(term) > 2 {
+			runs = append(runs, term)
+		} else {
+			bigrams = append(bigrams, term)
+		}
+	}
+	selected := make([]string, 0, limit)
+	seen := make(map[string]struct{}, limit)
+	add := func(term string) {
+		if len(selected) >= limit {
+			return
+		}
+		if _, dup := seen[term]; dup {
+			return
+		}
+		seen[term] = struct{}{}
+		selected = append(selected, term)
+	}
+	for _, run := range runs {
+		add(run)
+	}
+	remaining := limit - len(selected)
+	if remaining > 0 && len(bigrams) > 0 {
+		if len(bigrams) <= remaining {
+			for _, bg := range bigrams {
+				add(bg)
+			}
+		} else {
+			for i := 0; i < remaining; i++ {
+				idx := (i * len(bigrams)) / remaining
+				add(bigrams[idx])
+			}
+		}
+	}
+	return selected
+}
+
 // buildFTSScoreAndMatch builds parameterized score and WHERE predicate SQL
 // fragments for contentCol (strictly a trusted internal column reference such
 // as "c.content" or "k.content").
 func buildFTSScoreAndMatch(contentCol string, latinTerms, cjkTerms []string) (scoreExpr string, scoreArgs []any, matchExpr string, matchArgs []any) {
+	cjkTerms = boundFTSCJKTerms(cjkTerms, maxPostgresFTSCJKTerms)
 	var (
 		scoreParts []string
 		matchParts []string

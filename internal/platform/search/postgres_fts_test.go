@@ -686,3 +686,27 @@ func TestPostgresFTSSearcherLivePostgres17(t *testing.T) {
 		t.Fatalf("knowledge fts search = (%+v, %v), want only wp-1", khits, err)
 	}
 }
+
+func TestBuildFTSScoreAndMatchBoundsCJKPredicatesTo16(t *testing.T) {
+	var longCJK strings.Builder
+	for r := rune(0x4E00); r < 0x4E00+100; r++ {
+		longCJK.WriteRune(r)
+	}
+	_, cjkTerms := extractFTSTerms(longCJK.String())
+	if len(cjkTerms) != maxBM25QueryTerms {
+		t.Fatalf("extractFTSTerms returned %d CJK terms, want %d", len(cjkTerms), maxBM25QueryTerms)
+	}
+	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatch("c.content", nil, cjkTerms)
+	matchPreds := strings.Count(matchExpr, "strpos(lower(c.content), ?) > 0")
+	scorePreds := strings.Count(scoreExpr, "strpos(lower(c.content), ?) > 0")
+	if matchPreds > maxPostgresFTSCJKTerms || scorePreds > maxPostgresFTSCJKTerms {
+		t.Fatalf("expected <= %d CJK strpos predicates, got match=%d score=%d", maxPostgresFTSCJKTerms, matchPreds, scorePreds)
+	}
+	if len(matchArgs) != maxPostgresFTSCJKTerms || len(scoreArgs) != maxPostgresFTSCJKTerms {
+		t.Fatalf("expected %d CJK args, got match=%d score=%d", maxPostgresFTSCJKTerms, len(matchArgs), len(scoreArgs))
+	}
+	// Whole CJK run (> 2 runes) must be prioritized first.
+	if matchArgs[0] != cjkTerms[0] {
+		t.Fatalf("expected whole CJK run %q prioritized first, got %v", cjkTerms[0], matchArgs[0])
+	}
+}

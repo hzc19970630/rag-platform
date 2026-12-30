@@ -14,6 +14,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/evidence"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/pipeline"
+	"github.com/hzc19970630/rag-platform/internal/platform/evidencestore"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/inboxlease"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -94,7 +95,7 @@ func (s *Service) processRelation(ctx context.Context, task Task) error {
 	if run.ProjectionType != ProjectionTypeRelation {
 		return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, apperror.Terminalf("projection_type_mismatch", "projection type mismatch"))
 	}
-	if run.Status == RelationReady || run.Status == ProjectionCancelled {
+	if run.Status == RelationReady || run.Status == ProjectionCancelled || run.Status == ProjectionSuperseded {
 		return s.finishInbox(ctx, task.IdempotencyKey, inboxSucceeded, nil)
 	}
 	if err := ValidateRelationStageTransition(run.Status, task.Stage); err != nil {
@@ -134,7 +135,7 @@ func (s *Service) processRelation(ctx context.Context, task Task) error {
 		if terminal {
 			return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, processErr)
 		}
-		if err := pipeline.RetainFailedInbox(ctx, s.db, task.IdempotencyKey, processErr.Error()); err != nil {
+		if err := s.runtime().RetainFailedInbox(ctx, task.IdempotencyKey, processErr.Error()); err != nil {
 			return err
 		}
 		retainOnReturn = true
@@ -177,6 +178,11 @@ func (s *Service) collectRelation(ctx context.Context, run *models.ProjectionRun
 
 func (s *Service) relationSourceHash(packages []ingestion.EvidencePackage, aclVersion int64) string {
 	hash, _ := packagesSourceHash(packages, aclVersion, s.relation.PromptVersion(), s.relation.Model())
+	return hash
+}
+
+func (s *Service) relationMetaSourceHash(metas []evidencestore.PackageMeta, aclVersion int64) string {
+	hash, _ := packageMetaSourceHash(metas, aclVersion, s.relation.PromptVersion(), s.relation.Model())
 	return hash
 }
 

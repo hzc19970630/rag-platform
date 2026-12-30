@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
-	"github.com/hzc19970630/rag-platform/internal/pipeline"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/inboxlease"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -79,7 +78,7 @@ func (s *Service) processWiki(ctx context.Context, task Task) error {
 	if run.ProjectionType != ProjectionTypeWiki {
 		return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, apperror.Terminalf("projection_type_mismatch", "projection type mismatch"))
 	}
-	if run.Status == ProjectionReady || run.Status == ProjectionCancelled {
+	if run.Status == ProjectionReady || run.Status == ProjectionCancelled || run.Status == ProjectionSuperseded {
 		return s.finishInbox(ctx, task.IdempotencyKey, inboxSucceeded, nil)
 	}
 	if err := ValidateStageTransition(run.Status, task.Stage); err != nil {
@@ -113,7 +112,7 @@ func (s *Service) processWiki(ctx context.Context, task Task) error {
 		if terminal {
 			return s.finishInbox(ctx, task.IdempotencyKey, inboxFailed, processErr)
 		}
-		if err := pipeline.RetainFailedInbox(ctx, s.db, task.IdempotencyKey, processErr.Error()); err != nil {
+		if err := s.runtime().RetainFailedInbox(ctx, task.IdempotencyKey, processErr.Error()); err != nil {
 			return err
 		}
 		retainOnReturn = true
@@ -134,14 +133,14 @@ func (s *Service) collect(ctx context.Context, run *models.ProjectionRun) error 
 	if !strategy.WikiEnabled {
 		return apperror.Terminalf("wiki_disabled", "wiki projection is not enabled for this knowledge base")
 	}
-	packages, err := s.loadCurrentPackages(ctx, run.TenantID, run.KnowledgeBaseID)
+	packages, err := s.loadCurrentPackageMeta(ctx, run.TenantID, run.KnowledgeBaseID)
 	if err != nil {
 		return err
 	}
 	if len(packages) == 0 {
 		return apperror.Terminalf("no_evidence", "no current EvidencePackage is available for projection")
 	}
-	sourceHash, err := packagesSourceHash(packages, knowledgeBase.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
+	sourceHash, err := packageMetaSourceHash(packages, knowledgeBase.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
 	if err != nil {
 		return err
 	}
@@ -190,7 +189,7 @@ func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun) error
 	} else if superseded {
 		return nil
 	}
-	packages, err := s.loadCurrentPackages(ctx, run.TenantID, run.KnowledgeBaseID)
+	packages, err := s.loadCurrentPackageMeta(ctx, run.TenantID, run.KnowledgeBaseID)
 	if err != nil {
 		return err
 	}
@@ -198,7 +197,7 @@ func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun) error
 	if err != nil {
 		return apperror.Terminal("knowledge_base_missing", err)
 	}
-	sourceHash, err := packagesSourceHash(packages, knowledgeBase.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
+	sourceHash, err := packageMetaSourceHash(packages, knowledgeBase.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
 	if err != nil {
 		return err
 	}

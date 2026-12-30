@@ -84,26 +84,34 @@ func (s *Service) currentEvidence(ctx context.Context, refs []relationstore.Sour
 	if len(chunkIDs) == 0 {
 		return valid, nil
 	}
-	var rows []struct {
+	const maxEvidenceChunkBatch = 1000
+	type evidenceRow struct {
 		ChunkID           string `gorm:"column:chunk_id"`
 		KnowledgeBaseID   string `gorm:"column:knowledge_base_id"`
 		DocumentID        string `gorm:"column:document_id"`
 		DocumentVersionID string `gorm:"column:document_version_id"`
 	}
-	if err := s.db.WithContext(ctx).Table("chunks c").
-		Select("c.id AS chunk_id, c.knowledge_base_id, dv.document_id, c.document_version_id").
-		Joins("JOIN document_versions dv ON dv.id = c.document_version_id").
-		Joins("JOIN documents d ON d.id = dv.document_id").
-		Where("c.id IN ?", chunkIDs).
-		Where("d.latest_version_id = c.document_version_id AND d.deleted_at IS NULL").
-		Where("d.status = ? AND dv.status = ? AND c.status = ?",
-			ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady).
-		Scan(&rows).Error; err != nil {
-		return nil, fmt.Errorf("validate graph sources: %w", err)
-	}
-	current := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		current[evidenceKey(row.ChunkID, row.DocumentID, row.DocumentVersionID, row.KnowledgeBaseID)] = true
+	current := make(map[string]bool, len(chunkIDs))
+	for start := 0; start < len(chunkIDs); start += maxEvidenceChunkBatch {
+		end := start + maxEvidenceChunkBatch
+		if end > len(chunkIDs) {
+			end = len(chunkIDs)
+		}
+		var rows []evidenceRow
+		if err := s.db.WithContext(ctx).Table("chunks c").
+			Select("c.id AS chunk_id, c.knowledge_base_id, dv.document_id, c.document_version_id").
+			Joins("JOIN document_versions dv ON dv.id = c.document_version_id").
+			Joins("JOIN documents d ON d.id = dv.document_id").
+			Where("c.id IN ?", chunkIDs[start:end]).
+			Where("d.latest_version_id = c.document_version_id AND d.deleted_at IS NULL").
+			Where("d.status = ? AND dv.status = ? AND c.status = ?",
+				ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady).
+			Scan(&rows).Error; err != nil {
+			return nil, fmt.Errorf("validate graph sources: %w", err)
+		}
+		for _, row := range rows {
+			current[evidenceKey(row.ChunkID, row.DocumentID, row.DocumentVersionID, row.KnowledgeBaseID)] = true
+		}
 	}
 	for _, ref := range refs {
 		if current[evidenceKey(ref.ChunkID, ref.DocumentID, ref.DocumentVersionID, ref.KnowledgeBaseID)] {

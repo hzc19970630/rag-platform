@@ -10,8 +10,8 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
-	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/pipeline"
+	"github.com/hzc19970630/rag-platform/internal/platform/evidencestore"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/projectionintent"
@@ -24,7 +24,7 @@ type projectionTriggerSpec struct {
 	projectionType string
 	notEnabledMsg  string
 	enabled        func(retrieval.IndexingStrategy) bool
-	sourceHash     func(models.KnowledgeBase, []ingestion.EvidencePackage) string
+	sourceHash     func(models.KnowledgeBase, []evidencestore.PackageMeta) string
 	upsertExpected func(context.Context, models.KnowledgeBase, string) error
 	promptVersion  func() string
 	modelName      func() string
@@ -37,8 +37,8 @@ func (s *Service) wikiTriggerSpec() projectionTriggerSpec {
 		projectionType: ProjectionTypeWiki,
 		notEnabledMsg:  "wiki projection is not enabled",
 		enabled:        func(st retrieval.IndexingStrategy) bool { return st.WikiEnabled },
-		sourceHash: func(kb models.KnowledgeBase, pkgs []ingestion.EvidencePackage) string {
-			hash, _ := packagesSourceHash(pkgs, kb.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
+		sourceHash: func(kb models.KnowledgeBase, pkgs []evidencestore.PackageMeta) string {
+			hash, _ := packageMetaSourceHash(pkgs, kb.ACLVersion, s.generator.PromptVersion(), s.generator.Model())
 			return hash
 		},
 		upsertExpected: s.upsertWikiExpectedHash,
@@ -54,8 +54,8 @@ func (s *Service) relationTriggerSpec() projectionTriggerSpec {
 		projectionType: ProjectionTypeRelation,
 		notEnabledMsg:  "relation projection is not enabled",
 		enabled:        func(st retrieval.IndexingStrategy) bool { return st.GraphEnabled },
-		sourceHash: func(kb models.KnowledgeBase, pkgs []ingestion.EvidencePackage) string {
-			return s.relationSourceHash(pkgs, kb.ACLVersion)
+		sourceHash: func(kb models.KnowledgeBase, pkgs []evidencestore.PackageMeta) string {
+			return s.relationMetaSourceHash(pkgs, kb.ACLVersion)
 		},
 		upsertExpected: s.upsertRelationExpectedHash,
 		promptVersion:  func() string { return s.relation.PromptVersion() },
@@ -113,7 +113,7 @@ func (s *Service) triggerProjection(ctx context.Context, tenantID, knowledgeBase
 	if err != nil || !spec.enabled(strategy) {
 		return err
 	}
-	packages, err := s.loadCurrentPackages(ctx, tenantID, knowledgeBaseID)
+	packages, err := s.loadCurrentPackageMeta(ctx, tenantID, knowledgeBaseID)
 	if err != nil || len(packages) == 0 {
 		return err
 	}
@@ -160,7 +160,7 @@ func (s *Service) rebuildProjection(ctx context.Context, tenantID, knowledgeBase
 	if !spec.enabled(strategy) {
 		return 0, fmt.Errorf("%s", spec.notEnabledMsg)
 	}
-	packages, err := s.loadCurrentPackages(ctx, tenantID, knowledgeBaseID)
+	packages, err := s.loadCurrentPackageMeta(ctx, tenantID, knowledgeBaseID)
 	if err != nil || len(packages) == 0 {
 		return 0, err
 	}
@@ -427,7 +427,7 @@ func (s *Service) ScheduleMissing(ctx context.Context, limit int, cursor string)
 		if err != nil {
 			continue
 		}
-		packages, err := s.loadCurrentPackages(ctx, knowledgeBase.TenantID, knowledgeBase.ID)
+		packages, err := s.loadCurrentPackageMeta(ctx, knowledgeBase.TenantID, knowledgeBase.ID)
 		if err != nil || len(packages) == 0 {
 			continue
 		}
@@ -480,7 +480,7 @@ func decodeProjectionCursor(raw string) (projectionCursor, error) {
 	return projectionCursor{UpdatedAt: time.Unix(0, nanos).UTC(), ID: raw[separator+1:]}, nil
 }
 
-func (s *Service) scheduleProjection(ctx context.Context, knowledgeBase models.KnowledgeBase, packages []ingestion.EvidencePackage, projectionType, promptVersion, model string, batch bool) (bool, error) {
+func (s *Service) scheduleProjection(ctx context.Context, knowledgeBase models.KnowledgeBase, packages []evidencestore.PackageMeta, projectionType, promptVersion, model string, batch bool) (bool, error) {
 	var state models.KnowledgeProjectionState
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), knowledgeBase.TenantID).
 		Where("knowledge_base_id = ?", knowledgeBase.ID).First(&state).Error; err == nil {
@@ -494,7 +494,7 @@ func (s *Service) scheduleProjection(ctx context.Context, knowledgeBase models.K
 			return false, nil
 		}
 	}
-	sourceHash, err := packagesSourceHash(packages, knowledgeBase.ACLVersion, promptVersion, model)
+	sourceHash, err := packageMetaSourceHash(packages, knowledgeBase.ACLVersion, promptVersion, model)
 	if err != nil {
 		return false, nil
 	}

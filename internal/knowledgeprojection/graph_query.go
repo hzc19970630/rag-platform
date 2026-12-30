@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection/relation"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 )
@@ -291,7 +292,7 @@ func (s *Service) loadSnapshotGraph(ctx context.Context, scope authz.Authorizati
 	if s.store == nil {
 		return nil, fmt.Errorf("relation store is not configured")
 	}
-	raw, err := s.store.Graph(ctx, snapshot.ID)
+	raw, err := s.store.Graph(tenantdb.WithTenant(ctx, snapshot.TenantID), snapshot.ID)
 	if err != nil {
 		return nil, err
 	}

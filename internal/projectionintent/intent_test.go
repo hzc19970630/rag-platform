@@ -2,10 +2,16 @@ package projectionintent
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -118,5 +124,110 @@ func TestRecordTxRollsBackWithTransaction(t *testing.T) {
 	}
 	if err := db.Model(&models.ProjectionChange{}).Count(&count).Error; err != nil || count != 1 {
 		t.Fatalf("changes = %d, %v", count, err)
+	}
+}
+
+type recordingPGConn struct {
+	queries *[]string
+}
+
+func (c *recordingPGConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not used") }
+func (c *recordingPGConn) Close() error                        { return nil }
+func (c *recordingPGConn) Begin() (driver.Tx, error)           { return noopTx{}, nil }
+func (c *recordingPGConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return noopTx{}, nil
+}
+func (c *recordingPGConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	*c.queries = append(*c.queries, query)
+	return driver.RowsAffected(1), nil
+}
+func (c *recordingPGConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	*c.queries = append(*c.queries, query)
+	lower := strings.ToLower(query)
+	if strings.Contains(lower, "knowledge_projection_states") && strings.Contains(lower, "for update") {
+		return &singleEpochRows{cols: []string{"tenant_id", "knowledge_base_id", "target_epoch"}, vals: []driver.Value{"t1", "kb1", int64(3)}}, nil
+	}
+	if strings.Contains(lower, "returning target_epoch") {
+		return &singleEpochRows{cols: []string{"target_epoch"}, vals: []driver.Value{int64(4)}}, nil
+	}
+	return &singleEpochRows{cols: []string{"epoch"}, done: true}, nil
+}
+
+type recordingPGConnector struct{ queries *[]string }
+
+func (c *recordingPGConnector) Connect(context.Context) (driver.Conn, error) {
+	return &recordingPGConn{queries: c.queries}, nil
+}
+func (c *recordingPGConnector) Driver() driver.Driver { return recordingPGDriver{} }
+
+type recordingPGDriver struct{}
+
+func (recordingPGDriver) Open(string) (driver.Conn, error) { return nil, errors.New("not used") }
+
+type noopTx struct{}
+
+func (noopTx) Commit() error   { return nil }
+func (noopTx) Rollback() error { return nil }
+
+type singleEpochRows struct {
+	cols []string
+	vals []driver.Value
+	done bool
+}
+
+func (r *singleEpochRows) Columns() []string { return r.cols }
+func (r *singleEpochRows) Close() error      { return nil }
+func (r *singleEpochRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	copy(dest, r.vals)
+	r.done = true
+	return nil
+}
+
+func TestRecordTxLocksStateForUpdateBeforeIdempotencyLookup(t *testing.T) {
+	var queries []string
+	sqlDB := sql.OpenDB(&recordingPGConnector{queries: &queries})
+	defer sqlDB.Close()
+
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: sqlDB, PreferSimpleProtocol: true}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open mock pg: %v", err)
+	}
+
+	epoch, err := RecordTx(db, Input{
+		TenantID: "t1", KnowledgeBaseID: "kb1", Kind: KindAdd,
+		DocumentID: "d1", DocumentVersionID: "v1", ContentHash: "h1",
+	})
+	if err != nil {
+		t.Fatalf("RecordTx: %v", err)
+	}
+	if epoch != 4 {
+		t.Fatalf("epoch = %d, want 4", epoch)
+	}
+
+	lockIdx, lookupIdx := -1, -1
+	for i, q := range queries {
+		lower := strings.ToLower(q)
+		if lockIdx == -1 && strings.Contains(lower, "knowledge_projection_states") && strings.Contains(lower, "for update") {
+			lockIdx = i
+		}
+		if lookupIdx == -1 && strings.Contains(lower, "projection_changes") && strings.Contains(lower, "idempotency_key") && strings.HasPrefix(strings.TrimSpace(lower), "select") {
+			lookupIdx = i
+		}
+	}
+	if lockIdx == -1 {
+		t.Fatalf("expected FOR UPDATE lock on knowledge_projection_states, saw queries:\n%s", strings.Join(queries, "\n"))
+	}
+	if lookupIdx == -1 {
+		t.Fatalf("expected idempotency_key lookup on projection_changes, saw queries:\n%s", strings.Join(queries, "\n"))
+	}
+	if lockIdx > lookupIdx {
+		t.Fatalf("FOR UPDATE lock (idx=%d) must execute BEFORE idempotency_key lookup (idx=%d):\n%s",
+			lockIdx, lookupIdx, strings.Join(queries, "\n"))
 	}
 }

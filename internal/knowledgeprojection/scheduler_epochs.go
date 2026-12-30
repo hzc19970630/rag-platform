@@ -122,7 +122,7 @@ func (s *Service) SchedulePendingChanges(ctx context.Context, limit int) (int, e
 				Where("id = ?", row.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
 				continue
 			}
-			packages, err := s.loadCurrentPackages(ctx, row.TenantID, row.KnowledgeBaseID)
+			packages, err := s.loadCurrentPackageMeta(ctx, row.TenantID, row.KnowledgeBaseID)
 			if err != nil || len(packages) == 0 {
 				continue
 			}

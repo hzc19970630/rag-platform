@@ -31,9 +31,11 @@ func (p projectionStage) Start(tx *gorm.DB, now time.Time) error {
 	if stage.ProjectionRunID != p.run.ID || stage.Stage != p.task.Stage || stage.ProjectionType != p.run.ProjectionType {
 		return fmt.Errorf("projection stage does not belong to run")
 	}
-	if err := tenantdb.MustScoped(tx, p.run.TenantID).Model(&models.ProjectionRun{}).Where("id = ? AND status <> ?", p.run.ID, ProjectionCancelled).Updates(map[string]any{
-		"status": stageStatusFor(p.run.ProjectionType, p.task.Stage), "error_code": "", "error_message": "", "updated_at": now,
-	}).Error; err != nil {
+	if err := tenantdb.MustScoped(tx, p.run.TenantID).Model(&models.ProjectionRun{}).
+		Where("id = ? AND status NOT IN ?", p.run.ID, []string{ProjectionCancelled, ProjectionSuperseded}).
+		Updates(map[string]any{
+			"status": stageStatusFor(p.run.ProjectionType, p.task.Stage), "error_code": "", "error_message": "", "updated_at": now,
+		}).Error; err != nil {
 		return err
 	}
 	return tx.Model(&models.ProjectionStageRun{}).Where("id = ?", stage.ID).Updates(map[string]any{
@@ -135,9 +137,11 @@ func (p projectionStage) Fail(tx *gorm.DB, code, message string, now time.Time) 
 	}).Error; err != nil {
 		return err
 	}
-	return tenantdb.MustScoped(tx, p.run.TenantID).Model(&models.ProjectionRun{}).Where("id = ? AND status <> ?", p.run.ID, ProjectionCancelled).Updates(map[string]any{
-		"status": failedStatusFor(p.run.ProjectionType), "error_code": code, "error_message": message, "updated_at": now,
-	}).Error
+	return tenantdb.MustScoped(tx, p.run.TenantID).Model(&models.ProjectionRun{}).
+		Where("id = ? AND status NOT IN ?", p.run.ID, []string{ProjectionCancelled, ProjectionSuperseded}).
+		Updates(map[string]any{
+			"status": failedStatusFor(p.run.ProjectionType), "error_code": code, "error_message": message, "updated_at": now,
+		}).Error
 }
 
 // projectionUnitStage adapts one extraction unit to the shared runtime. The
@@ -195,7 +199,7 @@ func (p projectionUnitStage) Succeed(tx *gorm.DB, now time.Time) (*models.Outbox
 	if err != nil {
 		return nil, err
 	}
-	if run.Status == ProjectionCancelled || run.Status == RelationFailed || succeeded < total || total == 0 {
+	if run.Status == ProjectionCancelled || run.Status == ProjectionSuperseded || run.Status == RelationFailed || run.Status == RelationReady || succeeded < total || total == 0 {
 		return nil, nil
 	}
 	var extractStage models.ProjectionStageRun
@@ -206,13 +210,6 @@ func (p projectionUnitStage) Succeed(tx *gorm.DB, now time.Time) (*models.Outbox
 		return nil, nil
 	}
 	if err := markStageRun(tx, run.TenantID, run.ID+":"+StageExtract, StageSucceeded, "", "", now); err != nil {
-		return nil, err
-	}
-	// The run may still read FAILED_RELATION from an earlier unit failure; a
-	// finished extraction must accept FINALIZE, so clear it before the event.
-	if err := tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ? AND status <> ?", run.ID, ProjectionCancelled).Updates(map[string]any{
-		"status": RelationExtracting, "error_code": "", "error_message": "", "updated_at": now,
-	}).Error; err != nil {
 		return nil, err
 	}
 	finalizeStage, err := ensureStageRun(tx, run, StageFinalize)
@@ -239,9 +236,9 @@ func (p projectionUnitStage) Fail(tx *gorm.DB, code, message string, now time.Ti
 	if _, _, _, err := refreshRelationUnitCounts(tx, run); err != nil {
 		return err
 	}
-	// A cancelled or already-terminal run must not be revived by a late
-	// in-flight failure; the run status is the operator-visible truth.
-	if run.Status == ProjectionCancelled || run.Status == RelationFailed {
+	// A cancelled, superseded, or already-terminal run must not be revived by a
+	// late in-flight failure; the run status is the operator-visible truth.
+	if run.Status == ProjectionCancelled || run.Status == ProjectionSuperseded || run.Status == RelationFailed || run.Status == RelationReady {
 		return nil
 	}
 	if err := markStageRun(tx, run.TenantID, run.ID+":"+StageExtract, StageFailed, code, message, now); err != nil {
@@ -251,9 +248,11 @@ func (p projectionUnitStage) Fail(tx *gorm.DB, code, message string, now time.Ti
 	if p.terminal {
 		status = RelationFailed
 	}
-	return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ? AND status <> ?", run.ID, ProjectionCancelled).Updates(map[string]any{
-		"status": status, "error_code": code, "error_message": message, "updated_at": now,
-	}).Error
+	return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).
+		Where("id = ? AND status NOT IN ?", run.ID, []string{ProjectionCancelled, ProjectionSuperseded, RelationFailed, RelationReady}).
+		Updates(map[string]any{
+			"status": status, "error_code": code, "error_message": message, "updated_at": now,
+		}).Error
 }
 
 func lockProjectionRun(tx *gorm.DB, tenantID, runID string) (*models.ProjectionRun, error) {

@@ -294,3 +294,97 @@ func TestRemoveMemberRollsBackDeleteWhenACLVersionUpdateFails(t *testing.T) {
 		t.Fatalf("acl_version changed on failed remove: %d", kb.ACLVersion)
 	}
 }
+
+type recordingProjectionLifecycle struct {
+	invalidations []string
+}
+
+func (r *recordingProjectionLifecycle) InvalidateKnowledgeBase(_ context.Context, tenantID, kbID, reason string) error {
+	r.invalidations = append(r.invalidations, tenantID+":"+kbID+":"+reason)
+	return nil
+}
+
+func (r *recordingProjectionLifecycle) RebuildKnowledgeBase(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func (r *recordingProjectionLifecycle) RebuildRelations(context.Context, string, string) (int, error) {
+	return 0, nil
+}
+
+func TestFolderACLPrefixBoundaryAndACLVersionInvalidation(t *testing.T) {
+	service, db := newKBFixture(t)
+	if err := db.AutoMigrate(&models.Folder{}, &models.FolderACLEntry{}); err != nil {
+		t.Fatalf("migrate folder acl tables: %v", err)
+	}
+	rec := &recordingProjectionLifecycle{}
+	service.SetProjectionLifecycle(rec)
+
+	now := time.Now().UTC()
+	// Seed "/hr" (without trailing slash to exercise boundary normalization) and
+	// sibling "/hr-ops" alongside true child "/hr/payroll".
+	hrID := "fld-hr"
+	hrOpsID := "fld-hr-ops"
+	hrSubID := "fld-hr-sub"
+	if err := db.Create([]models.Folder{
+		{ID: hrID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "hr", Path: "/hr", Depth: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: hrOpsID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Name: "hr-ops", Path: "/hr-ops", Depth: 0, CreatedAt: now, UpdatedAt: now},
+		{ID: hrSubID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a", ParentID: &hrID, Name: "payroll", Path: "/hr/payroll", Depth: 1, CreatedAt: now, UpdatedAt: now},
+	}).Error; err != nil {
+		t.Fatalf("seed folders: %v", err)
+	}
+
+	ctx := context.Background()
+	var kbBefore models.KnowledgeBase
+	if err := db.First(&kbBefore, "id = ?", "kb-a").Error; err != nil {
+		t.Fatalf("load kb before: %v", err)
+	}
+
+	if _, err := service.SetFolderACL(ctx, ownerA(), hrID, FolderACLInput{UserID: "member-c", Role: "viewer"}); err != nil {
+		t.Fatalf("SetFolderACL /hr: %v", err)
+	}
+
+	var kbAfterSet models.KnowledgeBase
+	if err := db.First(&kbAfterSet, "id = ?", "kb-a").Error; err != nil {
+		t.Fatalf("load kb after set: %v", err)
+	}
+	if kbAfterSet.ACLVersion != kbBefore.ACLVersion+1 {
+		t.Fatalf("SetFolderACL must bump kb.acl_version: before=%d after=%d", kbBefore.ACLVersion, kbAfterSet.ACLVersion)
+	}
+	if len(rec.invalidations) != 1 || rec.invalidations[0] != "tenant-a:kb-a:folder_acl_changed" {
+		t.Fatalf("expected projection invalidation after SetFolderACL, got %v", rec.invalidations)
+	}
+
+	// Sibling "/hr-ops" must NOT inherit ACL from "/hr".
+	hrOpsView, err := service.ListFolderACL(ctx, ownerA(), hrOpsID)
+	if err != nil {
+		t.Fatalf("ListFolderACL /hr-ops: %v", err)
+	}
+	if len(hrOpsView.Inherited) != 0 {
+		t.Fatalf("sibling /hr-ops must not inherit ACL from /hr, got %+v", hrOpsView.Inherited)
+	}
+
+	// True descendant "/hr/payroll" MUST inherit ACL from "/hr".
+	hrSubView, err := service.ListFolderACL(ctx, ownerA(), hrSubID)
+	if err != nil {
+		t.Fatalf("ListFolderACL /hr/payroll: %v", err)
+	}
+	if len(hrSubView.Inherited) != 1 || hrSubView.Inherited[0].SourceFolderID != hrID {
+		t.Fatalf("child /hr/payroll must inherit ACL from /hr, got %+v", hrSubView.Inherited)
+	}
+
+	// DeleteFolderACL must also bump kb.acl_version and invalidate projections.
+	if err := service.DeleteFolderACL(ctx, ownerA(), hrID, "member-c"); err != nil {
+		t.Fatalf("DeleteFolderACL /hr: %v", err)
+	}
+	var kbAfterDel models.KnowledgeBase
+	if err := db.First(&kbAfterDel, "id = ?", "kb-a").Error; err != nil {
+		t.Fatalf("load kb after delete: %v", err)
+	}
+	if kbAfterDel.ACLVersion != kbAfterSet.ACLVersion+1 {
+		t.Fatalf("DeleteFolderACL must bump kb.acl_version: before=%d after=%d", kbAfterSet.ACLVersion, kbAfterDel.ACLVersion)
+	}
+	if len(rec.invalidations) != 2 || rec.invalidations[1] != "tenant-a:kb-a:folder_acl_changed" {
+		t.Fatalf("expected projection invalidation after DeleteFolderACL, got %v", rec.invalidations)
+	}
+}
