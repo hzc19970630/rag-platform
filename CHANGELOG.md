@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-30
+
 ### Added
 
 - **D4 连接器插件化与源权限 ACL 映射**:
