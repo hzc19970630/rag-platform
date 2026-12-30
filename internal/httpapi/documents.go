@@ -12,7 +12,6 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
-	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
 
@@ -170,15 +169,6 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 			writeError(c, err)
 			return
 		}
-		// The body streams for as long as the client reads it; release any
-		// active request transaction before the first response byte.
-		if err := tenantdb.CommitRequestTx(c.Request.Context()); err != nil {
-			if source.Body != nil {
-				_ = source.Body.Close()
-			}
-			writeError(c, err)
-			return
-		}
 		writeSourcePreview(c, source)
 	})
 	documents.GET("/content", func(c *gin.Context) {
@@ -228,10 +218,6 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 		}
 		image, err := deps.Ingestion.RenderDocumentPage(c.Request.Context(), accessContext(c).Principal, c.Param("id"), pageNumber)
 		if err != nil {
-			writeError(c, err)
-			return
-		}
-		if err := tenantdb.CommitRequestTx(c.Request.Context()); err != nil {
 			writeError(c, err)
 			return
 		}

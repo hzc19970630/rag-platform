@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -18,7 +18,6 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/ops"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
-	"gorm.io/gorm"
 )
 
 const (
@@ -96,7 +95,7 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 				return
 			}
 			c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
-			runWithTenantTx(c, deps.DB, principal.TenantID)
+			runWithTenantTx(c, principal.TenantID)
 			return
 		}
 		if !cfg.Auth.DevAuthEnabled || (cfg.AppEnv != "development" && cfg.AppEnv != "test") {
@@ -124,7 +123,7 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 			return
 		}
 		c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID, DevIdentity: true})
-		runWithTenantTx(c, deps.DB, principal.TenantID)
+		runWithTenantTx(c, principal.TenantID)
 	}
 }
 
@@ -279,7 +278,7 @@ func recordMCPTelemetry(c *gin.Context, deps MiddlewareDeps, tool, client string
 
 func sanitizeHeaderValue(value string, maxRunes int) string {
 	trimmed := strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if r < 0x20 || r > 0x7e {
 			return -1
 		}
 		return r
@@ -287,9 +286,8 @@ func sanitizeHeaderValue(value string, maxRunes int) string {
 	if maxRunes <= 0 {
 		return trimmed
 	}
-	runes := []rune(trimmed)
-	if len(runes) > maxRunes {
-		return string(runes[:maxRunes])
+	if len(trimmed) > maxRunes {
+		return trimmed[:maxRunes]
 	}
 	return trimmed
 }
@@ -298,7 +296,7 @@ func sanitizeHeaderValue(value string, maxRunes int) string {
 // PostgreSQL tenant RLS is enforced per database operation via short operation
 // transactions and explicit tenantdb.InTx blocks so requests never pin a pooled
 // DB connection across handler work or slow clients.
-func runWithTenantTx(c *gin.Context, _ *gorm.DB, tenantID string) {
+func runWithTenantTx(c *gin.Context, tenantID string) {
 	ctx := tenantdb.WithTenant(c.Request.Context(), tenantID)
 	c.Request = c.Request.WithContext(ctx)
 	c.Next()
@@ -383,5 +381,5 @@ func clearCookie(c *gin.Context, cfg config.Config, name string) {
 }
 
 func redirectAuthError(c *gin.Context, cfg config.Config, code string) {
-	c.Redirect(http.StatusFound, strings.TrimRight(cfg.WebPublicURL, "/")+"/login?error="+code)
+	c.Redirect(http.StatusFound, strings.TrimRight(cfg.WebPublicURL, "/")+"/login?error="+url.QueryEscape(code))
 }

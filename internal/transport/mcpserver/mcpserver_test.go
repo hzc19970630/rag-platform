@@ -582,3 +582,90 @@ func TestAllowlistBeforeCallAndHelperEdgeCases(t *testing.T) {
 		t.Fatal("expected error for zero KBs")
 	}
 }
+
+func TestResourcesReadEnforcesAPIKeyMCPToolAllowlist(t *testing.T) {
+	denied := []string{}
+	invocations := []InvocationEvent{}
+	searchOnlyBackend := &stubBackend{
+		identity: IdentityInfo{
+			Available:       true,
+			CredentialType:  "api_key",
+			Capabilities:    []string{"knowledge_base:read"},
+			AllowedMCPTools: []string{mcptools.Search},
+			ScopeKBIDs:      []string{"kb-1"},
+		},
+	}
+	sess := connectInMemory(t, searchOnlyBackend, Hooks{
+		OnDenied:     func(_ context.Context, tool string) { denied = append(denied, tool) },
+		OnInvocation: func(_ context.Context, ev InvocationEvent) { invocations = append(invocations, ev) },
+	})
+
+	// Search-only key must be denied on every rag:// resource URI template AND fail closed on unknown/unmapped URIs.
+	cases := []struct {
+		uri      string
+		wantTool string
+	}{
+		{"rag://knowledge-bases/kb-1", mcptools.ListKnowledgeBases},
+		{"rag://knowledge-bases/kb-1/documents/doc-1", mcptools.GetDocument},
+		{"rag://documents/doc-1/content", mcptools.GetDocumentContent},
+		{"rag://unknown/future-resource", mcptools.TelemetryResourceDocument},
+		{"rag://documents/doc-1/content?bypass=1", mcptools.TelemetryResourceDocument},
+	}
+	for _, tc := range cases {
+		if _, err := sess.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: tc.uri}); err == nil {
+			t.Fatalf("search-only key must be denied reading %s", tc.uri)
+		}
+	}
+	if len(denied) != len(cases) {
+		t.Fatalf("denied tools = %v, want %d denials", denied, len(cases))
+	}
+	for i, tc := range cases {
+		if denied[i] != tc.wantTool {
+			t.Fatalf("denied[%d] = %q, want %q", i, denied[i], tc.wantTool)
+		}
+	}
+	for _, ev := range invocations {
+		if ev.StatusCode != 403 || ev.ErrorCode != "forbidden" {
+			t.Fatalf("expected 403 forbidden telemetry for denied resource read, got %+v", ev)
+		}
+	}
+
+	// Key with get_document may read document metadata resource, but NOT document content or KB summary.
+	docMetaBackend := &stubBackend{
+		identity: IdentityInfo{
+			Available:       true,
+			CredentialType:  "api_key",
+			Capabilities:    []string{"knowledge_base:read"},
+			AllowedMCPTools: []string{mcptools.GetDocument},
+			ScopeKBIDs:      []string{"kb-1"},
+		},
+	}
+	docMetaSess := connectInMemory(t, docMetaBackend, Hooks{})
+	if res, err := docMetaSess.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "rag://knowledge-bases/kb-1/documents/doc-1"}); err != nil || len(res.Contents) != 1 {
+		t.Fatalf("get_document key should read doc metadata resource: res=%+v err=%v", res, err)
+	}
+	if _, err := docMetaSess.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "rag://documents/doc-1/content"}); err == nil {
+		t.Fatal("get_document-only key must not read document content resource")
+	}
+	if _, err := docMetaSess.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "rag://knowledge-bases/kb-1"}); err == nil {
+		t.Fatal("get_document-only key must not read knowledge base summary resource")
+	}
+
+	// Key with get_document_content may read document content resource, but NOT document metadata.
+	contentBackend := &stubBackend{
+		identity: IdentityInfo{
+			Available:       true,
+			CredentialType:  "api_key",
+			Capabilities:    []string{"knowledge_base:read"},
+			AllowedMCPTools: []string{mcptools.GetDocumentContent},
+			ScopeKBIDs:      []string{"kb-1"},
+		},
+	}
+	contentSess := connectInMemory(t, contentBackend, Hooks{})
+	if res, err := contentSess.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "rag://documents/doc-1/content"}); err != nil || len(res.Contents) != 1 {
+		t.Fatalf("get_document_content key should read doc content resource: res=%+v err=%v", res, err)
+	}
+	if _, err := contentSess.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "rag://knowledge-bases/kb-1/documents/doc-1"}); err == nil {
+		t.Fatal("get_document_content-only key must not read doc metadata resource")
+	}
+}

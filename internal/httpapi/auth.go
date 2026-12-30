@@ -38,6 +38,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		}))
 	})
 	protected.GET("/audit/authorization", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
 		access := accessContext(c)
 		rows, err := deps.Authorization.ListAudit(c.Request.Context(), access.Principal, 100)
 		if err != nil {
@@ -118,9 +121,27 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			writeError(c, err)
 			return
 		}
-		result, err := deps.Identity.LoginLDAP(c.Request.Context(), input.Username, input.Password, c.Request.UserAgent(), clientIP(c))
+		ip := clientIP(c)
+		usernameKey := strings.ToLower(strings.TrimSpace(input.Username))
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("ldap_login:ip:"+ip, localLoginLimit); !allowed {
+			logger.Warn("ldap_login_rate_limited", "scope", "ip", "ip", ip)
+			writeRateLimited(c, retryAfter)
+			return
+		}
+		if len(usernameKey) > 255 {
+			writeError(c, apperror.ErrUnauthenticated)
+			return
+		}
+		if usernameKey != "" {
+			if allowed, retryAfter := localAuthLimiter.AllowWithLimit("ldap_login:username:"+usernameKey, localLoginLimit); !allowed {
+				logger.Warn("ldap_login_rate_limited", "scope", "username", "ip", ip)
+				writeRateLimited(c, retryAfter)
+				return
+			}
+		}
+		result, err := deps.Identity.LoginLDAP(c.Request.Context(), input.Username, input.Password, c.Request.UserAgent(), ip)
 		if err != nil {
-			logger.Warn("ldap_login_failed", "error", err)
+			logger.Warn("ldap_login_failed", "ip", ip, "error", err)
 			writeError(c, err)
 			return
 		}
@@ -290,6 +311,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 
 	tenantMembers := protected.Group("/tenant/members")
 	tenantMembers.GET("", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
 		rows, err := deps.Authorization.ListTenantMembers(c.Request.Context(), accessContext(c).Principal)
 		if err != nil {
 			writeError(c, err)
@@ -298,6 +322,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.JSON(http.StatusOK, httpapi.TenantMemberList{Items: views.TenantMembers(rows)})
 	})
 	tenantMembers.POST("", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
 		var input httpapi.TenantMemberCreateRequest
 		if err := c.ShouldBindJSON(&input); err != nil {
 			writeError(c, err)
@@ -311,6 +338,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.JSON(http.StatusCreated, views.TenantMember(view))
 	})
 	tenantMembers.PATCH("/:userID", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
 		var input httpapi.TenantMemberUpdateRequest
 		if err := c.ShouldBindJSON(&input); err != nil {
 			writeError(c, err)
@@ -323,6 +353,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.Status(http.StatusNoContent)
 	})
 	tenantMembers.DELETE("/:userID", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
 		if err := deps.Authorization.RemoveTenantMember(c.Request.Context(), accessContext(c).Principal, c.Param("userID")); err != nil {
 			writeError(c, err)
 			return
@@ -331,6 +364,9 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 	})
 
 	protected.GET("/audit", func(c *gin.Context) {
+		if !requireSessionCredential(c) {
+			return
+		}
 		query := authz.AuditQuery{
 			ActorID:      c.Query("actorId"),
 			Action:       c.Query("action"),

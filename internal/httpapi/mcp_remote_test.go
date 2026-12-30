@@ -183,7 +183,6 @@ func newRemoteMCPHarness(t *testing.T, mutateCfg func(*config.Config)) *remoteTe
 		Ops:           opsSvc,
 		Metrics:       metricsReg,
 		Limiter:       limiter,
-		DB:            db,
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)

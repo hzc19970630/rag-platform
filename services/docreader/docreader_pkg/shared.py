@@ -15,9 +15,11 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from concurrent import futures
 from datetime import date, timedelta
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 import grpc
 from pypdf import PdfReader
@@ -100,6 +102,7 @@ STORAGE_METADATA_MIN_ROWS = _env_int("DOCREADER_TABLE_STORAGE_METADATA_MIN_ROWS"
 MAX_XLSX_COLUMNS = 128
 MAX_CELL_CHARS = 4096
 MAX_PPTX_SLIDES = 500
+MAX_PDF_PAGES = max(1, _env_int("DOCREADER_MAX_PDF_PAGES", 2000))
 MAX_SLIDE_SHAPES = 200
 MAX_SHAPE_PARAGRAPHS = 200
 MAX_HTML_BYTES = 16 * MIB
@@ -203,6 +206,16 @@ def _stats_add_skipped(images=0, charts=0, notes=0):
     _STATS.skipped_images = getattr(_STATS, "skipped_images", 0) + max(0, int(images))
     _STATS.skipped_charts = getattr(_STATS, "skipped_charts", 0) + max(0, int(charts))
     _STATS.skipped_notes = getattr(_STATS, "skipped_notes", 0) + max(0, int(notes))
+
+
+def _stats_add_ocr_pages(count=0):
+    _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + max(0, int(count))
+
+
+def _stats_add_ocr_skip(page_number, reason):
+    if not hasattr(_STATS, "skipped_ocr_pages"):
+        _STATS.skipped_ocr_pages = []
+    _STATS.skipped_ocr_pages.append({"page_number": int(page_number), "reason": str(reason)})
 
 
 def _stats_add(total_rows=0, indexed_rows=0, total_sheets=0, indexed_sheets=0, truncated=False):
@@ -488,6 +501,143 @@ def _collapse(value):
     return WHITESPACE.sub(" ", _clean(value)).strip()
 
 
+class _BoundedZipStream:
+    """File-like wrapper enforcing real decompressed byte caps per part and archive."""
+
+    def __init__(self, raw_stream, archive, part_limit, archive_limit, count_total=True):
+        self._raw = raw_stream
+        self._archive = archive
+        self._part_limit = part_limit
+        self._archive_limit = archive_limit
+        self._count_total = count_total
+        self._part_read = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        self._raw.close()
+
+    def readable(self):
+        return True
+
+    def _remaining(self):
+        remaining_part = self._part_limit - self._part_read
+        if not self._count_total:
+            return remaining_part
+        remaining_total = self._archive_limit - self._archive._actual_read_total
+        return min(remaining_part, remaining_total)
+
+    def _account(self, n):
+        self._part_read += n
+        if self._count_total:
+            self._archive._actual_read_total += n
+        if self._part_read > self._part_limit or (
+            self._count_total and self._archive._actual_read_total > self._archive_limit
+        ):
+            raise ValueError("document_too_complex")
+
+    def _read_raw(self, n):
+        try:
+            return self._raw.read(n)
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
+            raise ValueError("unsupported_corrupt_document") from error
+
+    def _readline_raw(self, n):
+        try:
+            return self._raw.readline(n)
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
+            raise ValueError("unsupported_corrupt_document") from error
+
+    def read(self, size=-1):
+        allowed = self._remaining()
+        if allowed < 0:
+            raise ValueError("document_too_complex")
+        chunk_cap = 65536
+        if size is None or size < 0:
+            chunks = []
+            while True:
+                to_read = min(chunk_cap, allowed + 1)
+                data = self._read_raw(to_read)
+                if not data:
+                    break
+                n = len(data)
+                self._account(n)
+                allowed -= n
+                chunks.append(data)
+            return b"".join(chunks)
+        if size == 0:
+            return b""
+        to_read = min(size, allowed + 1)
+        data = self._read_raw(to_read)
+        if not data:
+            return data
+        self._account(len(data))
+        return data
+
+    def readline(self, size=-1):
+        allowed = self._remaining()
+        if allowed < 0:
+            raise ValueError("document_too_complex")
+        if size == 0:
+            return b""
+        to_read = allowed + 1 if (size is None or size < 0) else min(size, allowed + 1)
+        data = self._readline_raw(to_read)
+        if not data:
+            return data
+        self._account(len(data))
+        return data
+
+
+class _SafeXMLStream:
+    """Wraps a binary stream so every chunk is validated by Expat with DTD/entity
+    handlers forbidden before bytes reach ElementTree.iterparse."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._parser = _new_safe_expat_parser()
+        self._finished = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        self._stream.close()
+
+    def readable(self):
+        return True
+
+    def _feed(self, data):
+        if self._finished:
+            return
+        try:
+            if data:
+                self._parser.Parse(data, False)
+            else:
+                self._finished = True
+                self._parser.Parse(b"", True)
+        except expat.ExpatError as error:
+            raise ValueError("unsupported_corrupt_document") from error
+
+    def read(self, size=-1):
+        data = self._stream.read(size)
+        self._feed(data)
+        return data
+
+    def readline(self, size=-1):
+        data = self._stream.readline(size)
+        self._feed(data)
+        return data
+
+
 class _OoxmlArchive:
     def __init__(self, source):
         try:
@@ -511,6 +661,7 @@ class _OoxmlArchive:
             raise ValueError("document_too_complex")
         self.names = {info.filename for info in infos}
         self._read_total = 0
+        self._actual_read_total = 0
 
     def __enter__(self):
         return self
@@ -528,9 +679,19 @@ class _OoxmlArchive:
         info = self._zip.getinfo(name)
         if count:
             self._read_total += info.file_size
-            if self._read_total > MAX_READ_BYTES:
+            if self._read_total > MAX_READ_BYTES or self._read_total > MAX_ARCHIVE_BYTES:
                 raise ValueError("document_too_complex")
-        return self._zip.open(name)
+        try:
+            raw = self._zip.open(name)
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
+            raise ValueError("unsupported_corrupt_document") from error
+        return _BoundedZipStream(
+            raw,
+            self,
+            part_limit=MAX_PART_BYTES,
+            archive_limit=min(MAX_ARCHIVE_BYTES, MAX_READ_BYTES),
+            count_total=count,
+        )
 
     def read(self, name):
         if name not in self.names:
@@ -540,20 +701,50 @@ class _OoxmlArchive:
         if self._read_total > MAX_ARCHIVE_BYTES:
             raise ValueError("document_too_complex")
         try:
-            return self._zip.read(name)
-        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError, EOFError, ValueError) as error:
+            with self._zip.open(name) as raw:
+                with _BoundedZipStream(
+                    raw,
+                    self,
+                    part_limit=MAX_PART_BYTES,
+                    archive_limit=MAX_ARCHIVE_BYTES,
+                    count_total=True,
+                ) as bounded:
+                    return bounded.read()
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError, EOFError, zlib.error) as error:
             raise ValueError("unsupported_corrupt_document") from error
+
+    def open_xml_stream(self, name, count=True):
+        return _SafeXMLStream(self.open_stream(name, count=count))
 
     def read_xml(self, name):
         return _xml(self.read(name))
 
 
+def _forbid_xml_dtd(*_args):
+    raise ValueError("document_too_complex")
+
+
+def _new_safe_expat_parser():
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _forbid_xml_dtd
+    parser.EntityDeclHandler = _forbid_xml_dtd
+    parser.UnparsedEntityDeclHandler = _forbid_xml_dtd
+    parser.ExternalEntityRefHandler = _forbid_xml_dtd
+    return parser
+
+
+def _assert_no_xml_dtd(blob):
+    parser = _new_safe_expat_parser()
+    try:
+        parser.Parse(blob, True)
+    except expat.ExpatError as error:
+        raise ValueError("unsupported_corrupt_document") from error
+
+
 def _xml(blob):
-    head = blob[:8192].lower()
-    if b"<!doctype" in head or b"<!entity" in head:
-        raise ValueError("document_too_complex")
-    if blob.startswith(b"\xef\xbb\xbf"):
+    if isinstance(blob, (bytes, bytearray)) and blob.startswith(b"\xef\xbb\xbf"):
         blob = blob[3:]
+    _assert_no_xml_dtd(blob)
     try:
         root = ElementTree.fromstring(blob)
     except ElementTree.ParseError as error:

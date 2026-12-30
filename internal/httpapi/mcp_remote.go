@@ -258,6 +258,10 @@ func mcpRemoteAuthMiddleware(cfg config.Config, deps MCPRemoteDeps) gin.HandlerF
 			return
 		}
 		principal = withRequestMetadata(c, principal, requestID)
+		if principal.MustChangePassword {
+			writeError(c, apperror.ErrPasswordChangeRequired)
+			return
+		}
 		if deps.Limiter != nil {
 			if !deps.Limiter.Allow(principal.TenantID) {
 				writeRateLimited(c, deps.Limiter.RetryAfter())
@@ -452,7 +456,8 @@ func (g *remoteSessionGuard) releaseSlot(tenantID, sessionID string) {
 type streamableSessionCaptureWriter struct {
 	http.ResponseWriter
 	onSessionID func(string)
-	captured    atomic.Bool
+	mu          sync.Mutex
+	captured    bool
 }
 
 func (w *streamableSessionCaptureWriter) Unwrap() http.ResponseWriter {
@@ -460,14 +465,21 @@ func (w *streamableSessionCaptureWriter) Unwrap() http.ResponseWriter {
 }
 
 func (w *streamableSessionCaptureWriter) Flush() {
+	w.captureHeader()
 	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
 		flusher.Flush()
 	}
 }
 
 func (w *streamableSessionCaptureWriter) captureHeader() {
-	if w.captured.CompareAndSwap(false, true) {
-		if sid := strings.TrimSpace(w.ResponseWriter.Header().Get(mcpHeaderSessionID)); sid != "" && w.onSessionID != nil {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.captured {
+		return
+	}
+	if sid := strings.TrimSpace(w.ResponseWriter.Header().Get(mcpHeaderSessionID)); sid != "" {
+		w.captured = true
+		if w.onSessionID != nil {
 			w.onSessionID(sid)
 		}
 	}
@@ -584,6 +596,9 @@ func (b *inProcessMCPBackend) liveContext(ctx context.Context) (context.Context,
 	if err != nil {
 		return ctx, authz.Principal{}, mapDomainError(err)
 	}
+	if principal.MustChangePassword {
+		return ctx, authz.Principal{}, mapDomainError(apperror.ErrPasswordChangeRequired)
+	}
 	principal.RequestID = b.basePrincipal.RequestID
 	principal.IPAddress = b.basePrincipal.IPAddress
 	principal.UserAgent = b.basePrincipal.UserAgent
@@ -694,6 +709,9 @@ func (b *inProcessMCPBackend) ListKnowledgeBases(ctx context.Context) (any, []mc
 }
 
 func (b *inProcessMCPBackend) GetKnowledgeBase(ctx context.Context, kbID string) (any, error) {
+	if b.deps.KnowledgeBase == nil {
+		return nil, serviceUnavailableMCPError("knowledge_base")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -706,6 +724,9 @@ func (b *inProcessMCPBackend) GetKnowledgeBase(ctx context.Context, kbID string)
 }
 
 func (b *inProcessMCPBackend) CountKnowledgeBaseDocuments(ctx context.Context, kbID string) (int, bool, error) {
+	if b.deps.Ingestion == nil {
+		return 0, false, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return 0, false, err
@@ -727,6 +748,9 @@ func (b *inProcessMCPBackend) CountKnowledgeBaseDocuments(ctx context.Context, k
 }
 
 func (b *inProcessMCPBackend) ListDocuments(ctx context.Context, kbID, cursor string, limit int) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -739,6 +763,9 @@ func (b *inProcessMCPBackend) ListDocuments(ctx context.Context, kbID, cursor st
 }
 
 func (b *inProcessMCPBackend) ListFolders(ctx context.Context, kbID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -751,6 +778,9 @@ func (b *inProcessMCPBackend) ListFolders(ctx context.Context, kbID string) (any
 }
 
 func (b *inProcessMCPBackend) ListTags(ctx context.Context, kbID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -763,6 +793,9 @@ func (b *inProcessMCPBackend) ListTags(ctx context.Context, kbID string) (any, e
 }
 
 func (b *inProcessMCPBackend) GetDocument(ctx context.Context, docID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -775,6 +808,9 @@ func (b *inProcessMCPBackend) GetDocument(ctx context.Context, docID string) (an
 }
 
 func (b *inProcessMCPBackend) GetDocumentContent(ctx context.Context, docID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -787,6 +823,9 @@ func (b *inProcessMCPBackend) GetDocumentContent(ctx context.Context, docID stri
 }
 
 func (b *inProcessMCPBackend) GetDocumentStatus(ctx context.Context, docID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -977,6 +1016,9 @@ func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal aut
 }
 
 func (b *inProcessMCPBackend) GetCitation(ctx context.Context, chunkID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -989,6 +1031,9 @@ func (b *inProcessMCPBackend) GetCitation(ctx context.Context, chunkID string) (
 }
 
 func (b *inProcessMCPBackend) ListTables(ctx context.Context, kbID string) ([]map[string]any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1010,6 +1055,9 @@ func (b *inProcessMCPBackend) ListTables(ctx context.Context, kbID string) ([]ma
 }
 
 func (b *inProcessMCPBackend) QueryTable(ctx context.Context, kbID, question, assetID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1025,6 +1073,9 @@ func (b *inProcessMCPBackend) QueryTable(ctx context.Context, kbID, question, as
 }
 
 func (b *inProcessMCPBackend) UploadDocument(ctx context.Context, req mcpserver.UploadDocumentParams) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1047,6 +1098,9 @@ func (b *inProcessMCPBackend) UploadDocument(ctx context.Context, req mcpserver.
 }
 
 func (b *inProcessMCPBackend) CreateFolder(ctx context.Context, kbID, name, parentID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1059,6 +1113,9 @@ func (b *inProcessMCPBackend) CreateFolder(ctx context.Context, kbID, name, pare
 }
 
 func (b *inProcessMCPBackend) MoveDocuments(ctx context.Context, kbID string, documentIDs []string, folderID string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1075,6 +1132,9 @@ func (b *inProcessMCPBackend) MoveDocuments(ctx context.Context, kbID string, do
 }
 
 func (b *inProcessMCPBackend) CreateTag(ctx context.Context, kbID, name string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1087,6 +1147,9 @@ func (b *inProcessMCPBackend) CreateTag(ctx context.Context, kbID, name string) 
 }
 
 func (b *inProcessMCPBackend) TagDocuments(ctx context.Context, kbID string, documentIDs, tagIDs []string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1103,6 +1166,9 @@ func (b *inProcessMCPBackend) TagDocuments(ctx context.Context, kbID string, doc
 }
 
 func (b *inProcessMCPBackend) UntagDocuments(ctx context.Context, kbID string, documentIDs, tagIDs []string) (any, error) {
+	if b.deps.Ingestion == nil {
+		return nil, serviceUnavailableMCPError("ingestion")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1119,6 +1185,9 @@ func (b *inProcessMCPBackend) UntagDocuments(ctx context.Context, kbID string, d
 }
 
 func (b *inProcessMCPBackend) SetFolderACL(ctx context.Context, req mcpserver.SetFolderACLParams) (any, error) {
+	if b.deps.KnowledgeBase == nil {
+		return nil, serviceUnavailableMCPError("knowledge_base")
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return nil, err
@@ -1147,8 +1216,14 @@ func mapDomainError(err error) error {
 	switch {
 	case errors.Is(err, apperror.ErrUnauthenticated):
 		return &mcpserver.StatusError{Status: http.StatusUnauthorized, Code: apperror.CodeUnauthenticated, Message: "rag api 401 unauthenticated: " + err.Error(), Err: err}
+	case errors.Is(err, apperror.ErrPasswordChangeRequired):
+		return &mcpserver.StatusError{Status: http.StatusForbidden, Code: apperror.CodePasswordChangeRequired, Message: "rag api 403 password_change_required: " + err.Error(), Err: err}
 	case errors.Is(err, apperror.ErrForbidden):
 		return &mcpserver.StatusError{Status: http.StatusForbidden, Code: apperror.CodeForbidden, Message: "rag api 403 forbidden: " + err.Error(), Err: err}
+	case errors.Is(err, apperror.ErrEgressDenied):
+		return &mcpserver.StatusError{Status: http.StatusForbidden, Code: apperror.CodeEgressDenied, Message: "rag api 403 egress_denied: " + err.Error(), Err: err}
+	case errors.Is(err, apperror.ErrDLPBlocked):
+		return &mcpserver.StatusError{Status: http.StatusUnprocessableEntity, Code: apperror.CodeDLPBlocked, Message: "rag api 422 dlp_blocked: " + err.Error(), Err: err}
 	case errors.Is(err, apperror.ErrNotFound):
 		return &mcpserver.StatusError{Status: http.StatusNotFound, Code: apperror.CodeNotFound, Message: "rag api 404 not_found: " + err.Error(), Err: mcpserver.ErrNotFound}
 	case errors.Is(err, apperror.ErrLegalHoldActive):

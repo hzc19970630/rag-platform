@@ -59,7 +59,6 @@ func main() {
 	})
 	httpapi.RegisterRoutes(r, cfg, httpapi.RouteDeps{
 		Identity: application.Identity, Authorization: application.Authorization, AccessReview: application.AccessReview, LegalHold: application.LegalHold, Compliance: application.Compliance, DLP: application.DLP, Provenance: application.Provenance, Limiter: application.Limiter,
-		DB:            application.DB,
 		KnowledgeBase: application.KnowledgeBase, Ingestion: application.Ingestion, Conversation: application.Conversation,
 		Retrieval: application.Retrieval, DataSources: application.DataSources, Projection: application.Projection,
 		Ops: application.Ops, Tenant: application.Tenant, TenantConfig: application.TenantConfig, ConfigHealth: application.ConfigHealth, ConfigPreview: application.ConfigPreview, Queue: application.Queue, Tasks: application.Tasks,

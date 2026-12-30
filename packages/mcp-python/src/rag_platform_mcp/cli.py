@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -84,6 +85,39 @@ def default_base_url(version: str, env: dict[str, str] | None = None) -> str:
     return f"https://github.com/{repo}/releases/download/{tag}"
 
 
+def validate_download_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme == "https":
+        if not parsed.netloc or not host:
+            raise ValueError(f"Invalid download URL (missing host): {url}")
+        return url
+    if scheme == "http" and host in ("localhost", "127.0.0.1", "::1"):
+        return url
+    raise ValueError(
+        f"Refusing insecure download URL {url!r}: only https:// (or http://localhost / http://127.0.0.1 for local dev) is allowed"
+    )
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        orig_scheme = (urllib.parse.urlparse(req.full_url).scheme or "").lower()
+        new_scheme = (urllib.parse.urlparse(newurl).scheme or "").lower()
+        if orig_scheme == "https" and new_scheme != "https":
+            raise ValueError(
+                f"Refusing scheme downgrade redirect from {req.full_url!r} to {newurl!r}"
+            )
+        validate_download_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _urlopen_validated(url: str, timeout: int):
+    validate_download_url(url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(url, timeout=timeout)
+
+
 def ensure_binary(
     env: dict[str, str] | None = None,
     system_name: str | None = None,
@@ -105,14 +139,15 @@ def ensure_binary(
     if target.is_file() and target.stat().st_size > 0:
         return target
 
-    base_url = default_base_url(version, environ)
-    with urllib.request.urlopen(f"{base_url}/SHA256SUMS", timeout=30) as resp:
+    base_url = validate_download_url(default_base_url(version, environ))
+    sums_url = f"{base_url}/SHA256SUMS"
+    with _urlopen_validated(sums_url, timeout=30) as resp:
         sums_text = resp.read().decode("utf-8")
     expected = parse_sha256sums(sums_text).get(asset)
     if not expected:
-        raise RuntimeError(f"SHA256SUMS at {base_url}/SHA256SUMS does not contain {asset}")
+        raise RuntimeError(f"SHA256SUMS at {sums_url} does not contain {asset}")
 
-    with urllib.request.urlopen(f"{base_url}/{asset}", timeout=120) as resp:
+    with _urlopen_validated(f"{base_url}/{asset}", timeout=120) as resp:
         binary_bytes = resp.read()
 
     actual = hashlib.sha256(binary_bytes).hexdigest().lower()

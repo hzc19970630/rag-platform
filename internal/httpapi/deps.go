@@ -27,7 +27,6 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/tenant"
 	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
-	"gorm.io/gorm"
 )
 
 // Each resource handler receives only the services it calls. The transport
@@ -100,9 +99,6 @@ type MiddlewareDeps struct {
 	Limiter       ratelimit.Limiter
 	Ops           *ops.Service
 	Metrics       *observability.Registry
-	// DB is kept on MiddlewareDeps for compatibility; tenant RLS is enforced per
-	// database operation rather than pinning a request-wide transaction.
-	DB *gorm.DB
 }
 
 // MCPRemoteDeps bundles the existing domain services exposed through the
@@ -133,7 +129,6 @@ type RouteDeps struct {
 	DLP           *dlp.Service
 	Provenance    *provenance.Service
 	Limiter       ratelimit.Limiter
-	DB            *gorm.DB
 	KnowledgeBase *knowledgebase.Service
 	Ingestion     *ingestion.Service
 	Conversation  *conversation.Service

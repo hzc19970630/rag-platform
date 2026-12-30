@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
@@ -93,7 +95,7 @@ class RagClient:
             session_id = conversation.get("id", "")
             if not session_id:
                 raise RuntimeError("session creation returned no id")
-        request_id = request_id or f"sdk-{time.time_ns()}"
+        request_id = request_id or f"sdk-{uuid.uuid4().hex}"
         result = AskResult(session_id=session_id, request_id=request_id, content="", status="")
         last_sequence = 0
         complete = False
@@ -162,7 +164,7 @@ class RagClient:
         method, path = OPERATIONS[operation]
         response = self._http.request(
             method,
-            self._url(path.format(**path_args)),
+            self._url(self._format_path(path, path_args)),
             headers=self._headers("application/json"),
             json=json,
             params=params,
@@ -181,15 +183,23 @@ class RagClient:
         method, path = OPERATIONS[operation]
         with self._http.stream(
             method,
-            self._url(path.format(**path_args)),
+            self._url(self._format_path(path, path_args)),
             headers=self._headers("text/event-stream"),
             json=json,
             params=params,
         ) as response:
             if response.status_code >= 300:
+                response.read()
                 self._decode_error(response)
             for event in _iter_sse(response.iter_lines()):
                 handle(event)
+
+    @staticmethod
+    def _format_path(path: str, path_args: dict[str, Any]) -> str:
+        if not path_args:
+            return path
+        escaped = {key: urllib.parse.quote(str(value), safe="") for key, value in path_args.items()}
+        return path.format(**escaped)
 
     def _headers(self, accept: str) -> dict[str, str]:
         return {

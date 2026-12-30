@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -46,6 +47,10 @@ ROW_GROUP_ROWS = max(1000, _env_int("TABLEHOUSE_ROW_GROUP_ROWS", 100000))
 QUERY_TIMEOUT_SECONDS = max(1, _env_int("TABLEHOUSE_QUERY_TIMEOUT_SECONDS", 10))
 MEMORY_MB = max(128, _env_int("TABLEHOUSE_MEMORY_MB", 1024))
 MAX_CONCURRENCY = max(1, _env_int("TABLEHOUSE_MAX_CONCURRENCY", 2))
+MAX_MATERIALIZE_CONCURRENCY = max(1, _env_int("TABLEHOUSE_MAX_MATERIALIZE_CONCURRENCY", MAX_CONCURRENCY))
+MAX_MATERIALIZE_BODY_BYTES = max(1024 * 1024, _env_int("TABLEHOUSE_MAX_MATERIALIZE_BODY_BYTES", 32 * 1024 * 1024))
+MAX_CONTROL_BODY_BYTES = max(4096, _env_int("TABLEHOUSE_MAX_CONTROL_BODY_BYTES", 1024 * 1024))
+AUTH_TOKEN = os.getenv("TABLEHOUSE_AUTH_TOKEN", "").strip()
 MAX_SHEET_ROWS = max(1, _env_int("TABLEHOUSE_MAX_SHEET_ROWS", 5000000))
 SQL_MAX_ROWS = max(1, _env_int("TABLEHOUSE_SQL_MAX_ROWS", 500))
 SQL_MAX_LENGTH = max(200, _env_int("TABLEHOUSE_SQL_MAX_LENGTH", 8000))
@@ -96,8 +101,59 @@ if _SSE_METADATA:
 FILESYSTEM = S3FileSystem(**_S3_KWARGS)
 
 QUERY_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENCY)
+MATERIALIZE_SLOTS = threading.BoundedSemaphore(MAX_MATERIALIZE_CONCURRENCY)
 
 app = FastAPI(title="tablehouse", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def bearer_auth_middleware(request: Request, call_next):
+    token = AUTH_TOKEN
+    if token and not (request.method == "GET" and request.url.path == "/healthz"):
+        auth_header = request.headers.get("authorization", "")
+        scheme, _, supplied = auth_header.partition(" ")
+        if (
+            scheme.lower() != "bearer"
+            or not supplied
+            or not hmac.compare_digest(supplied.strip().encode("utf-8"), token.encode("utf-8"))
+        ):
+            return JSONResponse(
+                status_code=401,
+                content={"error": "unauthorized"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
+
+class _TimedConnection:
+    """Serializes timeout interrupt against connection close so a firing timer
+    cannot race or use-after-close a DuckDB connection."""
+
+    def __init__(self, connection, timeout_seconds):
+        self.connection = connection
+        self._lock = threading.Lock()
+        self._closed = False
+        self._timer = threading.Timer(timeout_seconds, self._on_timeout)
+        self._timer.daemon = True
+
+    def _on_timeout(self):
+        with self._lock:
+            if not self._closed:
+                try:
+                    self.connection.interrupt()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def __enter__(self):
+        self._timer.start()
+        return self.connection
+
+    def __exit__(self, *exc):
+        self._timer.cancel()
+        with self._lock:
+            self._closed = True
+            self.connection.close()
+        return False
 
 
 class RequestError(Exception):
@@ -332,22 +388,20 @@ def _query(body):
         connection.execute("SET autoload_known_extensions=false")
         connection.execute("SET enable_external_access=false")
         connection.register("__sheet", dataset)
-        timer = threading.Timer(QUERY_TIMEOUT_SECONDS, connection.interrupt)
-        timer.start()
-        try:
-            matched = int(connection.execute(f"SELECT count(*) FROM __sheet{where_sql}", where_params).fetchone()[0] or 0)
+    except Exception:
+        connection.close()
+        raise
+    try:
+        with _TimedConnection(connection, QUERY_TIMEOUT_SECONDS) as conn:
+            matched = int(conn.execute(f"SELECT count(*) FROM __sheet{where_sql}", where_params).fetchone()[0] or 0)
             if matched == 0:
                 return {"header": header, "totalRows": manifest.get("rows", 0), "matchedRows": 0, "rows": []}
-            result_table = connection.execute(
+            result_table = conn.execute(
                 f"SELECT {select_cols} FROM __sheet{where_sql}{order_sql} LIMIT {limit}",
                 where_params,
             ).arrow()
-        finally:
-            timer.cancel()
     except duckdb.InterruptException as error:
         raise RequestError(504, "query timeout") from error
-    finally:
-        connection.close()
     return _rows_response(header, manifest, matched, result_table)
 
 
@@ -435,15 +489,19 @@ def _sql_connection(manifest, dataset):
     selects = [f"{_quote(f'c{index}')} AS {_quote(name)}" for index, name in enumerate(columns)]
     selects.append(_quote(ROW_NUMBER_FIELD))
     connection = duckdb.connect()
-    connection.register("__sheet", dataset)
-    connection.execute(f"CREATE VIEW t AS SELECT {', '.join(selects)} FROM __sheet")
-    connection.execute(f"SET memory_limit='{MEMORY_MB}MB'")
-    connection.execute("SET threads=2")
-    connection.execute("SET temp_directory='/tmp'")
-    connection.execute("SET autoinstall_known_extensions=false")
-    connection.execute("SET autoload_known_extensions=false")
-    connection.execute("SET disabled_filesystems='LocalFileSystem,HTTPFileSystem,S3FileSystem'")
-    connection.execute("SET enable_external_access=false")
+    try:
+        connection.register("__sheet", dataset)
+        connection.execute(f"CREATE VIEW t AS SELECT {', '.join(selects)} FROM __sheet")
+        connection.execute(f"SET memory_limit='{MEMORY_MB}MB'")
+        connection.execute("SET threads=2")
+        connection.execute("SET temp_directory='/tmp'")
+        connection.execute("SET autoinstall_known_extensions=false")
+        connection.execute("SET autoload_known_extensions=false")
+        connection.execute("SET disabled_filesystems='LocalFileSystem,HTTPFileSystem,S3FileSystem'")
+        connection.execute("SET enable_external_access=false")
+    except Exception:
+        connection.close()
+        raise
     return connection
 
 
@@ -467,28 +525,35 @@ def _run_sql(body):
     )
     connection = _sql_connection(manifest, dataset)
     started = time.monotonic()
-    timer = threading.Timer(SQL_TIMEOUT_SECONDS, connection.interrupt)
-    timer.start()
+    wrapped_sql = f"(\n{sql}\n) AS __q"
     try:
-        cursor = connection.execute(f"SELECT * FROM ({sql}) AS __q LIMIT 0", params)
-        columns = [{"name": item[0], "type": str(item[1] or "").upper()} for item in cursor.description or []]
-        total = int(connection.execute(f"SELECT count(*) FROM ({sql}) AS __q", params).fetchone()[0] or 0)
-        rows = []
-        if not preview:
-            result = connection.execute(f"SELECT * FROM ({sql}) AS __q LIMIT {limit}", params)
-            rows = [[_json_value(value) for value in row] for row in result.fetchall()]
+        with _TimedConnection(connection, SQL_TIMEOUT_SECONDS) as conn:
+            if preview:
+                cursor = conn.execute(f"SELECT * FROM {wrapped_sql} LIMIT 0", params)
+                columns = [{"name": item[0], "type": str(item[1] or "").upper()} for item in cursor.description or []]
+                total = int(conn.execute(f"SELECT count(*) FROM {wrapped_sql}", params).fetchone()[0] or 0)
+                rows = []
+                truncated = total > limit
+            else:
+                result = conn.execute(f"SELECT * FROM {wrapped_sql} LIMIT {limit + 1}", params)
+                columns = [{"name": item[0], "type": str(item[1] or "").upper()} for item in result.description or []]
+                fetched = result.fetchall()
+                truncated = len(fetched) > limit
+                if truncated:
+                    fetched = fetched[:limit]
+                    total = int(conn.execute(f"SELECT count(*) FROM {wrapped_sql}", params).fetchone()[0] or 0)
+                else:
+                    total = len(fetched)
+                rows = [[_json_value(value) for value in row] for row in fetched]
         return {
             "columns": columns, "rows": rows, "preview": preview,
-            "rowCount": total, "returnedRows": len(rows), "truncated": total > limit,
+            "rowCount": total, "returnedRows": len(rows), "truncated": truncated,
             "elapsedMs": int((time.monotonic() - started) * 1000),
         }
     except duckdb.InterruptException as error:
         raise RequestError(504, "query timeout") from error
     except duckdb.Error as error:
         raise RequestError(400, f"invalid sql: {str(error)[:200]}") from error
-    finally:
-        timer.cancel()
-        connection.close()
 
 
 @app.get("/healthz")
@@ -592,11 +657,41 @@ def _translate(error):
     return JSONResponse(status_code=500, content={"error": str(error)[:200]})
 
 
+async def _read_bounded_json(request: Request, max_bytes: int):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > max_bytes:
+                raise RequestError(413, "request body too large")
+        except ValueError:
+            pass
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise RequestError(413, "request body too large")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RequestError(400, f"invalid json: {str(error)[:120]}") from error
+    if not isinstance(body, dict):
+        raise RequestError(400, "json object body is required")
+    return body
+
+
 @app.post("/materialize/rows")
 async def materialize_rows(request: Request):
     try:
-        body = await request.json()
-        return await run_in_threadpool(_materialize_batch, body)
+        if not MATERIALIZE_SLOTS.acquire(blocking=False):
+            return JSONResponse(status_code=429, content={"error": "tablehouse busy"})
+        try:
+            body = await _read_bounded_json(request, MAX_MATERIALIZE_BODY_BYTES)
+            return await run_in_threadpool(_materialize_batch, body)
+        finally:
+            MATERIALIZE_SLOTS.release()
     except Exception as error:  # noqa: BLE001 - internal failures must not leak details
         return _translate(error)
 
@@ -604,7 +699,7 @@ async def materialize_rows(request: Request):
 @app.post("/materialize/finish")
 async def materialize_finish(request: Request):
     try:
-        body = await request.json()
+        body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
         return await run_in_threadpool(_finish_existing, body)
     except Exception as error:  # noqa: BLE001
         return _translate(error)
@@ -613,7 +708,7 @@ async def materialize_finish(request: Request):
 @app.post("/materialize/version/clear")
 async def materialize_clear(request: Request):
     try:
-        body = await request.json()
+        body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
         return await run_in_threadpool(_clear_version, body)
     except Exception as error:  # noqa: BLE001
         return _translate(error)

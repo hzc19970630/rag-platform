@@ -69,3 +69,44 @@ def test_forbidden_knowledge_base() -> None:
             api.search("hello", "kb-forbidden")
         assert error.value.status == 403
         assert error.value.code == "forbidden"
+
+
+def test_stream_error_reads_unread_stream_body() -> None:
+    class UnreadErrorStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"error":"rate_limited","message":"slow down"}'
+
+    def stream_err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, stream=UnreadErrorStream(), headers={"content-type": "application/json"})
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(stream_err_handler)) as api:
+        with pytest.raises(RagApiError) as error:
+            api.ask("hello", session_id="s1", request_id="req-err")
+        assert error.value.status == 429
+        assert error.value.code == "rate_limited"
+        assert error.value.message == "slow down"
+
+
+def test_path_args_escaped_and_uuid_request_id() -> None:
+    seen_raw_paths: list[bytes] = []
+    seen_req_ids: list[str] = []
+
+    def inspect_handler(request: httpx.Request) -> httpx.Response:
+        seen_raw_paths.append(request.url.raw_path)
+        if request.url.path.endswith("/messages"):
+            body = json.loads(request.content.decode())
+            seen_req_ids.append(body["requestId"])
+            return httpx.Response(200, content=SSE, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"ok": True})
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(inspect_handler)) as api:
+        api.get_document_status("doc/1?x=2#frag")
+        api.get_citation("../chunk/9")
+        res = api.ask("hi", session_id="ses/1")
+
+    assert seen_raw_paths[0] == b"/api/v1/documents/doc%2F1%3Fx%3D2%23frag/status"
+    assert seen_raw_paths[1] == b"/api/v1/chunks/..%2Fchunk%2F9"
+    assert seen_raw_paths[2] == b"/api/v1/sessions/ses%2F1/messages"
+    assert len(seen_req_ids) == 1
+    assert seen_req_ids[0].startswith("sdk-") and len(seen_req_ids[0]) == 36
+    assert res.request_id == seen_req_ids[0]

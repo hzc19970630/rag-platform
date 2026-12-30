@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ensureBinary, parseSha256Sums, resolveAssetName } from "../bin/rag-mcp.mjs";
+import { ensureBinary, parseSha256Sums, resolveAssetName, validateDownloadUrl } from "../bin/rag-mcp.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.resolve(here, "..", "bin", "rag-mcp.mjs");
@@ -78,6 +78,77 @@ test("downloads binary, verifies SHA-256, rejects tampered sums, and does not pe
     const content = await fsp.readFile(path.join(cacheDir, name));
     assert.equal(content.includes("rk_secret_never_persist"), false);
   }
+});
+
+test("rejects insecure download URLs and unsafe redirects", async (t) => {
+  assert.equal(validateDownloadUrl("https://github.com/org/repo/releases"), "https://github.com/org/repo/releases");
+  assert.equal(validateDownloadUrl("http://localhost:8080/releases"), "http://localhost:8080/releases");
+  assert.equal(validateDownloadUrl("http://127.0.0.1:9000/releases"), "http://127.0.0.1:9000/releases");
+  assert.equal(validateDownloadUrl("http://[::1]:9000/releases"), "http://[::1]:9000/releases");
+
+  const cacheDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rag-mcp-url-test-"));
+  t.after(() => fsp.rm(cacheDir, { recursive: true, force: true }));
+
+  for (const badUrl of [
+    "file:///etc/passwd",
+    "ftp://example.com/releases",
+    "http://evil.example.com/releases",
+    "http://localhost.evil.com/releases",
+    "not-a-url",
+  ]) {
+    assert.throws(() => validateDownloadUrl(badUrl));
+    await assert.rejects(
+      () => ensureBinary({ env: { RAG_MCP_VERSION: "v0.5.0", RAG_MCP_CACHE_DIR: cacheDir, RAG_MCP_DOWNLOAD_BASE_URL: badUrl } }),
+      /insecure download URL|Invalid download URL/
+    );
+  }
+
+  // Redirect from local dev server to remote non-HTTPS host must be refused before following.
+  const redirServer = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: "http://evil.example.com/SHA256SUMS" });
+    res.end();
+  });
+  await new Promise((resolve) => redirServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => redirServer.close());
+  const redirPort = redirServer.address().port;
+  await assert.rejects(
+    () => ensureBinary({
+      env: {
+        RAG_MCP_VERSION: "v0.5.0",
+        RAG_MCP_CACHE_DIR: cacheDir,
+        RAG_MCP_DOWNLOAD_BASE_URL: `http://127.0.0.1:${redirPort}`,
+      },
+    }),
+    /Refusing insecure download URL/
+  );
+});
+
+test("executes CLI when invoked through an npm/npx symlink", async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rag-mcp-symlink-test-"));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+
+  const symlinkPath = path.join(tmpDir, "rag-mcp");
+  await fsp.symlink(cliPath, symlinkPath);
+
+  const stubBin = path.join(tmpDir, "stub-rag-mcp.sh");
+  await fsp.writeFile(stubBin, "#!/bin/sh\necho symlink-ok \"$@\"\n", { mode: 0o755 });
+  await fsp.chmod(stubBin, 0o755);
+
+  const { code, stdout, stderr } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [symlinkPath, "--version"], {
+      env: { ...process.env, RAG_MCP_BINARY: stubBin },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (c) => { out += c.toString("utf8"); });
+    child.stderr.on("data", (c) => { err += c.toString("utf8"); });
+    child.on("error", reject);
+    child.on("exit", (exitCode) => resolve({ code: exitCode, stdout: out, stderr: err }));
+  });
+
+  assert.equal(code, 0, `stderr=${stderr}`);
+  assert.equal(stdout.trim(), "symlink-ok --version");
 });
 
 test("executes real rag-mcp binary via wrapper and completes MCP initialize + tools/list", async (t) => {

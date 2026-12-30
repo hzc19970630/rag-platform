@@ -13,7 +13,7 @@ import (
 func RegisterRoutes(router *gin.Engine, cfg config.Config, deps RouteDeps, logger *slog.Logger) {
 	mw := MiddlewareDeps{
 		Identity: deps.Identity, Authorization: deps.Authorization, Limiter: deps.Limiter,
-		Ops: deps.Ops, Metrics: deps.Metrics, DB: deps.DB,
+		Ops: deps.Ops, Metrics: deps.Metrics,
 	}
 	api := router.Group("/api/v1")
 	protected := api.Group("")

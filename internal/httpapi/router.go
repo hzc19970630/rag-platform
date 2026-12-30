@@ -2,6 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -60,7 +63,7 @@ func NewRouterWithChecks(cfg config.Config, logger *slog.Logger, registry *obser
 	r.Use(gin.CustomRecovery(func(c *gin.Context, recovered any) {
 		logger.Error("http_panic", "path", c.Request.URL.Path, "panic", recovered)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal_server_error"})
-	}), tracingMiddleware(), corsMiddleware(cfg), requestLogger(logger), metricsMiddleware(registry), csrfProtection(cfg), requestBodyLimitForConfig(cfg, maxJSONRequestBodyBytes), requestDeadline(cfg))
+	}), requestIDMiddleware(), tracingMiddleware(), corsMiddleware(cfg), requestLogger(logger), metricsMiddleware(registry), csrfProtection(cfg), requestBodyLimitForConfig(cfg, maxJSONRequestBodyBytes), requestDeadline(cfg))
 
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -122,7 +125,33 @@ func NewRouterWithChecks(cfg config.Config, logger *slog.Logger, registry *obser
 	return r
 }
 
+func requestIDMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		requestID := sanitizeHeaderValue(c.GetHeader("X-Request-ID"), 128)
+		if requestID == "" {
+			requestID = newRequestID()
+			c.Request.Header.Set("X-Request-ID", requestID)
+		} else if requestID != c.GetHeader("X-Request-ID") {
+			c.Request.Header.Set("X-Request-ID", requestID)
+		}
+		c.Header("X-Request-ID", requestID)
+		c.Next()
+	}
+}
+
+func newRequestID() string {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("req-%d", time.Now().UnixNano())
+	}
+	return "req-" + hex.EncodeToString(raw[:])
+}
+
 func corsMiddleware(cfg config.Config) gin.HandlerFunc {
+	allowHeaders := "Content-Type, Idempotency-Key, X-Request-ID, X-Trace-ID, Authorization, X-MCP-Tool, X-MCP-Client, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID"
+	if cfg.Auth.DevAuthEnabled && (cfg.AppEnv == "development" || cfg.AppEnv == "test") {
+		allowHeaders = "Content-Type, Idempotency-Key, X-Dev-User-ID, X-Dev-Tenant-ID, X-Request-ID, X-Trace-ID, Authorization, X-MCP-Tool, X-MCP-Client, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID"
+	}
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
 		if origin != "" && corsOriginAllowed(origin, c.Request.Host, cfg) {
@@ -130,7 +159,7 @@ func corsMiddleware(cfg config.Config) gin.HandlerFunc {
 			c.Header("Access-Control-Allow-Credentials", "true")
 			c.Header("Vary", "Origin")
 		}
-		c.Header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, X-Dev-User-ID, X-Dev-Tenant-ID, X-Request-ID, X-Trace-ID, Authorization, X-MCP-Tool, X-MCP-Client, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
+		c.Header("Access-Control-Allow-Headers", allowHeaders)
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id, X-Audit-Export-SHA256, X-Audit-Export-Digest-Alg, X-Audit-Export-Digest, X-Audit-Export-Signature, X-Audit-Export-Algorithm, X-Audit-Export-Key-ID, X-Audit-Export-Count, X-Audit-Chain-Head-Seq, X-Audit-Chain-Head-Hash, X-Audit-Export-Truncated, X-Provenance-Format, X-Provenance-SHA256, X-Provenance-Digest-Alg, X-Provenance-Digest, X-Provenance-Signature, X-Provenance-Algorithm, X-Provenance-Key-ID, X-Provenance-Node-Count, X-Provenance-Generated-At")
 		if c.Request.Method == http.MethodOptions {

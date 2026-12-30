@@ -16,7 +16,13 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from rag_platform_mcp.cli import ensure_binary, parse_sha256sums, resolve_asset_name
+from rag_platform_mcp.cli import (
+    _SafeRedirectHandler,
+    ensure_binary,
+    parse_sha256sums,
+    resolve_asset_name,
+    validate_download_url,
+)
 
 
 class LauncherTests(unittest.TestCase):
@@ -78,6 +84,51 @@ class LauncherTests(unittest.TestCase):
             files = list(Path(tmp).iterdir())
             self.assertEqual([f.name for f in files], [asset])
             self.assertNotIn(b"rk_secret_never_persist", bin_path.read_bytes())
+
+    def test_rejects_insecure_download_url_schemes(self) -> None:
+        self.assertEqual(validate_download_url("https://github.com/org/repo/releases"), "https://github.com/org/repo/releases")
+        self.assertEqual(validate_download_url("http://localhost:8080/releases"), "http://localhost:8080/releases")
+        self.assertEqual(validate_download_url("http://127.0.0.1:9000/releases"), "http://127.0.0.1:9000/releases")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_url in (
+                "file:///etc/passwd",
+                "ftp://example.com/releases",
+                "http://evil.example.com/releases",
+                "https:///missing-host",
+            ):
+                with self.assertRaises(ValueError):
+                    validate_download_url(bad_url)
+                with self.assertRaises(ValueError):
+                    ensure_binary(
+                        env={
+                            "RAG_MCP_VERSION": "v0.5.0",
+                            "RAG_MCP_CACHE_DIR": tmp,
+                            "RAG_MCP_DOWNLOAD_BASE_URL": bad_url,
+                        }
+                    )
+
+        # Redirects from HTTPS must never downgrade to HTTP (even loopback) or file://.
+        import urllib.request
+
+        handler = _SafeRedirectHandler()
+        https_req = urllib.request.Request("https://github.com/org/repo/releases/download/v0.5.0/SHA256SUMS")
+        for downgrade_url in (
+            "http://127.0.0.1:8080/internal-admin",
+            "http://localhost:9000/secret",
+            "http://evil.example.com/payload",
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(ValueError):
+                handler.redirect_request(https_req, None, 302, "Found", {}, downgrade_url)
+
+        # Normal HTTPS -> HTTPS redirect remains allowed.
+        redirected = handler.redirect_request(
+            https_req, None, 302, "Found", {}, "https://objects.githubusercontent.com/release/SHA256SUMS"
+        )
+        self.assertIsNotNone(redirected)
+        assert redirected is not None
+        self.assertEqual(redirected.full_url, "https://objects.githubusercontent.com/release/SHA256SUMS")
 
     def test_live_binary_stdio_tools_list(self) -> None:
         real_bin = os.environ.get("RAG_MCP_TEST_BINARY", "").strip()

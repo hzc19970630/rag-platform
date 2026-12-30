@@ -364,10 +364,40 @@ func registerPolicyAndTelemetryMiddleware(server *mcp.Server, backend Backend, h
 
 			case "resources/read":
 				toolLabel := mcptools.TelemetryResourceDocument
+				rawURI := ""
 				if readReq, ok := req.(*mcp.ReadResourceRequest); ok && readReq.Params != nil {
-					toolLabel = resourceTelemetryLabel(readReq.Params.URI)
+					rawURI = readReq.Params.URI
+					toolLabel = resourceTelemetryLabel(rawURI)
 				}
 				return runObservedCall(ctx, toolLabel, clientName, hooks, func(callCtx context.Context) (mcp.Result, error) {
+					identity, err := backend.LoadIdentity(callCtx)
+					if err != nil {
+						recordCallError(callCtx, err)
+						return nil, err
+					}
+					if identity.Available && len(identity.AllowedMCPTools) > 0 {
+						requiredTool := requiredToolForResourceURI(rawURI)
+						if requiredTool == "" || !mcptools.AllowsTool(identity.AllowedMCPTools, requiredTool) {
+							deniedTarget := requiredTool
+							if deniedTarget == "" {
+								deniedTarget = toolLabel
+							}
+							if hooks.OnDenied != nil {
+								hooks.OnDenied(callCtx, deniedTarget)
+							}
+							deniedMsg := fmt.Sprintf("rag api 403 forbidden: mcp tool %q is not allowed by this API key", requiredTool)
+							if requiredTool == "" {
+								deniedMsg = fmt.Sprintf("rag api 403 forbidden: resource %q is not allowed by this API key", rawURI)
+							}
+							deniedErr := &StatusError{
+								Status:  403,
+								Code:    "forbidden",
+								Message: deniedMsg,
+							}
+							recordCallError(callCtx, deniedErr)
+							return nil, deniedErr
+						}
+					}
 					res, err := next(callCtx, method, req)
 					if err != nil {
 						recordCallError(callCtx, err)

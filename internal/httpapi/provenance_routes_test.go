@@ -63,7 +63,7 @@ func TestProvenanceRoutesEndToEnd(t *testing.T) {
 
 	router := gin.New()
 	RegisterRoutes(router, config.Config{AppEnv: "development", Auth: config.AuthConfig{DevAuthEnabled: true}}, RouteDeps{
-		Identity: idSvc, Authorization: authzSvc, Provenance: provSvc, DB: db,
+		Identity: idSvc, Authorization: authzSvc, Provenance: provSvc,
 	}, slog.Default())
 
 	doReq := func(path string) *httptest.ResponseRecorder {

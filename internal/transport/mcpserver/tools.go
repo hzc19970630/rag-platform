@@ -144,133 +144,129 @@ type setFolderACLInput struct {
 	Confirm  bool   `json:"confirm,omitempty" jsonschema:"explicit confirmation required to execute the write; when false or omitted, returns a dry-run preview without modifying data"`
 }
 
+// addObservedTool registers one MCP tool with uniform telemetry context
+// attachment and error outcome recording so individual tool handlers only
+// express validation and backend invocation logic.
+func addObservedTool[In any](
+	server *mcp.Server,
+	tool *mcp.Tool,
+	handler func(ctx context.Context, in In) (any, error),
+) {
+	toolName := tool.Name
+	mcp.AddTool(server, tool, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
+		ctx = WithTelemetry(ctx, toolName, req.ClientInfo())
+		out, err := handler(ctx, in)
+		if err != nil {
+			recordCallError(ctx, err)
+			return nil, nil, err
+		}
+		return nil, out, nil
+	})
+}
+
 func registerTools(server *mcp.Server, backend Backend) {
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.ListKnowledgeBases,
 		Description: "List knowledge bases visible to the configured credential.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, _ listKnowledgeBasesInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.ListKnowledgeBases, req.ClientInfo())
+	}, func(ctx context.Context, _ listKnowledgeBasesInput) (any, error) {
 		output, _, err := backend.ListKnowledgeBases(ctx)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"knowledgeBases": output}, nil
+		return map[string]any{"knowledgeBases": output}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.ListDocuments,
 		Description: "List documents in one knowledge base with their processing status and current version. Read-only and cursor-paginated.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in listDocumentsInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.ListDocuments, req.ClientInfo())
+	}, func(ctx context.Context, in listDocumentsInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if in.Limit < 0 {
-			err := fmt.Errorf("limit must be non-negative")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("limit must be non-negative")
 		}
 		page, err := backend.ListDocuments(ctx, kbID, strings.TrimSpace(in.Cursor), in.Limit)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"documentPage": page}, nil
+		return map[string]any{"documentPage": page}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.ListFolders,
 		Description: "List authorized folders inside one knowledge base, ordered by path.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in kbOnlyInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.ListFolders, req.ClientInfo())
+	}, func(ctx context.Context, in kbOnlyInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		folders, err := backend.ListFolders(ctx, kbID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"folders": folders}, nil
+		return map[string]any{"folders": folders}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.ListTags,
 		Description: "List manual tags defined inside one knowledge base.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in kbOnlyInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.ListTags, req.ClientInfo())
+	}, func(ctx context.Context, in kbOnlyInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		tags, err := backend.ListTags(ctx, kbID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"tags": tags}, nil
+		return map[string]any{"tags": tags}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.GetDocument,
 		Description: "Read one document's metadata, current version and pipeline stages.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.GetDocument, req.ClientInfo())
+	}, func(ctx context.Context, in documentInput) (any, error) {
 		docID, err := requireCleanSegment("documentId", in.DocumentID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		document, err := backend.GetDocument(ctx, docID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"document": document}, nil
+		return map[string]any{"document": document}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.GetDocumentContent,
 		Description: "Read the parsed content preview (normalized blocks) for one document. Only available after the current version reaches EVIDENCE_READY.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.GetDocumentContent, req.ClientInfo())
+	}, func(ctx context.Context, in documentInput) (any, error) {
 		docID, err := requireCleanSegment("documentId", in.DocumentID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		content, err := backend.GetDocumentContent(ctx, docID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"content": content}, nil
+		return map[string]any{"content": content}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.Search,
 		Description: "Retrieve authorized evidence chunks from one knowledge base. Returns chunk ids, document ids, quotes and source locations.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.Search, req.ClientInfo())
+	}, func(ctx context.Context, in searchInput) (any, error) {
 		if strings.TrimSpace(in.Query) == "" {
-			err := fmt.Errorf("query is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("query is required")
 		}
 		if err := validateSearchBounds(in.TopK, in.ContextTokenLimit, nil); err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		evidence, err := backend.Search(ctx, SearchParams{
 			Query:             in.Query,
@@ -280,35 +276,28 @@ func registerTools(server *mcp.Server, backend Backend) {
 			ContextTokenLimit: in.ContextTokenLimit,
 		})
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"evidence": evidence}, nil
+		return map[string]any{"evidence": evidence}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.SearchFederated,
 		Description: "Retrieve and fuse authorized evidence chunks across multiple knowledge bases in one call. Omit knowledgeBaseIds to search every knowledge base authorized for this credential (up to 20). Preserves per-KB provenance and folder ACL boundaries.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in searchFederatedInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.SearchFederated, req.ClientInfo())
+	}, func(ctx context.Context, in searchFederatedInput) (any, error) {
 		if strings.TrimSpace(in.Query) == "" {
-			err := fmt.Errorf("query is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("query is required")
 		}
 		if err := validateSearchBounds(in.TopK, in.ContextTokenLimit, in.MaxPerKnowledgeBase); err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		kbIDs, err := normalizeIDList("knowledgeBaseIds", in.KnowledgeBaseIDs, maxFederatedKnowledgeBases, false)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		tagIDs, err := normalizeIDList("tagIds", in.TagIDs, maxMCPWriteBatchTags, false)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		evidence, err := backend.Search(ctx, SearchParams{
 			Query:                      in.Query,
@@ -321,29 +310,23 @@ func registerTools(server *mcp.Server, backend Backend) {
 			DedupeAcrossKnowledgeBases: in.DedupeAcrossKnowledgeBases,
 		})
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"evidence": evidence}, nil
+		return map[string]any{"evidence": evidence}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.Ask,
 		Description: "Ask a question against a knowledge base and return the final answer with validated citations. Creates a session when sessionId is absent.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in askInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.Ask, req.ClientInfo())
+	}, func(ctx context.Context, in askInput) (any, error) {
 		if strings.TrimSpace(in.Question) == "" {
-			err := fmt.Errorf("question is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("question is required")
 		}
 		sessionID := strings.TrimSpace(in.SessionID)
 		if sessionID != "" {
 			clean, ok := CleanPathSegment(sessionID)
 			if !ok {
-				err := fmt.Errorf("invalid sessionId %q", in.SessionID)
-				recordCallError(ctx, err)
-				return nil, nil, err
+				return nil, fmt.Errorf("invalid sessionId %q", in.SessionID)
 			}
 			sessionID = clean
 		}
@@ -352,8 +335,7 @@ func registerTools(server *mcp.Server, backend Backend) {
 			var err error
 			kbID, err = resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 			if err != nil {
-				recordCallError(ctx, err)
-				return nil, nil, err
+				return nil, err
 			}
 		}
 		result, err := backend.Ask(ctx, AskParams{
@@ -364,14 +346,13 @@ func registerTools(server *mcp.Server, backend Backend) {
 			RequestID:       strings.TrimSpace(in.RequestID),
 		})
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		citations := result.Citations
 		if citations == nil {
 			citations = []any{}
 		}
-		return nil, map[string]any{
+		return map[string]any{
 			"sessionId": result.SessionID,
 			"requestId": result.RequestID,
 			"content":   result.Content,
@@ -380,40 +361,34 @@ func registerTools(server *mcp.Server, backend Backend) {
 		}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.GetDocumentStatus,
 		Description: "Read a document's processing status, current version and pipeline stages.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in documentStatusInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.GetDocumentStatus, req.ClientInfo())
+	}, func(ctx context.Context, in documentStatusInput) (any, error) {
 		docID, err := requireCleanSegment("documentId", in.DocumentID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		status, err := backend.GetDocumentStatus(ctx, docID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"documentStatus": status}, nil
+		return map[string]any{"documentStatus": status}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.GetCitation,
 		Description: "Read the source chunk behind a search result or answer citation. The server re-checks document authorization.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in citationInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.GetCitation, req.ClientInfo())
+	}, func(ctx context.Context, in citationInput) (any, error) {
 		chunkID, err := requireCleanSegment("chunkId", in.ChunkID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		chunk, err := backend.GetCitation(ctx, chunkID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"chunk": chunk}, nil
+		return map[string]any{"chunk": chunk}, nil
 	})
 
 	registerTableTools(server, backend)
@@ -431,113 +406,90 @@ func registerTableTools(server *mcp.Server, backend Backend) {
 			schema      any
 		}{description: spec.Description, schema: spec.InputSchema}
 	}
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name: builtin.ListTables, Description: specs[builtin.ListTables].description,
 		InputSchema: specs[builtin.ListTables].schema,
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in tableListInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, builtin.ListTables, req.ClientInfo())
+	}, func(ctx context.Context, in tableListInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		items, err := backend.ListTables(ctx, kbID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		out := make([]any, 0, len(items))
 		for _, item := range items {
 			out = append(out, item)
 		}
-		return nil, map[string]any{"tables": out}, nil
+		return map[string]any{"tables": out}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name: builtin.TableSchema, Description: specs[builtin.TableSchema].description,
 		InputSchema: specs[builtin.TableSchema].schema,
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in tableSchemaInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, builtin.TableSchema, req.ClientInfo())
+	}, func(ctx context.Context, in tableSchemaInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		assetID := strings.TrimPrefix(strings.TrimSpace(in.AssetID), "asset://")
 		if assetID == "" {
-			err := fmt.Errorf("assetId is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("assetId is required")
 		}
 		items, err := backend.ListTables(ctx, kbID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		for _, item := range items {
 			if fmt.Sprint(item["id"]) == assetID {
-				return nil, map[string]any{"table": item}, nil
+				return map[string]any{"table": item}, nil
 			}
 		}
-		err = &StatusError{Status: 404, Code: "not_found", Message: fmt.Sprintf("table asset %q not found", assetID)}
-		recordCallError(ctx, err)
-		return nil, nil, err
+		return nil, &StatusError{Status: 404, Code: "not_found", Message: fmt.Sprintf("table asset %q not found", assetID)}
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name: builtin.TableQuery, Description: specs[builtin.TableQuery].description,
 		InputSchema: specs[builtin.TableQuery].schema,
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in tableQueryInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, builtin.TableQuery, req.ClientInfo())
+	}, func(ctx context.Context, in tableQueryInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if strings.TrimSpace(in.Question) == "" {
-			err := fmt.Errorf("question is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("question is required")
 		}
 		output, err := backend.QueryTable(ctx, kbID, in.Question, strings.TrimPrefix(strings.TrimSpace(in.AssetID), "asset://"))
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"tableQuery": output}, nil
+		return map[string]any{"tableQuery": output}, nil
 	})
 }
 
 func registerWriteTools(server *mcp.Server, backend Backend) {
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.UploadDocument,
 		Description: "Upload an inline UTF-8 text/markdown/csv/html document to a knowledge base (controlled write; requires MCP_WRITE_TOOLS_ENABLED=true, mcp:write + knowledge_base:write, and confirm=true). Omit confirm or set confirm=false for a dry-run preview.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in uploadDocumentInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.UploadDocument, req.ClientInfo())
+	}, func(ctx context.Context, in uploadDocumentInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		filename, mimeType, err := validateInlineFilename(in.Filename)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if strings.TrimSpace(in.Content) == "" {
-			err := fmt.Errorf("content is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("content is required")
 		}
 		if !utf8.ValidString(in.Content) {
-			err := fmt.Errorf("content must be valid UTF-8 text")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("content must be valid UTF-8 text")
 		}
 		identity, err := backend.LoadIdentity(ctx)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		maxBytes := identity.WriteMaxUploadBytes
 		if maxBytes <= 0 {
@@ -545,22 +497,18 @@ func registerWriteTools(server *mcp.Server, backend Backend) {
 		}
 		contentBytes := []byte(in.Content)
 		if int64(len(contentBytes)) > maxBytes {
-			err := fmt.Errorf("content size %d bytes exceeds MCP upload limit of %d bytes", len(contentBytes), maxBytes)
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("content size %d bytes exceeds MCP upload limit of %d bytes", len(contentBytes), maxBytes)
 		}
 		folderID, err := optionalCleanSegment("folderId", in.FolderID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		documentID, err := optionalCleanSegment("documentId", in.DocumentID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if !in.Confirm {
-			return nil, confirmationPreview(mcptools.UploadDocument, map[string]any{
+			return confirmationPreview(mcptools.UploadDocument, map[string]any{
 				"knowledgeBaseId": kbID,
 				"filename":        filename,
 				"mimeType":        mimeType,
@@ -579,35 +527,29 @@ func registerWriteTools(server *mcp.Server, backend Backend) {
 			IdempotencyKey:  strings.TrimSpace(in.IdempotencyKey),
 		})
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"confirmed": true, "upload": result}, nil
+		return map[string]any{"confirmed": true, "upload": result}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.CreateFolder,
 		Description: "Create a folder inside a knowledge base (controlled write; requires confirm=true). Omit confirm for a dry-run preview.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in createFolderInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.CreateFolder, req.ClientInfo())
+	}, func(ctx context.Context, in createFolderInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		name := strings.TrimSpace(in.Name)
 		if name == "" {
-			err := fmt.Errorf("name is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("name is required")
 		}
 		parentID, err := optionalCleanSegment("parentId", in.ParentID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if !in.Confirm {
-			return nil, confirmationPreview(mcptools.CreateFolder, map[string]any{
+			return confirmationPreview(mcptools.CreateFolder, map[string]any{
 				"knowledgeBaseId": kbID,
 				"name":            name,
 				"parentId":        parentID,
@@ -615,34 +557,29 @@ func registerWriteTools(server *mcp.Server, backend Backend) {
 		}
 		folder, err := backend.CreateFolder(ctx, kbID, name, parentID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"confirmed": true, "folder": folder}, nil
+		return map[string]any{"confirmed": true, "folder": folder}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.MoveDocuments,
 		Description: "Move 1 to 20 documents into a target folder or root without re-parsing (controlled write; requires confirm=true). Omit confirm for a dry-run preview.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in moveDocumentsInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.MoveDocuments, req.ClientInfo())
+	}, func(ctx context.Context, in moveDocumentsInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		docIDs, err := normalizeIDList("documentIds", in.DocumentIDs, maxMCPWriteBatchDocuments, true)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		folderID, err := optionalCleanSegment("folderId", in.FolderID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if !in.Confirm {
-			return nil, confirmationPreview(mcptools.MoveDocuments, map[string]any{
+			return confirmationPreview(mcptools.MoveDocuments, map[string]any{
 				"knowledgeBaseId": kbID,
 				"documentIds":     docIDs,
 				"affectedCount":   len(docIDs),
@@ -651,64 +588,54 @@ func registerWriteTools(server *mcp.Server, backend Backend) {
 		}
 		results, err := backend.MoveDocuments(ctx, kbID, docIDs, folderID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"confirmed": true, "results": results}, nil
+		return map[string]any{"confirmed": true, "results": results}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.CreateTag,
 		Description: "Create a manual tag inside a knowledge base (controlled write; requires confirm=true). Omit confirm for a dry-run preview.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in createTagInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.CreateTag, req.ClientInfo())
+	}, func(ctx context.Context, in createTagInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		name := strings.TrimSpace(in.Name)
 		if name == "" {
-			err := fmt.Errorf("name is required")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("name is required")
 		}
 		if !in.Confirm {
-			return nil, confirmationPreview(mcptools.CreateTag, map[string]any{
+			return confirmationPreview(mcptools.CreateTag, map[string]any{
 				"knowledgeBaseId": kbID,
 				"name":            name,
 			}), nil
 		}
 		tag, err := backend.CreateTag(ctx, kbID, name)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"confirmed": true, "tag": tag}, nil
+		return map[string]any{"confirmed": true, "tag": tag}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.TagDocuments,
 		Description: "Attach manual tags to 1 to 20 documents inside a knowledge base (controlled write; requires confirm=true). Omit confirm for a dry-run preview.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in tagDocumentsInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.TagDocuments, req.ClientInfo())
+	}, func(ctx context.Context, in tagDocumentsInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		docIDs, err := normalizeIDList("documentIds", in.DocumentIDs, maxMCPWriteBatchDocuments, true)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		tagIDs, err := normalizeIDList("tagIds", in.TagIDs, maxMCPWriteBatchTags, true)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if !in.Confirm {
-			return nil, confirmationPreview(mcptools.TagDocuments, map[string]any{
+			return confirmationPreview(mcptools.TagDocuments, map[string]any{
 				"knowledgeBaseId": kbID,
 				"documentIds":     docIDs,
 				"tagIds":          tagIDs,
@@ -717,34 +644,29 @@ func registerWriteTools(server *mcp.Server, backend Backend) {
 		}
 		results, err := backend.TagDocuments(ctx, kbID, docIDs, tagIDs)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"confirmed": true, "results": results}, nil
+		return map[string]any{"confirmed": true, "results": results}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.UntagDocuments,
 		Description: "Remove manual tags from 1 to 20 documents inside a knowledge base (controlled write; requires confirm=true). Omit confirm for a dry-run preview.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in tagDocumentsInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.UntagDocuments, req.ClientInfo())
+	}, func(ctx context.Context, in tagDocumentsInput) (any, error) {
 		kbID, err := resolveKnowledgeBaseID(ctx, backend, in.KnowledgeBaseID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		docIDs, err := normalizeIDList("documentIds", in.DocumentIDs, maxMCPWriteBatchDocuments, true)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		tagIDs, err := normalizeIDList("tagIds", in.TagIDs, maxMCPWriteBatchTags, true)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		if !in.Confirm {
-			return nil, confirmationPreview(mcptools.UntagDocuments, map[string]any{
+			return confirmationPreview(mcptools.UntagDocuments, map[string]any{
 				"knowledgeBaseId": kbID,
 				"documentIds":     docIDs,
 				"tagIds":          tagIDs,
@@ -753,44 +675,36 @@ func registerWriteTools(server *mcp.Server, backend Backend) {
 		}
 		results, err := backend.UntagDocuments(ctx, kbID, docIDs, tagIDs)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"confirmed": true, "results": results}, nil
+		return map[string]any{"confirmed": true, "results": results}, nil
 	})
 
-	mcp.AddTool(server, &mcp.Tool{
+	addObservedTool(server, &mcp.Tool{
 		Name:        mcptools.SetFolderACL,
 		Description: "Grant (viewer/editor) or remove a folder-level ACL entry for one tenant user (controlled permission change; requires MCP_WRITE_TOOLS_ENABLED=true, mcp:write + knowledge_base:manage_members, and confirm=true). Omit confirm for a dry-run preview.",
-	}, func(ctx context.Context, req *mcp.CallToolRequest, in setFolderACLInput) (*mcp.CallToolResult, any, error) {
-		ctx = WithTelemetry(ctx, mcptools.SetFolderACL, req.ClientInfo())
+	}, func(ctx context.Context, in setFolderACLInput) (any, error) {
 		folderID, err := requireCleanSegment("folderId", in.FolderID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		userID, err := requireCleanSegment("userId", in.UserID)
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		if action == "" {
 			action = "grant"
 		}
 		if action != "grant" && action != "remove" {
-			err := fmt.Errorf("action must be grant or remove")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("action must be grant or remove")
 		}
 		role := strings.ToLower(strings.TrimSpace(in.Role))
 		if action == "grant" && role != "viewer" && role != "editor" {
-			err := fmt.Errorf("role must be viewer or editor when action=grant")
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, fmt.Errorf("role must be viewer or editor when action=grant")
 		}
 		if !in.Confirm {
-			return nil, confirmationPreview(mcptools.SetFolderACL, map[string]any{
+			return confirmationPreview(mcptools.SetFolderACL, map[string]any{
 				"folderId": folderID,
 				"userId":   userID,
 				"action":   action,
@@ -804,10 +718,9 @@ func registerWriteTools(server *mcp.Server, backend Backend) {
 			Remove:   action == "remove",
 		})
 		if err != nil {
-			recordCallError(ctx, err)
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, map[string]any{"confirmed": true, "acl": result}, nil
+		return map[string]any{"confirmed": true, "acl": result}, nil
 	})
 }
 

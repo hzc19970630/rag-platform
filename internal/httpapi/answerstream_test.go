@@ -159,23 +159,19 @@ func TestTwoConcurrentTailsBothReceiveTerminalEvent(t *testing.T) {
 	}
 }
 
-// A streaming tail can outlive the request by minutes. The request transaction
-// must be committed before the tail starts, or the API pins one pooled
-// connection per open stream and exhausts the pool under reconnects.
-func TestRequestEventsCommitsTenantTxBeforeTail(t *testing.T) {
+// A streaming tail can outlive the request by minutes. Because authentication
+// binds only the tenant ID (never pinning a request-wide DB transaction), the
+// streaming handler replays persisted events through short per-poll operations
+// without holding any request transaction.
+func TestRequestEventsStreamsTailWithoutRequestTx(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db, service := tailFixture(t)
 	seededEvents(t, db)
 
-	requestTx := db.Begin()
-	if requestTx.Error != nil {
-		t.Fatalf("begin request tx: %v", requestTx.Error)
-	}
-
 	recorder := newLockedRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest("GET", "/api/v1/requests/req-tail/events?stream=1", nil)
-	c.Request = c.Request.WithContext(tenantdb.WithTx(c.Request.Context(), requestTx))
+	c.Request = c.Request.WithContext(tenantdb.WithTenant(c.Request.Context(), "tenant-a"))
 	c.Params = gin.Params{{Key: "requestID", Value: "req-tail"}}
 	c.Set(accessContextKey, authz.AccessContext{
 		Principal: authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"},
@@ -184,7 +180,7 @@ func TestRequestEventsCommitsTenantTxBeforeTail(t *testing.T) {
 	handleRequestEvents(c, ConversationDeps{Conversation: service}, tailConfig())
 
 	if tenantdb.TxFrom(c.Request.Context()) != nil {
-		t.Fatal("the streaming tail still holds the request transaction")
+		t.Fatal("the streaming tail must not hold a request transaction")
 	}
 	body := recorder.String()
 	for _, want := range []string{"id: req-tail:1", "id: req-tail:3", "event: complete"} {

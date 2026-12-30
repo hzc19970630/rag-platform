@@ -234,3 +234,19 @@ func ParseDocContentResourceURI(rawURI string) (string, bool) {
 	}
 	return segs[1], true
 }
+
+// requiredToolForResourceURI maps each rag:// resource URI template to the
+// corresponding read tool checked against APIKeyAllowedMCPTools so restricted
+// API keys cannot bypass tool allowlists via resources/read.
+func requiredToolForResourceURI(rawURI string) string {
+	if _, ok := ParseKBResourceURI(rawURI); ok {
+		return mcptools.ListKnowledgeBases
+	}
+	if _, _, ok := ParseDocMetaResourceURI(rawURI); ok {
+		return mcptools.GetDocument
+	}
+	if _, ok := ParseDocContentResourceURI(rawURI); ok {
+		return mcptools.GetDocumentContent
+	}
+	return ""
+}

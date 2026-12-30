@@ -48,6 +48,8 @@ from .shared import (
     _emit_media_ocr,
     _new_ocr_budget,
     _source_bytes,
+    _stats_add_ocr_pages,
+    _stats_add_ocr_skip,
     _stats_add_sheet,
     _stats_add_skipped,
     _table_cell,
@@ -174,8 +176,12 @@ def _emit_ole_embedded_images(ole, prefix, ocr_sink, stream_candidates=("Data", 
                 source_path=f"{prefix}:media:{img_idx}",
                 heading_path="",
             )
+    if budget["rendered"]:
+        _stats_add_ocr_pages(budget["rendered"])
     if budget["skipped_images"]:
         _stats_add_skipped(images=budget["skipped_images"])
+    for item in budget["skipped"]:
+        _stats_add_ocr_skip(item["page_number"], item["reason"])
 
 
 def _ooxml_kind(source):
@@ -976,13 +982,12 @@ def _parse_ole_dps(source, filename, ocr_sink=None):
             source_path=source_path,
             heading_path=heading,
         )
+    if budget["rendered"]:
+        _stats_add_ocr_pages(budget["rendered"])
     if budget["skipped_images"]:
         _stats_add_skipped(images=budget["skipped_images"])
-    if budget["skipped"]:
-        from .shared import _stats_add_ocr_skip
-
-        for item in budget["skipped"]:
-            _stats_add_ocr_skip(item["page_number"], item["reason"])
+    for item in budget["skipped"]:
+        _stats_add_ocr_skip(item["page_number"], item["reason"])
     return blocks, title
 
 

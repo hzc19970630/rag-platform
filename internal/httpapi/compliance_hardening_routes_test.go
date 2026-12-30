@@ -82,7 +82,7 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 	router := NewRouter(cfg)
 	RegisterRoutes(router, cfg, RouteDeps{
 		Identity: idSvc, Authorization: authSvc, Compliance: compSvc, DLP: dlpSvc,
-		Limiter: ratelimit.New(0), DB: db, Metrics: observability.New(),
+		Limiter: ratelimit.New(0), Metrics: observability.New(),
 	}, slog.Default())
 
 	doReq := func(method, path string, userID string, body any) *httptest.ResponseRecorder {

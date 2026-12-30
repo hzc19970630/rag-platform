@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,17 +28,23 @@ import (
 )
 
 func main() {
+	if err := runWorker(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func runWorker() error {
 	cfg := config.Load()
 	logger := logging.New(cfg.LogLevel)
 	buildinfo.Log(logger)
 	if err := cfg.Validate("worker"); err != nil {
 		logger.Error("configuration_invalid", "component", "worker", "error", err)
-		os.Exit(1)
+		return err
 	}
 	shutdownTracing, err := observability.InitTracing(context.Background(), cfg.OTELExporterEndpoint, cfg.OTELServiceName)
 	if err != nil {
 		logger.Error("tracing_bootstrap_failed", "component", "worker", "error", err)
-		os.Exit(1)
+		return err
 	}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -48,7 +55,7 @@ func main() {
 	application, err := app.Open(cfg, metricsRegistry, app.RoleWorker)
 	if err != nil {
 		logger.Error("application_bootstrap_failed", "component", "worker", "error", err)
-		os.Exit(1)
+		return err
 	}
 	defer application.Close()
 	// The worker records ingestion, projection and connector metrics in this
@@ -102,7 +109,7 @@ func main() {
 	embedder, err := app.NewEmbedder(cfg)
 	if err != nil {
 		logger.Error("embedding_adapter_invalid", "component", "worker", "error", err)
-		os.Exit(1)
+		return err
 	}
 	logger.Info("embedding_adapter_ready", "source", cfg.Embedding.Source, "model", cfg.Embedding.Model, "dimension", cfg.Embedding.Dimension)
 	chunker := ingestion.NewRuneChunker(ingestion.RuneChunkerOptions{Size: cfg.Chunk.Size, Overlap: cfg.Chunk.Overlap, Markers: cfg.Chunk.Markers, MinSize: cfg.Chunk.MinSize})
@@ -153,12 +160,40 @@ func main() {
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
-	outboxContext, cancelOutbox := context.WithCancel(context.Background())
-	defer cancelOutbox()
-	go ingestion.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(outboxContext)
-	go datasource.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(outboxContext)
-	go knowledgeprojection.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(outboxContext)
-	go runMaintenance(rootCtx, application, cfg, logger, metricsRegistry)
+	bgCtx, cancelBackground := context.WithCancel(rootCtx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		cancelBackground()
+		done := make(chan struct{})
+		go func() {
+			bgWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Duration(cfg.Limits.ShutdownTimeoutSeconds) * time.Second):
+			logger.Warn("worker_background_drain_timeout", "timeout_seconds", cfg.Limits.ShutdownTimeoutSeconds)
+		}
+	}()
+	startBG := func(fn func()) {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			fn()
+		}()
+	}
+	startBG(func() {
+		ingestion.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(bgCtx)
+	})
+	startBG(func() {
+		datasource.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(bgCtx)
+	})
+	startBG(func() {
+		knowledgeprojection.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(bgCtx)
+	})
+	startBG(func() {
+		runMaintenance(bgCtx, application, cfg, logger, metricsRegistry)
+	})
 
 	server := asynq.NewServer(queue.AsynqConnOpt(app.QueueRedisOptions(cfg)), asynq.Config{
 		Concurrency: cfg.Limits.WorkerConcurrency,
@@ -171,19 +206,18 @@ func main() {
 			queue.QueueMaintenance: 1,
 		},
 		ErrorHandler: asynq.ErrorHandlerFunc(func(ctx context.Context, task *asynq.Task, taskErr error) {
-			if task.Type() == queue.TaskTypeSync {
+			switch task.Type() {
+			case queue.TaskTypeSync:
 				recordSyncFailure(logger, application, ctx, task, taskErr)
-				return
-			}
-			if task.Type() == queue.TaskTypeAnswer {
+			case queue.TaskTypeAnswer:
 				recordAnswerFailure(logger, application, ctx, task, taskErr)
-				return
-			}
-			if task.Type() == queue.TaskTypeEDiscoveryExport {
+			case queue.TaskTypeEmbeddingMigration:
+				logger.Warn("embedding_migration_task_failed", "error", taskErr)
+			case queue.TaskTypeEDiscoveryExport:
 				logger.Warn("ediscovery_export_task_failed", "error", taskErr)
-				return
+			default:
+				recordDeadLetter(logger, application, ctx, task, taskErr)
 			}
-			recordDeadLetter(logger, application, ctx, task, taskErr)
 		}),
 	})
 	mux := asynq.NewServeMux()
@@ -207,9 +241,10 @@ func main() {
 	}()
 	if err := server.Run(mux); err != nil {
 		logger.Error("worker_stopped", "error", err)
-		os.Exit(1)
+		return err
 	}
 	logger.Info("worker_shutting_down")
+	return nil
 }
 
 const (

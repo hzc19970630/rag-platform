@@ -172,17 +172,6 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 				_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: map[string]any{"code": "internal_error", "message": err.Error()}})
 				return
 			}
-			// Ensure pre-flight writes and the answer job are committed before
-			// entering the long SSE tail when an explicit request transaction is
-			// active. Otherwise CommitRequestTx is a no-op and writes already
-			// committed in PrepareAnswer's short transaction. The Existing replay
-			// path has no new hand-off.
-			if prepared.Existing == nil {
-				if err := tenantdb.CommitRequestTx(c.Request.Context()); err != nil {
-					writeError(c, err)
-					return
-				}
-			}
 			if prepared.Existing != nil {
 				events, replayErr := deps.Conversation.ReplayEvents(c.Request.Context(), principal, prepared.RequestID, 0)
 				if replayErr != nil {
@@ -226,7 +215,9 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 			_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: map[string]any{"code": "internal_error", "message": err.Error()}})
 			return
 		}
-		_ = result
+		if !stream.started() {
+			streamRecordedAnswer(stream, result, 0)
+		}
 		logger.Info("answer_completed", "request_id", result.RequestID, "status", result.Status, "citations", len(result.Citations), "latency_ms", result.LatencyMS)
 	})
 
@@ -240,9 +231,8 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 }
 
 // handleRequestEvents is split out so the streaming transition is testable.
-// A streaming tail can wait up to ANSWER_TAIL_TIMEOUT_SECONDS; committing any
-// active request transaction first keeps a pooled connection from being pinned
-// for the whole stream. ReplayEvents opens a short tenant transaction per poll.
+// ReplayEvents opens a short operation-level tenant transaction per poll, so a
+// long-lived SSE tail never pins a pooled DB connection.
 func handleRequestEvents(c *gin.Context, deps ConversationDeps, cfg config.Config) {
 	after := intQuery(c, "after")
 	if after == 0 {
@@ -252,10 +242,6 @@ func handleRequestEvents(c *gin.Context, deps ConversationDeps, cfg config.Confi
 	}
 	principal := accessContext(c).Principal
 	if c.Query("stream") == "1" {
-		if err := tenantdb.CommitRequestTx(c.Request.Context()); err != nil {
-			writeError(c, err)
-			return
-		}
 		stream := newSSEStream(c)
 		defer stream.finish()
 		tailAnswerStream(c.Request.Context(), deps.Conversation, principal, c.Param("requestID"), after, cfg, stream, deps.Metrics)

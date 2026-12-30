@@ -239,7 +239,7 @@ def _emit_structured_table(row_sink, row_budget, sheet_name, heading, header_val
 
 
 def _iter_sheet_rows(archive, target, count=True):
-    with archive.open_stream(target, count=count) as stream:
+    with archive.open_xml_stream(target, count=count) as stream:
         for _, element in ElementTree.iterparse(stream, events=("end",)):
             if element.tag != f"{{{NS_SML}}}row":
                 continue
@@ -264,7 +264,7 @@ def _sheet_dimension(archive, target):
     """Read the cheap <dimension> header without scanning the whole sheet."""
     declared_rows = 0
     declared_columns = 0
-    with archive.open_stream(target, count=False) as stream:
+    with archive.open_xml_stream(target, count=False) as stream:
         for event, element in ElementTree.iterparse(stream, events=("end",)):
             if element.tag == f"{{{NS_SML}}}dimension":
                 match = re.match(r"^[A-Z]+([0-9]+)(?::[A-Z]+([0-9]+))?$", element.attrib.get("ref", "").upper())

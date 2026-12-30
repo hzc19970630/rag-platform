@@ -113,7 +113,6 @@ func newSCIMRouteHarness(t *testing.T, scimEnabled bool, groupRoleMap, defaultRo
 		Identity:      identityService,
 		Authorization: authzService,
 		Limiter:       limiter,
-		DB:            db,
 	}, slog.Default())
 
 	return &scimRouteHarness{

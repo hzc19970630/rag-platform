@@ -71,52 +71,191 @@ from docreader_pkg.text_parsers import (  # noqa: E402
 )
 from docreader_pkg.wps_parsers import parse_dps, parse_et, parse_wps, render_dps_page  # noqa: E402
 
-def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
-    lowered = filename.lower()
-    mime_type = (mime_type or "").lower()
-    if lowered.endswith(".xls") or lowered.endswith(".ppt"):
-        raise ValueError("unsupported_legacy_office")
-    if lowered.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")) or mime_type in SUPPORTED_UPLOAD_IMAGE_MIMES or mime_type == "image/x-ms-bmp":
+PARSER_REGISTRY = {}
+MIME_TO_EXT = {}
+MIME_PARSER_REGISTRY = {}
+RENDER_REGISTRY = {}
+RENDER_MIME_TO_EXT = {}
+MIME_RENDER_REGISTRY = {}
+LEGACY_UNSUPPORTED_EXTS = frozenset({".xls", ".ppt"})
+PRODUCER_DRAIN_TIMEOUT_SECONDS = 5.0
+
+
+def _normalize_ext(ext):
+    cleaned = (ext or "").strip().lower()
+    if cleaned and not cleaned.startswith("."):
+        cleaned = "." + cleaned
+    return cleaned
+
+
+def _normalize_mime(mime_type):
+    return (mime_type or "").split(";", 1)[0].strip().lower()
+
+
+def register_parser(ext, fn, mime_types=()):
+    """Register a parser callable for an extension and optional MIME types.
+
+    Callables receive (source, filename, row_sink=None, ocr_sink=None) and
+    return (blocks, title). External/future engines (e.g. MinerU, Docling,
+    DeepDoc) can plug in or override formats without modifying parse_content.
+    """
+    key = _normalize_ext(ext)
+    if not key:
+        raise ValueError("extension is required")
+    PARSER_REGISTRY[key] = fn
+    for mime in mime_types:
+        norm_mime = _normalize_mime(mime)
+        if norm_mime:
+            MIME_TO_EXT[norm_mime] = key
+            MIME_PARSER_REGISTRY[norm_mime] = fn
+    for norm_mime, mapped_ext in MIME_TO_EXT.items():
+        if mapped_ext == key:
+            MIME_PARSER_REGISTRY[norm_mime] = fn
+    return fn
+
+
+def get_parser(ext, mime_type=""):
+    """Resolve a registered parser by file extension or fallback MIME type."""
+    key = _normalize_ext(ext)
+    if key and key in PARSER_REGISTRY:
+        return PARSER_REGISTRY[key]
+    norm_mime = _normalize_mime(mime_type)
+    if norm_mime:
+        mapped_ext = MIME_TO_EXT.get(norm_mime)
+        if mapped_ext and mapped_ext in PARSER_REGISTRY:
+            return PARSER_REGISTRY[mapped_ext]
+        if norm_mime in MIME_PARSER_REGISTRY:
+            return MIME_PARSER_REGISTRY[norm_mime]
+        if norm_mime.startswith("text/"):
+            return PARSER_REGISTRY.get(".txt")
+    return None
+
+
+def register_renderer(ext, fn, mime_types=()):
+    """Register a single-page renderer callable for an extension and MIME types."""
+    key = _normalize_ext(ext)
+    if not key:
+        raise ValueError("extension is required")
+    RENDER_REGISTRY[key] = fn
+    for mime in mime_types:
+        norm_mime = _normalize_mime(mime)
+        if norm_mime:
+            RENDER_MIME_TO_EXT[norm_mime] = key
+            MIME_RENDER_REGISTRY[norm_mime] = fn
+    for norm_mime, mapped_ext in RENDER_MIME_TO_EXT.items():
+        if mapped_ext == key:
+            MIME_RENDER_REGISTRY[norm_mime] = fn
+    return fn
+
+
+def get_renderer(ext, mime_type=""):
+    """Resolve a registered page renderer by file extension or fallback MIME type."""
+    key = _normalize_ext(ext)
+    if key and key in RENDER_REGISTRY:
+        return RENDER_REGISTRY[key]
+    norm_mime = _normalize_mime(mime_type)
+    if norm_mime:
+        mapped_ext = RENDER_MIME_TO_EXT.get(norm_mime)
+        if mapped_ext and mapped_ext in RENDER_REGISTRY:
+            return RENDER_REGISTRY[mapped_ext]
+        if norm_mime in MIME_RENDER_REGISTRY:
+            return MIME_RENDER_REGISTRY[norm_mime]
+    return None
+
+
+def _register_builtin_parsers():
+    def _parse_img(source, filename="", row_sink=None, ocr_sink=None):
         return parse_image(source, ocr_sink=ocr_sink)
-    if lowered.endswith(".xlsx") or mime_type == SHEET_MIME:
+
+    def _parse_xlsx_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_xlsx(source, filename, row_sink=row_sink)
-    if lowered.endswith(".csv") or mime_type in ("text/csv", "application/csv"):
+
+    def _parse_csv_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_csv(source, filename, row_sink=row_sink)
-    if lowered.endswith(".pptx") or mime_type == SLIDE_MIME:
+
+    def _parse_pptx_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_pptx(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
-    if lowered.endswith(".html") or lowered.endswith(".htm") or mime_type in ("text/html", "application/xhtml+xml"):
+
+    def _parse_html_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_html(source, filename, ocr_sink=ocr_sink)
-    if lowered.endswith(".pdf") or mime_type == "application/pdf":
+
+    def _parse_pdf_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_pdf(source, ocr_sink=ocr_sink, row_sink=row_sink)
-    if lowered.endswith(".docx") or mime_type == WORD_MIME:
+
+    def _parse_docx_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_docx(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
-    if lowered.endswith(".wps") or mime_type in (WPS_MIME, "application/vnd.ms-works", "application/wps-office.wps"):
+
+    def _parse_wps_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_wps(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
-    if lowered.endswith(".et") or mime_type in (ET_MIME, "application/et", "application/wps-office.et"):
+
+    def _parse_et_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_et(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
-    if lowered.endswith(".dps") or mime_type in (DPS_MIME, "application/dps", "application/wps-office.dps"):
+
+    def _parse_dps_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_dps(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
-    if lowered.endswith(".md") or mime_type in ("text/markdown", "text/x-markdown"):
+
+    def _parse_md_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_markdown(source, ocr_sink=ocr_sink)
-    if lowered.endswith(".txt") or mime_type.startswith("text/"):
+
+    def _parse_txt_adapter(source, filename="", row_sink=None, ocr_sink=None):
         return parse_text(source)
-    raise ValueError("unsupported_mime_type")
+
+    image_mimes = tuple(SUPPORTED_UPLOAD_IMAGE_MIMES) + ("image/x-ms-bmp",)
+    for img_ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        register_parser(img_ext, _parse_img, mime_types=image_mimes if img_ext == ".png" else ())
+    register_parser(".xlsx", _parse_xlsx_adapter, mime_types=(SHEET_MIME,))
+    register_parser(".csv", _parse_csv_adapter, mime_types=("text/csv", "application/csv"))
+    register_parser(".pptx", _parse_pptx_adapter, mime_types=(SLIDE_MIME,))
+    register_parser(".html", _parse_html_adapter, mime_types=("text/html", "application/xhtml+xml"))
+    register_parser(".htm", _parse_html_adapter)
+    register_parser(".pdf", _parse_pdf_adapter, mime_types=("application/pdf",))
+    register_parser(".docx", _parse_docx_adapter, mime_types=(WORD_MIME,))
+    register_parser(".wps", _parse_wps_adapter, mime_types=(WPS_MIME, "application/vnd.ms-works", "application/wps-office.wps"))
+    register_parser(".et", _parse_et_adapter, mime_types=(ET_MIME, "application/et", "application/wps-office.et"))
+    register_parser(".dps", _parse_dps_adapter, mime_types=(DPS_MIME, "application/dps", "application/wps-office.dps"))
+    register_parser(".md", _parse_md_adapter, mime_types=("text/markdown", "text/x-markdown"))
+    register_parser(".txt", _parse_txt_adapter)
+
+    def _render_img(source, filename, target_page, purpose="preview"):
+        return render_image_page(source, target_page)
+
+    def _render_pdf(source, filename, target_page, purpose="preview"):
+        return render_pdf_page(source, target_page, purpose=purpose)
+
+    def _render_pptx(source, filename, target_page, purpose="preview"):
+        return render_pptx_page(source, filename, target_page, purpose=purpose)
+
+    def _render_dps(source, filename, target_page, purpose="preview"):
+        return render_dps_page(source, filename, target_page, purpose=purpose)
+
+    for img_ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        register_renderer(img_ext, _render_img, mime_types=image_mimes if img_ext == ".png" else ())
+    register_renderer(".pdf", _render_pdf, mime_types=("application/pdf",))
+    register_renderer(".pptx", _render_pptx, mime_types=(SLIDE_MIME,))
+    register_renderer(".dps", _render_dps, mime_types=(DPS_MIME, "application/dps", "application/wps-office.dps"))
+
+
+_register_builtin_parsers()
+
+
+def parse_content(filename, mime_type, source, row_sink=None, ocr_sink=None):
+    ext = os.path.splitext((filename or "").strip().lower())[1]
+    if ext in LEGACY_UNSUPPORTED_EXTS:
+        raise ValueError("unsupported_legacy_office")
+    parser = get_parser(ext, mime_type=mime_type)
+    if parser is None:
+        raise ValueError("unsupported_mime_type")
+    return parser(source, filename, row_sink=row_sink, ocr_sink=ocr_sink)
 
 
 def render_page_content(filename, mime_type, source, target_page, purpose="preview"):
-    lowered = filename.lower()
-    mime_type = (mime_type or "").lower()
-    if lowered.endswith(".xls") or lowered.endswith(".ppt"):
+    ext = os.path.splitext((filename or "").strip().lower())[1]
+    if ext in LEGACY_UNSUPPORTED_EXTS:
         raise ValueError("unsupported_legacy_office")
-    if lowered.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")) or mime_type in SUPPORTED_UPLOAD_IMAGE_MIMES or mime_type == "image/x-ms-bmp":
-        return render_image_page(source, target_page)
-    if lowered.endswith(".pdf") or mime_type == "application/pdf":
-        return render_pdf_page(source, target_page, purpose=purpose)
-    if lowered.endswith(".pptx") or mime_type == SLIDE_MIME:
-        return render_pptx_page(source, filename, target_page, purpose=purpose)
-    if lowered.endswith(".dps") or mime_type in (DPS_MIME, "application/dps", "application/wps-office.dps"):
-        return render_dps_page(source, filename, target_page, purpose=purpose)
-    raise ValueError("page_not_renderable")
+    renderer = get_renderer(ext, mime_type=mime_type)
+    if renderer is None:
+        raise ValueError("page_not_renderable")
+    return renderer(source, filename, target_page, purpose=purpose)
 
 
 def _log_parse(filename, started, blocks, stats, error_code=""):
@@ -292,16 +431,40 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
         batches = queue.Queue(maxsize=4)
         cancelled = threading.Event()
         result = {}
+        close_lock = threading.Lock()
+        consumer_done = False
+        producer_done = False
+        state_closed = False
+
+        def mark_done(is_consumer):
+            nonlocal consumer_done, producer_done, state_closed
+            should_close = False
+            with close_lock:
+                if is_consumer:
+                    consumer_done = True
+                else:
+                    producer_done = True
+                if consumer_done and producer_done and not state_closed:
+                    state_closed = True
+                    should_close = True
+            if should_close:
+                state.close()
+
+        def put_or_cancel(item):
+            while True:
+                if cancelled.is_set():
+                    raise RuntimeError("client disconnected")
+                try:
+                    batches.put(item, timeout=0.2)
+                    return
+                except queue.Full:
+                    continue
 
         def emit(batch):
-            if cancelled.is_set():
-                raise RuntimeError("client disconnected")
-            batches.put(("rows", batch))
+            put_or_cancel(("rows", batch))
 
         def emit_ocr(page):
-            if cancelled.is_set():
-                raise RuntimeError("client disconnected")
-            batches.put(("ocr", page))
+            put_or_cancel(("ocr", page))
 
         def produce():
             # Stats are thread-local, so reset and snapshot inside this thread.
@@ -319,18 +482,36 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
             except Exception as error:  # noqa: BLE001 - surface parser failures to the client
                 result["error"] = ("parser_error", str(error)[:500])
             finally:
-                batches.put(("done", None))
+                if not cancelled.is_set():
+                    try:
+                        batches.put(("done", None), timeout=0.5)
+                    except queue.Full:
+                        pass
+                mark_done(is_consumer=False)
 
         producer = threading.Thread(target=produce, name="parse-blocks", daemon=True)
-        producer.start()
+        try:
+            producer.start()
+        except Exception:
+            state.close()
+            raise
         try:
             while True:
-                kind, payload = batches.get()
-                if kind == "done":
-                    break
                 if not context.is_active():
                     cancelled.set()
-                    continue
+                    return
+                try:
+                    kind, payload = batches.get(timeout=0.2)
+                except queue.Empty:
+                    if not producer.is_alive():
+                        try:
+                            kind, payload = batches.get_nowait()
+                        except queue.Empty:
+                            break
+                    else:
+                        continue
+                if kind == "done":
+                    break
                 if kind == "ocr":
                     yield docreader_pb2.ParseDocumentEvent(ocr_pages=[_ocr_page_message(payload)])
                 else:
@@ -359,14 +540,19 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
             ))
         finally:
             cancelled.set()
-            # Drain so a producer blocked on a full queue can observe the
-            # cancellation and exit before the spool file is closed.
-            while producer.is_alive():
+            # Drain with a finite deadline so a stalled producer can never
+            # wedge the gRPC worker thread indefinitely. Spool cleanup is
+            # deferred until BOTH consumer and producer finish so a still-alive
+            # producer never loses its spool file or releases its semaphore early.
+            drain_deadline = time.monotonic() + PRODUCER_DRAIN_TIMEOUT_SECONDS
+            while producer.is_alive() and time.monotonic() < drain_deadline:
                 try:
-                    batches.get(timeout=0.2)
+                    batches.get(timeout=0.1)
                 except queue.Empty:
                     continue
-            state.close()
+            if producer.is_alive():
+                producer.join(timeout=0.1)
+            mark_done(is_consumer=True)
 
     def RenderPage(self, request_iterator, context):
         state, error_response = _receive_spool_upload(request_iterator)
@@ -435,18 +621,23 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
 class HealthHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/healthz", "/readyz"):
+            spool_ok = bool(SPOOL_READY)
+            is_readyz = self.path == "/readyz"
+            status_code = 200 if (not is_readyz or spool_ok) else 503
+            status_text = "ok" if status_code == 200 else "not_ready"
             engines_json = json.dumps(offline_ocr_engines())
-            payload = ('{"status":"ok","mode":"m2-grpc","ocr":%s,"offline_ocr":%s,'
+            payload = ('{"status":"%s","mode":"m2-grpc","ocr":%s,"offline_ocr":%s,'
                        '"offline_ocr_engines":%s,"spool_ok":%s,"spool_dir":"%s",'
                        '"max_file_mb":%d,"spool_mb":%d,"spool_concurrency":%d}') % (
+                status_text,
                 "true" if RENDER_AVAILABLE else "false",
                 "true" if offline_ocr_available() else "false",
                 engines_json,
-                "true" if SPOOL_READY else "false", SPOOL_DIR,
+                "true" if spool_ok else "false", SPOOL_DIR,
                 MAX_FILE_BYTES // MIB, min(SPOOL_MAX_BYTES, _spool_capacity_bytes()) // MIB, SPOOL_CONCURRENCY,
             )
             payload = payload.encode("utf-8")
-            self.send_response(200)
+            self.send_response(status_code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()

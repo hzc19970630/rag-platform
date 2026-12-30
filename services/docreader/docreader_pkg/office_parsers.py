@@ -3,7 +3,6 @@ import io
 import os
 import posixpath
 import zipfile
-from xml.etree import ElementTree
 
 from .shared import (
     CHART_MAX_POINTS,
@@ -190,8 +189,7 @@ def parse_docx(source, filename="", row_sink=None, ocr_sink=None):
     table_index = 0
     row_budget = [MAX_TABLE_ROWS]
     with _OoxmlArchive(source) as archive:
-        xml = archive.read("word/document.xml")
-        root = ElementTree.fromstring(xml)
+        root = archive.read_xml("word/document.xml")
         body = root.find(f"{{{NS_W}}}body")
         images, charts, notes = _docx_media_counts(archive, body)
         word_rels = _relationships(archive, "word/document.xml", "word")

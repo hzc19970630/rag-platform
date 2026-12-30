@@ -63,7 +63,6 @@ func TestDepartmentAndOrgPrincipalFolderACLRoutes(t *testing.T) {
 		Authorization: authzSvc,
 		KnowledgeBase: kbSvc,
 		Limiter:       ratelimit.New(1000),
-		DB:            db,
 	}, nil)
 
 	// 1. Create department, add member, update name, list groups.

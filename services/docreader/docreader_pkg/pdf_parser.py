@@ -3,6 +3,7 @@ import re
 
 from pypdf import PdfReader
 
+from . import shared as _shared
 from .shared import (
     MAX_BLOCK_CHARS,
     MAX_TABLE_ROWS,
@@ -313,8 +314,14 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
     ocr_budget = _new_ocr_budget()
     row_budget = [MAX_TABLE_ROWS]
     document = pypdfium2.PdfDocument(payload) if RENDER_AVAILABLE and pypdfium2 is not None else None
+    max_pages = max(1, int(getattr(_shared, "MAX_PDF_PAGES", 2000)))
+    total_pdf_pages = len(reader.pages)
+    pages_truncated = False
     try:
         for page_index, page in enumerate(reader.pages):
+            if page_index >= max_pages:
+                pages_truncated = True
+                break
             if len(blocks) >= MAX_TOTAL_BLOCKS:
                 break
             page_number = page_index + 1
@@ -378,6 +385,17 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
     finally:
         if document is not None:
             document.close()
+    if pages_truncated:
+        _STATS.truncated = True
+        if blocks:
+            blocks.append(block(
+                "pdf-truncated",
+                "paragraph",
+                f"[truncated: {max(total_pdf_pages - max_pages, 1)} more pages]",
+                "",
+                0,
+                "page:truncated",
+            ))
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
     _STATS.skipped_ocr_pages = getattr(_STATS, "skipped_ocr_pages", []) + ocr_budget["skipped"]
     if ocr_budget["skipped_images"]:

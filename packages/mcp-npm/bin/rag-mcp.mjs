@@ -82,13 +82,57 @@ export async function readPackageVersion() {
   return JSON.parse(pkgRaw).version;
 }
 
-async function fetchBuffer(url, timeoutMs = 30000) {
-  const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
-  if (!response.ok) {
-    throw new Error(`Failed to download ${url}: HTTP ${response.status}`);
+export function validateDownloadUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid download URL: ${rawUrl}`);
   }
-  const arrayBuffer = await response.arrayBuffer();
-  return Buffer.from(arrayBuffer);
+  const scheme = parsed.protocol.toLowerCase();
+  const host = parsed.hostname.toLowerCase();
+  if (scheme === "https:") {
+    if (!host) {
+      throw new Error(`Invalid download URL (missing host): ${rawUrl}`);
+    }
+    return rawUrl;
+  }
+  if (scheme === "http:" && (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]")) {
+    return rawUrl;
+  }
+  throw new Error(
+    `Refusing insecure download URL ${rawUrl}: only https:// (or http://localhost / http://127.0.0.1 for local dev) is allowed`
+  );
+}
+
+async function fetchBuffer(url, timeoutMs = 30000) {
+  let current = validateDownloadUrl(url);
+  const deadline = Date.now() + timeoutMs;
+  for (let hop = 0; hop <= 5; hop++) {
+    const remaining = Math.max(100, deadline - Date.now());
+    const response = await fetch(current, { redirect: "manual", signal: AbortSignal.timeout(remaining) });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) {
+        throw new Error(`Redirect response from ${current} missing Location header`);
+      }
+      const nextUrl = new URL(location, current).toString();
+      const prevScheme = new URL(current).protocol.toLowerCase();
+      const nextScheme = new URL(nextUrl).protocol.toLowerCase();
+      if (prevScheme === "https:" && nextScheme !== "https:") {
+        throw new Error(`Refusing scheme downgrade redirect from ${current} to ${nextUrl}`);
+      }
+      validateDownloadUrl(nextUrl);
+      current = nextUrl;
+      continue;
+    }
+    if (!response.ok) {
+      throw new Error(`Failed to download ${current}: HTTP ${response.status}`);
+    }
+    const arrayBuffer = await response.arrayBuffer();
+    return Buffer.from(arrayBuffer);
+  }
+  throw new Error(`Too many redirects while downloading ${url}`);
 }
 
 export async function ensureBinary(options = {}) {
@@ -114,7 +158,7 @@ export async function ensureBinary(options = {}) {
     // Cache miss.
   }
 
-  const baseUrl = (options.baseUrl || defaultBaseUrl(version, env)).replace(/\/+$/, "");
+  const baseUrl = validateDownloadUrl((options.baseUrl || defaultBaseUrl(version, env)).replace(/\/+$/, ""));
   const sumsText = (await fetchBuffer(`${baseUrl}/SHA256SUMS`, 30000)).toString("utf8");
   const expectedDigest = parseSha256Sums(sumsText).get(assetName);
   if (!expectedDigest) {
@@ -176,7 +220,18 @@ export async function runCLI(argv = process.argv.slice(2), env = process.env) {
   });
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+function isMainModule() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isMainModule()) {
   runCLI()
     .then((code) => process.exit(code))
     .catch((err) => {

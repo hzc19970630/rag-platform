@@ -229,7 +229,6 @@ func newComplianceRouteHarness(t *testing.T) *complianceRouteHarness {
 		LegalHold:     lhSvc,
 		Ingestion:     ingSvc,
 		Limiter:       ratelimit.New(0),
-		DB:            db,
 	}, slog.Default())
 	return &complianceRouteHarness{router: router, db: db, identity: identitySvc, legalHold: lhSvc, objects: objects}
 }

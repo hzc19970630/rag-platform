@@ -32,6 +32,7 @@ OFFLINE_OCR_MAX_EDGE = max(512, _env_int("OCR_OFFLINE_MAX_EDGE", 2400))
 _LANG_RE = re.compile(r"^[A-Za-z0-9_+]{1,64}$")
 _OCR_SEMAPHORE = threading.BoundedSemaphore(OFFLINE_OCR_CONCURRENCY)
 _RAPIDOCR_LOCK = threading.Lock()
+_RAPIDOCR_INFER_LOCK = threading.Lock()
 _RAPIDOCR_INSTANCE = None
 
 
@@ -150,11 +151,42 @@ def _get_rapidocr():
         return _RAPIDOCR_INSTANCE
 
 
-def _run_rapidocr(png_bytes):
+def _run_rapidocr(png_bytes, timeout_sec=None):
     if not _rapidocr_installed():
         raise ValueError("offline_ocr_unavailable")
-    engine = _get_rapidocr()
-    result, _ = engine(png_bytes)
+    effective_timeout = float(OFFLINE_OCR_TIMEOUT_SEC) if timeout_sec is None else max(0.1, float(timeout_sec))
+    deadline = time.monotonic() + effective_timeout
+    if not _RAPIDOCR_INFER_LOCK.acquire(timeout=max(0.05, deadline - time.monotonic())):
+        raise TimeoutError("ocr_timeout")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.05:
+        _RAPIDOCR_INFER_LOCK.release()
+        raise TimeoutError("ocr_timeout")
+
+    done = threading.Event()
+    box = {}
+
+    def _infer():
+        try:
+            engine = _get_rapidocr()
+            box["result"] = engine(png_bytes)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+        finally:
+            done.set()
+            _RAPIDOCR_INFER_LOCK.release()
+
+    worker = threading.Thread(target=_infer, name="rapidocr-infer", daemon=True)
+    try:
+        worker.start()
+    except Exception:
+        _RAPIDOCR_INFER_LOCK.release()
+        raise
+    if not done.wait(timeout=remaining):
+        raise TimeoutError("ocr_timeout")
+    if "error" in box:
+        raise box["error"]
+    result, _ = box["result"]
     if not result:
         return ""
     lines = []
@@ -196,7 +228,7 @@ def recognize_page_offline(content, engine="auto", languages="", timeout_sec=Non
         if remaining <= 0.1:
             raise TimeoutError("ocr_timeout")
         if selected == "rapidocr":
-            text = _run_rapidocr(png_bytes)
+            text = _run_rapidocr(png_bytes, remaining)
         else:
             text = _run_tesseract(png_bytes, lang, remaining)
     finally:
