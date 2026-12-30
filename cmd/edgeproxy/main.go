@@ -153,6 +153,12 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 			Transport:     transport,
 			FlushInterval: -1,
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				// Client-initiated cancellation or request deadline expiration
+				// is not an upstream health failure and must not evict healthy
+				// replicas or trigger failover retries.
+				if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
+					return
+				}
 				u.setHealthy(b.logger, u.rawURL, false, err.Error())
 				if marker, ok := r.Context().Value(dialErrorKey{}).(*transportErr); ok && marker != nil && marker.err != nil {
 					if tracker, hasTracker := r.Context().Value(bodyReadKey{}).(*readTrackingBody); !hasTracker || tracker == nil || !tracker.consumed.Load() {

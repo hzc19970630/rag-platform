@@ -227,11 +227,39 @@ func TestObjectGuardBlocksPathTraversalOverwriteTableKBPrefixAndUnknownPrefixes(
 			t.Fatalf("DeletePrefix(%q) = %v, want nil", allowed, err)
 		}
 	}
+
+	// 4. Slashless partial prefixes (which sweep sibling held keys under S3 raw string-prefix
+	//    semantics), traversal paths landing on ediscovery/, and embedded tenant= segments
+	//    inside held canonical namespaces MUST all fail closed.
+	for _, bypassPrefix := range []string{
+		"tenants/tenant-a/knowledge-bases/kb-a/documents/doc",
+		"tenants/tenant-a/knowledge-bases/kb-a/documents/doc-a1",
+		"tablehouse/tenant=tenant-b/kb=kb-b",
+		"tablehouse/tenant=tenant-a/kb=kb-a/doc=doc",
+		"ediscovery",
+		"tenants/tenant-a/tmp",
+		"tenants/tenant-a/uploads",
+		"tenants/tenant-a/../../ediscovery/",
+		"tenants/tenant-a/tmp/../tmp/",
+		"tenants/tenant-a/knowledge-bases/kb-a/documents/tenant=tenant-b/",
+	} {
+		if err := guarded.DeletePrefix(ctx, bypassPrefix); !errors.Is(err, apperror.ErrLegalHoldActive) {
+			t.Fatalf("DeletePrefix(%q) = %v, want ErrLegalHoldActive", bypassPrefix, err)
+		}
+	}
+	// Traversal landing under ediscovery/ must NOT bypass single-key Delete or Put overwrite.
+	if err := guarded.Delete(ctx, "tenants/tenant-a/../../ediscovery/report.zip"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("Delete traversal into ediscovery = %v, want ErrLegalHoldActive", err)
+	}
+	if err := guarded.Put(ctx, "tenants/tenant-a/../../ediscovery/report.zip", []byte("x"), "application/zip"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("Put traversal into ediscovery = %v, want ErrLegalHoldActive", err)
+	}
 }
 
 type failingDeleteObjectStore struct {
 	*memoryObjectStore
 	failKey     string
+	notFoundKey string
 	streamCalls int
 	mu          sync.Mutex
 }
@@ -239,6 +267,9 @@ type failingDeleteObjectStore struct {
 func (f *failingDeleteObjectStore) Delete(ctx context.Context, key string) error {
 	if key == f.failKey {
 		return errors.New("simulated s3 delete error")
+	}
+	if key == f.notFoundKey {
+		return os.ErrNotExist
 	}
 	return f.memoryObjectStore.Delete(ctx, key)
 }
@@ -340,5 +371,18 @@ func TestEDiscoveryTempFileStreamingCASAndExpireContinuesOnError(t *testing.T) {
 	after2, _ := f.service.GetExport(ctx, ownerA, exp2.ID)
 	if after1.Status != ExportStatusCompleted || after2.Status != ExportStatusExpired {
 		t.Fatalf("unexpected statuses after partial expire: exp1=%s exp2=%s", after1.Status, after2.Status)
+	}
+
+	// 4. If an expired export's object was already removed from object storage (os.ErrNotExist),
+	//    ExpireExports treats the delete as idempotent and marks the DB record EXPIRED.
+	store.failKey = ""
+	store.notFoundKey = row1.ObjectKey
+	expiredCount2, expireErr2 := f.service.ExpireExports(ctx, 10)
+	if expireErr2 != nil || expiredCount2 != 1 {
+		t.Fatalf("ExpireExports with missing object = (%d, %v), want (1, nil)", expiredCount2, expireErr2)
+	}
+	after1Retry, _ := f.service.GetExport(ctx, ownerA, exp1.ID)
+	if after1Retry.Status != ExportStatusExpired {
+		t.Fatalf("expected exp1 to transition to EXPIRED when object is already gone, got %s", after1Retry.Status)
 	}
 }

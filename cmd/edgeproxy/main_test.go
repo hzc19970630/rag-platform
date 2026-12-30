@@ -369,3 +369,42 @@ func TestParseEnvHelpersAndLoadConfigFailClosed(t *testing.T) {
 		t.Fatal("expected loadConfig to fail closed on malformed EDGEPROXY_PRESERVE_HOST")
 	}
 }
+
+func TestClientCancellationDoesNotEvictHealthyUpstream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	bal, err := newBalancer([]string{srv.URL}, "/readyz", time.Second, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("newBalancer: %v", err)
+	}
+	bal.probeAll(context.Background())
+	if bal.healthyCount() != 1 {
+		t.Fatalf("expected 1 healthy upstream initially, got %d", bal.healthyCount())
+	}
+
+	// Simulate ReverseProxy ErrorHandler firing after downstream client disconnects.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	marker := &transportErr{}
+	ctx := context.WithValue(cancelledCtx, dialErrorKey{}, marker)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stream", nil).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	bal.upstreams[0].proxy.ErrorHandler(rec, req, context.Canceled)
+
+	if !bal.upstreams[0].healthy.Load() || bal.healthyCount() != 1 {
+		t.Fatalf("client cancellation must NOT mark healthy upstream unhealthy (healthy=%v count=%d)",
+			bal.upstreams[0].healthy.Load(), bal.healthyCount())
+	}
+	if marker.retry {
+		t.Fatal("client cancellation must NOT trigger retry to another upstream")
+	}
+	// Readyz must remain 200 OK.
+	readyRec := httptest.NewRecorder()
+	bal.handler().ServeHTTP(readyRec, httptest.NewRequest(http.MethodGet, "/__edgeproxy/readyz", nil))
+	if readyRec.Code != http.StatusOK {
+		t.Fatalf("/__edgeproxy/readyz status = %d, want 200", readyRec.Code)
+	}
+}

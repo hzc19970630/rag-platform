@@ -321,3 +321,35 @@ func TestAdapterCacheEvictsOldestHalfByLRU(t *testing.T) {
 		}
 	}
 }
+
+func TestAdapterCacheKeyDistinguishesEndpointCapabilitiesAndCredentials(t *testing.T) {
+	ts := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	base := modelregistry.ProviderRoute{
+		ProviderID: "p-1", Kind: modelregistry.ProviderKindOpenAICompatible,
+		BaseURL: "https://a.example/v1", HealthURL: "https://a.example/health",
+		APIKey: "sk-1", Model: "gpt-4o", SupportsTools: true, SupportsVision: false, UpdatedAt: ts,
+	}
+	baseKey := adapterCacheKey(base)
+	variants := []struct {
+		name   string
+		mutate func(*modelregistry.ProviderRoute)
+	}{
+		{"BaseURL", func(r *modelregistry.ProviderRoute) { r.BaseURL = "https://b.example/v1" }},
+		{"HealthURL", func(r *modelregistry.ProviderRoute) { r.HealthURL = "https://b.example/health" }},
+		{"Kind", func(r *modelregistry.ProviderRoute) { r.Kind = modelregistry.ProviderKindOllama }},
+		{"SupportsTools", func(r *modelregistry.ProviderRoute) { r.SupportsTools = false }},
+		{"SupportsVision", func(r *modelregistry.ProviderRoute) { r.SupportsVision = true }},
+		{"APIKey", func(r *modelregistry.ProviderRoute) { r.APIKey = "sk-2" }},
+	}
+	for _, tc := range variants {
+		other := base
+		tc.mutate(&other)
+		got := adapterCacheKey(other)
+		if got == baseKey {
+			t.Fatalf("adapterCacheKey did not change when %s changed: %q", tc.name, got)
+		}
+		if strings.Contains(got, other.APIKey) {
+			t.Fatalf("adapterCacheKey must not embed raw API key material: %q", got)
+		}
+	}
+}

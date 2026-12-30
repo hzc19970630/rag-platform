@@ -35,6 +35,9 @@ func actorTenantRoleTx(tx *gorm.DB, principal authz.Principal) (string, error) {
 func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principal authz.Principal, item models.AccessReviewItem, now time.Time) error {
 	switch item.SubjectType {
 	case SubjectTenantMember:
+		if err := persistence.LockResourceXact(tx, "membership:"+principal.TenantID, persistence.DefaultXactLockTimeout); err != nil {
+			return fmt.Errorf("lock tenant memberships: %w", err)
+		}
 		var target models.Membership
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("user_id = ?", item.SubjectID).First(&target).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -51,9 +54,6 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 			if targetRole == "owner" {
 				if actorRole != "owner" {
 					return apperror.ErrForbidden
-				}
-				if err := persistence.LockResourceXact(tx, "membership:"+principal.TenantID, persistence.DefaultXactLockTimeout); err != nil {
-					return fmt.Errorf("lock tenant memberships: %w", err)
 				}
 				var ownerCount int64
 				if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Membership{}).Where("role = ?", "owner").Count(&ownerCount).Error; err != nil {

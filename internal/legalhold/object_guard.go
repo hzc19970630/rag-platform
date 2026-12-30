@@ -52,10 +52,32 @@ func normalizeObjectPath(raw string) string {
 	return strings.TrimPrefix(cleaned, "/")
 }
 
+func hasTrailingSlash(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return strings.HasSuffix(trimmed, "/") || strings.HasSuffix(trimmed, "\\")
+}
+
+func hasTraversalSegment(raw string) bool {
+	normalized := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeEDiscoveryPath(raw, normalized string) bool {
+	if normalized == "" || hasTraversalSegment(raw) {
+		return false
+	}
+	return normalized == "ediscovery" || strings.HasPrefix(normalized, "ediscovery/")
+}
+
 var (
-	tablePrefixDocPattern            = regexp.MustCompile(`tenant=([^/]+)/kb=([^/]+)/doc=([^/]+)(?:/|$)`)
-	tablePrefixKBPattern             = regexp.MustCompile(`tenant=([^/]+)/kb=([^/]+)(?:/|$)`)
-	tablePrefixTenantPattern         = regexp.MustCompile(`tenant=([^/]+)(?:/|$)`)
+	tablePrefixDocPattern            = regexp.MustCompile(`^(?:[^/]+/)*tenant=([^/]+)/kb=([^/]+)/doc=([^/]+)(?:/|$)`)
+	tablePrefixKBPattern             = regexp.MustCompile(`^(?:[^/]+/)*tenant=([^/]+)/kb=([^/]+)(?:/|$)`)
+	tablePrefixTenantPattern         = regexp.MustCompile(`^(?:[^/]+/)*tenant=([^/]+)(?:/|$)`)
 	canonicalObjectKeyPattern        = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)/documents/([^/]+)/versions/([^/]+)/`)
 	canonicalPrefixKBDocPattern      = regexp.MustCompile(`^tenants/([^/]+)/knowledge-bases/([^/]+)/documents/([^/]+)(?:/versions/([^/]+))?(?:/|$)`)
 	canonicalPrefixGenericDocPattern = regexp.MustCompile(`^tenants/([^/]+)/(?:.+/)?documents/([^/]+)(?:/versions/([^/]+))?(?:/|$)`)
@@ -89,14 +111,20 @@ func NewGuardedObjectStore(inner FullObjectStore, holds *Service) *GuardedObject
 func (g *GuardedObjectStore) Put(ctx context.Context, key string, content []byte, contentType string) error {
 	if g.holds != nil {
 		normalizedKey := normalizeObjectPath(key)
-		if normalizedKey != "" && !strings.HasPrefix(normalizedKey, "ediscovery/") {
-			exists, err := g.objectExists(ctx, key, normalizedKey)
-			if err != nil {
-				return err
-			}
-			if exists {
+		if !isSafeEDiscoveryPath(key, normalizedKey) {
+			if hasTraversalSegment(key) {
 				if err := g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite"); err != nil {
 					return err
+				}
+			} else if normalizedKey != "" {
+				exists, err := g.objectExists(ctx, key, normalizedKey)
+				if err != nil {
+					return err
+				}
+				if exists {
+					if err := g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite"); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -166,10 +194,24 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 		return nil
 	}
 	normalizedKey := normalizeObjectPath(key)
-	if normalizedKey == "" || strings.HasPrefix(normalizedKey, "ediscovery/") {
+	if isSafeEDiscoveryPath(key, normalizedKey) {
 		return nil
 	}
 	if !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
+		return nil
+	}
+	if hasTraversalSegment(key) && (normalizedKey == "" || normalizedKey == "ediscovery" || strings.HasPrefix(normalizedKey, "ediscovery/")) {
+		if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
+			if err := s.enforceTenantPrefixHold(ctx, tenantID); err != nil {
+				return err
+			}
+		}
+		if err := s.enforceAnyActiveHoldForPrefix(ctx); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: traversal %s key %q blocked by fail-closed legal hold guard", apperror.ErrLegalHoldActive, verb, key)
+	}
+	if normalizedKey == "" {
 		return nil
 	}
 	if parts := canonicalObjectKeyPattern.FindStringSubmatch(normalizedKey); len(parts) == 5 {
@@ -255,61 +297,71 @@ func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) 
 		return nil
 	}
 	normalizedPrefix := normalizeObjectPath(prefix)
-	if normalizedPrefix == "ediscovery" || strings.HasPrefix(normalizedPrefix, "ediscovery/") {
+	// Require a directory boundary (trailing slash) and no path traversal
+	// before exempting ediscovery or matching scoped prefixes: S3 ListObjects
+	// performs raw string-prefix matching, so a slashless prefix such as
+	// "tenants/t1/knowledge-bases/kb1/documents/doc" would sweep sibling held
+	// documents like "doc-a1/...".
+	if hasTrailingSlash(prefix) && isSafeEDiscoveryPath(prefix, normalizedPrefix) {
 		return nil
 	}
 	if !s.hasTable(s.db, &s.hasLegalHoldsTable, &models.LegalHold{}) {
 		return nil
 	}
 
-	if parts := tablePrefixDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 4 {
-		tenantID, kbID, docID := parts[1], parts[2], parts[3]
-		return s.enforceDocumentPrefixHold(ctx, tenantID, kbID, docID, nil)
-	}
-	if parts := tablePrefixKBPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 3 {
-		tenantID, kbID := parts[1], parts[2]
-		return s.enforceKBPrefixHold(ctx, tenantID, kbID)
-	}
-	if parts := tablePrefixTenantPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 2 {
-		tenantID := parts[1]
-		return s.enforceTenantPrefixHold(ctx, tenantID)
-	}
-	if parts := canonicalPrefixKBDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 5 {
-		tenantID, kbID, docID, versionID := parts[1], parts[2], parts[3], parts[4]
-		var versionIDs []string
-		if versionID != "" {
-			versionIDs = []string{versionID}
+	if hasTrailingSlash(prefix) {
+		if parts := canonicalPrefixKBDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 5 {
+			tenantID, kbID, docID, versionID := parts[1], parts[2], parts[3], parts[4]
+			var versionIDs []string
+			if versionID != "" {
+				versionIDs = []string{versionID}
+			}
+			return s.enforceDocumentPrefixHold(ctx, tenantID, kbID, docID, versionIDs)
 		}
-		return s.enforceDocumentPrefixHold(ctx, tenantID, kbID, docID, versionIDs)
-	}
-	if parts := canonicalPrefixGenericDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 4 {
-		tenantID, docID, versionID := parts[1], parts[2], parts[3]
-		kbID, err := s.lookupDocumentKnowledgeBaseID(ctx, tenantID, docID)
-		if err != nil {
-			return err
+		if parts := canonicalPrefixGenericDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 4 {
+			tenantID, docID, versionID := parts[1], parts[2], parts[3]
+			kbID, err := s.lookupDocumentKnowledgeBaseID(ctx, tenantID, docID)
+			if err != nil {
+				return err
+			}
+			var versionIDs []string
+			if versionID != "" {
+				versionIDs = []string{versionID}
+			}
+			return s.enforceDocumentPrefixHold(ctx, tenantID, kbID, docID, versionIDs)
 		}
-		var versionIDs []string
-		if versionID != "" {
-			versionIDs = []string{versionID}
+		if parts := canonicalPrefixKBPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 3 {
+			tenantID, kbID := parts[1], parts[2]
+			return s.enforceKBPrefixHold(ctx, tenantID, kbID)
 		}
-		return s.enforceDocumentPrefixHold(ctx, tenantID, kbID, docID, versionIDs)
-	}
-	if parts := canonicalPrefixKBPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 3 {
-		tenantID, kbID := parts[1], parts[2]
-		return s.enforceKBPrefixHold(ctx, tenantID, kbID)
-	}
-	if parts := canonicalPrefixTenantPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 2 {
-		tenantID := parts[1]
-		return s.enforceTenantPrefixHold(ctx, tenantID)
-	}
-	if canonicalPrefixStagingPattern.MatchString(normalizedPrefix) {
-		return nil
+		if parts := canonicalPrefixTenantPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 2 {
+			tenantID := parts[1]
+			return s.enforceTenantPrefixHold(ctx, tenantID)
+		}
+		if !hasTraversalSegment(prefix) && canonicalPrefixStagingPattern.MatchString(normalizedPrefix) {
+			return nil
+		}
+		if !strings.HasPrefix(normalizedPrefix, "tenants/") {
+			if parts := tablePrefixDocPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 4 {
+				tenantID, kbID, docID := parts[1], parts[2], parts[3]
+				return s.enforceDocumentPrefixHold(ctx, tenantID, kbID, docID, nil)
+			}
+			if parts := tablePrefixKBPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 3 {
+				tenantID, kbID := parts[1], parts[2]
+				return s.enforceKBPrefixHold(ctx, tenantID, kbID)
+			}
+			if parts := tablePrefixTenantPattern.FindStringSubmatch(normalizedPrefix); len(parts) == 2 {
+				tenantID := parts[1]
+				return s.enforceTenantPrefixHold(ctx, tenantID)
+			}
+		}
 	}
 
-	// Unrecognized non-ediscovery prefix (including bucket-root traversals such
-	// as "/" or "ediscovery/..", bare "tenants/" or "tablehouse/", and legacy
-	// non-canonical prefixes): check tenant/global holds for audit attribution
-	// and fail closed so unknown prefixes can never bypass legal holds.
+	// Unrecognized or non-directory-bounded non-ediscovery prefix (including
+	// bucket-root traversals such as "/" or "ediscovery/..", bare "tenants/"
+	// or "tablehouse/", slashless partial prefixes, and legacy non-canonical
+	// prefixes): check tenant/global holds for audit attribution and fail
+	// closed so unknown prefixes can never bypass legal holds.
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
 		if err := s.enforceTenantPrefixHold(ctx, tenantID); err != nil {
 			return err

@@ -447,3 +447,102 @@ func TestOIDCJWKSCooldownAndKeyUseAndRSAMinBitValidation(t *testing.T) {
 		t.Fatalf("expected JWKS refresh after cooldown elapsed, got %d hits", got)
 	}
 }
+
+func TestOIDCInflightLeaderCancellationDoesNotPoisonFollowers(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	discInFlight := make(chan struct{})
+	discRelease := make(chan struct{})
+	jwksInFlight := make(chan struct{})
+	jwksRelease := make(chan struct{})
+	var discHits, jwksHits atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			if discHits.Add(1) == 1 {
+				close(discInFlight)
+				<-discRelease
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 server.URL,
+				"authorization_endpoint": server.URL + "/authorize",
+				"token_endpoint":         server.URL + "/token",
+				"jwks_uri":               server.URL + "/jwks",
+			})
+		case "/jwks":
+			if jwksHits.Add(1) == 1 {
+				close(jwksInFlight)
+				<-jwksRelease
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
+				"kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig",
+				"n": base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			}}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := NewOIDCClient(OIDCOptions{
+		Enabled: true, Issuer: server.URL, ClientID: "client-1", RedirectURL: "http://localhost/callback",
+	})
+
+	// 1. Leader cancels while discovery is in flight; follower with healthy ctx must still succeed!
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.loadDiscovery(leaderCtx)
+		leaderErrCh <- err
+	}()
+	<-discInFlight
+
+	followerErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.loadDiscovery(context.Background())
+		followerErrCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+	if err := <-leaderErrCh; err == nil {
+		t.Fatal("expected cancelled leader loadDiscovery to return error")
+	}
+	close(discRelease)
+	if err := <-followerErrCh; err != nil {
+		t.Fatalf("coalesced discovery follower poisoned by leader cancel: %v", err)
+	}
+	if got := discHits.Load(); got != 1 {
+		t.Fatalf("expected 1 discovery fetch despite leader cancel, got %d", got)
+	}
+
+	// 2. Leader cancels while JWKS refresh is in flight; follower with healthy ctx must still obtain key!
+	leaderJWKSCtx, cancelJWKSLeader := context.WithCancel(context.Background())
+	jwksLeaderErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.signingKey(leaderJWKSCtx, "k1")
+		jwksLeaderErrCh <- err
+	}()
+	<-jwksInFlight
+
+	jwksFollowerErrCh := make(chan error, 1)
+	go func() {
+		_, err := client.signingKey(context.Background(), "k1")
+		jwksFollowerErrCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelJWKSLeader()
+	if err := <-jwksLeaderErrCh; err == nil {
+		t.Fatal("expected cancelled leader signingKey to return error")
+	}
+	close(jwksRelease)
+	if err := <-jwksFollowerErrCh; err != nil {
+		t.Fatalf("coalesced JWKS follower poisoned by leader cancel: %v", err)
+	}
+	if got := jwksHits.Load(); got != 1 {
+		t.Fatalf("expected 1 JWKS fetch despite leader cancel, got %d", got)
+	}
+}

@@ -629,35 +629,40 @@ func (p *packageInfo) check() []TenancyViolation {
 	var violations []TenancyViolation
 	seen := map[string]struct{}{}
 	for _, statement := range p.statements {
-		// DDL names a table but does not read or write rows, so a tenant
-		// predicate has no meaning (for example CREATE INDEX ... ON chunks).
-		if isDDLStatement(statement.sql) {
-			continue
-		}
-		tokens := sqlIdentifiers(statement.sql)
-		hasTenantID := sqlHasScopedTenantID(statement.sql)
+		stripped := stripSQLCommentsAndStrings(statement.sql)
 		missing := map[string]bool{}
-		for _, table := range TenantTables {
-			if !tokens[table] || hasTenantID {
+		for _, stmt := range splitSQLStatements(stripped) {
+			// DDL names a table but does not read or write rows, so a tenant
+			// predicate has no meaning (for example CREATE INDEX ... ON chunks).
+			if isDDLStripped(stmt) {
 				continue
 			}
-			if !tenancyAllowed(statement.file, table) {
-				missing[table] = true
-			}
-		}
-		for table, parents := range tenantChildTables {
-			if !tokens[table] || hasTenantID {
-				continue
-			}
-			parentReferenced := false
-			for _, parent := range parents {
-				if tokens[parent] {
-					parentReferenced = true
-					break
+			for _, branch := range splitTopLevelSetOps(stmt) {
+				tokens := sqlIdentifiersStripped(branch)
+				hasTenantID := sqlHasScopedTenantIDStripped(branch)
+				for _, table := range TenantTables {
+					if !tokens[table] || hasTenantID {
+						continue
+					}
+					if !tenancyAllowed(statement.file, table) {
+						missing[table] = true
+					}
 				}
-			}
-			if !parentReferenced && !tenancyAllowed(statement.file, table) {
-				missing[table] = true
+				for table, parents := range tenantChildTables {
+					if !tokens[table] || hasTenantID {
+						continue
+					}
+					parentReferenced := false
+					for _, parent := range parents {
+						if tokens[parent] {
+							parentReferenced = true
+							break
+						}
+					}
+					if !parentReferenced && !tenancyAllowed(statement.file, table) {
+						missing[table] = true
+					}
+				}
 			}
 		}
 		if len(missing) == 0 {
@@ -685,7 +690,11 @@ var identifierPattern = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 var ddlPrefixes = []string{"create ", "alter ", "drop ", "comment ", "vacuum ", "analyze "}
 
 func isDDLStatement(sql string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(stripSQLCommentsAndStrings(sql)))
+	return isDDLStripped(stripSQLCommentsAndStrings(sql))
+}
+
+func isDDLStripped(stripped string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(stripped))
 	for _, prefix := range ddlPrefixes {
 		if strings.HasPrefix(normalized, prefix) {
 			return true
@@ -695,19 +704,99 @@ func isDDLStatement(sql string) bool {
 }
 
 func sqlIdentifiers(sql string) map[string]bool {
+	return sqlIdentifiersStripped(stripSQLCommentsAndStrings(sql))
+}
+
+func sqlIdentifiersStripped(stripped string) map[string]bool {
 	tokens := map[string]bool{}
-	for _, token := range identifierPattern.FindAllString(stripSQLCommentsAndStrings(sql), -1) {
+	for _, token := range identifierPattern.FindAllString(stripped, -1) {
 		tokens[strings.ToLower(token)] = true
 	}
 	return tokens
 }
 
+// splitSQLStatements splits stripped SQL on top-level ';' separators so a
+// leading DDL or scoped statement cannot mask a following unscoped statement.
+func splitSQLStatements(stripped string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(stripped); i++ {
+		switch stripped[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				if part := strings.TrimSpace(stripped[start:i]); part != "" {
+					parts = append(parts, part)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if part := strings.TrimSpace(stripped[start:]); part != "" {
+		parts = append(parts, part)
+	}
+	return parts
+}
+
+// splitTopLevelSetOps splits a single stripped statement on top-level UNION,
+// INTERSECT, and EXCEPT operators so a scoped branch cannot mask an unscoped
+// branch while preserving parenthesized subqueries filtered by an outer WHERE.
+func splitTopLevelSetOps(stripped string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(stripped); {
+		ch := stripped[i]
+		switch {
+		case ch == '(':
+			depth++
+			i++
+		case ch == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case isSQLIdentStart(ch):
+			wordStart := i
+			i++
+			for i < len(stripped) && isSQLIdentPart(stripped[i]) {
+				i++
+			}
+			if depth == 0 {
+				word := strings.ToLower(stripped[wordStart:i])
+				if word == "union" || word == "intersect" || word == "except" {
+					if part := strings.TrimSpace(stripped[start:wordStart]); part != "" {
+						parts = append(parts, part)
+					}
+					start = i
+				}
+			}
+		default:
+			i++
+		}
+	}
+	if part := strings.TrimSpace(stripped[start:]); part != "" {
+		parts = append(parts, part)
+	}
+	return parts
+}
+
 // sqlHasScopedTenantID reports whether tenant_id appears inside a filtering,
-// join, or write clause (WHERE, ON, USING, SET, VALUES, or INSERT/MERGE INTO)
+// join, or INSERT/MERGE target clause (WHERE, ON, USING, or INSERT/MERGE INTO)
 // after stripping SQL comments and string literals. Mentioning tenant_id only
-// in SELECT projections, ORDER BY, GROUP BY, or RETURNING does not scope rows.
+// in SELECT projections, UPDATE SET assignments, VALUES, ORDER BY, GROUP BY,
+// or RETURNING does not scope which rows are read or modified.
 func sqlHasScopedTenantID(sql string) bool {
-	stripped := stripSQLCommentsAndStrings(sql)
+	return sqlHasScopedTenantIDStripped(stripSQLCommentsAndStrings(sql))
+}
+
+func sqlHasScopedTenantIDStripped(stripped string) bool {
 	inScope := false
 	var stack []bool
 	prevWord := ""
@@ -737,7 +826,7 @@ func sqlHasScopedTenantID(sql string) bool {
 			}
 			word := strings.ToLower(stripped[start:i])
 			switch word {
-			case "where", "using", "set", "values":
+			case "where", "using":
 				inScope = true
 			case "on":
 				if prevWord != "distinct" {
@@ -749,7 +838,7 @@ func sqlHasScopedTenantID(sql string) bool {
 				}
 			case "select", "from", "join", "group", "order", "having", "limit",
 				"offset", "fetch", "union", "intersect", "except", "returning",
-				"window", "with", "delete", "update", "insert", "for":
+				"window", "with", "delete", "update", "insert", "set", "values", "for":
 				inScope = false
 			default:
 				if word == "tenant_id" && inScope {

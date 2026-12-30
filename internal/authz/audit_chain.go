@@ -282,11 +282,17 @@ func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (Au
 		}
 	}
 
-	if result.Valid && hasHead && head.LastSeq > head.AnchorSeq {
-		if lastSeq != head.LastSeq || lastHash != head.LastHash {
+	if result.Valid && hasHead {
+		if head.LastSeq > head.AnchorSeq {
+			if lastSeq != head.LastSeq || lastHash != head.LastHash {
+				result.Valid = false
+				result.BrokenAtSeq = head.LastSeq
+				result.BrokenReason = "head_mismatch_or_tail_truncated"
+			}
+		} else if head.LastSeq > 0 && head.AnchorSeq == head.LastSeq && head.AnchorHash != head.LastHash {
 			result.Valid = false
 			result.BrokenAtSeq = head.LastSeq
-			result.BrokenReason = "head_mismatch_or_tail_truncated"
+			result.BrokenReason = "anchor_head_hash_mismatch"
 		}
 	}
 	if lastSeq > 0 {
@@ -404,7 +410,7 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 	for int(written) < limit {
 		need := limit - int(written)
 		batchLimit := auditExportBatchSize
-		if need < batchLimit {
+		if need <= batchLimit {
 			batchLimit = need + 1 // +1 sentinel detects truncation without extra query
 		}
 		rows, err := store.ListExportBatch(ctx, principal.TenantID, filter, cursor, batchLimit)

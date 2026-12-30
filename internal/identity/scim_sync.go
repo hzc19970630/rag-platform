@@ -233,7 +233,16 @@ func lockSCIMTenantTx(tx *gorm.DB, tenantID string) error {
 // syncGlobalUserFromSCIMTx propagates profile edits to the shared users row
 // only when the user is exclusive to this tenant, preventing one tenant's SCIM
 // client from altering another tenant's member profile.
+//
+// Under PostgreSQL TENANT_RLS_MODE=enforce, the runtime role (rag_app) runs
+// under FORCE ROW LEVEL SECURITY on memberships and scim_users; tenantdb.Unscoped
+// only skips the Go callback and cannot observe other tenants' rows in Postgres,
+// so fail closed and skip overwriting the shared global users table.
 func syncGlobalUserFromSCIMTx(tx *gorm.DB, tenantID string, current models.SCIMUser, now time.Time) error {
+	if tenantdb.CurrentRLSMode() == tenantdb.RLSModeEnforce &&
+		tx != nil && tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		return nil
+	}
 	var otherMemberships int64
 	if err := tenantdb.Unscoped(tx, "scim: check cross-tenant memberships before global profile sync").
 		Model(&models.Membership{}).

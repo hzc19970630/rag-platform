@@ -161,3 +161,44 @@ func TestEngineHigherPriorityBlockAndRedactNotSwallowedByEarlierLowerPriorityMas
 		t.Fatalf("expected nested redact + surrounding masks, got %q", res.Text)
 	}
 }
+
+func TestEngineDiscardedBroadLowerTierSpanDoesNotShadowNestedSameTierPII(t *testing.T) {
+	// Regression: a broad lower-priority mask rule ("TAG:...END") overlaps BOTH a
+	// nested higher-priority secret_token redact span AND a non-overlapping same-tier
+	// cn_mobile mask span. Because the broad span is rejected for colliding with the
+	// higher-priority span, it MUST NOT shadow the nested cn_mobile span into leaking cleartext.
+	engine, err := Compile(PolicySpec{
+		Enabled: true,
+		Mode:    ModeMask,
+		BuiltinRules: []BuiltinRuleConfig{
+			{ID: RuleSecretToken, Enabled: true, Action: ActionRedact},
+			{ID: RuleCNMobile, Enabled: true, Action: ActionMask},
+		},
+		CustomRules: []CustomRuleConfig{
+			{Name: "broad_tag", Pattern: `TAG:[^\n]+END`, Action: ActionMask, Enabled: true},
+			// Custom rule intentionally matching trailing hyphen/space must NOT be trimmed.
+			{Name: "trailing_sep", Pattern: `CODE-\d{4}-`, Action: ActionRedact, Replacement: "[CODE]", Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	input := "TAG: mobile 13812345678 secret sk-abcdefghijkl123456 END and CODE-1234-done"
+	res := engine.Apply(input)
+	if res.Blocked || !res.Modified {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if strings.Contains(res.Text, "13812345678") {
+		t.Fatalf("nested cn_mobile leaked in cleartext due to broad span shadowing: %q", res.Text)
+	}
+	if strings.Contains(res.Text, "sk-abcdefghijkl123456") {
+		t.Fatalf("secret_token leaked: %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "138****5678") || !strings.Contains(res.Text, "[REDACTED:SECRET]") {
+		t.Fatalf("expected both masked mobile and redacted secret, got %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "[CODE]done") {
+		t.Fatalf("custom rule trailing separator must be preserved in replacement, got %q", res.Text)
+	}
+}

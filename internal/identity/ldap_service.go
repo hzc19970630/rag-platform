@@ -9,6 +9,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -184,13 +185,45 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 	}
 	roleChanged := false
 	if membership.Role != role {
-		if err := s.db.WithContext(ctx).Model(&membership).Updates(map[string]any{
-			"role": role, "updated_at": time.Now(),
-		}).Error; err != nil {
-			return models.User{}, models.Membership{}, fmt.Errorf("update ldap membership role: %w", err)
+		now := time.Now().UTC()
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			if err := persistence.LockResourceXact(tx, "membership:"+tenantID, persistence.DefaultXactLockTimeout); err != nil {
+				return err
+			}
+			var live models.Membership
+			if err := tenantdb.MustScoped(tx, tenantID).Where("user_id = ?", user.ID).First(&live).Error; err != nil {
+				return fmt.Errorf("reload ldap membership: %w", err)
+			}
+			if live.Role == role {
+				membership.Role = role
+				return nil
+			}
+			if live.Role == "owner" && role != "owner" {
+				var owners int64
+				if err := tenantdb.MustScoped(tx, tenantID).Model(&models.Membership{}).
+					Where("role = ?", "owner").Count(&owners).Error; err != nil {
+					return fmt.Errorf("count tenant owners: %w", err)
+				}
+				if owners <= 1 {
+					return fmt.Errorf("%w: the last tenant owner cannot be demoted by ldap sync", apperror.ErrConflict)
+				}
+			}
+			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.Membership{}).
+				Where("user_id = ?", user.ID).
+				Updates(map[string]any{"role": role, "updated_at": now}).Error; err != nil {
+				return fmt.Errorf("update ldap membership role: %w", err)
+			}
+			if roleRank(role) < roleRank(live.Role) {
+				if err := revokeUserTenantSessions(tx, tenantID, user.ID, now); err != nil {
+					return fmt.Errorf("revoke downgraded ldap sessions: %w", err)
+				}
+			}
+			membership.Role = role
+			roleChanged = true
+			return nil
+		}); err != nil {
+			return models.User{}, models.Membership{}, err
 		}
-		membership.Role = role
-		roleChanged = true
 	}
 	if err := s.syncUserDepartmentsFromGroups(ctx, tenantID, user.ID, directory.Groups, models.DepartmentSourceLDAP); err != nil {
 		return models.User{}, models.Membership{}, err
@@ -204,35 +237,55 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 }
 
 func (s *Service) removeDeprovisionedLDAPUsers(ctx context.Context, tenantID string, keepUserIDs []string) (int, error) {
-	var userIDs []string
+	var removed int
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := persistence.LockResourceXact(tx, "membership:"+tenantID, persistence.DefaultXactLockTimeout); err != nil {
+			return err
+		}
+		var rows []struct {
+			UserID string
+			Role   string
+		}
 		query := tx.Table("memberships m").
-			Select("m.user_id").
+			Select("m.user_id, m.role").
 			Joins("JOIN users u ON u.id = m.user_id").
 			Where("m.tenant_id = ? AND u.ldap_dn <> ''", tenantID)
 		if len(keepUserIDs) > 0 {
 			query = query.Where("m.user_id NOT IN ?", keepUserIDs)
 		}
-		if err := query.Scan(&userIDs).Error; err != nil {
+		if err := query.Scan(&rows).Error; err != nil {
 			return fmt.Errorf("list deprovisioned ldap users: %w", err)
 		}
-		if len(userIDs) == 0 {
+		if len(rows) == 0 {
 			return nil
 		}
+		var remainingOwners int64
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.Membership{}).
+			Where("role = ?", "owner").Count(&remainingOwners).Error; err != nil {
+			return fmt.Errorf("count tenant owners before ldap deprovision: %w", err)
+		}
 		opts := authz.DefaultDeprovisionOptions(time.Now().UTC())
-		for _, userID := range userIDs {
-			if _, err := authz.DeprovisionTenantMemberTx(tx, tenantID, userID, opts); err != nil {
-				return fmt.Errorf("deprovision ldap user %s: %w", userID, err)
+		for _, row := range rows {
+			if row.Role == "owner" {
+				if remainingOwners <= 1 {
+					// Preserve the last tenant owner so directory sync can never lock out the tenant.
+					continue
+				}
+				remainingOwners--
 			}
+			if _, err := authz.DeprovisionTenantMemberTx(tx, tenantID, row.UserID, opts); err != nil {
+				return fmt.Errorf("deprovision ldap user %s: %w", row.UserID, err)
+			}
+			removed++
 		}
 		return nil
 	}); err != nil {
 		return 0, err
 	}
-	if len(userIDs) > 0 {
+	if removed > 0 {
 		if err := s.notifyAuthorizationChanged(ctx, tenantID); err != nil {
 			return 0, err
 		}
 	}
-	return len(userIDs), nil
+	return removed, nil
 }

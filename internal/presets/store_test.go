@@ -21,6 +21,11 @@ func openPresetStore(t *testing.T) (*Resolver, *Catalog) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
 	if err := db.AutoMigrate(&models.TenantPreset{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}

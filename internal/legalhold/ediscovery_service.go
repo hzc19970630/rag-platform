@@ -401,7 +401,7 @@ func (s *Service) ExpireExports(ctx context.Context, limit int) (int, error) {
 	var errs []error
 	for _, row := range rows {
 		if row.ObjectKey != "" && s.objects != nil {
-			if err := s.objects.Delete(ctx, row.ObjectKey); err != nil {
+			if err := s.objects.Delete(ctx, row.ObjectKey); err != nil && !isObjectNotFoundErr(err) {
 				slog.Warn("ediscovery_expire_delete_object_failed",
 					"tenant_id", row.TenantID,
 					"export_id", row.ID,

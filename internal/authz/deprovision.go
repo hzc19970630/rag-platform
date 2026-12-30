@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -72,31 +73,48 @@ type DeprovisionResult struct {
 	AffectedKnowledgeBaseIDs  []string
 }
 
-// deprovisionTableCache memoizes positive Migrator().HasTable checks per
-// underlying *sql.DB pool. Negative results are never cached so tables migrated
-// later (e.g. in tests) are immediately discovered, and the map is bounded so
-// ephemeral test pools cannot accumulate unbounded entries.
+// deprovisionTables memoizes positive Migrator().HasTable checks per database
+// handle (falling back to the comparable Dialector pointer inside GORM
+// transactions where ConnPool is *sql.Tx rather than *sql.DB). Negative results
+// are never cached so tables migrated later (e.g. in tests) are immediately
+// discovered, and the map is bounded so ephemeral test pools cannot accumulate
+// unbounded entries.
 var (
 	deprovisionTablesMu sync.RWMutex
-	deprovisionTables   = map[*sql.DB]map[string]struct{}{}
+	deprovisionTables   = map[any]map[string]struct{}{}
 )
 
-func rootSQLDB(tx *gorm.DB) *sql.DB {
-	if tx == nil || tx.Config == nil || tx.Config.ConnPool == nil {
+func deprovisionCacheKey(tx *gorm.DB) any {
+	if tx == nil || tx.Config == nil {
 		return nil
 	}
-	db, _ := tx.Config.ConnPool.(*sql.DB)
-	return db
+	if pool := tx.Config.ConnPool; pool != nil {
+		if db, ok := pool.(*sql.DB); ok && db != nil {
+			return db
+		}
+		if getter, ok := pool.(gorm.GetDBConnector); ok {
+			if db, err := getter.GetDBConn(); err == nil && db != nil {
+				return db
+			}
+		}
+	}
+	if tx.Dialector != nil {
+		t := reflect.TypeOf(tx.Dialector)
+		if t != nil && t.Comparable() {
+			return tx.Dialector
+		}
+	}
+	return nil
 }
 
 func hasDeprovisionTable(tx *gorm.DB, tableName string, model any) bool {
 	if tx == nil {
 		return false
 	}
-	pool := rootSQLDB(tx)
-	if pool != nil {
+	cacheKey := deprovisionCacheKey(tx)
+	if cacheKey != nil {
 		deprovisionTablesMu.RLock()
-		if present, ok := deprovisionTables[pool]; ok {
+		if present, ok := deprovisionTables[cacheKey]; ok {
 			if _, hit := present[tableName]; hit {
 				deprovisionTablesMu.RUnlock()
 				return true
@@ -107,17 +125,17 @@ func hasDeprovisionTable(tx *gorm.DB, tableName string, model any) bool {
 	if !tx.Migrator().HasTable(model) {
 		return false
 	}
-	if pool != nil {
+	if cacheKey != nil {
 		deprovisionTablesMu.Lock()
 		if len(deprovisionTables) >= deprovisionTableCacheLimit {
-			if _, exists := deprovisionTables[pool]; !exists {
-				deprovisionTables = map[*sql.DB]map[string]struct{}{}
+			if _, exists := deprovisionTables[cacheKey]; !exists {
+				deprovisionTables = map[any]map[string]struct{}{}
 			}
 		}
-		present, ok := deprovisionTables[pool]
+		present, ok := deprovisionTables[cacheKey]
 		if !ok {
 			present = map[string]struct{}{}
-			deprovisionTables[pool] = present
+			deprovisionTables[cacheKey] = present
 		}
 		present[tableName] = struct{}{}
 		deprovisionTablesMu.Unlock()

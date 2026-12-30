@@ -309,6 +309,45 @@ func load(db *gorm.DB, tenantID string) {
 }`,
 		},
 		{
+			name: "update set referencing tenant_id without where fails",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB) {
+	db.Exec("UPDATE chunks SET content = tenant_id")
+}`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "union with unscoped second branch fails",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB, tenantID string) {
+	db.Raw("SELECT id FROM chunks WHERE tenant_id = $1 UNION ALL SELECT id FROM documents", tenantID).Rows()
+}`,
+			wantCount:  1,
+			wantTables: []string{"documents"},
+		},
+		{
+			name: "multi-statement sql after ddl or scoped select checks second statement",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB, tenantID string) {
+	db.Exec("CREATE INDEX idx_c ON chunks (id); SELECT id FROM documents")
+	db.Exec("SELECT id FROM chunks WHERE tenant_id = $1; DELETE FROM chunks", tenantID)
+}`,
+			wantCount:  2,
+			wantTables: []string{"documents"},
+		},
+		{
+			name: "parenthesized union with outer tenant_id filter passes",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB, tenantID string) {
+	db.Raw("SELECT * FROM (SELECT id, tenant_id FROM chunks UNION ALL SELECT id, tenant_id FROM documents) u WHERE u.tenant_id = $1", tenantID).Rows()
+}`,
+		},
+		{
 			name: "allowlisted retention sweep",
 			path: "internal/authz/audit_store.go",
 			source: `package authz

@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -330,10 +332,22 @@ func (r *routingReranker) adapter(route modelregistry.ProviderRoute) (*rerank.Re
 	return r.cache.put(key, adapter), nil
 }
 
-// adapterCacheKey ties an adapter to the provider revision and model, so a
-// catalog edit (updated_at bump) rebuilds it without a restart.
+// adapterCacheKey ties an adapter to the provider revision, endpoint, model,
+// capabilities, and credential fingerprint so catalog edits (or synthetic routes
+// sharing an UpdatedAt) never serve stale remote adapters.
 func adapterCacheKey(route modelregistry.ProviderRoute) string {
-	return route.ProviderID + "@" + route.UpdatedAt.UTC().Format(time.RFC3339Nano) + "|" + route.Model
+	keyHash := sha256.Sum256([]byte(route.APIKey))
+	return fmt.Sprintf("%s@%s|%s|%s|%s|%s|tools=%t|vision=%t|key=%s",
+		route.ProviderID,
+		route.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		route.Kind,
+		route.BaseURL,
+		route.HealthURL,
+		route.Model,
+		route.SupportsTools,
+		route.SupportsVision,
+		hex.EncodeToString(keyHash[:8]),
+	)
 }
 
 // probeProviderRoute is the registry's liveness hook. It checks the provider

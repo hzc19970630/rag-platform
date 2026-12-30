@@ -246,7 +246,7 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, expectedNonce strin
 	if !audienceContains(claims["aud"], c.cfg.ClientID) {
 		return OIDCIdentity{}, fmt.Errorf("id_token audience mismatch")
 	}
-	if expires, ok := numericClaim(claims["exp"]); !ok || time.Now().Unix() >= expires {
+	if expires, ok := numericClaim(claims["exp"]); !ok || c.currentTime().Unix() >= expires {
 		return OIDCIdentity{}, fmt.Errorf("id_token expired")
 	}
 	if expectedNonce != "" {
@@ -282,6 +282,13 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, expectedNonce strin
 	return identity, nil
 }
 
+func (c *OIDCClient) flightTimeout() time.Duration {
+	if c != nil && c.client != nil && c.client.Timeout > 0 {
+		return c.client.Timeout
+	}
+	return 15 * time.Second
+}
+
 func (c *OIDCClient) loadDiscovery(ctx context.Context) (oidcDiscovery, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -292,40 +299,49 @@ func (c *OIDCClient) loadDiscovery(ctx context.Context) (oidcDiscovery, error) {
 		c.mu.Unlock()
 		return d, nil
 	}
-	if flight := c.discoveryFlight; flight != nil {
+	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.discovery, flight.err
-		case <-ctx.Done():
-			return oidcDiscovery{}, ctx.Err()
-		}
+		return oidcDiscovery{}, err
 	}
-	flight := &oidcDiscoveryFlight{done: make(chan struct{})}
-	c.discoveryFlight = flight
+	flight := c.discoveryFlight
+	if flight == nil {
+		flight = &oidcDiscoveryFlight{done: make(chan struct{})}
+		c.discoveryFlight = flight
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.flightTimeout())
+		go func(f *oidcDiscoveryFlight) {
+			defer cancel()
+			var (
+				discovery oidcDiscovery
+				err       error
+			)
+			defer func() {
+				if r := recover(); r != nil && err == nil {
+					err = fmt.Errorf("oidc discovery panic: %v", r)
+				}
+				c.mu.Lock()
+				if err == nil && discovery.AuthorizationEndpoint != "" {
+					dCopy := discovery
+					c.discovery = &dCopy
+				}
+				if c.discoveryFlight == f {
+					c.discoveryFlight = nil
+				}
+				c.mu.Unlock()
+				f.discovery = discovery
+				f.err = err
+				close(f.done)
+			}()
+			discovery, err = c.fetchDiscovery(fetchCtx)
+		}(flight)
+	}
 	c.mu.Unlock()
 
-	var (
-		discovery oidcDiscovery
-		err       error
-	)
-	defer func() {
-		c.mu.Lock()
-		if err == nil && discovery.AuthorizationEndpoint != "" {
-			dCopy := discovery
-			c.discovery = &dCopy
-		}
-		if c.discoveryFlight == flight {
-			c.discoveryFlight = nil
-		}
-		c.mu.Unlock()
-		flight.discovery = discovery
-		flight.err = err
-		close(flight.done)
-	}()
-
-	discovery, err = c.fetchDiscovery(ctx)
-	return discovery, err
+	select {
+	case <-flight.done:
+		return flight.discovery, flight.err
+	case <-ctx.Done():
+		return oidcDiscovery{}, ctx.Err()
+	}
 }
 
 func (c *OIDCClient) fetchDiscovery(ctx context.Context) (oidcDiscovery, error) {
@@ -383,39 +399,48 @@ func (c *OIDCClient) refreshKeys(ctx context.Context) error {
 		ctx = context.Background()
 	}
 	c.mu.Lock()
-	if flight := c.jwksFlight; flight != nil {
+	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return err
 	}
-	flight := &oidcJWKSFlight{done: make(chan struct{})}
-	c.jwksFlight = flight
+	flight := c.jwksFlight
+	if flight == nil {
+		flight = &oidcJWKSFlight{done: make(chan struct{})}
+		c.jwksFlight = flight
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.flightTimeout())
+		go func(f *oidcJWKSFlight) {
+			defer cancel()
+			var (
+				keys map[string]*rsa.PublicKey
+				err  error
+			)
+			defer func() {
+				if r := recover(); r != nil && err == nil {
+					err = fmt.Errorf("oidc jwks panic: %v", r)
+				}
+				c.mu.Lock()
+				c.lastJWKSRefresh = c.currentTime()
+				if err == nil && len(keys) > 0 {
+					c.keys = keys
+				}
+				if c.jwksFlight == f {
+					c.jwksFlight = nil
+				}
+				c.mu.Unlock()
+				f.err = err
+				close(f.done)
+			}()
+			keys, err = c.fetchJWKS(fetchCtx)
+		}(flight)
+	}
 	c.mu.Unlock()
 
-	var (
-		keys map[string]*rsa.PublicKey
-		err  error
-	)
-	defer func() {
-		c.mu.Lock()
-		c.lastJWKSRefresh = c.currentTime()
-		if err == nil && len(keys) > 0 {
-			c.keys = keys
-		}
-		if c.jwksFlight == flight {
-			c.jwksFlight = nil
-		}
-		c.mu.Unlock()
-		flight.err = err
-		close(flight.done)
-	}()
-
-	keys, err = c.fetchJWKS(ctx)
-	return err
+	select {
+	case <-flight.done:
+		return flight.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *OIDCClient) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, error) {

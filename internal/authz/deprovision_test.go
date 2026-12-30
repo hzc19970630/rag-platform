@@ -298,4 +298,25 @@ func TestDeprovisionTenantMemberTxOptionsAndPartialSchema(t *testing.T) {
 	if _, err := DeprovisionTenantMemberTx(db, "t1", "", DefaultDeprovisionOptions(now)); err == nil {
 		t.Fatal("expected error for empty userID")
 	}
+
+	// Verify hasDeprovisionTable caches positive table discovery inside a GORM transaction
+	// (where tx.Config.ConnPool is *sql.Tx rather than *sql.DB).
+	if err := tenantdb.InTx(context.Background(), db, "t1", func(tx *gorm.DB) error {
+		key := deprovisionCacheKey(tx)
+		if key == nil {
+			t.Fatal("expected non-nil deprovisionCacheKey inside GORM transaction")
+		}
+		if !hasDeprovisionTable(tx, "memberships", &models.Membership{}) {
+			t.Fatal("expected memberships table to be detected inside tx")
+		}
+		deprovisionTablesMu.RLock()
+		_, cached := deprovisionTables[key]["memberships"]
+		deprovisionTablesMu.RUnlock()
+		if !cached {
+			t.Fatal("expected positive HasTable result to be memoized inside GORM transaction")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("tx cache check: %v", err)
+	}
 }

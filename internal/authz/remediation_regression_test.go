@@ -741,3 +741,72 @@ func TestAuditVerifyUsesRepeatableReadOnlySnapshotTxOnPostgres(t *testing.T) {
 		t.Fatalf("expected head, legacy count, and batch reads inside single snapshot tx; inTx=%v outTx=%v", rec.inTxQueries, rec.outTxQueries)
 	}
 }
+
+func TestExportAuditBatchMultipleTruncationAndAnchorHeadHashMismatch(t *testing.T) {
+	db, svc := openAuditChainTestDB(t)
+	ctx := context.Background()
+	owner := Principal{TenantID: "t-a", SubjectID: "u-owner", CredentialType: "session"}
+
+	// Seed 500 chained audit rows (exact batch size is 500).
+	for i := 0; i < 500; i++ {
+		if err := db.Create(&models.AuditLog{
+			TenantID: "t-a", ActorID: "u-owner", Action: "read", ResourceType: "document", ResourceID: "doc-1", Allowed: true, Reason: "ok",
+		}).Error; err != nil {
+			t.Fatalf("seed audit row %d: %v", i, err)
+		}
+	}
+
+	// Exporting with limit=500 when exactly 500 matching rows exist MUST report Truncated=false.
+	expExact, err := svc.ExportAudit(ctx, owner, AuditExportQuery{Format: "jsonl", Action: "read", Limit: 500})
+	if err != nil {
+		t.Fatalf("ExportAudit limit=500 exact: %v", err)
+	}
+	if expExact.Count != 500 || expExact.Truncated {
+		t.Fatalf("ExportAudit(500 of 500) = Count=%d Truncated=%v, want (500, false)", expExact.Count, expExact.Truncated)
+	}
+
+	// Add 1 more row (501 total): exporting with limit=500 (exact batch multiple) MUST report Truncated=true!
+	if err := db.Create(&models.AuditLog{
+		TenantID: "t-a", ActorID: "u-owner", Action: "read", ResourceType: "document", ResourceID: "doc-1", Allowed: true, Reason: "ok",
+	}).Error; err != nil {
+		t.Fatalf("seed 501st audit row: %v", err)
+	}
+	expTrunc, err := svc.ExportAudit(ctx, owner, AuditExportQuery{Format: "jsonl", Action: "read", Limit: 500})
+	if err != nil {
+		t.Fatalf("ExportAudit limit=500: %v", err)
+	}
+	if expTrunc.Count != 500 || !expTrunc.Truncated {
+		t.Fatalf("ExportAudit(500 of 501) = Count=%d Truncated=%v, want (500, true)", expTrunc.Count, expTrunc.Truncated)
+	}
+
+	// Exporting with limit=501 when 501 matching rows exist MUST report Truncated=false!
+	expFull, err := svc.ExportAudit(ctx, owner, AuditExportQuery{Format: "jsonl", Action: "read", Limit: 501})
+	if err != nil {
+		t.Fatalf("ExportAudit limit=501: %v", err)
+	}
+	if expFull.Count != 501 || expFull.Truncated {
+		t.Fatalf("ExportAudit(501 of 501) = Count=%d Truncated=%v, want (501, false)", expFull.Count, expFull.Truncated)
+	}
+
+	// Verify anchor_head_hash_mismatch detection when all rows are purged (anchor_seq == last_seq > 0)
+	// and an attacker tampers with anchor_hash or last_hash in audit_chain_heads.
+	if err := db.Where("tenant_id = ?", "t-a").Delete(&models.AuditLog{}).Error; err != nil {
+		t.Fatalf("clear audit logs: %v", err)
+	}
+	if err := db.Model(&models.AuditChainHead{}).Where("tenant_id = ?", "t-a").
+		Updates(map[string]any{
+			"anchor_seq":  501,
+			"last_seq":    501,
+			"anchor_hash": strings.Repeat("a", 64),
+			"last_hash":   strings.Repeat("b", 64),
+		}).Error; err != nil {
+		t.Fatalf("tamper head anchor_hash: %v", err)
+	}
+	ver, err := svc.VerifyAuditChain(ctx, owner)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain tampered head: %v", err)
+	}
+	if ver.Valid || ver.BrokenReason != "anchor_head_hash_mismatch" {
+		t.Fatalf("expected anchor_head_hash_mismatch, got %+v", ver)
+	}
+}

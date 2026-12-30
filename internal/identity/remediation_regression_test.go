@@ -2,10 +2,14 @@ package identity
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +17,9 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestListAPIKeysEnforcesTenantAdminRole(t *testing.T) {
@@ -512,5 +519,144 @@ func TestLocalAdminArgon2SemaphoreBoundsConcurrencyAndHonorsContext(t *testing.T
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("LoginLocal did not respect context timeout while waiting for argon2 slot: %v", elapsed)
+	}
+}
+
+type fakeSCIMPGState struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+type fakeSCIMPGConnector struct{ state *fakeSCIMPGState }
+
+func (c *fakeSCIMPGConnector) Connect(context.Context) (driver.Conn, error) {
+	return &fakeSCIMPGConn{state: c.state}, nil
+}
+func (c *fakeSCIMPGConnector) Driver() driver.Driver { return &fakeSCIMPGDriver{state: c.state} }
+
+type fakeSCIMPGDriver struct{ state *fakeSCIMPGState }
+
+func (d *fakeSCIMPGDriver) Open(string) (driver.Conn, error) {
+	return &fakeSCIMPGConn{state: d.state}, nil
+}
+
+type fakeSCIMPGConn struct{ state *fakeSCIMPGState }
+
+func (c *fakeSCIMPGConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *fakeSCIMPGConn) Close() error                        { return nil }
+func (c *fakeSCIMPGConn) Begin() (driver.Tx, error)           { return &fakeSCIMPGTx{}, nil }
+func (c *fakeSCIMPGConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.state.mu.Lock()
+	c.state.queries = append(c.state.queries, query)
+	c.state.mu.Unlock()
+	return driver.RowsAffected(0), nil
+}
+func (c *fakeSCIMPGConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.state.mu.Lock()
+	c.state.queries = append(c.state.queries, query)
+	c.state.mu.Unlock()
+	return &fakeSCIMPGZeroRows{}, nil
+}
+
+type fakeSCIMPGTx struct{}
+
+func (t *fakeSCIMPGTx) Commit() error   { return nil }
+func (t *fakeSCIMPGTx) Rollback() error { return nil }
+
+type fakeSCIMPGZeroRows struct{ done bool }
+
+func (r *fakeSCIMPGZeroRows) Columns() []string { return []string{"count"} }
+func (r *fakeSCIMPGZeroRows) Close() error      { return nil }
+func (r *fakeSCIMPGZeroRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = int64(0)
+	return nil
+}
+
+func TestSCIMSyncGlobalUserFailsClosedUnderPostgresRLSEnforce(t *testing.T) {
+	prevMode := tenantdb.CurrentRLSMode()
+	_ = tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeEnforce))
+	t.Cleanup(func() { _ = tenantdb.ConfigureRLSMode(string(prevMode)) })
+
+	state := &fakeSCIMPGState{}
+	sqlDB := sql.OpenDB(&fakeSCIMPGConnector{state: state})
+	defer sqlDB.Close()
+
+	pgDB, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+
+	if err := syncGlobalUserFromSCIMTx(pgDB, "tenant-a", models.SCIMUser{
+		TenantID: "tenant-a", UserID: "user-1", Email: "spoofed@evil.test", DisplayName: "Spoofed Name",
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("syncGlobalUserFromSCIMTx: %v", err)
+	}
+	if len(state.queries) != 0 {
+		t.Fatalf("under Postgres RLSModeEnforce, syncGlobalUserFromSCIMTx must fail closed without touching global users, got queries=%v", state.queries)
+	}
+}
+
+func TestLDAPRoleDowngradeRevokesSessionsAndProtectsLastTenantOwner(t *testing.T) {
+	directory := &fakeLDAP{
+		users: []LDAPIdentity{
+			{DN: "cn=owner,ou=people,dc=example,dc=com", Username: "owner", Email: "owner@example.com", Groups: []string{"owners"}, TenantID: "tenant-a"},
+			{DN: "cn=dana,ou=people,dc=example,dc=com", Username: "dana", Email: "dana@example.com", Groups: []string{"admins"}, TenantID: "tenant-a"},
+		},
+		roles: map[string]string{"owners": "owner", "admins": "admin", "viewers": "viewer"},
+	}
+	service := newLDAPTestService(t, directory)
+	ctx := context.Background()
+
+	// 1. Seed owner and dana (admin), and create an active session for dana.
+	ownerLogin, err := service.LoginLDAP(ctx, "owner", "secret", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("owner LoginLDAP: %v", err)
+	}
+	danaLogin, err := service.LoginLDAP(ctx, "dana", "secret", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("dana LoginLDAP: %v", err)
+	}
+	oldDanaToken := danaLogin.Token
+
+	// 2. Downgrade dana from admin -> viewer and re-login: prior admin session MUST be revoked!
+	directory.users[1].Groups = []string{"viewers"}
+	if _, err := service.LoginLDAP(ctx, "dana", "secret", "ua", "127.0.0.1"); err != nil {
+		t.Fatalf("dana downgraded LoginLDAP: %v", err)
+	}
+	if _, err := service.Authenticate(ctx, oldDanaToken); !errors.Is(err, apperror.ErrUnauthenticated) {
+		t.Fatalf("prior admin session must be revoked on LDAP role downgrade, got err=%v", err)
+	}
+
+	// 3. Attempting to demote the sole tenant owner via LDAP group change MUST fail closed!
+	directory.users[0].Groups = []string{"viewers"}
+	if _, err := service.LoginLDAP(ctx, "owner", "secret", "ua", "127.0.0.1"); err == nil || !strings.Contains(err.Error(), "last tenant owner") {
+		t.Fatalf("demoting last tenant owner via LDAP login = %v, want last-owner protection error", err)
+	}
+
+	// 4. Removing the sole tenant owner from LDAP directory during SyncLDAP MUST NOT remove the last owner!
+	directory.users = directory.users[1:] // remove owner from LDAP
+	res, err := service.SyncLDAP(ctx)
+	if err != nil {
+		t.Fatalf("SyncLDAP with missing sole owner: %v", err)
+	}
+	if res.Removed != 0 {
+		t.Fatalf("SyncLDAP must skip removing the last tenant owner, got Removed=%d", res.Removed)
+	}
+	var ownerMembership models.Membership
+	if err := service.db.First(&ownerMembership, "tenant_id = ? AND user_id = ?", "tenant-a", ownerLogin.Principal.SubjectID).Error; err != nil {
+		t.Fatalf("sole tenant owner membership was wrongly deleted by SyncLDAP: %v", err)
+	}
+	if ownerMembership.Role != "owner" {
+		t.Fatalf("sole tenant owner role changed to %q", ownerMembership.Role)
 	}
 }

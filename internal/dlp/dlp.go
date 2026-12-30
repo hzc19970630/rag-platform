@@ -92,13 +92,14 @@ type Result struct {
 }
 
 type compiledRule struct {
-	id          string
-	re          *regexp.Regexp
-	action      string
-	replacement string
-	validate    func(string) bool
-	mask        func(string) string
-	boundary    bool // require non-digit neighbors for digit-only patterns
+	id              string
+	re              *regexp.Regexp
+	action          string
+	replacement     string
+	validate        func(string) bool
+	mask            func(string) string
+	boundary        bool // require non-digit neighbors for digit-only patterns
+	trimTrailingSep bool // trim trailing space/hyphen captured by grouped card regex
 }
 
 // Engine is an immutable compiled DLP scanner safe for concurrent use.
@@ -232,13 +233,14 @@ func buildBuiltinRule(id, action string) (compiledRule, bool) {
 		}, true
 	case RuleBankCard:
 		return compiledRule{
-			id:          RuleBankCard,
-			re:          reBankCard,
-			action:      action,
-			replacement: "[REDACTED:BANK_CARD]",
-			validate:    validBankCard,
-			mask:        maskBankCard,
-			boundary:    true,
+			id:              RuleBankCard,
+			re:              reBankCard,
+			action:          action,
+			replacement:     "[REDACTED:BANK_CARD]",
+			validate:        validBankCard,
+			mask:            maskBankCard,
+			boundary:        true,
+			trimTrailingSep: true,
 		}, true
 	case RuleEmail:
 		return compiledRule{
@@ -339,8 +341,8 @@ func mergeAndResolveSpans(perRule [][]spanMatch) []spanMatch {
 		if len(tiers[prio]) == 0 {
 			continue
 		}
-		tierSpans := mergeSamePriorityTier(tiers[prio])
-		accepted = mergeNonOverlappingTier(accepted, tierSpans)
+		tierSpans := mergeSamePriorityTierAgainstAccepted(tiers[prio], accepted)
+		accepted = mergeDisjointSortedSpans(accepted, tierSpans)
 	}
 	return accepted
 }
@@ -356,25 +358,32 @@ func normalizeSpanPriority(p int) int {
 	}
 }
 
-// mergeSamePriorityTier performs a k-way min-heap merge across start-sorted
-// slices of equal priority, resolving same-tier overlaps by earliest start then
-// longest match in O(m log k) time.
-func mergeSamePriorityTier(lists [][]spanMatch) []spanMatch {
+// mergeSamePriorityTierAgainstAccepted performs a k-way min-heap merge across
+// start-sorted slices of equal priority while discarding any candidate that
+// overlaps an already-accepted higher-priority span BEFORE it can shadow
+// subsequent non-overlapping matches in the same tier. Complexity is O(m log k + |accepted|).
+func mergeSamePriorityTierAgainstAccepted(lists [][]spanMatch, accepted []spanMatch) []spanMatch {
 	if len(lists) == 0 {
 		return nil
 	}
-	if len(lists) == 1 {
+	if len(lists) == 1 && len(accepted) == 0 {
 		return lists[0]
 	}
 	type cursor struct {
 		list int
 		idx  int
 	}
-	h := make([]cursor, len(lists))
+	h := make([]cursor, 0, len(lists))
 	total := 0
 	for i, list := range lists {
-		h[i] = cursor{list: i, idx: 0}
+		if len(list) == 0 {
+			continue
+		}
+		h = append(h, cursor{list: i, idx: 0})
 		total += len(list)
+	}
+	if len(h) == 0 {
+		return nil
 	}
 	less := func(i, j int) bool {
 		a := lists[h[i].list][h[i].idx]
@@ -403,10 +412,15 @@ func mergeSamePriorityTier(lists [][]spanMatch) []spanMatch {
 	}
 
 	resolved := make([]spanMatch, 0, total)
+	ai := 0
 	for len(h) > 0 {
 		top := h[0]
 		m := lists[top.list][top.idx]
-		if len(resolved) == 0 || m.start >= resolved[len(resolved)-1].end {
+		for ai < len(accepted) && accepted[ai].end <= m.start {
+			ai++
+		}
+		overlapsHigher := ai < len(accepted) && m.end > accepted[ai].start
+		if !overlapsHigher && (len(resolved) == 0 || m.start >= resolved[len(resolved)-1].end) {
 			resolved = append(resolved, m)
 		}
 		top.idx++
@@ -425,10 +439,9 @@ func mergeSamePriorityTier(lists [][]spanMatch) []spanMatch {
 	return resolved
 }
 
-// mergeNonOverlappingTier merges lower-priority candidates into already-accepted
-// higher-priority spans in linear O(|accepted| + |candidates|) time, dropping
-// any candidate that overlaps a higher-priority span.
-func mergeNonOverlappingTier(accepted, candidates []spanMatch) []spanMatch {
+// mergeDisjointSortedSpans merges two disjoint start-sorted slices in linear
+// O(|accepted| + |candidates|) time.
+func mergeDisjointSortedSpans(accepted, candidates []spanMatch) []spanMatch {
 	if len(candidates) == 0 {
 		return accepted
 	}
@@ -447,7 +460,7 @@ func mergeNonOverlappingTier(accepted, candidates []spanMatch) []spanMatch {
 			out = append(out, a)
 			ai++
 		} else {
-			// Overlap: higher-priority accepted span wins; drop lower-priority candidate.
+			// Defensive guard: higher-priority accepted span always wins.
 			ci++
 		}
 	}
@@ -478,9 +491,11 @@ func (e *Engine) Apply(text string) Result {
 		var ruleMatches []spanMatch
 		for _, loc := range locs {
 			start, end := loc[0], loc[1]
-			// Trim trailing separator space/hyphen matched by bank card regex.
-			for end > start && (text[end-1] == ' ' || text[end-1] == '-') {
-				end--
+			if rule.trimTrailingSep {
+				// Trim trailing separator space/hyphen matched by bank card regex.
+				for end > start && (text[end-1] == ' ' || text[end-1] == '-') {
+					end--
+				}
 			}
 			if end <= start {
 				continue
