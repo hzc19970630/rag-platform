@@ -234,7 +234,7 @@ func RegisterLegalHoldRoutes(protected *gin.RouterGroup, deps LegalHoldDeps, mw 
 		defer dl.Body.Close()
 		c.Header("Cache-Control", "no-store")
 		c.Header("Content-Type", "application/zip")
-		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", dl.Filename))
+		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sanitizeFilename(dl.Filename)))
 		c.Header("X-Bundle-SHA256", dl.BundleSHA256)
 		if dl.SizeBytes > 0 {
 			c.Header("Content-Length", strconv.FormatInt(dl.SizeBytes, 10))

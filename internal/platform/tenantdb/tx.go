@@ -154,12 +154,13 @@ func InstallRequestTxCallbacks(db *gorm.DB) {
 	db.Callback().Delete().Before("gorm:commit_or_rollback_transaction").Register("tenant:op_tx_end", endOperationTx)
 
 	// Query and Raw callbacks bracket standalone reads in short transactions;
-	// streaming Row/Rows cursors use explicit InTx so the transaction remains
-	// open until scanning completes.
-	db.Callback().Query().Before("gorm:query").Register("tenant:op_tx_begin", beginOperationTx)
+	// Row callbacks bind app.tenant_id inside caller-opened transactions while
+	// leaving cursor lifetime to the caller (InTx or db.Transaction).
+	db.Callback().Query().After("tenant:request_tx").Before("gorm:query").Register("tenant:op_tx_begin", beginOperationTx)
 	db.Callback().Query().After("gorm:after_query").Register("tenant:op_tx_end", endOperationTx)
-	db.Callback().Raw().Before("gorm:raw").Register("tenant:op_tx_begin", beginOperationTx)
+	db.Callback().Raw().After("tenant:request_tx").Before("gorm:raw").Register("tenant:op_tx_begin", beginOperationTx)
 	db.Callback().Raw().After("gorm:raw").Register("tenant:op_tx_end", endOperationTx)
+	db.Callback().Row().After("tenant:request_tx").Before("gorm:row").Register("tenant:op_tx_begin", beginRowOperationTx)
 }
 
 // InstallOperationTxCallbacks installs operation-level tenant transaction
@@ -219,14 +220,53 @@ func beginOperationTx(tx *gorm.DB) {
 	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(tx) {
 		return
 	}
-	if inTransaction(tx) || requestTxFor(tx) != nil {
+	tenantID, ok := TenantFrom(tx.Statement.Context)
+	if !ok || strings.TrimSpace(tenantID) == "" {
+		return
+	}
+	if inTransaction(tx) {
+		// Symmetrically with beginWriteOperationTx, ensure raw db.Transaction(...)
+		// blocks without InTx/BeginRequestTx still bind app.tenant_id before reads.
+		if TxTenantFrom(tx.Statement.Context) != tenantID {
+			if err := execTenantContext(tx.Statement.Context, tx.Statement.ConnPool, tenantID); err != nil {
+				_ = tx.AddError(err)
+			}
+		}
+		return
+	}
+	if requestTxFor(tx) != nil {
+		return
+	}
+	startOperationTx(tx, tenantID)
+}
+
+func beginRowOperationTx(tx *gorm.DB) {
+	if tx == nil || tx.Error != nil || tx.DryRun || tx.Statement == nil {
+		return
+	}
+	cleanupLeakedOperationTx(tx)
+	if CurrentRLSMode() != RLSModeEnforce || !isPostgres(tx) {
 		return
 	}
 	tenantID, ok := TenantFrom(tx.Statement.Context)
 	if !ok || strings.TrimSpace(tenantID) == "" {
 		return
 	}
-	startOperationTx(tx, tenantID)
+	if inTransaction(tx) {
+		if TxTenantFrom(tx.Statement.Context) != tenantID {
+			if err := execTenantContext(tx.Statement.Context, tx.Statement.ConnPool, tenantID); err != nil {
+				_ = tx.AddError(err)
+			}
+		}
+		return
+	}
+	if requestTxFor(tx) != nil {
+		return
+	}
+	// Streaming Row()/Rows() cursors outlive the callback so a short operation
+	// transaction cannot be committed before Scan/Next completes; log so callers
+	// use InTx/db.Transaction in enforce mode.
+	slog.Warn("tenant_row_outside_transaction", "tenant_id", tenantID)
 }
 
 func maxStaleConnAttempts(db *gorm.DB) int {

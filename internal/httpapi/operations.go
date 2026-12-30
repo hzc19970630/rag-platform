@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -240,15 +241,18 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		c.JSON(http.StatusOK, snapshot)
 	})
 	opsGroup.GET("/metrics/prometheus", func(c *gin.Context) {
-		c.Header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		if err := registry.WritePrometheus(c.Writer); err != nil {
+		var buf bytes.Buffer
+		if err := registry.WritePrometheus(&buf); err != nil {
 			writeError(c, err)
+			return
 		}
 		if deps.Models != nil {
-			if err := writeModelHealth(c.Writer, deps.Models.Health(c.Request.Context())); err != nil {
+			if err := writeModelHealth(&buf, deps.Models.Health(c.Request.Context())); err != nil {
 				writeError(c, err)
+				return
 			}
 		}
+		c.Data(http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", buf.Bytes())
 	})
 }
 

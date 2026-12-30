@@ -189,3 +189,40 @@ func TestRequestEventsStreamsTailWithoutRequestTx(t *testing.T) {
 		}
 	}
 }
+
+func TestTailAnswerStreamExitsCleanlyOnClientDisconnect(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	_, service := tailFixture(t)
+	recorder := newLockedRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	stream := newSSEStream(c)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tailAnswerStream(ctx, service, authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "req-tail", 0, tailConfig(), stream, nil)
+
+	if stream.started() {
+		stream.finish()
+		t.Fatal("disconnected tail must not start SSE response or heartbeat")
+	}
+	if body := recorder.String(); strings.Contains(body, "internal_error") || body != "" {
+		t.Fatalf("disconnected tail must not emit internal_error, got %q", body)
+	}
+
+	// Also verify handleRequestEvents?stream=1 leaves dead socket untouched.
+	rec2 := newLockedRecorder()
+	c2, _ := gin.CreateTestContext(rec2)
+	req := httptest.NewRequest("GET", "/api/v1/requests/req-tail/events?stream=1", nil)
+	reqCtx, cancelReq := context.WithCancel(tenantdb.WithTenant(req.Context(), "tenant-a"))
+	cancelReq()
+	c2.Request = req.WithContext(reqCtx)
+	c2.Params = gin.Params{{Key: "requestID", Value: "req-tail"}}
+	c2.Set(accessContextKey, authz.AccessContext{
+		Principal: authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"},
+	})
+	handleRequestEvents(c2, ConversationDeps{Conversation: service}, tailConfig())
+	if body := rec2.String(); body != "" {
+		t.Fatalf("handleRequestEvents on canceled context must not write error frame, got %q", body)
+	}
+}

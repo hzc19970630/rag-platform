@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync/atomic"
 
@@ -155,28 +156,46 @@ func bypassed(statement *gorm.Statement) bool {
 
 // tenantOwnedTable resolves the statement's primary table. Schema inspection
 // handles Model/Find/Save chains; the table catalog covers Table(...) chains
-// whose destination struct does not embed TenantID.
+// whose destination struct does not embed TenantID (including aliased tables
+// such as db.Table("chunks c"), where GORM stores the alias "c" in Table and
+// the full "chunks c" expression in TableExpr).
 func tenantOwnedTable(statement *gorm.Statement) (string, bool) {
-	table := statement.Table
+	exprSQL := ""
+	if statement.TableExpr != nil {
+		exprSQL = strings.TrimSpace(statement.TableExpr.SQL)
+	}
+	table := strings.TrimSpace(statement.Table)
 	if statement.Schema != nil {
-		if table == "" {
-			table = statement.Schema.Table
-		}
 		if statement.Schema.LookUpField("TenantID") != nil {
+			if exprSQL != "" {
+				if _, ok := tenantTableSet[catalogName(exprSQL)]; ok {
+					return exprSQL, true
+				}
+			}
 			return tableName(table, statement.Schema.Table), true
 		}
-		if statement.Table != "" {
-			if _, ok := tenantTableSet[catalogName(statement.Table)]; ok {
-				return statement.Table, true
+		if exprSQL != "" {
+			if _, ok := tenantTableSet[catalogName(exprSQL)]; ok {
+				return exprSQL, true
+			}
+		}
+		if table != "" {
+			if _, ok := tenantTableSet[catalogName(table)]; ok {
+				return table, true
 			}
 		}
 		return tableName(table, statement.Schema.Table), false
+	}
+	if exprSQL != "" {
+		if _, ok := tenantTableSet[catalogName(exprSQL)]; ok {
+			return exprSQL, true
+		}
 	}
 	if table == "" {
 		return "", false
 	}
 	name := tableName(table, "")
-	if _, ok := tenantTableSet[name]; ok {
+	if _, ok := tenantTableSet[catalogName(name)]; ok {
 		return name, true
 	}
 	return name, false
@@ -191,14 +210,20 @@ func tableName(explicit, fallback string) string {
 	return fallback
 }
 
-// catalogName strips an optional alias ("chunks c" -> "chunks") so explicit
-// Table clauses can be matched against the tenant table catalog.
+// catalogName strips an optional alias ("chunks c" -> "chunks"), quoting
+// ("`chunks`" / "\"chunks\"" -> "chunks"), and schema qualifier
+// ("public.chunks" -> "chunks") so explicit Table clauses can be matched
+// against the tenant table catalog.
 func catalogName(table string) string {
 	fields := strings.Fields(table)
 	if len(fields) == 0 {
 		return ""
 	}
-	return fields[0]
+	name := strings.Trim(fields[0], "\"`")
+	if idx := strings.LastIndex(name, "."); idx >= 0 {
+		name = strings.Trim(name[idx+1:], "\"`")
+	}
+	return name
 }
 
 // qualifier returns the identifier to prefix tenant_id with. A table clause may
@@ -209,9 +234,9 @@ func qualifier(table string) string {
 	case 0:
 		return ""
 	case 1:
-		return fields[0]
+		return catalogName(fields[0])
 	default:
-		return fields[len(fields)-1]
+		return strings.Trim(fields[len(fields)-1], "\"`")
 	}
 }
 
@@ -237,48 +262,35 @@ func hasTenantPredicate(statement *gorm.Statement) bool {
 	if !ok {
 		return false
 	}
-	for _, expression := range conditions.Exprs {
-		if expressionHasTenant(expression) {
-			return true
-		}
-	}
-	return false
+	return expressionsHaveTenant(conditions.Exprs)
 }
 
 func expressionHasTenant(expression clause.Expression) bool {
 	switch typed := expression.(type) {
 	case clause.Eq:
 		return isTenantColumn(typed.Column)
-	case clause.Neq:
-		return isTenantColumn(typed.Column)
-	case clause.Gt:
-		return isTenantColumn(typed.Column)
-	case clause.Gte:
-		return isTenantColumn(typed.Column)
-	case clause.Lt:
-		return isTenantColumn(typed.Column)
-	case clause.Lte:
-		return isTenantColumn(typed.Column)
-	case clause.Like:
-		return isTenantColumn(typed.Column)
-	case clause.IN:
-		return isTenantColumn(typed.Column)
 	case clause.AndConditions:
 		return expressionsHaveTenant(typed.Exprs)
-	case clause.OrConditions:
-		return expressionsHaveTenant(typed.Exprs)
-	case clause.NotConditions:
-		return expressionsHaveTenant(typed.Exprs)
 	case clause.Expr:
-		return referencesTenant(typed.SQL)
+		return sqlHasTenantEquality(typed.SQL)
 	case clause.NamedExpr:
-		return referencesTenant(typed.SQL)
+		return sqlHasTenantEquality(typed.SQL)
 	default:
+		// Negated, range, LIKE, OR, and NOT expressions never count as a
+		// positive tenant scope predicate and must still receive tenant_id = ?.
 		return false
 	}
 }
 
 func expressionsHaveTenant(expressions []clause.Expression) bool {
+	// If any sibling is an OrConditions, the WHERE clause has a top-level OR
+	// branch that could widen the scope across tenants; fail closed so an
+	// outer tenant_id = ? predicate is injected.
+	for _, expression := range expressions {
+		if _, isOr := expression.(clause.OrConditions); isOr {
+			return false
+		}
+	}
 	for _, expression := range expressions {
 		if expressionHasTenant(expression) {
 			return true
@@ -287,6 +299,12 @@ func expressionsHaveTenant(expressions []clause.Expression) bool {
 	return false
 }
 
+var (
+	tenantColumnIdentPattern = regexp.MustCompile(`(?i)^(?:"?[a-z_][a-z0-9_]*"?\.)?"?tenant_id"?$`)
+	tenantEqualityPattern    = regexp.MustCompile(`(?i)^(?:"?[a-z_][a-z0-9_]*"?\.)?"?tenant_id"?\s*=\s*(.+)$`)
+	tenantValueRHS           = regexp.MustCompile(`^(?:\?|\$\d+|@[a-zA-Z_][a-zA-Z0-9_]*|'[^']*')(?:\s*::\s*[a-zA-Z_][a-zA-Z0-9_\s]*)?$`)
+)
+
 func isTenantColumn(column any) bool {
 	switch typed := column.(type) {
 	case clause.Column:
@@ -294,14 +312,149 @@ func isTenantColumn(column any) bool {
 	case *clause.Column:
 		return typed != nil && strings.EqualFold(typed.Name, "tenant_id")
 	case string:
-		return referencesTenant(typed)
+		return tenantColumnIdentPattern.MatchString(strings.TrimSpace(typed))
 	case clause.Expr:
-		return referencesTenant(typed.SQL)
+		return tenantColumnIdentPattern.MatchString(strings.TrimSpace(typed.SQL))
 	default:
 		return false
 	}
 }
 
-func referencesTenant(sql string) bool {
-	return strings.Contains(strings.ToLower(sql), "tenant_id")
+// sqlHasTenantEquality checks whether a raw SQL WHERE expression contains a
+// top-level positive equality conjunct on tenant_id (for example
+// "tenant_id = ?" or "c.tenant_id = ? AND status = ?"). Top-level OR, NOT,
+// inequalities (!=, <>), tautologies (tenant_id = tenant_id), and substring
+// lookalikes (parent_tenant_id = ?) all return false so tenant injection runs.
+func sqlHasTenantEquality(sql string) bool {
+	trimmed := stripOuterParens(sql)
+	if trimmed == "" {
+		return false
+	}
+	if len(splitTopLevelKeyword(trimmed, "OR")) > 1 {
+		return false
+	}
+	for _, part := range splitTopLevelKeyword(trimmed, "AND") {
+		conjunct := stripOuterParens(part)
+		match := tenantEqualityPattern.FindStringSubmatch(conjunct)
+		if match == nil {
+			continue
+		}
+		rhs := strings.TrimSpace(match[1])
+		if tenantValueRHS.MatchString(rhs) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripOuterParens(s string) string {
+	s = strings.TrimSpace(s)
+	for len(s) >= 2 && s[0] == '(' && s[len(s)-1] == ')' {
+		depth := 0
+		inSingle := false
+		inDouble := false
+		wrapsAll := true
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			switch {
+			case inSingle:
+				if ch == '\'' {
+					if i+1 < len(s) && s[i+1] == '\'' {
+						i++
+					} else {
+						inSingle = false
+					}
+				}
+			case inDouble:
+				if ch == '"' {
+					if i+1 < len(s) && s[i+1] == '"' {
+						i++
+					} else {
+						inDouble = false
+					}
+				}
+			default:
+				switch ch {
+				case '\'':
+					inSingle = true
+				case '"':
+					inDouble = true
+				case '(':
+					depth++
+				case ')':
+					depth--
+					if depth == 0 && i < len(s)-1 {
+						wrapsAll = false
+					}
+				}
+			}
+			if !wrapsAll {
+				break
+			}
+		}
+		if !wrapsAll || depth != 0 {
+			break
+		}
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func splitTopLevelKeyword(sql, keyword string) []string {
+	kwLen := len(keyword)
+	var parts []string
+	start := 0
+	depth := 0
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		switch {
+		case inSingle:
+			if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+		case inDouble:
+			if ch == '"' {
+				if i+1 < len(sql) && sql[i+1] == '"' {
+					i++
+				} else {
+					inDouble = false
+				}
+			}
+		default:
+			switch ch {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '(':
+				depth++
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			default:
+				if depth == 0 && i+kwLen <= len(sql) && strings.EqualFold(sql[i:i+kwLen], keyword) {
+					leftOK := i == 0 || !isSQLIdentByte(sql[i-1])
+					rightOK := i+kwLen == len(sql) || !isSQLIdentByte(sql[i+kwLen])
+					if leftOK && rightOK {
+						parts = append(parts, strings.TrimSpace(sql[start:i]))
+						start = i + kwLen
+						i += kwLen - 1
+					}
+				}
+			}
+		}
+	}
+	parts = append(parts, strings.TrimSpace(sql[start:]))
+	return parts
+}
+
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }

@@ -3,7 +3,6 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/go-playground/validator/v10"
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
@@ -452,52 +450,19 @@ func writeSCIMJSON(c *gin.Context, status int, payload any) {
 }
 
 func writeSCIMError(c *gin.Context, err error) {
+	var scimErr *identity.SCIMError
 	status := http.StatusInternalServerError
 	scimType := ""
 	detail := "internal server error"
-	var scimErr *identity.SCIMError
-	var syntaxError *json.SyntaxError
-	var typeError *json.UnmarshalTypeError
-	var maxBytesError *http.MaxBytesError
-	var validation *apperror.ValidationError
-	var fieldErrors validator.ValidationErrors
-	switch {
-	case errors.As(err, &scimErr):
+	if errors.As(err, &scimErr) {
 		status = scimErr.Status
 		scimType = scimErr.SCIMType
 		detail = scimErr.Detail
-	case errors.As(err, &maxBytesError):
-		status = http.StatusRequestEntityTooLarge
-		scimType = "tooMany"
-		detail = "request payload exceeds limit"
-	case errors.Is(err, apperror.ErrUnauthenticated):
-		status = http.StatusUnauthorized
-		detail = "authentication required"
-	case errors.Is(err, apperror.ErrForbidden):
-		status = http.StatusForbidden
-		detail = "forbidden"
-	case errors.Is(err, apperror.ErrNotFound):
-		status = http.StatusNotFound
-		detail = "resource not found"
-	case errors.Is(err, apperror.ErrConflict):
-		status = http.StatusConflict
-		scimType = "uniqueness"
-		detail = "resource conflict"
-	case errors.Is(err, apperror.ErrRateLimited):
-		status = http.StatusTooManyRequests
-		detail = "rate limit exceeded"
-	case errors.As(err, &validation):
-		status = http.StatusBadRequest
-		scimType = "invalidValue"
-		detail = validation.Error()
-	case errors.As(err, &fieldErrors):
-		status = http.StatusBadRequest
-		scimType = "invalidValue"
-		detail = "request validation failed"
-	case errors.As(err, &syntaxError), errors.As(err, &typeError), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
-		status = http.StatusBadRequest
-		scimType = "invalidSyntax"
-		detail = "invalid JSON payload"
+	} else {
+		spec := classifyDomainError(err)
+		status = spec.status
+		scimType = spec.scimType
+		detail = spec.scimDetail
 	}
 	c.Set(errorCodeCtxKey, strconv.Itoa(status))
 	c.Abort()

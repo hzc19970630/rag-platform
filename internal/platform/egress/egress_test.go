@@ -3,9 +3,11 @@ package egress
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"testing"
 	"time"
 
@@ -303,5 +305,87 @@ func TestHTTPClientDisablesProxyAndHandlesCustomDefaultTransport(t *testing.T) {
 	ftr := fgrt.base.(*http.Transport)
 	if ftr.Proxy != nil {
 		t.Fatal("fallback transport must also have Proxy == nil")
+	}
+}
+
+func TestSSRFBlocksNAT64AndSupportsDualStackFailover(t *testing.T) {
+	strictPolicy, err := NewPolicy(Config{Mode: ModeEnforce, DenyPrivateIPs: true})
+	if err != nil {
+		t.Fatalf("NewPolicy strict: %v", err)
+	}
+	for _, blocked := range []string{
+		"http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+		"http://[64:ff9b::10.0.0.1]/v1",
+		"http://[64:ff9b::93.184.216.34]/v1",
+		"http://[64:ff9b:1::10.0.0.1]/v1",
+	} {
+		if d := strictPolicy.ValidateURL(blocked); d.Allowed {
+			t.Errorf("expected NAT64 address %q to be blocked by DenyPrivateIPs", blocked)
+		}
+	}
+
+	// NAT64-wrapped cloud metadata must be blocked even when DenyPrivateIPs is false.
+	metaPolicy, err := NewPolicy(Config{Mode: ModeEnforce, DenyPrivateIPs: false})
+	if err != nil {
+		t.Fatalf("NewPolicy meta: %v", err)
+	}
+	if d := metaPolicy.ValidateURL("http://[64:ff9b::169.254.169.254]/latest/meta-data/"); d.Allowed {
+		t.Fatalf("expected NAT64-wrapped IMDS to be blocked even with DenyPrivateIPs=false")
+	}
+
+	// Dual-stack failover: start IPv4-only listener on 127.0.0.1, resolve hostname
+	// to [::1, 127.0.0.1] where ::1 refuses connection on that IPv4-only port and
+	// 127.0.0.1 succeeds.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	srv := &httptest.Server{
+		Listener: ln,
+		Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})},
+	}
+	srv.Start()
+	defer srv.Close()
+
+	parsed, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+	policy, err := NewPolicy(Config{
+		Mode:      ModeEnforce,
+		Allowlist: []string{"dualstack.example"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy dualstack: %v", err)
+	}
+	guard := NewGuard(policy, nil, nil)
+	guard.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("::1"),
+			netip.MustParseAddr("127.0.0.1"),
+		}, nil
+	}
+	client := guard.HTTPClient(2 * time.Second)
+	resp, err := client.Get("http://dualstack.example:" + parsed.Port() + "/health")
+	if err != nil {
+		t.Fatalf("expected dual-stack failover from ::1 to 127.0.0.1 to succeed, got %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// If ANY resolved IP is disallowed (e.g. IMDS mixed with valid IP), must fail closed before dialing.
+	client.CloseIdleConnections()
+	guard.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("127.0.0.1"),
+			netip.MustParseAddr("169.254.169.254"),
+		}, nil
+	}
+	if _, err := client.Get("http://dualstack.example:" + parsed.Port() + "/health"); !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("mixed allowed + IMDS DNS response = %v, want ErrEgressDenied", err)
 	}
 }

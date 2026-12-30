@@ -166,4 +166,14 @@ func TestOperationsRoutesDoNotCrossTenantBoundaries(t *testing.T) {
 			t.Fatalf("viewer task lookup = %d, want 403: %s", recorder.Code, recorder.Body.String())
 		}
 	})
+
+	t.Run("prometheus metrics endpoint buffers text before writing 200", func(t *testing.T) {
+		recorder := request("owner-a", "tenant-a", "/api/v1/ops/metrics/prometheus")
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("prometheus status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+		}
+		if ct := recorder.Header().Get("Content-Type"); ct != "text/plain; version=0.0.4; charset=utf-8" {
+			t.Fatalf("prometheus Content-Type = %q", ct)
+		}
+	})
 }

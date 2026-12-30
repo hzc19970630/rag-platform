@@ -360,3 +360,151 @@ func TestRemoteChatterOmitsTrailingEmptyUserTurnWhenHistoryCarriesToolResults(t 
 		t.Fatalf("last message role = %q, want tool", received.Messages[3].Role)
 	}
 }
+
+func TestRemoteChatterStreamCompleteParsesSSEDeltasAndUsage(t *testing.T) {
+	var received chatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Errorf("decode stream request: %v", err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		flusher, _ := w.(http.Flusher)
+		chunks := []string{
+			": keep-alive\n\n",
+			"data: {\"model\":\"gpt-stream-1\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+			"data: {\"model\":\"gpt-stream-1\",\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n",
+			"data: {\"model\":\"gpt-stream-1\",\"choices\":[{\"delta\":{\"content\":\" [1]\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n\n",
+			"data: [DONE]\n\n",
+		}
+		for _, chunk := range chunks {
+			_, _ = w.Write([]byte(chunk))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer server.Close()
+
+	chatter, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "default-model", Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("NewRemoteChatter: %v", err)
+	}
+	var deltas []string
+	resp, err := chatter.StreamComplete(context.Background(), model.ChatRequest{Query: "greet"}, func(delta string) error {
+		deltas = append(deltas, delta)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamComplete: %v", err)
+	}
+	if !received.Stream || received.StreamOptions == nil || !received.StreamOptions.IncludeUsage {
+		t.Fatalf("expected stream=true and include_usage=true, got %+v", received)
+	}
+	if len(deltas) != 3 || strings.Join(deltas, "") != "Hello world [1]" {
+		t.Fatalf("unexpected deltas: %#v", deltas)
+	}
+	if resp.Text != "Hello world [1]" || resp.Model != "gpt-stream-1" || resp.PromptTokens != 12 || resp.CompletionTokens != 5 {
+		t.Fatalf("unexpected aggregated stream response: %+v", resp)
+	}
+}
+
+func TestRemoteChatterStreamCompleteFallbacksAndCallbackAbort(t *testing.T) {
+	t.Run("non-SSE JSON provider falls back cleanly", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"json-fallback","choices":[{"message":{"role":"assistant","content":"plain json reply [1]"}}],"usage":{"prompt_tokens":7,"completion_tokens":4}}`))
+		}))
+		defer server.Close()
+
+		chatter, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "test", Timeout: time.Second})
+		if err != nil {
+			t.Fatalf("NewRemoteChatter: %v", err)
+		}
+		var deltas []string
+		resp, err := chatter.StreamComplete(context.Background(), model.ChatRequest{Query: "q"}, func(delta string) error {
+			deltas = append(deltas, delta)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("StreamComplete non-SSE: %v", err)
+		}
+		if resp.Text != "plain json reply [1]" || len(deltas) != 1 || deltas[0] != resp.Text || resp.PromptTokens != 7 {
+			t.Fatalf("unexpected non-SSE fallback: resp=%+v deltas=%#v", resp, deltas)
+		}
+	})
+
+	t.Run("tools requested falls back to Complete", func(t *testing.T) {
+		var sawStream bool
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req chatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			sawStream = req.Stream
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"tool-model","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"table_query","arguments":"{}"}}]}}]}`))
+		}))
+		defer server.Close()
+
+		chatter, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "tool-model", Timeout: time.Second})
+		if err != nil {
+			t.Fatalf("NewRemoteChatter: %v", err)
+		}
+		resp, err := chatter.StreamComplete(context.Background(), model.ChatRequest{
+			Query: "sum", Tools: []model.ToolSpec{toolSpec()},
+		}, func(string) error {
+			t.Fatal("onDelta should not be called for tool-call-only response")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("StreamComplete with tools: %v", err)
+		}
+		if sawStream || len(resp.ToolCalls) != 1 || resp.ToolCalls[0].Name != "table_query" {
+			t.Fatalf("expected non-stream tool fallback, sawStream=%v resp=%+v", sawStream, resp)
+		}
+	})
+
+	t.Run("callback error aborts without retrying", func(t *testing.T) {
+		calls := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"chunk2\"}}]}\n\ndata: [DONE]\n\n"))
+		}))
+		defer server.Close()
+
+		chatter, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "test", Timeout: time.Second})
+		if err != nil {
+			t.Fatalf("NewRemoteChatter: %v", err)
+		}
+		stopErr := errors.New("client closed")
+		_, err = chatter.StreamComplete(context.Background(), model.ChatRequest{Query: "q"}, func(string) error {
+			return stopErr
+		})
+		if !errors.Is(err, stopErr) || calls != 1 {
+			t.Fatalf("expected single attempt stopping on callback error, err=%v calls=%d", err, calls)
+		}
+	})
+}
+
+func TestLocalChatterStreamCompleteEmitsIncrementalDeltas(t *testing.T) {
+	chatter := NewLocalChatter()
+	var deltas []string
+	resp, err := chatter.StreamComplete(context.Background(), model.ChatRequest{
+		Query: "验收标准是什么",
+		Evidence: []model.EvidenceItem{
+			{Index: 1, Text: "数字 PDF 的验收标准是必须成为可检索的证据并且保留来源页码。"},
+		},
+	}, func(delta string) error {
+		deltas = append(deltas, delta)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("LocalChatter.StreamComplete: %v", err)
+	}
+	if len(deltas) < 2 {
+		t.Fatalf("expected multiple incremental deltas, got %#v", deltas)
+	}
+	if strings.Join(deltas, "") != resp.Text || !strings.Contains(resp.Text, "[1]") {
+		t.Fatalf("concatenated deltas %q != final text %q", strings.Join(deltas, ""), resp.Text)
+	}
+}

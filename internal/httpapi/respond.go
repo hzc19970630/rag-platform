@@ -38,9 +38,27 @@ func accessContext(c *gin.Context) authz.AccessContext {
 	return value.(authz.AccessContext)
 }
 
-func writeError(c *gin.Context, err error) {
-	status := http.StatusInternalServerError
-	code := apperror.CodeInternal
+type domainErrorSpec struct {
+	status     int
+	code       string
+	message    string
+	scimType   string
+	scimDetail string
+	matched    bool
+}
+
+// classifyDomainError is the single source of truth mapping domain, validation,
+// and transport errors to HTTP status codes, machine error codes, and SCIM
+// error descriptors across REST, Remote MCP, and SCIM endpoints.
+func classifyDomainError(err error) domainErrorSpec {
+	spec := domainErrorSpec{
+		status:     http.StatusInternalServerError,
+		code:       apperror.CodeInternal,
+		scimDetail: "internal server error",
+	}
+	if err == nil {
+		return spec
+	}
 	var syntaxError *json.SyntaxError
 	var typeError *json.UnmarshalTypeError
 	var maxBytesError *http.MaxBytesError
@@ -52,72 +70,158 @@ func writeError(c *gin.Context, err error) {
 	case errors.As(err, &maxBytesError):
 		// Both the JSON cap and the multipart envelope cap surface through
 		// MaxBytesReader; report a stable code instead of a 500.
-		status = http.StatusRequestEntityTooLarge
-		code = apperror.CodePayloadTooLarge
+		return domainErrorSpec{
+			status:     http.StatusRequestEntityTooLarge,
+			code:       apperror.CodePayloadTooLarge,
+			scimType:   "tooMany",
+			scimDetail: "request payload exceeds limit",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrUnauthenticated):
-		status = http.StatusUnauthorized
-		code = apperror.CodeUnauthenticated
+		return domainErrorSpec{
+			status:     http.StatusUnauthorized,
+			code:       apperror.CodeUnauthenticated,
+			scimDetail: "authentication required",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrPasswordChangeRequired):
-		status = http.StatusForbidden
-		code = apperror.CodePasswordChangeRequired
+		return domainErrorSpec{
+			status:     http.StatusForbidden,
+			code:       apperror.CodePasswordChangeRequired,
+			scimDetail: "forbidden",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrForbidden):
-		status = http.StatusForbidden
-		code = apperror.CodeForbidden
+		return domainErrorSpec{
+			status:     http.StatusForbidden,
+			code:       apperror.CodeForbidden,
+			scimDetail: "forbidden",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrEgressDenied):
-		status = http.StatusForbidden
-		code = apperror.CodeEgressDenied
+		return domainErrorSpec{
+			status:     http.StatusForbidden,
+			code:       apperror.CodeEgressDenied,
+			scimDetail: "forbidden",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrDLPBlocked):
-		status = http.StatusUnprocessableEntity
-		code = apperror.CodeDLPBlocked
+		return domainErrorSpec{
+			status:     http.StatusUnprocessableEntity,
+			code:       apperror.CodeDLPBlocked,
+			scimDetail: "forbidden",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrNotFound):
-		status = http.StatusNotFound
-		code = apperror.CodeNotFound
+		return domainErrorSpec{
+			status:     http.StatusNotFound,
+			code:       apperror.CodeNotFound,
+			scimDetail: "resource not found",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrLegalHoldActive):
-		status = http.StatusConflict
-		code = apperror.CodeLegalHoldActive
+		return domainErrorSpec{
+			status:     http.StatusConflict,
+			code:       apperror.CodeLegalHoldActive,
+			scimType:   "uniqueness",
+			scimDetail: "resource conflict",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrConflict):
-		status = http.StatusConflict
-		code = apperror.CodeConflict
+		return domainErrorSpec{
+			status:     http.StatusConflict,
+			code:       apperror.CodeConflict,
+			scimType:   "uniqueness",
+			scimDetail: "resource conflict",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrNotReady):
 		// The resource is readable but its content is not available yet: the
 		// client must show a processing/failed state, not partial content.
-		status = http.StatusConflict
-		code = apperror.CodeNotReady
+		return domainErrorSpec{
+			status:     http.StatusConflict,
+			code:       apperror.CodeNotReady,
+			scimDetail: "resource conflict",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrRateLimited):
-		status = http.StatusTooManyRequests
-		code = apperror.CodeRateLimited
-		if c.Writer.Header().Get("Retry-After") == "" {
-			c.Header("Retry-After", "60")
+		return domainErrorSpec{
+			status:     http.StatusTooManyRequests,
+			code:       apperror.CodeRateLimited,
+			scimDetail: "rate limit exceeded",
+			matched:    true,
 		}
 	case errors.Is(err, apperror.ErrQuotaExceeded):
-		status = http.StatusTooManyRequests
-		code = apperror.CodeQuotaExceeded
+		return domainErrorSpec{
+			status:     http.StatusTooManyRequests,
+			code:       apperror.CodeQuotaExceeded,
+			scimDetail: "rate limit exceeded",
+			matched:    true,
+		}
 	case errors.Is(err, apperror.ErrContentUnavailable):
 		// The document exists but its stored payload is missing. Do not echo
 		// the storage error: it carries the object key.
-		status = http.StatusConflict
-		code = apperror.CodeContentUnavailable
+		return domainErrorSpec{
+			status:     http.StatusConflict,
+			code:       apperror.CodeContentUnavailable,
+			message:    "document content is unavailable in object storage",
+			scimDetail: "document content is unavailable in object storage",
+			matched:    true,
+		}
 	case errors.Is(err, context.DeadlineExceeded):
 		// The request deadline fired while a dependency was still working. A
 		// gateway timeout tells the client to retry rather than treating it as
 		// a server bug.
-		status = http.StatusGatewayTimeout
-		code = apperror.CodeTimeout
-	case errors.As(err, &validation), invalidJSON, fieldValidation:
-		status = http.StatusBadRequest
-		code = apperror.CodeInvalidRequest
-	}
-	response := gin.H{"error": code}
-	switch {
+		return domainErrorSpec{
+			status:     http.StatusGatewayTimeout,
+			code:       apperror.CodeTimeout,
+			scimDetail: "request timeout",
+			matched:    true,
+		}
+	case errors.As(err, &validation):
+		return domainErrorSpec{
+			status:     http.StatusBadRequest,
+			code:       apperror.CodeInvalidRequest,
+			scimType:   "invalidValue",
+			scimDetail: validation.Error(),
+			matched:    true,
+		}
 	case fieldValidation:
 		// Binding errors carry validator struct/field paths; keep the response
 		// stable instead of echoing implementation details.
-		response["message"] = "request validation failed"
-	case errors.Is(err, apperror.ErrContentUnavailable):
-		response["message"] = "document content is unavailable in object storage"
-	case status >= http.StatusBadRequest && status < http.StatusInternalServerError && err != nil:
+		return domainErrorSpec{
+			status:     http.StatusBadRequest,
+			code:       apperror.CodeInvalidRequest,
+			message:    "request validation failed",
+			scimType:   "invalidValue",
+			scimDetail: "request validation failed",
+			matched:    true,
+		}
+	case invalidJSON:
+		return domainErrorSpec{
+			status:     http.StatusBadRequest,
+			code:       apperror.CodeInvalidRequest,
+			scimType:   "invalidSyntax",
+			scimDetail: "invalid JSON payload",
+			matched:    true,
+		}
+	default:
+		return spec
+	}
+}
+
+func writeError(c *gin.Context, err error) {
+	spec := classifyDomainError(err)
+	if spec.code == apperror.CodeRateLimited && c.Writer.Header().Get("Retry-After") == "" {
+		c.Header("Retry-After", "60")
+	}
+	response := gin.H{"error": spec.code}
+	switch {
+	case spec.message != "":
+		response["message"] = spec.message
+	case spec.status >= http.StatusBadRequest && spec.status < http.StatusInternalServerError && err != nil:
 		response["message"] = err.Error()
 	}
-	c.Set(errorCodeCtxKey, code)
-	c.AbortWithStatusJSON(status, response)
+	c.Set(errorCodeCtxKey, spec.code)
+	c.AbortWithStatusJSON(spec.status, response)
 }

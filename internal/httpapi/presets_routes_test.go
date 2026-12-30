@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/hzc19970630/rag-platform/internal/authz"
 )
 
 func presetRouterRequest(t *testing.T, router http.Handler, user, method, path, body string) *httptest.ResponseRecorder {
@@ -131,5 +134,29 @@ func TestPresetRoutes(t *testing.T) {
 		if deleted := presetRouterRequest(t, router, "owner-a", http.MethodDelete, "/api/v1/presets/"+name+"/1.0.0", ""); deleted.Code != http.StatusNoContent {
 			t.Fatalf("delete %s status = %d, body = %s", name, deleted.Code, deleted.Body.String())
 		}
+	}
+}
+
+func TestPresetRoutesHandleNilCatalogWithoutPanic(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	protected := router.Group("/api/v1")
+	protected.Use(func(c *gin.Context) {
+		c.Set(accessContextKey, authz.AccessContext{
+			Principal: authz.Principal{SubjectID: "owner-a", TenantID: "tenant-a", CredentialType: "session"},
+		})
+		c.Next()
+	})
+	RegisterPresetRoutes(protected, PresetDeps{Catalog: nil}, MiddlewareDeps{})
+
+	listRec := httptest.NewRecorder()
+	router.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/v1/presets", nil))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /presets with nil catalog = %d, want 200", listRec.Code)
+	}
+	getRec := httptest.NewRecorder()
+	router.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/api/v1/presets/general/1.0.0", nil))
+	if getRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /presets/:name/:version with nil catalog = %d, want 404", getRec.Code)
 	}
 }

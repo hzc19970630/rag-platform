@@ -69,7 +69,7 @@ func ConnectorConfig(view datasource.ConnectorConfig) httpapi.ConnectorConfig {
 			PageSizeParam:       view.EnterpriseDMS.PageSizeParam,
 			CursorParam:         view.EnterpriseDMS.CursorParam,
 			OffsetParam:         view.EnterpriseDMS.OffsetParam,
-			ExtraHeaders:        cloneStringMap(view.EnterpriseDMS.ExtraHeaders),
+			ExtraHeaders:        cloneMap(view.EnterpriseDMS.ExtraHeaders),
 			FieldMap: httpapi.DMSFieldMap{
 				ItemsPath:           view.EnterpriseDMS.FieldMap.ItemsPath,
 				IDField:             view.EnterpriseDMS.FieldMap.IDField,
@@ -264,7 +264,7 @@ func connectorConfig(view httpapi.ConnectorConfig) datasource.ConnectorConfig {
 			PageSizeParam:       view.EnterpriseDMS.PageSizeParam,
 			CursorParam:         view.EnterpriseDMS.CursorParam,
 			OffsetParam:         view.EnterpriseDMS.OffsetParam,
-			ExtraHeaders:        cloneStringMap(view.EnterpriseDMS.ExtraHeaders),
+			ExtraHeaders:        cloneMap(view.EnterpriseDMS.ExtraHeaders),
 			FieldMap: datasource.DMSFieldMap{
 				ItemsPath:           view.EnterpriseDMS.FieldMap.ItemsPath,
 				IDField:             view.EnterpriseDMS.FieldMap.IDField,
@@ -311,17 +311,6 @@ func credential(view *httpapi.CredentialInput) *datasource.CredentialInput {
 		SecretKey:    view.SecretKey,
 		SessionToken: view.SessionToken,
 	}
-}
-
-func cloneStringMap(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
 }
 
 func cloneAnyMap(in map[string]any) map[string]any {

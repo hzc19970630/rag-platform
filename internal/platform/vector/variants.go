@@ -182,6 +182,50 @@ func ensureChunkEmbeddingIndex(ctx context.Context, session variantSession, dime
 	if err != nil {
 		return result, err
 	}
+	if options.DryRun {
+		for _, record := range records {
+			if !record.Valid {
+				continue
+			}
+			if _, _, ok := parseEmbeddingIndexName(record.Name); !ok {
+				continue
+			}
+			current, parseErr := dimensionFromIndexDef(record.Definition)
+			if parseErr != nil {
+				return result, parseErr
+			}
+			if current == dimension {
+				result.Index = record.Name
+				return result, nil
+			}
+		}
+		result.Index = nextEmbeddingIndexName(records, dimension)
+		result.Planned = true
+		return result, nil
+	}
+
+	// Purge stale INVALID HNSW indexes from previously interrupted concurrent
+	// builds before inspecting or creating a new version (matching index.go).
+	droppedInvalid := false
+	for _, record := range records {
+		if record.Valid {
+			continue
+		}
+		if _, _, ok := parseEmbeddingIndexName(record.Name); !ok {
+			continue
+		}
+		if err := session.Exec(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+quoteIndexName(record.Name)); err != nil {
+			return result, fmt.Errorf("clean invalid chunk embedding index %s: %w", record.Name, err)
+		}
+		droppedInvalid = true
+	}
+	if droppedInvalid {
+		records, err = session.ListIndexes(ctx)
+		if err != nil {
+			return result, err
+		}
+	}
+
 	for _, record := range records {
 		if !record.Valid {
 			continue
@@ -200,11 +244,7 @@ func ensureChunkEmbeddingIndex(ctx context.Context, session variantSession, dime
 			return result, nil
 		}
 	}
-	if options.DryRun {
-		result.Index = nextEmbeddingIndexName(records, dimension)
-		result.Planned = true
-		return result, nil
-	}
+
 	target := nextEmbeddingIndexName(records, dimension)
 	statement := fmt.Sprintf(
 		"CREATE INDEX CONCURRENTLY %s ON chunk_embeddings USING hnsw ((embedding::halfvec(%d)) halfvec_cosine_ops) WITH (m = 16, ef_construction = 64) WHERE dimension = %d",
@@ -229,6 +269,9 @@ func ensureChunkEmbeddingIndex(ctx context.Context, session variantSession, dime
 			return result, parseErr
 		}
 		if !record.Valid || current != dimension {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_ = session.Exec(cleanupCtx, "DROP INDEX CONCURRENTLY IF EXISTS "+quoteIndexName(target))
 			return result, fmt.Errorf("index %s did not validate after build (valid=%t dimension=%d)", target, record.Valid, current)
 		}
 		result.Index = target

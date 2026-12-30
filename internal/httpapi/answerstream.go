@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync/atomic"
 	"time"
@@ -45,8 +46,14 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 	}
 	deadline := time.Now().Add(time.Duration(cfg.Answer.TailTimeoutSec) * time.Second)
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		events, err := service.ReplayEvents(ctx, principal, requestID, after)
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return
+			}
 			_ = stream.emit(conversation.Event{RequestID: requestID, Type: conversation.EventError, Data: map[string]any{"code": "internal_error", "message": err.Error()}})
 			return
 		}

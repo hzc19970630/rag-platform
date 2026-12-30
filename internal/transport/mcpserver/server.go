@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -170,6 +171,17 @@ type Hooks struct {
 type toolCtxKey struct{}
 type clientCtxKey struct{}
 type outcomeCtxKey struct{}
+type requestHeaderCtxKey struct{}
+
+// RequestHeadersFromContext returns the per-request HTTP headers forwarded by
+// the MCP transport (Streamable HTTP or SSE) for the active JSON-RPC call.
+func RequestHeadersFromContext(ctx context.Context) http.Header {
+	if ctx == nil {
+		return nil
+	}
+	headers, _ := ctx.Value(requestHeaderCtxKey{}).(http.Header)
+	return headers
+}
 
 type callOutcome struct {
 	statusCode int
@@ -266,6 +278,11 @@ func New(backend Backend, registry *prompts.Registry, hooks Hooks) *mcp.Server {
 func registerPolicyAndTelemetryMiddleware(server *mcp.Server, backend Backend, hooks Hooks) {
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if req != nil {
+				if extra := req.GetExtra(); extra != nil && extra.Header != nil {
+					ctx = context.WithValue(ctx, requestHeaderCtxKey{}, extra.Header)
+				}
+			}
 			clientInfo := sessionClientInfo(req)
 			clientName := FormatClientInfo(clientInfo)
 

@@ -98,7 +98,7 @@ func RegisterProvenanceRoutes(protected *gin.RouterGroup, deps ProvenanceDeps) {
 
 func writeProvenanceExport(c *gin.Context, exported provenance.ExportResult) {
 	c.Header("Cache-Control", "no-store")
-	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", exported.Filename))
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sanitizeFilename(exported.Filename)))
 	c.Header("X-Provenance-Format", exported.Format)
 	if exported.SHA256 != "" {
 		c.Header("X-Provenance-SHA256", exported.SHA256)

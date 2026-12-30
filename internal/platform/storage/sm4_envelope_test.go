@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/minio/minio-go/v7"
 
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
@@ -167,5 +172,90 @@ func TestS3StoreSM4ValidationAndPartKeyParsing(t *testing.T) {
 		if isValidSM4UploadID(bad) {
 			t.Fatalf("expected invalid uploadID %q to be rejected", bad)
 		}
+	}
+}
+
+func TestSM4EnvelopeStrictDowngradeProtectionAndChunkSizeCap(t *testing.T) {
+	ctx := context.Background()
+	wrapper := newTestSM4Cipher(t)
+
+	// Strict mode must fail closed instead of downgrading non-magic or short objects to plaintext.
+	for _, sample := range [][]byte{
+		{},
+		[]byte("short"),
+		[]byte("plain-text-attacker-injected-payload"),
+	} {
+		if _, err := OpenSM4EnvelopeStreamWithOptions(ctx, "docs/secret.pdf", io.NopCloser(bytes.NewReader(sample)), wrapper, SM4OpenOptions{RequireEncrypted: true}); err == nil {
+			t.Fatalf("expected strict mode to reject non-SM4 payload %q", sample)
+		}
+	}
+
+	// Metadata detector recognizes both UserMetadata and raw HTTP Metadata forms.
+	if !hasSM4EncryptionMetadata(minio.ObjectInfo{UserMetadata: map[string]string{"Rag-Enc": "sm4-gcm-v1"}}) {
+		t.Fatal("expected UserMetadata Rag-Enc to trigger strict SM4 mode")
+	}
+	if !hasSM4EncryptionMetadata(minio.ObjectInfo{Metadata: http.Header{"X-Amz-Meta-Rag-Enc": []string{"sm4-gcm-v1"}}}) {
+		t.Fatal("expected Metadata X-Amz-Meta-Rag-Enc to trigger strict SM4 mode")
+	}
+	if hasSM4EncryptionMetadata(minio.ObjectInfo{UserMetadata: map[string]string{"Other": "value"}}) {
+		t.Fatal("unrelated metadata must not trigger strict SM4 mode")
+	}
+
+	// Tampered header chunkSize above 1 MiB must be rejected to prevent memory amplification.
+	encR, _, err := NewSM4EnvelopeEncryptReader(ctx, "docs/tiny.txt", bytes.NewReader([]byte("hello")), 5, sm4DefaultChunkSize, wrapper)
+	if err != nil {
+		t.Fatalf("NewSM4EnvelopeEncryptReader: %v", err)
+	}
+	ct, err := io.ReadAll(encR)
+	if err != nil {
+		t.Fatalf("read ciphertext: %v", err)
+	}
+	tampered := append([]byte(nil), ct...)
+	binary.BigEndian.PutUint32(tampered[8:12], 2*1024*1024) // 2 MiB > 1 MiB cap
+	if _, err := OpenSM4EnvelopeStream(ctx, "docs/tiny.txt", io.NopCloser(bytes.NewReader(tampered)), wrapper); err == nil {
+		t.Fatal("expected chunkSize > 1 MiB to be rejected")
+	}
+
+	// Valid header with 1 MiB chunkSize on a tiny 5B payload must bound ctBuf to plainSize + tagSize.
+	bounded := append([]byte(nil), ct...)
+	binary.BigEndian.PutUint32(bounded[8:12], sm4MaxChunkSize)
+	r, err := OpenSM4EnvelopeStream(ctx, "docs/tiny.txt", io.NopCloser(bytes.NewReader(bounded)), wrapper)
+	if err != nil {
+		t.Fatalf("open bounded chunkSize: %v", err)
+	}
+	dec, ok := r.(*sm4DecryptReadCloser)
+	if !ok {
+		t.Fatalf("unexpected reader type %T", r)
+	}
+	if cap(dec.ctBuf) > 5+sm4GCMTagSize {
+		t.Fatalf("ctBuf cap = %d, want <= %d to prevent amplification", cap(dec.ctBuf), 5+sm4GCMTagSize)
+	}
+	_ = r.Close()
+
+	// S3Store.Open fails closed when S3 metadata declares SM4 encryption but body lacks RAGSM401 magic.
+	s3Mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Amz-Meta-Rag-Enc", "sm4-gcm-v1")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("ETag", `"deadbeef"`)
+		w.Header().Set("Content-Length", "18")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("downgraded-plain!!"))
+	}))
+	defer s3Mock.Close()
+
+	endpoint := strings.TrimPrefix(s3Mock.URL, "http://")
+	store, err := NewS3WithSSE(endpoint, "", "ak", "sk", "us-east-1", "bucket", false, true, 1024, SSEOptions{
+		Mode:   SSEModeSM4,
+		Cipher: wrapper,
+	})
+	if err != nil {
+		t.Fatalf("NewS3WithSSE: %v", err)
+	}
+	if _, err := store.Open(ctx, "docs/downgraded.bin"); err == nil {
+		t.Fatal("S3Store.Open must fail closed when X-Amz-Meta-Rag-Enc is present without RAGSM401 magic")
 	}
 }

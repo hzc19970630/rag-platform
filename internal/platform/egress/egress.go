@@ -40,14 +40,18 @@ var cloudMetadataPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
 }
 
+var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+
 // nonPublicPrefixes supplements Go's netip.Addr helpers with RFC 6598 CGNAT,
 // RFC 1122 "this network" (0.0.0.0/8), RFC 3927 link-local (169.254.0.0/16),
-// and RFC 1112 reserved/broadcast (240.0.0.0/4) ranges.
+// RFC 1112 reserved/broadcast (240.0.0.0/4), and RFC 6052/8215 NAT64 prefixes.
 var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	nat64WellKnownPrefix,
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 }
 
 // Config describes the deployment-level model egress baseline.
@@ -373,6 +377,15 @@ func isCloudMetadata(addr netip.Addr) bool {
 			return true
 		}
 	}
+	if nat64WellKnownPrefix.Contains(addr) {
+		raw := addr.As16()
+		embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
+		for _, prefix := range cloudMetadataPrefixes {
+			if prefix.Contains(embedded) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -499,6 +512,7 @@ type Guard struct {
 	base     *Policy
 	resolver PolicyResolver
 	hook     DecisionHook
+	lookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
 }
 
 func NewGuard(base *Policy, resolver PolicyResolver, hook DecisionHook) *Guard {
@@ -590,7 +604,12 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(cleanIP.String(), port))
 		}
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		var ips []netip.Addr
+		if g.lookupIP != nil {
+			ips, err = g.lookupIP(ctx, host)
+		} else {
+			ips, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("resolve outbound host %q: %w", host, err)
 		}
@@ -598,8 +617,9 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 			return nil, fmt.Errorf("outbound host %q resolved to no addresses", host)
 		}
 		// Validate every resolved address before dialing so a dual-homed or
-		// rebinding DNS record cannot slip an internal IP through.
-		var chosen netip.Addr
+		// rebinding DNS record cannot slip an internal IP through, then iterate
+		// across all validated IPs to support IPv6 -> IPv4 dual-stack failover.
+		validated := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
 			cleanIP := normalizeIP(ip)
 			d := policy.validateResolvedIP(host, port, cleanIP)
@@ -609,11 +629,20 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 				}
 				return nil, BlockedError(d)
 			}
-			if !chosen.IsValid() {
-				chosen = cleanIP
-			}
+			validated = append(validated, cleanIP)
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(chosen.String(), port))
+		var lastErr error
+		for _, ip := range validated {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
 	}
 
 	rt := &guardedRoundTripper{guard: g, base: baseTransport}
@@ -640,6 +669,12 @@ func (rt *guardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 		return nil, err
 	}
 	return rt.base.RoundTrip(req)
+}
+
+func (rt *guardedRoundTripper) CloseIdleConnections() {
+	if closer, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 // DefaultGuard holds the process-wide model egress guard used by netprobe and

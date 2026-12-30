@@ -14,13 +14,16 @@ type Limiter interface {
 	RetryAfter() time.Duration
 }
 
+const defaultMaxMemoryLimiterEntries = 65536
+
 // MemoryLimiter is an in-process fixed-window limiter.
 type MemoryLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	now    func() time.Time
-	states map[string]*windowState
+	mu         sync.Mutex
+	limit      int
+	window     time.Duration
+	now        func() time.Time
+	states     map[string]*windowState
+	maxEntries int
 	// lastSweep bounds the sweep cost: expired windows are dropped at most once
 	// per window, on the first request after the previous sweep.
 	lastSweep time.Time
@@ -34,7 +37,13 @@ type windowState struct {
 // New constructs an in-process fixed-window limiter. A non-positive limit
 // disables limiting.
 func New(limit int) *MemoryLimiter {
-	return &MemoryLimiter{limit: limit, window: time.Minute, now: time.Now, states: map[string]*windowState{}}
+	return &MemoryLimiter{
+		limit:      limit,
+		window:     time.Minute,
+		now:        time.Now,
+		states:     map[string]*windowState{},
+		maxEntries: defaultMaxMemoryLimiterEntries,
+	}
 }
 
 // Allow reports whether the key may make another request in the current window
@@ -62,11 +71,16 @@ func (l *MemoryLimiter) AllowWithLimit(key string, limit int) (bool, time.Durati
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.lastSweep.IsZero() || now.Sub(l.lastSweep) >= window {
-		l.sweepLocked(now)
+		l.sweepLocked(now, window)
 		l.lastSweep = now
 	}
 	state, ok := l.states[key]
-	if !ok || now.Sub(state.start) >= window {
+	if !ok {
+		l.evictIfFullLocked(now, window)
+		l.states[key] = &windowState{start: now, count: 1}
+		return true, 0
+	}
+	if now.Sub(state.start) >= window {
 		l.states[key] = &windowState{start: now, count: 1}
 		return true, 0
 	}
@@ -96,10 +110,43 @@ func (l *MemoryLimiter) RetryAfter() time.Duration {
 // sweepLocked drops expired windows so a long-lived process does not retain one
 // entry per tenant forever. Allow calls it at most once per window, so the cost
 // is amortized and the limiter needs no background goroutine to stop.
-func (l *MemoryLimiter) sweepLocked(now time.Time) {
+func (l *MemoryLimiter) sweepLocked(now time.Time, window time.Duration) {
 	for key, state := range l.states {
-		if now.Sub(state.start) >= l.window {
+		if now.Sub(state.start) >= window {
 			delete(l.states, key)
 		}
+	}
+}
+
+// evictIfFullLocked bounds MemoryLimiter.states to prevent unbounded map growth
+// under random-IP floods. It sweeps expired windows first, then prefers evicting
+// single-hit entries so active abusers retain their rate-limit counters.
+func (l *MemoryLimiter) evictIfFullLocked(now time.Time, window time.Duration) {
+	maxEntries := l.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxMemoryLimiterEntries
+	}
+	if len(l.states) < maxEntries {
+		return
+	}
+	l.sweepLocked(now, window)
+	l.lastSweep = now
+	if len(l.states) < maxEntries {
+		return
+	}
+	target := maxEntries - max(1, maxEntries/10)
+	for key, state := range l.states {
+		if len(l.states) <= target {
+			return
+		}
+		if state.count <= 1 {
+			delete(l.states, key)
+		}
+	}
+	for key := range l.states {
+		if len(l.states) <= target {
+			return
+		}
+		delete(l.states, key)
 	}
 }

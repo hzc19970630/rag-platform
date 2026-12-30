@@ -38,7 +38,31 @@ import (
 const (
 	mcpHeaderSessionID      = "Mcp-Session-Id"
 	mcpMaxResourceCountPage = 5
+	mcpInternalMetaHeader   = "X-Rag-Mcp-Req-Meta"
 )
+
+type mcpRequestMeta struct {
+	RequestID string
+	IPAddress string
+	UserAgent string
+}
+
+var mcpRequestMetaStore sync.Map
+
+func attachMCPRequestMeta(req *http.Request, authInfo mcpRemoteAuth) (*http.Request, func()) {
+	nonce := newMCPRequestID()
+	mcpRequestMetaStore.Store(nonce, mcpRequestMeta{
+		RequestID: authInfo.Principal.RequestID,
+		IPAddress: authInfo.Principal.IPAddress,
+		UserAgent: authInfo.Principal.UserAgent,
+	})
+	cloned := req.Clone(context.WithValue(req.Context(), mcpRemoteAuthCtxKey{}, authInfo))
+	cloned.Header.Set(mcpInternalMetaHeader, nonce)
+	if authInfo.Principal.RequestID != "" {
+		cloned.Header.Set("X-Request-ID", authInfo.Principal.RequestID)
+	}
+	return cloned, func() { mcpRequestMetaStore.Delete(nonce) }
+}
 
 type mcpRemoteAuthCtxKey struct{}
 type mcpCallPrincipalCtxKey struct{}
@@ -121,7 +145,8 @@ func RegisterMCPRemoteRoutes(api *gin.RouterGroup, cfg config.Config, deps MCPRe
 			return
 		}
 		authInfo.Transport = "/api/v1" + mcpRemotePath
-		req := c.Request.WithContext(context.WithValue(c.Request.Context(), mcpRemoteAuthCtxKey{}, authInfo))
+		req, releaseMeta := attachMCPRequestMeta(c.Request, authInfo)
+		defer releaseMeta()
 		sessionID := strings.TrimSpace(c.GetHeader(mcpHeaderSessionID))
 
 		if !cfg.MCP.RemoteStateless {
@@ -176,7 +201,8 @@ func RegisterMCPRemoteRoutes(api *gin.RouterGroup, cfg config.Config, deps MCPRe
 			return
 		}
 		authInfo.Transport = "/api/v1" + mcpRemoteSSEPath
-		req := c.Request.WithContext(context.WithValue(c.Request.Context(), mcpRemoteAuthCtxKey{}, authInfo))
+		req, releaseMeta := attachMCPRequestMeta(c.Request, authInfo)
+		defer releaseMeta()
 
 		if c.Request.Method == http.MethodPost {
 			sessionID := strings.TrimSpace(c.Query("sessionid"))
@@ -599,10 +625,69 @@ func (b *inProcessMCPBackend) liveContext(ctx context.Context) (context.Context,
 	if principal.MustChangePassword {
 		return ctx, authz.Principal{}, mapDomainError(apperror.ErrPasswordChangeRequired)
 	}
-	principal.RequestID = b.basePrincipal.RequestID
-	principal.IPAddress = b.basePrincipal.IPAddress
-	principal.UserAgent = b.basePrincipal.UserAgent
+	principal = b.withFreshRequestMetadata(ctx, principal)
 	return tenantdb.WithTenant(ctx, principal.TenantID), principal, nil
+}
+
+// withFreshRequestMetadata refreshes per-request RequestID, IPAddress, and
+// UserAgent from the current HTTP request instead of reusing stale
+// session-creation metadata from basePrincipal. Stateful Streamable HTTP and
+// SSE sessions execute tool calls on the session context while carrying each
+// incoming HTTP request's headers on RequestExtra.Header.
+func (b *inProcessMCPBackend) withFreshRequestMetadata(ctx context.Context, principal authz.Principal) authz.Principal {
+	reqPrincipal := b.basePrincipal
+	if authInfo, ok := ctx.Value(mcpRemoteAuthCtxKey{}).(mcpRemoteAuth); ok {
+		if authInfo.Principal.RequestID != "" {
+			reqPrincipal.RequestID = authInfo.Principal.RequestID
+		} else if authInfo.RequestID != "" {
+			reqPrincipal.RequestID = authInfo.RequestID
+		}
+		if authInfo.Principal.IPAddress != "" {
+			reqPrincipal.IPAddress = authInfo.Principal.IPAddress
+		}
+		if authInfo.Principal.UserAgent != "" {
+			reqPrincipal.UserAgent = authInfo.Principal.UserAgent
+		}
+	}
+	if headers := mcpserver.RequestHeadersFromContext(ctx); headers != nil {
+		if nonce := strings.TrimSpace(headers.Get(mcpInternalMetaHeader)); nonce != "" {
+			if raw, ok := mcpRequestMetaStore.Load(nonce); ok {
+				if meta, ok := raw.(mcpRequestMeta); ok {
+					if meta.RequestID != "" {
+						reqPrincipal.RequestID = meta.RequestID
+					}
+					if meta.IPAddress != "" {
+						reqPrincipal.IPAddress = meta.IPAddress
+					}
+					if meta.UserAgent != "" {
+						reqPrincipal.UserAgent = meta.UserAgent
+					}
+					principal.RequestID = reqPrincipal.RequestID
+					principal.IPAddress = reqPrincipal.IPAddress
+					principal.UserAgent = reqPrincipal.UserAgent
+					return principal
+				}
+			}
+		}
+		if reqID := sanitizeHeaderValue(headers.Get("X-Request-ID"), 128); reqID != "" {
+			reqPrincipal.RequestID = reqID
+		}
+		if ua := strings.TrimSpace(headers.Get("User-Agent")); ua != "" {
+			reqPrincipal.UserAgent = ua
+		}
+	}
+	principal.RequestID = reqPrincipal.RequestID
+	principal.IPAddress = reqPrincipal.IPAddress
+	principal.UserAgent = reqPrincipal.UserAgent
+	return principal
+}
+
+func (b *inProcessMCPBackend) auditPrincipal(ctx context.Context) authz.Principal {
+	principal := b.basePrincipal
+	if cached, ok := ctx.Value(mcpCallPrincipalCtxKey{}).(authz.Principal); ok && cached.TenantID != "" {
+		principal = cached
+	}
+	return b.withFreshRequestMetadata(ctx, principal)
 }
 
 func (b *inProcessMCPBackend) hooks() mcpserver.Hooks {
@@ -621,11 +706,12 @@ func (b *inProcessMCPBackend) hooks() mcpserver.Hooks {
 			if b.deps.Authorization == nil {
 				return
 			}
-			auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), b.basePrincipal.TenantID), 2*time.Second)
+			principal := b.auditPrincipal(ctx)
+			auditCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), principal.TenantID), 2*time.Second)
 			defer cancel()
-			_ = b.deps.Authorization.RecordMCPToolDenied(auditCtx, b.basePrincipal, toolName, b.transportPath)
+			_ = b.deps.Authorization.RecordMCPToolDenied(auditCtx, principal, toolName, b.transportPath)
 		},
-		OnInvocation: func(_ context.Context, ev mcpserver.InvocationEvent) {
+		OnInvocation: func(ctx context.Context, ev mcpserver.InvocationEvent) {
 			outcome := mcpOutcome(ev.StatusCode)
 			if b.deps.Metrics != nil {
 				metricTool := mcpMetricToolLabel(ev.ToolName)
@@ -636,15 +722,16 @@ func (b *inProcessMCPBackend) hooks() mcpserver.Hooks {
 				))
 				b.deps.Metrics.Observe("mcp_tool_duration_ms", ev.Duration, observability.Labels("tool", metricTool))
 			}
-			if b.deps.Ops == nil || b.basePrincipal.CredentialType != "api_key" || b.basePrincipal.CredentialID == "" {
+			principal := b.auditPrincipal(ctx)
+			if b.deps.Ops == nil || principal.CredentialType != "api_key" || principal.CredentialID == "" {
 				return
 			}
-			recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), b.basePrincipal.TenantID), 2*time.Second)
+			recordCtx, cancel := context.WithTimeout(tenantdb.WithTenant(context.Background(), principal.TenantID), 2*time.Second)
 			defer cancel()
 			_ = b.deps.Ops.RecordMCPInvocation(recordCtx, ops.MCPToolInvocationInput{
-				TenantID:   b.basePrincipal.TenantID,
-				APIKeyID:   b.basePrincipal.CredentialID,
-				ActorID:    b.basePrincipal.SubjectID,
+				TenantID:   principal.TenantID,
+				APIKeyID:   principal.CredentialID,
+				ActorID:    principal.SubjectID,
 				ToolName:   sanitizeHeaderValue(ev.ToolName, 64),
 				ClientName: sanitizeHeaderValue(ev.ClientName, 128),
 				Method:     "MCP",
@@ -653,7 +740,7 @@ func (b *inProcessMCPBackend) hooks() mcpserver.Hooks {
 				Outcome:    outcome,
 				ErrorCode:  ev.ErrorCode,
 				DurationMS: ev.Duration.Milliseconds(),
-				RequestID:  b.basePrincipal.RequestID,
+				RequestID:  principal.RequestID,
 				CreatedAt:  time.Now(),
 			})
 		},
@@ -1212,39 +1299,29 @@ func mapDomainError(err error) error {
 	if err == nil {
 		return nil
 	}
-	var validation *apperror.ValidationError
-	switch {
-	case errors.Is(err, apperror.ErrUnauthenticated):
-		return &mcpserver.StatusError{Status: http.StatusUnauthorized, Code: apperror.CodeUnauthenticated, Message: "rag api 401 unauthenticated: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrPasswordChangeRequired):
-		return &mcpserver.StatusError{Status: http.StatusForbidden, Code: apperror.CodePasswordChangeRequired, Message: "rag api 403 password_change_required: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrForbidden):
-		return &mcpserver.StatusError{Status: http.StatusForbidden, Code: apperror.CodeForbidden, Message: "rag api 403 forbidden: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrEgressDenied):
-		return &mcpserver.StatusError{Status: http.StatusForbidden, Code: apperror.CodeEgressDenied, Message: "rag api 403 egress_denied: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrDLPBlocked):
-		return &mcpserver.StatusError{Status: http.StatusUnprocessableEntity, Code: apperror.CodeDLPBlocked, Message: "rag api 422 dlp_blocked: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrNotFound):
-		return &mcpserver.StatusError{Status: http.StatusNotFound, Code: apperror.CodeNotFound, Message: "rag api 404 not_found: " + err.Error(), Err: mcpserver.ErrNotFound}
-	case errors.Is(err, apperror.ErrLegalHoldActive):
-		return &mcpserver.StatusError{Status: http.StatusConflict, Code: apperror.CodeLegalHoldActive, Message: "rag api 409 legal_hold_active: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrConflict):
-		return &mcpserver.StatusError{Status: http.StatusConflict, Code: apperror.CodeConflict, Message: "rag api 409 conflict: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrNotReady):
-		return &mcpserver.StatusError{Status: http.StatusConflict, Code: apperror.CodeNotReady, Message: "rag api 409 not_ready: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrRateLimited):
-		return &mcpserver.StatusError{Status: http.StatusTooManyRequests, Code: apperror.CodeRateLimited, Message: "rag api 429 rate_limited: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrQuotaExceeded):
-		return &mcpserver.StatusError{Status: http.StatusTooManyRequests, Code: apperror.CodeQuotaExceeded, Message: "rag api 429 quota_exceeded: " + err.Error(), Err: err}
-	case errors.Is(err, apperror.ErrContentUnavailable):
-		return &mcpserver.StatusError{Status: http.StatusConflict, Code: apperror.CodeContentUnavailable, Message: "rag api 409 content_unavailable: document content is unavailable in object storage", Err: err}
-	case errors.Is(err, context.DeadlineExceeded):
-		return &mcpserver.StatusError{Status: http.StatusGatewayTimeout, Code: apperror.CodeTimeout, Message: "rag api 504 timeout: " + err.Error(), Err: err}
-	case errors.As(err, &validation):
-		return &mcpserver.StatusError{Status: http.StatusBadRequest, Code: apperror.CodeInvalidRequest, Message: "rag api 400 invalid_request: " + err.Error(), Err: err}
-	default:
+	spec := classifyDomainError(err)
+	if !spec.matched {
 		// Never expose raw internal/database error strings to remote MCP clients.
-		return &mcpserver.StatusError{Status: http.StatusInternalServerError, Code: apperror.CodeInternal, Message: "rag api 500 internal_error", Err: err}
+		return &mcpserver.StatusError{
+			Status:  http.StatusInternalServerError,
+			Code:    apperror.CodeInternal,
+			Message: "rag api 500 internal_error",
+			Err:     err,
+		}
+	}
+	detail := spec.message
+	if detail == "" {
+		detail = err.Error()
+	}
+	cause := err
+	if spec.code == apperror.CodeNotFound {
+		cause = mcpserver.ErrNotFound
+	}
+	return &mcpserver.StatusError{
+		Status:  spec.status,
+		Code:    spec.code,
+		Message: fmt.Sprintf("rag api %d %s: %s", spec.status, spec.code, detail),
+		Err:     cause,
 	}
 }
 

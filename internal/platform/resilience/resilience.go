@@ -8,12 +8,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/circuitbreaker"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+)
+
+const (
+	defaultMaxTrackedTenants = 4096
+	defaultMaxRetryBackoff   = 30 * time.Second
+	tenantIdleEvictTTL       = 5 * time.Minute
 )
 
 // ErrCircuitOpen is returned without calling the provider while the breaker is
@@ -59,21 +66,31 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+type tenantSlot struct {
+	sem      chan struct{}
+	refs     int
+	lastUsed time.Time
+}
+
 type Guard struct {
-	cfg     Config
-	breaker *circuitbreaker.Breaker
-	mu      sync.Mutex
-	tenants map[string]chan struct{}
-	sleep   func(context.Context, time.Duration) error
+	cfg        Config
+	breaker    *circuitbreaker.Breaker
+	mu         sync.Mutex
+	tenants    map[string]*tenantSlot
+	maxTenants int
+	now        func() time.Time
+	sleep      func(context.Context, time.Duration) error
 }
 
 func New(cfg Config) *Guard {
 	cfg = cfg.withDefaults()
 	return &Guard{
-		cfg:     cfg,
-		breaker: circuitbreaker.New(circuitbreaker.Config{FailureThreshold: cfg.FailureThreshold, Cooldown: cfg.Cooldown}),
-		tenants: map[string]chan struct{}{},
-		sleep:   sleepContext,
+		cfg:        cfg,
+		breaker:    circuitbreaker.New(circuitbreaker.Config{FailureThreshold: cfg.FailureThreshold, Cooldown: cfg.Cooldown}),
+		tenants:    map[string]*tenantSlot{},
+		maxTenants: defaultMaxTrackedTenants,
+		now:        time.Now,
+		sleep:      sleepContext,
 	}
 }
 
@@ -108,14 +125,19 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 		if !IsRetryable(last) || attempt == g.cfg.MaxAttempts || ctx.Err() != nil {
 			break
 		}
-		delay := g.cfg.BaseBackoff << (attempt - 1)
+		delay := retryBackoff(g.cfg.BaseBackoff, attempt)
 		if err := g.sleep(ctx, delay); err != nil {
 			last = err
 			break
 		}
 	}
-	if ctx.Err() != nil {
-		return ctx.Err()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.Canceled) {
+			return ctxErr
+		}
+		if last == nil || !errors.Is(last, ctxErr) {
+			last = ctxErr
+		}
 	}
 	if !countsAsBreakerFailure(last) {
 		return last
@@ -123,6 +145,38 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 	settled = true
 	g.breaker.Failure()
 	return last
+}
+
+// retryBackoff computes bounded exponential backoff with equal jitter
+// ([cap/2, cap]) so synchronized provider failures do not thundering-herd.
+func retryBackoff(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	maxDelay := defaultMaxRetryBackoff
+	if base > maxDelay {
+		maxDelay = base
+	}
+	shift := attempt - 1
+	if shift < 0 {
+		shift = 0
+	}
+	delay := base
+	for i := 0; i < shift; i++ {
+		if delay >= maxDelay/2 {
+			delay = maxDelay
+			break
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	half := delay / 2
+	if half <= 0 {
+		return delay
+	}
+	return half + time.Duration(rand.Int64N(int64(delay-half)+1))
 }
 
 // countsAsBreakerFailure reports whether err indicates a provider health
@@ -158,18 +212,75 @@ func (g *Guard) acquire(ctx context.Context) (func(), error) {
 	if !ok {
 		key = "_unscoped"
 	}
-	g.mu.Lock()
-	semaphore, exists := g.tenants[key]
-	if !exists {
-		semaphore = make(chan struct{}, g.cfg.MaxConcurrentPerTenant)
-		g.tenants[key] = semaphore
+	now := time.Now()
+	if g.now != nil {
+		now = g.now()
 	}
+	maxTenants := g.maxTenants
+	if maxTenants <= 0 {
+		maxTenants = defaultMaxTrackedTenants
+	}
+	g.mu.Lock()
+	slot, exists := g.tenants[key]
+	if !exists {
+		if len(g.tenants) >= maxTenants {
+			g.evictIdleLocked(now, maxTenants)
+		}
+		slot = &tenantSlot{
+			sem: make(chan struct{}, g.cfg.MaxConcurrentPerTenant),
+		}
+		g.tenants[key] = slot
+	}
+	slot.refs++
+	slot.lastUsed = now
+	semaphore := slot.sem
 	g.mu.Unlock()
+
+	releaseSlotRef := func() {
+		releaseNow := time.Now()
+		if g.now != nil {
+			releaseNow = g.now()
+		}
+		g.mu.Lock()
+		slot.refs--
+		slot.lastUsed = releaseNow
+		if slot.refs == 0 && len(g.tenants) > maxTenants && g.tenants[key] == slot {
+			delete(g.tenants, key)
+		}
+		g.mu.Unlock()
+	}
+
 	select {
 	case semaphore <- struct{}{}:
-		return func() { <-semaphore }, nil
+		return func() {
+			<-semaphore
+			releaseSlotRef()
+		}, nil
 	case <-ctx.Done():
+		releaseSlotRef()
 		return nil, ctx.Err()
+	}
+}
+
+// evictIdleLocked removes unused tenant bulkhead entries (refs == 0) so
+// high-cardinality tenant churn cannot grow g.tenants without bound.
+func (g *Guard) evictIdleLocked(now time.Time, maxTenants int) {
+	for k, slot := range g.tenants {
+		if slot.refs == 0 && now.Sub(slot.lastUsed) >= tenantIdleEvictTTL {
+			delete(g.tenants, k)
+		}
+	}
+	if len(g.tenants) < maxTenants {
+		return
+	}
+	target := maxTenants - max(1, maxTenants/4)
+	for k, slot := range g.tenants {
+		if len(g.tenants) <= target {
+			return
+		}
+		if slot.refs == 0 {
+			delete(g.tenants, k)
+		}
 	}
 }
 

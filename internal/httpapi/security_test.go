@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -134,5 +135,67 @@ func TestCookieSessionRejectsCrossSiteWrite(t *testing.T) {
 				t.Fatalf("expected %d, got %d: %s", testCase.want, recorder.Code, recorder.Body.String())
 			}
 		})
+	}
+}
+
+func TestCSRFSchemeEnforcementAndGlobalSecurityHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := config.Config{
+		AppEnv:         "production",
+		WebPublicURL:   "https://app.example.com",
+		TrustedProxies: []string{"192.0.2.0/24"},
+	}
+	cfg.Auth.CookieName = "rag_session"
+	cfg.Auth.CookieSecure = true
+
+	router := NewRouter(cfg)
+	router.POST("/write", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	// Baseline security headers are set globally on responses.
+	healthRec := httptest.NewRecorder()
+	router.ServeHTTP(healthRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if got := healthRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := healthRec.Header().Get("Referrer-Policy"); got != "strict-origin-when-cross-origin" {
+		t.Fatalf("Referrer-Policy = %q, want strict-origin-when-cross-origin", got)
+	}
+	if got := healthRec.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options = %q, want DENY", got)
+	}
+
+	cases := []struct {
+		name   string
+		origin string
+		tls    bool
+		want   int
+	}{
+		{"http downgrade against https WebPublicURL", "http://app.example.com", false, http.StatusForbidden},
+		{"matching https WebPublicURL", "https://app.example.com", false, http.StatusNoContent},
+		{"http downgrade against secure same host", "http://api.example.com", true, http.StatusForbidden},
+		{"matching https same host", "https://api.example.com", true, http.StatusNoContent},
+		{"non-http scheme rejected", "ftp://app.example.com", false, http.StatusForbidden},
+		{"javascript scheme rejected", "javascript://api.example.com", false, http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "https://api.example.com/write", nil)
+			req.Host = "api.example.com"
+			if tc.tls {
+				req.TLS = &tls.ConnectionState{}
+			}
+			req.AddCookie(&http.Cookie{Name: cfg.Auth.CookieName, Value: "session-token"})
+			req.Header.Set("Origin", tc.origin)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("Origin=%q got status %d, want %d: %s", tc.origin, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	// Sanitize filenames used in Content-Disposition export headers.
+	if got := sanitizeFilename("audit\";\r\nX-Injected:1/../evil.csv"); got != "audit____X-Injected_1_.._evil.csv" {
+		t.Fatalf("sanitizeFilename produced unexpected value %q", got)
 	}
 }

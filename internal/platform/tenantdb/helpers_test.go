@@ -59,8 +59,18 @@ func TestConfigureRLSMode(t *testing.T) {
 
 func TestTenantExpressionDetection(t *testing.T) {
 	column := clause.Column{Name: "tenant_id", Table: "chunks"}
-	expressions := []clause.Expression{
+	scoped := []clause.Expression{
 		clause.Eq{Column: column},
+		clause.AndConditions{Exprs: []clause.Expression{clause.Eq{Column: column}}},
+		clause.Expr{SQL: "x.tenant_id = ?"},
+		clause.NamedExpr{SQL: "tenant_id = @tenant"},
+	}
+	for _, expression := range scoped {
+		if !expressionHasTenant(expression) {
+			t.Fatalf("%T must be detected as tenant-scoped", expression)
+		}
+	}
+	unscoped := []clause.Expression{
 		clause.Neq{Column: column},
 		clause.Gt{Column: column},
 		clause.Gte{Column: column},
@@ -68,15 +78,15 @@ func TestTenantExpressionDetection(t *testing.T) {
 		clause.Lte{Column: column},
 		clause.Like{Column: column},
 		clause.IN{Column: column},
-		clause.AndConditions{Exprs: []clause.Expression{clause.Eq{Column: column}}},
 		clause.OrConditions{Exprs: []clause.Expression{clause.Eq{Column: column}}},
 		clause.NotConditions{Exprs: []clause.Expression{clause.Eq{Column: column}}},
-		clause.Expr{SQL: "x.tenant_id = ?"},
-		clause.NamedExpr{SQL: "tenant_id = @tenant"},
+		clause.Expr{SQL: "parent_tenant_id = ?"},
+		clause.Expr{SQL: "tenant_id != ?"},
+		clause.Expr{SQL: "tenant_id = ? OR 1 = 1"},
 	}
-	for _, expression := range expressions {
-		if !expressionHasTenant(expression) {
-			t.Fatalf("%T must be detected as tenant-scoped", expression)
+	for _, expression := range unscoped {
+		if expressionHasTenant(expression) {
+			t.Fatalf("%T must NOT bypass tenant scope injection", expression)
 		}
 	}
 	if expressionHasTenant(clause.Eq{Column: clause.Column{Name: "id"}}) {
@@ -91,6 +101,9 @@ func TestTenantExpressionDetection(t *testing.T) {
 	if !expressionsHaveTenant([]clause.Expression{clause.Eq{Column: clause.Column{Name: "id"}}, clause.Eq{Column: column}}) {
 		t.Fatal("mixed expression lists must match")
 	}
+	if expressionsHaveTenant([]clause.Expression{clause.Eq{Column: column}, clause.OrConditions{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Name: "id"}}}}}) {
+		t.Fatal("sibling OrConditions must not bypass tenant scope injection")
+	}
 }
 
 func TestIsTenantColumnVariants(t *testing.T) {
@@ -102,9 +115,11 @@ func TestIsTenantColumnVariants(t *testing.T) {
 	}{
 		{column, true},
 		{&pointer, true},
-		{"tenant_id = ?", true},
+		{"tenant_id", true},
 		{"chunks.tenant_id", true},
-		{clause.Expr{SQL: "tenant_id = ?"}, true},
+		{`"chunks"."tenant_id"`, true},
+		{clause.Expr{SQL: "chunks.tenant_id"}, true},
+		{"parent_tenant_id", false},
 		{clause.Column{Name: "other"}, false},
 		{(*clause.Column)(nil), false},
 		{"other", false},
@@ -115,11 +130,11 @@ func TestIsTenantColumnVariants(t *testing.T) {
 			t.Fatalf("isTenantColumn(%v) = %v, want %v", testCase.value, got, testCase.want)
 		}
 	}
-	if !referencesTenant("TENANT_ID = ?") {
-		t.Fatal("referencesTenant must be case-insensitive")
+	if !sqlHasTenantEquality("TENANT_ID = ?") {
+		t.Fatal("sqlHasTenantEquality must be case-insensitive")
 	}
-	if referencesTenant("id = ?") {
-		t.Fatal("referencesTenant must ignore other columns")
+	if sqlHasTenantEquality("id = ?") || sqlHasTenantEquality("parent_tenant_id = ?") {
+		t.Fatal("sqlHasTenantEquality must ignore other columns")
 	}
 }
 

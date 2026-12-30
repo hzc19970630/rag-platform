@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -90,5 +91,32 @@ func TestAllowWithLimitOverridesBaseLimitAndComputesRetryAfter(t *testing.T) {
 	}
 	if ok, _ := limiter.AllowWithLimit("apikey:k2", 0); !ok {
 		t.Fatal("non-positive explicit limit must disable per-key limiting")
+	}
+}
+
+func TestMemoryLimiterCapsMapSizeUnderRandomIPFlood(t *testing.T) {
+	now := time.Unix(2000, 0)
+	limiter := New(2)
+	limiter.now = func() time.Time { return now }
+	limiter.maxEntries = 32
+
+	// Create an active heavy hitter that has hit its rate limit.
+	if !limiter.Allow("abuser-ip") || !limiter.Allow("abuser-ip") || limiter.Allow("abuser-ip") {
+		t.Fatal("expected abuser-ip to hit limit of 2")
+	}
+
+	// Flood with 200 distinct single-hit random IPs within the same window.
+	for i := 0; i < 200; i++ {
+		limiter.Allow(fmt.Sprintf("198.51.100.%d", i))
+	}
+
+	limiter.mu.Lock()
+	size := len(limiter.states)
+	limiter.mu.Unlock()
+	if size > limiter.maxEntries {
+		t.Fatalf("states map size = %d, want <= %d", size, limiter.maxEntries)
+	}
+	if limiter.Allow("abuser-ip") {
+		t.Fatal("single-hit spray eviction must not clear active heavy-hitter budget")
 	}
 }

@@ -128,3 +128,33 @@ func TestBM25SearcherEarlyReturnAndDBError(t *testing.T) {
 		t.Fatalf("expected wrapped bm25 recall DB error, got %v", err)
 	}
 }
+
+func TestSanitizeBM25QueryCapsTermsAndSupportsJapaneseKoreanExtA(t *testing.T) {
+	// Long CJK input would otherwise expand into hundreds/thousands of bigrams
+	// and breach Tantivy's 1024-clause limit.
+	var longCJK strings.Builder
+	for r := rune(0x4E00); r < 0x4E00+300; r++ {
+		longCJK.WriteRune(r)
+	}
+	got := SanitizeBM25Query(longCJK.String())
+	clauses := strings.Split(got, " OR ")
+	if len(clauses) != maxBM25QueryTerms {
+		t.Fatalf("long CJK query produced %d clauses, want cap %d", len(clauses), maxBM25QueryTerms)
+	}
+
+	// Hiragana, Katakana, Hangul, and CJK Extension A are tokenized and bigrammed.
+	for _, sample := range []struct {
+		input string
+		want  string
+	}{
+		{"データベース検索", "デー"},
+		{"ひらがな検索", "ひら"},
+		{"지식베이스검색", "지식"},
+		{"㐀㐁㐂", "㐀㐁"},
+	} {
+		expr := SanitizeBM25Query(sample.input)
+		if !strings.Contains(expr, sample.want) {
+			t.Errorf("SanitizeBM25Query(%q) = %q, want bigram %q", sample.input, expr, sample.want)
+		}
+	}
+}

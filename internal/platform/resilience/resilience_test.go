@@ -315,3 +315,108 @@ func TestStaleClosedCallCancelDoesNotClearActiveHalfOpenProbe(t *testing.T) {
 		t.Fatalf("half-open probe C failed: %v", err)
 	}
 }
+
+func TestGuardDeadlineExceededTripsBreakerWhileCanceledDoesNot(t *testing.T) {
+	t.Run("deadline exceeded trips circuit breaker", func(t *testing.T) {
+		guard := New(Config{FailureThreshold: 2, Cooldown: time.Minute, MaxAttempts: 1})
+		for i := 0; i < 2; i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+			err := guard.Do(ctx, func(callCtx context.Context) error {
+				<-callCtx.Done()
+				return callCtx.Err()
+			})
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("attempt %d err = %v, want context.DeadlineExceeded", i+1, err)
+			}
+		}
+		var calls int32
+		err := guard.Do(context.Background(), func(context.Context) error {
+			atomic.AddInt32(&calls, 1)
+			return nil
+		})
+		if !errors.Is(err, ErrCircuitOpen) || calls != 0 {
+			t.Fatalf("expected breaker to open after timeouts, got err=%v calls=%d", err, calls)
+		}
+	})
+
+	t.Run("context canceled does not trip circuit breaker", func(t *testing.T) {
+		guard := New(Config{FailureThreshold: 2, Cooldown: time.Minute, MaxAttempts: 1})
+		for i := 0; i < 4; i++ {
+			ctx, cancel := context.WithCancel(context.Background())
+			err := guard.Do(ctx, func(callCtx context.Context) error {
+				cancel()
+				return callCtx.Err()
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("attempt %d err = %v, want context.Canceled", i+1, err)
+			}
+		}
+		if err := guard.Do(context.Background(), func(context.Context) error { return nil }); err != nil {
+			t.Fatalf("canceled requests must not open circuit breaker, got %v", err)
+		}
+	})
+}
+
+func TestRetryBackoffAppliesBoundedJitterWithoutOverflow(t *testing.T) {
+	base := 100 * time.Millisecond
+	seen := make(map[time.Duration]bool)
+	for i := 0; i < 64; i++ {
+		d := retryBackoff(base, 2) // nominal 200ms -> equal jitter [100ms, 200ms]
+		if d < 100*time.Millisecond || d > 200*time.Millisecond {
+			t.Fatalf("retryBackoff(%s, 2) = %s, want [100ms, 200ms]", base, d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected jittered delays to vary, saw only %v", seen)
+	}
+	// Huge attempt count must remain positive and bounded by defaultMaxRetryBackoff.
+	capped := retryBackoff(base, 100)
+	if capped < defaultMaxRetryBackoff/2 || capped > defaultMaxRetryBackoff {
+		t.Fatalf("retryBackoff(%s, 100) = %s, want [%s, %s]", base, capped, defaultMaxRetryBackoff/2, defaultMaxRetryBackoff)
+	}
+}
+
+func TestGuardEvictsIdleTenantsAndKeepsActiveBulkheads(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	guard := New(Config{MaxConcurrentPerTenant: 1})
+	guard.maxTenants = 4
+	guard.now = func() time.Time { return now }
+
+	// Hold one active slot on tenant-active; it must never be evicted while held.
+	activeCtx := tenantdb.WithTenant(context.Background(), "tenant-active")
+	releaseActive, err := guard.acquire(activeCtx)
+	if err != nil {
+		t.Fatalf("acquire tenant-active: %v", err)
+	}
+	defer releaseActive()
+
+	for i := 0; i < 20; i++ {
+		now = now.Add(time.Second)
+		ctx := tenantdb.WithTenant(context.Background(), "tenant-churn-"+time.Duration(i).String())
+		rel, err := guard.acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire churn %d: %v", i, err)
+		}
+		rel()
+	}
+
+	guard.mu.Lock()
+	count := len(guard.tenants)
+	_, activePresent := guard.tenants["tenant-active"]
+	guard.mu.Unlock()
+	if count > guard.maxTenants {
+		t.Fatalf("tracked tenants = %d, want <= %d", count, guard.maxTenants)
+	}
+	if !activePresent {
+		t.Fatal("active tenant bulkhead must not be evicted while in use")
+	}
+
+	// Verify tenant-active bulkhead still blocks concurrent acquisition.
+	blockedCtx, cancel := context.WithTimeout(activeCtx, 15*time.Millisecond)
+	defer cancel()
+	if _, err := guard.acquire(blockedCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second acquire on active tenant = %v, want DeadlineExceeded", err)
+	}
+}

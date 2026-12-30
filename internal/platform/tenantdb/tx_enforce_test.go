@@ -558,3 +558,73 @@ func TestNilContextHandledSafelyInInTxAndBeginRequestTx(t *testing.T) {
 	}
 	finish(nil)
 }
+
+func TestManualTransactionBindsTenantContextOnQueryRawAndRow(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	rec := &fakePGRecorder{}
+	db := openFakePostgresDB(t, rec)
+	InstallOperationTxCallbacks(db)
+
+	ctx := WithTenant(context.Background(), "t-manual-read")
+
+	// Raw db.Transaction Find() binds app.tenant_id symmetrically with Create().
+	rec.reset()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		var rows []scopedRow
+		return tx.WithContext(ctx).Find(&rows).Error
+	}); err != nil {
+		t.Fatalf("manual db.Transaction Find failed: %v", err)
+	}
+	if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("manual db.Transaction Find should bind set_config once, got %+v", rec)
+	}
+
+	// Raw db.Transaction Raw().Exec() binds app.tenant_id.
+	rec.reset()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		return tx.WithContext(ctx).Exec("SELECT 1").Error
+	}); err != nil {
+		t.Fatalf("manual db.Transaction Exec failed: %v", err)
+	}
+	if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("manual db.Transaction Exec should bind set_config once, got %+v", rec)
+	}
+
+	// Raw db.Transaction Row() and Rows() bind app.tenant_id via Row() op_tx callback.
+	rec.reset()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		rows, err := tx.WithContext(ctx).Raw("SELECT id, tenant_id FROM scoped_rows").Rows()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatalf("manual db.Transaction Rows failed: %v", err)
+	}
+	if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("manual db.Transaction Rows should bind set_config once, got %+v", rec)
+	}
+
+	// Inside InTx, Row()/Rows() reuse the already-bound tenant without redundant set_config.
+	rec.reset()
+	if err := InTx(context.Background(), db, "t-manual-read", func(tx *gorm.DB) error {
+		rows, err := tx.Raw("SELECT id, tenant_id FROM scoped_rows").Rows()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		return rows.Err()
+	}); err != nil {
+		t.Fatalf("InTx Rows failed: %v", err)
+	}
+	if rec.begins != 1 || rec.commits != 1 || rec.setConfigs != 1 {
+		t.Fatalf("InTx Rows should issue exactly 1 set_config total, got %+v", rec)
+	}
+}

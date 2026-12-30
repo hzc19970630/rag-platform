@@ -17,6 +17,14 @@ type Chatter interface {
 	Name() string
 }
 
+// StreamingChatter is an opt-in extension of Chatter for adapters that deliver
+// incremental text tokens while generating. Callers detect support via type
+// assertion and fall back to Complete when an adapter does not stream.
+type StreamingChatter interface {
+	Chatter
+	StreamComplete(ctx context.Context, request ChatRequest, onDelta func(string) error) (ChatResponse, error)
+}
+
 // EvidenceItem is one authorized chunk presented to the model. Index is the
 // short citation id the model must use when referring to it.
 type EvidenceItem struct {

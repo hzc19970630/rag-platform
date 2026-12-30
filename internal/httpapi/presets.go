@@ -32,6 +32,10 @@ func RegisterPresetRoutes(protected *gin.RouterGroup, deps PresetDeps, mw Middle
 		c.JSON(http.StatusOK, views.PresetList(entries))
 	})
 	protected.GET("/presets/:name/:version", func(c *gin.Context) {
+		if deps.Catalog == nil {
+			writeError(c, apperror.ErrNotFound)
+			return
+		}
 		tenantID := accessContext(c).Principal.TenantID
 		source := deps.Catalog.Source(c.Request.Context(), tenantID, c.Param("name"), c.Param("version"))
 		if source == "" {
@@ -49,6 +53,10 @@ func RegisterPresetRoutes(protected *gin.RouterGroup, deps PresetDeps, mw Middle
 	writes := protected.Group("/presets")
 	writes.Use(requireOperator(mw))
 	writes.POST("", func(c *gin.Context) {
+		if deps.Catalog == nil {
+			writeError(c, apperror.ErrNotFound)
+			return
+		}
 		manifest, err := bindPreset(c)
 		if err != nil {
 			writeError(c, err)
@@ -63,6 +71,10 @@ func RegisterPresetRoutes(protected *gin.RouterGroup, deps PresetDeps, mw Middle
 		c.JSON(http.StatusCreated, views.PresetDetail(saved, presets.SourceTenant))
 	})
 	writes.PUT("/:name/:version", func(c *gin.Context) {
+		if deps.Catalog == nil {
+			writeError(c, apperror.ErrNotFound)
+			return
+		}
 		manifest, err := bindPreset(c)
 		if err != nil {
 			writeError(c, err)
@@ -77,6 +89,10 @@ func RegisterPresetRoutes(protected *gin.RouterGroup, deps PresetDeps, mw Middle
 		c.JSON(http.StatusOK, views.PresetDetail(saved, presets.SourceTenant))
 	})
 	writes.DELETE("/:name/:version", func(c *gin.Context) {
+		if deps.Catalog == nil {
+			writeError(c, apperror.ErrNotFound)
+			return
+		}
 		if err := deps.Catalog.Delete(c.Request.Context(), accessContext(c).Principal.TenantID, c.Param("name"), c.Param("version")); err != nil {
 			writeError(c, err)
 			return
@@ -84,6 +100,10 @@ func RegisterPresetRoutes(protected *gin.RouterGroup, deps PresetDeps, mw Middle
 		c.Status(http.StatusNoContent)
 	})
 	writes.POST("/:name/:version/clone", func(c *gin.Context) {
+		if deps.Catalog == nil {
+			writeError(c, apperror.ErrNotFound)
+			return
+		}
 		var input httpapi.PresetCloneRequest
 		if err := c.ShouldBindJSON(&input); err != nil {
 			writeError(c, err)

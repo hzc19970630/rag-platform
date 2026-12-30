@@ -351,7 +351,8 @@ func (s *S3Store) Stat(ctx context.Context, key string) (int64, error) {
 // Open returns a lazy stream for callers that decode incrementally. When a
 // credential cipher is attached, SM4-GCM envelopes ("RAGSM401") are decrypted
 // on the fly in O(n) time and O(1) memory while legacy plaintext objects pass
-// through unchanged.
+// through unchanged. If S3 object metadata declares SM4 encryption (Rag-Enc /
+// X-Amz-Meta-Rag-Enc), Open fails closed instead of downgrading to plaintext.
 func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	object, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
@@ -360,10 +361,25 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 		}
 		return nil, fmt.Errorf("open object %s: %w", key, err)
 	}
+	info, statErr := object.Stat()
+	if statErr != nil {
+		_ = object.Close()
+		if missingObject(statErr) {
+			return nil, apperror.ErrContentUnavailable
+		}
+		return nil, fmt.Errorf("open object %s: %w", key, statErr)
+	}
+	requireEncrypted := hasSM4EncryptionMetadata(info)
 	if s.cipher == nil {
+		if requireEncrypted {
+			_ = object.Close()
+			return nil, fmt.Errorf("open object %s: sm4 encrypted object requires a configured credential cipher", key)
+		}
 		return object, nil
 	}
-	wrapped, err := OpenSM4EnvelopeStream(ctx, key, object, s.cipher)
+	wrapped, err := OpenSM4EnvelopeStreamWithOptions(ctx, key, object, s.cipher, SM4OpenOptions{
+		RequireEncrypted: requireEncrypted,
+	})
 	if err != nil {
 		_ = object.Close()
 		if missingObject(err) {

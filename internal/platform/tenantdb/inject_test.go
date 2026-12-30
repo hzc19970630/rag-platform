@@ -7,6 +7,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -154,4 +155,104 @@ func TestTenantCallbackScopesTableOnlyQueries(t *testing.T) {
 	if len(rows) != 1 || rows[0].ID != "a-1" {
 		t.Fatalf("table catalog must scope dest without TenantID: %+v", rows)
 	}
+}
+
+func TestTenantCallbackScopesAliasedTableWithoutSchema(t *testing.T) {
+	db := openInjectDB(t)
+	// Map/slice-of-map destinations have statement.Schema == nil; aliased
+	// "chunks c" must still match the tenant table catalog via catalogName.
+	var results []map[string]any
+	if err := db.WithContext(tenantContext("tenant-a")).Table("chunks c").Select("c.id, c.name").Find(&results).Error; err != nil {
+		t.Fatalf("aliased table query: %v", err)
+	}
+	if len(results) != 1 || results[0]["id"] != "a-1" {
+		t.Fatalf("aliased table without schema must be tenant-scoped, got %+v", results)
+	}
+}
+
+func TestHasTenantPredicateRejectsBypassPatterns(t *testing.T) {
+	db := openInjectDB(t)
+	ctx := tenantContext("tenant-a")
+
+	t.Run("clause.Neq does not bypass tenant injection", func(t *testing.T) {
+		var rows []injectTestRow
+		err := db.WithContext(ctx).Clauses(clause.Where{
+			Exprs: []clause.Expression{clause.Neq{Column: clause.Column{Name: "tenant_id"}, Value: "tenant-x"}},
+		}).Find(&rows).Error
+		if err != nil {
+			t.Fatalf("neq query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
+			t.Fatalf("clause.Neq bypassed tenant scoping: %+v", rows)
+		}
+	})
+
+	t.Run("clause.OrConditions does not bypass tenant injection", func(t *testing.T) {
+		var rows []injectTestRow
+		err := db.WithContext(ctx).Where("tenant_id = ?", "tenant-a").Or("id = ?", "b-1").Find(&rows).Error
+		if err != nil {
+			t.Fatalf("or query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
+			t.Fatalf("Or() bypassed tenant scoping: %+v", rows)
+		}
+	})
+
+	t.Run("clause.NotConditions does not bypass tenant injection", func(t *testing.T) {
+		var rows []injectTestRow
+		err := db.WithContext(ctx).Clauses(clause.Where{
+			Exprs: []clause.Expression{clause.NotConditions{Exprs: []clause.Expression{clause.Eq{Column: clause.Column{Name: "tenant_id"}, Value: "tenant-x"}}}},
+		}).Find(&rows).Error
+		if err != nil {
+			t.Fatalf("not query: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
+			t.Fatalf("clause.NotConditions bypassed tenant scoping: %+v", rows)
+		}
+	})
+
+	t.Run("raw SQL OR, NOT, inequality, tautology, and substring false-positive do not bypass", func(t *testing.T) {
+		bypasses := []string{
+			"parent_tenant_id = ?",
+			"tenant_id != ?",
+			"tenant_id <> ?",
+			"tenant_id = ? OR 1 = 1",
+			"NOT (tenant_id = ?)",
+			"tenant_id = tenant_id",
+			"comment = 'tenant_id = 1'",
+		}
+		for _, expr := range bypasses {
+			if sqlHasTenantEquality(expr) {
+				t.Errorf("sqlHasTenantEquality(%q) = true, want false", expr)
+			}
+		}
+		valid := []string{
+			"tenant_id = ?",
+			"c.tenant_id = ?",
+			`"chunks"."tenant_id" = $1`,
+			"(tenant_id = ?) AND (name = ? OR name = ?)",
+			"status = 'READY' AND chunks.tenant_id = ?",
+		}
+		for _, expr := range valid {
+			if !sqlHasTenantEquality(expr) {
+				t.Errorf("sqlHasTenantEquality(%q) = false, want true", expr)
+			}
+		}
+	})
+
+	t.Run("parent_tenant_id column does not suppress tenant_id injection", func(t *testing.T) {
+		if err := db.Exec("ALTER TABLE chunks ADD COLUMN parent_tenant_id TEXT").Error; err != nil {
+			t.Fatalf("add parent_tenant_id column: %v", err)
+		}
+		if err := db.Exec("UPDATE chunks SET parent_tenant_id = 'tenant-a'").Error; err != nil {
+			t.Fatalf("seed parent_tenant_id: %v", err)
+		}
+		var rows []injectTestRow
+		if err := db.WithContext(ctx).Where("parent_tenant_id = ?", "tenant-a").Find(&rows).Error; err != nil {
+			t.Fatalf("query parent_tenant_id: %v", err)
+		}
+		if len(rows) != 1 || rows[0].TenantID != "tenant-a" {
+			t.Fatalf("parent_tenant_id bypassed tenant_id scoping: %+v", rows)
+		}
+	})
 }

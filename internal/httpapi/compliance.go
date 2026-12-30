@@ -86,7 +86,7 @@ func RegisterComplianceHardeningRoutes(protected *gin.RouterGroup, deps Complian
 			return
 		}
 		c.Header("Cache-Control", "no-store")
-		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", exported.Filename))
+		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sanitizeFilename(exported.Filename)))
 		if exported.SHA256 != "" {
 			c.Header("X-Audit-Export-SHA256", exported.SHA256)
 		}

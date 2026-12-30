@@ -52,7 +52,7 @@ func RegisterAccessReviewRoutes(protected *gin.RouterGroup, deps AccessReviewDep
 			return
 		}
 		c.Header("Cache-Control", "no-store")
-		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", result.Filename))
+		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", sanitizeFilename(result.Filename)))
 		c.Data(http.StatusOK, result.ContentType, result.Body)
 	})
 	group.GET("", func(c *gin.Context) {

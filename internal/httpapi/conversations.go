@@ -243,7 +243,11 @@ func handleRequestEvents(c *gin.Context, deps ConversationDeps, cfg config.Confi
 	principal := accessContext(c).Principal
 	if c.Query("stream") == "1" {
 		stream := newSSEStream(c)
-		defer stream.finish()
+		defer func() {
+			if stream.started() || c.Request.Context().Err() == nil {
+				stream.finish()
+			}
+		}()
 		tailAnswerStream(c.Request.Context(), deps.Conversation, principal, c.Param("requestID"), after, cfg, stream, deps.Metrics)
 		return
 	}

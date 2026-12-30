@@ -21,6 +21,17 @@ func clientIP(c *gin.Context) string {
 	return c.RemoteIP()
 }
 
+// securityHeadersMiddleware applies baseline browser hardening headers to every
+// HTTP response.
+func securityHeadersMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		c.Header("X-Frame-Options", "DENY")
+		c.Next()
+	}
+}
+
 // csrfProtection rejects cookie-authenticated unsafe requests that a browser
 // attributes to another origin. SameSite=Lax stops cross-site form posts from
 // carrying the session cookie, but a sibling origin on the same site still
@@ -59,6 +70,7 @@ func hasSessionCookie(c *gin.Context, cfg config.Config) bool {
 // carrying neither header are allowed: non-browser clients do not send them,
 // and a cross-site browser write would not carry the cookie in the first place.
 func requestOriginAllowed(c *gin.Context, cfg config.Config) bool {
+	reqScheme := effectiveRequestScheme(c, cfg)
 	if origin := strings.TrimSpace(c.GetHeader("Origin")); origin != "" {
 		if strings.EqualFold(origin, "null") {
 			return false
@@ -67,7 +79,7 @@ func requestOriginAllowed(c *gin.Context, cfg config.Config) bool {
 		if err != nil || parsed.Host == "" {
 			return false
 		}
-		return hostAllowed(parsed.Host, c.Request.Host, cfg)
+		return hostAllowed(parsed.Scheme, parsed.Host, reqScheme, c.Request.Host, cfg)
 	}
 	referer := strings.TrimSpace(c.GetHeader("Referer"))
 	if referer == "" {
@@ -77,15 +89,42 @@ func requestOriginAllowed(c *gin.Context, cfg config.Config) bool {
 	if err != nil || parsed.Host == "" {
 		return false
 	}
-	return hostAllowed(parsed.Host, c.Request.Host, cfg)
+	return hostAllowed(parsed.Scheme, parsed.Host, reqScheme, c.Request.Host, cfg)
 }
 
-func hostAllowed(originHost, requestHost string, cfg config.Config) bool {
+func effectiveRequestScheme(c *gin.Context, cfg config.Config) string {
+	if cfg.Auth.CookieSecure {
+		return "https"
+	}
+	if c != nil && c.Request != nil {
+		if c.Request.TLS != nil {
+			return "https"
+		}
+		if len(cfg.TrustedProxies) > 0 {
+			if proto := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto"))); proto == "http" || proto == "https" {
+				return proto
+			}
+		}
+	}
+	return ""
+}
+
+func hostAllowed(originScheme, originHost, requestScheme, requestHost string, cfg config.Config) bool {
+	scheme := strings.ToLower(strings.TrimSpace(originScheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
 	if strings.EqualFold(originHost, requestHost) {
+		if requestScheme != "" && !strings.EqualFold(scheme, requestScheme) {
+			return false
+		}
 		return true
 	}
 	if web := strings.TrimSpace(cfg.WebPublicURL); web != "" {
 		if parsed, err := url.Parse(web); err == nil && parsed.Host != "" && strings.EqualFold(originHost, parsed.Host) {
+			if parsed.Scheme != "" && !strings.EqualFold(scheme, parsed.Scheme) {
+				return false
+			}
 			return true
 		}
 	}

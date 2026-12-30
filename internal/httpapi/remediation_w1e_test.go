@@ -462,3 +462,89 @@ func TestRouterCORSDevHeadersAndRequestIDResponseHeader(t *testing.T) {
 		t.Fatalf("sanitized X-Request-ID = %q, want req-Injected:1--ok", got)
 	}
 }
+
+func TestRemoteMCPRefreshesPerRequestAuditMetadata(t *testing.T) {
+	h := newRemoteMCPHarness(t, nil)
+
+	// 1. Initialize stateful session with initial request metadata.
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"meta-probe","version":"1.0"}}}`
+	initReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/api/v1/mcp", strings.NewReader(initBody))
+	initReq.Header.Set("Authorization", "Bearer "+h.keyReadToken)
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+	initReq.Header.Set("X-Request-ID", "req-session-init")
+	initReq.Header.Set("User-Agent", "InitAgent/1.0")
+	initResp, err := http.DefaultClient.Do(initReq)
+	if err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	initResp.Body.Close()
+	sessionID := initResp.Header.Get(mcpHeaderSessionID)
+	if initResp.StatusCode != http.StatusOK || sessionID == "" {
+		t.Fatalf("initialize status=%d sessionID=%q", initResp.StatusCode, sessionID)
+	}
+
+	// Send initialized notification.
+	notifReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/api/v1/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	notifReq.Header.Set("Authorization", "Bearer "+h.keyReadToken)
+	notifReq.Header.Set("Content-Type", "application/json")
+	notifReq.Header.Set("Accept", "application/json, text/event-stream")
+	notifReq.Header.Set(mcpHeaderSessionID, sessionID)
+	notifResp, err := http.DefaultClient.Do(notifReq)
+	if err != nil {
+		t.Fatalf("notifications/initialized: %v", err)
+	}
+	notifResp.Body.Close()
+
+	// 2. Call a tool on the SAME session with a distinct X-Request-ID and User-Agent.
+	callBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_knowledge_bases","arguments":{}}}`
+	callReq, _ := http.NewRequest(http.MethodPost, h.server.URL+"/api/v1/mcp", strings.NewReader(callBody))
+	callReq.Header.Set("Authorization", "Bearer "+h.keyReadToken)
+	callReq.Header.Set("Content-Type", "application/json")
+	callReq.Header.Set("Accept", "application/json, text/event-stream")
+	callReq.Header.Set(mcpHeaderSessionID, sessionID)
+	callReq.Header.Set("X-Request-ID", "req-tool-call-2")
+	callReq.Header.Set("User-Agent", "ToolAgent/2.0")
+	callResp, err := http.DefaultClient.Do(callReq)
+	if err != nil {
+		t.Fatalf("tools/call: %v", err)
+	}
+	callResp.Body.Close()
+	if callResp.StatusCode != http.StatusOK {
+		t.Fatalf("tools/call status = %d, want 200", callResp.StatusCode)
+	}
+
+	// Telemetry row must record the per-request X-Request-ID, not stale req-session-init.
+	var inv models.MCPToolInvocation
+	if err := h.db.Where("tenant_id = ? AND tool_name = ?", "tenant-a", mcptools.ListKnowledgeBases).Order("id desc").First(&inv).Error; err != nil {
+		t.Fatalf("load mcp invocation: %v", err)
+	}
+	if inv.RequestID != "req-tool-call-2" {
+		t.Fatalf("recorded MCP invocation RequestID = %q, want req-tool-call-2 (stale session metadata leaked)", inv.RequestID)
+	}
+
+	// Direct unit verification of liveContext + auditPrincipal refreshing IP/UserAgent/RequestID.
+	backend := &inProcessMCPBackend{
+		basePrincipal: authz.Principal{
+			TenantID:  "tenant-a",
+			SubjectID: "owner-a",
+			RequestID: "req-stale",
+			IPAddress: "192.0.2.1",
+			UserAgent: "OldAgent/1.0",
+		},
+	}
+	reqCtx := context.WithValue(context.Background(), mcpRemoteAuthCtxKey{}, mcpRemoteAuth{
+		RequestID: "req-fresh",
+		Principal: authz.Principal{
+			TenantID:  "tenant-a",
+			SubjectID: "owner-a",
+			RequestID: "req-fresh",
+			IPAddress: "198.51.100.77",
+			UserAgent: "FreshAgent/2.0",
+		},
+	})
+	refreshed := backend.auditPrincipal(reqCtx)
+	if refreshed.RequestID != "req-fresh" || refreshed.IPAddress != "198.51.100.77" || refreshed.UserAgent != "FreshAgent/2.0" {
+		t.Fatalf("auditPrincipal failed to refresh request metadata: %+v", refreshed)
+	}
+}

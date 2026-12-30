@@ -162,10 +162,11 @@ func TestHTTPKMSEnvelopeEncryptDecryptRotateAndCache(t *testing.T) {
 	mu.Unlock()
 
 	kmsV2, err := NewKeyManager(KMSOptions{
-		Provider:     KMSProviderHTTP,
-		HTTPEndpoint: server.URL,
-		HTTPToken:    "kms-secret",
-		KeyID:        "kms-v2",
+		Provider:        KMSProviderHTTP,
+		HTTPEndpoint:    server.URL,
+		HTTPToken:       "kms-secret",
+		KeyID:           "kms-v2",
+		HTTPAllowedKeys: []string{"kms-v1"},
 	})
 	if err != nil {
 		t.Fatalf("NewKeyManager v2: %v", err)
@@ -596,5 +597,101 @@ func TestKMSErrorBodiesAreTruncatedAndSanitized(t *testing.T) {
 	}
 	if _, _, err := emptySM2.WrapKey(context.Background(), []byte("0123456789abcdef"), nil); err == nil {
 		t.Fatal("expected error from empty SM2KeyManager.WrapKey")
+	}
+}
+
+func TestVaultTransitCachesForbiddenMetadataProbe(t *testing.T) {
+	var keyReads int
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/transit/keys/minimal-kek":
+			mu.Lock()
+			keyReads++
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"errors":["permission denied"]}`))
+		case "/v1/transit/encrypt/minimal-kek":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"ciphertext": "vault:v1:" + body["plaintext"], "key_version": 1}})
+		case "/v1/transit/decrypt/minimal-kek":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			pt := strings.TrimPrefix(body["ciphertext"], "vault:v1:")
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"plaintext": pt}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	km, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  server.URL,
+		VaultToken: "minimal-token",
+		VaultMount: "transit",
+		VaultKey:   "minimal-kek",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager: %v", err)
+	}
+	dek := []byte("0123456789abcdef0123456789abcdef")
+	for i := 0; i < 5; i++ {
+		wrapped, kid, err := km.WrapKey(context.Background(), dek, []byte("v3:vault"))
+		if err != nil {
+			t.Fatalf("WrapKey %d: %v", i, err)
+		}
+		got, err := km.UnwrapKey(context.Background(), wrapped, kid, []byte("v3:vault"))
+		if err != nil || string(got) != string(dek) {
+			t.Fatalf("UnwrapKey %d: got=%q err=%v", i, got, err)
+		}
+	}
+	mu.Lock()
+	reads := keyReads
+	mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("expected 403 metadata probe to be cached after 1 attempt, got %d requests", reads)
+	}
+}
+
+func TestHTTPKMSUnwrapEnforcesAllowedKeysAllowlist(t *testing.T) {
+	httpCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls++
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"plaintext": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")),
+		})
+	}))
+	defer server.Close()
+
+	km, err := NewKeyManager(KMSOptions{
+		Provider:     KMSProviderHTTP,
+		HTTPEndpoint: server.URL,
+		KeyID:        "kms-active",
+	})
+	if err != nil {
+		t.Fatalf("NewKeyManager: %v", err)
+	}
+	// Disallowed key IDs must fail closed before issuing any HTTP request.
+	for _, badKey := range []string{"other-tenant-key", "../escape", "bad\nkey"} {
+		if _, err := km.UnwrapKey(context.Background(), []byte("ct"), badKey, []byte("aad")); err == nil {
+			t.Fatalf("expected UnwrapKey(%q) to be rejected", badKey)
+		}
+	}
+	if httpCalls != 0 {
+		t.Fatalf("rejected HTTP KMS keys must not trigger network requests, saw %d calls", httpCalls)
+	}
+
+	// Explicitly allowlisting a historical key permits unwrapping it.
+	httpMgr := km.(*HTTPKMSManager)
+	if err := httpMgr.AllowDecryptKeys("kms-prev"); err != nil {
+		t.Fatalf("AllowDecryptKeys: %v", err)
+	}
+	if _, err := km.UnwrapKey(context.Background(), []byte("ct"), "kms-prev", []byte("aad")); err != nil {
+		t.Fatalf("expected allowlisted rotation key to unwrap: %v", err)
+	}
+	if httpCalls != 1 {
+		t.Fatalf("expected 1 HTTP unwrap call for allowlisted key, got %d", httpCalls)
 	}
 }

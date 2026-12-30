@@ -109,7 +109,11 @@ func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRe
 // bm25TokenPattern keeps only characters that are safe inside a ParadeDB query
 // string. Everything else (quotes, parentheses, colons, operators) is dropped,
 // which removes the query-injection surface of passing raw user input to @@@.
-var bm25TokenPattern = regexp.MustCompile(`[\p{Han}\p{Latin}\p{N}]+`)
+var bm25TokenPattern = regexp.MustCompile(`[\p{Han}\p{Hiragana}\p{Katakana}\x{30FC}\p{Hangul}\p{Latin}\p{N}]+`)
+
+// maxBM25QueryTerms caps the number of unique OR clauses sent to Tantivy/ParadeDB
+// so long CJK inputs (which expand into bigrams) never hit Tantivy's 1024-clause limit.
+const maxBM25QueryTerms = 64
 
 // bm25Reserved tokens are operators to the query parser. User input must never
 // be able to inject them as operators, so they are dropped as terms.
@@ -154,21 +158,32 @@ var bm25Stopwords = map[string]bool{
 func SanitizeBM25Query(query string) string {
 	seen := map[string]bool{}
 	var terms []string
-	add := func(term string) {
+	add := func(term string) bool {
+		if len(terms) >= maxBM25QueryTerms {
+			return false
+		}
 		if term == "" || bm25Reserved[term] || bm25Stopwords[term] || seen[term] {
-			return
+			return true
 		}
 		seen[term] = true
 		terms = append(terms, term)
+		return len(terms) < maxBM25QueryTerms
 	}
 	for _, token := range bm25TokenPattern.FindAllString(query, -1) {
 		lowered := strings.ToLower(token)
-		add(lowered)
+		if !add(lowered) {
+			break
+		}
 		if !cjk.Contains(lowered) {
 			continue
 		}
 		for _, bigram := range cjk.Bigrams(lowered) {
-			add(bigram)
+			if !add(bigram) {
+				break
+			}
+		}
+		if len(terms) >= maxBM25QueryTerms {
+			break
 		}
 	}
 	return strings.Join(terms, " OR ")

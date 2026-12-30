@@ -105,6 +105,36 @@ func (c *LocalChatter) Complete(ctx context.Context, request model.ChatRequest) 
 	return model.ChatResponse{Text: text, Model: c.Name(), CompletionTokens: token.Estimate(text)}, nil
 }
 
+// StreamComplete mirrors RemoteChatter.StreamComplete for offline development
+// and tests by emitting incremental rune-aligned deltas of the extractive reply.
+func (c *LocalChatter) StreamComplete(ctx context.Context, request model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return model.ChatResponse{}, err
+	}
+	response, err := c.Complete(ctx, request)
+	if err != nil {
+		return model.ChatResponse{}, err
+	}
+	if onDelta == nil || response.Text == "" {
+		return response, nil
+	}
+	runes := []rune(response.Text)
+	const chunkRunes = 16
+	for start := 0; start < len(runes); start += chunkRunes {
+		if err := ctx.Err(); err != nil {
+			return model.ChatResponse{}, err
+		}
+		end := start + chunkRunes
+		if end > len(runes) {
+			end = len(runes)
+		}
+		if err := onDelta(string(runes[start:end])); err != nil {
+			return model.ChatResponse{}, err
+		}
+	}
+	return response, nil
+}
+
 var termPattern = regexp.MustCompile(`[\p{Han}\p{Latin}\p{N}]+`)
 
 // queryTerms extracts lowercase retrieval terms. CJK runs are kept whole and

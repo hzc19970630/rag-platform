@@ -29,7 +29,7 @@ const (
 	SM4EnvelopeMagic = "RAGSM401"
 
 	sm4DefaultChunkSize = 64 * 1024
-	sm4MaxChunkSize     = 4 * 1024 * 1024
+	sm4MaxChunkSize     = 1 * 1024 * 1024
 	sm4GCMNonceSize     = 12
 	sm4GCMTagSize       = 16
 	sm4MultipartPrefix  = "sm4mp-"
@@ -173,11 +173,26 @@ func (r *sm4EncryptReader) sealFrame(plain []byte, isFinal bool) {
 	r.outOff = 0
 }
 
+// SM4OpenOptions controls streaming envelope decryption behavior.
+type SM4OpenOptions struct {
+	// RequireEncrypted disables legacy plaintext passthrough and fails closed
+	// if the stream does not begin with SM4EnvelopeMagic ("RAGSM401").
+	RequireEncrypted bool
+}
+
 // OpenSM4EnvelopeStream inspects the first 8 bytes of src. If it matches
 // SM4EnvelopeMagic ("RAGSM401"), it returns a streaming O(n)-time, O(1)-space
 // SM4-GCM decrypting reader. Otherwise it transparently passes through legacy
-// plaintext objects unchanged.
+// plaintext objects unchanged. Callers that know an object is SM4-encrypted
+// (for example via S3 metadata) should call OpenSM4EnvelopeStreamWithOptions
+// with RequireEncrypted=true to prevent plaintext downgrade attacks.
 func OpenSM4EnvelopeStream(ctx context.Context, objectKey string, src io.ReadCloser, wrapper *secrets.Cipher) (io.ReadCloser, error) {
+	return OpenSM4EnvelopeStreamWithOptions(ctx, objectKey, src, wrapper, SM4OpenOptions{})
+}
+
+// OpenSM4EnvelopeStreamWithOptions opens an SM4-GCM envelope stream with
+// explicit downgrade protection controls.
+func OpenSM4EnvelopeStreamWithOptions(ctx context.Context, objectKey string, src io.ReadCloser, wrapper *secrets.Cipher, opts SM4OpenOptions) (io.ReadCloser, error) {
 	if src == nil {
 		return nil, fmt.Errorf("nil object stream")
 	}
@@ -185,11 +200,17 @@ func OpenSM4EnvelopeStream(ctx context.Context, objectKey string, src io.ReadClo
 	n, err := io.ReadFull(src, magic[:])
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if opts.RequireEncrypted {
+				return nil, fmt.Errorf("sm4 encrypted object %s is missing %s header", objectKey, SM4EnvelopeMagic)
+			}
 			return &passthroughReadCloser{Reader: io.MultiReader(bytes.NewReader(magic[:n]), src), closer: src}, nil
 		}
 		return nil, err
 	}
 	if string(magic[:]) != SM4EnvelopeMagic {
+		if opts.RequireEncrypted {
+			return nil, fmt.Errorf("sm4 encrypted object %s is missing %s header", objectKey, SM4EnvelopeMagic)
+		}
 		return &passthroughReadCloser{Reader: io.MultiReader(bytes.NewReader(magic[:]), src), closer: src}, nil
 	}
 	if wrapper == nil {
@@ -229,6 +250,13 @@ func OpenSM4EnvelopeStream(ctx context.Context, objectKey string, src io.ReadClo
 		return nil, fmt.Errorf("create object sm4-gcm decryptor: %w", err)
 	}
 
+	// Bound the ciphertext frame buffer to min(chunkSize, plainSize) so a
+	// tampered header chunkSize on a small object cannot amplify memory use.
+	allocChunk := chunkSize
+	if plainSize < uint64(allocChunk) {
+		allocChunk = int(plainSize)
+	}
+
 	return &sm4DecryptReadCloser{
 		src:       src,
 		objectKey: objectKey,
@@ -237,7 +265,7 @@ func OpenSM4EnvelopeStream(ctx context.Context, objectKey string, src io.ReadClo
 		chunkSize: chunkSize,
 		remaining: plainSize,
 		expectZ:   plainSize == 0,
-		ctBuf:     make([]byte, chunkSize+sm4GCMTagSize),
+		ctBuf:     make([]byte, allocChunk+sm4GCMTagSize),
 	}, nil
 }
 
@@ -368,6 +396,24 @@ func extractPlainSize(stat minio.ObjectInfo) int64 {
 		}
 	}
 	return stat.Size
+}
+
+func hasSM4EncryptionMetadata(stat minio.ObjectInfo) bool {
+	for k, v := range stat.UserMetadata {
+		if (strings.EqualFold(k, metaEncHeader) || strings.EqualFold(k, "X-Amz-Meta-"+metaEncHeader)) && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	for k, vals := range stat.Metadata {
+		if strings.EqualFold(k, metaEncHeader) || strings.EqualFold(k, "X-Amz-Meta-"+metaEncHeader) {
+			for _, v := range vals {
+				if strings.TrimSpace(v) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (s *S3Store) putSM4(ctx context.Context, key string, plain io.Reader, plainSize int64, contentType string) error {

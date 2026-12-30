@@ -241,6 +241,51 @@ func TestEnsureChunkEmbeddingIndexFailurePaths(t *testing.T) {
 	if _, err := ensureChunkEmbeddingIndex(context.Background(), invalid, 8, IndexOptions{}); err == nil || !strings.Contains(err.Error(), "did not validate after build") {
 		t.Fatalf("invalid index = %v", err)
 	}
+	droppedAfterInvalid := false
+	for _, call := range invalid.execCalls {
+		if call == `DROP INDEX CONCURRENTLY IF EXISTS "chunk_embeddings_8_v1"` {
+			droppedAfterInvalid = true
+		}
+	}
+	if !droppedAfterInvalid {
+		t.Fatalf("invalid post-build index must be dropped, calls=%v", invalid.execCalls)
+	}
+
+	// Stale INVALID HNSW index from an earlier aborted build is purged before creating a fresh one.
+	stale := &fakeVariantSession{
+		version: "0.8.7",
+		indexes: []indexRecord{
+			{Name: "chunk_embeddings_8_v1", Valid: false, Definition: variantIndexDefinition("chunk_embeddings_8_v1", 8)},
+		},
+	}
+	stale.execErr = func(statement string) error {
+		switch {
+		case statement == `DROP INDEX CONCURRENTLY IF EXISTS "chunk_embeddings_8_v1"`:
+			stale.indexes = nil
+		case strings.HasPrefix(statement, "CREATE INDEX CONCURRENTLY"):
+			fields := strings.Fields(statement)
+			name := strings.Trim(fields[3], `"`)
+			stale.indexes = append(stale.indexes, indexRecord{Name: name, Valid: true, Definition: variantIndexDefinition(name, 8)})
+		}
+		return nil
+	}
+	rebuilt, err := ensureChunkEmbeddingIndex(context.Background(), stale, 8, IndexOptions{})
+	if err != nil || !rebuilt.Created || rebuilt.Index != "chunk_embeddings_8_v1" {
+		t.Fatalf("stale invalid purge + rebuild = (%+v, %v)", rebuilt, err)
+	}
+	foundDropBeforeCreate := false
+	for i, call := range stale.execCalls {
+		if call == `DROP INDEX CONCURRENTLY IF EXISTS "chunk_embeddings_8_v1"` {
+			for _, later := range stale.execCalls[i+1:] {
+				if strings.HasPrefix(later, "CREATE INDEX CONCURRENTLY") {
+					foundDropBeforeCreate = true
+				}
+			}
+		}
+	}
+	if !foundDropBeforeCreate {
+		t.Fatalf("expected stale invalid index to be dropped before CREATE INDEX, calls=%v", stale.execCalls)
+	}
 
 	unparsable := &fakeVariantSession{
 		version: "0.8.7",

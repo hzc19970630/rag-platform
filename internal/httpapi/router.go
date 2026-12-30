@@ -63,7 +63,7 @@ func NewRouterWithChecks(cfg config.Config, logger *slog.Logger, registry *obser
 	r.Use(gin.CustomRecovery(func(c *gin.Context, recovered any) {
 		logger.Error("http_panic", "path", c.Request.URL.Path, "panic", recovered)
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal_server_error"})
-	}), requestIDMiddleware(), tracingMiddleware(), corsMiddleware(cfg), requestLogger(logger), metricsMiddleware(registry), csrfProtection(cfg), requestBodyLimitForConfig(cfg, maxJSONRequestBodyBytes), requestDeadline(cfg))
+	}), securityHeadersMiddleware(), requestIDMiddleware(), tracingMiddleware(), corsMiddleware(cfg), requestLogger(logger), metricsMiddleware(registry), csrfProtection(cfg), requestBodyLimitForConfig(cfg, maxJSONRequestBodyBytes), requestDeadline(cfg))
 
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})

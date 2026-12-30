@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,6 +61,7 @@ type KMSOptions struct {
 	VaultAllowedKeys   []string
 	HTTPEndpoint       string
 	HTTPToken          string
+	HTTPAllowedKeys    []string
 	KeyID              string
 	Timeout            time.Duration
 	DEKCacheTTL        time.Duration
@@ -137,12 +139,27 @@ func NewKeyManager(opts KMSOptions) (KeyManager, error) {
 		if endpoint == "" {
 			return nil, fmt.Errorf("http kms requires KMS_HTTP_ENDPOINT")
 		}
-		return &HTTPKMSManager{
-			endpoint: endpoint,
-			token:    strings.TrimSpace(opts.HTTPToken),
-			keyID:    keyID,
-			client:   client,
-		}, nil
+		if !isValidHTTPKMSKeyID(keyID) {
+			return nil, fmt.Errorf("invalid http kms key id %q", keyID)
+		}
+		mgr := &HTTPKMSManager{
+			endpoint:    endpoint,
+			token:       strings.TrimSpace(opts.HTTPToken),
+			keyID:       keyID,
+			allowedKeys: map[string]struct{}{keyID: {}},
+			client:      client,
+		}
+		for _, allowed := range opts.HTTPAllowedKeys {
+			trimmed := strings.TrimSpace(allowed)
+			if trimmed == "" {
+				continue
+			}
+			if !isValidHTTPKMSKeyID(trimmed) {
+				return nil, fmt.Errorf("invalid http kms allowed key id %q", trimmed)
+			}
+			mgr.allowedKeys[trimmed] = struct{}{}
+		}
+		return mgr, nil
 	case KMSProviderSM2:
 		if opts.SM2Signer == nil || !opts.SM2Signer.CanSign() {
 			return nil, fmt.Errorf("sm2 kms requires CRYPTO_SM2_PRIVATE_KEY")
@@ -468,17 +485,31 @@ func (m *SM2KeyManager) Ready(_ context.Context) error {
 // VaultTransitManager implements KeyManager against HashiCorp Vault / OpenBao
 // Transit secrets engine (/v1/<mount>/encrypt/<key> and /decrypt/<key>).
 type VaultTransitManager struct {
-	addr          string
-	token         string
-	mount         string
-	key           string
-	mu            sync.RWMutex
-	allowedKeys   map[string]struct{}
-	metaMu        sync.Mutex
-	derived       atomic.Bool
-	derivedKnown  atomic.Bool
-	latestVersion atomic.Int64
-	client        *http.Client
+	addr            string
+	token           string
+	mount           string
+	key             string
+	mu              sync.RWMutex
+	allowedKeys     map[string]struct{}
+	metaMu          sync.Mutex
+	derived         atomic.Bool
+	derivedKnown    atomic.Bool
+	metaRetryAfter  atomic.Int64
+	metaNegativeTTL time.Duration
+	latestVersion   atomic.Int64
+	client          *http.Client
+}
+
+type kmsStatusError struct {
+	provider   string
+	method     string
+	path       string
+	statusCode int
+	body       string
+}
+
+func (e *kmsStatusError) Error() string {
+	return fmt.Sprintf("%s %s %s returned %d: %s", e.provider, e.method, e.path, e.statusCode, e.body)
 }
 
 // AllowDecryptKeys registers additional Vault transit key names permitted for
@@ -527,15 +558,35 @@ func (v *VaultTransitManager) ensureDerivedMetadata(ctx context.Context) {
 	if v.derivedKnown.Load() {
 		return
 	}
+	if retryAfter := v.metaRetryAfter.Load(); retryAfter > 0 && time.Now().UnixNano() < retryAfter {
+		return
+	}
 	v.metaMu.Lock()
 	defer v.metaMu.Unlock()
 	if v.derivedKnown.Load() {
 		return
 	}
+	if retryAfter := v.metaRetryAfter.Load(); retryAfter > 0 && time.Now().UnixNano() < retryAfter {
+		return
+	}
 	// Best-effort probe of key metadata so derived=true keys work even before
-	// /readyz runs; ignore errors so minimal tokens without read permission on
-	// transit/keys/<key> can still encrypt/decrypt non-derived keys.
-	_ = v.Ready(ctx)
+	// /readyz runs. Cache 403/404 permanently (minimal tokens lacking read-key
+	// permission) and transient failures with a negative TTL so WrapKey/UnwrapKey
+	// never serialize on doomed metadata HTTP calls.
+	err := v.Ready(ctx)
+	if err == nil {
+		return
+	}
+	var statusErr *kmsStatusError
+	if errors.As(err, &statusErr) && (statusErr.statusCode == http.StatusForbidden || statusErr.statusCode == http.StatusNotFound) {
+		v.derivedKnown.Store(true)
+		return
+	}
+	ttl := v.metaNegativeTTL
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+	v.metaRetryAfter.Store(time.Now().Add(ttl).UnixNano())
 }
 
 func (v *VaultTransitManager) WrapKey(ctx context.Context, dek []byte, aad []byte) ([]byte, string, error) {
@@ -654,7 +705,13 @@ func (v *VaultTransitManager) doJSON(ctx context.Context, method, path string, r
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("vault transit %s %s returned %d: %s", method, path, resp.StatusCode, sanitizeKMSErrorBody(raw))
+		return &kmsStatusError{
+			provider:   "vault transit",
+			method:     method,
+			path:       path,
+			statusCode: resp.StatusCode,
+			body:       sanitizeKMSErrorBody(raw),
+		}
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -667,10 +724,46 @@ func (v *VaultTransitManager) doJSON(ctx context.Context, method, path string, r
 // HTTPKMSManager implements KeyManager against a lightweight enterprise KMS
 // HTTP wrapper (/wrap, /unwrap, /healthz).
 type HTTPKMSManager struct {
-	endpoint string
-	token    string
-	keyID    string
-	client   *http.Client
+	endpoint    string
+	token       string
+	keyID       string
+	mu          sync.RWMutex
+	allowedKeys map[string]struct{}
+	client      *http.Client
+}
+
+// AllowDecryptKeys registers additional HTTP KMS key IDs permitted for
+// UnwrapKey during key rotation while continuing to reject arbitrary key IDs.
+func (h *HTTPKMSManager) AllowDecryptKeys(keys ...string) error {
+	if h == nil {
+		return fmt.Errorf("http kms manager is nil")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.allowedKeys == nil {
+		h.allowedKeys = map[string]struct{}{h.keyID: {}}
+	}
+	for _, raw := range keys {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if !isValidHTTPKMSKeyID(trimmed) {
+			return fmt.Errorf("invalid http kms allowed key id %q", trimmed)
+		}
+		h.allowedKeys[trimmed] = struct{}{}
+	}
+	return nil
+}
+
+func (h *HTTPKMSManager) keyAllowed(keyID string) bool {
+	if keyID == h.keyID {
+		return true
+	}
+	h.mu.RLock()
+	_, ok := h.allowedKeys[keyID]
+	h.mu.RUnlock()
+	return ok
 }
 
 func (h *HTTPKMSManager) Provider() string { return KMSProviderHTTP }
@@ -698,16 +791,32 @@ func (h *HTTPKMSManager) WrapKey(ctx context.Context, dek []byte, aad []byte) ([
 	kid := strings.TrimSpace(resp.KeyID)
 	if kid == "" {
 		kid = h.keyID
+	} else if kid != h.keyID && strings.HasPrefix(kid, h.keyID+"@") && isValidHTTPKMSKeyID(kid) {
+		h.mu.Lock()
+		if h.allowedKeys == nil {
+			h.allowedKeys = map[string]struct{}{h.keyID: {}}
+		}
+		if len(h.allowedKeys) < 64 {
+			h.allowedKeys[kid] = struct{}{}
+		}
+		h.mu.Unlock()
 	}
 	return wrapped, kid, nil
 }
 
 func (h *HTTPKMSManager) UnwrapKey(ctx context.Context, wrapped []byte, keyID string, aad []byte) ([]byte, error) {
-	if strings.TrimSpace(keyID) == "" {
-		keyID = h.keyID
+	trimmed := strings.TrimSpace(keyID)
+	if trimmed == "" {
+		trimmed = h.keyID
+	}
+	if !isValidHTTPKMSKeyID(trimmed) {
+		return nil, fmt.Errorf("http kms key id %q is invalid", trimmed)
+	}
+	if !h.keyAllowed(trimmed) {
+		return nil, fmt.Errorf("http kms key id %q does not match configured key %q", trimmed, h.keyID)
 	}
 	payload := map[string]string{
-		"keyId":      keyID,
+		"keyId":      trimmed,
 		"ciphertext": base64.StdEncoding.EncodeToString(wrapped),
 	}
 	if len(aad) > 0 {
@@ -759,7 +868,13 @@ func (h *HTTPKMSManager) doJSON(ctx context.Context, method, path string, reqBod
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("http kms %s %s returned %d: %s", method, path, resp.StatusCode, sanitizeKMSErrorBody(raw))
+		return &kmsStatusError{
+			provider:   "http kms",
+			method:     method,
+			path:       path,
+			statusCode: resp.StatusCode,
+			body:       sanitizeKMSErrorBody(raw),
+		}
 	}
 	if out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -767,6 +882,19 @@ func (h *HTTPKMSManager) doJSON(ctx context.Context, method, path string, reqBod
 		}
 	}
 	return nil
+}
+
+func isValidHTTPKMSKeyID(id string) bool {
+	if id == "" || len(id) > 256 || id == "." || id == ".." || strings.Contains(id, "..") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidVaultTransitKeyName(name string) bool {

@@ -13,6 +13,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/netprobe"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 )
 
 // RemoteReranker calls an OpenAI compatible /rerank endpoint. The retrieval
@@ -28,6 +29,7 @@ type RemoteReranker struct {
 	model     string
 	healthURL string
 	client    *http.Client
+	guard     *resilience.Guard
 }
 
 type RemoteRerankerOptions struct {
@@ -37,7 +39,9 @@ type RemoteRerankerOptions struct {
 	Timeout time.Duration
 	// HealthURL overrides the liveness endpoint. Empty uses /health, the
 	// conventional endpoint for the self-hosted rerank servers this targets.
-	HealthURL  string
+	HealthURL string
+	// Guard is optional; nil creates a default breaker/bulkhead/retry budget.
+	Guard      *resilience.Guard
 	HTTPClient *http.Client
 }
 
@@ -65,12 +69,17 @@ func NewRemoteReranker(options RemoteRerankerOptions) (*RemoteReranker, error) {
 			httpClient = &http.Client{Timeout: timeout}
 		}
 	}
+	guard := options.Guard
+	if guard == nil {
+		guard = resilience.New(resilience.DefaultConfig())
+	}
 	return &RemoteReranker{
 		baseURL:   baseURL,
 		apiKey:    strings.TrimSpace(options.APIKey),
 		model:     options.Model,
 		healthURL: healthURL,
 		client:    httpClient,
+		guard:     guard,
 	}, nil
 }
 
@@ -122,31 +131,43 @@ func (r *RemoteReranker) RerankWithModel(ctx context.Context, model, query strin
 		return nil, fmt.Errorf("encode rerank request: %w", err)
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, r.baseURL+"/rerank", bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("build rerank request: %w", err)
-	}
-	request.Header.Set("Content-Type", "application/json")
-	if r.apiKey != "" {
-		request.Header.Set("Authorization", "Bearer "+r.apiKey)
-	}
-
-	response, err := r.client.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("rerank request: %w", err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read rerank response: %w", err)
-	}
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("rerank endpoint returned %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
-	}
-
 	var parsed rerankResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("decode rerank response: %w", err)
+	if err := r.guard.Do(ctx, func(attemptCtx context.Context) error {
+		request, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, r.baseURL+"/rerank", bytes.NewReader(payload))
+		if err != nil {
+			return fmt.Errorf("build rerank request: %w", err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		if r.apiKey != "" {
+			request.Header.Set("Authorization", "Bearer "+r.apiKey)
+		}
+
+		response, err := r.client.Do(request)
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return resilience.Retryable(fmt.Errorf("rerank request: %w", err))
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		if err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return fmt.Errorf("read rerank response: %w", err)
+		}
+		if response.StatusCode != http.StatusOK {
+			return resilience.ProviderStatusError(response.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var decoded rerankResponse
+		if err := json.Unmarshal(body, &decoded); err != nil {
+			return fmt.Errorf("decode rerank response: %w", err)
+		}
+		parsed = decoded
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	scored := make([]ports.Candidate, len(candidates))
