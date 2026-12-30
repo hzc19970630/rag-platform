@@ -339,3 +339,147 @@ test("GET requests omit Content-Type while POST requests with JSON body include 
   assert.equal(seen[1]?.method, "POST");
   assert.equal(seen[1]?.contentType, "application/json");
 });
+
+test("enterprise KB, document upload, folders, tags, federated search, sessions, cancel, tables and OpenAI methods", async () => {
+  const recorded: Array<{ method: string; url: string; body?: unknown; headers: Headers }> = [];
+  const fullFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers = new Headers(init?.headers);
+    recorded.push({ method, url, body: init?.body, headers });
+    const parsed = new URL(url);
+    const p = parsed.pathname;
+
+    if (method === "GET" && p === "/api/v1/knowledge-bases/kb1") {
+      return Promise.resolve(Response.json({ id: "kb1", name: "Docs" }));
+    }
+    if (method === "POST" && p === "/api/v1/knowledge-bases") {
+      return Promise.resolve(Response.json({ id: "kb-new", name: "New KB" }, { status: 201 }));
+    }
+    if (method === "DELETE" && p === "/api/v1/knowledge-bases/kb-new") {
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    if (method === "GET" && p === "/api/v1/knowledge-bases/kb1/documents") {
+      assert.equal(parsed.searchParams.get("limit"), "10");
+      assert.equal(parsed.searchParams.get("cursor"), "cur-1");
+      assert.equal(parsed.searchParams.get("folder_id"), "fld-1");
+      assert.equal(parsed.searchParams.get("tag_ids"), "t1,t2");
+      return Promise.resolve(Response.json({ items: [], hasMore: false }));
+    }
+    if (method === "POST" && p === "/api/v1/knowledge-bases/kb1/documents") {
+      assert.equal(headers.get("Idempotency-Key"), "idem-1");
+      assert.ok(init?.body instanceof FormData);
+      const fd = init.body as FormData;
+      assert.equal(fd.get("folder_id"), "fld-1");
+      assert.equal(fd.get("tag_ids"), "t1,t2");
+      return Promise.resolve(Response.json({ document: { id: "doc-new" } }, { status: 202 }));
+    }
+    if (method === "DELETE" && p === "/api/v1/documents/doc-new") {
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    if (method === "GET" && p === "/api/v1/knowledge-bases/kb1/folders") {
+      return Promise.resolve(Response.json({ items: [{ id: "fld-1", name: "Policies" }] }));
+    }
+    if (method === "POST" && p === "/api/v1/knowledge-bases/kb1/folders") {
+      return Promise.resolve(Response.json({ id: "fld-2", name: "HR" }, { status: 201 }));
+    }
+    if (method === "GET" && p === "/api/v1/knowledge-bases/kb1/tags") {
+      return Promise.resolve(Response.json({ items: [{ id: "t1", name: "public" }] }));
+    }
+    if (method === "POST" && p === "/api/v1/knowledge-bases/kb1/tags") {
+      return Promise.resolve(Response.json({ id: "t2", name: "2026" }, { status: 201 }));
+    }
+    if (method === "POST" && p === "/api/v1/search") {
+      return Promise.resolve(Response.json({ items: [{ chunkId: "c-fed" }] }));
+    }
+    if (method === "GET" && p === "/api/v1/sessions") {
+      return Promise.resolve(Response.json({ items: [{ id: "s1" }] }));
+    }
+    if (method === "POST" && p === "/api/v1/sessions") {
+      return Promise.resolve(Response.json({ id: "s2" }, { status: 201 }));
+    }
+    if (method === "POST" && p === "/api/v1/requests/req-cancel/cancel") {
+      return Promise.resolve(
+        Response.json({
+          requestId: "req-cancel",
+          status: "CANCELLED",
+          alreadyTerminal: false,
+          cancelledLocal: true,
+        }),
+      );
+    }
+    if (method === "GET" && p === "/api/v1/knowledge-bases/kb1/tables") {
+      return Promise.resolve(Response.json({ items: [{ id: "tbl-1", sheet: "Summary" }] }));
+    }
+    if (method === "POST" && p === "/api/v1/knowledge-bases/kb1/tables/query") {
+      return Promise.resolve(Response.json({ assetId: "tbl-1", matchedRows: 2, rows: [] }));
+    }
+    if (method === "GET" && p === "/v1/models") {
+      return Promise.resolve(Response.json({ object: "list", data: [{ id: "kb:kb1", object: "model", created: 1, owned_by: "t1" }] }));
+    }
+    if (method === "POST" && p === "/v1/chat/completions") {
+      return Promise.resolve(
+        Response.json({
+          id: "chatcmpl-1",
+          object: "chat.completion",
+          created: 1,
+          model: "kb:kb1",
+          choices: [{ index: 0, message: { role: "assistant", content: "hi [1]" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+          rag_status: "COMPLETED",
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ error: "not_found" }, { status: 404 }));
+  }) as unknown as typeof fetch;
+
+  const api = client(fullFetch);
+
+  assert.equal((await api.getKnowledgeBase("kb1")).name, "Docs");
+  assert.equal((await api.createKnowledgeBase({ name: "New KB" })).id, "kb-new");
+  await api.deleteKnowledgeBase("kb-new");
+
+  await api.listDocuments("kb1", { limit: 10, cursor: "cur-1", folderId: "fld-1", tagIds: ["t1", "t2"] });
+  const uploaded = await api.uploadDocument({
+    knowledgeBaseId: "kb1",
+    file: new Uint8Array([104, 105]),
+    filename: "hello.txt",
+    folderId: "fld-1",
+    tagIds: ["t1", "t2"],
+    idempotencyKey: "idem-1",
+  });
+  assert.equal(uploaded.document?.id, "doc-new");
+  await api.deleteDocument("doc-new");
+
+  assert.equal((await api.listFolders("kb1")).items?.[0]?.id, "fld-1");
+  assert.equal((await api.createFolder("kb1", { name: "HR" })).id, "fld-2");
+  assert.equal((await api.listTags("kb1")).items?.[0]?.id, "t1");
+  assert.equal((await api.createTag("kb1", { name: "2026" })).id, "t2");
+
+  const fed = await api.searchFederated({
+    query: "budget",
+    knowledgeBaseIds: ["kb1", "kb2"],
+    maxPerKnowledgeBase: 3,
+    dedupeAcrossKnowledgeBases: true,
+  });
+  assert.equal(fed.items?.[0]?.chunkId, "c-fed");
+
+  assert.equal((await api.createSession("kb1", "Thread")).id, "s2");
+  assert.equal((await api.listSessions()).items?.[0]?.id, "s1");
+
+  const cancel = await api.cancelAnswer("req-cancel");
+  assert.equal(cancel.status, "CANCELLED");
+  assert.equal(cancel.alreadyTerminal, false);
+
+  assert.equal((await api.listTables("kb1")).items?.[0]?.id, "tbl-1");
+  assert.equal((await api.queryTable("kb1", { assetId: "tbl-1", limit: 5 })).matchedRows, 2);
+
+  const models = await api.listOpenAIModels();
+  assert.equal(models.data[0]?.id, "kb:kb1");
+  const completion = await api.chatCompletions({
+    model: "kb:kb1",
+    messages: [{ role: "user", content: "hello" }],
+  });
+  assert.equal(completion.choices[0]?.message.content, "hi [1]");
+  assert.equal(completion.rag_status, "COMPLETED");
+});

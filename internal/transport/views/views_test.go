@@ -8,6 +8,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/datasource"
 	"github.com/hzc19970630/rag-platform/internal/identity"
@@ -261,6 +262,37 @@ func TestConnectorD4ViewsRoundTrip(t *testing.T) {
 	})
 	if perm.ItemACLSummary == nil || perm.ItemACLSummary.EnforcedDocuments != 5 || len(perm.ManagedFolderGrants) != 1 || len(perm.UnmappedKeys) != 1 {
 		t.Fatalf("connector permissions = %+v", perm)
+	}
+}
+
+func TestCancelAnswerTableAskGroupByAndConfigFieldEnumViews(t *testing.T) {
+	cancelView := CancelAnswerResult(conversation.CancelAnswerResult{
+		RequestID: "req-1", Status: "CANCELLED", AlreadyTerminal: false, CancelledLocal: true,
+	})
+	if cancelView.RequestID != "req-1" || cancelView.Status != "CANCELLED" || cancelView.AlreadyTerminal || !cancelView.CancelledLocal {
+		t.Fatalf("unexpected CancelAnswerResult view: %+v", cancelView)
+	}
+
+	tableAsk := TableAskResult(ingestion.TableAskResult{
+		Route: "aggregate", Operation: "sum", AssetID: "asset-1",
+		GroupBy: []string{"region", "quarter"}, Offset: 10, TopN: 5,
+	})
+	if len(tableAsk.GroupBy) != 2 || tableAsk.GroupBy[0] != "region" || tableAsk.Offset != 10 {
+		t.Fatalf("TableAskResult lost GroupBy/Offset: %+v", tableAsk)
+	}
+
+	defs := ConfigFieldDefinitions(configschema.FieldsFor(configschema.DomainChunking))
+	foundStrategy := false
+	for _, d := range defs {
+		if d.Key == "strategy" {
+			foundStrategy = true
+			if len(d.Enum) != 3 {
+				t.Fatalf("strategy field Enum = %v, want 3 entries", d.Enum)
+			}
+		}
+	}
+	if !foundStrategy {
+		t.Fatal("strategy field missing from ConfigFieldDefinitions")
 	}
 }
 

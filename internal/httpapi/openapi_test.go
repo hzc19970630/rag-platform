@@ -18,7 +18,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const businessRouteCount = 229
+const businessRouteCount = 232
 
 type openAPIDocument struct {
 	Paths      map[string]map[string]openAPIOperation `yaml:"paths"`
@@ -52,7 +52,7 @@ func TestOpenAPICoversEveryBusinessRoute(t *testing.T) {
 	registered := map[string]bool{}
 	business := 0
 	for _, route := range router.Routes() {
-		if !strings.HasPrefix(route.Path, "/api/v1/") {
+		if !strings.HasPrefix(route.Path, "/api/v1/") && !strings.HasPrefix(route.Path, "/v1/") {
 			continue
 		}
 		business++
@@ -208,6 +208,7 @@ func TestOpenAPIDocumentsMigratedRequestBodies(t *testing.T) {
 		"POST /api/v1/config/preview":                                  "ConfigChangePreviewRequest",
 		"POST /api/v1/wiki/pages/{pageId}/rollback":                    "WikiRollbackRequest",
 		"POST /api/v1/wiki/pages/{pageId}/versions/{versionId}/review": "WikiReviewRequest",
+		"POST /v1/chat/completions":                                    "OpenAIChatCompletionRequest",
 	}
 	for operation, want := range expected {
 		parts := strings.Split(operation, " ")
@@ -283,6 +284,7 @@ func TestOpenAPIRequestSchemasMatchContractDTOs(t *testing.T) {
 		{"PUT /api/v1/ops/model-budgets", "ModelBudgetPolicyUpsertRequest", contract.ModelBudgetPolicyUpsertRequest{}},
 		{"POST /api/v1/wiki/pages/{pageId}/rollback", "WikiRollbackRequest", contract.WikiRollbackRequest{}},
 		{"POST /api/v1/wiki/pages/{pageId}/versions/{versionId}/review", "WikiReviewRequest", contract.WikiReviewRequest{}},
+		{"POST /v1/chat/completions", "OpenAIChatCompletionRequest", contract.OpenAIChatCompletionRequest{}},
 	}
 	for _, testCase := range cases {
 		schema := loadOpenAPI(t).Components.Schemas[testCase.schema]
@@ -389,6 +391,9 @@ func TestOpenAPIResponseSchemasMatchContractDTOs(t *testing.T) {
 		{"GET /api/v1/wiki/pages/{pageId}", "WikiPageDetail", contract.WikiPageDetail{}},
 		{"GET /api/v1/wiki/pages/{pageId}/versions", "WikiVersionList", contract.WikiVersionList{}},
 		{"GET /api/v1/wiki/runs/{runId}", "WikiRunDetail", contract.WikiRunDetail{}},
+		{"POST /api/v1/requests/{requestId}/cancel", "CancelAnswerResponse", contract.CancelAnswerResponse{}},
+		{"GET /v1/models", "OpenAIModelList", contract.OpenAIModelList{}},
+		{"POST /v1/chat/completions", "OpenAIChatCompletionResponse", contract.OpenAIChatCompletionResponse{}},
 	}
 	spec := loadOpenAPI(t)
 	for _, testCase := range cases {

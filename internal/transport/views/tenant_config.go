@@ -40,6 +40,7 @@ func ConfigFieldDefinitions(fields []configschema.Field) []httpapi.ConfigFieldDe
 		items = append(items, httpapi.ConfigFieldDefinition{
 			Key: field.Key, Domain: field.Domain, Group: field.Group, Kind: string(field.Kind),
 			Default: field.Default, Min: field.Min, Max: field.Max, Step: field.Step,
+			Enum:    append([]string(nil), field.Enum...),
 			UnitKey: field.UnitKey, ApplyMode: field.ApplyMode, Impact: field.Impact,
 			RebuildScope: field.RebuildScope, Risk: field.Risk,
 			Sensitivity: field.Sensitivity, LabelKey: field.LabelKey, DescriptionKey: field.DescriptionKey,

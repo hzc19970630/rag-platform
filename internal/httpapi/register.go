@@ -48,4 +48,12 @@ func RegisterRoutes(router *gin.Engine, cfg config.Config, deps RouteDeps, logge
 		Ingestion: deps.Ingestion, Retrieval: deps.Retrieval, Conversation: deps.Conversation,
 		Ops: deps.Ops, Metrics: deps.Metrics, Limiter: deps.Limiter, Prompts: deps.Prompts,
 	}, logger)
+
+	openaiProtected := router.Group("/v1")
+	openaiProtected.Use(authenticationMiddleware(cfg, mw))
+	RegisterOpenAIRoutes(openaiProtected, cfg, OpenAIDeps{
+		KnowledgeBase: deps.KnowledgeBase,
+		Conversation:  deps.Conversation,
+		Metrics:       deps.Metrics,
+	}, logger)
 }

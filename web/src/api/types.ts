@@ -312,14 +312,14 @@ export type RetrievalParamsV1 = DeepRequired<Schemas["RetrievalParams"]>;
 
 export type RetrievalOverride = Partial<RetrievalParamsV1>;
 
-export type ConfigFieldKind = "int" | "float" | "bool" | "string_list";
+export type ConfigFieldKind = "int" | "float" | "bool" | "string" | "string_list";
 
 export type ConfigFieldDefinition = WithOptional<
   Omit<
     DeepRequired<Schemas["ConfigFieldDefinition"]>,
     "kind" | "applyMode" | "impact" | "rebuildScope" | "risk" | "sensitivity"
   >,
-  "min" | "max" | "step" | "unitKey" | "descriptionKey"
+  "min" | "max" | "step" | "unitKey" | "descriptionKey" | "enum"
 > & {
   kind: ConfigFieldKind;
   applyMode: "next_retrieval" | "next_ingest" | string;

@@ -11,7 +11,7 @@ export type SchemaDomain = {
   fields?: Record<string, ConfigFieldState>;
 };
 
-export type ConfigValue = number | boolean | string[] | null;
+export type ConfigValue = number | boolean | string | string[] | null;
 
 export function initialValues(domain: SchemaDomain, override: Record<string, unknown>): Record<string, ConfigValue> {
   const values: Record<string, ConfigValue> = {};
@@ -19,6 +19,8 @@ export function initialValues(domain: SchemaDomain, override: Record<string, unk
     const current = override[field.key];
     if (field.kind === "bool") {
       values[field.key] = typeof current === "boolean" ? current : null;
+    } else if (field.kind === "string") {
+      values[field.key] = typeof current === "string" ? current : null;
     } else if (field.kind === "string_list") {
       values[field.key] = Array.isArray(current) ? current.filter((item): item is string => typeof item === "string") : null;
     } else {
@@ -40,6 +42,11 @@ export function buildOverride(domain: SchemaDomain, values: Record<string, Confi
 
 export function fieldError(field: ConfigFieldDefinition, value: ConfigValue): "integer" | "positive" | "range" | "empty" | undefined {
   if (value === null || value === undefined) return undefined;
+  if (field.kind === "string") {
+    if (typeof value !== "string" || value.trim() === "") return "empty";
+    if (field.enum && field.enum.length > 0 && !field.enum.includes(value)) return "empty";
+    return undefined;
+  }
   if (field.kind === "string_list") {
     if (!Array.isArray(value) || value.some((item) => item.trim() === "")) return "empty";
     return undefined;

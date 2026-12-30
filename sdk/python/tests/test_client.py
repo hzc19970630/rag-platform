@@ -1,9 +1,10 @@
+import asyncio
 import json
 
 import httpx
 import pytest
 
-from rag_platform import RagApiError, RagClient
+from rag_platform import AsyncRagClient, RagApiError, RagClient
 from rag_platform.client import _iter_sse
 
 SSE = (
@@ -332,3 +333,231 @@ def test_stream_rejects_non_event_stream_content_type() -> None:
             api.ask("hello", session_id="s1", request_id="req-html")
         assert err.value.code == "invalid_content_type"
         assert "event stream" in err.value.message
+
+
+def _full_mock_handler(request: httpx.Request) -> httpx.Response:
+    assert request.headers["authorization"] == "Bearer test-key"
+    method = request.method.upper()
+    path = request.url.path
+    if method == "GET" and path == "/api/v1/knowledge-bases":
+        return httpx.Response(200, json={"items": [{"id": "kb1"}]})
+    if method == "GET" and path == "/api/v1/knowledge-bases/kb1":
+        return httpx.Response(200, json={"id": "kb1", "name": "Engineering"})
+    if method == "POST" and path == "/api/v1/knowledge-bases":
+        body = json.loads(request.content.decode())
+        return httpx.Response(201, json={"id": "kb-new", "name": body["name"]})
+    if method == "DELETE" and path == "/api/v1/knowledge-bases/kb-new":
+        return httpx.Response(204)
+    if method == "GET" and path == "/api/v1/knowledge-bases/kb1/documents":
+        assert request.url.params.get("limit") == "10"
+        assert request.url.params.get("folder_id") == "fld-1"
+        assert request.url.params.get("tag_ids") == "t1,t2"
+        return httpx.Response(200, json={"items": [{"document": {"id": "doc1"}}], "hasMore": False})
+    if method == "POST" and path == "/api/v1/knowledge-bases/kb1/documents":
+        assert request.headers.get("idempotency-key") == "idem-1"
+        assert "multipart/form-data" in (request.headers.get("content-type") or "")
+        return httpx.Response(202, json={"document": {"id": "doc-uploaded"}})
+    if method == "DELETE" and path == "/api/v1/documents/doc-uploaded":
+        return httpx.Response(204)
+    if method == "GET" and path == "/api/v1/knowledge-bases/kb1/folders":
+        return httpx.Response(200, json={"items": [{"id": "fld-1", "name": "Policies"}]})
+    if method == "POST" and path == "/api/v1/knowledge-bases/kb1/folders":
+        return httpx.Response(201, json={"id": "fld-2", "name": "HR"})
+    if method == "GET" and path == "/api/v1/knowledge-bases/kb1/tags":
+        return httpx.Response(200, json={"items": [{"id": "t1", "name": "public"}]})
+    if method == "POST" and path == "/api/v1/knowledge-bases/kb1/tags":
+        return httpx.Response(201, json={"id": "t2", "name": "2026"})
+    if method == "POST" and path == "/api/v1/search":
+        return httpx.Response(200, json={"items": [{"chunkId": "c-fed"}]})
+    if method == "GET" and path == "/api/v1/sessions":
+        return httpx.Response(200, json={"items": [{"id": "s1"}]})
+    if method == "POST" and path == "/api/v1/sessions":
+        return httpx.Response(201, json={"id": "s2"})
+    if method == "POST" and path == "/api/v1/sessions/s2/messages":
+        stream_sse = (
+            'event: delta\ndata: {"request_id":"req-s","sequence":1,"type":"delta","data":{"delta":"Hel"}}\n\n'
+            'event: delta\ndata: {"request_id":"req-s","sequence":2,"type":"delta","data":{"delta":"lo [1]"}}\n\n'
+            'event: answer\ndata: {"request_id":"req-s","sequence":3,"type":"answer","data":{"content":"Hello [1]","citations":[{"chunkId":"c1"}],"status":"COMPLETED"}}\n\n'
+            'event: complete\ndata: {"request_id":"req-s","sequence":4,"type":"complete","data":{"status":"COMPLETED"}}\n\n'
+        ).encode()
+        return httpx.Response(200, content=stream_sse, headers={"content-type": "text/event-stream"})
+    if method == "POST" and path == "/api/v1/requests/req-s/cancel":
+        return httpx.Response(
+            200,
+            json={"requestId": "req-s", "status": "CANCELLED", "alreadyTerminal": False, "cancelledLocal": True},
+        )
+    if method == "GET" and path == "/api/v1/chunks/c1":
+        return httpx.Response(200, json={"chunkId": "c1", "content": "quote"})
+    if method == "GET" and path == "/api/v1/knowledge-bases/kb1/tables":
+        return httpx.Response(200, json={"items": [{"id": "tbl-1", "sheet": "Q1"}]})
+    if method == "POST" and path == "/api/v1/knowledge-bases/kb1/tables/query":
+        return httpx.Response(200, json={"assetId": "tbl-1", "matchedRows": 3, "rows": []})
+    if method == "GET" and path == "/v1/models":
+        return httpx.Response(200, json={"object": "list", "data": [{"id": "kb:kb1", "object": "model"}]})
+    if method == "POST" and path == "/v1/chat/completions":
+        req_body = json.loads(request.content.decode())
+        if req_body.get("stream"):
+            sse = (
+                'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
+                'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{"content":"ok [1]"}}]}\n\n'
+                'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"kb:kb1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"rag_status":"COMPLETED"}\n\n'
+                "data: [DONE]\n\n"
+            ).encode()
+            return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "kb:kb1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok [1]"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                "rag_status": "COMPLETED",
+            },
+        )
+    return httpx.Response(404, json={"error": "not_found"})
+
+
+def test_sync_client_full_enterprise_workflows_and_ask_stream() -> None:
+    with RagClient(
+        "http://test/api/v1",
+        "test-key",
+        retry_base_delay=0.001,
+        transport=httpx.MockTransport(_full_mock_handler),
+    ) as api:
+        assert api.get_knowledge_base("kb1")["name"] == "Engineering"
+        assert api.create_knowledge_base("New KB")["id"] == "kb-new"
+        api.delete_knowledge_base("kb-new")
+
+        docs = api.list_documents("kb1", limit=10, folder_id="fld-1", tag_ids=["t1", "t2"])
+        assert docs["items"][0]["document"]["id"] == "doc1"
+        uploaded = api.upload_document(
+            "kb1",
+            "policy.md",
+            b"# Policy",
+            content_type="text/markdown",
+            folder_id="fld-1",
+            tag_ids=["t1"],
+            idempotency_key="idem-1",
+        )
+        assert uploaded["document"]["id"] == "doc-uploaded"
+        api.delete_document("doc-uploaded")
+
+        assert api.list_folders("kb1")["items"][0]["id"] == "fld-1"
+        assert api.create_folder("kb1", "HR")["id"] == "fld-2"
+        assert api.list_tags("kb1")["items"][0]["id"] == "t1"
+        assert api.create_tag("kb1", "2026")["id"] == "t2"
+
+        fed = api.search_federated("revenue", knowledge_base_ids=["kb1", "kb2"], max_per_knowledge_base=2)
+        assert fed["items"][0]["chunkId"] == "c-fed"
+
+        assert api.list_sessions()["items"][0]["id"] == "s1"
+        events = list(api.ask_stream("hello", knowledge_base_id="kb1", request_id="req-s"))
+        assert [e["type"] for e in events] == ["delta", "delta", "answer", "complete"]
+
+        cancel = api.cancel_answer("req-s")
+        assert cancel["status"] == "CANCELLED" and cancel["cancelledLocal"] is True
+
+        assert api.list_tables("kb1")["items"][0]["id"] == "tbl-1"
+        assert api.query_table("kb1", "tbl-1", limit=5)["matchedRows"] == 3
+
+        assert api.list_openai_models()["data"][0]["id"] == "kb:kb1"
+        comp = api.chat_completions("kb:kb1", [{"role": "user", "content": "hi"}])
+        assert comp["choices"][0]["message"]["content"] == "ok [1]"
+        with pytest.raises(ValueError, match="chat_completions_stream"):
+            api.chat_completions("kb:kb1", [{"role": "user", "content": "hi"}], stream=True)
+        chunks = list(api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}]))
+        assert len(chunks) == 3
+        assert chunks[1]["choices"][0]["delta"]["content"] == "ok [1]"
+        assert chunks[2]["rag_status"] == "COMPLETED"
+
+
+def test_async_client_full_workflows_and_ask_stream() -> None:
+    async def run() -> None:
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            retry_base_delay=0.001,
+            transport=httpx.MockTransport(_full_mock_handler),
+        ) as api:
+            assert (await api.list_knowledge_bases())["items"][0]["id"] == "kb1"
+            assert (await api.get_knowledge_base("kb1"))["name"] == "Engineering"
+            assert (await api.create_knowledge_base("Async KB"))["id"] == "kb-new"
+            await api.delete_knowledge_base("kb-new")
+
+            docs = await api.list_documents("kb1", limit=10, folder_id="fld-1", tag_ids=["t1", "t2"])
+            assert docs["items"][0]["document"]["id"] == "doc1"
+            uploaded = await api.upload_document(
+                "kb1",
+                "async.md",
+                "# Async",
+                content_type="text/markdown",
+                idempotency_key="idem-1",
+            )
+            assert uploaded["document"]["id"] == "doc-uploaded"
+            await api.delete_document("doc-uploaded")
+
+            assert (await api.list_folders("kb1"))["items"][0]["id"] == "fld-1"
+            assert (await api.create_folder("kb1", "HR"))["id"] == "fld-2"
+            assert (await api.list_tags("kb1"))["items"][0]["id"] == "t1"
+            assert (await api.create_tag("kb1", "2026"))["id"] == "t2"
+
+            assert (await api.search("hello", "kb1"))["items"][0]["chunkId"] == "c-fed"
+            assert (await api.search_federated("hello", knowledge_base_ids=["kb1"]))["items"][0]["chunkId"] == "c-fed"
+
+            assert (await api.list_sessions())["items"][0]["id"] == "s1"
+
+            streamed_types: list[str] = []
+            async for event in api.ask_stream("hello", knowledge_base_id="kb1", request_id="req-s"):
+                streamed_types.append(event["type"])
+            assert streamed_types == ["delta", "delta", "answer", "complete"]
+
+            deltas: list[str] = []
+            res = await api.ask("hello", session_id="s2", request_id="req-s", on_delta=deltas.append)
+            assert res.content == "Hello [1]"
+            assert res.status == "COMPLETED"
+            assert deltas == ["Hel", "lo [1]"]
+
+            cancel = await api.cancel_answer("req-s")
+            assert cancel["status"] == "CANCELLED"
+
+            assert (await api.get_citation("c1"))["content"] == "quote"
+            assert (await api.list_tables("kb1"))["items"][0]["id"] == "tbl-1"
+            assert (await api.query_table("kb1", "tbl-1"))["matchedRows"] == 3
+
+            assert (await api.list_openai_models())["data"][0]["id"] == "kb:kb1"
+            comp = await api.chat_completions("kb:kb1", [{"role": "user", "content": "hi"}])
+            assert comp["rag_status"] == "COMPLETED"
+            with pytest.raises(ValueError, match="chat_completions_stream"):
+                await api.chat_completions("kb:kb1", [{"role": "user", "content": "hi"}], stream=True)
+            async_chunks = [c async for c in api.chat_completions_stream("kb:kb1", [{"role": "user", "content": "hi"}])]
+            assert len(async_chunks) == 3
+            assert async_chunks[1]["choices"][0]["delta"]["content"] == "ok [1]"
+
+    asyncio.run(run())
+
+
+def test_async_client_retries_transient_get_errors() -> None:
+    attempts = 0
+
+    def flaky_async_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"error": "unavailable"}, headers={"retry-after": "0"})
+        return httpx.Response(200, json={"items": [{"id": "kb-async-ok"}]})
+
+    async def run() -> None:
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            max_retries=2,
+            retry_base_delay=0.001,
+            transport=httpx.MockTransport(flaky_async_handler),
+        ) as api:
+            res = await api.list_knowledge_bases()
+            assert res["items"][0]["id"] == "kb-async-ok"
+
+    asyncio.run(run())
+    assert attempts == 2

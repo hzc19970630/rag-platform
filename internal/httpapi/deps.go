@@ -55,6 +55,12 @@ type ConversationDeps struct {
 	Metrics *observability.Registry
 }
 
+type OpenAIDeps struct {
+	KnowledgeBase *knowledgebase.Service
+	Conversation  *conversation.Service
+	Metrics       *observability.Registry
+}
+
 type DataSourceDeps struct {
 	DataSources *datasource.Service
 }

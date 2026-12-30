@@ -916,6 +916,7 @@ export const enUS = {
     previewOnlyNewConfirm: "Save only (new documents)",
   },
   chunking: {
+    strategy: "Segmentation strategy",
     size: "Segment length",
     overlap: "Segment overlap",
     minSize: "Minimum segment length",

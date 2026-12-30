@@ -1,13 +1,20 @@
 {
   "name": "@rag-platform/sdk",
   "version": "0.1.0",
-  "description": "Thin TypeScript SDK for the RAG Platform HTTP API",
+  "description": "Enterprise TypeScript SDK for the RAG Platform HTTP API",
   "type": "module",
-  "main": "src/index.ts",
-  "types": "src/index.ts",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
   },
+  "files": [
+    "dist"
+  ],
   "engines": {
     "node": ">=20"
   },
@@ -15,6 +22,8 @@
     "codegen": "openapi-typescript ../../api/openapi/openapi.yaml -o src/generated.ts",
     "codegen:check": "npm run codegen && git diff --exit-code -- src/generated.ts",
     "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build",
     "test": "tsx --test src/client.test.ts",
     "example": "tsx examples/search-ask-cite.ts"
   },

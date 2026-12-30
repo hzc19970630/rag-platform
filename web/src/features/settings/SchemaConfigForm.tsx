@@ -1,4 +1,4 @@
-import { Alert, Button, Flex, InputNumber, Select, Space, Tag, Typography } from "antd";
+import { Alert, Button, Flex, Input, InputNumber, Select, Space, Tag, Typography } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ConfigFieldDefinition, ConfigFieldState } from "../../api/types";
@@ -180,6 +180,26 @@ function ConfigFieldRow(props: {
                   { value: "false", label: "false" },
                 ]}
               />
+            ) : field.kind === "string" ? (
+              field.enum && field.enum.length > 0 ? (
+                <Select
+                  value={typeof value === "string" ? value : String(inherited ?? "")}
+                  disabled={!props.canWrite}
+                  status={props.error ? "error" : undefined}
+                  aria-label={t(field.labelKey)}
+                  onChange={(next: string) => props.onChange(next)}
+                  options={field.enum.map((option) => ({ value: option, label: option }))}
+                />
+              ) : (
+                <Input
+                  value={typeof value === "string" ? value : ""}
+                  placeholder={displayValue(inherited)}
+                  disabled={!props.canWrite}
+                  status={props.error ? "error" : undefined}
+                  aria-label={t(field.labelKey)}
+                  onChange={(event) => props.onChange(event.target.value ? event.target.value : null)}
+                />
+              )
             ) : field.kind === "string_list" ? (
               <Select
                 mode="tags"

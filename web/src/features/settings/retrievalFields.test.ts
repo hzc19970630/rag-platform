@@ -65,6 +65,28 @@ describe("schema-driven override serialization", () => {
     expect(buildOverride(domain, values)).toEqual({ rerank_enabled: false, split_markers: ["\n\n"] });
   });
 
+  it("handles string enum fields like chunking.strategy cleanly", () => {
+    const strategyField = {
+      key: "strategy",
+      domain: "chunking",
+      group: "chunking",
+      kind: "string" as const,
+      default: "marker_aware_window",
+      enum: ["marker_aware_window", "token_aware", "hierarchical"],
+      applyMode: "next_ingest",
+      impact: "next_ingest",
+      rebuildScope: "rechunk",
+      risk: "normal",
+      sensitivity: "normal",
+      labelKey: "chunking.strategy",
+    };
+    const domain = { schema: [strategyField], fields: {} };
+    expect(initialValues(domain, { strategy: "token_aware" })).toEqual({ strategy: "token_aware" });
+    expect(fieldError(strategyField, "token_aware")).toBeUndefined();
+    expect(fieldError(strategyField, "invalid_mode")).toBe("empty");
+    expect(buildOverride(domain, { strategy: "hierarchical" })).toEqual({ strategy: "hierarchical" });
+  });
+
   it("detects dirty state against the stored override", () => {
     const domain = configDomainFixture();
     const values = initialValues(domain, { top_k: 5 });

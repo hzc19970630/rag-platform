@@ -22,6 +22,7 @@ func deadlineRouter(cfg config.Config) *gin.Engine {
 	r.GET("/api/v1/slow", report)
 	r.POST("/api/v1"+conversationSessionsPath+answerMessagePath, report)
 	r.GET("/api/v1/requests/:requestID/events", report)
+	r.POST(openaiChatCompletionsFullPath, report)
 	r.POST("/api/v1"+documentUploadPath, report)
 	r.POST("/api/v1/ops/reconcile", report)
 	r.GET("/api/v1/audit", report)
@@ -58,6 +59,9 @@ func TestRequestDeadlineSkipsStreamingRoutes(t *testing.T) {
 	if deadlineOf(t, router, http.MethodGet, "/api/v1/requests/r1/events") {
 		t.Fatalf("event replay stream must be exempt from the request deadline")
 	}
+	if deadlineOf(t, router, http.MethodPost, "/v1/chat/completions") {
+		t.Fatalf("OpenAI chat completions stream must be exempt from the request deadline")
+	}
 }
 
 func TestRequestDeadlineOverridesLongRoutes(t *testing.T) {
@@ -92,6 +96,9 @@ func TestRequestDeadlineExpiryMapsToGatewayTimeout(t *testing.T) {
 func TestRouteDeadlineBudgets(t *testing.T) {
 	if budget, ok := routeDeadline(http.MethodPost, "/api/v1/sessions/:id/messages"); !ok || budget != 0 {
 		t.Fatalf("answer stream budget = %s ok=%v, want exempt", budget, ok)
+	}
+	if budget, ok := routeDeadline(http.MethodPost, "/v1/chat/completions"); !ok || budget != 0 {
+		t.Fatalf("OpenAI chat completions budget = %s ok=%v, want exempt", budget, ok)
 	}
 	if budget, ok := routeDeadline(http.MethodPost, "/api/v1"+documentUploadPath); !ok || budget != uploadDeadline {
 		t.Fatalf("upload budget = %s ok=%v, want %s", budget, ok, uploadDeadline)

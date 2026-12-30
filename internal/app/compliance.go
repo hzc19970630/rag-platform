@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/compliance"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
@@ -242,3 +243,65 @@ func (a dlpRuntimeAdapter) OutputDLPActive(ctx context.Context, tenantID, kbID s
 }
 
 var _ conversation.DLPOutputPolicyChecker = dlpRuntimeAdapter{}
+
+func dlpRedisOptions(cfg config.Config) dlp.RedisInvalidationOptions {
+	return dlp.RedisInvalidationOptions{
+		Addr:             cfg.RedisAddr,
+		Password:         cfg.RedisPassword,
+		SentinelAddrs:    cfg.RedisSentinelAddrs,
+		SentinelMaster:   cfg.RedisSentinelMaster,
+		SentinelPassword: cfg.RedisSentinelPassword,
+	}
+}
+
+// wirePolicyInvalidation attaches a shared Redis/Sentinel Pub/Sub client to
+// both DLP and Compliance services so policy mutations invalidate peer replica
+// caches immediately without waiting for the local TTL.
+func wirePolicyInvalidation(startupCtx context.Context, cfg config.Config, dlpService *dlp.Service, complianceService *compliance.Service, stack *closerStack) error {
+	if !cfg.RedisTargetConfigured() || (dlpService == nil && complianceService == nil) {
+		return nil
+	}
+	client, err := dlp.NewRedisClient(startupCtx, dlpRedisOptions(cfg))
+	if err != nil || client == nil {
+		return err
+	}
+	runtimeCtx, cancelRuntime := context.WithCancel(context.Background())
+	cleanup := true
+	defer func() {
+		if cleanup {
+			if complianceService != nil {
+				complianceService.StopInvalidationSubscriber()
+			}
+			if dlpService != nil {
+				dlpService.StopInvalidationSubscriber()
+			}
+			cancelRuntime()
+			_ = client.Close()
+		}
+	}()
+	if dlpService != nil {
+		dlpService.SetInvalidationClient(client)
+		if err := dlpService.StartInvalidationSubscriber(runtimeCtx); err != nil {
+			return err
+		}
+	}
+	if complianceService != nil {
+		complianceService.SetInvalidationClient(client)
+		if err := complianceService.StartInvalidationSubscriber(runtimeCtx); err != nil {
+			return err
+		}
+	}
+	cleanup = false
+	if stack != nil {
+		// closerStack unwinds LIFO: stop subscribers first, cancel runtimeCtx, then close the shared Redis client.
+		stack.add(client.Close)
+		stack.add(func() error { cancelRuntime(); return nil })
+		if dlpService != nil {
+			stack.add(func() error { dlpService.StopInvalidationSubscriber(); return nil })
+		}
+		if complianceService != nil {
+			stack.add(func() error { complianceService.StopInvalidationSubscriber(); return nil })
+		}
+	}
+	return nil
+}

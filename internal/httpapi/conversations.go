@@ -228,6 +228,14 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 	protected.GET("/requests/:requestID/events", func(c *gin.Context) {
 		handleRequestEvents(c, deps, cfg)
 	})
+	protected.POST("/requests/:requestId/cancel", func(c *gin.Context) {
+		result, err := deps.Conversation.CancelAnswer(c.Request.Context(), accessContext(c).Principal, c.Param("requestId"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, views.CancelAnswerResult(result))
+	})
 }
 
 // handleRequestEvents is split out so the streaming transition is testable.

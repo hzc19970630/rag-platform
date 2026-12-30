@@ -1,12 +1,30 @@
-import type { components } from "./generated";
+import type { components } from "./generated.js";
 
-type EvidenceSet = components["schemas"]["EvidenceSet"];
-type Citation = components["schemas"]["Citation"];
-type Chunk = components["schemas"]["Chunk"];
-type Conversation = components["schemas"]["Conversation"];
-type DocumentStatus = components["schemas"]["DocumentStatus"];
-type KnowledgeBaseList = components["schemas"]["KnowledgeBaseList"];
-type StreamEvent = components["schemas"]["StreamEvent"];
+export type CancelAnswerResponse = components["schemas"]["CancelAnswerResponse"];
+export type Chunk = components["schemas"]["Chunk"];
+export type Citation = components["schemas"]["Citation"];
+export type Conversation = components["schemas"]["Conversation"];
+export type ConversationList = components["schemas"]["ConversationList"];
+export type DocumentPage = components["schemas"]["DocumentPage"];
+export type DocumentStatus = components["schemas"]["DocumentStatus"];
+export type DocumentView = components["schemas"]["DocumentView"];
+export type EvidenceSet = components["schemas"]["EvidenceSet"];
+export type Folder = components["schemas"]["Folder"];
+export type FolderCreateRequest = components["schemas"]["FolderCreateRequest"];
+export type FolderList = components["schemas"]["FolderList"];
+export type KnowledgeBase = components["schemas"]["KnowledgeBase"];
+export type KnowledgeBaseCreateRequest = components["schemas"]["KnowledgeBaseCreateRequest"];
+export type KnowledgeBaseList = components["schemas"]["KnowledgeBaseList"];
+export type OpenAIChatCompletionRequest = components["schemas"]["OpenAIChatCompletionRequest"];
+export type OpenAIChatCompletionResponse = components["schemas"]["OpenAIChatCompletionResponse"];
+export type OpenAIModelList = components["schemas"]["OpenAIModelList"];
+export type StreamEvent = components["schemas"]["StreamEvent"];
+export type TableAssetList = components["schemas"]["TableAssetList"];
+export type TableQueryRequest = components["schemas"]["TableQueryRequest"];
+export type TableQueryResult = components["schemas"]["TableQueryResult"];
+export type Tag = components["schemas"]["Tag"];
+export type TagCreateRequest = components["schemas"]["TagCreateRequest"];
+export type TagList = components["schemas"]["TagList"];
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_RETRIES = 2;
@@ -30,10 +48,43 @@ export type RagClientOptions = {
   fetch?: typeof fetch;
 };
 
+export type ListDocumentsOptions = {
+  limit?: number;
+  cursor?: string;
+  folderId?: string;
+  tagIds?: string[];
+};
+
+export type UploadDocumentInput = {
+  knowledgeBaseId: string;
+  file: Blob | Uint8Array | ArrayBuffer | string;
+  filename: string;
+  contentType?: string;
+  documentId?: string;
+  folderId?: string;
+  tagIds?: string[];
+  tagNames?: string[];
+  idempotencyKey?: string;
+};
+
 export type SearchInput = {
   query: string;
   knowledgeBaseId: string;
   sessionOverride?: string;
+  tagIds?: string[];
+  topK?: number;
+  contextTokenLimit?: number;
+};
+
+export type FederatedSearchInput = {
+  query: string;
+  knowledgeBaseIds?: string[];
+  maxPerKnowledgeBase?: number;
+  dedupeAcrossKnowledgeBases?: boolean;
+  sessionOverride?: string;
+  tagIds?: string[];
+  topK?: number;
+  contextTokenLimit?: number;
 };
 
 export type AskInput = {
@@ -42,6 +93,8 @@ export type AskInput = {
   sessionId?: string;
   title?: string;
   requestId?: string;
+  sessionOverride?: string;
+  tagIds?: string[];
   signal?: AbortSignal;
   /** Optional callback invoked as streaming delta chunks arrive. */
   onDelta?: (delta: string) => void;
@@ -72,6 +125,7 @@ export type RagPlatformError = RagApiError;
 
 export class RagClient {
   private readonly baseUrl: string;
+  private readonly openAIBaseUrl: string;
   private readonly apiKey: string;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
@@ -80,6 +134,7 @@ export class RagClient {
 
   constructor(options: RagClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.openAIBaseUrl = deriveOpenAIBaseUrl(this.baseUrl);
     this.apiKey = options.apiKey;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, Math.floor(options.maxRetries ?? DEFAULT_MAX_RETRIES));
@@ -87,12 +142,89 @@ export class RagClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
 
+  // --- Knowledge Bases ---
+
   async listKnowledgeBases(signal?: AbortSignal): Promise<KnowledgeBaseList> {
     return this.request<KnowledgeBaseList>("GET", "/knowledge-bases", undefined, signal);
   }
 
-  async search(input: SearchInput, signal?: AbortSignal): Promise<EvidenceSet> {
-    return this.request<EvidenceSet>("POST", "/search", input, signal);
+  async getKnowledgeBase(knowledgeBaseId: string, signal?: AbortSignal): Promise<KnowledgeBase> {
+    return this.request<KnowledgeBase>(
+      "GET",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  async createKnowledgeBase(
+    input: KnowledgeBaseCreateRequest,
+    signal?: AbortSignal,
+  ): Promise<KnowledgeBase> {
+    return this.request<KnowledgeBase>("POST", "/knowledge-bases", input, signal);
+  }
+
+  async deleteKnowledgeBase(knowledgeBaseId: string, signal?: AbortSignal): Promise<void> {
+    await this.requestVoid(
+      "DELETE",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`,
+      undefined,
+      signal,
+    );
+  }
+
+  // --- Documents & Uploads ---
+
+  async listDocuments(
+    knowledgeBaseId: string,
+    options?: ListDocumentsOptions,
+    signal?: AbortSignal,
+  ): Promise<DocumentPage> {
+    const query = new URLSearchParams();
+    if (options?.limit !== undefined) query.set("limit", String(options.limit));
+    if (options?.cursor) query.set("cursor", options.cursor);
+    if (options?.folderId) query.set("folder_id", options.folderId);
+    if (options?.tagIds?.length) query.set("tag_ids", options.tagIds.join(","));
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return this.request<DocumentPage>(
+      "GET",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents${suffix}`,
+      undefined,
+      signal,
+    );
+  }
+
+  async uploadDocument(input: UploadDocumentInput, signal?: AbortSignal): Promise<DocumentView> {
+    const form = new FormData();
+    let blob: Blob;
+    if (input.file instanceof Blob) {
+      blob = input.file;
+    } else if (typeof input.file === "string") {
+      blob = new Blob([input.file], { type: input.contentType ?? "text/plain" });
+    } else if (input.file instanceof ArrayBuffer) {
+      blob = new Blob([input.file], { type: input.contentType ?? "application/octet-stream" });
+    } else {
+      const copy = new Uint8Array(input.file.byteLength);
+      copy.set(input.file);
+      blob = new Blob([copy.buffer], { type: input.contentType ?? "application/octet-stream" });
+    }
+    form.append("file", blob, input.filename);
+    if (input.documentId) form.append("document_id", input.documentId);
+    if (input.folderId) form.append("folder_id", input.folderId);
+    if (input.tagIds?.length) form.append("tag_ids", input.tagIds.join(","));
+    if (input.tagNames?.length) form.append("tag_names", input.tagNames.join(","));
+
+    const extraHeaders: Record<string, string> = {};
+    if (input.idempotencyKey) {
+      extraHeaders["Idempotency-Key"] = input.idempotencyKey;
+    }
+    const response = await this.fetchMultipart(
+      `/knowledge-bases/${encodeURIComponent(input.knowledgeBaseId)}/documents`,
+      form,
+      extraHeaders,
+      signal,
+    );
+    return (await response.json()) as DocumentView;
   }
 
   async getDocumentStatus(documentId: string, signal?: AbortSignal): Promise<DocumentStatus> {
@@ -104,8 +236,80 @@ export class RagClient {
     );
   }
 
-  async getCitation(chunkId: string, signal?: AbortSignal): Promise<Chunk> {
-    return this.request<Chunk>("GET", `/chunks/${encodeURIComponent(chunkId)}`, undefined, signal);
+  async deleteDocument(documentId: string, signal?: AbortSignal): Promise<void> {
+    await this.requestVoid("DELETE", `/documents/${encodeURIComponent(documentId)}`, undefined, signal);
+  }
+
+  // --- Folders & Tags ---
+
+  async listFolders(knowledgeBaseId: string, signal?: AbortSignal): Promise<FolderList> {
+    return this.request<FolderList>(
+      "GET",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/folders`,
+      undefined,
+      signal,
+    );
+  }
+
+  async createFolder(
+    knowledgeBaseId: string,
+    input: FolderCreateRequest,
+    signal?: AbortSignal,
+  ): Promise<Folder> {
+    return this.request<Folder>(
+      "POST",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/folders`,
+      input,
+      signal,
+    );
+  }
+
+  async listTags(knowledgeBaseId: string, signal?: AbortSignal): Promise<TagList> {
+    return this.request<TagList>(
+      "GET",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tags`,
+      undefined,
+      signal,
+    );
+  }
+
+  async createTag(
+    knowledgeBaseId: string,
+    input: TagCreateRequest,
+    signal?: AbortSignal,
+  ): Promise<Tag> {
+    return this.request<Tag>(
+      "POST",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tags`,
+      input,
+      signal,
+    );
+  }
+
+  // --- Search & Federated Search ---
+
+  async search(input: SearchInput, signal?: AbortSignal): Promise<EvidenceSet> {
+    return this.request<EvidenceSet>("POST", "/search", input, signal);
+  }
+
+  async searchFederated(input: FederatedSearchInput, signal?: AbortSignal): Promise<EvidenceSet> {
+    return this.request<EvidenceSet>("POST", "/search", input, signal);
+  }
+
+  // --- Conversations & Streaming ---
+
+  async createSession(
+    knowledgeBaseId: string,
+    title?: string,
+    signal?: AbortSignal,
+  ): Promise<Conversation> {
+    const body: Record<string, unknown> = { knowledge_base_id: knowledgeBaseId };
+    if (title !== undefined) body.title = title;
+    return this.request<Conversation>("POST", "/sessions", body, signal);
+  }
+
+  async listSessions(signal?: AbortSignal): Promise<ConversationList> {
+    return this.request<ConversationList>("GET", "/sessions", undefined, signal);
   }
 
   async ask(input: AskInput): Promise<AskResult> {
@@ -114,12 +318,7 @@ export class RagClient {
       if (!input.knowledgeBaseId) {
         throw new Error("knowledgeBaseId is required when sessionId is absent");
       }
-      const conversation = await this.request<Conversation>(
-        "POST",
-        "/sessions",
-        { knowledge_base_id: input.knowledgeBaseId, title: input.title },
-        input.signal,
-      );
+      const conversation = await this.createSession(input.knowledgeBaseId, input.title, input.signal);
       if (!conversation.id) throw new Error("session creation returned no id");
       sessionId = conversation.id;
     }
@@ -135,7 +334,8 @@ export class RagClient {
 
     const handle = (event: StreamEvent) => {
       if (complete) return;
-      const sequence = typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
+      const sequence =
+        typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
       if (event.type !== "error" && sequence > 0 && sequence <= lastSequence) {
         return;
       }
@@ -184,10 +384,14 @@ export class RagClient {
       }
     };
 
+    const askPayload: Record<string, unknown> = { query: input.question, requestId };
+    if (input.sessionOverride) askPayload.sessionOverride = input.sessionOverride;
+    if (input.tagIds?.length) askPayload.tagIds = input.tagIds;
+
     await this.stream(
       "POST",
       `/sessions/${encodeURIComponent(sessionId)}/messages`,
-      { query: input.question, requestId },
+      askPayload,
       handle,
       input.signal,
     );
@@ -212,6 +416,76 @@ export class RagClient {
     return { sessionId, requestId, content, status, citations };
   }
 
+  async cancelAnswer(requestId: string, signal?: AbortSignal): Promise<CancelAnswerResponse> {
+    return this.request<CancelAnswerResponse>(
+      "POST",
+      `/requests/${encodeURIComponent(requestId)}/cancel`,
+      undefined,
+      signal,
+    );
+  }
+
+  // --- Citations & Table QA ---
+
+  async getCitation(chunkId: string, signal?: AbortSignal): Promise<Chunk> {
+    return this.request<Chunk>("GET", `/chunks/${encodeURIComponent(chunkId)}`, undefined, signal);
+  }
+
+  async listTables(knowledgeBaseId: string, signal?: AbortSignal): Promise<TableAssetList> {
+    return this.request<TableAssetList>(
+      "GET",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tables`,
+      undefined,
+      signal,
+    );
+  }
+
+  async queryTable(
+    knowledgeBaseId: string,
+    input: TableQueryRequest,
+    signal?: AbortSignal,
+  ): Promise<TableQueryResult> {
+    return this.request<TableQueryResult>(
+      "POST",
+      `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tables/query`,
+      input,
+      signal,
+    );
+  }
+
+  // --- OpenAI-Compatible Facade ---
+
+  async listOpenAIModels(signal?: AbortSignal): Promise<OpenAIModelList> {
+    const response = await this.fetchUrlWithRetry(
+      "GET",
+      `${this.openAIBaseUrl}/models`,
+      "application/json",
+      undefined,
+      signal,
+    );
+    return (await response.json()) as OpenAIModelList;
+  }
+
+  async chatCompletions(
+    input: Omit<OpenAIChatCompletionRequest, "stream"> & { stream?: false },
+    signal?: AbortSignal,
+  ): Promise<OpenAIChatCompletionResponse> {
+    if ((input as { stream?: boolean }).stream) {
+      throw new Error("chatCompletions() only supports non-streaming responses (stream: false)");
+    }
+    const payload = { ...input, stream: false };
+    const response = await this.fetchUrlWithRetry(
+      "POST",
+      `${this.openAIBaseUrl}/chat/completions`,
+      "application/json",
+      payload,
+      signal,
+    );
+    return (await response.json()) as OpenAIChatCompletionResponse;
+  }
+
+  // --- Internal Transport Helpers ---
+
   private async request<T>(
     method: string,
     path: string,
@@ -220,6 +494,40 @@ export class RagClient {
   ): Promise<T> {
     const response = await this.fetchWithRetry(method, path, "application/json", body, signal);
     return (await response.json()) as T;
+  }
+
+  private async requestVoid(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const response = await this.fetchWithRetry(method, path, "application/json", body, signal);
+    await response.body?.cancel().catch(() => {});
+  }
+
+  private async fetchMultipart(
+    path: string,
+    form: FormData,
+    extraHeaders: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const effectiveSignal = this.combinedSignal(signal);
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.apiKey}`,
+      Accept: "application/json",
+      ...extraHeaders,
+    };
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: "POST",
+      headers,
+      body: form,
+      signal: effectiveSignal,
+    });
+    if (!response.ok) {
+      throw await toApiError(response);
+    }
+    return response;
   }
 
   private async stream(
@@ -246,8 +554,6 @@ export class RagClient {
           break;
         }
         buffer += decoder.decode(value, { stream: true });
-        // Normalize CRLF and non-trailing CR to LF so \r\n\r\n proxy framing works
-        // without creating false boundaries when \r\n splits across chunks.
         buffer = buffer.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
         buffer = drainSseBuffer(buffer, onEvent, false);
       }
@@ -269,11 +575,20 @@ export class RagClient {
     body: unknown,
     signal?: AbortSignal,
   ): Promise<Response> {
+    return this.fetchUrlWithRetry(method, `${this.baseUrl}${path}`, accept, body, signal);
+  }
+
+  private async fetchUrlWithRetry(
+    method: string,
+    url: string,
+    accept: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<Response> {
     const normalizedMethod = method.toUpperCase();
     const retryable = RETRYABLE_METHODS.has(normalizedMethod);
     const maxAttempts = retryable ? this.maxRetries + 1 : 1;
     const effectiveSignal = this.combinedSignal(signal);
-    const url = `${this.baseUrl}${path}`;
     const hasBody = body !== undefined && normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
     const headers = this.headers(accept, hasBody);
     const serializedBody = hasBody ? JSON.stringify(body) : undefined;
@@ -330,6 +645,16 @@ export class RagClient {
     if (!signal) return timeout;
     return AbortSignal.any([signal, timeout]);
   }
+}
+
+function deriveOpenAIBaseUrl(baseUrl: string): string {
+  if (baseUrl.endsWith("/api/v1")) {
+    return `${baseUrl.slice(0, -"/api/v1".length)}/v1`;
+  }
+  if (baseUrl.endsWith("/v1")) {
+    return baseUrl;
+  }
+  return `${baseUrl}/v1`;
 }
 
 function drainSseBuffer(

@@ -298,6 +298,7 @@ func routeDeadline(method, path string) (time.Duration, bool) {
 	switch {
 	case method == http.MethodPost && path == "/api/v1"+conversationSessionsPath+answerMessagePath,
 		method == http.MethodGet && path == "/api/v1/requests/:requestID/events",
+		method == http.MethodPost && path == openaiChatCompletionsFullPath,
 		method == http.MethodGet && path == "/api/v1"+mcpRemotePath,
 		method == http.MethodGet && path == "/api/v1"+mcpRemoteSSEPath:
 		return 0, true

@@ -138,7 +138,8 @@ func TableAskResult(view ingestion.TableAskResult) httpapi.TableAskResult {
 	return httpapi.TableAskResult{
 		Route: view.Route, Operation: view.Operation, Confidence: view.Confidence,
 		MatchedRules: view.MatchedRules, AssetID: view.AssetID, DocumentID: view.DocumentID,
-		Sheet: view.Sheet, Header: view.Header, Column: view.Column, TopN: view.TopN, Desc: view.Desc,
+		Sheet: view.Sheet, Header: view.Header, Column: view.Column, GroupBy: view.GroupBy,
+		TopN: view.TopN, Offset: view.Offset, Desc: view.Desc,
 		Value: view.Value, Rows: rows, Sample: view.Sample, MatchedRows: view.MatchedRows,
 		TotalRows: view.TotalRows, SourceRows: view.SourceRows, IndexMode: view.IndexMode,
 		StorageMode: view.StorageMode, ParseStatus: view.ParseStatus, Truncated: view.Truncated,

@@ -422,6 +422,9 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		SM2PublicKeyFingerprint: sm2Fingerprint,
 		Metrics:                 recorder,
 	})
+	if err := wirePolicyInvalidation(startupCtx, cfg, dlpService, complianceService, stack); err != nil {
+		return nil, err
+	}
 	egressGuard := egress.NewGuard(baseEgress, complianceService, complianceService.RecordEgressDecision)
 	egress.SetDefaultGuard(egressGuard)
 	validateEgress := func(ctx context.Context, rawURL string) error {
@@ -443,6 +446,9 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	identityService, err := identity.NewService(maintenance, identityOptions(cfg.Auth))
 	if err != nil {
 		return nil, fmt.Errorf("initialize identity: %w", err)
+	}
+	if database != nil {
+		identityService.SetRuntimeDB(database)
 	}
 	identityService.SetAuthorizationChangedHook(authorization.BumpRevision)
 	binding := knowledgebase.EmbeddingBinding{Model: embedder.Name(), Dimension: embedder.Dimension()}
@@ -547,7 +553,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		Retrieval: cfg.RetrievalTier(),
 		Chunking:  cfg.ChunkingTier(),
 		Chunk: tenantconfig.ChunkPolicy{
-			Size: cfg.Chunk.Size, Overlap: cfg.Chunk.Overlap, MinSize: cfg.Chunk.MinSize, Markers: cfg.Chunk.Markers,
+			Strategy: cfg.Chunk.Strategy, Size: cfg.Chunk.Size, Overlap: cfg.Chunk.Overlap, MinSize: cfg.Chunk.MinSize, Markers: cfg.Chunk.Markers,
 		},
 	}
 	tenantConfigService := tenantconfig.NewService(database, infra.authorization, deployment)

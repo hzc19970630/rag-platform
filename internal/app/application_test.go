@@ -1,13 +1,18 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/compliance"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/contracts/vectorindex"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
@@ -75,6 +80,120 @@ func TestApplicationReadinessAndRedisReady(t *testing.T) {
 	rOpts := rateLimitRedisOptions(cfg)
 	if rOpts.SentinelMaster != "rag-primary" || len(rOpts.SentinelAddrs) != 2 || rOpts.SentinelPassword != "spass" {
 		t.Fatalf("unexpected rateLimitRedisOptions: %+v", rOpts)
+	}
+	dOpts := dlpRedisOptions(cfg)
+	if dOpts.SentinelMaster != "rag-primary" || len(dOpts.SentinelAddrs) != 2 || dOpts.SentinelPassword != "spass" {
+		t.Fatalf("unexpected dlpRedisOptions: %+v", dOpts)
+	}
+}
+
+func startMinimalPubSubRedis(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake redis: %v", err)
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				reader := bufio.NewReader(c)
+				for {
+					line, err := reader.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimSpace(line)
+					if !strings.HasPrefix(line, "*") {
+						continue
+					}
+					var argc int
+					_, _ = fmt.Sscanf(line, "*%d", &argc)
+					args := make([]string, 0, argc)
+					for i := 0; i < argc; i++ {
+						if _, err := reader.ReadString('\n'); err != nil {
+							return
+						}
+						arg, err := reader.ReadString('\n')
+						if err != nil {
+							return
+						}
+						args = append(args, strings.TrimSpace(arg))
+					}
+					if len(args) == 0 {
+						continue
+					}
+					cmd := strings.ToUpper(args[0])
+					switch cmd {
+					case "PING":
+						_, _ = c.Write([]byte("+PONG\r\n"))
+					case "HELLO":
+						_, _ = c.Write([]byte("-ERR unknown command\r\n"))
+					case "CLIENT":
+						_, _ = c.Write([]byte("+OK\r\n"))
+					case "SUBSCRIBE":
+						for i, ch := range args[1:] {
+							_, _ = fmt.Fprintf(c, "*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, i+1)
+						}
+					case "UNSUBSCRIBE":
+						ch := ""
+						if len(args) > 1 {
+							ch = args[1]
+						}
+						_, _ = fmt.Fprintf(c, "*3\r\n$11\r\nunsubscribe\r\n$%d\r\n%s\r\n:0\r\n", len(ch), ch)
+					case "QUIT":
+						_, _ = c.Write([]byte("+OK\r\n"))
+						return
+					default:
+						_, _ = c.Write([]byte("+OK\r\n"))
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func TestWirePolicyInvalidation(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	dlpSvc := dlp.NewService(db, nil)
+	compSvc := compliance.NewService(compliance.Options{DB: db, DLP: dlpSvc})
+
+	// 1. Unconfigured Redis is a clean no-op.
+	emptyStack := &closerStack{}
+	if err := wirePolicyInvalidation(context.Background(), config.Config{}, dlpSvc, compSvc, emptyStack); err != nil {
+		t.Fatalf("wirePolicyInvalidation(empty) = %v, want nil", err)
+	}
+	if len(emptyStack.closers) != 0 {
+		t.Fatalf("expected 0 closers when Redis unconfigured, got %d", len(emptyStack.closers))
+	}
+
+	// 2. Unreachable Redis reports error cleanly.
+	failCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := wirePolicyInvalidation(failCtx, config.Config{RedisAddr: "127.0.0.1:1"}, dlpSvc, compSvc, &closerStack{}); err == nil {
+		t.Fatal("wirePolicyInvalidation(unreachable) = nil, want error")
+	}
+
+	// 3. Live Redis wires both DLP and Compliance invalidation subscribers and registers LIFO stop hooks.
+	addr, stop := startMinimalPubSubRedis(t)
+	defer stop()
+	liveStack := &closerStack{}
+	if err := wirePolicyInvalidation(context.Background(), config.Config{RedisAddr: addr}, dlpSvc, compSvc, liveStack); err != nil {
+		t.Fatalf("wirePolicyInvalidation(live) = %v", err)
+	}
+	if len(liveStack.closers) != 4 {
+		t.Fatalf("expected 4 closers (client, runtimeCtx, dlpSub, complianceSub), got %d", len(liveStack.closers))
+	}
+	if err := liveStack.closeAll(); err != nil {
+		t.Fatalf("liveStack.closeAll() = %v", err)
 	}
 }
 

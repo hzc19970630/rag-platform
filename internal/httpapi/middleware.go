@@ -51,18 +51,18 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 		if raw != "" {
 			principal, err := resolveCredential(c, deps.Identity, raw)
 			if err != nil {
-				writeError(c, err)
+				writeAuthError(c, err)
 				return
 			}
 			principal = withRequestMetadata(c, principal, requestID)
 			resolvedPrincipal = principal
 			if deps.Limiter != nil && !deps.Limiter.Allow(principal.TenantID) {
-				writeRateLimited(c, deps.Limiter.RetryAfter())
+				writeAuthRateLimited(c, deps.Limiter.RetryAfter())
 				return
 			}
 			if deps.Limiter != nil && principal.CredentialType == "api_key" && principal.APIKeyRateLimitPerMinute > 0 {
 				if allowed, retryAfter := deps.Limiter.AllowWithLimit("apikey:"+principal.CredentialID, principal.APIKeyRateLimitPerMinute); !allowed {
-					writeRateLimited(c, retryAfter)
+					writeAuthRateLimited(c, retryAfter)
 					return
 				}
 			}
@@ -74,7 +74,7 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 							_ = deps.Authorization.RecordMCPToolDenied(auditCtx, principal, mcpTool, routePathForAudit(c))
 							cancel()
 						}
-						writeError(c, newMCPToolDeniedError(mcpTool))
+						writeAuthError(c, newMCPToolDeniedError(mcpTool))
 						return
 					}
 				}
@@ -85,13 +85,13 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 							_ = deps.Authorization.RecordMCPToolDenied(auditCtx, principal, deniedTool, routePathForAudit(c))
 							cancel()
 						}
-						writeError(c, newMCPToolDeniedError(deniedTool))
+						writeAuthError(c, newMCPToolDeniedError(deniedTool))
 						return
 					}
 				}
 			}
 			if principal.MustChangePassword && !allowedWhilePasswordChangeRequired(c) {
-				writeError(c, apperror.ErrPasswordChangeRequired)
+				writeAuthError(c, apperror.ErrPasswordChangeRequired)
 				return
 			}
 			c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
@@ -99,7 +99,7 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 			return
 		}
 		if !cfg.Auth.DevAuthEnabled || (cfg.AppEnv != "development" && cfg.AppEnv != "test") {
-			writeError(c, apperror.ErrUnauthenticated)
+			writeAuthError(c, apperror.ErrUnauthenticated)
 			return
 		}
 		userID := strings.TrimSpace(c.GetHeader("X-Dev-User-ID"))
@@ -112,19 +112,44 @@ func authenticationMiddleware(cfg config.Config, deps MiddlewareDeps) gin.Handle
 		}
 		principal, err := deps.Identity.ResolveDevelopmentPrincipal(c.Request.Context(), userID, tenantID)
 		if err != nil {
-			writeError(c, err)
+			writeAuthError(c, err)
 			return
 		}
 		principal.CredentialType = "dev"
 		principal = withRequestMetadata(c, principal, requestID)
 		resolvedPrincipal = principal
 		if deps.Limiter != nil && !deps.Limiter.Allow(principal.TenantID) {
-			writeRateLimited(c, deps.Limiter.RetryAfter())
+			writeAuthRateLimited(c, deps.Limiter.RetryAfter())
 			return
 		}
 		c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID, DevIdentity: true})
 		runWithTenantTx(c, principal.TenantID)
 	}
+}
+
+func writeAuthError(c *gin.Context, err error) {
+	if isOpenAIRoute(c) {
+		writeOpenAIError(c, err)
+		return
+	}
+	writeError(c, err)
+}
+
+func writeAuthRateLimited(c *gin.Context, retryAfter time.Duration) {
+	if isOpenAIRoute(c) {
+		seconds := int(retryAfter.Seconds())
+		if seconds <= 0 {
+			seconds = 60
+		}
+		c.Header("Retry-After", strconv.Itoa(seconds))
+		writeOpenAIError(c, apperror.ErrRateLimited)
+		return
+	}
+	writeRateLimited(c, retryAfter)
+}
+
+func isOpenAIRoute(c *gin.Context) bool {
+	return c != nil && c.Request != nil && c.Request.URL != nil && strings.HasPrefix(c.Request.URL.Path, "/v1/")
 }
 
 func allowedWhilePasswordChangeRequired(c *gin.Context) bool {
@@ -174,6 +199,9 @@ var mcpRouteRequiredTools = map[string][]string{
 	"POST /api/v1/sessions/:id/messages":                     {mcptools.Ask},
 	"POST /api/v1/sessions/:id/messages/:messageId/feedback": {mcptools.Ask},
 	"GET /api/v1/requests/:requestID/events":                 {mcptools.Ask},
+	"POST /api/v1/requests/:requestId/cancel":                {mcptools.Ask},
+	"GET /v1/models":                                         {mcptools.ListKnowledgeBases},
+	"POST /v1/chat/completions":                              {mcptools.Ask},
 }
 
 func checkAPIKeyMCPToolAllowlist(c *gin.Context, cfg config.Config, principal authz.Principal, headerTool string) (string, bool) {

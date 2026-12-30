@@ -114,10 +114,15 @@ func Generate() ([]byte, error) {
 
 func commonResponses() map[string]any {
 	return map[string]any{
-		"BadRequest":    errorResponse("Invalid request"),
-		"Unauthorized":  errorResponse("Authentication required or invalid"),
-		"Forbidden":     errorResponse("The caller may not access this resource"),
-		"InternalError": errorResponse("Unexpected server error"),
+		"BadRequest":      errorResponse("Invalid request"),
+		"Unauthorized":    errorResponse("Authentication required or invalid"),
+		"Forbidden":       errorResponse("The caller may not access this resource"),
+		"NotFound":        errorResponse("The requested resource was not found"),
+		"Conflict":        errorResponse("Resource state conflict"),
+		"PayloadTooLarge": errorResponse("Request body exceeds size limit"),
+		"TooManyRequests": errorResponse("Rate limit or quota exceeded"),
+		"InternalError":   errorResponse("Unexpected server error"),
+		"GatewayTimeout":  errorResponse("Request timed out waiting for a downstream dependency"),
 	}
 }
 
@@ -161,7 +166,7 @@ func (g *schemaGenerator) operation(route contract.Route) map[string]any {
 	if route.Public {
 		operation["security"] = []any{}
 	}
-	if parameters := pathParameters(route.Path); len(parameters) > 0 {
+	if parameters := routeParameters(route); len(parameters) > 0 {
 		operation["parameters"] = parameters
 	}
 	if route.Request != nil {
@@ -235,6 +240,16 @@ func errorComponent(status int) string {
 		return "Unauthorized"
 	case 403:
 		return "Forbidden"
+	case 404:
+		return "NotFound"
+	case 409:
+		return "Conflict"
+	case 413:
+		return "PayloadTooLarge"
+	case 429:
+		return "TooManyRequests"
+	case 504:
+		return "GatewayTimeout"
 	case 500:
 		return "InternalError"
 	default:
@@ -243,6 +258,34 @@ func errorComponent(status int) string {
 }
 
 var pathParameterPattern = regexp.MustCompile(`\{([^}]+)\}`)
+
+func routeParameters(route contract.Route) []any {
+	parameters := pathParameters(route.Path)
+	for _, p := range route.Query {
+		parameters = append(parameters, reflectedParam("query", p))
+	}
+	for _, p := range route.Headers {
+		parameters = append(parameters, reflectedParam("header", p))
+	}
+	return parameters
+}
+
+func reflectedParam(location string, p contract.Param) map[string]any {
+	paramType := strings.TrimSpace(p.Type)
+	if paramType == "" {
+		paramType = "string"
+	}
+	entry := map[string]any{
+		"name":     p.Name,
+		"in":       location,
+		"required": p.Required,
+		"schema":   map[string]any{"type": paramType},
+	}
+	if desc := strings.TrimSpace(p.Description); desc != "" {
+		entry["description"] = desc
+	}
+	return entry
+}
 
 func pathParameters(path string) []any {
 	matches := pathParameterPattern.FindAllStringSubmatch(path, -1)

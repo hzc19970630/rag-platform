@@ -113,3 +113,12 @@ func AskInput(conversationID string, input httpapi.MessageCreateRequest, request
 		TagIDs:          cloneStrings(input.TagIDs),
 	}
 }
+
+func CancelAnswerResult(res conversation.CancelAnswerResult) httpapi.CancelAnswerResponse {
+	return httpapi.CancelAnswerResponse{
+		RequestID:       res.RequestID,
+		Status:          res.Status,
+		AlreadyTerminal: res.AlreadyTerminal,
+		CancelledLocal:  res.CancelledLocal,
+	}
+}

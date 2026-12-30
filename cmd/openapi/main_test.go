@@ -155,6 +155,48 @@ func TestStaleIgnoresLineEndings(t *testing.T) {
 	}
 }
 
+func TestGenerateEmitsQueryHeaderParamsAndExtendedErrorResponses(t *testing.T) {
+	document := generatedDocument(t)
+	components := objectAt(t, document, "components")
+	responses := objectAt(t, components, "responses")
+	for _, name := range []string{
+		"BadRequest", "Unauthorized", "Forbidden", "NotFound",
+		"Conflict", "PayloadTooLarge", "TooManyRequests", "InternalError", "GatewayTimeout",
+	} {
+		if _, ok := responses[name]; !ok {
+			t.Errorf("components.responses missing %q", name)
+		}
+	}
+
+	paths := objectAt(t, document, "paths")
+	eventsOp := objectAt(t, objectAt(t, paths, "/api/v1/requests/{requestID}/events"), "get")
+	rawParams, ok := eventsOp["parameters"].([]any)
+	if !ok || len(rawParams) < 4 {
+		t.Fatalf("events operation parameters = %#v, want path+query+header params", eventsOp["parameters"])
+	}
+	seen := map[string]string{}
+	for _, item := range rawParams {
+		entry, _ := item.(map[string]any)
+		seen[entry["in"].(string)+":"+entry["name"].(string)] = entry["schema"].(map[string]any)["type"].(string)
+	}
+	if seen["path:requestID"] != "string" || seen["query:stream"] != "string" || seen["query:after"] != "integer" || seen["header:Last-Event-ID"] != "string" {
+		t.Fatalf("unexpected events params map: %#v", seen)
+	}
+
+	snapOp := objectAt(t, objectAt(t, paths, "/api/v1/provenance/snapshots"), "get")
+	snapParams, _ := snapOp["parameters"].([]any)
+	foundRequiredAt := false
+	for _, item := range snapParams {
+		entry, _ := item.(map[string]any)
+		if entry["in"] == "query" && entry["name"] == "at" && entry["required"] == true {
+			foundRequiredAt = true
+		}
+	}
+	if !foundRequiredAt {
+		t.Fatalf("expected required query param 'at' on /api/v1/provenance/snapshots, got %#v", snapParams)
+	}
+}
+
 func generatedDocument(t *testing.T) map[string]any {
 	t.Helper()
 	generated, err := Generate()

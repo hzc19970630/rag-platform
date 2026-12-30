@@ -232,6 +232,7 @@ type ConfigFieldDefinition struct {
 	Min            *float64        `json:"min,omitempty"`
 	Max            *float64        `json:"max,omitempty"`
 	Step           *float64        `json:"step,omitempty"`
+	Enum           []string        `json:"enum,omitempty"`
 	UnitKey        string          `json:"unitKey,omitempty"`
 	ApplyMode      string          `json:"applyMode" oa:"required"`
 	Impact         string          `json:"impact" oa:"required"`
@@ -778,7 +779,9 @@ type TableAskResult struct {
 	Sheet        string     `json:"sheet"`
 	Header       []string   `json:"header"`
 	Column       string     `json:"column,omitempty"`
+	GroupBy      []string   `json:"groupBy,omitempty"`
 	TopN         int        `json:"topN,omitempty"`
+	Offset       int        `json:"offset,omitempty"`
 	Desc         bool       `json:"desc,omitempty"`
 	Value        *float64   `json:"value,omitempty"`
 	Rows         []TableRow `json:"rows"`
@@ -1409,6 +1412,13 @@ type StreamEvent struct {
 	Sequence  int            `json:"sequence" oa:"required"`
 	Type      string         `json:"type" oa:"required"`
 	Data      map[string]any `json:"data,omitempty"`
+}
+
+type CancelAnswerResponse struct {
+	RequestID       string `json:"requestId" oa:"required"`
+	Status          string `json:"status" oa:"required"`
+	AlreadyTerminal bool   `json:"alreadyTerminal" oa:"required"`
+	CancelledLocal  bool   `json:"cancelledLocal,omitempty"`
 }
 
 type S3ConnectorConfig struct {

@@ -11,6 +11,7 @@ site/
 .venv/
 __pycache__/
 *.py[cod]
+*.egg-info/
 coverage/
 coverage.out
 *.coverprofile

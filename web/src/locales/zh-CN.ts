@@ -920,6 +920,7 @@ export const zhCN = {
     previewOnlyNewConfirm: "仅保存（新文档生效）",
   },
   chunking: {
+    strategy: "分段策略",
     size: "分段长度",
     overlap: "分段重叠",
     minSize: "最小分段长度",

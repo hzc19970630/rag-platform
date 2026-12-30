@@ -6,18 +6,48 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
       description: Invalid request
+    Conflict:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      description: Resource state conflict
     Forbidden:
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
       description: The caller may not access this resource
+    GatewayTimeout:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      description: Request timed out waiting for a downstream dependency
     InternalError:
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
       description: Unexpected server error
+    NotFound:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      description: The requested resource was not found
+    PayloadTooLarge:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      description: Request body exceeds size limit
+    TooManyRequests:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      description: Rate limit or quota exceeded
     Unauthorized:
       content:
         application/json:
@@ -675,6 +705,21 @@ components:
             $ref: '#/components/schemas/BatchDocumentResult'
           type: array
       type: object
+    CancelAnswerResponse:
+      properties:
+        alreadyTerminal:
+          type: boolean
+        cancelledLocal:
+          type: boolean
+        requestId:
+          type: string
+        status:
+          type: string
+      required:
+        - alreadyTerminal
+        - requestId
+        - status
+      type: object
     CancelResult:
       properties:
         cancelled:
@@ -1037,6 +1082,10 @@ components:
           type: string
         domain:
           type: string
+        enum:
+          items:
+            type: string
+          type: array
         group:
           type: string
         impact:
@@ -4091,6 +4140,147 @@ components:
         source:
           type: string
       type: object
+    OpenAIChatChoice:
+      properties:
+        finish_reason:
+          type: string
+        index:
+          type: integer
+        message:
+          $ref: '#/components/schemas/OpenAIChatMessage'
+      required:
+        - finish_reason
+        - index
+        - message
+      type: object
+    OpenAIChatCompletionRequest:
+      properties:
+        max_tokens:
+          type: integer
+        messages:
+          items:
+            $ref: '#/components/schemas/OpenAIChatMessage'
+          type: array
+        model:
+          type: string
+        rag_options:
+          $ref: '#/components/schemas/OpenAIRAGOptions'
+        stream:
+          type: boolean
+        temperature:
+          type: number
+        user:
+          type: string
+      required:
+        - messages
+        - model
+      type: object
+    OpenAIChatCompletionResponse:
+      properties:
+        choices:
+          items:
+            $ref: '#/components/schemas/OpenAIChatChoice'
+          type: array
+        created:
+          format: int64
+          type: integer
+        id:
+          type: string
+        model:
+          type: string
+        object:
+          type: string
+        rag_citations:
+          items:
+            $ref: '#/components/schemas/Citation'
+          type: array
+        rag_request_id:
+          type: string
+        rag_session_id:
+          type: string
+        rag_status:
+          type: string
+        usage:
+          $ref: '#/components/schemas/OpenAIUsage'
+      required:
+        - choices
+        - created
+        - id
+        - model
+        - object
+        - usage
+      type: object
+    OpenAIChatMessage:
+      properties:
+        content:
+          type: string
+        role:
+          type: string
+      required:
+        - content
+        - role
+      type: object
+    OpenAIModel:
+      properties:
+        created:
+          format: int64
+          type: integer
+        id:
+          type: string
+        object:
+          type: string
+        owned_by:
+          type: string
+        rag_knowledge_base_id:
+          type: string
+        rag_knowledge_base_name:
+          type: string
+      required:
+        - created
+        - id
+        - object
+        - owned_by
+      type: object
+    OpenAIModelList:
+      properties:
+        data:
+          items:
+            $ref: '#/components/schemas/OpenAIModel'
+          type: array
+        object:
+          type: string
+      required:
+        - data
+        - object
+      type: object
+    OpenAIRAGOptions:
+      properties:
+        include_citations:
+          type: boolean
+        knowledge_base_id:
+          type: string
+        session_id:
+          type: string
+        session_override:
+          type: string
+        tag_ids:
+          items:
+            type: string
+          type: array
+      type: object
+    OpenAIUsage:
+      properties:
+        completion_tokens:
+          type: integer
+        prompt_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+      required:
+        - completion_tokens
+        - prompt_tokens
+        - total_tokens
+      type: object
     OpsMetrics:
       additionalProperties: true
       type: object
@@ -6031,6 +6221,10 @@ components:
           type: boolean
         documentId:
           type: string
+        groupBy:
+          items:
+            type: string
+          type: array
         header:
           items:
             type: string
@@ -6049,6 +6243,8 @@ components:
           items:
             type: string
           type: array
+        offset:
+          type: integer
         operation:
           type: string
         parseStatus:
@@ -6934,6 +7130,13 @@ paths:
   /api/v1/access-reviews:
     get:
       operationId: get_access_reviews
+      parameters:
+        - description: Filter access review campaigns by status
+          in: query
+          name: status
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           content:
@@ -7209,6 +7412,49 @@ paths:
   /api/v1/audit:
     get:
       operationId: get_audit
+      parameters:
+        - description: Filter audit events by actor ID
+          in: query
+          name: actorId
+          required: false
+          schema:
+            type: string
+        - description: Filter audit events by action name
+          in: query
+          name: action
+          required: false
+          schema:
+            type: string
+        - description: Filter audit events by resource type
+          in: query
+          name: resourceType
+          required: false
+          schema:
+            type: string
+        - description: Filter audit events by resource ID
+          in: query
+          name: resourceId
+          required: false
+          schema:
+            type: string
+        - description: Filter by authorization allow/deny outcome
+          in: query
+          name: allowed
+          required: false
+          schema:
+            type: boolean
+        - description: Maximum number of events to return
+          in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - description: Number of events to skip
+          in: query
+          name: offset
+          required: false
+          schema:
+            type: integer
       responses:
         "200":
           content:
@@ -7230,6 +7476,49 @@ paths:
   /api/v1/audit/authorization:
     get:
       operationId: get_audit_authorization
+      parameters:
+        - description: Filter authorization audit events by actor ID
+          in: query
+          name: actorId
+          required: false
+          schema:
+            type: string
+        - description: Filter authorization audit events by action name
+          in: query
+          name: action
+          required: false
+          schema:
+            type: string
+        - description: Filter authorization audit events by resource type
+          in: query
+          name: resourceType
+          required: false
+          schema:
+            type: string
+        - description: Filter authorization audit events by resource ID
+          in: query
+          name: resourceId
+          required: false
+          schema:
+            type: string
+        - description: Filter by allow/deny decision
+          in: query
+          name: allowed
+          required: false
+          schema:
+            type: boolean
+        - description: Maximum number of events to return
+          in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - description: Number of events to skip
+          in: query
+          name: offset
+          required: false
+          schema:
+            type: integer
       responses:
         "200":
           content:
@@ -7251,6 +7540,31 @@ paths:
   /api/v1/audit/export:
     get:
       operationId: get_audit_export
+      parameters:
+        - description: Export format (json or csv)
+          in: query
+          name: format
+          required: false
+          schema:
+            type: string
+        - description: RFC3339 inclusive start timestamp
+          in: query
+          name: from
+          required: false
+          schema:
+            type: string
+        - description: RFC3339 inclusive end timestamp
+          in: query
+          name: to
+          required: false
+          schema:
+            type: string
+        - description: Maximum number of rows to export
+          in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
       responses:
         "200":
           content:
@@ -8418,6 +8732,18 @@ paths:
           required: true
           schema:
             type: string
+        - description: Maximum number of chunks per page
+          in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - description: Chunk ordinal cursor for pagination
+          in: query
+          name: cursor
+          required: false
+          schema:
+            type: integer
       responses:
         "200":
           content:
@@ -8836,6 +9162,13 @@ paths:
   /api/v1/ediscovery/exports:
     get:
       operationId: get_ediscovery_exports
+      parameters:
+        - description: Optional filter for eDiscovery export job status
+          in: query
+          name: status
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           content:
@@ -9485,6 +9818,30 @@ paths:
           required: true
           schema:
             type: string
+        - description: Maximum number of documents per page
+          in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - description: Opaque pagination cursor from the previous page
+          in: query
+          name: cursor
+          required: false
+          schema:
+            type: string
+        - description: Filter documents within a folder
+          in: query
+          name: folder_id
+          required: false
+          schema:
+            type: string
+        - description: Comma-separated tag IDs (AND filter)
+          in: query
+          name: tag_ids
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           content:
@@ -9511,6 +9868,12 @@ paths:
           required: true
           schema:
             type: string
+        - description: Optional idempotency token for deduplicating upload retries
+          in: header
+          name: Idempotency-Key
+          required: false
+          schema:
+            type: string
       requestBody:
         content:
           multipart/form-data:
@@ -9530,6 +9893,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         "403":
           $ref: '#/components/responses/Forbidden'
+        "413":
+          $ref: '#/components/responses/PayloadTooLarge'
+        "429":
+          $ref: '#/components/responses/TooManyRequests'
         "500":
           $ref: '#/components/responses/InternalError'
       summary: POST /api/v1/knowledge-bases/{id}/documents
@@ -11473,6 +11840,12 @@ paths:
           required: true
           schema:
             type: string
+        - description: Include chunk text excerpts in provenance nodes
+          in: query
+          name: includeText
+          required: false
+          schema:
+            type: boolean
       responses:
         "200":
           content:
@@ -11500,6 +11873,18 @@ paths:
           required: true
           schema:
             type: string
+        - description: 'Export format: jsonld or turtle'
+          in: query
+          name: format
+          required: false
+          schema:
+            type: string
+        - description: Include chunk text excerpts in exported graph
+          in: query
+          name: includeText
+          required: false
+          schema:
+            type: boolean
       responses:
         "200":
           content:
@@ -11522,6 +11907,49 @@ paths:
   /api/v1/provenance/snapshots:
     get:
       operationId: get_provenance_snapshots
+      parameters:
+        - description: RFC3339 point-in-time timestamp
+          in: query
+          name: at
+          required: true
+          schema:
+            type: string
+        - description: 'Response format: json, jsonld, or turtle'
+          in: query
+          name: format
+          required: false
+          schema:
+            type: string
+        - description: Filter snapshot to a single knowledge base
+          in: query
+          name: knowledgeBaseId
+          required: false
+          schema:
+            type: string
+        - description: Filter snapshot to a single document
+          in: query
+          name: documentId
+          required: false
+          schema:
+            type: string
+        - description: Maximum number of evidence items to return
+          in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - description: Pagination offset
+          in: query
+          name: offset
+          required: false
+          schema:
+            type: integer
+        - description: Include chunk text excerpts
+          in: query
+          name: includeText
+          required: false
+          schema:
+            type: boolean
       responses:
         "200":
           content:
@@ -11549,6 +11977,24 @@ paths:
           required: true
           schema:
             type: string
+        - description: Set to 1 to keep tailing until a terminal event arrives
+          in: query
+          name: stream
+          required: false
+          schema:
+            type: string
+        - description: Resume after this stream sequence number
+          in: query
+          name: after
+          required: false
+          schema:
+            type: integer
+        - description: SSE Last-Event-ID header (<requestId>:<sequence>) for reconnect resume
+          in: header
+          name: Last-Event-ID
+          required: false
+          schema:
+            type: string
       responses:
         "200":
           content:
@@ -11562,9 +12008,40 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         "403":
           $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
         "500":
           $ref: '#/components/responses/InternalError'
       summary: GET /api/v1/requests/{requestID}/events
+      tags:
+        - conversations
+  /api/v1/requests/{requestId}/cancel:
+    post:
+      operationId: post_requests_requestId_cancel
+      parameters:
+        - in: path
+          name: requestId
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CancelAnswerResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: POST /api/v1/requests/{requestId}/cancel
       tags:
         - conversations
   /api/v1/retention-policies:
@@ -12908,6 +13385,64 @@ paths:
       summary: POST /api/v1/wiki/runs/{runId}/retry
       tags:
         - projections
+  /v1/chat/completions:
+    post:
+      operationId: post_openai_chat_completions
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenAIChatCompletionRequest'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenAIChatCompletionResponse'
+          description: Success
+        "400":
+          $ref: '#/components/responses/BadRequest'
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "404":
+          $ref: '#/components/responses/NotFound'
+        "409":
+          $ref: '#/components/responses/Conflict'
+        "413":
+          $ref: '#/components/responses/PayloadTooLarge'
+        "429":
+          $ref: '#/components/responses/TooManyRequests'
+        "500":
+          $ref: '#/components/responses/InternalError'
+        "504":
+          $ref: '#/components/responses/GatewayTimeout'
+      summary: POST /v1/chat/completions
+      tags:
+        - openai
+  /v1/models:
+    get:
+      operationId: get_openai_models
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenAIModelList'
+          description: Success
+        "401":
+          $ref: '#/components/responses/Unauthorized'
+        "403":
+          $ref: '#/components/responses/Forbidden'
+        "429":
+          $ref: '#/components/responses/TooManyRequests'
+        "500":
+          $ref: '#/components/responses/InternalError'
+      summary: GET /v1/models
+      tags:
+        - openai
 security:
   - bearerAuth: []
   - sessionCookie: []
@@ -12930,3 +13465,4 @@ tags:
   - name: embedding-migration
   - name: compliance
   - name: mcp
+  - name: openai

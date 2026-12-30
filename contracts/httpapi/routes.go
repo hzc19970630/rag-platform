@@ -2,6 +2,14 @@ package httpapi
 
 import "net/http"
 
+// Param describes a query or header parameter reflected into OpenAPI.
+type Param struct {
+	Name        string
+	Description string
+	Type        string
+	Required    bool
+}
+
 // Route is one HTTP operation this deployment serves. cmd/openapi reflects over
 // the schema types to generate api/openapi/openapi.yaml, and the router
 // contract test compares the manifest with the Gin route table, so a route
@@ -12,6 +20,8 @@ type Route struct {
 	OperationID string
 	Tag         string
 	Public      bool
+	Query       []Param
+	Headers     []Param
 	Request     *RequestBody
 	Success     Response
 	Errors      []int
@@ -123,8 +133,26 @@ var Routes = []Route{
 	{Method: http.MethodGet, Path: "/api/v1/me", OperationID: "get_me", Tag: "identity",
 		Success: ok((*MeResponse)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/audit", OperationID: "get_audit", Tag: "identity",
+		Query: []Param{
+			{Name: "actorId", Type: "string", Description: "Filter audit events by actor ID"},
+			{Name: "action", Type: "string", Description: "Filter audit events by action name"},
+			{Name: "resourceType", Type: "string", Description: "Filter audit events by resource type"},
+			{Name: "resourceId", Type: "string", Description: "Filter audit events by resource ID"},
+			{Name: "allowed", Type: "boolean", Description: "Filter by authorization allow/deny outcome"},
+			{Name: "limit", Type: "integer", Description: "Maximum number of events to return"},
+			{Name: "offset", Type: "integer", Description: "Number of events to skip"},
+		},
 		Success: ok((*AuditEventList)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/audit/authorization", OperationID: "get_audit_authorization", Tag: "identity",
+		Query: []Param{
+			{Name: "actorId", Type: "string", Description: "Filter authorization audit events by actor ID"},
+			{Name: "action", Type: "string", Description: "Filter authorization audit events by action name"},
+			{Name: "resourceType", Type: "string", Description: "Filter authorization audit events by resource type"},
+			{Name: "resourceId", Type: "string", Description: "Filter authorization audit events by resource ID"},
+			{Name: "allowed", Type: "boolean", Description: "Filter by allow/deny decision"},
+			{Name: "limit", Type: "integer", Description: "Maximum number of events to return"},
+			{Name: "offset", Type: "integer", Description: "Number of events to skip"},
+		},
 		Success: ok((*AuditEventList)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/api-keys", OperationID: "get_api_keys", Tag: "identity",
 		Success: ok((*APIKeyList)(nil)), Errors: commonErrors},
@@ -231,10 +259,19 @@ var Routes = []Route{
 
 	// documents
 	{Method: http.MethodGet, Path: "/api/v1/knowledge-bases/{id}/documents", OperationID: "get_knowledge_bases_id_documents", Tag: "documents",
+		Query: []Param{
+			{Name: "limit", Type: "integer", Description: "Maximum number of documents per page"},
+			{Name: "cursor", Type: "string", Description: "Opaque pagination cursor from the previous page"},
+			{Name: "folder_id", Type: "string", Description: "Filter documents within a folder"},
+			{Name: "tag_ids", Type: "string", Description: "Comma-separated tag IDs (AND filter)"},
+		},
 		Success: ok((*DocumentPage)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/knowledge-bases/{id}/documents", OperationID: "post_knowledge_bases_id_documents", Tag: "documents",
+		Headers: []Param{
+			{Name: "Idempotency-Key", Type: "string", Description: "Optional idempotency token for deduplicating upload retries"},
+		},
 		Request: &RequestBody{ContentType: "multipart/form-data", Schema: (*DocumentUploadRequest)(nil), Required: true},
-		Success: accepted((*DocumentView)(nil)), Errors: commonErrors},
+		Success: accepted((*DocumentView)(nil)), Errors: []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestEntityTooLarge, http.StatusTooManyRequests, http.StatusInternalServerError}},
 	{Method: http.MethodPost, Path: "/api/v1/knowledge-bases/{id}/uploads", OperationID: "post_knowledge_bases_id_uploads", Tag: "documents",
 		Request: jsonBody((*UploadSessionCreateRequest)(nil)), Success: created((*UploadSessionView)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/uploads/{id}", OperationID: "get_uploads_id", Tag: "documents",
@@ -257,6 +294,10 @@ var Routes = []Route{
 	{Method: http.MethodGet, Path: "/api/v1/documents/{id}/content", OperationID: "get_documents_id_content", Tag: "documents",
 		Success: ok((*DocumentPreview)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/documents/{id}/chunks", OperationID: "get_documents_id_chunks", Tag: "documents",
+		Query: []Param{
+			{Name: "limit", Type: "integer", Description: "Maximum number of chunks per page"},
+			{Name: "cursor", Type: "integer", Description: "Chunk ordinal cursor for pagination"},
+		},
 		Success: ok((*ChunkPage)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/documents/{id}/status", OperationID: "get_documents_id_status", Tag: "documents",
 		Success: ok((*DocumentStatus)(nil)), Errors: commonErrors},
@@ -341,7 +382,16 @@ var Routes = []Route{
 	{Method: http.MethodPost, Path: "/api/v1/sessions/{id}/messages", OperationID: "post_sessions_id_messages", Tag: "conversations",
 		Request: jsonBody((*MessageCreateRequest)(nil)), Success: eventStream((*StreamEvent)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/requests/{requestID}/events", OperationID: "get_requests_requestID_events", Tag: "conversations",
-		Success: eventStream((*StreamEvent)(nil)), Errors: commonErrors},
+		Query: []Param{
+			{Name: "stream", Type: "string", Description: "Set to 1 to keep tailing until a terminal event arrives"},
+			{Name: "after", Type: "integer", Description: "Resume after this stream sequence number"},
+		},
+		Headers: []Param{
+			{Name: "Last-Event-ID", Type: "string", Description: "SSE Last-Event-ID header (<requestId>:<sequence>) for reconnect resume"},
+		},
+		Success: eventStream((*StreamEvent)(nil)), Errors: []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError}},
+	{Method: http.MethodPost, Path: "/api/v1/requests/{requestId}/cancel", OperationID: "post_requests_requestId_cancel", Tag: "conversations",
+		Success: ok((*CancelAnswerResponse)(nil)), Errors: []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusInternalServerError}},
 
 	// connectors
 	{Method: http.MethodGet, Path: "/api/v1/connector-types", OperationID: "get_connector_types", Tag: "connectors",
@@ -493,6 +543,9 @@ var Routes = []Route{
 	{Method: http.MethodGet, Path: "/api/v1/access-reviews/export", OperationID: "get_access_reviews_export", Tag: "compliance",
 		Success: binaryBody(), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/access-reviews", OperationID: "get_access_reviews", Tag: "compliance",
+		Query: []Param{
+			{Name: "status", Type: "string", Description: "Filter access review campaigns by status"},
+		},
 		Success: ok((*AccessReviewCampaignList)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/access-reviews", OperationID: "post_access_reviews", Tag: "compliance",
 		Request: jsonBody((*AccessReviewCampaignCreateRequest)(nil)), Success: created((*AccessReviewCampaign)(nil)), Errors: commonErrors},
@@ -519,6 +572,9 @@ var Routes = []Route{
 	{Method: http.MethodPut, Path: "/api/v1/retention-policies", OperationID: "put_retention_policies", Tag: "compliance",
 		Request: jsonBody((*RetentionPolicyUpsertRequest)(nil)), Success: ok((*RetentionPolicy)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/ediscovery/exports", OperationID: "get_ediscovery_exports", Tag: "compliance",
+		Query: []Param{
+			{Name: "status", Type: "string", Description: "Optional filter for eDiscovery export job status"},
+		},
 		Success: ok((*EDiscoveryExportList)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/ediscovery/exports", OperationID: "post_ediscovery_exports", Tag: "compliance",
 		Request: jsonBody((*EDiscoveryExportCreateRequest)(nil)), Success: accepted((*EDiscoveryExport)(nil)), Errors: commonErrors},
@@ -547,6 +603,12 @@ var Routes = []Route{
 	{Method: http.MethodPost, Path: "/api/v1/audit/verify", OperationID: "post_audit_verify", Tag: "compliance",
 		Success: ok((*AuditChainVerifyResponse)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/audit/export", OperationID: "get_audit_export", Tag: "compliance",
+		Query: []Param{
+			{Name: "format", Type: "string", Description: "Export format (json or csv)"},
+			{Name: "from", Type: "string", Description: "RFC3339 inclusive start timestamp"},
+			{Name: "to", Type: "string", Description: "RFC3339 inclusive end timestamp"},
+			{Name: "limit", Type: "integer", Description: "Maximum number of rows to export"},
+		},
 		Success: binaryBody(), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/compliance/status", OperationID: "get_compliance_status", Tag: "compliance",
 		Success: ok((*ComplianceStatus)(nil)), Errors: commonErrors},
@@ -569,10 +631,26 @@ var Routes = []Route{
 
 	// provenance audit enhancement (B18: W3C PROV-O export & point-in-time evidence snapshots)
 	{Method: http.MethodGet, Path: "/api/v1/provenance/answers/{messageId}", OperationID: "get_provenance_answer", Tag: "compliance",
+		Query: []Param{
+			{Name: "includeText", Type: "boolean", Description: "Include chunk text excerpts in provenance nodes"},
+		},
 		Success: ok((*AnswerProvenance)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/provenance/answers/{messageId}/export", OperationID: "get_provenance_answer_export", Tag: "compliance",
+		Query: []Param{
+			{Name: "format", Type: "string", Description: "Export format: jsonld or turtle"},
+			{Name: "includeText", Type: "boolean", Description: "Include chunk text excerpts in exported graph"},
+		},
 		Success: binaryBody(), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/provenance/snapshots", OperationID: "get_provenance_snapshots", Tag: "compliance",
+		Query: []Param{
+			{Name: "at", Type: "string", Required: true, Description: "RFC3339 point-in-time timestamp"},
+			{Name: "format", Type: "string", Description: "Response format: json, jsonld, or turtle"},
+			{Name: "knowledgeBaseId", Type: "string", Description: "Filter snapshot to a single knowledge base"},
+			{Name: "documentId", Type: "string", Description: "Filter snapshot to a single document"},
+			{Name: "limit", Type: "integer", Description: "Maximum number of evidence items to return"},
+			{Name: "offset", Type: "integer", Description: "Pagination offset"},
+			{Name: "includeText", Type: "boolean", Description: "Include chunk text excerpts"},
+		},
 		Success: ok((*PointInTimeSnapshot)(nil)), Errors: commonErrors},
 
 	// department tree & organization principals (B6-d)
@@ -592,4 +670,12 @@ var Routes = []Route{
 		Success: noContent(), Errors: deleteErrors},
 	{Method: http.MethodGet, Path: "/api/v1/identity/groups", OperationID: "get_identity_groups", Tag: "tenant",
 		Success: ok((*IdentityGroupList)(nil)), Errors: commonErrors},
+
+	// OpenAI-compatible facade
+	{Method: http.MethodGet, Path: "/v1/models", OperationID: "get_openai_models", Tag: "openai",
+		Success: ok((*OpenAIModelList)(nil)), Errors: []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusInternalServerError}},
+	{Method: http.MethodPost, Path: "/v1/chat/completions", OperationID: "post_openai_chat_completions", Tag: "openai",
+		Request: jsonBody((*OpenAIChatCompletionRequest)(nil)),
+		Success: ok((*OpenAIChatCompletionResponse)(nil)),
+		Errors:  []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusTooManyRequests, http.StatusGatewayTimeout, http.StatusInternalServerError}},
 }

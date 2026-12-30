@@ -2453,6 +2453,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/requests/{requestId}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/requests/{requestId}/cancel */
+        post: operations["post_requests_requestId_cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/retention-policies": {
         parameters: {
             query?: never;
@@ -3049,6 +3066,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/chat/completions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /v1/chat/completions */
+        post: operations["post_openai_chat_completions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/models": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /v1/models */
+        get: operations["get_openai_models"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3331,6 +3382,12 @@ export interface components {
         BatchDocumentsResult: {
             items?: components["schemas"]["BatchDocumentResult"][];
         };
+        CancelAnswerResponse: {
+            alreadyTerminal: boolean;
+            cancelledLocal?: boolean;
+            requestId: string;
+            status: string;
+        };
         CancelResult: {
             cancelled: boolean;
         };
@@ -3508,6 +3565,7 @@ export interface components {
             default?: unknown;
             descriptionKey?: string;
             domain: string;
+            enum?: string[];
             group?: string;
             impact: string;
             key: string;
@@ -5010,6 +5068,62 @@ export interface components {
             renderable?: boolean;
             source?: string;
         };
+        OpenAIChatChoice: {
+            finish_reason: string;
+            index: number;
+            message: components["schemas"]["OpenAIChatMessage"];
+        };
+        OpenAIChatCompletionRequest: {
+            max_tokens?: number;
+            messages: components["schemas"]["OpenAIChatMessage"][];
+            model: string;
+            rag_options?: components["schemas"]["OpenAIRAGOptions"];
+            stream?: boolean;
+            temperature?: number;
+            user?: string;
+        };
+        OpenAIChatCompletionResponse: {
+            choices: components["schemas"]["OpenAIChatChoice"][];
+            /** Format: int64 */
+            created: number;
+            id: string;
+            model: string;
+            object: string;
+            rag_citations?: components["schemas"]["Citation"][];
+            rag_request_id?: string;
+            rag_session_id?: string;
+            rag_status?: string;
+            usage: components["schemas"]["OpenAIUsage"];
+        };
+        OpenAIChatMessage: {
+            content: string;
+            role: string;
+        };
+        OpenAIModel: {
+            /** Format: int64 */
+            created: number;
+            id: string;
+            object: string;
+            owned_by: string;
+            rag_knowledge_base_id?: string;
+            rag_knowledge_base_name?: string;
+        };
+        OpenAIModelList: {
+            data: components["schemas"]["OpenAIModel"][];
+            object: string;
+        };
+        OpenAIRAGOptions: {
+            include_citations?: boolean;
+            knowledge_base_id?: string;
+            session_id?: string;
+            session_override?: string;
+            tag_ids?: string[];
+        };
+        OpenAIUsage: {
+            completion_tokens: number;
+            prompt_tokens: number;
+            total_tokens: number;
+        };
         OpsMetrics: {
             [key: string]: unknown;
         };
@@ -5961,12 +6075,14 @@ export interface components {
             confidence?: number;
             desc?: boolean;
             documentId?: string;
+            groupBy?: string[];
             header?: string[];
             indexMode?: string;
             matchedRows?: number;
             matchedRules?: string[];
             needsColumn?: boolean;
             notes?: string[];
+            offset?: number;
             operation?: string;
             parseStatus?: string;
             route?: string;
@@ -6413,6 +6529,15 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description Resource state conflict */
+        Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description The caller may not access this resource */
         Forbidden: {
             headers: {
@@ -6422,8 +6547,44 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description Request timed out waiting for a downstream dependency */
+        GatewayTimeout: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description Unexpected server error */
         InternalError: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The requested resource was not found */
+        NotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Request body exceeds size limit */
+        PayloadTooLarge: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Rate limit or quota exceeded */
+        TooManyRequests: {
             headers: {
                 [name: string]: unknown;
             };
@@ -6450,7 +6611,10 @@ export type $defs = Record<string, never>;
 export interface operations {
     get_access_reviews: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Filter access review campaigns by status */
+                status?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6733,7 +6897,22 @@ export interface operations {
     };
     get_audit: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Filter audit events by actor ID */
+                actorId?: string;
+                /** @description Filter audit events by action name */
+                action?: string;
+                /** @description Filter audit events by resource type */
+                resourceType?: string;
+                /** @description Filter audit events by resource ID */
+                resourceId?: string;
+                /** @description Filter by authorization allow/deny outcome */
+                allowed?: boolean;
+                /** @description Maximum number of events to return */
+                limit?: number;
+                /** @description Number of events to skip */
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6757,7 +6936,22 @@ export interface operations {
     };
     get_audit_authorization: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Filter authorization audit events by actor ID */
+                actorId?: string;
+                /** @description Filter authorization audit events by action name */
+                action?: string;
+                /** @description Filter authorization audit events by resource type */
+                resourceType?: string;
+                /** @description Filter authorization audit events by resource ID */
+                resourceId?: string;
+                /** @description Filter by allow/deny decision */
+                allowed?: boolean;
+                /** @description Maximum number of events to return */
+                limit?: number;
+                /** @description Number of events to skip */
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -6781,7 +6975,16 @@ export interface operations {
     };
     get_audit_export: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Export format (json or csv) */
+                format?: string;
+                /** @description RFC3339 inclusive start timestamp */
+                from?: string;
+                /** @description RFC3339 inclusive end timestamp */
+                to?: string;
+                /** @description Maximum number of rows to export */
+                limit?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -7966,7 +8169,12 @@ export interface operations {
     };
     get_documents_id_chunks: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Maximum number of chunks per page */
+                limit?: number;
+                /** @description Chunk ordinal cursor for pagination */
+                cursor?: number;
+            };
             header?: never;
             path: {
                 id: string;
@@ -8361,7 +8569,10 @@ export interface operations {
     };
     get_ediscovery_exports: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional filter for eDiscovery export job status */
+                status?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -8996,7 +9207,16 @@ export interface operations {
     };
     get_knowledge_bases_id_documents: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Maximum number of documents per page */
+                limit?: number;
+                /** @description Opaque pagination cursor from the previous page */
+                cursor?: string;
+                /** @description Filter documents within a folder */
+                folder_id?: string;
+                /** @description Comma-separated tag IDs (AND filter) */
+                tag_ids?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -9023,7 +9243,10 @@ export interface operations {
     post_knowledge_bases_id_documents: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Optional idempotency token for deduplicating upload retries */
+                "Idempotency-Key"?: string;
+            };
             path: {
                 id: string;
             };
@@ -9047,6 +9270,8 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -10972,7 +11197,10 @@ export interface operations {
     };
     get_provenance_answer: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Include chunk text excerpts in provenance nodes */
+                includeText?: boolean;
+            };
             header?: never;
             path: {
                 messageId: string;
@@ -10998,7 +11226,12 @@ export interface operations {
     };
     get_provenance_answer_export: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Export format: jsonld or turtle */
+                format?: string;
+                /** @description Include chunk text excerpts in exported graph */
+                includeText?: boolean;
+            };
             header?: never;
             path: {
                 messageId: string;
@@ -11024,7 +11257,22 @@ export interface operations {
     };
     get_provenance_snapshots: {
         parameters: {
-            query?: never;
+            query: {
+                /** @description RFC3339 point-in-time timestamp */
+                at: string;
+                /** @description Response format: json, jsonld, or turtle */
+                format?: string;
+                /** @description Filter snapshot to a single knowledge base */
+                knowledgeBaseId?: string;
+                /** @description Filter snapshot to a single document */
+                documentId?: string;
+                /** @description Maximum number of evidence items to return */
+                limit?: number;
+                /** @description Pagination offset */
+                offset?: number;
+                /** @description Include chunk text excerpts */
+                includeText?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -11048,8 +11296,16 @@ export interface operations {
     };
     get_requests_requestID_events: {
         parameters: {
-            query?: never;
-            header?: never;
+            query?: {
+                /** @description Set to 1 to keep tailing until a terminal event arrives */
+                stream?: string;
+                /** @description Resume after this stream sequence number */
+                after?: number;
+            };
+            header?: {
+                /** @description SSE Last-Event-ID header (<requestId>:<sequence>) for reconnect resume */
+                "Last-Event-ID"?: string;
+            };
             path: {
                 requestID: string;
             };
@@ -11069,6 +11325,34 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_requests_requestId_cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                requestId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CancelAnswerResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -12437,6 +12721,63 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+        };
+    };
+    post_openai_chat_completions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenAIChatCompletionRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenAIChatCompletionResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            500: components["responses"]["InternalError"];
+            504: components["responses"]["GatewayTimeout"];
+        };
+    };
+    get_openai_models: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenAIModelList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
         };
     };
