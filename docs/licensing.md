@@ -4,7 +4,7 @@
 
 盘点范围：随交付物分发的容器镜像、编译产物、Python 服务（`docreader`、`tablehouse`）与前端构建/静态资源。版本以仓库当前锁定值为准；升级镜像或依赖后必须重新盘点。
 
-**盘点日期：2026-12-30（对应 `v0.14.0`）。** 本次运行环境直接核对：PostgreSQL `17.9`（ParadeDB `v0.22.6-pg17`）、Valkey `8.1.13`（`valkey/valkey:8.1-alpine`，已从 RSALv2/SSPLv1 的 Redis 7.4 迁移至 BSD-3-Clause 的 Valkey）、MinIO `RELEASE.2026-08-04T00-00-00Z`（`pgsty/minio`，镜像内 `/licenses/LICENSE` 已实测核验为 `GNU AGPLv3`）、`docreader`（`tesseract 5.5.0` 与 WPS/PDF Python 依赖）与 `tablehouse`（`duckdb 1.1.3`/`pyarrow 26.0.1` 等）；Keycloak 仍作为本地可选 OIDC fixture，以固定 digest 的镜像 tag `26.0` 为准。
+**盘点日期：2026-12-30（对应 `v0.15.0`）。** 本次运行环境直接核对：PostgreSQL `17.9`（ParadeDB `v0.22.6-pg17`）、Valkey `8.1.13`（`valkey/valkey:8.1-alpine`，已从 RSALv2/SSPLv1 的 Redis 7.4 迁移至 BSD-3-Clause 的 Valkey）、MinIO `RELEASE.2026-08-04T00-00-00Z`（`pgsty/minio`，镜像内 `/licenses/LICENSE` 已实测核验为 `GNU AGPLv3`）、`docreader`（`tesseract 5.5.0` 与 WPS/PDF Python 依赖）与 `tablehouse`（`duckdb 1.1.3`/`pyarrow 26.0.1` 等）；Keycloak 仍作为本地可选 OIDC fixture，以固定 digest 的镜像 tag `26.0` 为准。
 
 ## 1. 高关注组件与交付镜像基线
 
@@ -48,7 +48,7 @@ grep -rn "image:" deploy/docker-compose/ deploy/helm/rag-platform/values.yaml Do
 
 ## 3. 运行版本与可追溯证据
 
-历史基线（2026-11-12 阿里云 ECS，迁移前记录）曾运行 Redis 7.4.12；当前仓库基线（**2026-12-30，`v0.14.0`**）在运行容器中直接核对为：
+历史基线（2026-11-12 阿里云 ECS，迁移前记录）曾运行 Redis 7.4.12；当前仓库基线（**2026-12-30，`v0.15.0`**）在运行容器中直接核对为：
 
 - PostgreSQL：`postgres (PostgreSQL) 17.9 (Debian 17.9-1.pgdg13+1)`（ParadeDB `v0.22.6-pg17`）
 - Valkey：`Valkey server v=8.1.13`（BSD-3-Clause，已替代原 RSALv2/SSPLv1 的 Redis 7.4）
