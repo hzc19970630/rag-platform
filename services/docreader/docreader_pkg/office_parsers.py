@@ -1,12 +1,8 @@
 import copy
-import io
 import os
 import posixpath
-import zipfile
 
 from .shared import (
-    CHART_MAX_POINTS,
-    CHART_MAX_SERIES,
     MAX_BLOCK_CHARS,
     MAX_PPTX_SLIDES,
     MAX_SHAPE_PARAGRAPHS,
@@ -32,7 +28,6 @@ from .shared import (
     _new_ocr_budget,
     _relationships,
     _resolve_target,
-    _source_bytes,
     _stats_add_skipped,
     block,
 )

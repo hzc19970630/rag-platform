@@ -1,28 +1,17 @@
 import base64
-import copy
-import csv
 import hashlib
-import html.parser
-import http.server
 import io
-import json
 import os
 import posixpath
-import queue
 import re
 import sys
 import tempfile
 import threading
-import time
 import zipfile
 import zlib
-from concurrent import futures
 from datetime import date, timedelta
 from xml.etree import ElementTree
 from xml.parsers import expat
-
-import grpc
-from pypdf import PdfReader
 
 try:
     # Pillow can run independently for image normalization; pypdfium2 handles PDF page rasterization.
@@ -380,6 +369,30 @@ def _decode_data_uri_image(uri, max_encoded_chars=4 * MIB):
         return None
 
 
+def _open_flattened_pil_image(payload, max_edge=0, preserve_grayscale=False):
+    """Open an image via Pillow, composite transparency onto white, and clamp max edge."""
+    try:
+        with Image.open(io.BytesIO(payload)) as opened:
+            opened.seek(0)
+            if opened.mode in ("RGBA", "LA") or (opened.mode == "P" and "transparency" in opened.info):
+                rgba = opened.convert("RGBA")
+                image = Image.new("RGB", rgba.size, (255, 255, 255))
+                image.paste(rgba, mask=rgba.split()[-1])
+            elif preserve_grayscale and opened.mode in ("RGB", "L"):
+                image = opened.copy()
+            else:
+                image = opened.convert("RGB")
+    except Exception as error:  # noqa: BLE001
+        raise ValueError("unsupported_corrupt_document") from error
+    if max_edge > 0 and max(image.size) > max_edge:
+        ratio = max_edge / float(max(image.size))
+        image = image.resize(
+            (max(1, int(image.width * ratio)), max(1, int(image.height * ratio))),
+            Image.LANCZOS,
+        )
+    return image
+
+
 def _prepare_vision_image(payload, max_bytes=OCR_PAGE_MAX_BYTES):
     mime_type = _image_mime(payload)
     width, height = _image_size(payload, mime_type)
@@ -393,20 +406,7 @@ def _prepare_vision_image(payload, max_bytes=OCR_PAGE_MAX_BYTES):
         if len(payload) > max_bytes:
             raise ValueError("page_too_large")
         raise ValueError("unsupported_mime_type")
-    try:
-        with Image.open(io.BytesIO(payload)) as opened:
-            opened.seek(0)
-            if opened.mode in ("RGBA", "LA") or (opened.mode == "P" and "transparency" in opened.info):
-                rgba = opened.convert("RGBA")
-                image = Image.new("RGB", rgba.size, (255, 255, 255))
-                image.paste(rgba, mask=rgba.split()[-1])
-            else:
-                image = opened.convert("RGB")
-    except Exception as error:  # noqa: BLE001
-        raise ValueError("unsupported_corrupt_document") from error
-    if max(image.size) > OCR_RENDER_MAX_EDGE:
-        ratio = OCR_RENDER_MAX_EDGE / float(max(image.size))
-        image = image.resize((max(1, int(image.width * ratio)), max(1, int(image.height * ratio))), Image.LANCZOS)
+    image = _open_flattened_pil_image(payload, max_edge=OCR_RENDER_MAX_EDGE, preserve_grayscale=False)
     for scale in (1.0, 0.75, 0.55):
         candidate = image
         if scale < 1.0:

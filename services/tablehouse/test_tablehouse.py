@@ -382,6 +382,274 @@ class TablehouseStatelessTests(unittest.TestCase):
         finally:
             worker.AUTH_TOKEN = ""
 
+    def _asgi_request(self, worker, method, path, body=b"", headers=None):
+        import asyncio
+        import json as _json
+
+        async def _call():
+            raw_headers = [(k.lower().encode("latin-1"), v.encode("utf-8")) for k, v in (headers or {}).items()]
+            sent = []
+            body_sent = False
+
+            async def receive():
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": method,
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": raw_headers,
+            }
+            await worker.app(scope, receive, send)
+            start = next(m for m in sent if m["type"] == "http.response.start")
+            status = start["status"]
+            resp_headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in start.get("headers", [])}
+            payload = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+            return status, _json.loads(payload.decode("utf-8")), resp_headers
+
+        return asyncio.run(_call())
+
+    def test_production_missing_auth_token_fails_closed(self):
+        import json as _json
+
+        worker = load_tablehouse(self.tmp.name)
+        prev_env, prev_token = worker.APP_ENV, worker.AUTH_TOKEN
+        try:
+            worker.APP_ENV = "production"
+            worker.AUTH_TOKEN = ""
+
+            with self.assertRaises(SystemExit):
+                worker._validate_startup_config()
+
+            st_health, _, _ = self._asgi_request(worker, "GET", "/healthz")
+            self.assertEqual(st_health, 200)
+
+            for method, path in (("GET", "/readyz"), ("POST", "/query"), ("POST", "/sql")):
+                st, payload, _ = self._asgi_request(
+                    worker, method, path, body=_json.dumps(self.target).encode("utf-8"),
+                )
+                self.assertEqual(st, 503, f"{method} {path} must fail closed in production without token")
+                self.assertIn("not configured", payload["error"])
+
+            # With token set in production, startup passes and auth is enforced normally.
+            worker.AUTH_TOKEN = "prod-secret"
+            worker._validate_startup_config()
+            st_unauth, _, _ = self._asgi_request(worker, "GET", "/readyz")
+            self.assertEqual(st_unauth, 401)
+            st_auth, _, _ = self._asgi_request(
+                worker, "GET", "/readyz", headers={"Authorization": "Bearer prod-secret"},
+            )
+            self.assertEqual(st_auth, 200)
+
+            # Non-production keeps backward-compatible empty-token behavior.
+            worker.APP_ENV = "development"
+            worker.AUTH_TOKEN = ""
+            worker._validate_startup_config()
+            st_dev, _, _ = self._asgi_request(worker, "GET", "/readyz")
+            self.assertEqual(st_dev, 200)
+        finally:
+            worker.APP_ENV = prev_env
+            worker.AUTH_TOKEN = prev_token
+
+    def test_sql_ast_sandbox_blocks_system_functions_and_internal_views(self):
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["name", "qty"],
+            "column_types": ["string", "int"],
+            "row_start": 2,
+            "rows": [["alpha", "10"], ["beta", "20"]],
+            "parsed_rows": 2,
+            "sheet_done": True,
+        })
+
+        blocked_queries = [
+            "SELECT * FROM duckdb_settings()",
+            "SELECT * FROM pragma_version()",
+            "SELECT * FROM pg_catalog.pg_tables",
+            "SELECT * FROM sqlite_master",
+            "SELECT * FROM read_parquet('/tmp/a.parquet')",
+            "SELECT * FROM parquet_metadata('/tmp/a.parquet')",
+            "SELECT * FROM glob('*')",
+            "SELECT * FROM range(1000000)",
+            "SELECT * FROM generate_series(1, 100)",
+            "SELECT repeat('A', 10000000)",
+            "SELECT repeat('A', 10) FROM t",
+            "SELECT current_setting('memory_limit') FROM t",
+            "SELECT * FROM __sheet",
+            "SELECT (SELECT count(*) FROM __sheet) FROM t",
+            "WITH __sheet AS (SELECT 1 AS x) SELECT * FROM __sheet",
+            "SELECT * FROM '/etc/passwd'",
+            "SELECT * FROM main.t",
+            "SELECT * FROM query_table('__sheet')",
+        ]
+        for sql in blocked_queries:
+            with self.assertRaises(worker.RequestError, msg=f"expected block for: {sql}") as ctx:
+                worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(ctx.exception.status, 400, sql)
+
+        # Valid CTEs, self-joins, and string literals mentioning blocked names still work.
+        cte_res = worker._run_sql({
+            **self.target,
+            "sql": (
+                "WITH summary AS (SELECT name, TRY_CAST(qty AS INT) AS q FROM t) "
+                "SELECT name, q FROM summary WHERE name <> 'duckdb_settings()' ORDER BY q DESC"
+            ),
+        })
+        self.assertEqual(cte_res["rows"], [["beta", 20], ["alpha", 10]])
+
+        join_res = worker._run_sql({
+            **self.target,
+            "sql": "SELECT a.name FROM t AS a JOIN t AS b ON a.name = b.name ORDER BY a.name ASC",
+        })
+        self.assertEqual(join_res["rows"], [["alpha"], ["beta"]])
+
+        # Parameterized queries remain supported and _sql_connection sets max_temp_directory_size.
+        param_res = worker._run_sql({
+            **self.target,
+            "sql": "SELECT name FROM t WHERE name = ?",
+            "params": ["beta"],
+        })
+        self.assertEqual(param_res["rows"], [["beta"]])
+
+        prefix = worker._prefix(self.target)
+        manifest = worker._read_manifest(prefix, self.target["sheet"])
+        dataset = worker._sheet_dataset(prefix, self.target["sheet"], manifest)
+        conn = worker._sql_connection(manifest, dataset)
+        try:
+            temp_cap = str(conn.execute("SELECT current_setting('max_temp_directory_size')").fetchone()[0])
+            self.assertNotEqual(temp_cap.strip(), "")
+            self.assertNotIn("0B", temp_cap)
+        finally:
+            conn.close()
+
+    def test_sql_cell_truncation_response_bytes_cap_and_bounded_request_bodies(self):
+        import json as _json
+
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["name", "payload"],
+            "column_types": ["string", "string"],
+            "row_start": 2,
+            "rows": [[f"r{i}", "X" * 300] for i in range(10)],
+            "parsed_rows": 10,
+            "sheet_done": True,
+        })
+
+        # 1. Per-cell max character cap truncates oversized cells cleanly.
+        prev_cell_cap = worker.SQL_MAX_CELL_CHARS
+        prev_resp_cap = worker.SQL_MAX_RESPONSE_BYTES
+        try:
+            worker.SQL_MAX_CELL_CHARS = 100
+            res_cell = worker._run_sql({
+                **self.target,
+                "sql": "SELECT name, lpad(payload, 500, 'Z') AS big FROM t ORDER BY name LIMIT 2",
+            })
+            self.assertTrue(res_cell["truncated"])
+            self.assertEqual(len(res_cell["rows"][0][1]), 100)
+
+            # 2. Total serialized response byte budget stops streaming via fetchmany() cleanly.
+            worker.SQL_MAX_CELL_CHARS = 8192
+            worker.SQL_MAX_RESPONSE_BYTES = 1000
+            res_bytes = worker._run_sql({
+                **self.target,
+                "sql": "SELECT name, payload FROM t ORDER BY name",
+                "limit": 10,
+            })
+            self.assertTrue(res_bytes["truncated"])
+            self.assertGreater(res_bytes["returnedRows"], 0)
+            self.assertLess(res_bytes["returnedRows"], 10)
+            self.assertEqual(res_bytes["rowCount"], 10)
+
+            # 3. Single row exceeding SQL_MAX_RESPONSE_BYTES fails cleanly with 413.
+            worker.SQL_MAX_RESPONSE_BYTES = 50
+            with self.assertRaises(worker.RequestError) as ctx_413:
+                worker._run_sql({
+                    **self.target,
+                    "sql": "SELECT name, payload FROM t LIMIT 1",
+                })
+            self.assertEqual(ctx_413.exception.status, 413)
+        finally:
+            worker.SQL_MAX_CELL_CHARS = prev_cell_cap
+            worker.SQL_MAX_RESPONSE_BYTES = prev_resp_cap
+
+        # 4. /query and /sql enforce MAX_CONTROL_BODY_BYTES via _read_bounded_json (413) and work when within cap.
+        prev_ctrl_cap = worker.MAX_CONTROL_BODY_BYTES
+        try:
+            valid_sql_body = _json.dumps({**self.target, "sql": "SELECT count(*) AS c FROM t"}).encode("utf-8")
+            st_ok, body_ok, _ = self._asgi_request(
+                worker, "POST", "/sql", body=valid_sql_body, headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_ok, 200)
+            self.assertEqual(body_ok["rows"], [[10]])
+
+            valid_q_body = _json.dumps({**self.target, "limit": 2}).encode("utf-8")
+            st_q_ok, body_q_ok, _ = self._asgi_request(
+                worker, "POST", "/query", body=valid_q_body, headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(st_q_ok, 200)
+            self.assertEqual(body_q_ok["matchedRows"], 10)
+
+            worker.MAX_CONTROL_BODY_BYTES = 64
+            big_body = _json.dumps({**self.target, "sql": "SELECT * FROM t -- " + ("x" * 200)}).encode("utf-8")
+            for endpoint in ("/query", "/sql"):
+                st_413, body_413, _ = self._asgi_request(
+                    worker, "POST", endpoint, body=big_body, headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st_413, 413, endpoint)
+                self.assertIn("too large", body_413["error"])
+        finally:
+            worker.MAX_CONTROL_BODY_BYTES = prev_ctrl_cap
+
+    def test_manifest_authoritative_parts_ignores_orphan_parquet_and_supports_fallback(self):
+        import json as _json
+
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["item", "amount"],
+            "column_types": ["string", "int"],
+            "row_start": 2,
+            "rows": [["apple", "10"], ["banana", "20"]],
+            "parsed_rows": 2,
+            "sheet_done": True,
+        })
+
+        # Drop an orphaned parquet file into the sheet directory WITHOUT updating _manifest.json.
+        prefix = worker._prefix(self.target)
+        sheet_path = worker._sheet_prefix(prefix, self.target["sheet"])
+        worker._write_batch_part(sheet_path, 999, [["orphan_row", "9999"]], ["item", "amount"], ["string", "int"])
+
+        queried = worker._query({**self.target, "limit": 10})
+        self.assertEqual(queried["matchedRows"], 2)
+        self.assertEqual([r["cells"]["item"] for r in queried["rows"]], ["apple", "banana"])
+
+        sql_res = worker._run_sql({**self.target, "sql": "SELECT item FROM t ORDER BY item ASC"})
+        self.assertEqual(sql_res["rows"], [["apple"], ["banana"]])
+
+        # Legacy manifest without "parts" key falls back gracefully to scanning the directory.
+        manifest_path = worker._object_path(f"{sheet_path}/_manifest.json")
+        manifest = worker._read_manifest(prefix, self.target["sheet"])
+        manifest.pop("parts", None)
+        with worker.FILESYSTEM.open_output_stream(manifest_path) as stream:
+            stream.write(_json.dumps(manifest).encode("utf-8"))
+
+        fallback_res = worker._run_sql({**self.target, "sql": "SELECT item FROM t ORDER BY item ASC"})
+        self.assertEqual(fallback_res["rows"], [["apple"], ["banana"], ["orphan_row"]])
+
 
 if __name__ == "__main__":
     unittest.main()

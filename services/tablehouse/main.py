@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import io
 import json
 import math
 import os
@@ -43,9 +42,11 @@ def _endpoint_override():
 
 BUCKET = os.getenv("S3_BUCKET", "rag-platform-local")
 ROOT_PREFIX = os.getenv("TABLEHOUSE_S3_PREFIX", "tablehouse").strip().strip("/") or "tablehouse"
+APP_ENV = os.getenv("APP_ENV", "development").strip().lower() or "development"
 ROW_GROUP_ROWS = max(1000, _env_int("TABLEHOUSE_ROW_GROUP_ROWS", 100000))
 QUERY_TIMEOUT_SECONDS = max(1, _env_int("TABLEHOUSE_QUERY_TIMEOUT_SECONDS", 10))
 MEMORY_MB = max(128, _env_int("TABLEHOUSE_MEMORY_MB", 1024))
+MAX_TEMP_MB = max(16, _env_int("TABLEHOUSE_MAX_TEMP_MB", 128))
 MAX_CONCURRENCY = max(1, _env_int("TABLEHOUSE_MAX_CONCURRENCY", 2))
 MAX_MATERIALIZE_CONCURRENCY = max(1, _env_int("TABLEHOUSE_MAX_MATERIALIZE_CONCURRENCY", MAX_CONCURRENCY))
 MAX_MATERIALIZE_BODY_BYTES = max(1024 * 1024, _env_int("TABLEHOUSE_MAX_MATERIALIZE_BODY_BYTES", 32 * 1024 * 1024))
@@ -55,14 +56,53 @@ MAX_SHEET_ROWS = max(1, _env_int("TABLEHOUSE_MAX_SHEET_ROWS", 5000000))
 SQL_MAX_ROWS = max(1, _env_int("TABLEHOUSE_SQL_MAX_ROWS", 500))
 SQL_MAX_LENGTH = max(200, _env_int("TABLEHOUSE_SQL_MAX_LENGTH", 8000))
 SQL_TIMEOUT_SECONDS = max(1, _env_int("TABLEHOUSE_SQL_TIMEOUT_SECONDS", QUERY_TIMEOUT_SECONDS))
+SQL_MAX_CELL_CHARS = max(64, _env_int("TABLEHOUSE_SQL_MAX_CELL_CHARS", 8192))
+SQL_MAX_RESPONSE_BYTES = max(1024, _env_int("TABLEHOUSE_SQL_MAX_RESPONSE_BYTES", 4 * 1024 * 1024))
+SQL_FETCH_BATCH_SIZE = 64
 SQL_MAX_PARAMS = 32
 SCHEMA_VERSION = 1
 
 ROW_NUMBER_FIELD = "__row_number"
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
-INT_VALUE = re.compile(r"^[+-]?\d+$")
 LEADING_COMMENTS = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.S)
 SELECT_STATEMENT = re.compile(r"^(?i:select|with)\b")
+SQL_FORBIDDEN_FUNC_PREFIXES = (
+    "duckdb_",
+    "pragma_",
+    "pg_",
+    "sqlite_",
+    "read_",
+    "parquet_",
+    "iceberg_",
+    "delta_",
+    "http_",
+    "s3_",
+)
+SQL_FORBIDDEN_FUNCS = frozenset({
+    "glob",
+    "range",
+    "generate_series",
+    "repeat",
+    "repeat_row",
+    "current_setting",
+    "set_setting",
+    "getenv",
+    "query",
+    "query_table",
+    "sniff_csv",
+    "test_all_types",
+    "test_vector_types",
+    "version",
+    "current_database",
+    "current_catalog",
+    "current_schema",
+    "current_schemas",
+    "checkpoint",
+    "force_checkpoint",
+})
+
+_PARSER_LOCK = threading.Lock()
+_PARSER_CONN = None
 
 def _s3_default_metadata():
     mode = os.getenv("S3_SSE_MODE", "none").strip().lower()
@@ -106,22 +146,38 @@ MATERIALIZE_SLOTS = threading.BoundedSemaphore(MAX_MATERIALIZE_CONCURRENCY)
 app = FastAPI(title="tablehouse", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+def _is_production():
+    return (APP_ENV or "").strip().lower() in ("production", "prod")
+
+
+def _validate_startup_config():
+    if _is_production() and not AUTH_TOKEN:
+        raise SystemExit("TABLEHOUSE_AUTH_TOKEN is required when APP_ENV=production")
+
+
 @app.middleware("http")
 async def bearer_auth_middleware(request: Request, call_next):
+    is_healthz = request.method == "GET" and request.url.path == "/healthz"
     token = AUTH_TOKEN
-    if token and not (request.method == "GET" and request.url.path == "/healthz"):
-        auth_header = request.headers.get("authorization", "")
-        scheme, _, supplied = auth_header.partition(" ")
-        if (
-            scheme.lower() != "bearer"
-            or not supplied
-            or not hmac.compare_digest(supplied.strip().encode("utf-8"), token.encode("utf-8"))
-        ):
+    if not is_healthz:
+        if not token and _is_production():
             return JSONResponse(
-                status_code=401,
-                content={"error": "unauthorized"},
-                headers={"WWW-Authenticate": "Bearer"},
+                status_code=503,
+                content={"error": "tablehouse auth token not configured in production"},
             )
+        if token:
+            auth_header = request.headers.get("authorization", "")
+            scheme, _, supplied = auth_header.partition(" ")
+            if (
+                scheme.lower() != "bearer"
+                or not supplied
+                or not hmac.compare_digest(supplied.strip().encode("utf-8"), token.encode("utf-8"))
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "unauthorized"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
     return await call_next(request)
 
 
@@ -329,6 +385,33 @@ def _quote(identifier):
     return '"' + identifier.replace('"', '""') + '"'
 
 
+def _manifest_part_paths(sheet_path, manifest):
+    raw_parts = manifest.get("parts")
+    if not isinstance(raw_parts, list) or not raw_parts:
+        return None
+    paths = []
+    for item in raw_parts:
+        name = item.get("name", "") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+        name = name.strip()
+        if not name or "/" in name or "\\" in name or ".." in name:
+            raise RequestError(400, "invalid manifest part")
+        paths.append(_object_path(f"{sheet_path}/{name}"))
+    return paths
+
+
+def _sheet_dataset(prefix, sheet, manifest):
+    sheet_path = _sheet_prefix(prefix, sheet)
+    part_paths = _manifest_part_paths(sheet_path, manifest)
+    if part_paths is not None:
+        return ds.dataset(part_paths, filesystem=FILESYSTEM, format="parquet")
+    return ds.dataset(
+        _object_path(sheet_path),
+        filesystem=FILESYSTEM,
+        format="parquet",
+        exclude_invalid_files=True,
+    )
+
+
 def _query(body):
     prefix = _prefix(body)
     sheet = body.get("sheet") or "default"
@@ -338,12 +421,9 @@ def _query(body):
     header = manifest["header"]
     column_types = manifest["column_types"]
     index_by_name = {name: index for index, name in enumerate(header)}
-    if not manifest.get("parts"):
+    if "parts" in manifest and not manifest["parts"]:
         return {"header": header, "totalRows": manifest.get("rows", 0), "matchedRows": 0, "rows": []}
-    dataset = ds.dataset(
-        _object_path(_sheet_prefix(prefix, sheet)),
-        filesystem=FILESYSTEM, format="parquet", exclude_invalid_files=True,
-    )
+    dataset = _sheet_dataset(prefix, sheet, manifest)
     filters = body.get("filters") or []
     where_clauses = []
     where_params = []
@@ -384,6 +464,7 @@ def _query(body):
         connection.execute(f"SET memory_limit='{MEMORY_MB}MB'")
         connection.execute("SET threads=2")
         connection.execute("SET temp_directory='/tmp'")
+        connection.execute(f"SET max_temp_directory_size='{MAX_TEMP_MB}MB'")
         connection.execute("SET autoinstall_known_extensions=false")
         connection.execute("SET autoload_known_extensions=false")
         connection.execute("SET enable_external_access=false")
@@ -436,18 +517,140 @@ def _sql_columns(header):
     return names
 
 
-def _json_value(value):
-    if value is None or isinstance(value, (str, bool, int)):
+def _json_value(value, max_cell_chars=None):
+    if value is None or isinstance(value, (bool, int)):
         return value
+    if isinstance(value, str):
+        return value[:max_cell_chars] if max_cell_chars and len(value) > max_cell_chars else value
     if isinstance(value, float):
         return None if math.isnan(value) or math.isinf(value) else value
     if isinstance(value, Decimal):
-        return float(value) if value.is_finite() else str(value)
+        if value.is_finite():
+            return float(value)
+        text = str(value)
+        return text[:max_cell_chars] if max_cell_chars and len(text) > max_cell_chars else text
     if isinstance(value, (datetime, date, clock_time)):
         return value.isoformat()
     if isinstance(value, (bytes, bytearray)):
+        if max_cell_chars:
+            max_bytes = (max_cell_chars + 1) // 2
+            return bytes(value[:max_bytes]).hex()[:max_cell_chars]
         return bytes(value).hex()
-    return str(value)
+    text = str(value)
+    return text[:max_cell_chars] if max_cell_chars and len(text) > max_cell_chars else text
+
+
+def _json_cell(value, max_cell_chars):
+    if isinstance(value, str):
+        if len(value) > max_cell_chars:
+            return value[:max_cell_chars], True
+        return value, False
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) * 2 > max_cell_chars:
+            max_bytes = (max_cell_chars + 1) // 2
+            return bytes(value[:max_bytes]).hex()[:max_cell_chars], True
+        return bytes(value).hex(), False
+    converted = _json_value(value)
+    if isinstance(converted, str) and len(converted) > max_cell_chars:
+        return converted[:max_cell_chars], True
+    return converted, False
+
+
+def _get_parser_connection():
+    global _PARSER_CONN
+    if _PARSER_CONN is None:
+        conn = duckdb.connect()
+        conn.execute("SET memory_limit='64MB'")
+        conn.execute("SET threads=1")
+        conn.execute("SET autoinstall_known_extensions=false")
+        conn.execute("SET autoload_known_extensions=false")
+        conn.execute("SET enable_external_access=false")
+        _PARSER_CONN = conn
+    return _PARSER_CONN
+
+
+def _parse_sql_ast(sql):
+    global _PARSER_CONN
+    with _PARSER_LOCK:
+        try:
+            conn = _get_parser_connection()
+            raw = conn.execute("SELECT json_serialize_sql(CAST(? AS VARCHAR))", [sql]).fetchone()[0]
+        except Exception as error:  # noqa: BLE001
+            if _PARSER_CONN is not None:
+                try:
+                    _PARSER_CONN.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                _PARSER_CONN = None
+            raise RequestError(400, f"invalid sql: {str(error)[:160]}") from error
+    try:
+        ast = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise RequestError(400, f"invalid sql ast: {str(error)[:120]}") from error
+    if ast.get("error"):
+        raise RequestError(400, f"invalid sql: {str(ast.get('error_message', ''))[:160]}")
+    return ast
+
+
+def _is_forbidden_function(name):
+    if name in SQL_FORBIDDEN_FUNCS:
+        return True
+    return any(name.startswith(prefix) for prefix in SQL_FORBIDDEN_FUNC_PREFIXES)
+
+
+def _validate_ast_node(node, active_ctes, depth=0):
+    if depth > 128:
+        raise RequestError(400, "sql nesting is too deep")
+    if isinstance(node, list):
+        for item in node:
+            _validate_ast_node(item, active_ctes, depth + 1)
+        return
+    if not isinstance(node, dict):
+        return
+
+    next_ctes = active_ctes
+    cte_map = node.get("cte_map")
+    if isinstance(cte_map, dict) and isinstance(cte_map.get("map"), list):
+        local_ctes = set(active_ctes)
+        for entry in cte_map["map"]:
+            if not isinstance(entry, dict):
+                continue
+            cte_name = str(entry.get("key") or "").strip().lower()
+            if cte_name == "__sheet":
+                raise RequestError(400, "disallowed table reference: __sheet")
+            if cte_name:
+                local_ctes.add(cte_name)
+            _validate_ast_node(entry.get("value"), frozenset(local_ctes), depth + 1)
+        next_ctes = frozenset(local_ctes)
+
+    node_type = node.get("type")
+    if node_type == "BASE_TABLE":
+        catalog = str(node.get("catalog_name") or "").strip().lower()
+        schema = str(node.get("schema_name") or "").strip().lower()
+        table = str(node.get("table_name") or "").strip().lower()
+        if catalog or schema:
+            raise RequestError(400, f"disallowed qualified table reference: {table or schema or catalog}")
+        if table == "__sheet":
+            raise RequestError(400, "disallowed table reference: __sheet")
+        if table != "t" and table not in next_ctes:
+            raise RequestError(400, f"disallowed table reference: {table}")
+    elif node_type == "TABLE_FUNCTION":
+        fn = node.get("function") if isinstance(node.get("function"), dict) else {}
+        fn_name = str(fn.get("function_name") or "").strip().lower() or "table_function"
+        raise RequestError(400, f"disallowed table function: {fn_name}")
+    elif node_type == "FUNCTION" and node.get("class") == "FUNCTION":
+        fn_catalog = str(node.get("catalog") or "").strip().lower()
+        fn_schema = str(node.get("schema") or "").strip().lower()
+        fn_name = str(node.get("function_name") or "").strip().lower()
+        if fn_catalog or (fn_schema and fn_schema != "main"):
+            raise RequestError(400, f"disallowed function schema: {fn_schema or fn_catalog}.{fn_name}")
+        if _is_forbidden_function(fn_name):
+            raise RequestError(400, f"disallowed function: {fn_name}")
+
+    for key, value in node.items():
+        if key == "cte_map":
+            continue
+        _validate_ast_node(value, next_ctes, depth + 1)
 
 
 def _validate_sql(raw):
@@ -469,7 +672,13 @@ def _validate_sql(raw):
     # the leading keyword must be checked on the original text.
     if not SELECT_STATEMENT.match(LEADING_COMMENTS.sub("", sql)):
         raise RequestError(400, "only SELECT statements are allowed")
-    return statement.query.strip().rstrip(";").strip()
+    cleaned = statement.query.strip().rstrip(";").strip()
+    ast = _parse_sql_ast(cleaned)
+    ast_statements = ast.get("statements") or []
+    if len(ast_statements) != 1:
+        raise RequestError(400, "exactly one statement is allowed")
+    _validate_ast_node(ast_statements[0], frozenset())
+    return cleaned
 
 
 def _sql_params(body):
@@ -495,6 +704,7 @@ def _sql_connection(manifest, dataset):
         connection.execute(f"SET memory_limit='{MEMORY_MB}MB'")
         connection.execute("SET threads=2")
         connection.execute("SET temp_directory='/tmp'")
+        connection.execute(f"SET max_temp_directory_size='{MAX_TEMP_MB}MB'")
         connection.execute("SET autoinstall_known_extensions=false")
         connection.execute("SET autoload_known_extensions=false")
         connection.execute("SET disabled_filesystems='LocalFileSystem,HTTPFileSystem,S3FileSystem'")
@@ -509,7 +719,7 @@ def _run_sql(body):
     prefix = _prefix(body)
     sheet = body.get("sheet") or "default"
     manifest = _read_manifest(prefix, sheet)
-    if manifest is None or not manifest.get("parts"):
+    if manifest is None or ("parts" in manifest and not manifest["parts"]):
         raise RequestError(404, "table parquet not materialized")
     sql = _validate_sql(body.get("sql"))
     params = _sql_params(body)
@@ -519,10 +729,7 @@ def _run_sql(body):
     except (TypeError, ValueError):
         limit = 100
     limit = max(1, min(limit, SQL_MAX_ROWS))
-    dataset = ds.dataset(
-        _object_path(_sheet_prefix(prefix, sheet)),
-        filesystem=FILESYSTEM, format="parquet", exclude_invalid_files=True,
-    )
+    dataset = _sheet_dataset(prefix, sheet, manifest)
     connection = _sql_connection(manifest, dataset)
     started = time.monotonic()
     wrapped_sql = f"(\n{sql}\n) AS __q"
@@ -537,14 +744,42 @@ def _run_sql(body):
             else:
                 result = conn.execute(f"SELECT * FROM {wrapped_sql} LIMIT {limit + 1}", params)
                 columns = [{"name": item[0], "type": str(item[1] or "").upper()} for item in result.description or []]
-                fetched = result.fetchall()
-                truncated = len(fetched) > limit
-                if truncated:
-                    fetched = fetched[:limit]
+                rows = []
+                row_truncated = False
+                cell_truncated = False
+                response_bytes = 0
+                max_cell_chars = max(1, SQL_MAX_CELL_CHARS)
+                max_response_bytes = max(1, SQL_MAX_RESPONSE_BYTES)
+                while len(rows) <= limit:
+                    remaining_to_fetch = (limit + 1) - len(rows)
+                    batch = result.fetchmany(min(SQL_FETCH_BATCH_SIZE, remaining_to_fetch))
+                    if not batch:
+                        break
+                    for raw_row in batch:
+                        if len(rows) >= limit:
+                            row_truncated = True
+                            break
+                        converted = []
+                        for value in raw_row:
+                            cell, was_cut = _json_cell(value, max_cell_chars)
+                            if was_cut:
+                                cell_truncated = True
+                            converted.append(cell)
+                        row_size = len(json.dumps(converted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+                        if rows and response_bytes + row_size > max_response_bytes:
+                            row_truncated = True
+                            break
+                        if not rows and row_size > max_response_bytes:
+                            raise RequestError(413, "sql result exceeds maximum response size")
+                        rows.append(converted)
+                        response_bytes += row_size
+                    if row_truncated:
+                        break
+                if row_truncated:
                     total = int(conn.execute(f"SELECT count(*) FROM {wrapped_sql}", params).fetchone()[0] or 0)
                 else:
-                    total = len(fetched)
-                rows = [[_json_value(value) for value in row] for row in fetched]
+                    total = len(rows)
+                truncated = row_truncated or cell_truncated
         return {
             "columns": columns, "rows": rows, "preview": preview,
             "rowCount": total, "returnedRows": len(rows), "truncated": truncated,
@@ -715,12 +950,13 @@ async def materialize_clear(request: Request):
 
 
 @app.post("/query")
-def query(body: dict):
+async def query(request: Request):
     try:
         if not QUERY_SLOTS.acquire(blocking=False):
             return JSONResponse(status_code=429, content={"error": "tablehouse busy"})
         try:
-            return _query(body)
+            body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
+            return await run_in_threadpool(_query, body)
         finally:
             QUERY_SLOTS.release()
     except RequestError as error:
@@ -730,12 +966,13 @@ def query(body: dict):
 
 
 @app.post("/sql")
-def sql_query(body: dict):
+async def sql_query(request: Request):
     try:
         if not QUERY_SLOTS.acquire(blocking=False):
             return JSONResponse(status_code=429, content={"error": "tablehouse busy"})
         try:
-            return _run_sql(body)
+            body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
+            return await run_in_threadpool(_run_sql, body)
         finally:
             QUERY_SLOTS.release()
     except RequestError as error:
@@ -761,6 +998,7 @@ def store_stats(tenant: str, knowledge_base: str, document: str, version: str):
 if __name__ == "__main__":
     import uvicorn
 
+    _validate_startup_config()
     port = _env_int("TABLEHOUSE_PORT", 8088)
     started = time.time()
     uvicorn.run(app, host="0.0.0.0", port=port, log_level=os.getenv("TABLEHOUSE_LOG_LEVEL", "info"))

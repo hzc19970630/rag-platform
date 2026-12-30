@@ -5,13 +5,17 @@ and pluggable offline CPU OCR (Tesseract 5, zero network access).
 
 import io
 import math
+import os
 import struct
 import sys
 import unittest
 import zipfile
 
-sys.path.insert(0, "/app")
-sys.path.insert(0, "/app/generated")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+if os.path.isdir("/app/generated") and "/app/generated" not in sys.path:
+    sys.path.append("/app/generated")
 
 from PIL import Image, ImageDraw, ImageFont  # type: ignore
 

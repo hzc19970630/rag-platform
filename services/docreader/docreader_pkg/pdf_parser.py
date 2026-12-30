@@ -16,6 +16,8 @@ from .shared import (
     _STATS,
     _collapse,
     _emit_media_ocr,
+    _image_mime,
+    _image_size,
     _new_ocr_budget,
     _ocr_budget_remaining,
     _source_bytes,
@@ -28,6 +30,88 @@ from .table_parsers import _emit_structured_table
 WIDE_GAP_RE = re.compile(r" {4,}")
 PIPE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$")
 PIPE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*$")
+SCANNED_PAGE_MAX_TEXT_CHARS = 20
+SCANNED_IMAGE_MIN_EDGE = 200
+SCANNED_IMAGE_MIN_AREA = 40_000
+
+
+def _xobject_has_large_image(resources, min_edge, min_area, depth=0, seen=None):
+    if resources is None or depth > 4:
+        return False
+    if seen is None:
+        seen = set()
+    try:
+        res_obj = resources.get_object() if hasattr(resources, "get_object") else resources
+    except Exception:  # noqa: BLE001
+        return False
+    if not hasattr(res_obj, "get"):
+        return False
+    res_id = id(res_obj)
+    if res_id in seen:
+        return False
+    seen.add(res_id)
+    try:
+        xobjects = res_obj.get("/XObject")
+        if xobjects is None:
+            return False
+        xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+        items = xobjects.values() if hasattr(xobjects, "values") else ()
+    except Exception:  # noqa: BLE001
+        return False
+    for ref in items:
+        try:
+            obj = ref.get_object() if hasattr(ref, "get_object") else ref
+            subtype = str(obj.get("/Subtype", ""))
+            if subtype == "/Image":
+                width = int(obj.get("/Width", 0) or 0)
+                height = int(obj.get("/Height", 0) or 0)
+                if max(width, height) >= min_edge and width * height >= min_area:
+                    return True
+            elif subtype == "/Form":
+                if _xobject_has_large_image(obj.get("/Resources"), min_edge, min_area, depth + 1, seen):
+                    return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def _page_has_large_image(page, min_edge=SCANNED_IMAGE_MIN_EDGE, min_area=SCANNED_IMAGE_MIN_AREA):
+    """Return True when the PDF page embeds a large raster image (typical of scans)."""
+    try:
+        if hasattr(page, "get") and _xobject_has_large_image(page.get("/Resources"), min_edge, min_area):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        raw_images = list(getattr(page, "images", []) or [])
+    except Exception:  # noqa: BLE001
+        raw_images = []
+    for image_file in raw_images:
+        pil_img = getattr(image_file, "image", None)
+        if pil_img is not None and hasattr(pil_img, "size"):
+            width, height = pil_img.size
+            if max(width, height) >= min_edge and width * height >= min_area:
+                return True
+        data = getattr(image_file, "data", b"") or b""
+        if not data:
+            continue
+        try:
+            mime = _image_mime(data)
+            width, height = _image_size(data, mime)
+            if max(width, height) >= min_edge and width * height >= min_area:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _is_scanned_pdf_page(page, plain_text):
+    """Treat pages with no text OR only tiny watermark/page-number artifacts plus
+    a large embedded image as scanned pages requiring full-page OCR."""
+    compact = re.sub(r"\s+", "", plain_text or "")
+    if not compact:
+        return True
+    return len(compact) < SCANNED_PAGE_MAX_TEXT_CHARS and _page_has_large_image(page)
 
 
 def _render_ocr_page(document, page_index):
@@ -326,7 +410,7 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
                 break
             page_number = page_index + 1
             plain_text = (page.extract_text() or "").strip()
-            if plain_text:
+            if plain_text and not _is_scanned_pdf_page(page, plain_text):
                 try:
                     layout_text = page.extract_text(extraction_mode="layout") or ""
                 except Exception:  # noqa: BLE001
@@ -432,7 +516,7 @@ def render_pdf_page(source, target_page, purpose="preview"):
 
         page = reader.pages[page_index]
         plain_text = (page.extract_text() or "").strip()
-        if not plain_text:
+        if _is_scanned_pdf_page(page, plain_text):
             if document is None:
                 raise ValueError("render_failed")
             try:

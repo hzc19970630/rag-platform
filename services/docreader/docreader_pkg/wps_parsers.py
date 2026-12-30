@@ -103,7 +103,10 @@ def _read_ole_stream(ole, name, max_bytes=MAX_PART_BYTES):
     if size > max_bytes:
         raise ValueError("document_too_complex")
     with ole.openstream(name) as stream:
-        return stream.read(max_bytes + 1)
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("document_too_complex")
+    return data
 
 
 def _check_ole_not_encrypted(ole):

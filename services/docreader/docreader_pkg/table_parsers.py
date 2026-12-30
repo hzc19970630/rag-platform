@@ -1,11 +1,9 @@
 import csv
 import hashlib
 import io
-import json
 import os
 import posixpath
 import re
-import zipfile
 from xml.etree import ElementTree
 
 from .shared import (
@@ -37,13 +35,11 @@ from .shared import (
     _normalize_table_headers,
     _relationships,
     _shared_strings,
-    _source_bytes,
     _stats_add,
     _stats_add_sheet,
     _stats_add_skipped,
     _style_date_flags,
     _table_cell,
-    _xml,
     block,
     docreader_pb2,
 )

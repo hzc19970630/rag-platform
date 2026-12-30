@@ -1,13 +1,12 @@
 import html.parser
 import re
 
+from . import shared as _shared
 from .shared import (
     HTML_BLOCK_TAGS,
     HTML_HEADING_TAGS,
     HTML_SKIP_TAGS,
-    MAX_BLOCK_CHARS,
     MAX_HTML_BYTES,
-    MAX_TOTAL_BLOCKS,
     META_CHARSET,
     _STATS,
     _collapse,
@@ -72,6 +71,23 @@ def _process_markdown_images(line, heading_path, ocr_sink, ocr_budget, image_cou
     return cleaned, skipped
 
 
+def _max_total_blocks():
+    return max(1, int(getattr(_shared, "MAX_TOTAL_BLOCKS", 20000)))
+
+
+def _max_block_chars():
+    return max(1, int(getattr(_shared, "MAX_BLOCK_CHARS", 8000)))
+
+
+def _decode_text(content):
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return content.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return content.decode("utf-8", errors="replace")
+
+
 def parse_markdown(source, ocr_sink=None):
     content = _source_bytes(source)
     blocks, heading, offset = [], [], 0
@@ -79,27 +95,53 @@ def parse_markdown(source, ocr_sink=None):
     image_counter = [0]
     external_skipped = 0
     in_fence = False
-    for index, raw in enumerate(content.decode("utf-8-sig").splitlines(keepends=True)):
+    truncated = False
+    max_blocks = _max_total_blocks()
+    max_chars = _max_block_chars()
+    for index, raw in enumerate(_decode_text(content).splitlines(keepends=True)):
         line = raw.rstrip("\r\n")
         if FENCE_RE.match(line):
             in_fence = not in_fence
-            blocks.append(block(f"block-{index}", "paragraph", line.strip(), " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
+            if len(blocks) >= max_blocks:
+                truncated = True
+                break
+            text = line.strip()
+            if len(text) > max_chars:
+                text = text[:max_chars]
+                truncated = True
+            blocks.append(block(f"block-{index}", "paragraph", text, " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
             offset += len(raw)
             continue
         heading_path = " / ".join(heading)
         if not in_fence:
             match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
             if match:
+                if len(blocks) >= max_blocks:
+                    truncated = True
+                    break
                 level = len(match.group(1))
-                heading = heading[: level - 1] + [match.group(2)]
-                blocks.append(block(f"block-{index}", "heading", match.group(2), " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
+                title_text = match.group(2)
+                if len(title_text) > max_chars:
+                    title_text = title_text[:max_chars]
+                    truncated = True
+                heading = heading[: level - 1] + [title_text]
+                blocks.append(block(f"block-{index}", "heading", title_text, " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
                 offset += len(raw)
                 continue
             line, img_skipped = _process_markdown_images(line, heading_path, ocr_sink, ocr_budget, image_counter)
             external_skipped += img_skipped
-        if line.strip():
-            blocks.append(block(f"block-{index}", "paragraph", line.strip(), heading_path, 0, f"line:{index + 1}", offset, offset + len(line)))
+        stripped = line.strip()
+        if stripped:
+            if len(blocks) >= max_blocks:
+                truncated = True
+                break
+            if len(stripped) > max_chars:
+                stripped = stripped[:max_chars]
+                truncated = True
+            blocks.append(block(f"block-{index}", "paragraph", stripped, heading_path, 0, f"line:{index + 1}", offset, offset + len(line)))
         offset += len(raw)
+    if truncated:
+        _STATS.truncated = True
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
     _stats_add_skipped(images=external_skipped + ocr_budget["skipped_images"])
     return blocks, heading[0] if heading else ""
@@ -108,11 +150,23 @@ def parse_markdown(source, ocr_sink=None):
 def parse_text(source):
     content = _source_bytes(source)
     blocks, offset = [], 0
-    for index, raw in enumerate(content.decode("utf-8-sig").splitlines(keepends=True)):
+    truncated = False
+    max_blocks = _max_total_blocks()
+    max_chars = _max_block_chars()
+    for index, raw in enumerate(_decode_text(content).splitlines(keepends=True)):
         line = raw.rstrip("\r\n")
-        if line.strip():
-            blocks.append(block(f"block-{index}", "paragraph", line.strip(), "", 0, f"line:{index + 1}", offset, offset + len(line)))
+        stripped = line.strip()
+        if stripped:
+            if len(blocks) >= max_blocks:
+                truncated = True
+                break
+            if len(stripped) > max_chars:
+                stripped = stripped[:max_chars]
+                truncated = True
+            blocks.append(block(f"block-{index}", "paragraph", stripped, "", 0, f"line:{index + 1}", offset, offset + len(line)))
         offset += len(raw)
+    if truncated:
+        _STATS.truncated = True
     return blocks, ""
 
 
@@ -186,10 +240,14 @@ class _HtmlExtractor(html.parser.HTMLParser):
         text = text.strip() if pre else _collapse(text)
         if not text:
             return
-        if len(self.blocks) >= MAX_TOTAL_BLOCKS:
+        if len(self.blocks) >= _max_total_blocks():
             self._truncated = True
             return
-        self.blocks.append(block(f"html-{len(self.blocks)}", kind, text[:MAX_BLOCK_CHARS], heading_path, 0, f"line:{max(line, 1)}"))
+        max_chars = _max_block_chars()
+        if len(text) > max_chars:
+            text = text[:max_chars]
+            self._truncated = True
+        self.blocks.append(block(f"html-{len(self.blocks)}", kind, text, heading_path, 0, f"line:{max(line, 1)}"))
 
     def _append(self, data):
         if not data:
@@ -374,6 +432,8 @@ def parse_html(source, filename, ocr_sink=None):
     extractor.feed(_decode_html(content))
     extractor.close()
     extractor.finish()
+    if extractor._truncated:
+        _STATS.truncated = True
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + extractor._ocr_budget["rendered"]
     _stats_add_skipped(images=extractor.skipped_images + extractor._ocr_budget["skipped_images"])
     return extractor.blocks, extractor.title

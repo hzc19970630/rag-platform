@@ -12,8 +12,11 @@ import sys
 import unittest
 import zipfile
 
-sys.path.insert(0, "/app")
-sys.path.insert(0, "/app/generated")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+if os.path.isdir("/app/generated") and "/app/generated" not in sys.path:
+    sys.path.append("/app/generated")
 
 from PIL import Image, ImageDraw  # type: ignore
 from pypdf import PdfReader, PdfWriter  # type: ignore

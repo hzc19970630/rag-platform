@@ -21,6 +21,7 @@ from .shared import (
     Image,
     _env_int,
     _image_mime,
+    _open_flattened_pil_image,
 )
 
 DEFAULT_OFFLINE_LANGUAGES = os.getenv("OCR_OFFLINE_LANGUAGES", "chi_sim+eng").strip() or "chi_sim+eng"
@@ -78,26 +79,7 @@ def _normalize_image_for_ocr(payload):
     _image_mime(payload)
     if not PIL_AVAILABLE or Image is None:
         return payload
-    try:
-        with Image.open(io.BytesIO(payload)) as opened:
-            opened.seek(0)
-            if opened.mode in ("RGBA", "LA") or (opened.mode == "P" and "transparency" in opened.info):
-                rgba = opened.convert("RGBA")
-                image = Image.new("RGB", rgba.size, (255, 255, 255))
-                image.paste(rgba, mask=rgba.split()[-1])
-            elif opened.mode not in ("RGB", "L"):
-                image = opened.convert("RGB")
-            else:
-                image = opened.copy()
-    except Exception as error:  # noqa: BLE001
-        raise ValueError("unsupported_corrupt_document") from error
-
-    if max(image.size) > OFFLINE_OCR_MAX_EDGE:
-        ratio = OFFLINE_OCR_MAX_EDGE / float(max(image.size))
-        image = image.resize(
-            (max(1, int(image.width * ratio)), max(1, int(image.height * ratio))),
-            Image.LANCZOS,
-        )
+    image = _open_flattened_pil_image(payload, max_edge=OFFLINE_OCR_MAX_EDGE, preserve_grayscale=True)
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     return buf.getvalue()
@@ -151,16 +133,95 @@ def _get_rapidocr():
         return _RAPIDOCR_INSTANCE
 
 
+def _extract_box_bounds(box):
+    """Extract (x_min, y_min, y_center, height) from a RapidOCR polygon box, or None."""
+    if not isinstance(box, (list, tuple)) or not box:
+        return None
+    xs = []
+    ys = []
+    for pt in box:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            try:
+                xs.append(float(pt[0]))
+                ys.append(float(pt[1]))
+            except (TypeError, ValueError):
+                continue
+    if not xs or not ys:
+        return None
+    x_min = min(xs)
+    y_min = min(ys)
+    y_max = max(ys)
+    return x_min, y_min, (y_min + y_max) / 2.0, max(0.0, y_max - y_min)
+
+
+def _sort_rapidocr_lines(result):
+    """Sort RapidOCR text entries top-to-bottom, left-to-right using box coordinates."""
+    positioned = []
+    unpositioned = []
+    for idx, item in enumerate(result):
+        if not isinstance(item, (list, tuple)) or len(item) < 2 or not isinstance(item[1], str):
+            continue
+        text = item[1].strip()
+        if not text:
+            continue
+        bounds = _extract_box_bounds(item[0])
+        if bounds is None:
+            unpositioned.append((idx, text))
+        else:
+            x_min, y_min, y_center, height = bounds
+            positioned.append((y_center, x_min, y_min, height, idx, text))
+
+    if not positioned:
+        return [text for _, text in unpositioned]
+
+    positioned.sort(key=lambda entry: (entry[0], entry[1], entry[4]))
+    line_groups = []
+    for entry in positioned:
+        y_center, x_min, y_min, height, idx, text = entry
+        if not line_groups:
+            line_groups.append([y_center, height, [entry]])
+            continue
+        group_y, group_h, items = line_groups[-1]
+        tol = 0.5 * max(group_h, height)
+        if abs(y_center - group_y) <= tol:
+            items.append(entry)
+            count = len(items)
+            line_groups[-1][0] = ((group_y * (count - 1)) + y_center) / float(count)
+            line_groups[-1][1] = max(group_h, height)
+        else:
+            line_groups.append([y_center, height, [entry]])
+
+    ordered = []
+    for _, _, items in line_groups:
+        items.sort(key=lambda entry: (entry[1], entry[2], entry[4]))
+        ordered.extend(entry[5] for entry in items)
+    ordered.extend(text for _, text in unpositioned)
+    return ordered
+
+
 def _run_rapidocr(png_bytes, timeout_sec=None):
     if not _rapidocr_installed():
         raise ValueError("offline_ocr_unavailable")
     effective_timeout = float(OFFLINE_OCR_TIMEOUT_SEC) if timeout_sec is None else max(0.1, float(timeout_sec))
     deadline = time.monotonic() + effective_timeout
-    if not _RAPIDOCR_INFER_LOCK.acquire(timeout=max(0.05, deadline - time.monotonic())):
+    wait_timeout = deadline - time.monotonic()
+    if wait_timeout <= 0.05:
         raise TimeoutError("ocr_timeout")
+    if not _RAPIDOCR_INFER_LOCK.acquire(timeout=wait_timeout):
+        raise TimeoutError("ocr_timeout")
+
+    lock_guard = threading.Lock()
+    lock_held = [True]
+
+    def _release_infer_lock():
+        with lock_guard:
+            if lock_held[0]:
+                lock_held[0] = False
+                _RAPIDOCR_INFER_LOCK.release()
+
     remaining = deadline - time.monotonic()
     if remaining <= 0.05:
-        _RAPIDOCR_INFER_LOCK.release()
+        _release_infer_lock()
         raise TimeoutError("ocr_timeout")
 
     done = threading.Event()
@@ -173,14 +234,16 @@ def _run_rapidocr(png_bytes, timeout_sec=None):
         except BaseException as exc:  # noqa: BLE001
             box["error"] = exc
         finally:
-            done.set()
-            _RAPIDOCR_INFER_LOCK.release()
+            try:
+                _release_infer_lock()
+            finally:
+                done.set()
 
-    worker = threading.Thread(target=_infer, name="rapidocr-infer", daemon=True)
     try:
+        worker = threading.Thread(target=_infer, name="rapidocr-infer", daemon=True)
         worker.start()
-    except Exception:
-        _RAPIDOCR_INFER_LOCK.release()
+    except BaseException:
+        _release_infer_lock()
         raise
     if not done.wait(timeout=remaining):
         raise TimeoutError("ocr_timeout")
@@ -189,13 +252,7 @@ def _run_rapidocr(png_bytes, timeout_sec=None):
     result, _ = box["result"]
     if not result:
         return ""
-    lines = []
-    for item in result:
-        if len(item) >= 2 and isinstance(item[1], str):
-            text = item[1].strip()
-            if text:
-                lines.append(text)
-    return "\n".join(lines).strip()
+    return "\n".join(_sort_rapidocr_lines(result)).strip()
 
 
 def resolve_engine(requested):

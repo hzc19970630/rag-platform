@@ -35,15 +35,13 @@ from docreader_pkg.shared import (  # noqa: E402
     SPOOL_WAIT_SECONDS,
     WORD_MIME,
     WPS_MIME,
-    _STATS,
+    _env_int,
     _spool_capacity_bytes,
     _spool_release,
     _spool_reserve,
     _stats_reset,
     _stats_snapshot,
-    _table_cell,
     _validate_spool_budget,
-    block,
     docreader_pb2,
     docreader_pb2_grpc,
 )
@@ -55,7 +53,6 @@ from docreader_pkg.offline_ocr import (  # noqa: E402
 from docreader_pkg.office_parsers import parse_docx, parse_pptx, render_pptx_page  # noqa: E402
 from docreader_pkg.pdf_parser import parse_pdf, render_pdf_page  # noqa: E402
 from docreader_pkg.table_parsers import (  # noqa: E402
-    SheetRowSink,
     _ocr_page_message,
     _ocr_skip_message,
     _row_batch_message,
@@ -79,6 +76,50 @@ RENDER_MIME_TO_EXT = {}
 MIME_RENDER_REGISTRY = {}
 LEGACY_UNSUPPORTED_EXTS = frozenset({".xls", ".ppt"})
 PRODUCER_DRAIN_TIMEOUT_SECONDS = 5.0
+PARSE_TIMEOUT_SECONDS = max(1.0, float(_env_int("DOCREADER_PARSE_TIMEOUT_SECONDS", 300)))
+MAX_STALLED_PRODUCERS = max(2, _env_int("DOCREADER_MAX_STALLED_PRODUCERS", max(4, SPOOL_CONCURRENCY * 2)))
+_STALLED_LOCK = threading.Lock()
+_STALLED_PRODUCERS = 0
+
+
+def _stalled_producers_delta(delta):
+    global _STALLED_PRODUCERS
+    with _STALLED_LOCK:
+        _STALLED_PRODUCERS = max(0, _STALLED_PRODUCERS + delta)
+        return _STALLED_PRODUCERS
+
+
+def _stalled_producers_count():
+    with _STALLED_LOCK:
+        return _STALLED_PRODUCERS
+
+
+def _cleanup_orphaned_spool_files(spool_dir=None):
+    target_dir = spool_dir or SPOOL_DIR
+    if not target_dir or not os.path.isdir(target_dir):
+        return 0
+    removed = 0
+    try:
+        entries = os.listdir(target_dir)
+    except OSError:
+        return 0
+    for name in entries:
+        if not name.startswith("docreader-"):
+            continue
+        full_path = os.path.join(target_dir, name)
+        try:
+            if os.path.isfile(full_path) or os.path.islink(full_path):
+                os.unlink(full_path)
+                removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(
+            '{"level":"INFO","msg":"spool_orphans_cleaned","spool_dir":%s,"removed":%d}'
+            % (json.dumps(target_dir), removed),
+            flush=True,
+        )
+    return removed
 
 
 def _normalize_ext(ext):
@@ -273,6 +314,7 @@ def _log_parse(filename, started, blocks, stats, error_code=""):
 
 class _SpoolUpload:
     def __init__(self):
+        self._lock = threading.Lock()
         self.meta = None
         self.spool = None
         self.spool_path = ""
@@ -292,25 +334,39 @@ class _SpoolUpload:
             parser_version=PARSER_VERSION, error_code=code, error_message=message,
         )
 
-    def close(self):
-        if self.spool is not None:
-            try:
-                self.spool.close()
-            except OSError:
-                pass
-            self.spool = None
-        if self.spool_path:
-            try:
-                os.unlink(self.spool_path)
-            except OSError:
-                pass
-            self.spool_path = ""
-        if self.acquired:
-            SPOOL_SEMAPHORE.release()
+    def release_slot(self):
+        """Release the SPOOL_SEMAPHORE concurrency slot idempotently without
+        unlinking the spool file (used when handing off a stalled producer)."""
+        with self._lock:
+            acquired = self.acquired
             self.acquired = False
-        if self.reserved:
-            _spool_release(self.reserved)
+        if acquired:
+            SPOOL_SEMAPHORE.release()
+
+    def close(self):
+        with self._lock:
+            spool = self.spool
+            self.spool = None
+            spool_path = self.spool_path
+            self.spool_path = ""
+            acquired = self.acquired
+            self.acquired = False
+            reserved = self.reserved
             self.reserved = 0
+        if spool is not None:
+            try:
+                spool.close()
+            except OSError:
+                pass
+        if spool_path:
+            try:
+                os.unlink(spool_path)
+            except OSError:
+                pass
+        if acquired:
+            SPOOL_SEMAPHORE.release()
+        if reserved:
+            _spool_release(reserved)
 
 
 def _receive_spool_upload(request_iterator):
@@ -372,25 +428,42 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
         started = time.monotonic()
         if request.schema_version != "SourceObjectV1":
             return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, error_code="schema_incompatible", error_message="unsupported source schema")
+        if len(request.content) > MAX_FILE_BYTES:
+            return docreader_pb2.ParseDocumentResponse(
+                schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
+                mime_type=request.mime_type, parser_version=PARSER_VERSION,
+                error_code="file_too_large", error_message="file exceeds maximum size",
+            )
+        acquired = SPOOL_SEMAPHORE.acquire(timeout=SPOOL_WAIT_SECONDS)
+        if not acquired:
+            return docreader_pb2.ParseDocumentResponse(
+                schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
+                mime_type=request.mime_type, parser_version=PARSER_VERSION,
+                error_code="parser_busy", error_message="too many concurrent parses",
+            )
         try:
-            blocks, title = parse_content(request.filename, request.mime_type, request.content)
-        except ValueError as error:
-            code = str(error)
-            return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, content_hash=hashlib.sha256(request.content).hexdigest(), mime_type=request.mime_type, parser_version=PARSER_VERSION, error_code=code, error_message=code)
-        except Exception as error:
-            return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, content_hash=hashlib.sha256(request.content).hexdigest(), mime_type=request.mime_type, parser_version=PARSER_VERSION, error_code="parser_error", error_message=str(error)[:500])
-        stats = _stats_snapshot()
-        _log_parse(request.filename, started, blocks, stats)
-        return docreader_pb2.ParseDocumentResponse(
-            schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
-            content_hash=hashlib.sha256(request.content).hexdigest(), mime_type=request.mime_type,
-            title=title or request.filename, language="und", parser_version=PARSER_VERSION, blocks=blocks,
-            truncated=stats["truncated"], total_rows=stats["total_rows"], indexed_rows=stats["indexed_rows"],
-            total_sheets=stats["total_sheets"], indexed_sheets=stats["indexed_sheets"],
-            sheets=stats["sheets"], storage_mode=stats["storage_mode"],
-            skipped_images=stats["skipped_images"], skipped_charts=stats["skipped_charts"],
-            skipped_notes=stats["skipped_notes"],
-        )
+            content_hash = hashlib.sha256(request.content).hexdigest()
+            try:
+                blocks, title = parse_content(request.filename, request.mime_type, request.content)
+            except ValueError as error:
+                code = str(error)
+                return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, content_hash=content_hash, mime_type=request.mime_type, parser_version=PARSER_VERSION, error_code=code, error_message=code)
+            except Exception as error:
+                return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, content_hash=content_hash, mime_type=request.mime_type, parser_version=PARSER_VERSION, error_code="parser_error", error_message=str(error)[:500])
+            stats = _stats_snapshot()
+            _log_parse(request.filename, started, blocks, stats)
+            return docreader_pb2.ParseDocumentResponse(
+                schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
+                content_hash=content_hash, mime_type=request.mime_type,
+                title=title or request.filename, language="und", parser_version=PARSER_VERSION, blocks=blocks,
+                truncated=stats["truncated"], total_rows=stats["total_rows"], indexed_rows=stats["indexed_rows"],
+                total_sheets=stats["total_sheets"], indexed_sheets=stats["indexed_sheets"],
+                sheets=stats["sheets"], storage_mode=stats["storage_mode"],
+                skipped_images=stats["skipped_images"], skipped_charts=stats["skipped_charts"],
+                skipped_notes=stats["skipped_notes"],
+            )
+        finally:
+            SPOOL_SEMAPHORE.release()
 
     def ParseDocumentStream(self, request_iterator, context):
         _stats_reset()
@@ -435,18 +508,36 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
         consumer_done = False
         producer_done = False
         state_closed = False
+        producer_stalled = False
 
-        def mark_done(is_consumer):
-            nonlocal consumer_done, producer_done, state_closed
+        def mark_done(is_consumer, stalled_handoff=False):
+            nonlocal consumer_done, producer_done, state_closed, producer_stalled
             should_close = False
+            should_release_slot = False
+            stalled_logged = None
             with close_lock:
                 if is_consumer:
                     consumer_done = True
+                    if stalled_handoff and not producer_done and not producer_stalled:
+                        producer_stalled = True
+                        stalled_logged = _stalled_producers_delta(1)
+                        should_release_slot = True
                 else:
                     producer_done = True
+                    if producer_stalled:
+                        producer_stalled = False
+                        _stalled_producers_delta(-1)
                 if consumer_done and producer_done and not state_closed:
                     state_closed = True
                     should_close = True
+            if stalled_logged is not None:
+                print(
+                    '{"level":"WARN","msg":"parse_producer_stalled","filename":%s,"stalled_producers":%d}'
+                    % (json.dumps(meta[1]), stalled_logged),
+                    flush=True,
+                )
+            if should_release_slot:
+                state.release_slot()
             if should_close:
                 state.close()
 
@@ -495,10 +586,17 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
         except Exception:
             state.close()
             raise
+        parse_deadline = started + PARSE_TIMEOUT_SECONDS
         try:
             while True:
                 if not context.is_active():
                     cancelled.set()
+                    return
+                if time.monotonic() >= parse_deadline:
+                    cancelled.set()
+                    yield docreader_pb2.ParseDocumentEvent(
+                        summary=state.response("parser_timeout", "document parse timed out"),
+                    )
                     return
                 try:
                     kind, payload = batches.get(timeout=0.2)
@@ -516,7 +614,14 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                     yield docreader_pb2.ParseDocumentEvent(ocr_pages=[_ocr_page_message(payload)])
                 else:
                     yield docreader_pb2.ParseDocumentEvent(table_rows=[_row_batch_message(payload)])
-            producer.join()
+            remaining_join = max(0.1, parse_deadline - time.monotonic())
+            producer.join(timeout=remaining_join)
+            if producer.is_alive():
+                cancelled.set()
+                yield docreader_pb2.ParseDocumentEvent(
+                    summary=state.response("parser_timeout", "document parse timed out"),
+                )
+                return
             if "error" in result:
                 code, message = result["error"]
                 yield docreader_pb2.ParseDocumentEvent(summary=state.response(code, message))
@@ -541,9 +646,11 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
         finally:
             cancelled.set()
             # Drain with a finite deadline so a stalled producer can never
-            # wedge the gRPC worker thread indefinitely. Spool cleanup is
-            # deferred until BOTH consumer and producer finish so a still-alive
-            # producer never loses its spool file or releases its semaphore early.
+            # wedge the gRPC worker thread indefinitely. If the producer is
+            # still alive past the deadline, release the SPOOL_SEMAPHORE slot
+            # (and record the stalled worker) so pathological files cannot
+            # permanently starve new parses, while keeping the spool file
+            # intact until the producer exits and finishes state.close().
             drain_deadline = time.monotonic() + PRODUCER_DRAIN_TIMEOUT_SECONDS
             while producer.is_alive() and time.monotonic() < drain_deadline:
                 try:
@@ -552,7 +659,7 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                     continue
             if producer.is_alive():
                 producer.join(timeout=0.1)
-            mark_done(is_consumer=True)
+            mark_done(is_consumer=True, stalled_handoff=producer.is_alive())
 
     def RenderPage(self, request_iterator, context):
         state, error_response = _receive_spool_upload(request_iterator)
@@ -622,19 +729,22 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/healthz", "/readyz"):
             spool_ok = bool(SPOOL_READY)
+            stalled = _stalled_producers_count()
             is_readyz = self.path == "/readyz"
-            status_code = 200 if (not is_readyz or spool_ok) else 503
+            ready_ok = spool_ok and stalled < MAX_STALLED_PRODUCERS
+            status_code = 200 if (not is_readyz or ready_ok) else 503
             status_text = "ok" if status_code == 200 else "not_ready"
             engines_json = json.dumps(offline_ocr_engines())
             payload = ('{"status":"%s","mode":"m2-grpc","ocr":%s,"offline_ocr":%s,'
                        '"offline_ocr_engines":%s,"spool_ok":%s,"spool_dir":"%s",'
-                       '"max_file_mb":%d,"spool_mb":%d,"spool_concurrency":%d}') % (
+                       '"max_file_mb":%d,"spool_mb":%d,"spool_concurrency":%d,"stalled_producers":%d}') % (
                 status_text,
                 "true" if RENDER_AVAILABLE else "false",
                 "true" if offline_ocr_available() else "false",
                 engines_json,
                 "true" if spool_ok else "false", SPOOL_DIR,
                 MAX_FILE_BYTES // MIB, min(SPOOL_MAX_BYTES, _spool_capacity_bytes()) // MIB, SPOOL_CONCURRENCY,
+                stalled,
             )
             payload = payload.encode("utf-8")
             self.send_response(status_code)
@@ -652,6 +762,7 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
 
 def serve():
     _validate_spool_budget()
+    _cleanup_orphaned_spool_files()
     grpc_port = int(os.getenv("DOCREADER_GRPC_PORT", "50051"))
     health_port = int(os.getenv("DOCREADER_HEALTH_PORT", "8080"))
     server = grpc.server(
