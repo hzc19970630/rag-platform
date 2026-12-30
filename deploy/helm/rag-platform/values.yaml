@@ -92,6 +92,11 @@ app:
     bucket: "rag-platform"
     useTls: true
     forcePathStyle: true
+    # Enable for cloud workload identity (AWS IRSA, GCP Workload Identity,
+    # Azure Managed Identity) via serviceAccount.annotations; omits static
+    # S3_ACCESS_KEY / S3_SECRET_KEY secretKeyRefs and enables ServiceAccount
+    # token mounting on api, worker, and tablehouse pods.
+    useWorkloadIdentity: false
 
   chat:
     source: remote
@@ -116,6 +121,7 @@ app:
     dimension: 1024
 
   rerank:
+    # none | lexical | remote
     source: none
     model: ""
     baseUrl: ""
@@ -245,8 +251,13 @@ secrets:
     redisPassword: REDIS_PASSWORD
     redisSentinelPassword: REDIS_SENTINEL_PASSWORD
     connectorEncryptionKey: CONNECTOR_ENCRYPTION_KEY
+    connectorEncryptionKeys: CONNECTOR_ENCRYPTION_KEYS
+    connectorEncryptionActiveKid: CONNECTOR_ENCRYPTION_ACTIVE_KID
     jwtSigningKey: JWT_SIGNING_KEY
+    jwtSigningKeys: JWT_SIGNING_KEYS
+    jwtActiveKid: JWT_ACTIVE_KID
     apiKeyPepper: API_KEY_PEPPER
+    tablehouseAuthToken: TABLEHOUSE_AUTH_TOKEN
     oidcClientSecret: OIDC_CLIENT_SECRET
     ldapBindPassword: LDAP_BIND_PASSWORD
     chatApiKey: CHAT_API_KEY
@@ -266,8 +277,13 @@ secrets:
     redisPassword: ""
     redisSentinelPassword: ""
     connectorEncryptionKey: ""
+    connectorEncryptionKeys: ""
+    connectorEncryptionActiveKid: ""
     jwtSigningKey: ""
+    jwtSigningKeys: ""
+    jwtActiveKid: ""
     apiKeyPepper: ""
+    tablehouseAuthToken: ""
     oidcClientSecret: ""
     ldapBindPassword: ""
     chatApiKey: ""
@@ -464,6 +480,9 @@ tablehouse:
     targetCPUUtilizationPercentage: 75
     targetMemoryUtilizationPercentage: 80
   podAnnotations: {}
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -475,6 +494,8 @@ web:
   enabled: false
   replicaCount: 2
   port: 8080
+  preStopSleepSeconds: 5
+  terminationGracePeriodSeconds: 30
   service:
     type: ClusterIP
     port: 8080
@@ -517,6 +538,9 @@ hooks:
     backoffLimit: 3
     ttlSecondsAfterFinished: 600
     activeDeadlineSeconds: 600
+    extraEnvFrom: []
+    extraVolumes: []
+    extraVolumeMounts: []
     resources:
       requests:
         cpu: 100m
@@ -529,6 +553,9 @@ hooks:
     backoffLimit: 2
     ttlSecondsAfterFinished: 600
     activeDeadlineSeconds: 1800
+    extraEnvFrom: []
+    extraVolumes: []
+    extraVolumeMounts: []
     resources:
       requests:
         cpu: 100m
@@ -537,10 +564,14 @@ hooks:
         cpu: "1"
         memory: 512Mi
   seed:
-    enabled: true
+    # Disabled by default; dev fixture seeding is rejected when app.env=production.
+    enabled: false
     backoffLimit: 3
     ttlSecondsAfterFinished: 600
     activeDeadlineSeconds: 300
+    extraEnvFrom: []
+    extraVolumes: []
+    extraVolumeMounts: []
     resources:
       requests:
         cpu: 100m

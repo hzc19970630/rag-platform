@@ -70,7 +70,7 @@ data:
   EMBEDDING_BASE_URL: {{ .Values.app.embedding.baseUrl | quote }}
   EMBEDDING_DIMENSION: {{ .Values.app.embedding.dimension | quote }}
   RERANK_SOURCE: {{ .Values.app.rerank.source | quote }}
-  RERANK_MODEL: {{ .Values.app.rerank.model | quote }}
+  LLM_RERANK_MODEL: {{ .Values.app.rerank.model | quote }}
   RERANK_BASE_URL: {{ .Values.app.rerank.baseUrl | quote }}
   OIDC_ENABLED: {{ .Values.app.oidc.enabled | quote }}
   OIDC_ISSUER: {{ .Values.app.oidc.issuer | quote }}

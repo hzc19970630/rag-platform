@@ -30,7 +30,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ or .Values.serviceAccount.automountServiceAccountToken .Values.app.s3.useWorkloadIdentity }}
       terminationGracePeriodSeconds: {{ .Values.tablehouse.terminationGracePeriodSeconds }}
       {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
       securityContext:
@@ -51,7 +51,12 @@ spec:
               containerPort: {{ .Values.tablehouse.port }}
               protocol: TCP
           # Least-privilege secret injection: tablehouse only receives S3 credentials
-          # for Parquet storage and never receives DB, JWT, or LLM keys.
+          # (omitted when app.s3.useWorkloadIdentity=true) and TABLEHOUSE_AUTH_TOKEN,
+          # and never receives DB, JWT, or LLM keys.
+          {{- with .Values.tablehouse.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: TABLEHOUSE_PORT
               value: {{ .Values.tablehouse.port | quote }}
@@ -69,6 +74,7 @@ spec:
               value: {{ .Values.app.compliance.s3SseMode | quote }}
             - name: S3_SSE_KMS_KEY_ID
               value: {{ .Values.app.compliance.s3SseKmsKeyId | quote }}
+            {{- if not .Values.app.s3.useWorkloadIdentity }}
             - name: S3_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
@@ -79,6 +85,13 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: {{ .Values.secrets.keys.s3SecretKey }}
+            {{- end }}
+            - name: TABLEHOUSE_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ .Values.secrets.keys.tablehouseAuthToken }}
+                  optional: {{ ne .Values.app.env "production" }}
             - name: TABLEHOUSE_S3_PREFIX
               value: {{ .Values.app.tablehouse.s3Prefix | quote }}
             - name: TABLEHOUSE_MEMORY_MB
@@ -124,6 +137,9 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- with .Values.tablehouse.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.tablehouse.resources | nindent 12 }}
       volumes:
@@ -131,6 +147,9 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 256Mi
+        {{- with .Values.tablehouse.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- with .Values.tablehouse.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

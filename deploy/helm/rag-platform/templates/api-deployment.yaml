@@ -32,7 +32,7 @@ spec:
         {{- end }}
     spec:
       serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ or .Values.serviceAccount.automountServiceAccountToken .Values.app.s3.useWorkloadIdentity }}
       terminationGracePeriodSeconds: {{ .Values.api.terminationGracePeriodSeconds }}
       {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
       securityContext:

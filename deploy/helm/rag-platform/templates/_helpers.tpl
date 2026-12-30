@@ -114,11 +114,23 @@ Validate safety invariants at template render time (fail-fast before cluster app
   {{- if not .Values.secrets.existingSecret -}}
     {{- fail "app.env=production requires secrets.existingSecret; do not embed plaintext credentials in Helm values" -}}
   {{- end -}}
+  {{- if .Values.secrets.create -}}
+    {{- fail "secrets.create must be false when app.env=production; provide credentials via secrets.existingSecret" -}}
+  {{- end -}}
   {{- if ne .Values.app.tenantRlsMode "enforce" -}}
     {{- fail "app.env=production requires app.tenantRlsMode=enforce" -}}
   {{- end -}}
   {{- if .Values.bundledDependencies.enabled -}}
     {{- fail "bundledDependencies.enabled must be false when app.env=production; connect to external HA PostgreSQL/Valkey/S3" -}}
+  {{- end -}}
+  {{- if .Values.hooks.seed.enabled -}}
+    {{- fail "hooks.seed.enabled must be false when app.env=production; do not seed development fixtures into a production database" -}}
+  {{- end -}}
+  {{- if not .Values.secrets.keys.jwtSigningKeys -}}
+    {{- fail "app.env=production requires secrets.keys.jwtSigningKeys (JWT_SIGNING_KEYS must be present in secrets.existingSecret)" -}}
+  {{- end -}}
+  {{- if and .Values.app.tablehouse.enabled (not .Values.secrets.keys.tablehouseAuthToken) -}}
+    {{- fail "app.env=production with app.tablehouse.enabled=true requires secrets.keys.tablehouseAuthToken (TABLEHOUSE_AUTH_TOKEN must be present in secrets.existingSecret)" -}}
   {{- end -}}
 {{- end -}}
 {{- if and (not .Values.secrets.existingSecret) (not .Values.secrets.create) -}}
@@ -129,6 +141,18 @@ Validate safety invariants at template render time (fail-fast before cluster app
 {{- end -}}
 {{- if and (not .Values.bundledDependencies.enabled) (not .Values.app.s3.endpoint) -}}
   {{- fail "configure app.s3.endpoint when bundledDependencies.enabled=false" -}}
+{{- end -}}
+{{- if and .Values.bundledDependencies.enabled .Values.app.s3.useWorkloadIdentity -}}
+  {{- fail "app.s3.useWorkloadIdentity cannot be true when bundledDependencies.enabled=true (bundled MinIO requires static credentials)" -}}
+{{- end -}}
+{{- if and .Values.ingress.enabled (not .Values.web.enabled) -}}
+  {{- range .Values.ingress.hosts -}}
+    {{- range .paths -}}
+      {{- if eq (default "api" .service) "web" -}}
+        {{- fail "ingress.hosts references service=web while web.enabled=false; remove the web path or enable web with a custom-built image" -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -207,7 +231,8 @@ seccompProfile:
 
 {{/*
 Secret environment variables injected into api and worker (least privilege).
-docreader receives ZERO secret env vars; tablehouse receives only S3 credentials.
+docreader receives ZERO secret env vars; tablehouse receives only S3 credentials
+(unless workload identity is enabled) and TABLEHOUSE_AUTH_TOKEN.
 */}}
 {{- define "rag-platform.appSecretEnv" -}}
 {{- $secretName := include "rag-platform.secretName" . -}}
@@ -223,6 +248,7 @@ docreader receives ZERO secret env vars; tablehouse receives only S3 credentials
       name: {{ $secretName }}
       key: {{ $keys.maintenanceDatabaseUrl }}
       optional: {{ ne .Values.app.tenantRlsMode "enforce" }}
+{{- if not .Values.app.s3.useWorkloadIdentity }}
 - name: S3_ACCESS_KEY
   valueFrom:
     secretKeyRef:
@@ -233,23 +259,57 @@ docreader receives ZERO secret env vars; tablehouse receives only S3 credentials
     secretKeyRef:
       name: {{ $secretName }}
       key: {{ $keys.s3SecretKey }}
+{{- end }}
 - name: CONNECTOR_ENCRYPTION_KEY
   valueFrom:
     secretKeyRef:
       name: {{ $secretName }}
       key: {{ $keys.connectorEncryptionKey }}
+      optional: true
+- name: CONNECTOR_ENCRYPTION_KEYS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.connectorEncryptionKeys }}
+      optional: true
+- name: CONNECTOR_ENCRYPTION_ACTIVE_KID
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.connectorEncryptionActiveKid }}
+      optional: true
+- name: JWT_SIGNING_KEYS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.jwtSigningKeys }}
+      optional: {{ ne .Values.app.env "production" }}
+- name: JWT_ACTIVE_KID
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.jwtActiveKid }}
+      optional: true
 - name: JWT_SIGNING_KEY
   valueFrom:
     secretKeyRef:
       name: {{ $secretName }}
       key: {{ $keys.jwtSigningKey }}
-      optional: {{ ne .Values.app.env "production" }}
+      optional: true
 - name: API_KEY_PEPPER
   valueFrom:
     secretKeyRef:
       name: {{ $secretName }}
       key: {{ $keys.apiKeyPepper }}
       optional: {{ ne .Values.app.env "production" }}
+{{- if .Values.app.tablehouse.enabled }}
+- name: TABLEHOUSE_AUTH_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.tablehouseAuthToken }}
+      optional: {{ ne .Values.app.env "production" }}
+{{- end }}
 - name: REDIS_PASSWORD
   valueFrom:
     secretKeyRef:

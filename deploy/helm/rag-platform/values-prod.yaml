@@ -1,13 +1,24 @@
 # Production HA preset for rag-platform on Kubernetes (B2).
 #
 # Usage:
+#   # Note: Go production validation requires JWT_SIGNING_KEYS ("kid:secret,..."
+#   # with >=32-char secrets; singular JWT_SIGNING_KEY is rejected in production),
+#   # CONNECTOR_ENCRYPTION_KEYS + CONNECTOR_ENCRYPTION_ACTIVE_KID (or single
+#   # CONNECTOR_ENCRYPTION_KEY / external KMS), and TABLEHOUSE_AUTH_TOKEN when
+#   # app.tablehouse.enabled=true.
+#   # Omit S3_ACCESS_KEY / S3_SECRET_KEY if using app.s3.useWorkloadIdentity=true
+#   # (AWS IRSA / GCP Workload Identity / Azure Managed Identity).
 #   kubectl create secret generic rag-platform-secrets -n rag-platform \
 #     --from-literal=DATABASE_URL='postgres://rag_app:<pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
 #     --from-literal=MAINTENANCE_DATABASE_URL='postgres://rag_maintenance:<pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
 #     --from-literal=ADMIN_DATABASE_URL='postgres://rag_platform:<pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
 #     --from-literal=S3_ACCESS_KEY='<ak>' --from-literal=S3_SECRET_KEY='<sk>' \
-#     --from-literal=CONNECTOR_ENCRYPTION_KEY='<32b-base64>' \
-#     --from-literal=JWT_SIGNING_KEY='<64b-secret>' --from-literal=API_KEY_PEPPER='<64b-secret>' \
+#     --from-literal=CONNECTOR_ENCRYPTION_KEYS='v1:<32b-base64>' \
+#     --from-literal=CONNECTOR_ENCRYPTION_ACTIVE_KID='v1' \
+#     --from-literal=JWT_SIGNING_KEYS='prod-v1:<64b-secret>' \
+#     --from-literal=JWT_ACTIVE_KID='prod-v1' \
+#     --from-literal=API_KEY_PEPPER='<64b-secret>' \
+#     --from-literal=TABLEHOUSE_AUTH_TOKEN='<64b-secret>' \
 #     --from-literal=OIDC_CLIENT_SECRET='<oidc-secret>' \
 #     --from-literal=CHAT_API_KEY='<llm-key>' --from-literal=EMBEDDING_API_KEY='<embed-key>'
 #
@@ -103,14 +114,22 @@ tablehouse:
     minReplicas: 2
     maxReplicas: 6
 
-# Build and push the static workbench image from web/Dockerfile.prod,
-# or set web.enabled=false if serving rag-platform-web-<version>.tar.gz externally.
+# The frontend ships as a static bundle (rag-platform-web-<version>.tar.gz)
+# served from CDN/external Nginx rather than a published GHCR container image.
+# Keep web.enabled=false by default to avoid Day-1 ImagePullBackOff; build and
+# push a custom image from web/Dockerfile.prod before setting web.enabled=true
+# (and uncommenting the "/" web route under ingress.hosts below).
 web:
-  enabled: true
+  enabled: false
   replicaCount: 2
   pdb:
     enabled: true
     minAvailable: 1
+
+hooks:
+  seed:
+    # Never seed development fixtures into a production database.
+    enabled: false
 
 ingress:
   enabled: true
@@ -127,9 +146,10 @@ ingress:
         - path: /readyz
           pathType: Exact
           service: api
-        - path: /
-          pathType: Prefix
-          service: web
+        # Uncomment when web.enabled=true with a custom-built web/Dockerfile.prod image:
+        # - path: /
+        #   pathType: Prefix
+        #   service: web
   tls:
     - secretName: rag-platform-tls
       hosts:

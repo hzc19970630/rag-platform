@@ -22,6 +22,14 @@
           "type": "string",
           "enum": ["memory", "redis"]
         },
+        "s3": {
+          "type": "object",
+          "properties": {
+            "useTls": { "type": "boolean" },
+            "forcePathStyle": { "type": "boolean" },
+            "useWorkloadIdentity": { "type": "boolean" }
+          }
+        },
         "chat": {
           "type": "object",
           "properties": {
@@ -40,7 +48,7 @@
         "rerank": {
           "type": "object",
           "properties": {
-            "source": { "type": "string", "enum": ["none", "local", "remote"] }
+            "source": { "type": "string", "enum": ["none", "lexical", "remote"] }
           }
         },
         "scim": {
@@ -103,7 +111,39 @@
       "type": "object",
       "properties": {
         "existingSecret": { "type": "string" },
-        "create": { "type": "boolean" }
+        "create": { "type": "boolean" },
+        "keys": {
+          "type": "object",
+          "properties": {
+            "databaseUrl": { "type": "string" },
+            "maintenanceDatabaseUrl": { "type": "string" },
+            "adminDatabaseUrl": { "type": "string" },
+            "s3AccessKey": { "type": "string" },
+            "s3SecretKey": { "type": "string" },
+            "redisPassword": { "type": "string" },
+            "redisSentinelPassword": { "type": "string" },
+            "connectorEncryptionKey": { "type": "string" },
+            "connectorEncryptionKeys": { "type": "string" },
+            "connectorEncryptionActiveKid": { "type": "string" },
+            "jwtSigningKey": { "type": "string" },
+            "jwtSigningKeys": { "type": "string" },
+            "jwtActiveKid": { "type": "string" },
+            "apiKeyPepper": { "type": "string" },
+            "tablehouseAuthToken": { "type": "string" }
+          }
+        },
+        "values": {
+          "type": "object",
+          "properties": {
+            "connectorEncryptionKey": { "type": "string" },
+            "connectorEncryptionKeys": { "type": "string" },
+            "connectorEncryptionActiveKid": { "type": "string" },
+            "jwtSigningKey": { "type": "string" },
+            "jwtSigningKeys": { "type": "string" },
+            "jwtActiveKid": { "type": "string" },
+            "tablehouseAuthToken": { "type": "string" }
+          }
+        }
       }
     },
     "api": {
@@ -143,14 +183,60 @@
     "tablehouse": {
       "type": "object",
       "properties": {
-        "replicaCount": { "type": "integer", "minimum": 1 }
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "extraEnvFrom": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "extraVolumes": {
+          "type": "array",
+          "items": { "type": "object" }
+        },
+        "extraVolumeMounts": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
       }
     },
     "web": {
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" },
-        "replicaCount": { "type": "integer", "minimum": 1 }
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "hooks": {
+      "type": "object",
+      "properties": {
+        "migrate": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "extraEnvFrom": { "type": "array", "items": { "type": "object" } },
+            "extraVolumes": { "type": "array", "items": { "type": "object" } },
+            "extraVolumeMounts": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "backfillEmbeddings": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "extraEnvFrom": { "type": "array", "items": { "type": "object" } },
+            "extraVolumes": { "type": "array", "items": { "type": "object" } },
+            "extraVolumeMounts": { "type": "array", "items": { "type": "object" } }
+          }
+        },
+        "seed": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "extraEnvFrom": { "type": "array", "items": { "type": "object" } },
+            "extraVolumes": { "type": "array", "items": { "type": "object" } },
+            "extraVolumeMounts": { "type": "array", "items": { "type": "object" } }
+          }
+        }
       }
     },
     "networkPolicy": {
@@ -173,6 +259,34 @@
       "type": "object",
       "properties": {
         "enabled": { "type": "boolean" }
+      }
+    }
+  },
+  "if": {
+    "type": "object",
+    "properties": {
+      "app": {
+        "type": "object",
+        "properties": {
+          "env": { "const": "production" }
+        },
+        "required": ["env"]
+      }
+    },
+    "required": ["app"]
+  },
+  "then": {
+    "properties": {
+      "hooks": {
+        "type": "object",
+        "properties": {
+          "seed": {
+            "type": "object",
+            "properties": {
+              "enabled": { "const": false }
+            }
+          }
+        }
       }
     }
   }

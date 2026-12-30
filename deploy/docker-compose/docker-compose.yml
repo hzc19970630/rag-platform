@@ -147,6 +147,7 @@ services:
       TABLEHOUSE_SQL_MAX_ROWS: ${TABLEHOUSE_SQL_MAX_ROWS:-500}
       TABLEHOUSE_SQL_MAX_LENGTH: ${TABLEHOUSE_SQL_MAX_LENGTH:-8000}
       TABLEHOUSE_SQL_TIMEOUT_SECONDS: ${TABLEHOUSE_SQL_TIMEOUT_SECONDS:-10}
+      TABLEHOUSE_AUTH_TOKEN: ${TABLEHOUSE_AUTH_TOKEN:-change-me-tablehouse-local-only}
       TABLEHOUSE_PORT: "8088"
       HOME: /tmp
     expose:
@@ -193,6 +194,7 @@ services:
       TABLEHOUSE_URL: ${TABLEHOUSE_URL:-http://tablehouse:8088}
       TABLEHOUSE_S3_PREFIX: ${TABLEHOUSE_S3_PREFIX:-tablehouse}
       TABLEHOUSE_QUERY_TIMEOUT_SECONDS: ${TABLEHOUSE_QUERY_TIMEOUT_SECONDS:-10}
+      TABLEHOUSE_AUTH_TOKEN: ${TABLEHOUSE_AUTH_TOKEN:-change-me-tablehouse-local-only}
     depends_on:
       seed:
         condition: service_completed_successfully
@@ -276,6 +278,7 @@ services:
       DOCREADER_GRPC_ADDR: docreader:50051
       TABLEHOUSE_URL: ${TABLEHOUSE_URL:-http://tablehouse:8088}
       TABLEHOUSE_S3_PREFIX: ${TABLEHOUSE_S3_PREFIX:-tablehouse}
+      TABLEHOUSE_AUTH_TOKEN: ${TABLEHOUSE_AUTH_TOKEN:-change-me-tablehouse-local-only}
     depends_on:
       seed:
         condition: service_completed_successfully

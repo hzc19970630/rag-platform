@@ -1,6 +1,17 @@
 # Pure-intranet / air-gapped Kubernetes preset (B2 + B42).
 # Combines private registry overrides, domestic WPS parsing, and offline CPU OCR
 # (zero external VLM / zero docreader egress).
+#
+# Pre-create rag-platform-airgap-secrets in the target namespace with:
+#   DATABASE_URL, MAINTENANCE_DATABASE_URL, ADMIN_DATABASE_URL,
+#   S3_ACCESS_KEY, S3_SECRET_KEY (omit if app.s3.useWorkloadIdentity=true),
+#   JWT_SIGNING_KEYS ("kid:secret,..." >=32 chars; optional JWT_ACTIVE_KID),
+#   API_KEY_PEPPER, CONNECTOR_ENCRYPTION_KEYS + CONNECTOR_ENCRYPTION_ACTIVE_KID
+#   (or CONNECTOR_ENCRYPTION_KEY / external KMS), TABLEHOUSE_AUTH_TOKEN,
+#   OIDC_CLIENT_SECRET, CHAT_API_KEY, EMBEDDING_API_KEY.
+# For private enterprise CAs (RDS/S3/IdP), mount CA bundles via extraVolumes,
+# extraVolumeMounts, and extraEnvFrom (e.g. SSL_CERT_FILE) on api, worker,
+# tablehouse, and hooks.*.
 
 global:
   imageRegistry: "registry.intranet.local"
@@ -63,9 +74,19 @@ images:
     repository: rag-platform/web
     pullPolicy: IfNotPresent
 
+# The frontend ships as a static bundle (rag-platform-web-<version>.tar.gz)
+# rather than a published GHCR image. Keep web.enabled=false by default to avoid
+# ImagePullBackOff; serve the static bundle from intranet Nginx/CDN, or build
+# web/Dockerfile.prod into registry.intranet.local/rag-platform/web before
+# setting web.enabled=true.
 web:
-  enabled: true
+  enabled: false
   replicaCount: 2
+
+hooks:
+  seed:
+    # Never seed development fixtures into a production database.
+    enabled: false
 
 networkPolicy:
   enabled: true

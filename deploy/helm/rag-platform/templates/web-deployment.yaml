@@ -31,6 +31,7 @@ spec:
     spec:
       serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.web.terminationGracePeriodSeconds }}
       {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
       securityContext:
         runAsNonRoot: true
@@ -49,6 +50,12 @@ spec:
             - name: http
               containerPort: {{ .Values.web.port }}
               protocol: TCP
+          {{- if gt (int .Values.web.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", {{ printf "sleep %d" (int .Values.web.preStopSleepSeconds) | quote }}]
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

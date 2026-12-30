@@ -31,6 +31,10 @@ spec:
           command: ["/usr/local/bin/seed"]
           securityContext:
             {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          {{- with .Values.hooks.seed.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: APP_ENV
               value: {{ .Values.app.env | quote }}
@@ -41,6 +45,14 @@ spec:
             - name: TENANT_RLS_MODE
               value: {{ .Values.app.tenantRlsMode | quote }}
             {{- include "rag-platform.adminJobSecretEnv" . | nindent 12 }}
+          {{- with .Values.hooks.seed.extraVolumeMounts }}
+          volumeMounts:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.hooks.seed.resources | nindent 12 }}
+      {{- with .Values.hooks.seed.extraVolumes }}
+      volumes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 {{- end }}
