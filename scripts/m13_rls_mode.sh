@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Switch the 36 tenant tables between the shadow and off policy layouts.
-#   shadow: permissive tenant_shadow_allow policies (0023 behavior)
-#   off:    no policies and row-level security disabled
-# Enforce (0024) is applied by `make migrate`/cmd/migrate, not by this script.
+# Switch all canonical tenant RLS tables between the shadow and off policy layouts.
+#   shadow: permissive tenant_shadow_allow policies + rls_shadow_write triggers enabled
+#   off:    no policies, row-level security disabled, rls_shadow_write triggers disabled
+# Enforce (0024 + 0065) is applied by `make migrate`/cmd/migrate, not by this script.
 set -euo pipefail
 
 mode="${1:-}"
@@ -40,9 +40,33 @@ BEGIN
             EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);
             EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', tbl);
             EXECUTE format('CREATE POLICY tenant_shadow_allow ON %I FOR ALL TO PUBLIC USING (true) WITH CHECK (true)', tbl);
+            IF EXISTS (
+                SELECT 1
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname = tbl
+                  AND t.tgname = 'rls_shadow_write'
+                  AND NOT t.tgisinternal
+            ) THEN
+                EXECUTE format('ALTER TABLE %I ENABLE TRIGGER rls_shadow_write', tbl);
+            END IF;
         ELSE
             EXECUTE format('ALTER TABLE %I DISABLE ROW LEVEL SECURITY', tbl);
             EXECUTE format('ALTER TABLE %I NO FORCE ROW LEVEL SECURITY', tbl);
+            IF EXISTS (
+                SELECT 1
+                FROM pg_trigger t
+                JOIN pg_class c ON c.oid = t.tgrelid
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public'
+                  AND c.relname = tbl
+                  AND t.tgname = 'rls_shadow_write'
+                  AND NOT t.tgisinternal
+            ) THEN
+                EXECUTE format('ALTER TABLE %I DISABLE TRIGGER rls_shadow_write', tbl);
+            END IF;
         END IF;
     END LOOP;
 END

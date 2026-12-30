@@ -43,7 +43,7 @@ func (s *Service) ListSCIMUsers(ctx context.Context, principal SCIMPrincipal, fi
 	var total int64
 	var rows []models.SCIMUser
 	var groupsByUser map[string][]SCIMGroupRef
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		base := tx.Model(&models.SCIMUser{}).Where("tenant_id = ?", principal.TenantID)
 		if filterSQL != "" {
 			base = base.Where(filterSQL, filterArgs...)
@@ -85,7 +85,7 @@ func (s *Service) GetSCIMUser(ctx context.Context, principal SCIMPrincipal, user
 	}
 	var row models.SCIMUser
 	var groups []SCIMGroupRef
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := tx.Where("tenant_id = ? AND user_id = ?", principal.TenantID, userID).First(&row).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return newSCIMError(http.StatusNotFound, "", "user not found")
@@ -113,7 +113,7 @@ func (s *Service) CreateSCIMUser(ctx context.Context, principal SCIMPrincipal, i
 	var groups []SCIMGroupRef
 	authzChanged := false
 	now := time.Now().UTC()
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockSCIMTenantTx(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -216,7 +216,7 @@ func (s *Service) applySCIMUserMutation(
 	var groups []SCIMGroupRef
 	authzChanged := false
 	now := time.Now().UTC()
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockSCIMTenantTx(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -262,7 +262,7 @@ func (s *Service) applySCIMUserMutation(
 			}).Error; err != nil {
 			return fmt.Errorf("update scim user: %w", err)
 		}
-		if err := syncGlobalUserFromSCIMTx(tx, principal.TenantID, current, now); err != nil {
+		if err := s.syncGlobalUserFromSCIM(ctx, tx, principal.TenantID, current, now); err != nil {
 			return err
 		}
 		action := "scim_user_updated"
@@ -322,7 +322,7 @@ func (s *Service) DeleteSCIMUser(ctx context.Context, principal SCIMPrincipal, u
 		return newSCIMError(http.StatusNotFound, "", "user not found")
 	}
 	now := time.Now().UTC()
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockSCIMTenantTx(tx, principal.TenantID); err != nil {
 			return err
 		}

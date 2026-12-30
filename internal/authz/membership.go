@@ -2,11 +2,14 @@ package authz
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/gorm"
 )
 
 type TenantMemberView struct {
@@ -159,6 +162,43 @@ func (s *Service) RequireTenantOperator(ctx context.Context, principal Principal
 		return apperror.ErrForbidden
 	}
 	return s.requireTenantAdmin(ctx, principal)
+}
+
+// CheckTenantAdminSession verifies that principal holds an interactive
+// (non-API-key) session belonging to a tenant member whose role is in
+// allowedRoles. When allowedRoles is empty, it defaults to "owner" and "admin".
+// It returns the matched role on success, apperror.ErrUnauthenticated when
+// tenant or subject identity is missing, or apperror.ErrForbidden when the
+// credential is an API key, has no membership, or lacks an allowed role.
+func CheckTenantAdminSession(ctx context.Context, db *gorm.DB, principal Principal, allowedRoles ...string) (string, error) {
+	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
+		return "", apperror.ErrUnauthenticated
+	}
+	if principal.CredentialType == "api_key" {
+		return "", apperror.ErrForbidden
+	}
+	if db == nil {
+		return "", apperror.ErrForbidden
+	}
+	if len(allowedRoles) == 0 {
+		allowedRoles = []string{"owner", "admin"}
+	}
+	var membership models.Membership
+	if err := tenantdb.InTx(ctx, db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).
+			First(&membership, "user_id = ?", principal.SubjectID).Error
+	}); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", apperror.ErrForbidden
+		}
+		return "", fmt.Errorf("load membership: %w", err)
+	}
+	for _, allowed := range allowedRoles {
+		if membership.Role == allowed {
+			return membership.Role, nil
+		}
+	}
+	return "", apperror.ErrForbidden
 }
 
 func (s *Service) requireTenantAdmin(ctx context.Context, principal Principal) error {

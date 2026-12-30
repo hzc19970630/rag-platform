@@ -1,13 +1,20 @@
 package compliance
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +28,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -306,5 +314,296 @@ func TestRotateCredentialsRunsKMSOutsideDBTxWithOptimisticCompare(t *testing.T) 
 	}
 	if provAfter.APIKeyCipher == provOld || cipher.NeedsRotation(provAfter.APIKeyCipher) {
 		t.Fatalf("expected untouched provider to rotate cleanly, got %q", provAfter.APIKeyCipher)
+	}
+}
+
+type fakeEgressPubSubSub struct {
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+func (s *fakeEgressPubSubSub) write(payload string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.conn.Write([]byte(payload))
+}
+
+func startFakeEgressRedisPubSub(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake redis: %v", err)
+	}
+	var mu sync.Mutex
+	subs := map[string]map[*fakeEgressPubSubSub]struct{}{}
+	var conns []net.Conn
+	var wg sync.WaitGroup
+
+	stop := func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	}
+	t.Cleanup(stop)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			sub := &fakeEgressPubSubSub{conn: conn}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					mu.Lock()
+					for _, set := range subs {
+						delete(set, sub)
+					}
+					mu.Unlock()
+					_ = conn.Close()
+				}()
+				r := bufio.NewReader(conn)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if !strings.HasPrefix(line, "*") {
+						continue
+					}
+					argc, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+					if err != nil {
+						return
+					}
+					args := make([]string, 0, argc)
+					for i := 0; i < argc; i++ {
+						hdr, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						size, err := strconv.Atoi(strings.TrimSpace(hdr[1:]))
+						if err != nil {
+							return
+						}
+						buf := make([]byte, size+2)
+						if _, err := io.ReadFull(r, buf); err != nil {
+							return
+						}
+						args = append(args, string(buf[:size]))
+					}
+					if len(args) == 0 {
+						continue
+					}
+					switch strings.ToUpper(args[0]) {
+					case "HELLO":
+						sub.write("-ERR unknown command 'HELLO'\r\n")
+					case "PING":
+						sub.write("+PONG\r\n")
+					case "SUBSCRIBE":
+						for idx, ch := range args[1:] {
+							mu.Lock()
+							if subs[ch] == nil {
+								subs[ch] = map[*fakeEgressPubSubSub]struct{}{}
+							}
+							subs[ch][sub] = struct{}{}
+							mu.Unlock()
+							sub.write(fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, idx+1))
+						}
+					case "PUBLISH":
+						if len(args) < 3 {
+							sub.write(":0\r\n")
+							continue
+						}
+						ch, payload := args[1], args[2]
+						mu.Lock()
+						targets := make([]*fakeEgressPubSubSub, 0, len(subs[ch]))
+						for target := range subs[ch] {
+							targets = append(targets, target)
+						}
+						mu.Unlock()
+						frame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
+						for _, target := range targets {
+							target.write(frame)
+						}
+						sub.write(fmt.Sprintf(":%d\r\n", len(targets)))
+					default:
+						sub.write("+OK\r\n")
+					}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String(), stop
+}
+
+type blockingEgressInvalidationBus struct {
+	calls atomic.Int32
+}
+
+func (b *blockingEgressInvalidationBus) Publish(ctx context.Context, _ string) error {
+	b.calls.Add(1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestEgressCrossReplicaPubSubInvalidationAndOutageIsolation(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.AuditLog{}, &models.TenantEgressPolicy{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "t-1", Name: "FinCorp", CreatedAt: now})
+	db.Create(&models.User{ID: "u-admin", Email: "admin@fin.test", DisplayName: "Admin", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "t-1", UserID: "u-admin", Role: "admin", CreatedAt: now})
+
+	baseEgress, err := egress.NewPolicy(egress.Config{
+		Mode:      egress.ModeEnforce,
+		Allowlist: []string{"api.openai.com", "dashscope.aliyuncs.com"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+
+	addr, stopBroker := startFakeEgressRedisPubSub(t)
+	defer stopBroker()
+
+	if inv, err := NewRedisInvalidatorWithOptions(context.Background(), RedisInvalidationOptions{}, ""); err != nil || inv != nil {
+		t.Fatalf("empty options = (%v, %v), want (nil, nil)", inv, err)
+	}
+	if _, err := NewRedisInvalidatorWithOptions(context.Background(), RedisInvalidationOptions{
+		SentinelAddrs:  []string{"127.0.0.1:1"},
+		SentinelMaster: "rag-primary",
+	}, ""); err == nil {
+		t.Fatal("expected unreachable sentinel to error")
+	}
+
+	pubInv, err := NewRedisInvalidatorWithOptions(context.Background(), RedisInvalidationOptions{Addr: addr}, "")
+	if err != nil || pubInv == nil || pubInv.Channel() != InvalidationChannel {
+		t.Fatalf("NewRedisInvalidatorWithOptions live = (%v, %v)", pubInv, err)
+	}
+	defer pubInv.Close()
+
+	subClient, err := NewRedisClient(context.Background(), RedisInvalidationOptions{Addr: addr})
+	if err != nil || subClient == nil {
+		t.Fatalf("NewRedisClient live = (%v, %v)", subClient, err)
+	}
+	defer subClient.Close()
+
+	replicaA := NewService(Options{DB: db, BaseEgress: baseEgress})
+	replicaB := NewService(Options{DB: db, BaseEgress: baseEgress})
+	replicaA.SetInvalidationBus(pubInv)
+	replicaB.SetInvalidationClient(subClient)
+
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	if err := replicaB.StartInvalidationSubscriber(subCtx); err != nil {
+		t.Fatalf("StartInvalidationSubscriber: %v", err)
+	}
+
+	ctx := context.Background()
+	tenantCtx := tenantdb.WithTenant(ctx, "t-1")
+	admin := authz.Principal{TenantID: "t-1", SubjectID: "u-admin", CredentialType: "session"}
+
+	// Prime replicaB's 30s egress cache: api.openai.com is initially allowed by baseEgress.
+	pol, err := replicaB.Resolve(tenantCtx)
+	if err != nil || !pol.ValidateURL("https://api.openai.com/v1").Allowed {
+		t.Fatalf("expected api.openai.com allowed initially on replicaB: pol=%v err=%v", pol, err)
+	}
+
+	// Narrow egress policy on replicaA to dashscope.aliyuncs.com only -> broadcasts invalidation!
+	if _, err := replicaA.UpsertEgressPolicy(ctx, admin, EgressPolicyInput{
+		Enabled:      true,
+		AllowedHosts: []string{"dashscope.aliyuncs.com"},
+		RequireHTTPS: true,
+	}); err != nil {
+		t.Fatalf("replicaA UpsertEgressPolicy: %v", err)
+	}
+
+	// replicaB must evict its cached policy and block api.openai.com immediately.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		resolved, err := replicaB.Resolve(tenantCtx)
+		if err != nil {
+			t.Fatalf("replicaB Resolve: %v", err)
+		}
+		if !resolved.ValidateURL("https://api.openai.com/v1").Allowed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replicaB did not invalidate egress cache after replicaA UpsertEgressPolicy")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Concurrent Resolve + UpsertEgressPolicy + Pub/Sub invalidation under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = replicaB.Resolve(tenantCtx)
+			}
+		}()
+	}
+	for j := 0; j < 5; j++ {
+		_, _ = replicaA.UpsertEgressPolicy(ctx, admin, EgressPolicyInput{
+			Enabled:      j%2 == 0,
+			AllowedHosts: []string{"dashscope.aliyuncs.com"},
+			RequireHTTPS: true,
+		})
+	}
+	wg.Wait()
+
+	// Cancel context and confirm subscriber exits cleanly.
+	cancelSub()
+	replicaB.StopInvalidationSubscriber()
+
+	// Blocking/unreachable bus must never block or fail UpsertEgressPolicy (200ms timeout).
+	bus := &blockingEgressInvalidationBus{}
+	replicaA.SetInvalidationBus(bus)
+	started := time.Now()
+	if _, err := replicaA.UpsertEgressPolicy(ctx, admin, EgressPolicyInput{
+		Enabled:      true,
+		AllowedHosts: []string{"dashscope.aliyuncs.com"},
+	}); err != nil {
+		t.Fatalf("UpsertEgressPolicy must succeed when invalidation bus times out: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("UpsertEgressPolicy blocked too long on slow invalidation bus: %v", elapsed)
+	}
+	if bus.calls.Load() != 1 {
+		t.Fatalf("expected 1 publish attempt on blocking bus, got %d", bus.calls.Load())
+	}
+
+	replicaB.SetInvalidationClient(nil)
+	if err := replicaB.StartInvalidationSubscriber(context.Background()); err != nil {
+		t.Fatalf("StartInvalidationSubscriber(nil client) = %v, want nil", err)
+	}
+	replicaB.SetInvalidationClient(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 50 * time.Millisecond, MaxRetries: 0}))
+	failCtx, cancelFail := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelFail()
+	if err := replicaB.StartInvalidationSubscriber(failCtx); err == nil {
+		t.Fatal("expected StartInvalidationSubscriber on unreachable client to fail")
 	}
 }

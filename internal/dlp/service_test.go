@@ -1,9 +1,16 @@
 package dlp
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +18,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -208,5 +216,301 @@ func TestServiceOutputDLPActiveInvalidatesImmediatelyOnUpsert(t *testing.T) {
 	}
 	if active, err := svc.OutputDLPActive(ctx, "t-1", "kb-2"); err != nil || !active {
 		t.Fatalf("expected OutputDLPActive=true for kb-2 default, got active=%v err=%v", active, err)
+	}
+}
+
+type fakePubSubSub struct {
+	mu   sync.Mutex
+	conn net.Conn
+}
+
+func (s *fakePubSubSub) write(payload string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _ = s.conn.Write([]byte(payload))
+}
+
+func startFakeRedisPubSub(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake redis: %v", err)
+	}
+	var mu sync.Mutex
+	subs := map[string]map[*fakePubSubSub]struct{}{}
+	var conns []net.Conn
+	var wg sync.WaitGroup
+
+	stop := func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	}
+	t.Cleanup(stop)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			sub := &fakePubSubSub{conn: conn}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					mu.Lock()
+					for _, set := range subs {
+						delete(set, sub)
+					}
+					mu.Unlock()
+					_ = conn.Close()
+				}()
+				r := bufio.NewReader(conn)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if !strings.HasPrefix(line, "*") {
+						continue
+					}
+					argc, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+					if err != nil {
+						return
+					}
+					args := make([]string, 0, argc)
+					for i := 0; i < argc; i++ {
+						hdr, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						size, err := strconv.Atoi(strings.TrimSpace(hdr[1:]))
+						if err != nil {
+							return
+						}
+						buf := make([]byte, size+2)
+						if _, err := io.ReadFull(r, buf); err != nil {
+							return
+						}
+						args = append(args, string(buf[:size]))
+					}
+					if len(args) == 0 {
+						continue
+					}
+					switch strings.ToUpper(args[0]) {
+					case "HELLO":
+						sub.write("-ERR unknown command 'HELLO'\r\n")
+					case "PING":
+						sub.write("+PONG\r\n")
+					case "SUBSCRIBE":
+						for idx, ch := range args[1:] {
+							mu.Lock()
+							if subs[ch] == nil {
+								subs[ch] = map[*fakePubSubSub]struct{}{}
+							}
+							subs[ch][sub] = struct{}{}
+							mu.Unlock()
+							sub.write(fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, idx+1))
+						}
+					case "PUBLISH":
+						if len(args) < 3 {
+							sub.write(":0\r\n")
+							continue
+						}
+						ch, payload := args[1], args[2]
+						mu.Lock()
+						targets := make([]*fakePubSubSub, 0, len(subs[ch]))
+						for target := range subs[ch] {
+							targets = append(targets, target)
+						}
+						mu.Unlock()
+						frame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
+						for _, target := range targets {
+							target.write(frame)
+						}
+						sub.write(fmt.Sprintf(":%d\r\n", len(targets)))
+					default:
+						sub.write("+OK\r\n")
+					}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String(), stop
+}
+
+type blockingInvalidationBus struct {
+	calls atomic.Int32
+}
+
+func (b *blockingInvalidationBus) Publish(ctx context.Context, _ string) error {
+	b.calls.Add(1)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestDLPCrossReplicaPubSubInvalidationAndOutageIsolation(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.KnowledgeBase{}, &models.DLPPolicy{}, &models.AuditLog{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "t-1", Name: "Fin", CreatedAt: now})
+	db.Create(&models.User{ID: "u-admin", Email: "a@fin.test", DisplayName: "Admin", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "t-1", UserID: "u-admin", Role: "admin", CreatedAt: now})
+	db.Create(&models.KnowledgeBase{ID: "kb-1", TenantID: "t-1", OwnerID: "u-admin", Name: "KB1", CreatedAt: now, UpdatedAt: now})
+
+	addr, stopBroker := startFakeRedisPubSub(t)
+	defer stopBroker()
+
+	// Exercise NewRedisInvalidatorWithOptions: empty returns (nil, nil), unreachable errors, live connects.
+	if inv, err := NewRedisInvalidatorWithOptions(context.Background(), RedisInvalidationOptions{}, ""); err != nil || inv != nil {
+		t.Fatalf("empty options = (%v, %v), want (nil, nil)", inv, err)
+	}
+	if _, err := NewRedisInvalidatorWithOptions(context.Background(), RedisInvalidationOptions{
+		SentinelAddrs:  []string{"127.0.0.1:1"},
+		SentinelMaster: "rag-primary",
+	}, ""); err == nil {
+		t.Fatal("expected unreachable sentinel to error")
+	}
+	pubInv, err := NewRedisInvalidatorWithOptions(context.Background(), RedisInvalidationOptions{Addr: addr}, "")
+	if err != nil || pubInv == nil || pubInv.Channel() != InvalidationChannel {
+		t.Fatalf("NewRedisInvalidatorWithOptions live = (%v, %v)", pubInv, err)
+	}
+	defer pubInv.Close()
+
+	subClient, err := NewRedisClient(context.Background(), RedisInvalidationOptions{Addr: addr})
+	if err != nil || subClient == nil {
+		t.Fatalf("NewRedisClient live = (%v, %v)", subClient, err)
+	}
+	defer subClient.Close()
+
+	replicaA := NewService(db, nil)
+	replicaB := NewService(db, nil)
+	replicaA.SetInvalidationBus(pubInv)
+	replicaB.SetInvalidationClient(subClient)
+
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	if err := replicaB.StartInvalidationSubscriber(subCtx); err != nil {
+		t.Fatalf("StartInvalidationSubscriber: %v", err)
+	}
+
+	ctx := context.Background()
+	admin := authz.Principal{TenantID: "t-1", SubjectID: "u-admin"}
+
+	// Prime replicaB's 30s cache with disabled policy.
+	if active, err := replicaB.OutputDLPActive(ctx, "t-1", "kb-1"); err != nil || active {
+		t.Fatalf("replicaB initial OutputDLPActive = (%v, %v), want (false, nil)", active, err)
+	}
+
+	// Upsert on replicaA -> publishes "t-1" on rag:dlp:invalidate -> replicaB evicts cache immediately!
+	saved, err := replicaA.UpsertPolicy(ctx, admin, UpsertInput{
+		Enabled:       true,
+		Mode:          ModeMask,
+		ApplyOnOutput: true,
+	})
+	if err != nil {
+		t.Fatalf("replicaA UpsertPolicy: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		active, err := replicaB.OutputDLPActive(ctx, "t-1", "kb-1")
+		if err != nil {
+			t.Fatalf("replicaB OutputDLPActive: %v", err)
+		}
+		if active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replicaB did not invalidate DLP cache after replicaA UpsertPolicy")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// DeletePolicy on replicaA also broadcasts invalidation to replicaB.
+	if err := replicaA.DeletePolicy(ctx, admin, saved.ID); err != nil {
+		t.Fatalf("replicaA DeletePolicy: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		active, err := replicaB.OutputDLPActive(ctx, "t-1", "kb-1")
+		if err != nil {
+			t.Fatalf("replicaB OutputDLPActive after delete: %v", err)
+		}
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replicaB did not invalidate DLP cache after replicaA DeletePolicy")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Concurrent reads + writes + invalidations under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = replicaB.OutputDLPActive(ctx, "t-1", "kb-1")
+			}
+		}()
+	}
+	for j := 0; j < 5; j++ {
+		_, _ = replicaA.UpsertPolicy(ctx, admin, UpsertInput{Enabled: j%2 == 0, Mode: ModeMask, ApplyOnOutput: true})
+	}
+	wg.Wait()
+
+	// Cancel subscriber context and confirm clean shutdown.
+	cancelSub()
+	replicaB.StopInvalidationSubscriber()
+
+	// Blocking/unreachable bus must not fail or hang UpsertPolicy (bounded by 200ms publish timeout).
+	bus := &blockingInvalidationBus{}
+	replicaA.SetInvalidationBus(bus)
+	started := time.Now()
+	if _, err := replicaA.UpsertPolicy(ctx, admin, UpsertInput{Enabled: true, Mode: ModeMask, ApplyOnIngest: true}); err != nil {
+		t.Fatalf("UpsertPolicy must succeed when invalidation bus times out: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("UpsertPolicy blocked too long on slow invalidation bus: %v", elapsed)
+	}
+	if bus.calls.Load() != 1 {
+		t.Fatalf("expected 1 publish attempt on blocking bus, got %d", bus.calls.Load())
+	}
+
+	// Clearing client disables subscriber cleanly without error.
+	replicaB.SetInvalidationClient(nil)
+	if err := replicaB.StartInvalidationSubscriber(context.Background()); err != nil {
+		t.Fatalf("StartInvalidationSubscriber(nil client) = %v, want nil", err)
+	}
+	// Unreachable client fails subscribe cleanly.
+	replicaB.SetInvalidationClient(redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 50 * time.Millisecond, MaxRetries: 0}))
+	failCtx, cancelFail := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelFail()
+	if err := replicaB.StartInvalidationSubscriber(failCtx); err == nil {
+		t.Fatal("expected StartInvalidationSubscriber on unreachable client to fail")
 	}
 }

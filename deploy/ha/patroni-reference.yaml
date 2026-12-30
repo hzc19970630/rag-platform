@@ -1,0 +1,169 @@
+# Production High-Availability PostgreSQL Reference Configuration (Patroni)
+#
+# NOTE: Patroni does NOT natively expand ${VAR} placeholders inside patroni.yml.
+# Render this template with `envsubst` during host provisioning or supply the
+# corresponding `PATRONI_RESTAPI_PASSWORD` / `PATRONI_REPLICATION_PASSWORD` /
+# `PATRONI_SUPERUSER_PASSWORD` / `PATRONI_REWIND_PASSWORD` environment variables.
+#
+# Target topology:
+#   - 3 PostgreSQL 17 nodes (with pgvector + pg_trgm extensions) running Patroni
+#   - 3-node etcd v3 DCS quorum for automated leader election & split-brain fencing
+#   - HAProxy (2 redundant nodes + keepalived VIP) routing read/write traffic via
+#     Patroni REST API health probes (/primary on :5000, /replica on :5001)
+#   - Continuous WAL archiving to S3 via pgBackRest or WAL-G for PITR
+#
+# Recommended search backend:
+#   Set SEARCH_BACKEND=postgres_fts (zero-AGPL, 100% WAL-replicated GIN indexes)
+#   or SEARCH_BACKEND=opensearch so standby promotion finishes with zero REINDEX.
+#   If running ParadeDB pg_search BM25, you must wire an on_role_change callback
+#   to REINDEX all bm25 indexes on promotion (slow on large corpora).
+#
+# Reference HAProxy backend snippet (deploy on HAProxy nodes):
+#   listen pg_read_write
+#     bind *:5000
+#     option httpchk GET /primary
+#     http-check expect status 200
+#     default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+#     server pg-node-1 10.20.1.11:5432 maxconn 300 check port 8008 check-ssl ca-file /etc/haproxy/ca.crt
+#     server pg-node-2 10.20.1.12:5432 maxconn 300 check port 8008 check-ssl ca-file /etc/haproxy/ca.crt
+#     server pg-node-3 10.20.1.13:5432 maxconn 300 check port 8008 check-ssl ca-file /etc/haproxy/ca.crt
+#
+#   listen pg_read_only
+#     bind *:5001
+#     balance leastconn
+#     option httpchk GET /replica
+#     http-check expect status 200
+#     default-server inter 3s fall 3 rise 2 on-marked-down shutdown-sessions
+#     server pg-node-1 10.20.1.11:5432 maxconn 300 check port 8008 check-ssl ca-file /etc/haproxy/ca.crt
+#     server pg-node-2 10.20.1.12:5432 maxconn 300 check port 8008 check-ssl ca-file /etc/haproxy/ca.crt
+#     server pg-node-3 10.20.1.13:5432 maxconn 300 check port 8008 check-ssl ca-file /etc/haproxy/ca.crt
+
+scope: rag-platform-pg
+namespace: /rag-platform/
+# Set unique node name and connect_address per host (pg-node-1, pg-node-2, pg-node-3).
+name: pg-node-1
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: 10.20.1.11:8008
+  certfile: /etc/patroni/tls/server.crt
+  keyfile: /etc/patroni/tls/server.key
+  cafile: /etc/patroni/tls/ca.crt
+  verify_client: optional
+  authentication:
+    username: patroni_api
+    password: "${PATRONI_API_PASSWORD}"
+
+etcd3:
+  hosts:
+    - 10.20.2.11:2379
+    - 10.20.2.12:2379
+    - 10.20.2.13:2379
+  protocol: https
+  cacert: /etc/patroni/tls/etcd-ca.crt
+  cert: /etc/patroni/tls/etcd-client.crt
+  key: /etc/patroni/tls/etcd-client.key
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576
+    maximum_lag_on_syncnode: -1
+    # Synchronous replication (RPO = 0): require 1 synchronous standby before COMMIT.
+    # Set synchronous_mode_strict: true to freeze writes if zero standbys are reachable,
+    # or keep false to degrade cleanly to async during a multi-node outage.
+    synchronous_mode: true
+    synchronous_mode_strict: false
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        max_connections: 300
+        shared_buffers: 4GB
+        effective_cache_size: 12GB
+        work_mem: 32MB
+        maintenance_work_mem: 1GB
+        wal_level: replica
+        hot_standby: "on"
+        hot_standby_feedback: "on"
+        # wal_log_hints=on is mandatory for pg_rewind to rejoin a former primary safely.
+        wal_log_hints: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_keep_size: 2GB
+        synchronous_commit: "on"
+        archive_mode: "on"
+        archive_timeout: 60
+        archive_command: "pgbackrest --stanza=rag-platform archive-push %p"
+        checkpoint_completion_target: 0.9
+        random_page_cost: 1.1
+        log_min_duration_statement: 500
+        idle_in_transaction_session_timeout: 60000
+        lock_timeout: 15000
+        ssl: "on"
+        ssl_cert_file: /etc/patroni/tls/pg-server.crt
+        ssl_key_file: /etc/patroni/tls/pg-server.key
+        ssl_ca_file: /etc/patroni/tls/ca.crt
+
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+
+  pg_hba:
+    - local all postgres peer
+    - hostssl all postgres 127.0.0.1/32 scram-sha-256
+    - hostssl all postgres 10.20.1.0/24 scram-sha-256
+    - hostssl all rewind_user 10.20.1.0/24 scram-sha-256
+    - hostssl replication replicator 10.20.1.0/24 scram-sha-256
+    - hostssl all rag_app 10.20.0.0/16 scram-sha-256
+    - hostssl all rag_maintenance 10.20.0.0/16 scram-sha-256
+    - hostssl all rag_platform 10.20.0.0/16 scram-sha-256
+
+  # Post-bootstrap hook installs vector/pg_trgm extensions and bootstraps the
+  # separate rag_app (NOBYPASSRLS) and rag_maintenance (BYPASSRLS) roles
+  # matching deploy/docker-compose/initdb/01-roles.sh.
+  post_bootstrap: /usr/local/bin/rag-post-bootstrap.sh
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: 10.20.1.11:5432
+  data_dir: /var/lib/postgresql/17/main
+  bin_dir: /usr/lib/postgresql/17/bin
+  pgpass: /tmp/pgpass
+  authentication:
+    replication:
+      username: replicator
+      password: "${POSTGRES_REPLICATION_PASSWORD}"
+    superuser:
+      username: postgres
+      password: "${POSTGRES_SUPERUSER_PASSWORD}"
+    rewind:
+      username: rewind_user
+      password: "${POSTGRES_REWIND_PASSWORD}"
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+  create_replica_methods:
+    - pgbackrest
+    - basebackup
+  pgbackrest:
+    command: pgbackrest --stanza=rag-platform --delta restore
+    keep_data: true
+    no_params: true
+  basebackup:
+    checkpoint: fast
+
+# Linux kernel watchdog fences a partitioned primary if Patroni cannot renew
+# its etcd leader lease before TTL expires, preventing split-brain writes.
+watchdog:
+  mode: automatic
+  device: /dev/watchdog
+  safety_margin: 5
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false

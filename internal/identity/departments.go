@@ -75,8 +75,10 @@ func (s *Service) requireTenantMember(ctx context.Context, principal authz.Princ
 		return apperror.ErrForbidden
 	}
 	var membership models.Membership
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		First(&membership, "user_id = ?", principal.SubjectID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).
+			First(&membership, "user_id = ?", principal.SubjectID).Error
+	}); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return apperror.ErrForbidden
 		}
@@ -101,31 +103,37 @@ func (s *Service) ListDepartments(ctx context.Context, principal authz.Principal
 	if err := s.requireTenantMember(ctx, principal); err != nil {
 		return nil, err
 	}
-	if !s.db.Migrator().HasTable(&models.Department{}) {
+	tdb := s.tenantDB()
+	if !tdb.Migrator().HasTable(&models.Department{}) {
 		return []DepartmentView{}, nil
 	}
 	var rows []models.Department
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		Order("depth ASC, path ASC, name ASC").
-		Find(&rows).Error; err != nil {
-		return nil, fmt.Errorf("list departments: %w", err)
-	}
-	counts := make(map[string]int64, len(rows))
-	if len(rows) > 0 && s.db.Migrator().HasTable(&models.DepartmentMember{}) {
-		var agg []struct {
-			DepartmentID string `gorm:"column:department_id"`
-			Count        int64  `gorm:"column:cnt"`
+	counts := make(map[string]int64)
+	if err := tenantdb.InTx(ctx, tdb, principal.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Order("depth ASC, path ASC, name ASC").
+			Find(&rows).Error; err != nil {
+			return fmt.Errorf("list departments: %w", err)
 		}
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-			Model(&models.DepartmentMember{}).
-			Select("department_id, COUNT(*) AS cnt").
-			Group("department_id").
-			Scan(&agg).Error; err != nil {
-			return nil, fmt.Errorf("count department members: %w", err)
+		if len(rows) > 0 && tx.Migrator().HasTable(&models.DepartmentMember{}) {
+			var agg []struct {
+				DepartmentID string `gorm:"column:department_id"`
+				Count        int64  `gorm:"column:cnt"`
+			}
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Model(&models.DepartmentMember{}).
+				Select("department_id, COUNT(*) AS cnt").
+				Group("department_id").
+				Scan(&agg).Error; err != nil {
+				return fmt.Errorf("count department members: %w", err)
+			}
+			for _, item := range agg {
+				counts[item.DepartmentID] = item.Count
+			}
 		}
-		for _, item := range agg {
-			counts[item.DepartmentID] = item.Count
-		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	out := make([]DepartmentView, 0, len(rows))
 	for _, row := range rows {
@@ -158,7 +166,7 @@ func (s *Service) CreateDepartment(ctx context.Context, principal authz.Principa
 	now := time.Now().UTC()
 	var created models.Department
 	var syncedCount int64
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := persistence.LockTenantXact(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -224,7 +232,7 @@ func (s *Service) UpdateDepartment(ctx context.Context, principal authz.Principa
 	now := time.Now().UTC()
 	var updated models.Department
 	var memberCount int64
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := persistence.LockTenantXact(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -383,7 +391,7 @@ func (s *Service) DeleteDepartment(ctx context.Context, principal authz.Principa
 	if deptID == "" {
 		return apperror.ErrNotFound
 	}
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := persistence.LockTenantXact(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -448,7 +456,7 @@ func (s *Service) ListDepartmentMembers(ctx context.Context, principal authz.Pri
 		Source       string    `gorm:"column:source"`
 		CreatedAt    time.Time `gorm:"column:created_at"`
 	}
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		var dept models.Department
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", deptID).First(&dept).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -500,7 +508,7 @@ func (s *Service) AddDepartmentMembers(ctx context.Context, principal authz.Prin
 		return nil, apperror.Invalidf("at most %d users can be added per request", MaxBatchDepartmentMembers)
 	}
 	now := time.Now().UTC()
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		var dept models.Department
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", deptID).First(&dept).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -551,7 +559,7 @@ func (s *Service) RemoveDepartmentMember(ctx context.Context, principal authz.Pr
 	if deptID == "" || userID == "" {
 		return apperror.ErrNotFound
 	}
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		var dept models.Department
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", deptID).First(&dept).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

@@ -20,6 +20,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -129,6 +130,12 @@ type Service struct {
 
 	mu          sync.RWMutex
 	egressCache map[string]cachedEgress
+
+	invalidationMu     sync.RWMutex
+	invalidationBus    InvalidationBus
+	invalidationClient redis.UniversalClient
+	subCancel          context.CancelFunc
+	subDone            chan struct{}
 }
 
 func NewService(opts Options) *Service {
@@ -182,30 +189,12 @@ func NewService(opts Options) *Service {
 func (s *Service) DLP() *dlp.Service { return s.dlp }
 
 func (s *Service) requireRole(ctx context.Context, principal authz.Principal, ownerOnly bool) error {
-	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
-		return apperror.ErrUnauthenticated
-	}
-	if principal.CredentialType == "api_key" {
-		return apperror.ErrForbidden
-	}
-	var membership models.Membership
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		First(&membership, "user_id = ?", principal.SubjectID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return apperror.ErrForbidden
-		}
-		return fmt.Errorf("load membership: %w", err)
-	}
 	if ownerOnly {
-		if membership.Role != "owner" {
-			return apperror.ErrForbidden
-		}
-		return nil
+		_, err := authz.CheckTenantAdminSession(ctx, s.db, principal, "owner")
+		return err
 	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return apperror.ErrForbidden
-	}
-	return nil
+	_, err := authz.CheckTenantAdminSession(ctx, s.db, principal, "owner", "admin")
+	return err
 }
 
 // Status returns the aggregated compliance posture for the caller's tenant.
@@ -504,6 +493,7 @@ func (s *Service) UpsertEgressPolicy(ctx context.Context, principal authz.Princi
 		return EgressPolicyView{}, err
 	}
 	s.invalidateEgress(principal.TenantID)
+	s.publishInvalidation(ctx, principal.TenantID)
 	return s.loadEgressView(ctx, principal.TenantID)
 }
 

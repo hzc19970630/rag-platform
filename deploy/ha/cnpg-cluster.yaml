@@ -1,0 +1,189 @@
+# Production High-Availability PostgreSQL Reference Manifest (CloudNativePG)
+#
+# Prerequisites:
+#   1. CloudNativePG Operator >= 1.24 installed in the cluster.
+#   2. Create required Kubernetes Secrets in namespace `rag-platform` before applying:
+#        - rag-platform-pg-owner       (kubernetes.io/basic-auth: username=rag_platform, password=...)
+#        - rag-platform-pg-app         (kubernetes.io/basic-auth: username=rag_app, password=...)
+#        - rag-platform-pg-maintenance (kubernetes.io/basic-auth: username=rag_maintenance, password=...)
+#        - rag-platform-pg-backup-s3   (ACCESS_KEY_ID, ACCESS_SECRET_KEY)
+#   3. Configure RAG Platform with SEARCH_BACKEND=postgres_fts (zero-AGPL, 100% WAL-replicated GIN
+#      indexes) or SEARCH_BACKEND=opensearch (external search cluster) for zero-REINDEX automatic
+#      failover. ParadeDB pg_search BM25 custom index segments are NOT WAL-replicated across physical
+#      standbys and require REINDEX after promotion (see docs/ha-postgresql.md and docs/search-backends.md).
+#
+# Application connection strings (for `rag-platform-secrets` used by deploy/helm/rag-platform/values-prod.yaml):
+#   DATABASE_URL=postgres://rag_app:<pw>@rag-platform-pg-rw.rag-platform.svc:5432/rag_platform?sslmode=require
+#   MAINTENANCE_DATABASE_URL=postgres://rag_maintenance:<pw>@rag-platform-pg-rw.rag-platform.svc:5432/rag_platform?sslmode=require
+#   ADMIN_DATABASE_URL=postgres://rag_platform:<pw>@rag-platform-pg-rw.rag-platform.svc:5432/rag_platform?sslmode=require
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: rag-platform-pg
+  namespace: rag-platform
+  labels:
+    app.kubernetes.io/name: rag-platform-pg
+    app.kubernetes.io/part-of: rag-platform
+spec:
+  instances: 3
+
+  # Use a PostgreSQL 17 image that bundles pgvector (`vector`) and contrib (`pg_trgm`).
+  # Replace with your internal air-gapped registry digest in production.
+  # Standard PG 17 + pgvector + pg_trgm works seamlessly with SEARCH_BACKEND=postgres_fts
+  # or SEARCH_BACKEND=opensearch and guarantees unattended zero-REINDEX failover.
+  imageName: ghcr.io/tensorchord/cloudnative-pgvector:17.2-v0.8.0
+
+  primaryUpdateStrategy: unsupervised
+  primaryUpdateMethod: switchover
+  startDelay: 300
+  stopDelay: 180
+  failoverDelay: 0
+
+  # Synchronous replication option (RPO = 0 across availability zones):
+  # Requires at least 1 standby to flush WAL before acknowledging COMMIT.
+  # Set dataDurability: preferred (instead of required) to preserve write
+  # availability if both standbys are simultaneously unavailable; or omit the
+  # `synchronous` block entirely for asynchronous replication with lowest latency.
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+    parameters:
+      max_connections: "300"
+      shared_buffers: "4GB"
+      effective_cache_size: "12GB"
+      work_mem: "32MB"
+      maintenance_work_mem: "1GB"
+      wal_level: "replica"
+      max_wal_senders: "10"
+      max_replication_slots: "10"
+      wal_keep_size: "2GB"
+      hot_standby: "on"
+      hot_standby_feedback: "on"
+      synchronous_commit: "on"
+      checkpoint_completion_target: "0.9"
+      random_page_cost: "1.1"
+      effective_io_concurrency: "200"
+      log_min_duration_statement: "500ms"
+      idle_in_transaction_session_timeout: "60s"
+      lock_timeout: "15s"
+    pg_hba:
+      - hostssl all rag_app 10.0.0.0/8 scram-sha-256
+      - hostssl all rag_maintenance 10.0.0.0/8 scram-sha-256
+      - hostssl all rag_platform 10.0.0.0/8 scram-sha-256
+
+  # Declarative RLS role bootstrap:
+  #   - rag_app:         NOBYPASSRLS runtime role used by API/Worker tenant queries (FORCE RLS)
+  #   - rag_maintenance: BYPASSRLS role for pre-tenant auth, retention sweeps, and cross-tenant jobs
+  #   - rag_platform:    schema owner (bootstrap.initdb.owner) used exclusively by cmd/migrate
+  managed:
+    roles:
+      - name: rag_app
+        ensure: present
+        comment: "RAG Platform runtime role (FORCE RLS, NOBYPASSRLS)"
+        login: true
+        superuser: false
+        createdb: false
+        createrole: false
+        inherit: true
+        bypassrls: false
+        passwordSecret:
+          name: rag-platform-pg-app
+      - name: rag_maintenance
+        ensure: present
+        comment: "RAG Platform maintenance and pre-tenant auth role (BYPASSRLS)"
+        login: true
+        superuser: false
+        createdb: false
+        createrole: false
+        inherit: true
+        bypassrls: true
+        passwordSecret:
+          name: rag-platform-pg-maintenance
+
+  bootstrap:
+    initdb:
+      database: rag_platform
+      owner: rag_platform
+      encoding: UTF8
+      dataChecksums: true
+      secret:
+        name: rag-platform-pg-owner
+      postInitApplicationSQL:
+        - CREATE EXTENSION IF NOT EXISTS vector;
+        - CREATE EXTENSION IF NOT EXISTS pg_trgm;
+        - |
+          DO $$
+          BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rag_app') THEN
+                  CREATE ROLE rag_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+              END IF;
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rag_maintenance') THEN
+                  CREATE ROLE rag_maintenance NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS;
+              END IF;
+          END
+          $$;
+        - GRANT CONNECT ON DATABASE rag_platform TO rag_app, rag_maintenance;
+        - GRANT USAGE ON SCHEMA public TO rag_app, rag_maintenance;
+        - ALTER DEFAULT PRIVILEGES FOR ROLE rag_platform IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO rag_app, rag_maintenance;
+        - ALTER DEFAULT PRIVILEGES FOR ROLE rag_platform IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO rag_app, rag_maintenance;
+        - ALTER DEFAULT PRIVILEGES FOR ROLE rag_platform IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO rag_app, rag_maintenance;
+
+  storage:
+    size: 200Gi
+    storageClass: fast-ssd
+
+  walStorage:
+    size: 50Gi
+    storageClass: fast-ssd
+
+  # Continuous WAL archiving + base backups to S3-compatible object storage for PITR.
+  backup:
+    retentionPolicy: "30d"
+    barmanObjectStore:
+      destinationPath: s3://rag-platform-pg-backups/cnpg/
+      endpointURL: https://s3.corp.example.com:9000
+      s3Credentials:
+        accessKeyId:
+          name: rag-platform-pg-backup-s3
+          key: ACCESS_KEY_ID
+        secretAccessKey:
+          name: rag-platform-pg-backup-s3
+          key: ACCESS_SECRET_KEY
+      wal:
+        compression: gzip
+        maxParallel: 4
+      data:
+        compression: gzip
+        jobs: 2
+
+  monitoring:
+    enablePodMonitor: true
+
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+
+  resources:
+    requests:
+      cpu: "2"
+      memory: "8Gi"
+    limits:
+      cpu: "4"
+      memory: "16Gi"
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: rag-platform-pg-daily
+  namespace: rag-platform
+spec:
+  schedule: "0 0 2 * * *"
+  backupOwnerReference: self
+  cluster:
+    name: rag-platform-pg
+# Note: CloudNativePG (>= 1.24) automatically manages primary & instance
+# PodDisruptionBudgets (`enablePDB: true` by default), so no standalone PDB
+# manifest is needed here.

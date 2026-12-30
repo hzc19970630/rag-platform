@@ -89,7 +89,7 @@ func (s *Service) CreateSCIMToken(ctx context.Context, principal authz.Principal
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := tx.Create(&row).Error; err != nil {
 			return fmt.Errorf("create scim token: %w", err)
 		}
@@ -119,8 +119,8 @@ func (s *Service) ListSCIMTokens(ctx context.Context, principal authz.Principal)
 		return nil, err
 	}
 	var rows []models.SCIMToken
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		return tx.Where("tenant_id = ?", principal.TenantID).Order("created_at DESC").Find(&rows).Error
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).Order("created_at DESC").Find(&rows).Error
 	}); err != nil {
 		return nil, fmt.Errorf("list scim tokens: %w", err)
 	}
@@ -143,9 +143,9 @@ func (s *Service) RevokeSCIMToken(ctx context.Context, principal authz.Principal
 		return apperror.ErrNotFound
 	}
 	now := time.Now().UTC()
-	return tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		result := tx.Model(&models.SCIMToken{}).
-			Where("tenant_id = ? AND id = ? AND revoked_at IS NULL", principal.TenantID, id).
+	return tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
+		result := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.SCIMToken{}).
+			Where("id = ? AND revoked_at IS NULL", id).
 			Updates(map[string]any{"revoked_at": &now, "updated_at": now})
 		if result.Error != nil {
 			return fmt.Errorf("revoke scim token: %w", result.Error)
@@ -215,7 +215,9 @@ func (s *Service) AuthenticateSCIMToken(ctx context.Context, rawToken string) (S
 
 func (s *Service) requireTenantAdminMembership(ctx context.Context, tenantID, userID string) error {
 	var membership models.Membership
-	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", tenantID, userID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).First(&membership, "user_id = ?", userID).Error
+	}); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return apperror.ErrForbidden
 		}

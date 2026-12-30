@@ -17,6 +17,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/mcptools"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 )
 
@@ -50,12 +51,8 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 	if strings.TrimSpace(input.Name) == "" {
 		return APIKeyView{}, "", apperror.Invalidf("name is required")
 	}
-	var membership models.Membership
-	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", principal.TenantID, principal.SubjectID).Error; err != nil {
-		return APIKeyView{}, "", apperror.ErrForbidden
-	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return APIKeyView{}, "", apperror.ErrForbidden
+	if err := s.requireTenantAdminMembership(ctx, principal.TenantID, principal.SubjectID); err != nil {
+		return APIKeyView{}, "", err
 	}
 	capabilities := input.Capabilities
 	if len(capabilities) == 0 {
@@ -99,15 +96,6 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 			rateLimit = &value
 		}
 	}
-	if len(input.KnowledgeBaseIDs) > 0 {
-		var count int64
-		if err := s.db.WithContext(ctx).Model(&models.KnowledgeBase{}).Where("tenant_id = ? AND id IN ?", principal.TenantID, input.KnowledgeBaseIDs).Count(&count).Error; err != nil {
-			return APIKeyView{}, "", fmt.Errorf("validate knowledge base scope: %w", err)
-		}
-		if int(count) != len(input.KnowledgeBaseIDs) {
-			return APIKeyView{}, "", apperror.Invalidf("knowledge base scope contains an unsupported knowledge base")
-		}
-	}
 	prefix, secret, err := generateAPIKey()
 	if err != nil {
 		return APIKeyView{}, "", err
@@ -120,9 +108,6 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 	knowledgeBasesJSON, _ := json.Marshal(input.KnowledgeBaseIDs)
 	allowedMCPToolsJSON, _ := json.Marshal(allowedMCPTools)
 	row := models.APIKey{ID: id, TenantID: principal.TenantID, CreatedBy: principal.SubjectID, Name: input.Name, KeyPrefix: prefix, KeyHash: s.hashAPIKey(prefix + "_" + secret), Capabilities: string(capabilitiesJSON), KnowledgeBaseIDs: string(knowledgeBasesJSON), AllowedMCPTools: string(allowedMCPToolsJSON), RateLimitPerMinute: rateLimit, ExpiresAt: input.ExpiresAt}
-	if err := s.db.WithContext(ctx).Create(&row).Error; err != nil {
-		return APIKeyView{}, "", fmt.Errorf("create api key: %w", err)
-	}
 	auditReason := "capabilities=" + strings.Join(capabilities, ",")
 	if len(allowedMCPTools) > 0 {
 		auditReason += ";allowedMcpTools=" + strings.Join(allowedMCPTools, ",")
@@ -130,8 +115,25 @@ func (s *Service) CreateAPIKey(ctx context.Context, principal authz.Principal, i
 	if rateLimit != nil {
 		auditReason += fmt.Sprintf(";rateLimitPerMinute=%d", *rateLimit)
 	}
-	if err := s.db.WithContext(ctx).Create(&models.AuditLog{TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "create", ResourceType: "api_key", ResourceID: id, Allowed: true, Reason: auditReason, RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent}).Error; err != nil {
-		return APIKeyView{}, "", fmt.Errorf("record api key audit: %w", err)
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
+		if len(input.KnowledgeBaseIDs) > 0 {
+			var count int64
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.KnowledgeBase{}).Where("id IN ?", input.KnowledgeBaseIDs).Count(&count).Error; err != nil {
+				return fmt.Errorf("validate knowledge base scope: %w", err)
+			}
+			if int(count) != len(input.KnowledgeBaseIDs) {
+				return apperror.Invalidf("knowledge base scope contains an unsupported knowledge base")
+			}
+		}
+		if err := tx.Create(&row).Error; err != nil {
+			return fmt.Errorf("create api key: %w", err)
+		}
+		if err := tx.Create(&models.AuditLog{TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "create", ResourceType: "api_key", ResourceID: id, Allowed: true, Reason: auditReason, RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent}).Error; err != nil {
+			return fmt.Errorf("record api key audit: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return APIKeyView{}, "", err
 	}
 	return apiKeyView(row), prefix + "_" + secret, nil
 }
@@ -140,15 +142,13 @@ func (s *Service) ListAPIKeys(ctx context.Context, principal authz.Principal) ([
 	if principal.CredentialType == "api_key" {
 		return nil, apperror.ErrForbidden
 	}
-	var membership models.Membership
-	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", principal.TenantID, principal.SubjectID).Error; err != nil {
-		return nil, apperror.ErrForbidden
-	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return nil, apperror.ErrForbidden
+	if err := s.requireTenantAdminMembership(ctx, principal.TenantID, principal.SubjectID); err != nil {
+		return nil, err
 	}
 	var rows []models.APIKey
-	if err := s.db.WithContext(ctx).Where("tenant_id = ?", principal.TenantID).Order("created_at DESC").Find(&rows).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).Order("created_at DESC").Find(&rows).Error
+	}); err != nil {
 		return nil, fmt.Errorf("list api keys: %w", err)
 	}
 	views := make([]APIKeyView, 0, len(rows))
@@ -162,22 +162,20 @@ func (s *Service) RevokeAPIKey(ctx context.Context, principal authz.Principal, i
 	if principal.CredentialType == "api_key" {
 		return apperror.ErrForbidden
 	}
-	var membership models.Membership
-	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", principal.TenantID, principal.SubjectID).Error; err != nil {
-		return apperror.ErrForbidden
-	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return apperror.ErrForbidden
+	if err := s.requireTenantAdminMembership(ctx, principal.TenantID, principal.SubjectID); err != nil {
+		return err
 	}
 	now := time.Now()
-	result := s.db.WithContext(ctx).Model(&models.APIKey{}).Where("tenant_id = ? AND id = ? AND revoked_at IS NULL", principal.TenantID, id).Updates(map[string]any{"revoked_at": &now, "updated_at": now})
-	if result.Error != nil {
-		return fmt.Errorf("revoke api key: %w", result.Error)
-	}
-	if result.RowsAffected == 0 {
-		return apperror.ErrNotFound
-	}
-	return s.db.WithContext(ctx).Create(&models.AuditLog{TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "revoke", ResourceType: "api_key", ResourceID: id, Allowed: true, RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent}).Error
+	return tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
+		result := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.APIKey{}).Where("id = ? AND revoked_at IS NULL", id).Updates(map[string]any{"revoked_at": &now, "updated_at": now})
+		if result.Error != nil {
+			return fmt.Errorf("revoke api key: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return apperror.ErrNotFound
+		}
+		return tx.Create(&models.AuditLog{TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "revoke", ResourceType: "api_key", ResourceID: id, Allowed: true, RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent}).Error
+	})
 }
 
 func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.Principal, error) {

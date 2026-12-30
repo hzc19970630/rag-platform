@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -235,16 +236,32 @@ func lockSCIMTenantTx(tx *gorm.DB, tenantID string) error {
 // client from altering another tenant's member profile.
 //
 // Under PostgreSQL TENANT_RLS_MODE=enforce, the runtime role (rag_app) runs
-// under FORCE ROW LEVEL SECURITY on memberships and scim_users; tenantdb.Unscoped
-// only skips the Go callback and cannot observe other tenants' rows in Postgres,
-// so fail closed and skip overwriting the shared global users table.
+// under FORCE ROW LEVEL SECURITY on memberships and scim_users; without a
+// separate BYPASSRLS maintenance DB handle, tenantdb.Unscoped cannot observe
+// other tenants' rows in Postgres, so fail closed and skip overwriting users.
 func syncGlobalUserFromSCIMTx(tx *gorm.DB, tenantID string, current models.SCIMUser, now time.Time) error {
-	if tenantdb.CurrentRLSMode() == tenantdb.RLSModeEnforce &&
-		tx != nil && tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
-		return nil
+	return syncGlobalUserFromSCIMWithMaintenanceTx(context.Background(), nil, tx, tenantID, current, now)
+}
+
+func (s *Service) syncGlobalUserFromSCIM(ctx context.Context, tx *gorm.DB, tenantID string, current models.SCIMUser, now time.Time) error {
+	var maintDB *gorm.DB
+	if s != nil && s.runtimeDB != nil && s.db != nil {
+		maintDB = s.db
+	}
+	return syncGlobalUserFromSCIMWithMaintenanceTx(ctx, maintDB, tx, tenantID, current, now)
+}
+
+func syncGlobalUserFromSCIMWithMaintenanceTx(ctx context.Context, maintDB, tx *gorm.DB, tenantID string, current models.SCIMUser, now time.Time) error {
+	checkDB := tx
+	if tx != nil && tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		if maintDB != nil {
+			checkDB = maintDB.WithContext(ctx)
+		} else if tenantdb.CurrentRLSMode() == tenantdb.RLSModeEnforce {
+			return nil
+		}
 	}
 	var otherMemberships int64
-	if err := tenantdb.Unscoped(tx, "scim: check cross-tenant memberships before global profile sync").
+	if err := tenantdb.Unscoped(checkDB, "scim: check cross-tenant memberships before global profile sync").
 		Model(&models.Membership{}).
 		Where("user_id = ? AND tenant_id <> ?", current.UserID, tenantID).
 		Count(&otherMemberships).Error; err != nil {
@@ -254,7 +271,7 @@ func syncGlobalUserFromSCIMTx(tx *gorm.DB, tenantID string, current models.SCIMU
 		return nil
 	}
 	var otherSCIM int64
-	if err := tenantdb.Unscoped(tx, "scim: check cross-tenant memberships before global profile sync").
+	if err := tenantdb.Unscoped(checkDB, "scim: check cross-tenant memberships before global profile sync").
 		Model(&models.SCIMUser{}).
 		Where("user_id = ? AND tenant_id <> ?", current.UserID, tenantID).
 		Count(&otherSCIM).Error; err != nil {

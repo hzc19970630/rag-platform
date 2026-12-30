@@ -22,7 +22,7 @@ func (s *Service) ListSCIMGroups(ctx context.Context, principal SCIMPrincipal, f
 	var total int64
 	var rows []models.SCIMGroup
 	var membersByGroup map[string][]SCIMMemberRef
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		base := tx.Model(&models.SCIMGroup{}).Where("tenant_id = ?", principal.TenantID)
 		if filterSQL != "" {
 			base = base.Where(filterSQL, filterArgs...)
@@ -64,7 +64,7 @@ func (s *Service) GetSCIMGroup(ctx context.Context, principal SCIMPrincipal, gro
 	}
 	var row models.SCIMGroup
 	var members []SCIMMemberRef
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := tx.Where("tenant_id = ? AND id = ?", principal.TenantID, groupID).First(&row).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return newSCIMError(http.StatusNotFound, "", "group not found")
@@ -101,7 +101,7 @@ func (s *Service) CreateSCIMGroup(ctx context.Context, principal SCIMPrincipal, 
 	var members []SCIMMemberRef
 	authzChanged := false
 	now := time.Now().UTC()
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockSCIMTenantTx(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -214,7 +214,7 @@ func (s *Service) applySCIMGroupMutation(
 	var members []SCIMMemberRef
 	authzChanged := false
 	now := time.Now().UTC()
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockSCIMTenantTx(tx, principal.TenantID); err != nil {
 			return err
 		}
@@ -330,7 +330,7 @@ func (s *Service) DeleteSCIMGroup(ctx context.Context, principal SCIMPrincipal, 
 		return newSCIMError(http.StatusNotFound, "", "group not found")
 	}
 	authzChanged := false
-	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	if err := tenantdb.InTx(ctx, s.tenantDB(), principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockSCIMTenantTx(tx, principal.TenantID); err != nil {
 			return err
 		}

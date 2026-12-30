@@ -25,6 +25,7 @@ const (
 
 type Service struct {
 	db                *gorm.DB
+	runtimeDB         *gorm.DB
 	cfg               AuthOptions
 	signer            *tokenSigner
 	oidc              *OIDCClient
@@ -32,6 +33,27 @@ type Service struct {
 	onAuthzChanged    func(context.Context, string) error
 	hasUsersTable     atomic.Bool
 	hasSCIMUsersTable atomic.Bool
+}
+
+// SetRuntimeDB configures the tenant-scoped FORCE RLS database handle
+// (rag_app) used for tenant-authenticated governance CRUD (API keys, SCIM
+// tokens/users/groups, and departments). Pre-tenant credential lookup and
+// login/auth flows remain on the maintenance DB (s.db).
+func (s *Service) SetRuntimeDB(db *gorm.DB) {
+	if s == nil {
+		return
+	}
+	s.runtimeDB = db
+}
+
+func (s *Service) tenantDB() *gorm.DB {
+	if s == nil {
+		return nil
+	}
+	if s.runtimeDB != nil {
+		return s.runtimeDB
+	}
+	return s.db
 }
 
 func (s *Service) hasUsers(ctx context.Context) bool {

@@ -21,46 +21,55 @@ func (s *Service) ListIdentityGroups(ctx context.Context, principal authz.Princi
 	if err := s.requireTenantMember(ctx, principal); err != nil {
 		return nil, err
 	}
-	if !s.db.Migrator().HasTable(&models.SCIMGroup{}) {
+	tdb := s.tenantDB()
+	if !tdb.Migrator().HasTable(&models.SCIMGroup{}) {
 		return []IdentityGroupView{}, nil
 	}
 	var groups []models.SCIMGroup
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		Order("display_name ASC, id ASC").
-		Find(&groups).Error; err != nil {
-		return nil, fmt.Errorf("list identity groups: %w", err)
+	counts := make(map[string]int64)
+	deptByKey := make(map[string]models.Department)
+	if err := tenantdb.InTx(ctx, tdb, principal.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Order("display_name ASC, id ASC").
+			Find(&groups).Error; err != nil {
+			return fmt.Errorf("list identity groups: %w", err)
+		}
+		if len(groups) == 0 {
+			return nil
+		}
+		if tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
+			var agg []struct {
+				GroupID string `gorm:"column:group_id"`
+				Count   int64  `gorm:"column:cnt"`
+			}
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Model(&models.SCIMGroupMember{}).
+				Select("group_id, COUNT(*) AS cnt").
+				Group("group_id").
+				Scan(&agg).Error; err != nil {
+				return fmt.Errorf("count scim group members: %w", err)
+			}
+			for _, item := range agg {
+				counts[item.GroupID] = item.Count
+			}
+		}
+		if tx.Migrator().HasTable(&models.Department{}) {
+			var bound []models.Department
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("external_group_key <> ''").
+				Find(&bound).Error; err != nil {
+				return fmt.Errorf("load bound departments: %w", err)
+			}
+			for _, dept := range bound {
+				deptByKey[normalizeGroupKey(dept.ExternalGroupKey)] = dept
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if len(groups) == 0 {
 		return []IdentityGroupView{}, nil
-	}
-	counts := make(map[string]int64, len(groups))
-	if s.db.Migrator().HasTable(&models.SCIMGroupMember{}) {
-		var agg []struct {
-			GroupID string `gorm:"column:group_id"`
-			Count   int64  `gorm:"column:cnt"`
-		}
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-			Model(&models.SCIMGroupMember{}).
-			Select("group_id, COUNT(*) AS cnt").
-			Group("group_id").
-			Scan(&agg).Error; err != nil {
-			return nil, fmt.Errorf("count scim group members: %w", err)
-		}
-		for _, item := range agg {
-			counts[item.GroupID] = item.Count
-		}
-	}
-	deptByKey := make(map[string]models.Department)
-	if s.db.Migrator().HasTable(&models.Department{}) {
-		var bound []models.Department
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-			Where("external_group_key <> ''").
-			Find(&bound).Error; err != nil {
-			return nil, fmt.Errorf("load bound departments: %w", err)
-		}
-		for _, dept := range bound {
-			deptByKey[normalizeGroupKey(dept.ExternalGroupKey)] = dept
-		}
 	}
 	out := make([]IdentityGroupView, 0, len(groups))
 	for _, g := range groups {

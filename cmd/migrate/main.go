@@ -117,11 +117,35 @@ func rollbackMigration(ctx context.Context, database *sql.DB, directory, version
 	if err != nil {
 		return fmt.Errorf("read down migration %s: %w", version, err)
 	}
+	sqlText := string(sqlBytes)
+	if requiresNonTransactional(sqlText) {
+		conn, err := database.Conn(ctx)
+		if err != nil {
+			return fmt.Errorf("acquire connection for non-transactional rollback %s: %w", version, err)
+		}
+		defer func() {
+			resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_, _ = conn.ExecContext(resetCtx, "RESET ALL")
+			_ = conn.Close()
+		}()
+		statements := splitSQLStatements(sqlText)
+		for idx, stmt := range statements {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("execute non-transactional rollback %s (statement %d): %w", version, idx+1, err)
+			}
+		}
+		if _, err := conn.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = $1", version); err != nil {
+			return fmt.Errorf("record rollback %s: %w", version, err)
+		}
+		logger.Info("migration_rolled_back", "version", version, "transactional", false)
+		return nil
+	}
 	transaction, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin rollback %s: %w", version, err)
 	}
-	if _, err := transaction.ExecContext(ctx, string(sqlBytes)); err != nil {
+	if _, err := transaction.ExecContext(ctx, sqlText); err != nil {
 		_ = transaction.Rollback()
 		return fmt.Errorf("execute rollback %s: %w", version, err)
 	}
@@ -339,11 +363,15 @@ func applyMigration(ctx context.Context, database *sql.DB, file migrationFile) e
 	if err != nil {
 		return fmt.Errorf("read migration %s: %w", file.version, err)
 	}
+	sqlText := string(sqlBytes)
+	if requiresNonTransactional(sqlText) {
+		return applyNonTransactionalMigration(ctx, database, file, sqlText)
+	}
 	transaction, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration %s: %w", file.version, err)
 	}
-	if _, err := transaction.ExecContext(ctx, string(sqlBytes)); err != nil {
+	if _, err := transaction.ExecContext(ctx, sqlText); err != nil {
 		_ = transaction.Rollback()
 		return fmt.Errorf("execute migration %s: %w", file.version, err)
 	}
@@ -355,6 +383,302 @@ func applyMigration(ctx context.Context, database *sql.DB, file migrationFile) e
 		return fmt.Errorf("commit migration %s: %w", file.version, err)
 	}
 	return nil
+}
+
+func applyNonTransactionalMigration(ctx context.Context, database *sql.DB, file migrationFile, sqlText string) error {
+	conn, err := database.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire connection for non-transactional migration %s: %w", file.version, err)
+	}
+	defer func() {
+		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(resetCtx, "RESET ALL")
+		_ = conn.Close()
+	}()
+	statements := splitSQLStatements(sqlText)
+	for idx, stmt := range statements {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("execute non-transactional migration %s (statement %d): %w", file.version, idx+1, err)
+		}
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		"INSERT INTO schema_migrations (version, checksum, applied_at) VALUES ($1, $2, NOW())",
+		file.version, file.checksum,
+	); err != nil {
+		return fmt.Errorf("record migration %s: %w", file.version, err)
+	}
+	return nil
+}
+
+// requiresNonTransactional reports whether sqlText must execute outside a
+// PostgreSQL transaction block: either because it declares an explicit
+// "-- migrate: no-transaction" line comment directive or because any top-level
+// statement is CREATE [UNIQUE] INDEX CONCURRENTLY or DROP INDEX CONCURRENTLY.
+func requiresNonTransactional(sqlText string) bool {
+	head := make([]string, 0, 4)
+	parenDepth := 0
+	for i := 0; i < len(sqlText); {
+		ch := sqlText[i]
+		switch {
+		case ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n':
+			i++
+		case ch == '-' && i+1 < len(sqlText) && sqlText[i+1] == '-':
+			start := i + 2
+			i += 2
+			for i < len(sqlText) && sqlText[i] != '\n' {
+				i++
+			}
+			if isNoTransactionDirective(sqlText[start:i]) {
+				return true
+			}
+		case ch == '/' && i+1 < len(sqlText) && sqlText[i+1] == '*':
+			i = skipBlockComment(sqlText, i)
+		case ch == '\'':
+			if parenDepth == 0 && len(head) < 4 {
+				head = append(head, "")
+			}
+			i = skipSingleQuoted(sqlText, i)
+		case ch == '"':
+			if parenDepth == 0 && len(head) < 4 {
+				head = append(head, "")
+			}
+			i = skipDoubleQuoted(sqlText, i)
+		case ch == '$':
+			if tag, ok := dollarQuoteTag(sqlText, i); ok {
+				if parenDepth == 0 && len(head) < 4 {
+					head = append(head, "")
+				}
+				i = skipDollarQuoted(sqlText, i, tag)
+			} else {
+				if parenDepth == 0 && len(head) < 4 {
+					head = append(head, "")
+				}
+				i++
+			}
+		case ch == '(':
+			parenDepth++
+			i++
+		case ch == ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			i++
+		case ch == ';':
+			if parenDepth == 0 {
+				if isConcurrentIndexHead(head) {
+					return true
+				}
+				head = head[:0]
+			}
+			i++
+		case isSQLIdentStart(ch):
+			start := i
+			i++
+			for i < len(sqlText) && isSQLIdentPart(sqlText[i]) {
+				i++
+			}
+			// Handle E'...' / e'...' escape string literals cleanly.
+			if i < len(sqlText) && sqlText[i] == '\'' && i-start == 1 && (sqlText[start] == 'E' || sqlText[start] == 'e') {
+				if parenDepth == 0 && len(head) < 4 {
+					head = append(head, "")
+				}
+				i = skipSingleQuoted(sqlText, i)
+				continue
+			}
+			if parenDepth == 0 && len(head) < 4 {
+				head = append(head, strings.ToUpper(sqlText[start:i]))
+			}
+		default:
+			if parenDepth == 0 && len(head) < 4 {
+				head = append(head, "")
+			}
+			i++
+		}
+	}
+	return isConcurrentIndexHead(head)
+}
+
+// splitSQLStatements splits sqlText into individual non-empty top-level
+// PostgreSQL statements while preserving single-quoted strings (including
+// E'...'), double-quoted identifiers, dollar-quoted blocks ($$...$$ and
+// $tag$...$tag$), line comments (--), and nested block comments (/* ... */).
+func splitSQLStatements(sqlText string) []string {
+	var statements []string
+	stmtStart := 0
+	hasCode := false
+	for i := 0; i < len(sqlText); {
+		ch := sqlText[i]
+		switch {
+		case ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n':
+			i++
+		case ch == '-' && i+1 < len(sqlText) && sqlText[i+1] == '-':
+			i += 2
+			for i < len(sqlText) && sqlText[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < len(sqlText) && sqlText[i+1] == '*':
+			i = skipBlockComment(sqlText, i)
+		case ch == '\'':
+			hasCode = true
+			i = skipSingleQuoted(sqlText, i)
+		case ch == '"':
+			hasCode = true
+			i = skipDoubleQuoted(sqlText, i)
+		case ch == '$':
+			hasCode = true
+			if tag, ok := dollarQuoteTag(sqlText, i); ok {
+				i = skipDollarQuoted(sqlText, i, tag)
+			} else {
+				i++
+			}
+		case ch == ';':
+			if hasCode {
+				if trimmed := strings.TrimSpace(sqlText[stmtStart:i]); trimmed != "" {
+					statements = append(statements, trimmed)
+				}
+			}
+			stmtStart = i + 1
+			hasCode = false
+			i++
+		default:
+			hasCode = true
+			i++
+		}
+	}
+	if hasCode {
+		if trimmed := strings.TrimSpace(sqlText[stmtStart:]); trimmed != "" {
+			statements = append(statements, trimmed)
+		}
+	}
+	return statements
+}
+
+func isNoTransactionDirective(commentBody string) bool {
+	trimmed := strings.TrimSpace(commentBody)
+	if len(trimmed) < len("migrate:") || !strings.EqualFold(trimmed[:len("migrate:")], "migrate:") {
+		return false
+	}
+	fields := strings.Fields(trimmed[len("migrate:"):])
+	return len(fields) > 0 && strings.EqualFold(fields[0], "no-transaction")
+}
+
+func isConcurrentIndexHead(head []string) bool {
+	if len(head) >= 3 && head[0] == "CREATE" && head[1] == "INDEX" && head[2] == "CONCURRENTLY" {
+		return true
+	}
+	if len(head) >= 4 && head[0] == "CREATE" && head[1] == "UNIQUE" && head[2] == "INDEX" && head[3] == "CONCURRENTLY" {
+		return true
+	}
+	if len(head) >= 3 && head[0] == "DROP" && head[1] == "INDEX" && head[2] == "CONCURRENTLY" {
+		return true
+	}
+	return false
+}
+
+func isSQLIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isSQLIdentPart(b byte) bool {
+	return isSQLIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func isEscapeStringStart(s string, quotePos int) bool {
+	if quotePos == 0 {
+		return false
+	}
+	prev := s[quotePos-1]
+	if prev != 'E' && prev != 'e' {
+		return false
+	}
+	if quotePos >= 2 && (isSQLIdentPart(s[quotePos-2]) || s[quotePos-2] == '$') {
+		return false
+	}
+	return true
+}
+
+func skipSingleQuoted(s string, quotePos int) int {
+	escapeMode := isEscapeStringStart(s, quotePos)
+	i := quotePos + 1
+	for i < len(s) {
+		if escapeMode && s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == '\'' {
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return len(s)
+}
+
+func skipDoubleQuoted(s string, quotePos int) int {
+	i := quotePos + 1
+	for i < len(s) {
+		if s[i] == '"' {
+			if i+1 < len(s) && s[i+1] == '"' {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
+	}
+	return len(s)
+}
+
+func skipBlockComment(s string, start int) int {
+	depth := 1
+	i := start + 2
+	for i < len(s) && depth > 0 {
+		if s[i] == '/' && i+1 < len(s) && s[i+1] == '*' {
+			depth++
+			i += 2
+		} else if s[i] == '*' && i+1 < len(s) && s[i+1] == '/' {
+			depth--
+			i += 2
+		} else {
+			i++
+		}
+	}
+	return i
+}
+
+func dollarQuoteTag(s string, pos int) (string, bool) {
+	if pos >= len(s) || s[pos] != '$' {
+		return "", false
+	}
+	if pos+1 < len(s) && s[pos+1] == '$' {
+		return "$$", true
+	}
+	i := pos + 1
+	if i >= len(s) || !isSQLIdentStart(s[i]) {
+		return "", false
+	}
+	i++
+	for i < len(s) && isSQLIdentPart(s[i]) {
+		i++
+	}
+	if i < len(s) && s[i] == '$' {
+		return s[pos : i+1], true
+	}
+	return "", false
+}
+
+func skipDollarQuoted(s string, start int, tag string) int {
+	rest := s[start+len(tag):]
+	idx := strings.Index(rest, tag)
+	if idx < 0 {
+		return len(s)
+	}
+	return start + len(tag) + idx + len(tag)
 }
 
 func readMigrationFiles(directory string) ([]migrationFile, error) {

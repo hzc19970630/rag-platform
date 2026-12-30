@@ -16,6 +16,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -70,6 +71,12 @@ type Service struct {
 
 	mu    sync.RWMutex
 	cache map[string]cachedPolicy
+
+	invalidationMu     sync.RWMutex
+	invalidationBus    InvalidationBus
+	invalidationClient redis.UniversalClient
+	subCancel          context.CancelFunc
+	subDone            chan struct{}
 }
 
 func NewService(db *gorm.DB, recorder metrics.Recorder) *Service {
@@ -95,24 +102,8 @@ func (s *Service) invalidate(tenantID string) {
 }
 
 func (s *Service) requireAdmin(ctx context.Context, principal authz.Principal) error {
-	if strings.TrimSpace(principal.TenantID) == "" || strings.TrimSpace(principal.SubjectID) == "" {
-		return apperror.ErrUnauthenticated
-	}
-	if principal.CredentialType == "api_key" {
-		return apperror.ErrForbidden
-	}
-	var membership models.Membership
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		First(&membership, "user_id = ?", principal.SubjectID).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return apperror.ErrForbidden
-		}
-		return fmt.Errorf("load membership: %w", err)
-	}
-	if membership.Role != "owner" && membership.Role != "admin" {
-		return apperror.ErrForbidden
-	}
-	return nil
+	_, err := authz.CheckTenantAdminSession(ctx, s.db, principal, "owner", "admin")
+	return err
 }
 
 // ListPolicies returns the tenant default policy plus any KB-level overrides.
@@ -249,6 +240,7 @@ func (s *Service) UpsertPolicy(ctx context.Context, principal authz.Principal, i
 		return PolicyView{}, err
 	}
 	s.invalidate(principal.TenantID)
+	s.publishInvalidation(ctx, principal.TenantID)
 	return policyToView(saved), nil
 }
 
@@ -286,6 +278,7 @@ func (s *Service) DeletePolicy(ctx context.Context, principal authz.Principal, i
 		return err
 	}
 	s.invalidate(principal.TenantID)
+	s.publishInvalidation(ctx, principal.TenantID)
 	return nil
 }
 

@@ -53,8 +53,17 @@ else
   fail "expected ${#tables[@]} tenant_shadow_allow (shadow) or tenant_isolation (enforce) policies, found shadow=$shadow_policies strict=$strict_policies"
 fi
 printf 'policy layout: %s\n' "$layout"
-triggers="$(psql_value "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid WHERE NOT t.tgisinternal AND t.tgname = 'rls_shadow_write'")"
+triggers="$(psql_value "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgname = 'rls_shadow_write'")"
 [[ "$triggers" == "${#tables[@]}" ]] || fail "expected ${#tables[@]} rls_shadow_write triggers, found $triggers"
+if [[ "$layout" == "enforce" ]]; then
+  disabled_triggers="$(psql_value "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgname = 'rls_shadow_write' AND t.tgenabled = 'D'")"
+  [[ "$disabled_triggers" == "${#tables[@]}" ]] || fail "expected ${#tables[@]} disabled rls_shadow_write triggers (tgenabled='D') in enforce layout, found $disabled_triggers"
+  printf 'audit triggers: %s/%s disabled (zero-overhead enforce)\n' "$disabled_triggers" "${#tables[@]}"
+else
+  enabled_triggers="$(psql_value "SELECT count(*) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND NOT t.tgisinternal AND t.tgname = 'rls_shadow_write' AND t.tgenabled = 'O'")"
+  [[ "$enabled_triggers" == "${#tables[@]}" ]] || fail "expected ${#tables[@]} enabled rls_shadow_write triggers (tgenabled='O') in shadow layout, found $enabled_triggers"
+  printf 'audit triggers: %s/%s enabled (shadow audit active)\n' "$enabled_triggers" "${#tables[@]}"
+fi
 
 step "runtime roles"
 app_flags="$(psql_value "SELECT rolsuper::int || ':' || rolbypassrls::int FROM pg_roles WHERE rolname = 'rag_app'")"
