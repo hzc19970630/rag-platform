@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "connector-plugin/v2",
+  "type": "confluence_sharepoint",
+  "displayName": "Confluence & SharePoint",
+  "description": "Synchronize Confluence spaces (CQL incremental search) or SharePoint libraries (Microsoft Graph deltaToken) with space/site ACL mapping.",
+  "protocol": "http",
+  "endpoint": "https://confluence-sp-plugin.internal:9104",
+  "requireTls": true,
+  "authHeader": "X-Plugin-Auth",
+  "authSecretEnv": "CONNECTOR_PLUGIN_SECRET_CONFLUENCE_SP_AUTH",
+  "signingSecretEnv": "CONNECTOR_PLUGIN_SECRET_CONFLUENCE_SP_HMAC",
+  "supportedCredentialTypes": ["none", "bearer", "basic"],
+  "supportsSourceAcl": true,
+  "timeoutSeconds": 90,
+  "pageSize": 100,
+  "maxPages": 200,
+  "schemaEndpoint": "/v2/schema"
+}

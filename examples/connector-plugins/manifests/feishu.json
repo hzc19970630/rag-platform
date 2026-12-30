@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "connector-plugin/v2",
+  "type": "feishu_wiki_drive",
+  "displayName": "Feishu Wiki & Drive (飞书知识库与云文档)",
+  "description": "Synchronize Feishu/Lark Wiki spaces, Cloud Drive documents, and collaborator/department ACLs.",
+  "protocol": "http",
+  "endpoint": "https://feishu-plugin.internal:9101",
+  "requireTls": true,
+  "authHeader": "X-Plugin-Auth",
+  "authSecretEnv": "CONNECTOR_PLUGIN_SECRET_FEISHU_AUTH",
+  "signingSecretEnv": "CONNECTOR_PLUGIN_SECRET_FEISHU_HMAC",
+  "supportedCredentialTypes": ["none", "bearer"],
+  "supportsSourceAcl": true,
+  "timeoutSeconds": 60,
+  "pageSize": 100,
+  "maxPages": 200,
+  "schemaEndpoint": "/v2/schema"
+}

@@ -159,8 +159,9 @@ func decodePluginManifestJSON(raw []byte, source string) ([]PluginManifest, erro
 }
 
 func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, bool)) (*HTTPPluginConnector, error) {
-	if strings.TrimSpace(m.SchemaVersion) != pluginSchemaVersionV1 {
-		return nil, fmt.Errorf("plugin %q schemaVersion must be %q", m.Type, pluginSchemaVersionV1)
+	schemaVersion := strings.TrimSpace(m.SchemaVersion)
+	if schemaVersion != pluginSchemaVersionV1 && schemaVersion != pluginSchemaVersionV2 {
+		return nil, fmt.Errorf("plugin %q schemaVersion must be %q or %q", m.Type, pluginSchemaVersionV1, pluginSchemaVersionV2)
 	}
 	protocol := strings.ToLower(strings.TrimSpace(m.Protocol))
 	if protocol == "" {
@@ -183,6 +184,9 @@ func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, 
 	if endpoint.RawQuery != "" || endpoint.Fragment != "" {
 		return nil, fmt.Errorf("plugin %q endpoint must not contain query parameters or fragments", pluginType)
 	}
+	if m.RequireTLS && !strings.EqualFold(endpoint.Scheme, "https") {
+		return nil, fmt.Errorf("plugin %q requires https endpoint when requireTls is enabled", pluginType)
+	}
 	displayName := strings.TrimSpace(m.DisplayName)
 	if displayName == "" {
 		displayName = pluginType
@@ -195,18 +199,46 @@ func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, 
 	}
 	var authSecret string
 	if envName := strings.TrimSpace(m.AuthSecretEnv); envName != "" {
-		if !strings.HasPrefix(envName, pluginAuthSecretEnvPrefix) || len(envName) <= len(pluginAuthSecretEnvPrefix) || strings.ContainsAny(envName, " \t\r\n") {
-			return nil, fmt.Errorf("plugin %q authSecretEnv %q must start with %q", pluginType, envName, pluginAuthSecretEnvPrefix)
+		secret, err := resolvePluginSecretEnv(pluginType, "authSecretEnv", envName, lookupEnv)
+		if err != nil {
+			return nil, err
 		}
 		if authHeader == "" {
 			authHeader = "Authorization"
 		}
-		val, ok := lookupEnv(envName)
-		if !ok || strings.TrimSpace(val) == "" {
-			return nil, fmt.Errorf("plugin %q requires non-empty env %q for authSecretEnv", pluginType, envName)
-		}
-		authSecret = strings.TrimSpace(val)
+		authSecret = secret
 	}
+	var signingSecret string
+	if envName := strings.TrimSpace(m.SigningSecretEnv); envName != "" {
+		secret, err := resolvePluginSecretEnv(pluginType, "signingSecretEnv", envName, lookupEnv)
+		if err != nil {
+			return nil, err
+		}
+		signingSecret = secret
+	}
+	pageSize := defaultPluginV2PageSize
+	if m.PageSize != 0 {
+		if m.PageSize < 1 || m.PageSize > maxPluginV2PageSize {
+			return nil, fmt.Errorf("plugin %q pageSize must be between 1 and %d", pluginType, maxPluginV2PageSize)
+		}
+		pageSize = m.PageSize
+	}
+	maxPages := defaultPluginV2MaxPages
+	if m.MaxPages != 0 {
+		if m.MaxPages < 1 || m.MaxPages > maxPluginV2MaxPages {
+			return nil, fmt.Errorf("plugin %q maxPages must be between 1 and %d", pluginType, maxPluginV2MaxPages)
+		}
+		maxPages = m.MaxPages
+	}
+	schemaEndpoint := strings.TrimSpace(m.SchemaEndpoint)
+	if schemaEndpoint != "" {
+		if err := validatePluginRelativePath(pluginType, "schemaEndpoint", schemaEndpoint); err != nil {
+			return nil, err
+		}
+	} else if schemaVersion == pluginSchemaVersionV2 {
+		schemaEndpoint = defaultPluginSchemaPath
+	}
+
 	credTypes := m.SupportedCredentialTypes
 	if len(credTypes) == 0 {
 		credTypes = []string{CredNone, CredBearer, CredBasic, CredHeader}
@@ -240,15 +272,40 @@ func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, 
 		SupportsSourceACL:        m.SupportsSourceACL,
 	}
 	return &HTTPPluginConnector{
-		descriptor:  desc,
-		endpointURL: endpoint,
-		endpointStr: strings.TrimRight(endpoint.String(), "/"),
-		authHeader:  authHeader,
-		authSecret:  authSecret,
-		allowedCred: allowedCred,
-		timeout:     timeout,
-		client:      newPluginHTTPClient(timeout),
+		schemaVersion:  schemaVersion,
+		descriptor:     desc,
+		endpointURL:    endpoint,
+		endpointStr:    strings.TrimRight(endpoint.String(), "/"),
+		authHeader:     authHeader,
+		authSecret:     authSecret,
+		signingSecret:  signingSecret,
+		requireTLS:     m.RequireTLS,
+		pageSize:       pageSize,
+		maxPages:       maxPages,
+		schemaEndpoint: schemaEndpoint,
+		allowedCred:    allowedCred,
+		timeout:        timeout,
+		client:         newPluginHTTPClient(timeout, m.RequireTLS),
+		guard:          newPluginResilienceGuard(),
 	}, nil
+}
+
+func resolvePluginSecretEnv(pluginType, fieldName, envName string, lookupEnv func(string) (string, bool)) (string, error) {
+	if !strings.HasPrefix(envName, pluginAuthSecretEnvPrefix) || len(envName) <= len(pluginAuthSecretEnvPrefix) || strings.ContainsAny(envName, " \t\r\n") {
+		return "", fmt.Errorf("plugin %q %s %q must start with %q", pluginType, fieldName, envName, pluginAuthSecretEnvPrefix)
+	}
+	val, ok := lookupEnv(envName)
+	if !ok || strings.TrimSpace(val) == "" {
+		return "", fmt.Errorf("plugin %q requires non-empty env %q for %s", pluginType, envName, fieldName)
+	}
+	return strings.TrimSpace(val), nil
+}
+
+func validatePluginRelativePath(pluginType, fieldName, value string) error {
+	if !strings.HasPrefix(value, "/") || strings.Contains(value, "://") || strings.Contains(value, "..") || strings.ContainsAny(value, " \t\r\n?#") {
+		return fmt.Errorf("plugin %q %s %q must be a clean relative path starting with '/'", pluginType, fieldName, value)
+	}
+	return nil
 }
 
 func isValidPluginType(s string) bool {

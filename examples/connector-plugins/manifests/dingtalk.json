@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "connector-plugin/v2",
+  "type": "dingtalk_wiki_docs",
+  "displayName": "DingTalk Knowledge Workspaces & Docs (钉钉知识库与文档)",
+  "description": "Synchronize DingTalk knowledge workspaces, docs, and organization/role ACLs.",
+  "protocol": "http",
+  "endpoint": "https://dingtalk-plugin.internal:9103",
+  "requireTls": true,
+  "authHeader": "X-Plugin-Auth",
+  "authSecretEnv": "CONNECTOR_PLUGIN_SECRET_DINGTALK_AUTH",
+  "signingSecretEnv": "CONNECTOR_PLUGIN_SECRET_DINGTALK_HMAC",
+  "supportedCredentialTypes": ["none", "bearer"],
+  "supportsSourceAcl": true,
+  "timeoutSeconds": 60,
+  "pageSize": 100,
+  "maxPages": 200,
+  "schemaEndpoint": "/v2/schema"
+}

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -553,5 +556,414 @@ func TestSCIMGroupNameLookupDeterministicAndWorkerBumpsKBACLVersionAndFencesProg
 	}
 	if reloaded.Cursor != `{"position":5}` || reloaded.ItemsCreated != 0 {
 		t.Fatalf("stale saveProgressTx overwrote newer attempt state: %+v", reloaded)
+	}
+}
+
+func TestConnectorPluginV2PaginationDeletedIDsHMACAndSchema(t *testing.T) {
+	ctx := context.Background()
+	db, svc, _ := setupD4TestEnv(t)
+
+	const signingSecret = "super-hmac-secret-2026"
+	var phase atomic.Int32
+	phase.Store(1)
+	var verifiedCalls atomic.Int32
+	var receivedSince string
+
+	pluginServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		ts := r.Header.Get(pluginSignatureTimestampHeader)
+		sig := r.Header.Get(pluginSignatureHeader)
+		if !VerifyPluginSignature(signingSecret, ts, r.Method, r.URL.Path, body, sig) {
+			http.Error(w, "invalid hmac signature", http.StatusUnauthorized)
+			return
+		}
+		verifiedCalls.Add(1)
+
+		switch r.URL.Path {
+		case "/v2/schema":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type":     "object",
+				"required": []string{"spaceId"},
+				"properties": map[string]any{
+					"spaceId": map[string]any{"type": "string"},
+				},
+			})
+		case "/v2/test":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "v2 plugin ok", "sampleCount": 3})
+		case "/v2/manifest":
+			var req pluginV2ManifestRequest
+			_ = json.Unmarshal(body, &req)
+			if req.Since != "" {
+				receivedSince = req.Since
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if phase.Load() == 1 {
+				switch req.Cursor {
+				case "":
+					_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+						Items: []ManifestItem{
+							{ExternalID: "v2-doc-1", Path: "policies/a.md", Version: "1", ACL: &SourceACL{Departments: []string{"oa:risk-dept"}}},
+							{ExternalID: "v2-doc-2", Path: "policies/b.md", Version: "1", ACL: &SourceACL{Departments: []string{"oa:risk-dept"}}},
+						},
+						HasMore:    true,
+						NextCursor: "page-2",
+					})
+				case "page-2":
+					_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+						Items: []ManifestItem{
+							{ExternalID: "v2-doc-3", Path: "policies/c.md", Version: "1", ACL: &SourceACL{Groups: []string{"Audit Committee"}}},
+						},
+						HasMore:    false,
+						NextCursor: "",
+					})
+				default:
+					http.Error(w, "unknown cursor", http.StatusBadRequest)
+				}
+				return
+			}
+			// Phase 2: v2-doc-2 deleted via deletedExternalIds, v2-doc-1 and v2-doc-3 remain.
+			_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+				Items: []ManifestItem{
+					{ExternalID: "v2-doc-1", Path: "policies/a.md", Version: "1", ACL: &SourceACL{Departments: []string{"oa:risk-dept"}}},
+					{ExternalID: "v2-doc-3", Path: "policies/c.md", Version: "1", ACL: &SourceACL{Groups: []string{"Audit Committee"}}},
+				},
+				DeletedExternalIDs: []string{"v2-doc-2"},
+				HasMore:            false,
+				NextCursor:         "delta-token-2",
+			})
+		case "/v2/fetch":
+			w.Header().Set("Content-Type", "text/markdown")
+			_, _ = w.Write([]byte("# V2 Document\nSigned payload content."))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer pluginServer.Close()
+
+	const pluginType = "feishu_v2_mock"
+	defer UnregisterConnectorType(pluginType)
+	manifestJSON, _ := json.Marshal(PluginManifest{
+		SchemaVersion:     pluginSchemaVersionV2,
+		Type:              pluginType,
+		DisplayName:       "Feishu V2 Mock",
+		Endpoint:          pluginServer.URL,
+		SigningSecretEnv:  "CONNECTOR_PLUGIN_SECRET_V2_HMAC",
+		PageSize:          2,
+		MaxPages:          10,
+		SchemaEndpoint:    "/v2/schema",
+		SupportsSourceACL: true,
+		TimeoutSeconds:    10,
+	})
+	loaded, err := LoadExternalPlugins(PluginLoadOptions{
+		PluginsJSON: string(manifestJSON),
+		LookupEnv: func(k string) (string, bool) {
+			if k == "CONNECTOR_PLUGIN_SECRET_V2_HMAC" {
+				return signingSecret, true
+			}
+			return "", false
+		},
+	})
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("LoadExternalPlugins v2 = (%+v, %v)", loaded, err)
+	}
+
+	// Verify FetchSchema(ctx) with signed GET request.
+	rawConn, ok := ConnectorFor(pluginType)
+	if !ok {
+		t.Fatal("v2 plugin not registered")
+	}
+	httpPlugin := rawConn.(*HTTPPluginConnector)
+	schema, err := httpPlugin.FetchSchema(ctx)
+	if err != nil || schema["type"] != "object" {
+		t.Fatalf("FetchSchema = (%+v, %v)", schema, err)
+	}
+
+	// Verify direct FetchManifest with since & multi-page accumulation.
+	owner := authz.Principal{SubjectID: "u-owner", TenantID: "t1", CredentialType: "session"}
+	conn, err := svc.Connectors().Create(ctx, owner, "kb1", CreateConnectorInput{
+		Name: "Feishu V2 Feed",
+		Type: pluginType,
+		Config: ConnectorConfig{
+			ACLMode: ACLModeSourceItemACL,
+			PluginConfig: map[string]any{
+				"spaceId": "spc-001",
+				"since":   "2026-01-01T00:00:00Z",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create v2 connector: %v", err)
+	}
+	testRes, err := svc.Connectors().Test(ctx, owner, conn.ID)
+	if err != nil || !testRes.OK || testRes.SampleCount != 3 {
+		t.Fatalf("Test v2 plugin = (%+v, %v)", testRes, err)
+	}
+
+	// Sync 1: fetches 2 pages (3 items total).
+	run1, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 1: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run1.ID}); err != nil {
+		t.Fatalf("ProcessSync 1: %v", err)
+	}
+	if receivedSince != "2026-01-01T00:00:00Z" {
+		t.Fatalf("expected since forwarded to /v2/manifest, got %q", receivedSince)
+	}
+	var activeCount int64
+	_ = db.Model(&models.ConnectorItem{}).Where("connector_id = ? AND status = ?", conn.ID, ItemActive).Count(&activeCount).Error
+	if activeCount != 3 {
+		t.Fatalf("expected 3 active items after paginated v2 sync, got %d", activeCount)
+	}
+
+	// Phase 2: direct FetchManifest reports deletedExternalIds + nextCursor, and ProcessSync tombstones v2-doc-2.
+	phase.Store(2)
+	manifest2, _, err := httpPlugin.FetchManifest(ctx, svc.fetcher, conn.ID, conn.Config, nil)
+	if err != nil {
+		t.Fatalf("FetchManifest phase 2: %v", err)
+	}
+	if manifest2.Truncated || manifest2.NextCursor != "delta-token-2" || len(manifest2.DeletedExternalIDs) != 1 || manifest2.DeletedExternalIDs[0] != "v2-doc-2" {
+		t.Fatalf("unexpected phase 2 manifest: %+v", manifest2)
+	}
+
+	run2, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 2: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run2.ID}); err != nil {
+		t.Fatalf("ProcessSync 2: %v", err)
+	}
+	var item2 models.ConnectorItem
+	if err := db.Where("connector_id = ? AND external_id = ?", conn.ID, "v2-doc-2").First(&item2).Error; err != nil {
+		t.Fatalf("load item2: %v", err)
+	}
+	if item2.Status != ItemTombstoned {
+		t.Fatalf("expected v2-doc-2 tombstoned, got status=%q", item2.Status)
+	}
+	if verifiedCalls.Load() < 7 {
+		t.Fatalf("expected all plugin requests HMAC-verified, got %d", verifiedCalls.Load())
+	}
+
+	// Verify constant-time signature rejection on tampered body or secret, plus
+	// exact canonical vector matching Python reference plugins (common.py).
+	ts := "1735571846"
+	sig := SignPluginRequest("secret-key", ts, http.MethodPost, "/v2/manifest", []byte(`{"connectorId":"c1"}`))
+	const expectedCanonicalSig = "sha256=bc17cf7267ee2efca72197c805bf920ba9358e2b8769ea630bc58861c2919569"
+	if sig != expectedCanonicalSig {
+		t.Fatalf("canonical HMAC signature mismatch: got %q want %q", sig, expectedCanonicalSig)
+	}
+	if !VerifyPluginSignature("secret-key", ts, http.MethodPost, "/v2/manifest", []byte(`{"connectorId":"c1"}`), sig) {
+		t.Fatal("valid signature failed verification")
+	}
+	if VerifyPluginSignature("secret-key", ts, http.MethodPost, "/v2/manifest", []byte(`{"connectorId":"c2"}`), sig) {
+		t.Fatal("tampered body unexpectedly passed verification")
+	}
+	if VerifyPluginSignature("wrong-secret", ts, http.MethodPost, "/v2/manifest", []byte(`{"connectorId":"c1"}`), sig) {
+		t.Fatal("wrong secret unexpectedly passed verification")
+	}
+}
+
+func TestConnectorPluginV2TruncationSkipsTombstones(t *testing.T) {
+	ctx := context.Background()
+	db, svc, _ := setupD4TestEnv(t)
+
+	var truncateMode atomic.Bool
+	pluginServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/manifest":
+			var req pluginV2ManifestRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !truncateMode.Load() {
+				// Full snapshot with 2 items on 1 page.
+				_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+					Items: []ManifestItem{
+						{ExternalID: "keep-1", Path: "a.md", Version: "1"},
+						{ExternalID: "keep-2", Path: "b.md", Version: "1"},
+					},
+					HasMore: false,
+				})
+				return
+			}
+			// Truncated scenario: page 1 returns only keep-1 with hasMore=true and nextCursor="p2".
+			// Because manifest.MaxPages=1, plugin stops early and sets Truncated=true!
+			_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+				Items:      []ManifestItem{{ExternalID: "keep-1", Path: "a.md", Version: "1"}},
+				HasMore:    true,
+				NextCursor: "p2",
+			})
+		case "/v2/fetch":
+			w.Header().Set("Content-Type", "text/markdown")
+			_, _ = w.Write([]byte("# Doc Content"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer pluginServer.Close()
+
+	const pluginType = "v2_truncate_safe"
+	defer UnregisterConnectorType(pluginType)
+	manifestJSON, _ := json.Marshal(PluginManifest{
+		SchemaVersion: pluginSchemaVersionV2,
+		Type:          pluginType,
+		DisplayName:   "V2 Truncate Safe",
+		Endpoint:      pluginServer.URL,
+		PageSize:      1,
+		MaxPages:      1,
+	})
+	if _, err := LoadExternalPlugins(PluginLoadOptions{PluginsJSON: string(manifestJSON)}); err != nil {
+		t.Fatalf("LoadExternalPlugins: %v", err)
+	}
+
+	owner := authz.Principal{SubjectID: "u-owner", TenantID: "t1", CredentialType: "session"}
+	conn, err := svc.Connectors().Create(ctx, owner, "kb1", CreateConnectorInput{
+		Name:   "Truncate Safe Feed",
+		Type:   pluginType,
+		Config: ConnectorConfig{MaxItemsPerRun: 50},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Sync 1: ingests keep-1 and keep-2.
+	run1, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 1: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run1.ID}); err != nil {
+		t.Fatalf("ProcessSync 1: %v", err)
+	}
+
+	// Sync 2: maxPages=1 stops early with hasMore=true -> manifest.Truncated=true & NextCursor="p2".
+	truncateMode.Store(true)
+	rawConn, _ := ConnectorFor(pluginType)
+	manifest, _, err := rawConn.FetchManifest(ctx, svc.fetcher, conn.ID, ConnectorConfig{MaxItemsPerRun: 50}, nil)
+	if err != nil {
+		t.Fatalf("FetchManifest truncated: %v", err)
+	}
+	if !manifest.Truncated || manifest.NextCursor != "p2" {
+		t.Fatalf("expected Truncated=true NextCursor=p2, got %+v", manifest)
+	}
+
+	run2, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 2: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run2.ID}); err != nil {
+		t.Fatalf("ProcessSync 2: %v", err)
+	}
+
+	// keep-2 MUST remain ACTIVE because tombstone reconciliation was skipped!
+	var keep2 models.ConnectorItem
+	if err := db.Where("connector_id = ? AND external_id = ?", conn.ID, "keep-2").First(&keep2).Error; err != nil {
+		t.Fatalf("load keep-2: %v", err)
+	}
+	if keep2.Status != ItemActive {
+		t.Fatalf("truncated v2 manifest accidentally tombstoned keep-2: status=%q", keep2.Status)
+	}
+}
+
+func TestConnectorPluginV2RequireTLSAndCircuitBreaker(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. RequireTLS rejects http:// at load time.
+	if _, err := LoadExternalPlugins(PluginLoadOptions{
+		PluginsJSON: `[{"schemaVersion":"connector-plugin/v2","type":"tls_only_bad","endpoint":"http://plugin.internal:9101","requireTls":true}]`,
+	}); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("expected RequireTLS load-time rejection of http://, got %v", err)
+	}
+
+	// 2. RequireTLS also rejects http:// at call time (defense-in-depth).
+	directConn := &HTTPPluginConnector{
+		schemaVersion: pluginSchemaVersionV2,
+		descriptor:    ConnectorDescriptor{Type: "tls_direct"},
+		endpointStr:   "http://127.0.0.1:1",
+		requireTLS:    true,
+		timeout:       2 * time.Second,
+	}
+	if _, _, err := directConn.FetchManifest(ctx, nil, "c1", ConnectorConfig{MaxItemsPerRun: 10}, nil); err == nil || !errors.Is(err, errSecurityRejected) {
+		t.Fatalf("expected errSecurityRejected at call time for http:// with requireTls, got %v", err)
+	}
+
+	// 3. RequireTLS succeeds over real HTTPS (httptest.NewTLSServer).
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+			Items: []ManifestItem{{ExternalID: "tls-1", Path: "secure.md", Version: "1"}},
+		})
+	}))
+	defer tlsServer.Close()
+
+	const tlsType = "tls_verified_v2"
+	defer UnregisterConnectorType(tlsType)
+	tlsManifestJSON, _ := json.Marshal(PluginManifest{
+		SchemaVersion: pluginSchemaVersionV2,
+		Type:          tlsType,
+		DisplayName:   "TLS Verified V2",
+		Endpoint:      tlsServer.URL,
+		RequireTLS:    true,
+	})
+	if _, err := LoadExternalPlugins(PluginLoadOptions{PluginsJSON: string(tlsManifestJSON)}); err != nil {
+		t.Fatalf("LoadExternalPlugins TLS: %v", err)
+	}
+	tlsConnRaw, _ := ConnectorFor(tlsType)
+	tlsConn := tlsConnRaw.(*HTTPPluginConnector)
+	tlsConn.client = tlsServer.Client()
+	tlsManifest, _, err := tlsConn.FetchManifest(ctx, nil, "c-tls", ConnectorConfig{MaxItemsPerRun: 10}, nil)
+	if err != nil || len(tlsManifest.Items) != 1 || tlsManifest.Items[0].ExternalID != "tls-1" {
+		t.Fatalf("TLS FetchManifest failed: manifest=%+v err=%v", tlsManifest, err)
+	}
+
+	// 4. Per-plugin resilience.Guard circuit breaker trips on plugin 5xx.
+	var hits atomic.Int32
+	failingServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		http.Error(w, "plugin crashed", http.StatusInternalServerError)
+	}))
+	defer failingServer.Close()
+
+	const cbType = "cb_plugin_v2"
+	defer UnregisterConnectorType(cbType)
+	cbManifestJSON, _ := json.Marshal(PluginManifest{
+		SchemaVersion:  pluginSchemaVersionV2,
+		Type:           cbType,
+		DisplayName:    "Circuit Breaker Plugin",
+		Endpoint:       failingServer.URL,
+		TimeoutSeconds: 5,
+	})
+	if _, err := LoadExternalPlugins(PluginLoadOptions{PluginsJSON: string(cbManifestJSON)}); err != nil {
+		t.Fatalf("LoadExternalPlugins CB: %v", err)
+	}
+	cbRaw, _ := ConnectorFor(cbType)
+	cbConn := cbRaw.(*HTTPPluginConnector)
+	cbConn.SetGuard(resilience.New(resilience.Config{
+		FailureThreshold: 2,
+		Cooldown:         time.Minute,
+		MaxAttempts:      1,
+		BaseBackoff:      time.Millisecond,
+	}))
+
+	// First FetchManifest call triggers 2 5xx attempts -> trips breaker -> 3rd attempt immediately hits ErrCircuitOpen!
+	_, _, err = cbConn.FetchManifest(ctx, nil, "c-cb", ConnectorConfig{MaxItemsPerRun: 10}, nil)
+	if !errors.Is(err, resilience.ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen after hitting failure threshold, got %v", err)
+	}
+	if !IsRetryable(err) {
+		t.Fatalf("circuit open error should be retryable for worker scheduling, got %v", err)
+	}
+	hitsAfterTrip := hits.Load()
+	if hitsAfterTrip != 2 {
+		t.Fatalf("expected exactly 2 server hits before circuit opened, got %d", hitsAfterTrip)
+	}
+
+	// Subsequent call must short-circuit immediately with 0 additional HTTP hits!
+	_, _, err2 := cbConn.FetchManifest(ctx, nil, "c-cb", ConnectorConfig{MaxItemsPerRun: 10}, nil)
+	if !errors.Is(err2, resilience.ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen on subsequent call, got %v", err2)
+	}
+	if hits.Load() != hitsAfterTrip {
+		t.Fatalf("open circuit breaker must not send requests: before=%d after=%d", hitsAfterTrip, hits.Load())
 	}
 }

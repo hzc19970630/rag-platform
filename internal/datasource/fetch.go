@@ -72,9 +72,11 @@ type ManifestItem struct {
 }
 
 type Manifest struct {
-	Items      []ManifestItem `json:"items"`
-	DefaultACL *SourceACL     `json:"defaultAcl,omitempty"`
-	Truncated  bool           `json:"truncated,omitempty"`
+	Items              []ManifestItem `json:"items"`
+	DeletedExternalIDs []string       `json:"deletedExternalIds,omitempty"`
+	DefaultACL         *SourceACL     `json:"defaultAcl,omitempty"`
+	Truncated          bool           `json:"truncated,omitempty"`
+	NextCursor         string         `json:"nextCursor,omitempty"`
 }
 
 type RemoteFile struct {

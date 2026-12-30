@@ -3,6 +3,7 @@ package datasource
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,23 +14,36 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 )
 
 const (
 	pluginSchemaVersionV1 = "connector-plugin/v1"
+	pluginSchemaVersionV2 = "connector-plugin/v2"
 	maxPluginConfigBytes  = 16 * 1024
 	defaultPluginTimeout  = 30 * time.Second
 	maxPluginTimeoutSec   = 120
+
+	defaultPluginV2PageSize = 100
+	maxPluginV2PageSize     = 500
+	defaultPluginV2MaxPages = 200
+	maxPluginV2MaxPages     = 500
+	defaultPluginSchemaPath = "/v2/schema"
+	maxPluginSchemaBytes    = 512 * 1024
+
+	pluginSignatureTimestampHeader = "X-Rag-Plugin-Timestamp"
+	pluginSignatureHeader          = "X-Rag-Plugin-Signature"
 )
 
 // PluginManifest defines one independently loaded external HTTP connector
-// plugin (connector-plugin/v1). Manifests are loaded exclusively from
-// operator-controlled env/directory sources at process startup.
+// plugin (connector-plugin/v1 or connector-plugin/v2). Manifests are loaded
+// exclusively from operator-controlled env/directory sources at process startup.
 type PluginManifest struct {
 	SchemaVersion            string   `json:"schemaVersion"`
 	Type                     string   `json:"type"`
@@ -42,27 +56,53 @@ type PluginManifest struct {
 	SupportedCredentialTypes []string `json:"supportedCredentialTypes,omitempty"`
 	SupportsSourceACL        bool     `json:"supportsSourceAcl"`
 	TimeoutSeconds           int      `json:"timeoutSeconds,omitempty"`
+	// connector-plugin/v2 additive fields:
+	RequireTLS       bool   `json:"requireTls,omitempty"`
+	SigningSecretEnv string `json:"signingSecretEnv,omitempty"`
+	PageSize         int    `json:"pageSize,omitempty"`
+	MaxPages         int    `json:"maxPages,omitempty"`
+	SchemaEndpoint   string `json:"schemaEndpoint,omitempty"`
 }
 
 // HTTPPluginConnector adapts an out-of-process HTTP connector plugin service
 // onto the standard datasource.Connector interface. It uses a dedicated plugin
-// HTTP client honoring the plugin's configured timeout (up to 120s) and
-// allowing operator-configured internal plugin endpoints independently of
-// untrusted tenant Fetcher.allowPrivate while still blocking cloud metadata IPs
-// and inheriting per-connector rate limiting and response byte caps.
+// HTTP client honoring the plugin's configured timeout (up to 120s), optional
+// mandatory TLS, optional HMAC-SHA256 request signing, a per-plugin circuit
+// breaker (resilience.Guard), and allowing operator-configured internal plugin
+// endpoints independently of untrusted tenant Fetcher.allowPrivate while still
+// blocking cloud metadata IPs and inheriting per-connector rate limiting and
+// response byte caps.
 type HTTPPluginConnector struct {
-	descriptor  ConnectorDescriptor
-	endpointURL *url.URL
-	endpointStr string
-	authHeader  string
-	authSecret  string
-	allowedCred map[string]struct{}
-	timeout     time.Duration
-	clientOnce  sync.Once
-	client      *http.Client
+	schemaVersion  string
+	descriptor     ConnectorDescriptor
+	endpointURL    *url.URL
+	endpointStr    string
+	authHeader     string
+	authSecret     string
+	signingSecret  string
+	requireTLS     bool
+	pageSize       int
+	maxPages       int
+	schemaEndpoint string
+	allowedCred    map[string]struct{}
+	timeout        time.Duration
+	clientOnce     sync.Once
+	client         *http.Client
+	guardMu        sync.RWMutex
+	guard          *resilience.Guard
 }
 
-func newPluginHTTPClient(timeout time.Duration) *http.Client {
+func newPluginResilienceGuard() *resilience.Guard {
+	return resilience.New(resilience.Config{
+		FailureThreshold:       5,
+		Cooldown:               30 * time.Second,
+		MaxConcurrentPerTenant: 4,
+		MaxAttempts:            1,
+		BaseBackoff:            200 * time.Millisecond,
+	})
+}
+
+func newPluginHTTPClient(timeout time.Duration, requireTLS bool) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultPluginTimeout
 	}
@@ -87,6 +127,9 @@ func newPluginHTTPClient(timeout time.Duration) *http.Client {
 			if !sameHost(origin, request.URL) {
 				return fmt.Errorf("%w: cross-host redirect rejected", errSecurityRejected)
 			}
+			if requireTLS && request.URL.Scheme != "https" {
+				return fmt.Errorf("%w: https redirect required", errSecurityRejected)
+			}
 			if origin.Scheme == "https" && request.URL.Scheme != "https" {
 				return fmt.Errorf("%w: cross-scheme redirect rejected", errSecurityRejected)
 			}
@@ -101,13 +144,66 @@ func newPluginHTTPClient(timeout time.Duration) *http.Client {
 func (c *HTTPPluginConnector) httpClient() *http.Client {
 	c.clientOnce.Do(func() {
 		if c.client == nil {
-			c.client = newPluginHTTPClient(c.timeout)
+			c.client = newPluginHTTPClient(c.timeout, c.requireTLS)
 		}
 	})
 	return c.client
 }
 
+func (c *HTTPPluginConnector) resilienceGuard() *resilience.Guard {
+	c.guardMu.RLock()
+	g := c.guard
+	c.guardMu.RUnlock()
+	if g != nil {
+		return g
+	}
+	c.guardMu.Lock()
+	defer c.guardMu.Unlock()
+	if c.guard == nil {
+		c.guard = newPluginResilienceGuard()
+	}
+	return c.guard
+}
+
+// SetGuard replaces the per-plugin circuit breaker guard (primarily for tests
+// or custom operator resilience tuning).
+func (c *HTTPPluginConnector) SetGuard(g *resilience.Guard) {
+	c.guardMu.Lock()
+	c.guard = g
+	c.guardMu.Unlock()
+}
+
+func (c *HTTPPluginConnector) isV2() bool {
+	return c.schemaVersion == pluginSchemaVersionV2
+}
+
+// SignPluginRequest computes the connector-plugin/v2 HMAC-SHA256 signature
+// header value (`sha256=<hex>`) over:
+//
+//	timestamp + "\n" + method + "\n" + path + "\n" + sha256(body)
+func SignPluginRequest(secret, timestamp, method, reqPath string, body []byte) string {
+	bodySum := sha256.Sum256(body)
+	canonical := timestamp + "\n" + strings.ToUpper(strings.TrimSpace(method)) + "\n" + reqPath + "\n" + hex.EncodeToString(bodySum[:])
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(canonical))
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyPluginSignature validates an X-Rag-Plugin-Signature header value in
+// constant time.
+func VerifyPluginSignature(secret, timestamp, method, reqPath string, body []byte, signatureHeader string) bool {
+	if secret == "" || timestamp == "" || signatureHeader == "" {
+		return false
+	}
+	expected := SignPluginRequest(secret, timestamp, method, reqPath, body)
+	return hmac.Equal([]byte(expected), []byte(strings.TrimSpace(signatureHeader)))
+}
+
 func (c *HTTPPluginConnector) doPluginRequest(ctx context.Context, fetcher *Fetcher, connectorID, pathSuffix, accept string, payload []byte, requestsPerSecond float64, maxBytes int64) ([]byte, string, error) {
+	return c.doPluginHTTP(ctx, fetcher, connectorID, http.MethodPost, pathSuffix, accept, payload, requestsPerSecond, maxBytes)
+}
+
+func (c *HTTPPluginConnector) doPluginHTTP(ctx context.Context, fetcher *Fetcher, connectorID, method, pathSuffix, accept string, payload []byte, requestsPerSecond float64, maxBytes int64) ([]byte, string, error) {
 	if maxBytes <= 0 {
 		maxBytes = 2 * 1024 * 1024
 	}
@@ -116,65 +212,121 @@ func (c *HTTPPluginConnector) doPluginRequest(ctx context.Context, fetcher *Fetc
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return nil, "", fmt.Errorf("plugin URL is invalid")
 	}
+	if c.requireTLS && !strings.EqualFold(parsed.Scheme, "https") {
+		return nil, "", fmt.Errorf("plugin request failed: %w: https endpoint is required", errSecurityRejected)
+	}
 	client := c.httpClient()
-	headers := c.pluginHeaders(accept)
+	guard := c.resilienceGuard()
+	headers := c.pluginHeaders(accept, method == http.MethodPost)
 	var lastErr error
 	for attempt := 0; attempt < maxRetry; attempt++ {
 		if err := fetcher.WaitRateLimit(ctx, connectorID, requestsPerSecond); err != nil {
 			return nil, "", err
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(payload))
-		if err != nil {
-			return nil, "", fmt.Errorf("build plugin request: %w", err)
-		}
-		request.Header.Set("User-Agent", "rag-platform-connector/1.0")
-		for k, v := range headers {
-			if strings.TrimSpace(k) != "" {
-				request.Header.Set(k, v)
+
+		var (
+			respBody        []byte
+			respContentType string
+			statusCode      int
+			retryAfter      string
+			oversized       bool
+		)
+		callErr := guard.Do(ctx, func(callCtx context.Context) error {
+			var bodyReader io.Reader
+			if len(payload) > 0 {
+				bodyReader = bytes.NewReader(payload)
 			}
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			if errors.Is(err, errSecurityRejected) {
-				return nil, "", fmt.Errorf("plugin request failed: %w", err)
+			request, reqErr := http.NewRequestWithContext(callCtx, method, parsed.String(), bodyReader)
+			if reqErr != nil {
+				return apperror.Invalidf("build plugin request: %v", reqErr)
 			}
-			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
-			}
-			lastErr = fmt.Errorf("plugin request failed: %w", err)
-			if attempt+1 < maxRetry {
-				if err := sleepContext(ctx, retryDelay(attempt, "")); err != nil {
-					return nil, "", err
+			request.Header.Set("User-Agent", "rag-platform-connector/1.0")
+			for k, v := range headers {
+				if strings.TrimSpace(k) != "" {
+					request.Header.Set(k, v)
 				}
-				continue
 			}
-			break
+			if c.signingSecret != "" {
+				ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+				reqPath := parsed.Path
+				if reqPath == "" {
+					reqPath = "/"
+				}
+				request.Header.Set(pluginSignatureTimestampHeader, ts)
+				request.Header.Set(pluginSignatureHeader, SignPluginRequest(c.signingSecret, ts, method, reqPath, payload))
+			}
+
+			response, doErr := client.Do(request)
+			if doErr != nil {
+				if errors.Is(doErr, errSecurityRejected) {
+					return fmt.Errorf("%w: %w", apperror.ErrEgressDenied, doErr)
+				}
+				if callCtx.Err() != nil {
+					return callCtx.Err()
+				}
+				return fmt.Errorf("plugin request failed: %w", doErr)
+			}
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
+			closeErr := response.Body.Close()
+			if readErr != nil {
+				return fmt.Errorf("read plugin response: %w", readErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("close plugin response: %w", closeErr)
+			}
+			if int64(len(body)) > maxBytes {
+				oversized = true
+				return apperror.Invalidf("plugin response exceeds the configured size limit")
+			}
+			statusCode = response.StatusCode
+			if response.StatusCode == http.StatusOK {
+				respBody = body
+				respContentType = response.Header.Get("Content-Type")
+				return nil
+			}
+			retryAfter = response.Header.Get("Retry-After")
+			return resilience.ProviderStatusError(response.StatusCode, "")
+		})
+
+		if callErr == nil {
+			return respBody, respContentType, nil
 		}
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
-		closeErr := response.Body.Close()
-		if readErr != nil {
-			return nil, "", &RetryableError{Err: fmt.Errorf("read plugin response: %w", readErr)}
+		if errors.Is(callErr, resilience.ErrCircuitOpen) {
+			return nil, "", &RetryableError{Err: fmt.Errorf("plugin %s circuit breaker open: %w", c.descriptor.Type, callErr)}
 		}
-		if closeErr != nil {
-			return nil, "", &RetryableError{Err: fmt.Errorf("close plugin response: %w", closeErr)}
+		if errors.Is(callErr, errSecurityRejected) {
+			return nil, "", fmt.Errorf("plugin request failed: %w", callErr)
 		}
-		if int64(len(body)) > maxBytes {
+		if oversized {
 			return nil, "", fmt.Errorf("plugin response exceeds the configured size limit")
 		}
-		if response.StatusCode == http.StatusOK {
-			return body, response.Header.Get("Content-Type"), nil
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
 		}
-		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
-			lastErr = fmt.Errorf("plugin returned HTTP %d", response.StatusCode)
-			if attempt+1 < maxRetry {
-				if err := sleepContext(ctx, retryDelay(attempt, response.Header.Get("Retry-After"))); err != nil {
-					return nil, "", err
+		if statusCode != 0 {
+			if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
+				lastErr = fmt.Errorf("plugin returned HTTP %d", statusCode)
+				if attempt+1 < maxRetry {
+					if err := sleepContext(ctx, retryDelay(attempt, retryAfter)); err != nil {
+						return nil, "", err
+					}
+					continue
 				}
-				continue
+				break
 			}
-			break
+			return nil, "", fmt.Errorf("plugin returned HTTP %d", statusCode)
 		}
-		return nil, "", fmt.Errorf("plugin returned HTTP %d", response.StatusCode)
+		if _, isVal := apperror.AsValidation(callErr); isVal {
+			return nil, "", callErr
+		}
+		lastErr = callErr
+		if attempt+1 < maxRetry {
+			if err := sleepContext(ctx, retryDelay(attempt, "")); err != nil {
+				return nil, "", err
+			}
+			continue
+		}
+		break
 	}
 	return nil, "", &RetryableError{Err: lastErr}
 }
@@ -230,10 +382,31 @@ type pluginRequestEnvelope struct {
 	Item        *ManifestItem  `json:"item,omitempty"`
 }
 
-func (c *HTTPPluginConnector) pluginHeaders(accept string) map[string]string {
+type pluginV2ManifestRequest struct {
+	ConnectorID string         `json:"connectorId"`
+	Config      map[string]any `json:"config,omitempty"`
+	Credential  *Credentials   `json:"credential,omitempty"`
+	MaxItems    int            `json:"maxItems,omitempty"`
+	Cursor      string         `json:"cursor,omitempty"`
+	PageSize    int            `json:"pageSize,omitempty"`
+	Since       string         `json:"since,omitempty"`
+}
+
+type pluginV2ManifestResponse struct {
+	Items              []ManifestItem `json:"items"`
+	DeletedExternalIDs []string       `json:"deletedExternalIds,omitempty"`
+	DefaultACL         *SourceACL     `json:"defaultAcl,omitempty"`
+	HasMore            bool           `json:"hasMore"`
+	NextCursor         string         `json:"nextCursor,omitempty"`
+	Truncated          bool           `json:"truncated,omitempty"`
+}
+
+func (c *HTTPPluginConnector) pluginHeaders(accept string, includeContentType bool) map[string]string {
 	headers := map[string]string{
-		"Content-Type": "application/json",
-		"Accept":       accept,
+		"Accept": accept,
+	}
+	if includeContentType {
+		headers["Content-Type"] = "application/json"
 	}
 	if c.authHeader != "" && c.authSecret != "" {
 		headers[c.authHeader] = c.authSecret
@@ -246,6 +419,36 @@ func (c *HTTPPluginConnector) pluginContext(ctx context.Context) (context.Contex
 		return context.WithTimeout(ctx, c.timeout)
 	}
 	return context.WithTimeout(ctx, defaultPluginTimeout)
+}
+
+// FetchSchema fetches the optional connector-plugin/v2 JSON config schema from
+// SchemaEndpoint (default "/v2/schema") so operators and UIs can validate
+// pluginConfig payloads against plugin-declared requirements.
+func (c *HTTPPluginConnector) FetchSchema(ctx context.Context) (map[string]any, error) {
+	schemaPath := strings.TrimSpace(c.schemaEndpoint)
+	if schemaPath == "" {
+		if !c.isV2() {
+			return nil, fmt.Errorf("plugin %s does not declare a schema endpoint", c.descriptor.Type)
+		}
+		schemaPath = defaultPluginSchemaPath
+	}
+	reqCtx, cancel := c.pluginContext(ctx)
+	defer cancel()
+	body, _, err := c.doPluginHTTP(
+		reqCtx, nil, c.descriptor.Type, http.MethodGet, schemaPath, "application/json",
+		nil, 0, maxPluginSchemaBytes,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("plugin %s fetch schema: %w", c.descriptor.Type, err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(body, &schema); err != nil {
+		return nil, fmt.Errorf("plugin %s decode schema: %w", c.descriptor.Type, err)
+	}
+	if schema == nil {
+		return nil, fmt.Errorf("plugin %s schema response must be a JSON object", c.descriptor.Type)
+	}
+	return schema, nil
 }
 
 func (c *HTTPPluginConnector) TestConnection(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (TestResult, error) {
@@ -265,8 +468,12 @@ func (c *HTTPPluginConnector) TestConnection(ctx context.Context, fetcher *Fetch
 	if fetcher != nil && fetcher.MaxManifestBytes() > 0 {
 		maxBytes = fetcher.MaxManifestBytes()
 	}
+	testPath := "/v1/test"
+	if c.isV2() {
+		testPath = "/v2/test"
+	}
 	body, _, err := c.doPluginRequest(
-		reqCtx, fetcher, connectorID, "/v1/test", "application/json",
+		reqCtx, fetcher, connectorID, testPath, "application/json",
 		payload, config.RequestsPerSecond, maxBytes,
 	)
 	checkedAt := time.Now().UTC()
@@ -298,6 +505,13 @@ func (c *HTTPPluginConnector) TestConnection(ctx context.Context, fetcher *Fetch
 }
 
 func (c *HTTPPluginConnector) FetchManifest(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error) {
+	if c.isV2() {
+		return c.fetchManifestV2(ctx, fetcher, connectorID, config, credential)
+	}
+	return c.fetchManifestV1(ctx, fetcher, connectorID, config, credential)
+}
+
+func (c *HTTPPluginConnector) fetchManifestV1(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error) {
 	reqCtx, cancel := c.pluginContext(ctx)
 	defer cancel()
 	payload, err := json.Marshal(pluginRequestEnvelope{
@@ -331,32 +545,206 @@ func (c *HTTPPluginConnector) FetchManifest(ctx context.Context, fetcher *Fetche
 	seen := make(map[string]struct{}, len(manifest.Items))
 	for i := range manifest.Items {
 		item := &manifest.Items[i]
-		item.ExternalID = strings.TrimSpace(item.ExternalID)
-		if item.ExternalID == "" {
-			return Manifest{}, "", fmt.Errorf("plugin %s manifest item %d has no id", c.descriptor.Type, i)
-		}
-		if len(item.ExternalID) > 512 {
-			return Manifest{}, "", fmt.Errorf("plugin %s manifest item id exceeds 512 characters", c.descriptor.Type)
+		if err := c.normalizePluginManifestItem(item, i); err != nil {
+			return Manifest{}, "", err
 		}
 		if _, dup := seen[item.ExternalID]; dup {
 			return Manifest{}, "", fmt.Errorf("plugin %s manifest contains duplicate item id %q", c.descriptor.Type, item.ExternalID)
 		}
 		seen[item.ExternalID] = struct{}{}
-		item.URL = strings.TrimSpace(item.URL)
-		item.Version = strings.TrimSpace(item.Version)
-		if len(item.Version) > 255 {
-			return Manifest{}, "", fmt.Errorf("plugin %s manifest item %q version exceeds 255 characters", c.descriptor.Type, item.ExternalID)
-		}
-		item.SHA256 = strings.ToLower(strings.TrimSpace(item.SHA256))
-		if item.SHA256 != "" && !isHexDigest(item.SHA256) {
-			return Manifest{}, "", fmt.Errorf("plugin %s manifest item %q has an invalid sha256", c.descriptor.Type, item.ExternalID)
-		}
-		if len(item.Path) > 1024 {
-			return Manifest{}, "", fmt.Errorf("plugin %s manifest item %q path exceeds 1024 characters", c.descriptor.Type, item.ExternalID)
-		}
-		item.ACL = normalizeSourceACL(item.ACL)
 	}
 	return manifest, pluginManifestHash(manifest), nil
+}
+
+func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error) {
+	maxBytes := int64(2 * 1024 * 1024)
+	if fetcher != nil && fetcher.MaxManifestBytes() > 0 {
+		maxBytes = fetcher.MaxManifestBytes()
+	}
+	pageSize := c.pageSize
+	if pageSize <= 0 {
+		pageSize = defaultPluginV2PageSize
+	}
+	if pageSize > maxPluginV2PageSize {
+		pageSize = maxPluginV2PageSize
+	}
+	maxPages := c.maxPages
+	if maxPages <= 0 {
+		maxPages = defaultPluginV2MaxPages
+	}
+	if maxPages > maxPluginV2MaxPages {
+		maxPages = maxPluginV2MaxPages
+	}
+	itemCap := maxManifestItem
+	if config.MaxItemsPerRun > 0 && config.MaxItemsPerRun < itemCap {
+		itemCap = config.MaxItemsPerRun
+	}
+
+	cursor := stringFromConfigMap(config.PluginConfig, "cursor")
+	since := stringFromConfigMap(config.PluginConfig, "since")
+
+	items := make([]ManifestItem, 0, min(itemCap, pageSize))
+	seenItemIdx := make(map[string]int, min(itemCap, pageSize))
+	deletedIDs := make([]string, 0)
+	seenDeleted := make(map[string]struct{})
+	seenCursors := make(map[string]struct{}, 16)
+	if cursor != "" {
+		seenCursors[cursor] = struct{}{}
+	}
+
+	var defaultACL *SourceACL
+	truncated := false
+	lastNextCursor := ""
+
+	for page := 0; page < maxPages; page++ {
+		pageCtx, cancel := c.pluginContext(ctx)
+		payload, err := json.Marshal(pluginV2ManifestRequest{
+			ConnectorID: connectorID,
+			Config:      config.PluginConfig,
+			Credential:  credential,
+			MaxItems:    config.MaxItemsPerRun,
+			Cursor:      cursor,
+			PageSize:    pageSize,
+			Since:       since,
+		})
+		if err != nil {
+			cancel()
+			return Manifest{}, "", fmt.Errorf("encode plugin v2 manifest request: %w", err)
+		}
+		body, _, err := c.doPluginRequest(
+			pageCtx, fetcher, connectorID, "/v2/manifest", "application/json",
+			payload, config.RequestsPerSecond, maxBytes,
+		)
+		cancel()
+		if err != nil {
+			return Manifest{}, "", fmt.Errorf("plugin %s fetch v2 manifest page %d: %w", c.descriptor.Type, page+1, err)
+		}
+
+		var resp pluginV2ManifestResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			return Manifest{}, "", fmt.Errorf("plugin %s decode v2 manifest page %d: %w", c.descriptor.Type, page+1, err)
+		}
+		if defaultACL == nil && resp.DefaultACL != nil {
+			defaultACL = normalizeSourceACL(resp.DefaultACL)
+		}
+		if resp.Truncated {
+			truncated = true
+		}
+
+		hitItemCap := false
+		for i := range resp.Items {
+			item := resp.Items[i]
+			if err := c.normalizePluginManifestItem(&item, i); err != nil {
+				return Manifest{}, "", err
+			}
+			if existingIdx, dup := seenItemIdx[item.ExternalID]; dup {
+				items[existingIdx] = item
+				continue
+			}
+			if len(items) >= itemCap {
+				truncated = true
+				hitItemCap = true
+				break
+			}
+			seenItemIdx[item.ExternalID] = len(items)
+			items = append(items, item)
+		}
+
+		for _, rawDel := range resp.DeletedExternalIDs {
+			delID := strings.TrimSpace(rawDel)
+			if delID == "" {
+				continue
+			}
+			if len(delID) > 512 {
+				return Manifest{}, "", fmt.Errorf("plugin %s deletedExternalId exceeds 512 characters", c.descriptor.Type)
+			}
+			if _, dup := seenDeleted[delID]; !dup {
+				if len(deletedIDs) >= maxManifestItem {
+					return Manifest{}, "", fmt.Errorf("plugin %s manifest exceeds maximum %d deletedExternalIds", c.descriptor.Type, maxManifestItem)
+				}
+				seenDeleted[delID] = struct{}{}
+				deletedIDs = append(deletedIDs, delID)
+			}
+			if idx, ok := seenItemIdx[delID]; ok {
+				items[idx].Deleted = true
+			}
+		}
+
+		nextCursor := strings.TrimSpace(resp.NextCursor)
+		if hitItemCap {
+			if nextCursor != "" {
+				lastNextCursor = nextCursor
+			} else {
+				lastNextCursor = cursor
+			}
+			break
+		}
+		lastNextCursor = nextCursor
+
+		if !resp.HasMore || nextCursor == "" {
+			if resp.HasMore && nextCursor == "" {
+				truncated = true
+			}
+			break
+		}
+		if _, loop := seenCursors[nextCursor]; loop {
+			return Manifest{}, "", fmt.Errorf("plugin %s v2 pagination cursor loop detected", c.descriptor.Type)
+		}
+		seenCursors[nextCursor] = struct{}{}
+		cursor = nextCursor
+
+		if page+1 == maxPages {
+			truncated = true
+		}
+	}
+
+	manifest := Manifest{
+		Items:              items,
+		DeletedExternalIDs: deletedIDs,
+		DefaultACL:         defaultACL,
+		Truncated:          truncated,
+		NextCursor:         lastNextCursor,
+	}
+	return manifest, pluginManifestHash(manifest), nil
+}
+
+func (c *HTTPPluginConnector) normalizePluginManifestItem(item *ManifestItem, index int) error {
+	item.ExternalID = strings.TrimSpace(item.ExternalID)
+	if item.ExternalID == "" {
+		return fmt.Errorf("plugin %s manifest item %d has no id", c.descriptor.Type, index)
+	}
+	if len(item.ExternalID) > 512 {
+		return fmt.Errorf("plugin %s manifest item id exceeds 512 characters", c.descriptor.Type)
+	}
+	item.URL = strings.TrimSpace(item.URL)
+	item.Version = strings.TrimSpace(item.Version)
+	if len(item.Version) > 255 {
+		return fmt.Errorf("plugin %s manifest item %q version exceeds 255 characters", c.descriptor.Type, item.ExternalID)
+	}
+	item.SHA256 = strings.ToLower(strings.TrimSpace(item.SHA256))
+	if item.SHA256 != "" && !isHexDigest(item.SHA256) {
+		return fmt.Errorf("plugin %s manifest item %q has an invalid sha256", c.descriptor.Type, item.ExternalID)
+	}
+	if len(item.Path) > 1024 {
+		return fmt.Errorf("plugin %s manifest item %q path exceeds 1024 characters", c.descriptor.Type, item.ExternalID)
+	}
+	item.ACL = normalizeSourceACL(item.ACL)
+	return nil
+}
+
+func stringFromConfigMap(cfg map[string]any, key string) string {
+	if len(cfg) == 0 {
+		return ""
+	}
+	raw, ok := cfg[key]
+	if !ok || raw == nil {
+		return ""
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
 }
 
 func (c *HTTPPluginConnector) FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, item ManifestItem, credential *Credentials) (RemoteFile, error) {
@@ -376,8 +764,12 @@ func (c *HTTPPluginConnector) FetchFile(ctx context.Context, fetcher *Fetcher, c
 	if fetcher != nil && fetcher.MaxFileBytes() > 0 {
 		maxBytes = fetcher.MaxFileBytes()
 	}
+	fetchPath := "/v1/fetch"
+	if c.isV2() {
+		fetchPath = "/v2/fetch"
+	}
 	body, contentType, err := c.doPluginRequest(
-		reqCtx, fetcher, connectorID, "/v1/fetch", "*/*",
+		reqCtx, fetcher, connectorID, fetchPath, "*/*",
 		payload, config.RequestsPerSecond, maxBytes,
 	)
 	if err != nil {
@@ -392,13 +784,16 @@ func (c *HTTPPluginConnector) FetchFile(ctx context.Context, fetcher *Fetcher, c
 }
 
 func pluginManifestHash(manifest Manifest) string {
-	lines := make([]string, 0, len(manifest.Items)+1)
+	lines := make([]string, 0, len(manifest.Items)+len(manifest.DeletedExternalIDs)+1)
 	if d := sourceACLCanonicalDigest(manifest.DefaultACL); d != "" {
 		lines = append(lines, "default_acl="+d)
 	}
 	for _, item := range manifest.Items {
 		lines = append(lines, fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%t\x00%s",
 			item.ExternalID, item.URL, item.Path, item.Version, item.SHA256, item.Deleted, sourceACLCanonicalDigest(item.ACL)))
+	}
+	for _, delID := range manifest.DeletedExternalIDs {
+		lines = append(lines, "deleted="+delID)
 	}
 	sort.Strings(lines)
 	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))

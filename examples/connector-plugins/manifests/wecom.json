@@ -1,0 +1,18 @@
+{
+  "schemaVersion": "connector-plugin/v2",
+  "type": "wecom_wedrive",
+  "displayName": "WeCom WeDrive & Docs (企业微信微盘与文档)",
+  "description": "Synchronize WeCom WeDrive spaces, smart docs, and department/member ACLs.",
+  "protocol": "http",
+  "endpoint": "https://wecom-plugin.internal:9102",
+  "requireTls": true,
+  "authHeader": "X-Plugin-Auth",
+  "authSecretEnv": "CONNECTOR_PLUGIN_SECRET_WECOM_AUTH",
+  "signingSecretEnv": "CONNECTOR_PLUGIN_SECRET_WECOM_HMAC",
+  "supportedCredentialTypes": ["none", "bearer"],
+  "supportsSourceAcl": true,
+  "timeoutSeconds": 60,
+  "pageSize": 100,
+  "maxPages": 200,
+  "schemaEndpoint": "/v2/schema"
+}
