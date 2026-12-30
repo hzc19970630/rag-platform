@@ -4,15 +4,21 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/storage"
 )
 
-// ComplianceConfig groups B8 financial minimum compliance controls: external
-// KMS envelope wrapping, S3 server-side encryption, progressive HMAC audit
-// chain signing, and deployment-level model egress allowlisting.
+// ComplianceConfig groups B8 financial minimum compliance controls and B31
+// cryptographic agility / Chinese GM/T (SM2/SM3/SM4) settings.
 type ComplianceConfig struct {
+	CryptoProfile       string
+	CryptoSM2PrivateKey string
+	CryptoSM2PublicKey  string
+	CryptoSM2KeyID      string
+	CryptoSM2VerifyKeys string
+
 	KMSProvider     string
 	KMSVaultAddr    string
 	KMSVaultToken   string
@@ -37,6 +43,20 @@ type ComplianceConfig struct {
 }
 
 func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding EmbeddingConfig, rerank RerankConfig) error {
+	profile, err := cryptoagile.NormalizeProfile(c.CryptoProfile)
+	if err != nil {
+		return err
+	}
+	sm2Signer, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{
+		KeyID:      c.CryptoSM2KeyID,
+		PrivateKey: c.CryptoSM2PrivateKey,
+		PublicKey:  c.CryptoSM2PublicKey,
+		VerifyKeys: c.CryptoSM2VerifyKeys,
+	})
+	if err != nil {
+		return err
+	}
+
 	provider := strings.ToLower(strings.TrimSpace(c.KMSProvider))
 	if provider == "" {
 		provider = secrets.KMSProviderLocal
@@ -51,8 +71,15 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 		if strings.TrimSpace(c.KMSHTTPEndpoint) == "" {
 			return fmt.Errorf("KMS_PROVIDER=http requires KMS_HTTP_ENDPOINT")
 		}
+	case secrets.KMSProviderSM2:
+		if !profile.IsSM() {
+			return fmt.Errorf("KMS_PROVIDER=sm2 requires CRYPTO_PROFILE=sm")
+		}
+		if sm2Signer == nil || !sm2Signer.CanSign() {
+			return fmt.Errorf("KMS_PROVIDER=sm2 requires CRYPTO_SM2_PRIVATE_KEY")
+		}
 	default:
-		return fmt.Errorf("KMS_PROVIDER must be local, vault, or http, got %q", c.KMSProvider)
+		return fmt.Errorf("KMS_PROVIDER must be local, vault, http, or sm2, got %q", c.KMSProvider)
 	}
 	if c.KMSTimeoutSec <= 0 {
 		return fmt.Errorf("KMS_TIMEOUT_SECONDS must be positive")
@@ -63,16 +90,28 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 
 	sseMode := strings.ToLower(strings.TrimSpace(c.S3SSEMode))
 	if sseMode == "" {
-		sseMode = storage.SSEModeNone
+		if profile.IsSM() {
+			sseMode = storage.SSEModeSM4
+		} else {
+			sseMode = storage.SSEModeNone
+		}
 	}
 	switch sseMode {
-	case storage.SSEModeNone, storage.SSEModeS3:
+	case storage.SSEModeNone:
+		if profile.IsSM() && appEnv == "production" {
+			return fmt.Errorf("S3_SSE_MODE=none is not permitted in production under CRYPTO_PROFILE=sm (use sm4 or kms)")
+		}
+	case storage.SSEModeS3:
+		if profile.IsSM() {
+			return fmt.Errorf("S3_SSE_MODE=s3 (AES-256) cannot be used with CRYPTO_PROFILE=sm; use S3_SSE_MODE=sm4 or kms")
+		}
+	case storage.SSEModeSM4:
 	case storage.SSEModeKMS:
 		if strings.TrimSpace(c.S3SSEKMSKeyID) == "" {
 			return fmt.Errorf("S3_SSE_KMS_KEY_ID is required when S3_SSE_MODE=kms")
 		}
 	default:
-		return fmt.Errorf("S3_SSE_MODE must be none, s3, or kms, got %q", c.S3SSEMode)
+		return fmt.Errorf("S3_SSE_MODE must be none, s3, kms, or sm4, got %q", c.S3SSEMode)
 	}
 
 	if appEnv == "production" && strings.TrimSpace(c.AuditHMACKey) != "" && isRepositoryDefaultSecret(c.AuditHMACKey) {

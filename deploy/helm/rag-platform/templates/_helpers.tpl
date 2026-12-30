@@ -310,6 +310,12 @@ docreader receives ZERO secret env vars; tablehouse receives only S3 credentials
       name: {{ $secretName }}
       key: {{ $keys.auditHmacKey }}
       optional: true
+- name: CRYPTO_SM2_PRIVATE_KEY
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: {{ $keys.cryptoSm2PrivateKey }}
+      optional: true
 {{- end -}}
 
 {{/*

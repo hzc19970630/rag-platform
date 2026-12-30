@@ -15,6 +15,7 @@
 | **防篡改审计链与签章导出** | 每租户严格单调 `chain_seq` + 长度前缀规范化哈希链（默认 `sha256`，配置 `AUDIT_HMAC_KEY` 自动升级 `hmac-sha256`）；PostgreSQL `BEFORE UPDATE/DELETE` 不可变触发器阻止篡改与未授权删除；合法过期清理通过 `audit_chain_checkpoints` 写锚点续验；服务端流式导出 JSONL/CSV 并附 `X-Audit-Export-SHA256` 与 `X-Audit-Export-Signature` | `AUDIT_HMAC_KEY`、`AUDIT_HMAC_KID`；`POST /api/v1/audit/verify`、`GET /api/v1/audit/export`、`scripts/verify_audit_export.py` | `internal/authz/audit_chain_test.go`、`make b8-acceptance` |
 | **PII / DLP 敏感信息防护** | `internal/dlp` 线性时间 RE2 引擎，内置金融规则（18 位身份证 GB 11643 校验、大陆手机号、银行卡 Luhn 校验、邮箱、统一社会信用代码 GB 32100、API Key/私钥头）+ 自定义正则；支持 `audit_only` / `mask` / `block` 与入库、提问外发、检索/回答输出三阶段开关；审计与指标绝不落库原始 PII | `GET/PUT/DELETE /api/v1/compliance/dlp-policies`、`POST /api/v1/compliance/dlp/test` | `internal/dlp/dlp_test.go`、`make b8-acceptance` |
 | **模型出站白名单与 SSRF 防护** | `internal/platform/egress` 收口全仓 4 类模型出站客户端（Chat/Vision、Embedding、Rerank、`netprobe`）；配置期 + 传输期自定义 `DialContext`（解析后逐 IP 校验防 DNS Rebinding）+ `CheckRedirect`（防 302 跳转绕过）三层拦截；内置阻断云元数据 IP（`169.254.169.254`、`100.100.100.200`）；租户白名单仅可收窄、永不可突破部署基线 | `MODEL_EGRESS_MODE`、`MODEL_EGRESS_ALLOWLIST`、`MODEL_EGRESS_DENY_PRIVATE_IPS`、`MODEL_EGRESS_REQUIRE_HTTPS`；`GET/PUT /api/v1/compliance/egress-policy`、`POST /api/v1/compliance/egress/check` | `internal/platform/egress/egress_test.go`、`make b8-acceptance` |
+| **国密密码敏捷与 GM/T 0024（B31）** | `internal/platform/cryptoagile` 基于 `github.com/emmansun/gmsm`（MIT）支持 `CRYPTO_PROFILE=standard\|sm`；`sm` 模式下审计链升级为 `sm3`/`hmac-sm3`、导出与链头升级为 `sm2-sm3` 抗抵赖签章、凭据封装支持 `v2-sm4:`/`v3-sm4:`（含 `KMS_PROVIDER=sm2`）、对象存储自动启用流式分帧 SM4-GCM（`RAGSM401`）；提供 Tengine+Tongsuo GM/T 0024 双证书反代与实测握手脚本 | `CRYPTO_PROFILE`、`CRYPTO_SM2_*`、`KMS_PROVIDER=sm2`、`S3_SSE_MODE=sm4`、`deploy/tls/gm/`、`scripts/verify_gm_tls.sh` | `internal/platform/cryptoagile/vectors_test.go`、`make b31-acceptance` |
 | **身份、最小权限、法律保留与访问复核** | OIDC/LDAP 组映射、SCIM 2.0 离职实时撤权、文件夹子树与部门/IdP 组 ACL（`B6-c`/`B6-d`）、PostgreSQL `FORCE RLS`（71 张租户表 + 4 张子表 = 75 张）、定期访问复核与权限导出、法律保留与 eDiscovery 加密校验导出 | 管理台「成员」「组织架构」「访问复核」「法律保留」「合规加固」「审计」 | `make m13-rls-acceptance`、`make b3b2-acceptance`、`make b6d-acceptance`、`make b32-acceptance`、`make b33-acceptance` |
 
 ---
@@ -31,7 +32,7 @@
 | 个人信息与敏感数据保护 | 8.1.4.10 个人信息保护 | A.5.34 / A.8.12 | 平台 | **已覆盖（金融）** | 已支持金融 PII 识别、掩码、阻断与三阶段治理；医疗 PHI 专有词典留待医疗垂直包 |
 | 数据出境与外部模型管控 | 8.1.4.4 边界防护 | A.8.20 / A.8.22 | 平台 + 网络 | **已覆盖** | 应用侧 `MODEL_EGRESS_MODE=enforce` + K8s `NetworkPolicy`（`docreader` 零出站）双层防御 |
 | 备份恢复与数据保留 | 8.1.4.9 数据备份恢复 | A.8.13 / A.5.33 | 平台 + 基础设施 | **已覆盖** | 支持 PITR/物理基线/季度演练、法律保留阻断删除与 eDiscovery 导出；异地容灾副本需独立故障域存储 |
-| 商用密码应用（国密 SM2/3/4） | 密评（GM/T 0054） | — | 后续工程项 | **明确差距（B31）** | 当前使用 AES-256-GCM / SHA-256 / HMAC-SHA256；已预留 `hash_alg` 与 `KeyManager` 扩展位，政企/密评项目按 `B31` 启动 |
+| 商用密码应用（国密 SM2/3/4 与 GM/T 0024） | 密评（GM/T 0054） | — | 平台 + 基础设施 | **软件层已覆盖（B31）** | 已交付 `CRYPTO_PROFILE=sm`（SM2/SM3/SM4-GCM 凭据、对象与审计链/导出签章）及 Tengine+Tongsuo GM/T 0024 网关模板；硬件密码机（HSM）、SM2 会话令牌与国产库适配等剩余差距详见 [国密与信创适配](xinchuang-and-gm.md) |
 | 第三方渗透测试与安全扫描 | 8.1.4.4 入侵防范 | A.8.8 / A.8.29 | 平台 + 客户安全团队 | **自检就绪** | CI 集成 Trivy 镜像漏洞扫描、CycloneDX SBOM、cosign 签名及下文渗透自检基线；正式上线前需客户委托第三方出具渗透报告 |
 
 ---

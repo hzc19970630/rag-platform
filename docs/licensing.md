@@ -17,6 +17,7 @@
 | Nginx Unprivileged（Helm 可选 `web` 镜像） | `nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0`（`web/Dockerfile.prod`） | BSD-2-Clause（Nginx）+ Alpine 基础包 | 低（仅在 K8s 启用 `web.enabled=true` 时自建使用；若通过 `rag-platform-web-<version>.tar.gz` 外部托管则不引入该镜像） | 保留；当前 `.github/workflows/release.yml` 尚未为该镜像生成独立 SBOM，商业交付启用时需补齐镜像构建扫描与 SBOM |
 | Keycloak | `keycloak/keycloak:26.0@sha256:09a381c715ab0b111835b70f2905955274843a219c6f27efb348e4d9f4086858` | Apache-2.0 | 低（开发/POC 测试 fixture，生产一般对接客户现有企业 IdP） | 保留 |
 | PostgreSQL / pgvector | ParadeDB 镜像内置 PostgreSQL `17.9` 与 `pgvector` | PostgreSQL License（宽松） | 低 | 保留 |
+| Tengine + Tongsuo（可选国密 TLS 网关） | `ghcr.io/alibaba/tengine:latest`（按需选用，用于 `deploy/tls/gm/gm-tls.compose.example.yml` 终止 GM/T 0024 TLCP 双证书） | Apache-2.0（Tongsuo）/ BSD-2-Clause（Tengine） | 低（可选边缘网关模板，不打包进应用镜像；生产须固定 `@sha256:` digest 并使用持牌 CA 签发的国密双证书） | 保留，或直接由客户现网商密负载均衡/硬件网关终止 GM/T 0024 |
 | 运行时基础镜像 | `alpine:3.22`（`api`/`mcp`）、`python:3.12-slim`（`docreader`/`tablehouse`）；构建期另用 `golang:1.26-alpine`、`node:24-alpine` | Alpine/Debian 系统包与各语言运行库（见镜像 SBOM） | 中低（随 Release 镜像分发并受 `release.yml` Trivy `HIGH/CRITICAL` 扫描约束） | 保留，以每次 Release 的 CycloneDX SBOM 为准 |
 
 ## 2. 应用依赖（直接依赖抽样）
@@ -25,7 +26,7 @@
 
 | 生态 | 组件 | 许可证 |
 | --- | --- | --- |
-| Go（`go.mod`） | Gin、GORM、Asynq、go-redis、minio-go/v7、OpenTelemetry、Casbin | MIT / MIT / MIT / BSD-2-Clause / Apache-2.0 / Apache-2.0 / Apache-2.0 |
+| Go（`go.mod`） | Gin、GORM、Asynq、go-redis、minio-go/v7、OpenTelemetry、Casbin、`github.com/emmansun/gmsm`（v0.45.7，SM2/SM3/SM4） | MIT / MIT / MIT / BSD-2-Clause / Apache-2.0 / Apache-2.0 / Apache-2.0 / MIT |
 | Python `docreader` | `grpcio==1.84.0`、`grpcio-tools==1.84.0`、`protobuf==7.37.1`、`pypdf==7.2.0` | Apache-2.0 / Apache-2.0 / BSD-3-Clause / BSD-3-Clause |
 | Python `docreader`（B7a / B42） | `pypdfium2==5.15.2`、`pillow==13.0.0`、`olefile==0.47`、`xlrd==2.0.2`、`tesseract-ocr 5.5.0` | BSD-3-Clause & Apache-2.0 / MIT-CMU / BSD / BSD / Apache-2.0 |
 | Python `tablehouse`（B39） | `fastapi==0.168.4`、`starlette==1.11.2`、`uvicorn==0.34.0`、`pyarrow==23.0.1`、`duckdb==1.1.3` | MIT / BSD-3-Clause / BSD-3-Clause / Apache-2.0 / MIT |

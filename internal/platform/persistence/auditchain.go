@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
 )
@@ -23,39 +25,93 @@ const (
 	AuditHashAlgLegacy     = "legacy"
 	AuditHashAlgSHA256     = "sha256"
 	AuditHashAlgHMACSHA256 = "hmac-sha256"
+	AuditHashAlgSM3        = "sm3"
+	AuditHashAlgHMACSM3    = "hmac-sm3"
+	AuditSignAlgSM2SM3     = "sm2-sm3"
 
 	// GenesisAuditHash is the prev_hash of the first chained audit entry for a
 	// tenant (64 hex zeros).
 	GenesisAuditHash = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
-// AuditChainSigner computes and verifies tamper-evident audit hashes. When
-// HMACKey is empty, entries use SHA-256; when configured, new entries upgrade
-// to HMAC-SHA256 while verification continues to validate historical SHA-256
-// entries seamlessly.
-type AuditChainSigner struct {
-	hmacKey []byte
-	hmacKID string
+// AuditChainSignerOptions configures profile-aware audit hash chaining and
+// export signing (standard SHA-256/HMAC-SHA256 or GM SM3/HMAC-SM3/SM2-SM3).
+type AuditChainSignerOptions struct {
+	Profile   cryptoagile.Profile
+	HMACKey   string
+	HMACKID   string
+	SM2Signer *cryptoagile.SM2Signer
 }
 
-// NewAuditChainSigner constructs a signer from optional HMAC key material.
+// AuditChainSigner computes and verifies tamper-evident audit hashes.
+// Under standard profile: SHA-256 (or HMAC-SHA256 when HMACKey is set).
+// Under sm profile: SM3 (or HMAC-SM3 when HMACKey is set) for per-row chain
+// hashing, and SM2-with-SM3 asymmetric signing for export payloads and chain
+// head attestations when SM2Signer is configured. Verification dispatches in
+// O(1) by row.HashAlg so mixed historical chains verify seamlessly.
+type AuditChainSigner struct {
+	profile   cryptoagile.Profile
+	hmacKey   []byte
+	hmacKID   string
+	sm2Signer *cryptoagile.SM2Signer
+}
+
+// NewAuditChainSigner constructs a standard-profile signer from optional HMAC key material.
 func NewAuditChainSigner(hmacKey, hmacKID string) *AuditChainSigner {
-	trimmed := strings.TrimSpace(hmacKey)
-	kid := strings.TrimSpace(hmacKID)
+	return NewAuditChainSignerWithOptions(AuditChainSignerOptions{
+		Profile: cryptoagile.ProfileStandard,
+		HMACKey: hmacKey,
+		HMACKID: hmacKID,
+	})
+}
+
+// NewAuditChainSignerWithOptions constructs a profile-aware audit chain signer.
+func NewAuditChainSignerWithOptions(opts AuditChainSignerOptions) *AuditChainSigner {
+	profile := opts.Profile
+	if profile == "" {
+		profile = cryptoagile.ProfileStandard
+	}
+	trimmed := strings.TrimSpace(opts.HMACKey)
+	kid := strings.TrimSpace(opts.HMACKID)
 	if trimmed != "" && kid == "" {
 		kid = "hmac-v1"
 	}
-	if trimmed == "" {
-		return &AuditChainSigner{}
+	s := &AuditChainSigner{
+		profile:   profile,
+		sm2Signer: opts.SM2Signer,
 	}
-	return &AuditChainSigner{hmacKey: []byte(trimmed), hmacKID: kid}
+	if trimmed != "" {
+		s.hmacKey = []byte(trimmed)
+		s.hmacKID = kid
+	}
+	return s
+}
+
+func (s *AuditChainSigner) Profile() cryptoagile.Profile {
+	if s == nil || s.profile == "" {
+		return cryptoagile.ProfileStandard
+	}
+	return s.profile
+}
+
+func (s *AuditChainSigner) DigestAlgorithm() string {
+	return cryptoagile.DigestAlgorithm(s.Profile())
+}
+
+func (s *AuditChainSigner) NewDigestHash() hash.Hash {
+	return cryptoagile.NewHash(s.Profile())
+}
+
+func (s *AuditChainSigner) DigestBytes(data []byte) []byte {
+	sum := cryptoagile.DigestBytes(s.Profile(), data)
+	return sum[:]
 }
 
 func (s *AuditChainSigner) Algorithm() string {
 	if s != nil && len(s.hmacKey) > 0 {
-		return AuditHashAlgHMACSHA256
+		return cryptoagile.HMACAlgorithm(s.Profile())
 	}
-	return AuditHashAlgSHA256
+	return cryptoagile.DigestAlgorithm(s.Profile())
 }
 
 func (s *AuditChainSigner) KeyID() string {
@@ -67,6 +123,24 @@ func (s *AuditChainSigner) KeyID() string {
 
 func (s *AuditChainSigner) HMACConfigured() bool {
 	return s != nil && len(s.hmacKey) > 0
+}
+
+func (s *AuditChainSigner) SM2SigningEnabled() bool {
+	return s != nil && s.Profile().IsSM() && s.sm2Signer != nil && s.sm2Signer.CanSign()
+}
+
+func (s *AuditChainSigner) SM2KeyID() string {
+	if !s.SM2SigningEnabled() {
+		return ""
+	}
+	return s.sm2Signer.KeyID()
+}
+
+func (s *AuditChainSigner) SM2PublicKeyFingerprint() string {
+	if s == nil || s.sm2Signer == nil {
+		return ""
+	}
+	return s.sm2Signer.PublicKeyFingerprint()
 }
 
 // CanonicalAuditPayload encodes every security-relevant field of an audit row
@@ -102,28 +176,58 @@ func CanonicalAuditPayload(entry models.AuditLog) []byte {
 // Sign computes the entry hash and algorithm metadata for entry.
 func (s *AuditChainSigner) Sign(entry models.AuditLog) (hash, alg, kid string) {
 	payload := CanonicalAuditPayload(entry)
+	profile := s.Profile()
 	if s != nil && len(s.hmacKey) > 0 {
-		mac := hmac.New(sha256.New, s.hmacKey)
-		_, _ = mac.Write(payload)
-		return hex.EncodeToString(mac.Sum(nil)), AuditHashAlgHMACSHA256, s.hmacKID
+		return cryptoagile.MACHex(profile, s.hmacKey, payload), cryptoagile.HMACAlgorithm(profile), s.hmacKID
 	}
-	sum := sha256.Sum256(payload)
-	return hex.EncodeToString(sum[:]), AuditHashAlgSHA256, ""
+	return cryptoagile.DigestHex(profile, payload), cryptoagile.DigestAlgorithm(profile), ""
 }
 
-// SignExportPayload computes an HMAC-SHA256 signature (or SHA-256 digest when
-// no HMAC key is configured) over an audit export stream digest.
+// SignExportPayload computes an export integrity signature over data:
+// - Under sm with SM2 private key: SM2-with-SM3 ASN.1 DER hex ("sm2-sm3")
+// - Under sm with HMAC key: HMAC-SM3 ("hmac-sm3"), otherwise SM3 ("sm3")
+// - Under standard: HMAC-SHA256 when HMAC key is set, otherwise SHA-256.
 func (s *AuditChainSigner) SignExportPayload(data []byte) (sig, alg, kid string) {
-	if s != nil && len(s.hmacKey) > 0 {
-		mac := hmac.New(sha256.New, s.hmacKey)
-		_, _ = mac.Write(data)
-		return hex.EncodeToString(mac.Sum(nil)), AuditHashAlgHMACSHA256, s.hmacKID
+	profile := s.Profile()
+	if s.SM2SigningEnabled() {
+		if sigHex, err := s.sm2Signer.SignHex(data); err == nil {
+			return sigHex, AuditSignAlgSM2SM3, s.sm2Signer.KeyID()
+		}
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), AuditHashAlgSHA256, ""
+	if s != nil && len(s.hmacKey) > 0 {
+		return cryptoagile.MACHex(profile, s.hmacKey, data), cryptoagile.HMACAlgorithm(profile), s.hmacKID
+	}
+	return cryptoagile.DigestHex(profile, data), cryptoagile.DigestAlgorithm(profile), ""
 }
 
-// VerifyEntry validates entry.EntryHash against its canonical payload.
+// SignChainHead produces an optional SM2-with-SM3 attestation over a tenant's
+// audit chain head ("rag-audit-head-v1|<tenantId>|<lastSeq>|<lastHash>").
+func (s *AuditChainSigner) SignChainHead(tenantID string, lastSeq int64, lastHash string) (sig, alg, kid string) {
+	if !s.SM2SigningEnabled() || lastSeq <= 0 || strings.TrimSpace(lastHash) == "" {
+		return "", "", ""
+	}
+	msg := canonicalChainHeadPayload(tenantID, lastSeq, lastHash)
+	sigHex, err := s.sm2Signer.SignHex(msg)
+	if err != nil {
+		return "", "", ""
+	}
+	return sigHex, AuditSignAlgSM2SM3, s.sm2Signer.KeyID()
+}
+
+// VerifyChainHead checks an SM2 chain-head attestation produced by SignChainHead.
+func (s *AuditChainSigner) VerifyChainHead(tenantID string, lastSeq int64, lastHash, sigHex, kid string) bool {
+	if s == nil || s.sm2Signer == nil || strings.TrimSpace(sigHex) == "" {
+		return false
+	}
+	return s.sm2Signer.VerifyHex(canonicalChainHeadPayload(tenantID, lastSeq, lastHash), sigHex, kid)
+}
+
+func canonicalChainHeadPayload(tenantID string, lastSeq int64, lastHash string) []byte {
+	return []byte(fmt.Sprintf("rag-audit-head-v1|%s|%d|%s", tenantID, lastSeq, lastHash))
+}
+
+// VerifyEntry validates entry.EntryHash against its canonical payload in O(1)
+// algorithm dispatch, supporting mixed historical standard + SM rows.
 func (s *AuditChainSigner) VerifyEntry(entry models.AuditLog) (bool, string) {
 	alg := strings.ToLower(strings.TrimSpace(entry.HashAlg))
 	payload := CanonicalAuditPayload(entry)
@@ -146,6 +250,21 @@ func (s *AuditChainSigner) VerifyEntry(entry models.AuditLog) (bool, string) {
 			return false, "hmac_mismatch"
 		}
 		return true, ""
+	case AuditHashAlgSM3:
+		expected := cryptoagile.DigestHex(cryptoagile.ProfileSM, payload)
+		if !hmac.Equal([]byte(expected), []byte(entry.EntryHash)) {
+			return false, "sm3_mismatch"
+		}
+		return true, ""
+	case AuditHashAlgHMACSM3:
+		if s == nil || len(s.hmacKey) == 0 {
+			return false, "hmac_key_missing"
+		}
+		expected := cryptoagile.MACHex(cryptoagile.ProfileSM, s.hmacKey, payload)
+		if !hmac.Equal([]byte(expected), []byte(entry.EntryHash)) {
+			return false, "hmac_sm3_mismatch"
+		}
+		return true, ""
 	default:
 		return false, "unsupported_hash_alg"
 	}
@@ -160,10 +279,19 @@ var (
 	sqliteAuditMu sync.Mutex
 )
 
-// ConfigureAuditChainSigner sets the process-wide signer used by the GORM
-// audit-chain callback and verification services.
+// ConfigureAuditChainSigner sets the process-wide standard-profile signer.
 func ConfigureAuditChainSigner(hmacKey, hmacKID string) *AuditChainSigner {
-	signer := NewAuditChainSigner(hmacKey, hmacKID)
+	return ConfigureAuditChainSignerWithOptions(AuditChainSignerOptions{
+		Profile: cryptoagile.ProfileStandard,
+		HMACKey: hmacKey,
+		HMACKID: hmacKID,
+	})
+}
+
+// ConfigureAuditChainSignerWithOptions sets the process-wide profile-aware
+// signer used by GORM callbacks, audit verification, and signed exports.
+func ConfigureAuditChainSignerWithOptions(opts AuditChainSignerOptions) *AuditChainSigner {
+	signer := NewAuditChainSignerWithOptions(opts)
 	auditSignerMu.Lock()
 	auditSigner = signer
 	auditSignerMu.Unlock()

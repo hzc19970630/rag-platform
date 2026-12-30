@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Offline W3C PROV-O structural & cryptographic signature verifier (B18).
+"""Offline W3C PROV-O structural & cryptographic signature verifier (B18/B31).
 
-Zero third-party dependencies (Python 3 stdlib only). Verifies:
-  1. SHA-256 digest and optional HMAC-SHA256 signature from X-Provenance-* headers.
+Zero third-party dependencies (Python 3 stdlib + scripts/gm_verify.py). Verifies:
+  1. SHA-256 or SM3 digest and SHA-256/HMAC-SHA256/SM3/HMAC-SM3/SM2-SM3 signature
+     from X-Provenance-* headers.
   2. For JSON-LD: @context includes http://www.w3.org/ns/prov#, every @graph node
      has a unique id and prov:* @type, all prov relation targets resolve within
      @graph (zero dangling URNs), and all xsd:dateTime fields are valid RFC 3339.
@@ -15,9 +16,16 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import re
 import sys
 from datetime import datetime
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from gm_verify import hmac_sm3_hexdigest, sm3_hexdigest, verify_sm2_signature  # noqa: E402
 
 PROV_NS = "http://www.w3.org/ns/prov#"
 XSD_NS = "http://www.w3.org/2001/XMLSchema#"
@@ -107,7 +115,6 @@ def verify_turtle(raw: bytes) -> tuple[int, int]:
         fail("no <urn:rag:...> subjects found in Turtle document")
     if "prov:Entity" not in text:
         fail("Turtle document has no prov:Entity triples")
-    # Every object <urn:rag:...> referenced in a prov:* relation must exist as a subject.
     refs = re.findall(r"prov:[a-zA-Z]+\s+((?:<urn:rag:[^>]+>(?:,\s*)?)+)", text)
     edges = 0
     for group in refs:
@@ -119,28 +126,65 @@ def verify_turtle(raw: bytes) -> tuple[int, int]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify B18 W3C PROV-O export file and signature")
+    parser = argparse.ArgumentParser(description="Verify B18/B31 W3C PROV-O export file and signature")
     parser.add_argument("file", help="Path to exported .jsonld or .ttl file")
     parser.add_argument("--format", choices=["jsonld", "turtle", "auto"], default="auto")
     parser.add_argument("--expected-sha256", default="")
+    parser.add_argument("--expected-digest", default="")
+    parser.add_argument("--digest-alg", choices=["sha256", "sm3"], default="sha256")
     parser.add_argument("--expected-signature", default="")
+    parser.add_argument(
+        "--sign-alg",
+        choices=["auto", "sha256", "hmac-sha256", "sm3", "hmac-sm3", "sm2-sm3"],
+        default="auto",
+    )
     parser.add_argument("--hmac-key", default="")
+    parser.add_argument("--sm2-public-key", default="")
     args = parser.parse_args()
 
     with open(args.file, "rb") as fh:
         raw = fh.read()
 
-    actual_sha = hashlib.sha256(raw).hexdigest()
-    if args.expected_sha256 and not hmac.compare_digest(actual_sha, args.expected_sha256.strip().lower()):
-        fail(f"SHA-256 mismatch: got {actual_sha}, expected {args.expected_sha256}")
+    actual_digest = sm3_hexdigest(raw) if args.digest_alg == "sm3" else hashlib.sha256(raw).hexdigest()
+    want_digest = (args.expected_digest or args.expected_sha256).strip().lower()
+    if want_digest and not hmac.compare_digest(actual_digest, want_digest):
+        fail(f"{args.digest_alg.upper()} mismatch: got {actual_digest}, expected {want_digest}")
 
     if args.expected_signature:
-        if args.hmac_key:
+        sign_alg = args.sign_alg
+        if sign_alg == "auto":
+            if args.sm2_public_key:
+                sign_alg = "sm2-sm3"
+            elif args.hmac_key:
+                sign_alg = "hmac-sm3" if args.digest_alg == "sm3" else "hmac-sha256"
+            else:
+                sign_alg = args.digest_alg
+
+        if sign_alg == "sm2-sm3":
+            if not args.sm2_public_key:
+                fail("--sm2-public-key is required for sm2-sm3 verification")
+            if not verify_sm2_signature(args.sm2_public_key, raw, args.expected_signature):
+                fail("SM2-SM3 signature verification failed")
+        elif sign_alg == "hmac-sm3":
+            if not args.hmac_key:
+                fail("--hmac-key is required for hmac-sm3 verification")
+            actual_sig = hmac_sm3_hexdigest(args.hmac_key.encode("utf-8"), raw)
+            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
+                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
+        elif sign_alg == "sm3":
+            actual_sig = sm3_hexdigest(raw)
+            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
+                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
+        elif sign_alg == "hmac-sha256":
+            if not args.hmac_key:
+                fail("--hmac-key is required for hmac-sha256 verification")
             actual_sig = hmac.new(args.hmac_key.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
+                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
         else:
-            actual_sig = actual_sha
-        if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
-            fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
+            actual_sig = hashlib.sha256(raw).hexdigest()
+            if not hmac.compare_digest(actual_sig, args.expected_signature.strip().lower()):
+                fail(f"signature mismatch: got {actual_sig}, expected {args.expected_signature}")
 
     fmt = args.format
     if fmt == "auto":
@@ -151,7 +195,10 @@ def main() -> None:
     else:
         nodes, edges = verify_turtle(raw)
 
-    print(f"PROV-O OK ({fmt}): nodes={nodes} edges={edges} sha256={actual_sha[:16]}...")
+    print(
+        f"OK: format={fmt} nodes={nodes} edges={edges} "
+        f"{args.digest_alg}={actual_digest[:16]}..."
+    )
 
 
 if __name__ == "__main__":

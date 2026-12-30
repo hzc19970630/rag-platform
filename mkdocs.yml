@@ -48,6 +48,7 @@ nav:
   - Demo: demo.md
   - 安全策略: security.md
   - 合规与差距评估: compliance-assessment.md
+  - 国密与信创适配: xinchuang-and-gm.md
   - 贡献指南: contributing.md
   - 许可证: licensing.md
   - 对象存储迁移指南: object-storage-migration.md

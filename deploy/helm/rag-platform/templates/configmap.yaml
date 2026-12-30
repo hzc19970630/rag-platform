@@ -106,6 +106,10 @@ data:
   MCP_WRITE_MAX_UPLOAD_KB: {{ .Values.app.mcp.writeMaxUploadKb | quote }}
   EDISCOVERY_DOWNLOAD_TTL_SECONDS: {{ .Values.app.compliance.ediscoveryDownloadTtlSeconds | quote }}
   EDISCOVERY_EXPORT_TTL_HOURS: {{ .Values.app.compliance.ediscoveryExportTtlHours | quote }}
+  CRYPTO_PROFILE: {{ .Values.app.compliance.cryptoProfile | default "standard" | quote }}
+  CRYPTO_SM2_KEY_ID: {{ .Values.app.compliance.cryptoSm2KeyId | default "sm2-v1" | quote }}
+  CRYPTO_SM2_PUBLIC_KEY: {{ .Values.app.compliance.cryptoSm2PublicKey | default "" | quote }}
+  CRYPTO_SM2_VERIFY_KEYS: {{ .Values.app.compliance.cryptoSm2VerifyKeys | default "" | quote }}
   KMS_PROVIDER: {{ .Values.app.compliance.kmsProvider | quote }}
   KMS_VAULT_ADDR: {{ .Values.app.compliance.kmsVaultAddr | quote }}
   KMS_VAULT_MOUNT: {{ .Values.app.compliance.kmsVaultMount | quote }}

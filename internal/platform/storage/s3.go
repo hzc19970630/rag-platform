@@ -14,6 +14,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
@@ -23,15 +24,18 @@ const (
 	SSEModeNone = "none"
 	SSEModeS3   = "s3"
 	SSEModeKMS  = "kms"
+	SSEModeSM4  = "sm4"
 )
 
-// SSEOptions configures S3-compatible server-side encryption for written
-// objects. SSE-S3 and SSE-KMS are transparent to multipart upload parts and
-// browser presigned direct uploads (unlike SSE-C, which would require shipping
-// key material to clients).
+// SSEOptions configures S3-compatible server-side or application-level envelope
+// encryption for written objects. SSE-S3 and SSE-KMS are transparent to
+// multipart upload parts and browser presigned direct uploads. SSEModeSM4
+// applies chunked streaming SM4-GCM encryption with per-object DEKs wrapped by
+// Cipher (and forces proxy multipart uploads so zero plaintext hits S3).
 type SSEOptions struct {
 	Mode     string
 	KMSKeyID string
+	Cipher   *secrets.Cipher
 }
 
 type S3Store struct {
@@ -45,6 +49,7 @@ type S3Store struct {
 	maxObjectBytes int64
 	sseMode        string
 	sseKMSKeyID    string
+	cipher         *secrets.Cipher
 }
 
 func NewS3(endpoint, publicEndpoint, accessKey, secretKey, region, bucket string, useTLS, forcePathStyle bool, maxObjectBytes int64) (*S3Store, error) {
@@ -57,13 +62,16 @@ func NewS3WithSSE(endpoint, publicEndpoint, accessKey, secretKey, region, bucket
 		sseMode = SSEModeNone
 	}
 	switch sseMode {
-	case SSEModeNone, SSEModeS3, SSEModeKMS:
+	case SSEModeNone, SSEModeS3, SSEModeKMS, SSEModeSM4:
 	default:
-		return nil, fmt.Errorf("unsupported S3_SSE_MODE %q (expected none, s3, or kms)", sse.Mode)
+		return nil, fmt.Errorf("unsupported S3_SSE_MODE %q (expected none, s3, kms, or sm4)", sse.Mode)
 	}
 	sseKMSKeyID := strings.TrimSpace(sse.KMSKeyID)
 	if sseMode == SSEModeKMS && sseKMSKeyID == "" {
 		return nil, fmt.Errorf("S3_SSE_KMS_KEY_ID is required when S3_SSE_MODE=kms")
+	}
+	if sseMode == SSEModeSM4 && sse.Cipher == nil {
+		return nil, fmt.Errorf("credential cipher is required when S3_SSE_MODE=sm4")
 	}
 	options := &minio.Options{Creds: credentials.NewStaticV4(accessKey, secretKey, ""), Secure: useTLS, Region: region}
 	if forcePathStyle {
@@ -100,6 +108,7 @@ func NewS3WithSSE(endpoint, publicEndpoint, accessKey, secretKey, region, bucket
 	return &S3Store{
 		client: client, core: core, signer: signer, bucket: bucket,
 		maxObjectBytes: maxObjectBytes, sseMode: sseMode, sseKMSKeyID: sseKMSKeyID,
+		cipher: sse.Cipher,
 	}, nil
 }
 
@@ -165,7 +174,24 @@ func (s *S3Store) EnsureBucket(ctx context.Context) error {
 	return nil
 }
 
+// ObjectCipher reports the effective encryption algorithm applied to stored objects.
+func (s *S3Store) ObjectCipher() string {
+	switch s.SSEMode() {
+	case SSEModeS3:
+		return "sse-s3-aes256"
+	case SSEModeKMS:
+		return "sse-kms"
+	case SSEModeSM4:
+		return "sm4-gcm-v1"
+	default:
+		return "none"
+	}
+}
+
 func (s *S3Store) Put(ctx context.Context, key string, content []byte, contentType string) error {
+	if s.sseMode == SSEModeSM4 {
+		return s.putSM4(ctx, key, bytes.NewReader(content), int64(len(content)), contentType)
+	}
 	opts, err := s.putOptions(contentType)
 	if err != nil {
 		return err
@@ -179,6 +205,9 @@ func (s *S3Store) Put(ctx context.Context, key string, content []byte, contentTy
 // NewMultipart starts a resumable upload. The content type is fixed on the
 // upload so the completed object carries it without a second metadata write.
 func (s *S3Store) NewMultipart(ctx context.Context, key, contentType string) (string, error) {
+	if s.sseMode == SSEModeSM4 {
+		return s.newSM4Multipart(ctx, key, contentType)
+	}
 	opts, err := s.putOptions(contentType)
 	if err != nil {
 		return "", err
@@ -191,6 +220,9 @@ func (s *S3Store) NewMultipart(ctx context.Context, key, contentType string) (st
 }
 
 func (s *S3Store) PutPart(ctx context.Context, key, uploadID string, part int, body io.Reader, size int64) (ports.MultipartPart, error) {
+	if s.sseMode == SSEModeSM4 || strings.HasPrefix(uploadID, sm4MultipartPrefix) {
+		return s.putSM4Part(ctx, key, uploadID, part, body, size)
+	}
 	stored, err := s.core.PutObjectPart(ctx, s.bucket, key, uploadID, part, body, size, minio.PutObjectPartOptions{})
 	if err != nil {
 		return ports.MultipartPart{}, fmt.Errorf("put part %d of %s: %w", part, key, err)
@@ -199,6 +231,9 @@ func (s *S3Store) PutPart(ctx context.Context, key, uploadID string, part int, b
 }
 
 func (s *S3Store) PresignPart(ctx context.Context, key, uploadID string, part int, ttl time.Duration) (string, error) {
+	if s.sseMode == SSEModeSM4 || strings.HasPrefix(uploadID, sm4MultipartPrefix) {
+		return "", fmt.Errorf("direct presigned uploads are disabled when S3_SSE_MODE=sm4")
+	}
 	if s.signer == nil {
 		return "", fmt.Errorf("direct uploads are not configured")
 	}
@@ -211,6 +246,9 @@ func (s *S3Store) PresignPart(ctx context.Context, key, uploadID string, part in
 }
 
 func (s *S3Store) ListParts(ctx context.Context, key, uploadID string) ([]ports.MultipartPart, error) {
+	if s.sseMode == SSEModeSM4 || strings.HasPrefix(uploadID, sm4MultipartPrefix) {
+		return s.listSM4Parts(ctx, key, uploadID)
+	}
 	var parts []ports.MultipartPart
 	marker := 0
 	for {
@@ -232,6 +270,9 @@ func (s *S3Store) ListParts(ctx context.Context, key, uploadID string) ([]ports.
 }
 
 func (s *S3Store) CompleteMultipart(ctx context.Context, key, uploadID string, parts []ports.MultipartPart) (int64, error) {
+	if s.sseMode == SSEModeSM4 || strings.HasPrefix(uploadID, sm4MultipartPrefix) {
+		return s.completeSM4Multipart(ctx, key, uploadID, parts)
+	}
 	completed := make([]minio.CompletePart, 0, len(parts))
 	for _, part := range parts {
 		completed = append(completed, minio.CompletePart{PartNumber: part.Number, ETag: part.ETag})
@@ -248,6 +289,9 @@ func (s *S3Store) CompleteMultipart(ctx context.Context, key, uploadID string, p
 func (s *S3Store) AbortMultipart(ctx context.Context, key, uploadID string) error {
 	if strings.TrimSpace(uploadID) == "" {
 		return nil
+	}
+	if s.sseMode == SSEModeSM4 || strings.HasPrefix(uploadID, sm4MultipartPrefix) {
+		return s.abortSM4Multipart(ctx, uploadID)
 	}
 	if err := s.core.AbortMultipartUpload(ctx, s.bucket, key, uploadID); err != nil {
 		if missingMultipart(err) {
@@ -268,26 +312,16 @@ func missingMultipart(err error) bool {
 
 func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
 	if s.maxObjectBytes > 0 {
-		stat, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
-		if err != nil {
-			if missingObject(err) {
-				return nil, apperror.ErrContentUnavailable
-			}
-			return nil, fmt.Errorf("stat object %s: %w", key, err)
-		}
-		if stat.Size > s.maxObjectBytes {
-			return nil, fmt.Errorf("object %s is %d bytes, above the %d byte read limit", key, stat.Size, s.maxObjectBytes)
+		if _, err := s.Stat(ctx, key); err != nil {
+			return nil, err
 		}
 	}
-	object, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
+	reader, err := s.Open(ctx, key)
 	if err != nil {
-		if missingObject(err) {
-			return nil, apperror.ErrContentUnavailable
-		}
-		return nil, fmt.Errorf("get object %s: %w", key, err)
+		return nil, err
 	}
-	defer object.Close()
-	content, err := readLimited(object, s.maxObjectBytes)
+	defer reader.Close()
+	content, err := readLimited(reader, s.maxObjectBytes)
 	if err != nil {
 		if missingObject(err) {
 			return nil, apperror.ErrContentUnavailable
@@ -297,7 +331,7 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
 	return content, nil
 }
 
-// Stat reports the stored object's size. Missing objects map to
+// Stat reports the stored object's plaintext size. Missing objects map to
 // ErrContentUnavailable so callers can fail before writing headers.
 func (s *S3Store) Stat(ctx context.Context, key string) (int64, error) {
 	stat, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
@@ -307,15 +341,17 @@ func (s *S3Store) Stat(ctx context.Context, key string) (int64, error) {
 		}
 		return 0, fmt.Errorf("stat object %s: %w", key, err)
 	}
-	if s.maxObjectBytes > 0 && stat.Size > s.maxObjectBytes {
-		return 0, fmt.Errorf("object %s is %d bytes, above the %d byte read limit", key, stat.Size, s.maxObjectBytes)
+	size := extractPlainSize(stat)
+	if s.maxObjectBytes > 0 && size > s.maxObjectBytes {
+		return 0, fmt.Errorf("object %s is %d bytes, above the %d byte read limit", key, size, s.maxObjectBytes)
 	}
-	return stat.Size, nil
+	return size, nil
 }
 
-// Open returns a lazy stream for callers that decode incrementally. It is the
-// only object read that is not bounded by maxObjectBytes because no bytes are
-// buffered; the caller controls how much it consumes.
+// Open returns a lazy stream for callers that decode incrementally. When a
+// credential cipher is attached, SM4-GCM envelopes ("RAGSM401") are decrypted
+// on the fly in O(n) time and O(1) memory while legacy plaintext objects pass
+// through unchanged.
 func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 	object, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
@@ -324,7 +360,18 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 		}
 		return nil, fmt.Errorf("open object %s: %w", key, err)
 	}
-	return object, nil
+	if s.cipher == nil {
+		return object, nil
+	}
+	wrapped, err := OpenSM4EnvelopeStream(ctx, key, object, s.cipher)
+	if err != nil {
+		_ = object.Close()
+		if missingObject(err) {
+			return nil, apperror.ErrContentUnavailable
+		}
+		return nil, fmt.Errorf("open object %s: %w", key, err)
+	}
+	return wrapped, nil
 }
 
 // readLimited bounds how many bytes an object read may buffer. The +1 byte

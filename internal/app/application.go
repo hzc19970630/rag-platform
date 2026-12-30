@@ -30,6 +30,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/legalhold"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/ops"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/docreader"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/evidenceindex"
@@ -234,6 +235,8 @@ type infraDeps struct {
 	dlpService        *dlp.Service
 	complianceService *compliance.Service
 	egressGuard       *egress.Guard
+	cryptoProfile     cryptoagile.Profile
+	sm2Signer         *cryptoagile.SM2Signer
 }
 
 // Open builds the process-wide object graph. The metrics recorder is supplied
@@ -246,7 +249,31 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	if err := tenantdb.ConfigureRLSMode(cfg.TenantRLSMode); err != nil {
 		return nil, err
 	}
-	persistence.ConfigureAuditChainSigner(cfg.Compliance.AuditHMACKey, cfg.Compliance.AuditHMACKID)
+	cryptoProfile, err := cryptoagile.NormalizeProfile(cfg.Compliance.CryptoProfile)
+	if err != nil {
+		return nil, err
+	}
+	if cryptoProfile.IsSM() {
+		if err := cryptoagile.SelfTest(); err != nil {
+			return nil, fmt.Errorf("gm cryptographic self-test: %w", err)
+		}
+	}
+	cryptoagile.SetDefaultProfile(cryptoProfile)
+	sm2Signer, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{
+		KeyID:      cfg.Compliance.CryptoSM2KeyID,
+		PrivateKey: cfg.Compliance.CryptoSM2PrivateKey,
+		PublicKey:  cfg.Compliance.CryptoSM2PublicKey,
+		VerifyKeys: cfg.Compliance.CryptoSM2VerifyKeys,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize sm2 signer: %w", err)
+	}
+	persistence.ConfigureAuditChainSignerWithOptions(persistence.AuditChainSignerOptions{
+		Profile:   cryptoProfile,
+		HMACKey:   cfg.Compliance.AuditHMACKey,
+		HMACKID:   cfg.Compliance.AuditHMACKID,
+		SM2Signer: sm2Signer,
+	})
 	stack := &closerStack{}
 	armed := true
 	defer func() {
@@ -259,7 +286,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	if err != nil {
 		return nil, err
 	}
-	infra, err := openInfraDeps(cfg, recorder, role, database, maintenance, stack)
+	infra, err := openInfraDeps(cfg, recorder, role, database, maintenance, cryptoProfile, sm2Signer, stack)
 	if err != nil {
 		return nil, err
 	}
@@ -315,7 +342,7 @@ func openDatabases(cfg config.Config, role Role, stack *closerStack) (*gorm.DB, 
 	return database, maintenance, nil
 }
 
-func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, database, maintenance *gorm.DB, stack *closerStack) (*infraDeps, error) {
+func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, database, maintenance *gorm.DB, cryptoProfile cryptoagile.Profile, sm2Signer *cryptoagile.SM2Signer, stack *closerStack) (*infraDeps, error) {
 	authorization, err := authz.NewService(authz.NewPostgresStores(database))
 	if err != nil {
 		return nil, fmt.Errorf("initialize authorization: %w", err)
@@ -335,14 +362,19 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 		KeyID:        cfg.Compliance.KMSKeyID,
 		Timeout:      time.Duration(cfg.Compliance.KMSTimeoutSec) * time.Second,
 		DEKCacheTTL:  time.Duration(cfg.Compliance.KMSDEKCacheSec) * time.Second,
+		SM2Signer:    sm2Signer,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize kms key manager: %w", err)
 	}
-	credentialCipher, err := secrets.NewKeyringWithKMS(
-		cfg.Connector.EncryptionKeys, cfg.Connector.EncryptionKey, cfg.Connector.ActiveKeyID,
-		kmsManager, time.Duration(cfg.Compliance.KMSDEKCacheSec)*time.Second,
-	)
+	credentialCipher, err := secrets.NewKeyringWithOptions(secrets.KeyringOptions{
+		EntriesCSV:  cfg.Connector.EncryptionKeys,
+		LegacyKey:   cfg.Connector.EncryptionKey,
+		ActiveKeyID: cfg.Connector.ActiveKeyID,
+		KMS:         kmsManager,
+		DEKCacheTTL: time.Duration(cfg.Compliance.KMSDEKCacheSec) * time.Second,
+		Profile:     cryptoProfile,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize connector credentials: %w", err)
 	}
@@ -356,15 +388,39 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 		return nil, fmt.Errorf("initialize model egress policy: %w", err)
 	}
 	dlpService := dlp.NewService(database, recorder)
+	var s3Cipher *secrets.Cipher
+	if cryptoProfile.IsSM() || cfg.Compliance.S3SSEMode == storage.SSEModeSM4 {
+		s3Cipher = credentialCipher
+	}
+	objects, err := storage.NewS3WithSSE(cfg.S3Endpoint, cfg.S3PublicEndpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Region, cfg.S3Bucket, cfg.S3UseTLS, cfg.S3ForcePathStyle, cfg.MaxFileBytes, storage.SSEOptions{
+		Mode:     cfg.Compliance.S3SSEMode,
+		KMSKeyID: cfg.Compliance.S3SSEKMSKeyID,
+		Cipher:   s3Cipher,
+	})
+	if err != nil {
+		return nil, err
+	}
+	sm2SignEnabled := cryptoProfile.IsSM() && sm2Signer != nil && sm2Signer.CanSign()
+	sm2KeyID := ""
+	sm2Fingerprint := ""
+	if sm2Signer != nil {
+		sm2KeyID = sm2Signer.KeyID()
+		sm2Fingerprint = sm2Signer.PublicKeyFingerprint()
+	}
 	complianceService := compliance.NewService(compliance.Options{
-		DB:            database,
-		Cipher:        credentialCipher,
-		Authorization: authorization,
-		DLP:           dlpService,
-		BaseEgress:    baseEgress,
-		S3SSEMode:     cfg.Compliance.S3SSEMode,
-		S3SSEKMSKeyID: cfg.Compliance.S3SSEKMSKeyID,
-		Metrics:       recorder,
+		DB:                      database,
+		Cipher:                  credentialCipher,
+		Authorization:           authorization,
+		DLP:                     dlpService,
+		BaseEgress:              baseEgress,
+		CryptoProfile:           string(cryptoProfile),
+		S3SSEMode:               objects.SSEMode(),
+		S3SSEKMSKeyID:           cfg.Compliance.S3SSEKMSKeyID,
+		ObjectCipher:            objects.ObjectCipher(),
+		SM2SigningEnabled:       sm2SignEnabled,
+		SM2KeyID:                sm2KeyID,
+		SM2PublicKeyFingerprint: sm2Fingerprint,
+		Metrics:                 recorder,
 	})
 	egressGuard := egress.NewGuard(baseEgress, complianceService, complianceService.RecordEgressDecision)
 	egress.SetDefaultGuard(egressGuard)
@@ -391,13 +447,6 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 	identityService.SetAuthorizationChangedHook(authorization.BumpRevision)
 	binding := knowledgebase.EmbeddingBinding{Model: embedder.Name(), Dimension: embedder.Dimension()}
 	if _, err := knowledgebase.BackfillEmbeddingBinding(context.Background(), maintenance, binding); err != nil {
-		return nil, err
-	}
-	objects, err := storage.NewS3WithSSE(cfg.S3Endpoint, cfg.S3PublicEndpoint, cfg.S3AccessKey, cfg.S3SecretKey, cfg.S3Region, cfg.S3Bucket, cfg.S3UseTLS, cfg.S3ForcePathStyle, cfg.MaxFileBytes, storage.SSEOptions{
-		Mode:     cfg.Compliance.S3SSEMode,
-		KMSKeyID: cfg.Compliance.S3SSEKMSKeyID,
-	})
-	if err != nil {
 		return nil, err
 	}
 	if err := objects.EnsureBucket(context.Background()); err != nil {
@@ -474,6 +523,8 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 		dlpService:        dlpService,
 		complianceService: complianceService,
 		egressGuard:       egressGuard,
+		cryptoProfile:     cryptoProfile,
+		sm2Signer:         sm2Signer,
 	}, nil
 }
 
@@ -499,7 +550,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	}
 	uploadSupport := ingestion.UploadSupport{
 		Multipart:          infra.objects,
-		Direct:             cfg.S3PublicEndpoint != "",
+		Direct:             cfg.S3PublicEndpoint != "" && infra.objects.SSEMode() != storage.SSEModeSM4,
 		PartSize:           cfg.UploadPartSizeBytes,
 		PresignTTL:         time.Duration(cfg.UploadPresignTTLSeconds) * time.Second,
 		SessionTTL:         time.Duration(cfg.UploadSessionTTLSeconds) * time.Second,
@@ -688,10 +739,26 @@ func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDe
 		IndexDimension: func(ctx context.Context) (int, bool, error) {
 			return infra.indexManager.ChunksIndexDimension(ctx)
 		},
+		CryptoProfile:     string(infra.cryptoProfile),
+		CredentialCipher:  infra.credentialCipher.CipherAlgorithm(),
+		ObjectCipher:      infra.objects.ObjectCipher(),
+		SM2SigningEnabled: infra.cryptoProfile.IsSM() && infra.sm2Signer != nil && infra.sm2Signer.CanSign(),
+		SM2KeyID: func() string {
+			if infra.sm2Signer != nil {
+				return infra.sm2Signer.KeyID()
+			}
+			return ""
+		}(),
+		SM2PublicKeyFingerprint: func() string {
+			if infra.sm2Signer != nil {
+				return infra.sm2Signer.PublicKeyFingerprint()
+			}
+			return ""
+		}(),
 		KMSProvider:     cfg.Compliance.KMSProvider,
 		KMSKeyID:        cfg.Compliance.KMSKeyID,
 		CheckKMSReady:   infra.credentialCipher.Ready,
-		S3SSEMode:       cfg.Compliance.S3SSEMode,
+		S3SSEMode:       infra.objects.SSEMode(),
 		ModelEgressMode: cfg.Compliance.ModelEgressMode,
 		AuditHMACSet:    strings.TrimSpace(cfg.Compliance.AuditHMACKey) != "",
 		CheckAuditChain: func(ctx context.Context, tenantID string) (int64, *bool, error) {

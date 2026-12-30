@@ -132,7 +132,7 @@ func corsMiddleware(cfg config.Config) gin.HandlerFunc {
 		}
 		c.Header("Access-Control-Allow-Headers", "Content-Type, Idempotency-Key, X-Dev-User-ID, X-Dev-Tenant-ID, X-Request-ID, X-Trace-ID, Authorization, X-MCP-Tool, X-MCP-Client, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id, X-Audit-Export-SHA256, X-Audit-Export-Signature, X-Audit-Export-Algorithm, X-Audit-Export-Count, X-Audit-Chain-Head-Seq, X-Audit-Chain-Head-Hash, X-Audit-Export-Truncated, X-Provenance-Format, X-Provenance-SHA256, X-Provenance-Signature, X-Provenance-Algorithm, X-Provenance-Key-ID, X-Provenance-Node-Count, X-Provenance-Generated-At")
+		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id, X-Audit-Export-SHA256, X-Audit-Export-Digest-Alg, X-Audit-Export-Digest, X-Audit-Export-Signature, X-Audit-Export-Algorithm, X-Audit-Export-Key-ID, X-Audit-Export-Count, X-Audit-Chain-Head-Seq, X-Audit-Chain-Head-Hash, X-Audit-Export-Truncated, X-Provenance-Format, X-Provenance-SHA256, X-Provenance-Digest-Alg, X-Provenance-Digest, X-Provenance-Signature, X-Provenance-Algorithm, X-Provenance-Key-ID, X-Provenance-Node-Count, X-Provenance-Generated-At")
 		if c.Request.Method == http.MethodOptions {
 			c.Status(http.StatusNoContent)
 			c.Abort()

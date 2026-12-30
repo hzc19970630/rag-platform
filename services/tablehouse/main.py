@@ -69,6 +69,17 @@ def _s3_default_metadata():
         if key_id:
             meta["x-amz-server-side-encryption-aws-kms-key-id"] = key_id
         return meta
+    if mode == "sm4":
+        # Application-level chunked SM4-GCM envelopes apply to Go-managed S3
+        # objects; PyArrow/DuckDB Parquet range scans rely on bucket-level SM4
+        # SSE-KMS (when S3_SSE_KMS_KEY_ID is provided) or underlying disk encryption.
+        key_id = os.getenv("S3_SSE_KMS_KEY_ID", "").strip()
+        if key_id:
+            return {
+                "x-amz-server-side-encryption": "aws:kms",
+                "x-amz-server-side-encryption-aws-kms-key-id": key_id,
+            }
+        return None
     return None
 
 

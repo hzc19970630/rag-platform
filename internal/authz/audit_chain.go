@@ -3,7 +3,6 @@ package authz
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -27,32 +26,38 @@ const (
 // AuditChainVerification summarizes an O(n) streaming hash-chain check for one
 // tenant.
 type AuditChainVerification struct {
-	TenantID     string    `json:"tenantId"`
-	Valid        bool      `json:"valid"`
-	Algorithm    string    `json:"algorithm"`
-	KeyID        string    `json:"keyId,omitempty"`
-	CheckedCount int64     `json:"checkedCount"`
-	LegacyCount  int64     `json:"legacyCount"`
-	AnchorSeq    int64     `json:"anchorSeq"`
-	FirstSeq     int64     `json:"firstSeq"`
-	LastSeq      int64     `json:"lastSeq"`
-	HeadHash     string    `json:"headHash"`
-	BrokenAtSeq  int64     `json:"brokenAtSeq,omitempty"`
-	BrokenReason string    `json:"brokenReason,omitempty"`
-	VerifiedAt   time.Time `json:"verifiedAt"`
+	TenantID           string    `json:"tenantId"`
+	Valid              bool      `json:"valid"`
+	Algorithm          string    `json:"algorithm"`
+	KeyID              string    `json:"keyId,omitempty"`
+	CheckedCount       int64     `json:"checkedCount"`
+	LegacyCount        int64     `json:"legacyCount"`
+	AnchorSeq          int64     `json:"anchorSeq"`
+	FirstSeq           int64     `json:"firstSeq"`
+	LastSeq            int64     `json:"lastSeq"`
+	HeadHash           string    `json:"headHash"`
+	HeadSignature      string    `json:"headSignature,omitempty"`
+	HeadSignatureAlg   string    `json:"headSignatureAlg,omitempty"`
+	HeadSignatureKeyID string    `json:"headSignatureKeyId,omitempty"`
+	BrokenAtSeq        int64     `json:"brokenAtSeq,omitempty"`
+	BrokenReason       string    `json:"brokenReason,omitempty"`
+	VerifiedAt         time.Time `json:"verifiedAt"`
 }
 
 // AuditChainSummary is the lightweight status reported in compliance overview.
 type AuditChainSummary struct {
-	Algorithm         string     `json:"algorithm"`
-	HMACConfigured    bool       `json:"hmacConfigured"`
-	KeyID             string     `json:"keyId,omitempty"`
-	LastSeq           int64      `json:"lastSeq"`
-	LastHash          string     `json:"lastHash"`
-	AnchorSeq         int64      `json:"anchorSeq"`
-	LastVerifiedSeq   int64      `json:"lastVerifiedSeq"`
-	LastVerifiedAt    *time.Time `json:"lastVerifiedAt,omitempty"`
-	LastVerifiedValid *bool      `json:"lastVerifiedValid,omitempty"`
+	Algorithm          string     `json:"algorithm"`
+	HMACConfigured     bool       `json:"hmacConfigured"`
+	KeyID              string     `json:"keyId,omitempty"`
+	LastSeq            int64      `json:"lastSeq"`
+	LastHash           string     `json:"lastHash"`
+	AnchorSeq          int64      `json:"anchorSeq"`
+	LastVerifiedSeq    int64      `json:"lastVerifiedSeq"`
+	LastVerifiedAt     *time.Time `json:"lastVerifiedAt,omitempty"`
+	LastVerifiedValid  *bool      `json:"lastVerifiedValid,omitempty"`
+	HeadSignature      string     `json:"headSignature,omitempty"`
+	HeadSignatureAlg   string     `json:"headSignatureAlg,omitempty"`
+	HeadSignatureKeyID string     `json:"headSignatureKeyId,omitempty"`
 }
 
 // AuditExportQuery configures a signed server-side audit export.
@@ -76,6 +81,8 @@ type AuditExportResult struct {
 	Filename    string
 	Body        []byte
 	Count       int64
+	DigestAlg   string
+	Digest      string
 	SHA256      string
 	Signature   string
 	SignAlg     string
@@ -123,6 +130,11 @@ func (s *Service) AuditChainStatus(ctx context.Context, tenantID string) (AuditC
 		summary.LastVerifiedSeq = head.LastVerifiedSeq
 		summary.LastVerifiedAt = head.LastVerifiedAt
 		summary.LastVerifiedValid = head.LastVerifiedValid
+		if sig, alg, kid := signer.SignChainHead(tenantID, head.LastSeq, head.LastHash); sig != "" {
+			summary.HeadSignature = sig
+			summary.HeadSignatureAlg = alg
+			summary.HeadSignatureKeyID = kid
+		}
 	}
 	return summary, nil
 }
@@ -225,6 +237,13 @@ func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (Au
 		result.LastSeq = head.LastSeq
 		result.HeadHash = head.LastHash
 	}
+	if result.Valid {
+		if sig, alg, kid := signer.SignChainHead(principal.TenantID, result.LastSeq, result.HeadHash); sig != "" {
+			result.HeadSignature = sig
+			result.HeadSignatureAlg = alg
+			result.HeadSignatureKeyID = kid
+		}
+	}
 
 	if hasHead {
 		_ = store.UpdateChainVerification(ctx, principal.TenantID, result.LastSeq, now, result.Valid)
@@ -300,8 +319,10 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 		To:           query.To,
 	}
 
+	signer := persistence.DefaultAuditChainSigner()
+	digestAlg := signer.DigestAlgorithm()
 	var buf bytes.Buffer
-	hasher := sha256.New()
+	hasher := signer.NewDigestHash()
 	writer := io.MultiWriter(&buf, hasher)
 	var jsonEnc *json.Encoder
 
@@ -398,8 +419,11 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 
 	digest := hasher.Sum(nil)
 	digestHex := hex.EncodeToString(digest)
-	signer := persistence.DefaultAuditChainSigner()
 	sig, signAlg, signKID := signer.SignExportPayload(digest)
+	sha256Val := ""
+	if !signer.Profile().IsSM() {
+		sha256Val = digestHex
+	}
 
 	head, _, _ := store.LoadChainHead(ctx, principal.TenantID)
 	stamp := s.now().UTC().Format("20060102T150405Z")
@@ -412,7 +436,7 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 		ResourceType: "audit_chain",
 		ResourceID:   principal.TenantID,
 		Allowed:      true,
-		Reason:       fmt.Sprintf("format=%s;count=%d;truncated=%t;sha256=%s", format, written, truncated, digestHex[:16]),
+		Reason:       fmt.Sprintf("format=%s;count=%d;truncated=%t;%s=%s", format, written, truncated, digestAlg, digestHex[:16]),
 		RequestID:    principal.RequestID,
 		IPAddress:    principal.IPAddress,
 		UserAgent:    principal.UserAgent,
@@ -424,7 +448,9 @@ func (s *Service) ExportAudit(ctx context.Context, principal Principal, query Au
 		Filename:    filename,
 		Body:        buf.Bytes(),
 		Count:       written,
-		SHA256:      digestHex,
+		DigestAlg:   digestAlg,
+		Digest:      digestHex,
+		SHA256:      sha256Val,
 		Signature:   sig,
 		SignAlg:     signAlg,
 		SignKID:     signKID,

@@ -28,36 +28,47 @@ const egressCacheTTL = 30 * time.Second
 // Options supplies deployment-level compliance metadata and ports without
 // importing internal/config or storage provider adapters.
 type Options struct {
-	DB            *gorm.DB
-	Cipher        *secrets.Cipher
-	Authorization *authz.Service
-	DLP           *dlp.Service
-	BaseEgress    *egress.Policy
-	S3SSEMode     string
-	S3SSEKMSKeyID string
-	Metrics       metrics.Recorder
+	DB                      *gorm.DB
+	Cipher                  *secrets.Cipher
+	Authorization           *authz.Service
+	DLP                     *dlp.Service
+	BaseEgress              *egress.Policy
+	CryptoProfile           string
+	S3SSEMode               string
+	S3SSEKMSKeyID           string
+	ObjectCipher            string
+	SM2SigningEnabled       bool
+	SM2KeyID                string
+	SM2PublicKeyFingerprint string
+	Metrics                 metrics.Recorder
 }
 
 // Status summarizes the tenant's active compliance controls for security review.
 type Status struct {
-	TenantID          string                  `json:"tenantId"`
-	RLSMode           string                  `json:"rlsMode"`
-	KMSProvider       string                  `json:"kmsProvider"`
-	KMSKeyID          string                  `json:"kmsKeyId"`
-	KMSHealthy        bool                    `json:"kmsHealthy"`
-	KMSError          string                  `json:"kmsError,omitempty"`
-	S3SSEMode         string                  `json:"s3SseMode"`
-	S3SSEKMSKeyID     string                  `json:"s3SseKmsKeyId,omitempty"`
-	AuditChain        authz.AuditChainSummary `json:"auditChain"`
-	EgressMode        string                  `json:"egressMode"`
-	EgressDeployHosts []string                `json:"egressDeployHosts"`
-	EgressTenantHosts []string                `json:"egressTenantHosts"`
-	EgressDenyPrivate bool                    `json:"egressDenyPrivate"`
-	EgressRequireTLS  bool                    `json:"egressRequireTls"`
-	DLPEnabled        bool                    `json:"dlpEnabled"`
-	DLPMode           string                  `json:"dlpMode"`
-	DLPKBOverrides    int                     `json:"dlpKbOverrides"`
-	GeneratedAt       time.Time               `json:"generatedAt"`
+	TenantID                string                  `json:"tenantId"`
+	RLSMode                 string                  `json:"rlsMode"`
+	CryptoProfile           string                  `json:"cryptoProfile"`
+	CredentialCipher        string                  `json:"credentialCipher"`
+	ObjectCipher            string                  `json:"objectCipher"`
+	SM2SigningEnabled       bool                    `json:"sm2SigningEnabled"`
+	SM2KeyID                string                  `json:"sm2KeyId,omitempty"`
+	SM2PublicKeyFingerprint string                  `json:"sm2PublicKeyFingerprint,omitempty"`
+	KMSProvider             string                  `json:"kmsProvider"`
+	KMSKeyID                string                  `json:"kmsKeyId"`
+	KMSHealthy              bool                    `json:"kmsHealthy"`
+	KMSError                string                  `json:"kmsError,omitempty"`
+	S3SSEMode               string                  `json:"s3SseMode"`
+	S3SSEKMSKeyID           string                  `json:"s3SseKmsKeyId,omitempty"`
+	AuditChain              authz.AuditChainSummary `json:"auditChain"`
+	EgressMode              string                  `json:"egressMode"`
+	EgressDeployHosts       []string                `json:"egressDeployHosts"`
+	EgressTenantHosts       []string                `json:"egressTenantHosts"`
+	EgressDenyPrivate       bool                    `json:"egressDenyPrivate"`
+	EgressRequireTLS        bool                    `json:"egressRequireTls"`
+	DLPEnabled              bool                    `json:"dlpEnabled"`
+	DLPMode                 string                  `json:"dlpMode"`
+	DLPKBOverrides          int                     `json:"dlpKbOverrides"`
+	GeneratedAt             time.Time               `json:"generatedAt"`
 }
 
 // RotationReport reports how many stored envelopes were re-wrapped under the
@@ -102,14 +113,19 @@ type cachedEgress struct {
 // Service owns compliance overview, KMS credential re-wrapping, and tenant
 // egress policy narrowing.
 type Service struct {
-	db            *gorm.DB
-	cipher        *secrets.Cipher
-	authorization *authz.Service
-	dlp           *dlp.Service
-	baseEgress    *egress.Policy
-	s3SSEMode     string
-	s3SSEKMSKeyID string
-	metrics       metrics.Recorder
+	db                      *gorm.DB
+	cipher                  *secrets.Cipher
+	authorization           *authz.Service
+	dlp                     *dlp.Service
+	baseEgress              *egress.Policy
+	cryptoProfile           string
+	s3SSEMode               string
+	s3SSEKMSKeyID           string
+	objectCipher            string
+	sm2SigningEnabled       bool
+	sm2KeyID                string
+	sm2PublicKeyFingerprint string
+	metrics                 metrics.Recorder
 
 	mu          sync.RWMutex
 	egressCache map[string]cachedEgress
@@ -120,20 +136,46 @@ func NewService(opts Options) *Service {
 	if rec == nil {
 		rec = metrics.Nop{}
 	}
-	sseMode := strings.TrimSpace(opts.S3SSEMode)
+	profile := strings.ToLower(strings.TrimSpace(opts.CryptoProfile))
+	if profile == "" {
+		if opts.Cipher != nil {
+			profile = string(opts.Cipher.Profile())
+		} else {
+			profile = "standard"
+		}
+	}
+	sseMode := strings.ToLower(strings.TrimSpace(opts.S3SSEMode))
 	if sseMode == "" {
 		sseMode = "none"
 	}
+	objectCipher := strings.TrimSpace(opts.ObjectCipher)
+	if objectCipher == "" {
+		switch sseMode {
+		case "s3":
+			objectCipher = "sse-s3-aes256"
+		case "kms":
+			objectCipher = "sse-kms"
+		case "sm4":
+			objectCipher = "sm4-gcm-v1"
+		default:
+			objectCipher = "none"
+		}
+	}
 	return &Service{
-		db:            opts.DB,
-		cipher:        opts.Cipher,
-		authorization: opts.Authorization,
-		dlp:           opts.DLP,
-		baseEgress:    opts.BaseEgress,
-		s3SSEMode:     sseMode,
-		s3SSEKMSKeyID: strings.TrimSpace(opts.S3SSEKMSKeyID),
-		metrics:       rec,
-		egressCache:   make(map[string]cachedEgress, 16),
+		db:                      opts.DB,
+		cipher:                  opts.Cipher,
+		authorization:           opts.Authorization,
+		dlp:                     opts.DLP,
+		baseEgress:              opts.BaseEgress,
+		cryptoProfile:           profile,
+		s3SSEMode:               sseMode,
+		s3SSEKMSKeyID:           strings.TrimSpace(opts.S3SSEKMSKeyID),
+		objectCipher:            objectCipher,
+		sm2SigningEnabled:       opts.SM2SigningEnabled,
+		sm2KeyID:                strings.TrimSpace(opts.SM2KeyID),
+		sm2PublicKeyFingerprint: strings.TrimSpace(opts.SM2PublicKeyFingerprint),
+		metrics:                 rec,
+		egressCache:             make(map[string]cachedEgress, 16),
 	}
 }
 
@@ -204,25 +246,38 @@ func (s *Service) Status(ctx context.Context, principal authz.Principal) (Status
 		return Status{}, err
 	}
 
+	credCipher := "aes-256-gcm"
+	if s.cipher != nil {
+		credCipher = s.cipher.CipherAlgorithm()
+	} else if s.cryptoProfile == "sm" {
+		credCipher = "sm4-gcm"
+	}
+
 	return Status{
-		TenantID:          principal.TenantID,
-		RLSMode:           string(tenantdb.CurrentRLSMode()),
-		KMSProvider:       provider,
-		KMSKeyID:          keyID,
-		KMSHealthy:        kmsHealthy,
-		KMSError:          kmsErr,
-		S3SSEMode:         s.s3SSEMode,
-		S3SSEKMSKeyID:     s.s3SSEKMSKeyID,
-		AuditChain:        chainSummary,
-		EgressMode:        effectiveEgressMode,
-		EgressDeployHosts: nonNilSlice(egressView.DeploymentAllowlist),
-		EgressTenantHosts: nonNilSlice(egressView.TenantAllowedHosts),
-		EgressDenyPrivate: egressView.DeploymentDenyPrivate || (egressView.TenantEnabled && egressView.TenantDenyPrivate),
-		EgressRequireTLS:  egressView.DeploymentRequireTLS || (egressView.TenantEnabled && egressView.TenantRequireTLS),
-		DLPEnabled:        dlpEnabled,
-		DLPMode:           dlpMode,
-		DLPKBOverrides:    dlpOverrides,
-		GeneratedAt:       time.Now().UTC(),
+		TenantID:                principal.TenantID,
+		RLSMode:                 string(tenantdb.CurrentRLSMode()),
+		CryptoProfile:           s.cryptoProfile,
+		CredentialCipher:        credCipher,
+		ObjectCipher:            s.objectCipher,
+		SM2SigningEnabled:       s.sm2SigningEnabled,
+		SM2KeyID:                s.sm2KeyID,
+		SM2PublicKeyFingerprint: s.sm2PublicKeyFingerprint,
+		KMSProvider:             provider,
+		KMSKeyID:                keyID,
+		KMSHealthy:              kmsHealthy,
+		KMSError:                kmsErr,
+		S3SSEMode:               s.s3SSEMode,
+		S3SSEKMSKeyID:           s.s3SSEKMSKeyID,
+		AuditChain:              chainSummary,
+		EgressMode:              effectiveEgressMode,
+		EgressDeployHosts:       nonNilSlice(egressView.DeploymentAllowlist),
+		EgressTenantHosts:       nonNilSlice(egressView.TenantAllowedHosts),
+		EgressDenyPrivate:       egressView.DeploymentDenyPrivate || (egressView.TenantEnabled && egressView.TenantDenyPrivate),
+		EgressRequireTLS:        egressView.DeploymentRequireTLS || (egressView.TenantEnabled && egressView.TenantRequireTLS),
+		DLPEnabled:              dlpEnabled,
+		DLPMode:                 dlpMode,
+		DLPKBOverrides:          dlpOverrides,
+		GeneratedAt:             time.Now().UTC(),
 	}, nil
 }
 

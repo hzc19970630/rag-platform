@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **B31 国密算法（SM2/SM3/SM4）与信创适配**:
+  - 新增纯 Go 密码敏捷层 [internal/platform/cryptoagile](internal/platform/cryptoagile)（引入 MIT 协议 `github.com/emmansun/gmsm v0.45.7`，零外部 C 依赖，完整通过 GM/T 0002 / 0003 / 0004 / 0009 标准测试向量与并发单测），支持通过 `CRYPTO_PROFILE=standard|sm` 零迁移切换国密套件。
+  - 在 [internal/platform/secrets](internal/platform/secrets) 与 [internal/platform/storage](internal/platform/storage) 实现 `SM4-GCM` 凭据加密（`v2-sm4:` / `v3-sm4:`）、`KMS_PROVIDER=sm2`（SM2 C1C3C2 DEK 封装与密钥 ID 强校验、明文 DEK 内存清零）、以及 `S3_SSE_MODE=sm4` 流式分块 SM4-GCM 对象加密（`RAGSM401` 64 KiB 帧，$O(n)$ 时间 / $O(1)$ 内存，兼容大文件分片上传与历史明文透明读取）；同步适配 `tablehouse` 的 `S3_SSE_MODE=sm4` 降级策略。
+  - 在 [internal/platform/persistence/auditchain.go](internal/platform/persistence/auditchain.go)、[internal/provenance](internal/provenance) 与 [internal/legalhold/ediscovery.go](internal/legalhold/ediscovery.go) 接入 `SM3` / `HMAC-SM3` 审计哈希链（复用既有 `VARCHAR(64)` 字段，支持历史 SHA-256 与新 SM3 混合链校验）、`SM2-with-SM3` 审计链锚点与 PROV-O / 审计导出签名及 eDiscovery `manifest.sm3`；新增零第三方依赖 Python 离线验签工具 [scripts/gm_verify.py](scripts/gm_verify.py) 并扩展 [scripts/verify_audit_export.py](scripts/verify_audit_export.py) 与 [scripts/verify_provo_export.py](scripts/verify_provo_export.py)。
+  - 扩展 `/api/v1/compliance/status` 密码算法态势（同步 OpenAPI、`sdk/typescript`、`web/src/api/generated.ts`、Helm Chart 与前端 [ComplianceHardeningTab.tsx](web/src/features/admin/ComplianceHardeningTab.tsx) 展示）；新增可选 GM/T 0024（TLCP 1.1）双证书 Tengine+Tongsuo 网关模板（[deploy/tls/gm/](deploy/tls/gm/)）、证书签发与握手验真脚本、信创文档 [docs/xinchuang-and-gm.md](docs/xinchuang-and-gm.md) 及实栈验收 [scripts/b31_acceptance.sh](scripts/b31_acceptance.sh)（`make b31-acceptance`）。
+
 ## [0.14.0] - 2026-12-30
 
 ### Added

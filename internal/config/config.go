@@ -406,26 +406,38 @@ func LoadFrom(lookup Lookup) Config {
 			Markers: listValue(lookup, "CHUNK_SPLIT_MARKERS", configschema.StringsDefault("split_markers")),
 			MinSize: int(reader.nonNegative("CHUNK_MIN_SIZE", int64(configschema.IntDefault("min_size")))),
 		},
-		Compliance: ComplianceConfig{
-			KMSProvider:               strings.ToLower(strings.TrimSpace(value(lookup, "KMS_PROVIDER", "local"))),
-			KMSVaultAddr:              strings.TrimSpace(value(lookup, "KMS_VAULT_ADDR", "")),
-			KMSVaultToken:             strings.TrimSpace(value(lookup, "KMS_VAULT_TOKEN", "")),
-			KMSVaultMount:             strings.TrimSpace(value(lookup, "KMS_VAULT_MOUNT", "transit")),
-			KMSVaultKey:               strings.TrimSpace(value(lookup, "KMS_VAULT_KEY", "")),
-			KMSHTTPEndpoint:           strings.TrimSpace(value(lookup, "KMS_HTTP_ENDPOINT", "")),
-			KMSHTTPToken:              strings.TrimSpace(value(lookup, "KMS_HTTP_TOKEN", "")),
-			KMSKeyID:                  strings.TrimSpace(value(lookup, "KMS_KEY_ID", "")),
-			KMSTimeoutSec:             int(reader.positive("KMS_TIMEOUT_SECONDS", 5)),
-			KMSDEKCacheSec:            int(reader.nonNegative("KMS_DEK_CACHE_TTL_SECONDS", 60)),
-			S3SSEMode:                 strings.ToLower(strings.TrimSpace(value(lookup, "S3_SSE_MODE", "none"))),
-			S3SSEKMSKeyID:             strings.TrimSpace(value(lookup, "S3_SSE_KMS_KEY_ID", "")),
-			AuditHMACKey:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KEY", "")),
-			AuditHMACKID:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KID", "hmac-v1")),
-			ModelEgressMode:           strings.ToLower(strings.TrimSpace(value(lookup, "MODEL_EGRESS_MODE", "off"))),
-			ModelEgressAllowlist:      listValue(lookup, "MODEL_EGRESS_ALLOWLIST", nil),
-			ModelEgressDenyPrivateIPs: reader.boolean("MODEL_EGRESS_DENY_PRIVATE_IPS", false),
-			ModelEgressRequireHTTPS:   reader.boolean("MODEL_EGRESS_REQUIRE_HTTPS", false),
-		},
+		Compliance: func() ComplianceConfig {
+			cryptoProfile := strings.ToLower(strings.TrimSpace(value(lookup, "CRYPTO_PROFILE", "standard")))
+			defaultSSEMode := "none"
+			if cryptoProfile == "sm" {
+				defaultSSEMode = "sm4"
+			}
+			return ComplianceConfig{
+				CryptoProfile:             cryptoProfile,
+				CryptoSM2PrivateKey:       strings.TrimSpace(value(lookup, "CRYPTO_SM2_PRIVATE_KEY", "")),
+				CryptoSM2PublicKey:        strings.TrimSpace(value(lookup, "CRYPTO_SM2_PUBLIC_KEY", "")),
+				CryptoSM2KeyID:            strings.TrimSpace(value(lookup, "CRYPTO_SM2_KEY_ID", "sm2-v1")),
+				CryptoSM2VerifyKeys:       strings.TrimSpace(value(lookup, "CRYPTO_SM2_VERIFY_KEYS", "")),
+				KMSProvider:               strings.ToLower(strings.TrimSpace(value(lookup, "KMS_PROVIDER", "local"))),
+				KMSVaultAddr:              strings.TrimSpace(value(lookup, "KMS_VAULT_ADDR", "")),
+				KMSVaultToken:             strings.TrimSpace(value(lookup, "KMS_VAULT_TOKEN", "")),
+				KMSVaultMount:             strings.TrimSpace(value(lookup, "KMS_VAULT_MOUNT", "transit")),
+				KMSVaultKey:               strings.TrimSpace(value(lookup, "KMS_VAULT_KEY", "")),
+				KMSHTTPEndpoint:           strings.TrimSpace(value(lookup, "KMS_HTTP_ENDPOINT", "")),
+				KMSHTTPToken:              strings.TrimSpace(value(lookup, "KMS_HTTP_TOKEN", "")),
+				KMSKeyID:                  strings.TrimSpace(value(lookup, "KMS_KEY_ID", "")),
+				KMSTimeoutSec:             int(reader.positive("KMS_TIMEOUT_SECONDS", 5)),
+				KMSDEKCacheSec:            int(reader.nonNegative("KMS_DEK_CACHE_TTL_SECONDS", 60)),
+				S3SSEMode:                 strings.ToLower(strings.TrimSpace(value(lookup, "S3_SSE_MODE", defaultSSEMode))),
+				S3SSEKMSKeyID:             strings.TrimSpace(value(lookup, "S3_SSE_KMS_KEY_ID", "")),
+				AuditHMACKey:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KEY", "")),
+				AuditHMACKID:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KID", "hmac-v1")),
+				ModelEgressMode:           strings.ToLower(strings.TrimSpace(value(lookup, "MODEL_EGRESS_MODE", "off"))),
+				ModelEgressAllowlist:      listValue(lookup, "MODEL_EGRESS_ALLOWLIST", nil),
+				ModelEgressDenyPrivateIPs: reader.boolean("MODEL_EGRESS_DENY_PRIVATE_IPS", false),
+				ModelEgressRequireHTTPS:   reader.boolean("MODEL_EGRESS_REQUIRE_HTTPS", false),
+			}
+		}(),
 	}
 	for env, key := range map[string]string{
 		"CHUNK_SIZE":          "size",

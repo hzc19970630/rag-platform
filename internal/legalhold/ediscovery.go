@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +20,8 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -38,13 +39,16 @@ type downloadTokenClaims struct {
 type manifestEntry struct {
 	Path      string `json:"path"`
 	SizeBytes int64  `json:"sizeBytes"`
-	SHA256    string `json:"sha256"`
+	SHA256    string `json:"sha256,omitempty"`
+	DigestAlg string `json:"digestAlg,omitempty"`
+	Digest    string `json:"digest,omitempty"`
 }
 
 type manifestDocument struct {
 	ExportID        string          `json:"exportId"`
 	TenantID        string          `json:"tenantId"`
 	GeneratedAt     time.Time       `json:"generatedAt"`
+	DigestAlg       string          `json:"digestAlg,omitempty"`
 	BundleScopeHash string          `json:"bundleScopeHash"`
 	FileCount       int             `json:"fileCount"`
 	Files           []manifestEntry `json:"files"`
@@ -498,13 +502,16 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 		return fmt.Errorf("write scope declaration: %w", err)
 	}
 
-	// 4. Deterministic manifest.json + sha256sum-compatible manifest.sha256
-	// reusing the single-pass SHA-256 digests recorded during streaming.
+	// 4. Deterministic manifest.json + digest manifest (manifest.sha256 under
+	// standard profile, manifest.sm3 + optional SM2 manifest.sig under sm)
+	// reusing the single-pass digests recorded during streaming.
+	digestAlg := cryptoagile.DigestAlgorithm(bundle.profile)
 	sort.Slice(bundle.entries, func(i, j int) bool { return bundle.entries[i].Path < bundle.entries[j].Path })
 	manifestObj := manifestDocument{
 		ExportID:        job.ID,
 		TenantID:        job.TenantID,
 		GeneratedAt:     now.UTC(),
+		DigestAlg:       digestAlg,
 		BundleScopeHash: scopeHash,
 		FileCount:       len(bundle.entries),
 		Files:           append([]manifestEntry(nil), bundle.entries...),
@@ -520,22 +527,48 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 	}
 
 	sort.Slice(bundle.entries, func(i, j int) bool { return bundle.entries[i].Path < bundle.entries[j].Path })
-	var shaLines strings.Builder
+	var digestLines strings.Builder
 	for _, entry := range bundle.entries {
-		shaLines.WriteString(fmt.Sprintf("%s  %s\n", entry.SHA256, entry.Path))
+		lineDigest := entry.Digest
+		if lineDigest == "" {
+			lineDigest = entry.SHA256
+		}
+		digestLines.WriteString(fmt.Sprintf("%s  %s\n", lineDigest, entry.Path))
 	}
-	manifestSHA256Bytes := []byte(shaLines.String())
-	manifestSHA256, err := bundle.writeBytes("manifest.sha256", manifestSHA256Bytes)
+	manifestDigestName := "manifest.sha256"
+	if bundle.profile.IsSM() {
+		manifestDigestName = "manifest.sm3"
+	}
+	manifestDigestBytes := []byte(digestLines.String())
+	manifestDigest, err := bundle.writeBytes(manifestDigestName, manifestDigestBytes)
 	if err != nil {
 		_ = bundle.close()
-		return fmt.Errorf("write manifest sha256: %w", err)
+		return fmt.Errorf("write %s: %w", manifestDigestName, err)
+	}
+	if bundle.profile.IsSM() {
+		signer := persistence.DefaultAuditChainSigner()
+		if signer.SM2SigningEnabled() {
+			sigHex, sigAlg, sigKID := signer.SignExportPayload(manifestDigestBytes)
+			sigDoc, _ := json.MarshalIndent(map[string]string{
+				"target":    manifestDigestName,
+				"digestAlg": digestAlg,
+				"digest":    manifestDigest,
+				"algorithm": sigAlg,
+				"keyId":     sigKID,
+				"signature": sigHex,
+			}, "", "  ")
+			if _, err := bundle.writeBytes("manifest.sig.json", sigDoc); err != nil {
+				_ = bundle.close()
+				return fmt.Errorf("write manifest.sig.json: %w", err)
+			}
+		}
 	}
 
 	if err := bundle.close(); err != nil {
 		return fmt.Errorf("finalize ediscovery zip: %w", err)
 	}
 	zipBytes := bundle.buf.Bytes()
-	bundleSHA256 := sha256Hex(zipBytes)
+	bundleDigest := cryptoagile.DigestHex(bundle.profile, zipBytes)
 	objectKey := fmt.Sprintf("ediscovery/tenant=%s/export=%s/bundle.zip", job.TenantID, job.ID)
 	if err := s.objects.Put(ctx, objectKey, zipBytes, "application/zip"); err != nil {
 		return fmt.Errorf("store ediscovery bundle: %w", err)
@@ -550,8 +583,8 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 				"status":            ExportStatusCompleted,
 				"scope_declaration": string(scopeBytes),
 				"object_key":        objectKey,
-				"bundle_sha256":     bundleSHA256,
-				"manifest_sha256":   manifestSHA256,
+				"bundle_sha256":     bundleDigest,
+				"manifest_sha256":   manifestDigest,
 				"bundle_size_bytes": int64(len(zipBytes)),
 				"document_count":    len(authorizedDocs),
 				"version_count":     len(versions),
@@ -570,7 +603,7 @@ func (s *Service) assembleAndStoreExport(ctx context.Context, job models.EDiscov
 			ResourceType: "ediscovery_export",
 			ResourceID:   job.ID,
 			Allowed:      true,
-			Reason:       fmt.Sprintf("docs=%d;versions=%d;citations=%d;audits=%d;bundleSha256=%s", len(authorizedDocs), len(versions), len(citations), len(audits), bundleSHA256),
+			Reason:       fmt.Sprintf("docs=%d;versions=%d;citations=%d;audits=%d;%s=%s", len(authorizedDocs), len(versions), len(citations), len(audits), digestAlg, bundleDigest),
 		}).Error
 	}); err != nil {
 		_ = s.objects.Delete(ctx, objectKey)
@@ -946,7 +979,7 @@ func (s *Service) signDownloadToken(claims downloadTokenClaims) (string, error) 
 		return "", err
 	}
 	encodedPayload := base64.RawURLEncoding.EncodeToString(payload)
-	mac := hmac.New(sha256.New, s.signingKey)
+	mac := cryptoagile.NewHMAC(cryptoagile.DefaultProfile(), s.signingKey)
 	_, _ = mac.Write([]byte(encodedPayload))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return encodedPayload + "." + sig, nil
@@ -957,7 +990,7 @@ func (s *Service) verifyDownloadToken(raw string) (downloadTokenClaims, error) {
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return downloadTokenClaims{}, apperror.ErrForbidden
 	}
-	mac := hmac.New(sha256.New, s.signingKey)
+	mac := cryptoagile.NewHMAC(cryptoagile.DefaultProfile(), s.signingKey)
 	_, _ = mac.Write([]byte(parts[0]))
 	expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(parts[1]), []byte(expectedSig)) {
@@ -975,6 +1008,7 @@ func (s *Service) verifyDownloadToken(raw string) (downloadTokenClaims, error) {
 }
 
 type zipBundleBuilder struct {
+	profile cryptoagile.Profile
 	buf     bytes.Buffer
 	zw      *zip.Writer
 	modTime time.Time
@@ -985,6 +1019,7 @@ type zipBundleBuilder struct {
 
 func newZipBundleBuilder(modified time.Time) *zipBundleBuilder {
 	b := &zipBundleBuilder{
+		profile: cryptoagile.DefaultProfile(),
 		modTime: modified.UTC(),
 		entries: make([]manifestEntry, 0, 16),
 		seen:    map[string]struct{}{},
@@ -1009,6 +1044,19 @@ func (b *zipBundleBuilder) uniquePath(name string) string {
 	}
 }
 
+func (b *zipBundleBuilder) recordEntry(actual string, sizeBytes int64, digest string) {
+	entry := manifestEntry{
+		Path:      actual,
+		SizeBytes: sizeBytes,
+		DigestAlg: cryptoagile.DigestAlgorithm(b.profile),
+		Digest:    digest,
+	}
+	if !b.profile.IsSM() {
+		entry.SHA256 = digest
+	}
+	b.entries = append(b.entries, entry)
+}
+
 func (b *zipBundleBuilder) writeBytes(name string, data []byte) (string, error) {
 	actual := b.uniquePath(name)
 	writer, err := b.zw.CreateHeader(&zip.FileHeader{
@@ -1022,12 +1070,8 @@ func (b *zipBundleBuilder) writeBytes(name string, data []byte) (string, error) 
 	if _, err := writer.Write(data); err != nil {
 		return "", err
 	}
-	digest := sha256Hex(data)
-	b.entries = append(b.entries, manifestEntry{
-		Path:      actual,
-		SizeBytes: int64(len(data)),
-		SHA256:    digest,
-	})
+	digest := cryptoagile.DigestHex(b.profile, data)
+	b.recordEntry(actual, int64(len(data)), digest)
 	return digest, nil
 }
 
@@ -1041,17 +1085,13 @@ func (b *zipBundleBuilder) writeStream(name string, src io.Reader) (string, erro
 	if err != nil {
 		return "", err
 	}
-	hasher := sha256.New()
+	hasher := cryptoagile.NewHash(b.profile)
 	written, err := io.Copy(io.MultiWriter(writer, hasher), src)
 	if err != nil {
 		return "", err
 	}
 	digest := hex.EncodeToString(hasher.Sum(nil))
-	b.entries = append(b.entries, manifestEntry{
-		Path:      actual,
-		SizeBytes: written,
-		SHA256:    digest,
-	})
+	b.recordEntry(actual, written, digest)
 	return digest, nil
 }
 
@@ -1196,8 +1236,7 @@ func toExportView(row models.EDiscoveryExport) ExportView {
 }
 
 func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return cryptoagile.DigestHex(cryptoagile.ProfileStandard, data)
 }
 
 func sanitizeArchiveFilename(name string) string {

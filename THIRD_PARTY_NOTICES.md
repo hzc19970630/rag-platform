@@ -30,6 +30,8 @@ distribution. This table is an inventory, not a legal conclusion.
 | Tesseract OCR (`tesseract-ocr`, `chi-sim`, `eng`) | Apache-2.0 | `tesseract 5.5.0`, bundled offline inside `docreader` image for pure-intranet CPU OCR (B42) |
 | `pypdfium2` / `pillow` / `olefile` / `xlrd` | BSD-3-Clause & Apache-2.0 / MIT-CMU / BSD | `docreader` PDF page renderer & WPS legacy OLE2 / BIFF8 parsers (`B7a`/`B42`) |
 | `fastapi` / `starlette` / `uvicorn` / `pyarrow` / `duckdb` | MIT / BSD-3-Clause / BSD-3-Clause / Apache-2.0 / MIT | `tablehouse` columnar Parquet/DuckDB service (`B39`) |
+| `github.com/emmansun/gmsm` | MIT | Go GM/T 0002/0003/0004 (SM2/SM3/SM4) constant-time cryptographic library (`B31`) |
+| Tengine + Tongsuo (optional GM/T 0024 gateway) | BSD-2-Clause / Apache-2.0 | Optional edge reverse-proxy overlay (`deploy/tls/gm/`) for GM/T 0024 TLCP dual-cert TLS termination (`B31`) |
 | Go and npm dependencies | Mostly MIT, BSD, Apache-2.0 | See lockfiles and SBOM |
 
 Exact image digests, container provenance inspection (`2026-12-30`), and non-AGPL storage substitution guidance are recorded in [docs/licensing.md](docs/licensing.md).

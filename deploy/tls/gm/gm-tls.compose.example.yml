@@ -1,0 +1,40 @@
+# Example GM/T 0024 (TLCP / NTLS)国密双证书反向代理 Overlay（基于 Tengine + Tongsuo）。
+#
+# 前置步骤：
+#   1. 本地联调可先执行 `./scripts/gen_gm_certs.sh` 生成自签名 SM2 CA 与双证书
+#      （签名证书 server_sign.crt/key + 加密证书 server_enc.crt/key），生产环境请替换
+#      为经国家密码管理局认可 CA 签发的国密双证书。
+#   2. 构建前端静态产物：
+#        cd web && npm ci && VITE_API_BASE_URL=/api/v1 npm run build
+#   3. 在 .env 中开启国密与生产安全基线：
+#        APP_ENV=production
+#        CRYPTO_PROFILE=sm
+#        S3_SSE_MODE=sm4
+#        TENANT_RLS_MODE=enforce
+#        DEV_AUTH_ENABLED=false
+#        AUTH_COOKIE_SECURE=true
+#        API_PUBLIC_URL=https://rag-gm.example.com
+#        WEB_PUBLIC_URL=https://rag-gm.example.com
+#        HTTP_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+#   4. 启动叠加栈：
+#        docker compose --env-file .env \
+#          -f deploy/docker-compose/docker-compose.yml \
+#          -f deploy/tls/gm/gm-tls.compose.example.yml up -d --no-deps api worker gm-proxy
+#   5. 实测 GM/T 0024 握手：
+#        ./scripts/verify_gm_tls.sh https://127.0.0.1:8443
+services:
+  gm-proxy:
+    image: ${GM_TENGINE_IMAGE:-ghcr.io/alibaba/tengine:latest}
+    restart: unless-stopped
+    ports:
+      - "${TLS_BIND_ADDR:-0.0.0.0}:${HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./tengine-gm.conf:/etc/tengine/tengine.conf:ro
+      - ./certs:/etc/tengine/certs:ro
+      - ../../web/dist:/srv/rag-web:ro
+    command: ["/usr/sbin/tengine", "-c", "/etc/tengine/tengine.conf", "-g", "daemon off;"]
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - frontend

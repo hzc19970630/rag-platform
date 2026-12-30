@@ -6,10 +6,10 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,16 +18,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 )
 
 const (
 	KMSProviderLocal = "local"
 	KMSProviderVault = "vault"
 	KMSProviderHTTP  = "http"
+	KMSProviderSM2   = "sm2"
 
-	envelopeV3Prefix = "v3:"
-	defaultDEKTTL    = 60 * time.Second
-	maxDEKCacheSize  = 256
+	envelopeV3Prefix    = "v3:"
+	envelopeV3SM4Prefix = "v3-sm4:"
+	defaultDEKTTL       = 60 * time.Second
+	maxDEKCacheSize     = 256
 )
 
 // KeyManager wraps and unwraps 32-byte data encryption keys (DEKs) using an
@@ -56,6 +60,7 @@ type KMSOptions struct {
 	Timeout      time.Duration
 	DEKCacheTTL  time.Duration
 	HTTPClient   *http.Client
+	SM2Signer    *cryptoagile.SM2Signer
 }
 
 // NewKeyManager constructs a remote KeyManager from options. Provider "local"
@@ -110,8 +115,13 @@ func NewKeyManager(opts KMSOptions) (KeyManager, error) {
 			keyID:    keyID,
 			client:   client,
 		}, nil
+	case KMSProviderSM2:
+		if opts.SM2Signer == nil || !opts.SM2Signer.CanSign() {
+			return nil, fmt.Errorf("sm2 kms requires CRYPTO_SM2_PRIVATE_KEY")
+		}
+		return &SM2KeyManager{signer: opts.SM2Signer}, nil
 	default:
-		return nil, fmt.Errorf("unsupported KMS_PROVIDER %q (expected local, vault, or http)", opts.Provider)
+		return nil, fmt.Errorf("unsupported KMS_PROVIDER %q (expected local, vault, http, or sm2)", opts.Provider)
 	}
 }
 
@@ -192,16 +202,17 @@ func (c *dekCache) set(key string, dek []byte, now time.Time) {
 	c.entries[key] = elem
 }
 
-func dekCacheKey(provider, keyID string, wrapped []byte) string {
-	sum := sha256.Sum256(wrapped)
-	return provider + "|" + keyID + "|" + hex.EncodeToString(sum[:])
+func dekCacheKey(profile cryptoagile.Profile, provider, keyID string, wrapped []byte) string {
+	return string(profile) + "|" + provider + "|" + keyID + "|" + cryptoagile.DigestHex(profile, wrapped)
 }
 
 func (c *Cipher) encryptV3(ctx context.Context, plaintext []byte) (string, error) {
 	dek := make([]byte, 32)
+	defer clear(dek)
 	if _, err := rand.Read(dek); err != nil {
 		return "", fmt.Errorf("generate data encryption key: %w", err)
 	}
+	defer clear(dek)
 	block, err := aes.NewCipher(dek)
 	if err != nil {
 		return "", fmt.Errorf("create data cipher: %w", err)
@@ -226,9 +237,43 @@ func (c *Cipher) encryptV3(ctx context.Context, plaintext []byte) (string, error
 	aad := envelopeV3Prefix + provider + ":" + keyID
 	sealed := aead.Seal(nil, nonce, plaintext, []byte(aad))
 	if c.dekCache != nil {
-		c.dekCache.set(dekCacheKey(provider, keyID, wrapped), dek, time.Now())
+		c.dekCache.set(dekCacheKey(cryptoagile.ProfileStandard, provider, keyID, wrapped), dek, time.Now())
 	}
 	return envelopeV3Prefix + provider + ":" + keyID + ":" +
+		base64.RawStdEncoding.EncodeToString(wrapped) + ":" +
+		base64.RawStdEncoding.EncodeToString(append(nonce, sealed...)), nil
+}
+
+func (c *Cipher) encryptV3SM4(ctx context.Context, plaintext []byte) (string, error) {
+	dek := make([]byte, cryptoagile.AEADKeySize(cryptoagile.ProfileSM))
+	defer clear(dek)
+	if _, err := rand.Read(dek); err != nil {
+		return "", fmt.Errorf("generate sm4 data encryption key: %w", err)
+	}
+	defer clear(dek)
+	aead, err := cryptoagile.NewAEAD(cryptoagile.ProfileSM, dek)
+	if err != nil {
+		return "", fmt.Errorf("create sm4 data gcm: %w", err)
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("generate sm4 envelope nonce: %w", err)
+	}
+	provider := c.kms.Provider()
+	aadHint := []byte(envelopeV3SM4Prefix + provider)
+	wrapped, keyID, err := c.kms.WrapKey(ctx, dek, aadHint)
+	if err != nil {
+		return "", fmt.Errorf("kms wrap sm4 key: %w", err)
+	}
+	if strings.TrimSpace(keyID) == "" {
+		keyID = c.kms.KeyID()
+	}
+	aad := envelopeV3SM4Prefix + provider + ":" + keyID
+	sealed := aead.Seal(nil, nonce, plaintext, []byte(aad))
+	if c.dekCache != nil {
+		c.dekCache.set(dekCacheKey(cryptoagile.ProfileSM, provider, keyID, wrapped), dek, time.Now())
+	}
+	return envelopeV3SM4Prefix + provider + ":" + keyID + ":" +
 		base64.RawStdEncoding.EncodeToString(wrapped) + ":" +
 		base64.RawStdEncoding.EncodeToString(append(nonce, sealed...)), nil
 }
@@ -249,7 +294,7 @@ func (c *Cipher) decryptV3(ctx context.Context, envelope string) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("decode wrapped key: %w", err)
 	}
-	cacheKey := dekCacheKey(provider, keyID, wrapped)
+	cacheKey := dekCacheKey(cryptoagile.ProfileStandard, provider, keyID, wrapped)
 	dek, ok := c.dekCache.get(cacheKey, time.Now())
 	if !ok {
 		aadHint := []byte(envelopeV3Prefix + provider)
@@ -264,6 +309,7 @@ func (c *Cipher) decryptV3(ctx context.Context, envelope string) ([]byte, error)
 			c.dekCache.set(cacheKey, dek, time.Now())
 		}
 	}
+	defer clear(dek)
 	block, err := aes.NewCipher(dek)
 	if err != nil {
 		return nil, fmt.Errorf("create data cipher: %w", err)
@@ -273,6 +319,101 @@ func (c *Cipher) decryptV3(ctx context.Context, envelope string) ([]byte, error)
 		return nil, fmt.Errorf("create data gcm: %w", err)
 	}
 	return openEnvelope(aead, envelopeV3Prefix+provider+":"+keyID, dataEnc)
+}
+
+func (c *Cipher) decryptV3SM4(ctx context.Context, envelope string) ([]byte, error) {
+	if c.kms == nil {
+		return nil, fmt.Errorf("v3-sm4 credential envelope requires an external or SM2 KMS provider")
+	}
+	parts := strings.SplitN(strings.TrimPrefix(envelope, envelopeV3SM4Prefix), ":", 4)
+	if len(parts) != 4 || parts[0] == "" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
+		return nil, fmt.Errorf("malformed v3-sm4 credential envelope")
+	}
+	provider, keyID, wrappedEnc, dataEnc := parts[0], parts[1], parts[2], parts[3]
+	if provider != c.kms.Provider() {
+		return nil, fmt.Errorf("credential envelope provider %q does not match configured KMS provider %q", provider, c.kms.Provider())
+	}
+	wrapped, err := base64.RawStdEncoding.DecodeString(wrappedEnc)
+	if err != nil {
+		return nil, fmt.Errorf("decode wrapped sm4 key: %w", err)
+	}
+	cacheKey := dekCacheKey(cryptoagile.ProfileSM, provider, keyID, wrapped)
+	dek, ok := c.dekCache.get(cacheKey, time.Now())
+	if !ok {
+		aadHint := []byte(envelopeV3SM4Prefix + provider)
+		dek, err = c.kms.UnwrapKey(ctx, wrapped, keyID, aadHint)
+		if err != nil {
+			return nil, fmt.Errorf("kms unwrap sm4 key: %w", err)
+		}
+		if len(dek) != cryptoagile.AEADKeySize(cryptoagile.ProfileSM) {
+			return nil, fmt.Errorf("kms returned invalid sm4 dek length %d", len(dek))
+		}
+		if c.dekCache != nil {
+			c.dekCache.set(cacheKey, dek, time.Now())
+		}
+	}
+	defer clear(dek)
+	aead, err := cryptoagile.NewAEAD(cryptoagile.ProfileSM, dek)
+	if err != nil {
+		return nil, fmt.Errorf("create sm4 data gcm: %w", err)
+	}
+	return openEnvelope(aead, envelopeV3SM4Prefix+provider+":"+keyID, dataEnc)
+}
+
+// SM2KeyManager implements KeyManager using GM/T 0003 SM2 asymmetric C1C3C2
+// encapsulation for data encryption keys, binding AAD inside the ciphertext so
+// wrapped DEKs cannot be transplanted across envelope contexts.
+type SM2KeyManager struct {
+	signer *cryptoagile.SM2Signer
+}
+
+func (m *SM2KeyManager) Provider() string { return KMSProviderSM2 }
+func (m *SM2KeyManager) KeyID() string    { return m.signer.KeyID() }
+
+func (m *SM2KeyManager) WrapKey(_ context.Context, dek []byte, aad []byte) ([]byte, string, error) {
+	if len(aad) > 65535 {
+		return nil, "", fmt.Errorf("sm2 wrap aad exceeds 65535 bytes")
+	}
+	buf := make([]byte, 2+len(aad)+len(dek))
+	binary.BigEndian.PutUint16(buf[:2], uint16(len(aad)))
+	copy(buf[2:2+len(aad)], aad)
+	copy(buf[2+len(aad):], dek)
+	wrapped, err := m.signer.Encrypt(buf)
+	if err != nil {
+		return nil, "", err
+	}
+	return wrapped, m.signer.KeyID(), nil
+}
+
+func (m *SM2KeyManager) UnwrapKey(_ context.Context, wrapped []byte, keyID string, aad []byte) ([]byte, error) {
+	if kid := strings.TrimSpace(keyID); kid != "" && kid != m.signer.KeyID() {
+		return nil, fmt.Errorf("sm2 kms key id %q does not match active key id %q", kid, m.signer.KeyID())
+	}
+	plain, err := m.signer.Decrypt(wrapped)
+	if err != nil {
+		return nil, err
+	}
+	if len(plain) < 2 {
+		return nil, fmt.Errorf("sm2 wrapped key payload is truncated")
+	}
+	aadLen := int(binary.BigEndian.Uint16(plain[:2]))
+	if 2+aadLen >= len(plain) {
+		return nil, fmt.Errorf("sm2 wrapped key payload has invalid aad length")
+	}
+	gotAAD := plain[2 : 2+aadLen]
+	if !hmac.Equal(gotAAD, aad) {
+		return nil, fmt.Errorf("sm2 wrapped key aad mismatch")
+	}
+	dek := make([]byte, len(plain)-(2+aadLen))
+	copy(dek, plain[2+aadLen:])
+	return dek, nil
+}
+
+func (m *SM2KeyManager) Ready(_ context.Context) error {
+	if m == nil || m.signer == nil || !m.signer.CanSign() {
+		return fmt.Errorf("sm2 kms private key is not configured")
+	}
+	return nil
 }
 
 // VaultTransitManager implements KeyManager against HashiCorp Vault / OpenBao

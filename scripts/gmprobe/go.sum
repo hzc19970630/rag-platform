@@ -1,0 +1,8 @@
+gitee.com/Trisia/gotlcp v1.6.3 h1:a6g00fWcl/sivWqFHU4KLykgFGpDAgbcqVsaFm4YpNw=
+gitee.com/Trisia/gotlcp v1.6.3/go.mod h1:cDmQKRcGK7dB3d4sEZ+RGkY/5iY2ngQwfOj4eE1hiRM=
+github.com/emmansun/gmsm v0.45.7 h1:OAewy/AO+/Be7T3FVjuwjfs5AlsTuzcayKcJ3nBXUmI=
+github.com/emmansun/gmsm v0.45.7/go.mod h1:9eVFmkQ4KZv2xlReaZ5M3LHo7f28nkS5vH5OrwUnSN0=
+golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
+golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=
+golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
+golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

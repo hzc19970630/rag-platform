@@ -87,9 +87,20 @@ func RegisterComplianceHardeningRoutes(protected *gin.RouterGroup, deps Complian
 		}
 		c.Header("Cache-Control", "no-store")
 		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", exported.Filename))
-		c.Header("X-Audit-Export-SHA256", exported.SHA256)
+		if exported.SHA256 != "" {
+			c.Header("X-Audit-Export-SHA256", exported.SHA256)
+		}
+		if exported.DigestAlg != "" {
+			c.Header("X-Audit-Export-Digest-Alg", exported.DigestAlg)
+		}
+		if exported.Digest != "" {
+			c.Header("X-Audit-Export-Digest", exported.Digest)
+		}
 		c.Header("X-Audit-Export-Signature", exported.Signature)
 		c.Header("X-Audit-Export-Algorithm", exported.SignAlg)
+		if exported.SignKID != "" {
+			c.Header("X-Audit-Export-Key-ID", exported.SignKID)
+		}
 		c.Header("X-Audit-Export-Count", strconv.FormatInt(exported.Count, 10))
 		c.Header("X-Audit-Chain-Head-Seq", strconv.FormatInt(exported.HeadSeq, 10))
 		c.Header("X-Audit-Chain-Head-Hash", exported.HeadHash)

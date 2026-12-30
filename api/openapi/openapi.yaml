@@ -453,6 +453,12 @@ components:
         anchorSeq:
           format: int64
           type: integer
+        headSignature:
+          type: string
+        headSignatureAlg:
+          type: string
+        headSignatureKeyId:
+          type: string
         hmacConfigured:
           type: boolean
         keyId:
@@ -497,6 +503,12 @@ components:
           format: int64
           type: integer
         headHash:
+          type: string
+        headSignature:
+          type: string
+        headSignatureAlg:
+          type: string
+        headSignatureKeyId:
           type: string
         keyId:
           type: string
@@ -781,6 +793,10 @@ components:
       properties:
         auditChain:
           $ref: '#/components/schemas/AuditChainSummary'
+        credentialCipher:
+          type: string
+        cryptoProfile:
+          type: string
         dlpEnabled:
           type: boolean
         dlpKbOverrides:
@@ -812,16 +828,26 @@ components:
           type: string
         kmsProvider:
           type: string
+        objectCipher:
+          type: string
         rlsMode:
           type: string
         s3SseKmsKeyId:
           type: string
         s3SseMode:
           type: string
+        sm2KeyId:
+          type: string
+        sm2PublicKeyFingerprint:
+          type: string
+        sm2SigningEnabled:
+          type: boolean
         tenantId:
           type: string
       required:
         - auditChain
+        - credentialCipher
+        - cryptoProfile
         - dlpEnabled
         - dlpKbOverrides
         - dlpMode
@@ -834,8 +860,10 @@ components:
         - kmsHealthy
         - kmsKeyId
         - kmsProvider
+        - objectCipher
         - rlsMode
         - s3SseMode
+        - sm2SigningEnabled
         - tenantId
       type: object
     ConfigChange:

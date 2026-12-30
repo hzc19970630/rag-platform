@@ -3179,6 +3179,9 @@ export interface components {
             algorithm: string;
             /** Format: int64 */
             anchorSeq: number;
+            headSignature?: string;
+            headSignatureAlg?: string;
+            headSignatureKeyId?: string;
             hmacConfigured: boolean;
             keyId?: string;
             lastHash: string;
@@ -3202,6 +3205,9 @@ export interface components {
             /** Format: int64 */
             firstSeq: number;
             headHash: string;
+            headSignature?: string;
+            headSignatureAlg?: string;
+            headSignatureKeyId?: string;
             keyId?: string;
             /** Format: int64 */
             lastSeq: number;
@@ -3335,6 +3341,8 @@ export interface components {
         };
         ComplianceStatus: {
             auditChain: components["schemas"]["AuditChainSummary"];
+            credentialCipher: string;
+            cryptoProfile: string;
             dlpEnabled: boolean;
             dlpKbOverrides: number;
             dlpMode: string;
@@ -3349,9 +3357,13 @@ export interface components {
             kmsHealthy: boolean;
             kmsKeyId: string;
             kmsProvider: string;
+            objectCipher: string;
             rlsMode: string;
             s3SseKmsKeyId?: string;
             s3SseMode: string;
+            sm2KeyId?: string;
+            sm2PublicKeyFingerprint?: string;
+            sm2SigningEnabled: boolean;
             tenantId: string;
         };
         ConfigChange: {

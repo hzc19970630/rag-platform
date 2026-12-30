@@ -100,7 +100,15 @@ func writeProvenanceExport(c *gin.Context, exported provenance.ExportResult) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", exported.Filename))
 	c.Header("X-Provenance-Format", exported.Format)
-	c.Header("X-Provenance-SHA256", exported.SHA256)
+	if exported.SHA256 != "" {
+		c.Header("X-Provenance-SHA256", exported.SHA256)
+	}
+	if exported.DigestAlg != "" {
+		c.Header("X-Provenance-Digest-Alg", exported.DigestAlg)
+	}
+	if exported.Digest != "" {
+		c.Header("X-Provenance-Digest", exported.Digest)
+	}
 	c.Header("X-Provenance-Signature", exported.Signature)
 	c.Header("X-Provenance-Algorithm", exported.SignAlg)
 	if exported.SignKID != "" {

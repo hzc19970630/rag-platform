@@ -26,5 +26,12 @@ web/playwright-report/
 web/test-results/
 web/blob-report/
 
+# Local TLS / GM TLS certificates & private keys
+deploy/tls/certs/
+deploy/tls/gm/certs/
+
+# Ephemeral acceptance test scratch directories
+.tmp-*
+
 # Internal launch assets stay local (not part of the public repo)
 docs/internal/launch-kit/

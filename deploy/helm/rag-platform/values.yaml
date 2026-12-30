@@ -163,6 +163,10 @@ app:
   compliance:
     ediscoveryDownloadTtlSeconds: 300
     ediscoveryExportTtlHours: 24
+    cryptoProfile: "standard"
+    cryptoSm2KeyId: "sm2-v1"
+    cryptoSm2PublicKey: ""
+    cryptoSm2VerifyKeys: ""
     kmsProvider: "local"
     kmsVaultAddr: ""
     kmsVaultMount: "transit"
@@ -242,6 +246,7 @@ secrets:
     kmsVaultToken: KMS_VAULT_TOKEN
     kmsHttpToken: KMS_HTTP_TOKEN
     auditHmacKey: AUDIT_HMAC_KEY
+    cryptoSm2PrivateKey: CRYPTO_SM2_PRIVATE_KEY
   # Inline secret values used only when secrets.create=true (never commit real secrets).
   values:
     databaseUrl: ""
@@ -262,6 +267,7 @@ secrets:
     kmsVaultToken: ""
     kmsHttpToken: ""
     auditHmacKey: ""
+    cryptoSm2PrivateKey: ""
 
 api:
   replicaCount: 2

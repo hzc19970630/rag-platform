@@ -334,6 +334,8 @@ type ExportResult struct {
 	ContentType string
 	Filename    string
 	Body        []byte
+	DigestAlg   string
+	Digest      string
 	SHA256      string
 	Signature   string
 	SignAlg     string

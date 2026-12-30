@@ -2,7 +2,6 @@ package provenance
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -146,7 +145,7 @@ func (s *Service) ExportAnswerProvenance(ctx context.Context, principal authz.Pr
 		return ExportResult{}, err
 	}
 	res := signExport(body, fmtNorm, contentType, fmt.Sprintf("provenance-%s.%s", msg.ID, ext), nodeCount, prov.GeneratedAt)
-	_ = s.audit(ctx, principal, "provenance_export", msg.ID, fmt.Sprintf("format=%s;includeText=%t;nodes=%d;sha256=%s", fmtNorm, includeText, nodeCount, res.SHA256))
+	_ = s.audit(ctx, principal, "provenance_export", msg.ID, fmt.Sprintf("format=%s;includeText=%t;nodes=%d;%s=%s", fmtNorm, includeText, nodeCount, res.DigestAlg, res.Digest))
 	return res, nil
 }
 
@@ -208,7 +207,7 @@ func (s *Service) ExportPointInTimeSnapshot(ctx context.Context, principal authz
 	}
 	tsSlug := snap.SnapshotAt.UTC().Format("20060102T150405Z")
 	res := signExport(body, fmtNorm, contentType, fmt.Sprintf("snapshot-%s-%s.%s", kb.ID, tsSlug, ext), nodeCount, snap.GeneratedAt)
-	_ = s.audit(ctx, principal, "provenance_snapshot", kb.ID, fmt.Sprintf("format=%s;at=%s;docs=%d;sha256=%s", fmtNorm, snap.SnapshotAt.UTC().Format(time.RFC3339), len(snap.Documents), res.SHA256))
+	_ = s.audit(ctx, principal, "provenance_snapshot", kb.ID, fmt.Sprintf("format=%s;at=%s;docs=%d;%s=%s", fmtNorm, snap.SnapshotAt.UTC().Format(time.RFC3339), len(snap.Documents), res.DigestAlg, res.Digest))
 	return res, nil
 }
 
@@ -280,15 +279,22 @@ func sanitizeFilename(name string) string {
 }
 
 func signExport(body []byte, format, contentType, filename string, nodeCount int, generatedAt time.Time) ExportResult {
-	sum := sha256.Sum256(body)
 	signer := persistence.DefaultAuditChainSigner()
+	digestAlg := signer.DigestAlgorithm()
+	digestHex := hex.EncodeToString(signer.DigestBytes(body))
 	sig, alg, kid := signer.SignExportPayload(body)
+	sha256Val := ""
+	if !signer.Profile().IsSM() {
+		sha256Val = digestHex
+	}
 	return ExportResult{
 		Format:      format,
 		ContentType: contentType,
 		Filename:    sanitizeFilename(filename),
 		Body:        body,
-		SHA256:      hex.EncodeToString(sum[:]),
+		DigestAlg:   digestAlg,
+		Digest:      digestHex,
+		SHA256:      sha256Val,
 		Signature:   sig,
 		SignAlg:     alg,
 		SignKID:     kid,

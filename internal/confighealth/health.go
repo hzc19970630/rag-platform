@@ -130,14 +130,20 @@ type Options struct {
 	// ProbeDeployment and ProbeProvider default to the model registry.
 	ProbeDeployment func(context.Context, model.Capability) (modelregistry.ProviderTestResult, error)
 	ProbeProvider   func(context.Context, string, modelregistry.Actor, string) (modelregistry.ProviderTestResult, error)
-	// B8 compliance health inputs (all optional so existing unit tests stay unchanged).
-	KMSProvider     string
-	KMSKeyID        string
-	CheckKMSReady   func(context.Context) error
-	S3SSEMode       string
-	ModelEgressMode string
-	AuditHMACSet    bool
-	CheckAuditChain func(ctx context.Context, tenantID string) (lastSeq int64, lastVerifiedValid *bool, err error)
+	// B8/B31 compliance & cryptographic agility health inputs.
+	CryptoProfile           string
+	CredentialCipher        string
+	ObjectCipher            string
+	SM2SigningEnabled       bool
+	SM2KeyID                string
+	SM2PublicKeyFingerprint string
+	KMSProvider             string
+	KMSKeyID                string
+	CheckKMSReady           func(context.Context) error
+	S3SSEMode               string
+	ModelEgressMode         string
+	AuditHMACSet            bool
+	CheckAuditChain         func(ctx context.Context, tenantID string) (lastSeq int64, lastVerifiedValid *bool, err error)
 }
 
 func NewService(options Options) *Service {
@@ -187,6 +193,7 @@ func (s *Service) Health(ctx context.Context, tenantID string) (Report, error) {
 		s.licenseCheck(now),
 		s.fileDriftCheck(now),
 		s.storedDriftCheck(ctx, tenantID, now),
+		s.cryptoProfileCheck(now),
 		s.kmsCheck(ctx, now),
 		s.storageEncryptionCheck(now),
 		s.modelEgressCheck(now),
@@ -611,6 +618,36 @@ func newCheck(id, status, severity, summary, detail, remediation string, now tim
 	return Check{ID: id, Status: status, Severity: severity, Summary: summary, Detail: detail, Remediation: remediation, CheckedAt: now}
 }
 
+func (s *Service) cryptoProfileCheck(now time.Time) Check {
+	const id = "compliance.crypto_profile"
+	profile := strings.ToLower(strings.TrimSpace(s.options.CryptoProfile))
+	if profile == "" {
+		profile = "standard"
+	}
+	cred := strings.TrimSpace(s.options.CredentialCipher)
+	if cred == "" {
+		if profile == "sm" {
+			cred = "sm4-gcm"
+		} else {
+			cred = "aes-256-gcm"
+		}
+	}
+	obj := strings.TrimSpace(s.options.ObjectCipher)
+	if obj == "" {
+		obj = "none"
+	}
+	detail := fmt.Sprintf("profile=%s, credential=%s, object=%s", profile, cred, obj)
+	if profile == "sm" {
+		if s.options.SM2SigningEnabled {
+			detail += fmt.Sprintf(", sm2=%s (%s)", s.options.SM2KeyID, s.options.SM2PublicKeyFingerprint)
+		} else {
+			detail += ", sm2=disabled"
+		}
+		return newCheck(id, StatusOK, SeverityInfo, "国密算法套件（SM2/SM3/SM4）已启用", detail, "", now)
+	}
+	return newCheck(id, StatusOK, SeverityInfo, "标准密码套件运行正常", detail, "", now)
+}
+
 func (s *Service) kmsCheck(ctx context.Context, now time.Time) Check {
 	const id = "compliance.kms"
 	provider := strings.ToLower(strings.TrimSpace(s.options.KMSProvider))
@@ -624,9 +661,16 @@ func (s *Service) kmsCheck(ctx context.Context, now time.Time) Check {
 	}
 	if provider == "local" {
 		if s.options.AppEnv == "production" {
-			return newCheck(id, StatusWarning, SeverityHigh, "生产环境仍使用本地密钥环", "KMS_PROVIDER=local", "金融/合规生产环境建议切换为 KMS_PROVIDER=vault 或 http 信封加密", now)
+			return newCheck(id, StatusWarning, SeverityHigh, "生产环境仍使用本地密钥环", "KMS_PROVIDER=local", "金融/合规生产环境建议切换为 KMS_PROVIDER=vault、http 或 sm2 信封加密", now)
 		}
 		return newCheck(id, StatusOK, SeverityInfo, "本地密钥环可用", "provider=local", "", now)
+	}
+	if provider == "sm2" {
+		keyID := s.options.SM2KeyID
+		if keyID == "" {
+			keyID = s.options.KMSKeyID
+		}
+		return newCheck(id, StatusOK, SeverityInfo, "SM2 非对称密钥封装正常", fmt.Sprintf("provider=sm2, key=%s", keyID), "", now)
 	}
 	return newCheck(id, StatusOK, SeverityInfo, "外部 KMS 密钥封装正常", fmt.Sprintf("provider=%s, key=%s", provider, s.options.KMSKeyID), "", now)
 }
@@ -639,9 +683,12 @@ func (s *Service) storageEncryptionCheck(now time.Time) Check {
 	}
 	if mode == "none" {
 		if s.options.AppEnv == "production" {
-			return newCheck(id, StatusWarning, SeverityHigh, "对象存储未开启应用侧服务端加密", "S3_SSE_MODE=none", "建议启用 S3_SSE_MODE=s3 或 kms（或确认底层对象存储桶强制默认加密）", now)
+			return newCheck(id, StatusWarning, SeverityHigh, "对象存储未开启应用侧服务端加密", "S3_SSE_MODE=none", "建议启用 S3_SSE_MODE=s3、kms 或 sm4（或确认底层对象存储桶强制默认加密）", now)
 		}
 		return newCheck(id, StatusOK, SeverityInfo, "对象存储加密未开启（非生产）", "S3_SSE_MODE=none", "", now)
+	}
+	if mode == "sm4" {
+		return newCheck(id, StatusOK, SeverityInfo, "对象存储国密 SM4-GCM 流式加密已启用", "S3_SSE_MODE=sm4 (sm4-gcm-v1)", "", now)
 	}
 	return newCheck(id, StatusOK, SeverityInfo, "对象存储服务端加密已启用", "S3_SSE_MODE="+mode, "", now)
 }
@@ -675,11 +722,23 @@ func (s *Service) auditChainCheck(ctx context.Context, tenantID string, now time
 			return newCheck(id, StatusError, SeverityHigh, "审计哈希链校验失败", fmt.Sprintf("last_seq=%d", lastSeq), "立即排查 audit_logs 是否被非法篡改并运行 POST /api/v1/audit/verify", now)
 		}
 	}
-	if s.options.AppEnv == "production" && !s.options.AuditHMACSet {
+	isSM := strings.EqualFold(strings.TrimSpace(s.options.CryptoProfile), "sm")
+	if s.options.AppEnv == "production" && !s.options.AuditHMACSet && !s.options.SM2SigningEnabled {
+		if isSM {
+			return newCheck(id, StatusWarning, SeverityWarning, "审计链使用 SM3（未配置 HMAC 或 SM2 签章密钥）", "AUDIT_HMAC_KEY 与 CRYPTO_SM2_PRIVATE_KEY 均为空", "密评/金融生产建议配置 AUDIT_HMAC_KEY 或 CRYPTO_SM2_PRIVATE_KEY 提升抗篡改与抗抵赖能力", now)
+		}
 		return newCheck(id, StatusWarning, SeverityWarning, "审计链使用 SHA-256（未配置 HMAC 密钥）", "AUDIT_HMAC_KEY 为空", "金融生产建议配置独立 AUDIT_HMAC_KEY 升级为 hmac-sha256 防特权重算", now)
 	}
 	alg := "sha256"
-	if s.options.AuditHMACSet {
+	if isSM {
+		alg = "sm3"
+		if s.options.AuditHMACSet {
+			alg = "hmac-sm3"
+		}
+		if s.options.SM2SigningEnabled {
+			alg += "+sm2-sm3"
+		}
+	} else if s.options.AuditHMACSet {
 		alg = "hmac-sha256"
 	}
 	return newCheck(id, StatusOK, SeverityInfo, "防篡改审计链正常", "alg="+alg, "", now)

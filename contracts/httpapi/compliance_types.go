@@ -244,52 +244,64 @@ type EDiscoveryDownloadLink struct {
 // --- B8 Financial Minimum Compliance Hardening DTOs ---
 
 type AuditChainSummary struct {
-	Algorithm         string     `json:"algorithm" oa:"required"`
-	HMACConfigured    bool       `json:"hmacConfigured" oa:"required"`
-	KeyID             string     `json:"keyId,omitempty"`
-	LastSeq           int64      `json:"lastSeq" oa:"required"`
-	LastHash          string     `json:"lastHash" oa:"required"`
-	AnchorSeq         int64      `json:"anchorSeq" oa:"required"`
-	LastVerifiedSeq   int64      `json:"lastVerifiedSeq" oa:"required"`
-	LastVerifiedAt    *time.Time `json:"lastVerifiedAt,omitempty"`
-	LastVerifiedValid *bool      `json:"lastVerifiedValid,omitempty"`
+	Algorithm          string     `json:"algorithm" oa:"required"`
+	HMACConfigured     bool       `json:"hmacConfigured" oa:"required"`
+	KeyID              string     `json:"keyId,omitempty"`
+	LastSeq            int64      `json:"lastSeq" oa:"required"`
+	LastHash           string     `json:"lastHash" oa:"required"`
+	AnchorSeq          int64      `json:"anchorSeq" oa:"required"`
+	LastVerifiedSeq    int64      `json:"lastVerifiedSeq" oa:"required"`
+	LastVerifiedAt     *time.Time `json:"lastVerifiedAt,omitempty"`
+	LastVerifiedValid  *bool      `json:"lastVerifiedValid,omitempty"`
+	HeadSignature      string     `json:"headSignature,omitempty"`
+	HeadSignatureAlg   string     `json:"headSignatureAlg,omitempty"`
+	HeadSignatureKeyID string     `json:"headSignatureKeyId,omitempty"`
 }
 
 type AuditChainVerifyResponse struct {
-	TenantID     string    `json:"tenantId" oa:"required"`
-	Valid        bool      `json:"valid" oa:"required"`
-	Algorithm    string    `json:"algorithm" oa:"required"`
-	KeyID        string    `json:"keyId,omitempty"`
-	CheckedCount int64     `json:"checkedCount" oa:"required"`
-	LegacyCount  int64     `json:"legacyCount" oa:"required"`
-	AnchorSeq    int64     `json:"anchorSeq" oa:"required"`
-	FirstSeq     int64     `json:"firstSeq" oa:"required"`
-	LastSeq      int64     `json:"lastSeq" oa:"required"`
-	HeadHash     string    `json:"headHash" oa:"required"`
-	BrokenAtSeq  int64     `json:"brokenAtSeq,omitempty"`
-	BrokenReason string    `json:"brokenReason,omitempty"`
-	VerifiedAt   time.Time `json:"verifiedAt" oa:"required"`
+	TenantID           string    `json:"tenantId" oa:"required"`
+	Valid              bool      `json:"valid" oa:"required"`
+	Algorithm          string    `json:"algorithm" oa:"required"`
+	KeyID              string    `json:"keyId,omitempty"`
+	CheckedCount       int64     `json:"checkedCount" oa:"required"`
+	LegacyCount        int64     `json:"legacyCount" oa:"required"`
+	AnchorSeq          int64     `json:"anchorSeq" oa:"required"`
+	FirstSeq           int64     `json:"firstSeq" oa:"required"`
+	LastSeq            int64     `json:"lastSeq" oa:"required"`
+	HeadHash           string    `json:"headHash" oa:"required"`
+	HeadSignature      string    `json:"headSignature,omitempty"`
+	HeadSignatureAlg   string    `json:"headSignatureAlg,omitempty"`
+	HeadSignatureKeyID string    `json:"headSignatureKeyId,omitempty"`
+	BrokenAtSeq        int64     `json:"brokenAtSeq,omitempty"`
+	BrokenReason       string    `json:"brokenReason,omitempty"`
+	VerifiedAt         time.Time `json:"verifiedAt" oa:"required"`
 }
 
 type ComplianceStatus struct {
-	TenantID          string            `json:"tenantId" oa:"required"`
-	RLSMode           string            `json:"rlsMode" oa:"required"`
-	KMSProvider       string            `json:"kmsProvider" oa:"required"`
-	KMSKeyID          string            `json:"kmsKeyId" oa:"required"`
-	KMSHealthy        bool              `json:"kmsHealthy" oa:"required"`
-	KMSError          string            `json:"kmsError,omitempty"`
-	S3SSEMode         string            `json:"s3SseMode" oa:"required"`
-	S3SSEKMSKeyID     string            `json:"s3SseKmsKeyId,omitempty"`
-	AuditChain        AuditChainSummary `json:"auditChain" oa:"required"`
-	EgressMode        string            `json:"egressMode" oa:"required"`
-	EgressDeployHosts []string          `json:"egressDeployHosts" oa:"required"`
-	EgressTenantHosts []string          `json:"egressTenantHosts" oa:"required"`
-	EgressDenyPrivate bool              `json:"egressDenyPrivate" oa:"required"`
-	EgressRequireTLS  bool              `json:"egressRequireTls" oa:"required"`
-	DLPEnabled        bool              `json:"dlpEnabled" oa:"required"`
-	DLPMode           string            `json:"dlpMode" oa:"required"`
-	DLPKBOverrides    int               `json:"dlpKbOverrides" oa:"required"`
-	GeneratedAt       time.Time         `json:"generatedAt" oa:"required"`
+	TenantID                string            `json:"tenantId" oa:"required"`
+	RLSMode                 string            `json:"rlsMode" oa:"required"`
+	CryptoProfile           string            `json:"cryptoProfile" oa:"required"`
+	CredentialCipher        string            `json:"credentialCipher" oa:"required"`
+	ObjectCipher            string            `json:"objectCipher" oa:"required"`
+	SM2SigningEnabled       bool              `json:"sm2SigningEnabled" oa:"required"`
+	SM2KeyID                string            `json:"sm2KeyId,omitempty"`
+	SM2PublicKeyFingerprint string            `json:"sm2PublicKeyFingerprint,omitempty"`
+	KMSProvider             string            `json:"kmsProvider" oa:"required"`
+	KMSKeyID                string            `json:"kmsKeyId" oa:"required"`
+	KMSHealthy              bool              `json:"kmsHealthy" oa:"required"`
+	KMSError                string            `json:"kmsError,omitempty"`
+	S3SSEMode               string            `json:"s3SseMode" oa:"required"`
+	S3SSEKMSKeyID           string            `json:"s3SseKmsKeyId,omitempty"`
+	AuditChain              AuditChainSummary `json:"auditChain" oa:"required"`
+	EgressMode              string            `json:"egressMode" oa:"required"`
+	EgressDeployHosts       []string          `json:"egressDeployHosts" oa:"required"`
+	EgressTenantHosts       []string          `json:"egressTenantHosts" oa:"required"`
+	EgressDenyPrivate       bool              `json:"egressDenyPrivate" oa:"required"`
+	EgressRequireTLS        bool              `json:"egressRequireTls" oa:"required"`
+	DLPEnabled              bool              `json:"dlpEnabled" oa:"required"`
+	DLPMode                 string            `json:"dlpMode" oa:"required"`
+	DLPKBOverrides          int               `json:"dlpKbOverrides" oa:"required"`
+	GeneratedAt             time.Time         `json:"generatedAt" oa:"required"`
 }
 
 type KMSRotationReport struct {

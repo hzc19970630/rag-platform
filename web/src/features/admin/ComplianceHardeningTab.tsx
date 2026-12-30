@@ -286,6 +286,26 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
         {statusQuery.error && <QueryFallback error={statusQuery.error} retry={() => void statusQuery.refetch()} />}
         {status && (
           <Descriptions size="small" bordered column={{ xs: 1, md: 2 }}>
+            <Descriptions.Item label={t("admin.compliance.cryptoProfileLabel")}>
+              <Space wrap>
+                <Tag color={status.cryptoProfile === "sm" ? "purple" : "blue"}>
+                  {status.cryptoProfile === "sm"
+                    ? t("admin.compliance.cryptoProfileSM")
+                    : t("admin.compliance.cryptoProfileStandard")}
+                </Tag>
+                <Typography.Text className="mono-small">{status.credentialCipher}</Typography.Text>
+              </Space>
+            </Descriptions.Item>
+            <Descriptions.Item label={t("admin.compliance.sm2SigningLabel")}>
+              <Space wrap>
+                <Tag color={status.sm2SigningEnabled ? "green" : "default"}>
+                  {status.sm2SigningEnabled ? (status.sm2KeyId || "sm2-sm3") : t("admin.compliance.sm2Disabled")}
+                </Tag>
+                {status.sm2PublicKeyFingerprint && (
+                  <Typography.Text className="mono-small">{status.sm2PublicKeyFingerprint}</Typography.Text>
+                )}
+              </Space>
+            </Descriptions.Item>
             <Descriptions.Item label={t("admin.compliance.kmsLabel")}>
               <Space wrap>
                 <Tag color={status.kmsHealthy ? "green" : "red"}>{status.kmsProvider}</Tag>
@@ -295,12 +315,18 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
             <Descriptions.Item label={t("admin.compliance.s3SseLabel")}>
               <Space wrap>
                 <Tag color={status.s3SseMode === "none" ? "default" : "green"}>{status.s3SseMode}</Tag>
+                {status.objectCipher && status.objectCipher !== "none" && (
+                  <Typography.Text className="mono-small">{status.objectCipher}</Typography.Text>
+                )}
                 {status.s3SseKmsKeyId && <Typography.Text className="mono-small">{status.s3SseKmsKeyId}</Typography.Text>}
               </Space>
             </Descriptions.Item>
             <Descriptions.Item label={t("admin.compliance.auditChainLabel")}>
               <Space wrap>
                 <Tag color={status.auditChain.lastVerifiedValid === false ? "red" : "green"}>{status.auditChain.algorithm}</Tag>
+                {status.auditChain.headSignatureAlg && (
+                  <Tag color="purple">{status.auditChain.headSignatureAlg}</Tag>
+                )}
                 <Typography.Text className="mono-small">seq={status.auditChain.lastSeq}</Typography.Text>
                 {status.auditChain.lastVerifiedAt && (
                   <Typography.Text type="secondary">{formatTime(status.auditChain.lastVerifiedAt)}</Typography.Text>
