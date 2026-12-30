@@ -198,45 +198,8 @@ func (s *PostgresMembershipStore) Remove(ctx context.Context, tenantID, userID s
 				return errLastOwnerRemove
 			}
 		}
-		if err := tenantdb.MustScoped(tx, tenantID).Where("user_id = ?", userID).Delete(&models.Membership{}).Error; err != nil {
-			return err
-		}
-		if err := tx.Where("user_id = ? AND knowledge_base_id IN (SELECT id FROM knowledge_bases WHERE tenant_id = ?)", userID, tenantID).Delete(&models.KnowledgeBaseMember{}).Error; err != nil {
-			return err
-		}
-		if tx.Migrator().HasTable(&models.DepartmentMember{}) {
-			if err := tenantdb.MustScoped(tx, tenantID).Where("user_id = ?", userID).Delete(&models.DepartmentMember{}).Error; err != nil {
-				return err
-			}
-		}
-		if tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
-			if err := tenantdb.MustScoped(tx, tenantID).Where("user_id = ?", userID).Delete(&models.SCIMGroupMember{}).Error; err != nil {
-				return err
-			}
-		}
-		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, tenantID).
-				Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", models.FolderACLPrincipalUser, userID, userID).
-				Delete(&models.FolderACLEntry{}).Error; err != nil {
-				return err
-			}
-		}
-		if tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
-			if err := tenantdb.MustScoped(tx, tenantID).
-				Where("principal_type = ? AND principal_id = ?", models.FolderACLPrincipalUser, userID).
-				Delete(&models.DocumentSourceACL{}).Error; err != nil {
-				return err
-			}
-		}
-		if tx.Migrator().HasTable(&models.APIKey{}) {
-			now := nowUTC()
-			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.APIKey{}).
-				Where("created_by = ? AND revoked_at IS NULL", userID).
-				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-				return err
-			}
-		}
-		return revokeMemberSessions(ctx, tx, tenantID, userID)
+		_, err := DeprovisionTenantMemberTx(tx, tenantID, userID, DefaultDeprovisionOptions(nowUTC()))
+		return err
 	}); err != nil {
 		if errors.Is(err, apperror.ErrNotFound) || errors.Is(err, errLastOwnerRemove) {
 			return err
