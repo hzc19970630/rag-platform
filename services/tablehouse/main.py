@@ -84,8 +84,15 @@ SQL_FORBIDDEN_FUNCS = frozenset({
     "generate_series",
     "repeat",
     "repeat_row",
+    "bar",
+    "list_resize",
+    "array_resize",
     "current_setting",
     "set_setting",
+    "current_query",
+    "getvariable",
+    "setvariable",
+    "txid_current",
     "getenv",
     "query",
     "query_table",
@@ -128,15 +135,40 @@ def _s3_default_metadata():
     return None
 
 
-_S3_KWARGS = {
-    "access_key": os.getenv("S3_ACCESS_KEY", os.getenv("MINIO_ROOT_USER", "rag-local")),
-    "secret_key": os.getenv("S3_SECRET_KEY", os.getenv("MINIO_ROOT_PASSWORD", "change-me-local-only")),
-    "endpoint_override": _endpoint_override(),
-    "region": os.getenv("S3_REGION", "us-east-1"),
-}
-_SSE_METADATA = _s3_default_metadata()
-if _SSE_METADATA:
-    _S3_KWARGS["default_metadata"] = _SSE_METADATA
+def _build_s3_kwargs(env=None):
+    source = os.environ if env is None else env
+    app_env = (source.get("APP_ENV") or "development").strip().lower()
+    is_prod = app_env in ("production", "prod")
+    workload_identity = (
+        (source.get("S3_USE_WORKLOAD_IDENTITY") or "").strip().lower() in ("1", "true", "yes", "on")
+        or bool((source.get("AWS_WEB_IDENTITY_TOKEN_FILE") or "").strip())
+        or bool((source.get("AWS_ROLE_ARN") or "").strip())
+    )
+    access_key = (source.get("S3_ACCESS_KEY") or source.get("MINIO_ROOT_USER") or "").strip()
+    secret_key = (source.get("S3_SECRET_KEY") or source.get("MINIO_ROOT_PASSWORD") or "").strip()
+    if not access_key and not secret_key and not is_prod and not workload_identity:
+        access_key = "rag-local"
+        secret_key = "change-me-local-only"
+
+    endpoint = (source.get("S3_ENDPOINT") or "minio:9000").strip() or "minio:9000"
+    if "://" not in endpoint:
+        use_tls = (source.get("S3_USE_TLS") or "false").strip().lower() in ("1", "true", "yes", "on")
+        endpoint = f"{'https' if use_tls else 'http'}://{endpoint}"
+
+    kwargs = {
+        "endpoint_override": endpoint,
+        "region": (source.get("S3_REGION") or "us-east-1").strip() or "us-east-1",
+    }
+    if access_key or secret_key:
+        kwargs["access_key"] = access_key
+        kwargs["secret_key"] = secret_key
+    sse_metadata = _s3_default_metadata()
+    if sse_metadata:
+        kwargs["default_metadata"] = sse_metadata
+    return kwargs
+
+
+_S3_KWARGS = _build_s3_kwargs()
 
 FILESYSTEM = S3FileSystem(**_S3_KWARGS)
 
@@ -393,7 +425,15 @@ def _manifest_part_paths(sheet_path, manifest):
     for item in raw_parts:
         name = item.get("name", "") if isinstance(item, dict) else (item if isinstance(item, str) else "")
         name = name.strip()
-        if not name or "/" in name or "\\" in name or ".." in name:
+        if (
+            not name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+            or name.startswith(".")
+            or not name.endswith(".parquet")
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        ):
             raise RequestError(400, "invalid manifest part")
         paths.append(_object_path(f"{sheet_path}/{name}"))
     return paths
@@ -618,12 +658,14 @@ def _validate_ast_node(node, active_ctes, depth=0):
             cte_name = str(entry.get("key") or "").strip().lower()
             if cte_name == "__sheet":
                 raise RequestError(400, "disallowed table reference: __sheet")
+            _validate_ast_node(entry.get("value"), frozenset(local_ctes), depth + 1)
             if cte_name:
                 local_ctes.add(cte_name)
-            _validate_ast_node(entry.get("value"), frozenset(local_ctes), depth + 1)
         next_ctes = frozenset(local_ctes)
 
     node_type = node.get("type")
+    if node_type == "RECURSIVE_CTE_NODE":
+        raise RequestError(400, "recursive CTEs are not allowed")
     if node_type == "BASE_TABLE":
         catalog = str(node.get("catalog_name") or "").strip().lower()
         schema = str(node.get("schema_name") or "").strip().lower()
@@ -862,6 +904,9 @@ def _finish_existing(body):
         raise RequestError(404, "no open sheet")
     if len(column_types) != len(header):
         column_types = ["string"] * len(header)
+    total_rows = sum(part["rows"] for part in parts)
+    if total_rows > MAX_SHEET_ROWS:
+        raise RequestError(413, "sheet row limit exceeded")
     total_rows, total_bytes, manifest_size = _finish_sheet(sheet_path, header, column_types, body, parts=parts)
     return {"status": "done", "rows": total_rows, "bytes": total_bytes, "path": sheet_path, "manifestBytes": manifest_size}
 

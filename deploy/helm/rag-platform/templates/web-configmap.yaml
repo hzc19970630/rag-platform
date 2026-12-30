@@ -2,7 +2,17 @@
 {{- $full := include "rag-platform.fullname" . -}}
 {{- $cspConnectSrc := "'self'" -}}
 {{- if .Values.app.s3.publicEndpoint -}}
-{{- $cspConnectSrc = printf "'self' %s" (trim .Values.app.s3.publicEndpoint) -}}
+{{- $rawPublicS3 := trim .Values.app.s3.publicEndpoint -}}
+{{- if contains "://" $rawPublicS3 -}}
+{{- $parsedS3 := urlParse $rawPublicS3 -}}
+{{- if and $parsedS3.scheme $parsedS3.host -}}
+{{- $cspConnectSrc = printf "'self' %s://%s" $parsedS3.scheme $parsedS3.host -}}
+{{- else -}}
+{{- $cspConnectSrc = printf "'self' %s" $rawPublicS3 -}}
+{{- end -}}
+{{- else -}}
+{{- $cspConnectSrc = printf "'self' %s" (first (splitList "/" $rawPublicS3)) -}}
+{{- end -}}
 {{- end -}}
 {{- $csp := printf "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src %s; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'" $cspConnectSrc -}}
 apiVersion: v1

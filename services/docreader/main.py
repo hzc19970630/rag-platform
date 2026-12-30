@@ -586,7 +586,7 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
         except Exception:
             state.close()
             raise
-        parse_deadline = started + PARSE_TIMEOUT_SECONDS
+        parse_deadline = time.monotonic() + PARSE_TIMEOUT_SECONDS
         try:
             while True:
                 if not context.is_active():
@@ -734,19 +734,20 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
             ready_ok = spool_ok and stalled < MAX_STALLED_PRODUCERS
             status_code = 200 if (not is_readyz or ready_ok) else 503
             status_text = "ok" if status_code == 200 else "not_ready"
-            engines_json = json.dumps(offline_ocr_engines())
-            payload = ('{"status":"%s","mode":"m2-grpc","ocr":%s,"offline_ocr":%s,'
-                       '"offline_ocr_engines":%s,"spool_ok":%s,"spool_dir":"%s",'
-                       '"max_file_mb":%d,"spool_mb":%d,"spool_concurrency":%d,"stalled_producers":%d}') % (
-                status_text,
-                "true" if RENDER_AVAILABLE else "false",
-                "true" if offline_ocr_available() else "false",
-                engines_json,
-                "true" if spool_ok else "false", SPOOL_DIR,
-                MAX_FILE_BYTES // MIB, min(SPOOL_MAX_BYTES, _spool_capacity_bytes()) // MIB, SPOOL_CONCURRENCY,
-                stalled,
-            )
-            payload = payload.encode("utf-8")
+            payload_obj = {
+                "status": status_text,
+                "mode": "m2-grpc",
+                "ocr": bool(RENDER_AVAILABLE),
+                "offline_ocr": bool(offline_ocr_available()),
+                "offline_ocr_engines": offline_ocr_engines(),
+                "spool_ok": spool_ok,
+                "spool_dir": SPOOL_DIR,
+                "max_file_mb": MAX_FILE_BYTES // MIB,
+                "spool_mb": min(SPOOL_MAX_BYTES, _spool_capacity_bytes()) // MIB,
+                "spool_concurrency": SPOOL_CONCURRENCY,
+                "stalled_producers": stalled,
+            }
+            payload = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))

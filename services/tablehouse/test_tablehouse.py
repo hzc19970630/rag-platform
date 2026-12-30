@@ -494,6 +494,11 @@ class TablehouseStatelessTests(unittest.TestCase):
             "SELECT * FROM '/etc/passwd'",
             "SELECT * FROM main.t",
             "SELECT * FROM query_table('__sheet')",
+            "WITH RECURSIVE bomb(n, s) AS (SELECT 0, 'A' UNION ALL SELECT n + 1, s || s FROM bomb WHERE n < 25) SELECT s FROM bomb",
+            "SELECT list_resize([1], 10000000) FROM t",
+            "SELECT bar(10, 0, 10, 10000000) FROM t",
+            "SELECT current_query() FROM t",
+            "SELECT getvariable('x') FROM t",
         ]
         for sql in blocked_queries:
             with self.assertRaises(worker.RequestError, msg=f"expected block for: {sql}") as ctx:
@@ -649,6 +654,61 @@ class TablehouseStatelessTests(unittest.TestCase):
 
         fallback_res = worker._run_sql({**self.target, "sql": "SELECT item FROM t ORDER BY item ASC"})
         self.assertEqual(fallback_res["rows"], [["apple"], ["banana"], ["orphan_row"]])
+
+    def test_s3_kwargs_workload_identity_finish_row_cap_and_manifest_part_validation(self):
+        worker = load_tablehouse(self.tmp.name)
+
+        # 1. Workload identity / production without static keys must NOT fall back to rag-local.
+        irsa_kwargs = worker._build_s3_kwargs({
+            "APP_ENV": "production",
+            "S3_ENDPOINT": "https://s3.us-east-1.amazonaws.com",
+            "S3_USE_WORKLOAD_IDENTITY": "true",
+        })
+        self.assertNotIn("access_key", irsa_kwargs)
+        self.assertNotIn("secret_key", irsa_kwargs)
+
+        prod_no_creds = worker._build_s3_kwargs({
+            "APP_ENV": "production",
+            "S3_ENDPOINT": "https://s3.us-east-1.amazonaws.com",
+        })
+        self.assertNotIn("access_key", prod_no_creds)
+        self.assertNotIn("secret_key", prod_no_creds)
+
+        dev_kwargs = worker._build_s3_kwargs({"APP_ENV": "development"})
+        self.assertEqual(dev_kwargs["access_key"], "rag-local")
+        self.assertEqual(dev_kwargs["secret_key"], "change-me-local-only")
+
+        # 2. _manifest_part_paths rejects non-.parquet, hidden, and traversal filenames.
+        for bad_part in ("../escape.parquet", ".hidden.parquet", "notes.txt", "part-0\x00.parquet"):
+            with self.assertRaises(worker.RequestError) as ctx:
+                worker._manifest_part_paths("sheet", {"parts": [{"name": bad_part}]})
+            self.assertEqual(ctx.exception.status, 400, bad_part)
+
+        # 3. _finish_existing enforces MAX_SHEET_ROWS across accumulated parts.
+        prev_max = worker.MAX_SHEET_ROWS
+        try:
+            worker.MAX_SHEET_ROWS = 3
+            worker._materialize_batch({
+                **self.target,
+                "header": ["name"],
+                "row_start": 2,
+                "rows": [["a"], ["b"]],
+                "parsed_rows": 2,
+                "sheet_done": False,
+            })
+            worker._materialize_batch({
+                **self.target,
+                "header": ["name"],
+                "row_start": 4,
+                "rows": [["c"], ["d"]],
+                "parsed_rows": 2,
+                "sheet_done": False,
+            })
+            with self.assertRaises(worker.RequestError) as ctx:
+                worker._finish_existing(self.target)
+            self.assertEqual(ctx.exception.status, 413)
+        finally:
+            worker.MAX_SHEET_ROWS = prev_max
 
 
 if __name__ == "__main__":

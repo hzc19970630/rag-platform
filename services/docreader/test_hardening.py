@@ -66,6 +66,32 @@ class DocreaderHardeningTests(unittest.TestCase):
         self.assertIn("prefix", fb_blocks[0].text)
         self.assertIn("suffix", fb_blocks[0].text)
 
+        # UTF-16 BOM text files (common on Windows Notepad) decode cleanly.
+        utf16_txt = "UTF16 第一行\nSecond Line\n".encode("utf-16")
+        u16_blocks, _ = docreader_main.parse_content("win.txt", "text/plain", utf16_txt)
+        self.assertEqual([b.text for b in u16_blocks], ["UTF16 第一行", "Second Line"])
+
+    def test_health_handler_escapes_backslashes_in_spool_dir(self):
+        import json as _json
+        import urllib.request
+
+        prev_dir = docreader_main.SPOOL_DIR
+        server = docreader_main.http.server.ThreadingHTTPServer(("127.0.0.1", 0), docreader_main.HealthHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            docreader_main.SPOOL_DIR = r"C:\Temp\docreader\spool"
+            port = server.server_address[1]
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as resp:
+                body = _json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(body["status"], "ok")
+            self.assertEqual(body["spool_dir"], r"C:\Temp\docreader\spool")
+        finally:
+            docreader_main.SPOOL_DIR = prev_dir
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
     def test_text_and_markdown_enforce_max_total_blocks_and_max_block_chars(self):
         prev_blocks = shared.MAX_TOTAL_BLOCKS
         prev_chars = shared.MAX_BLOCK_CHARS

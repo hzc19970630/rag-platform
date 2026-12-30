@@ -145,6 +145,11 @@ Validate safety invariants at template render time (fail-fast before cluster app
 {{- if and .Values.bundledDependencies.enabled .Values.app.s3.useWorkloadIdentity -}}
   {{- fail "app.s3.useWorkloadIdentity cannot be true when bundledDependencies.enabled=true (bundled MinIO requires static credentials)" -}}
 {{- end -}}
+{{- if .Values.app.s3.publicEndpoint -}}
+  {{- if regexMatch "[\";'\\s]" (trim .Values.app.s3.publicEndpoint) -}}
+    {{- fail "app.s3.publicEndpoint must not contain whitespace, quotes, or semicolons (used in Nginx CSP connect-src)" -}}
+  {{- end -}}
+{{- end -}}
 {{- if and .Values.ingress.enabled (not .Values.web.enabled) -}}
   {{- range .Values.ingress.hosts -}}
     {{- range .paths -}}

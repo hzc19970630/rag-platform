@@ -58,6 +58,8 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           env:
+            - name: APP_ENV
+              value: {{ .Values.app.env | quote }}
             - name: TABLEHOUSE_PORT
               value: {{ .Values.tablehouse.port | quote }}
             - name: HOME
@@ -70,6 +72,8 @@ spec:
               value: {{ .Values.app.s3.region | quote }}
             - name: S3_USE_TLS
               value: {{ ternary "false" (.Values.app.s3.useTls | toString) .Values.bundledDependencies.enabled | quote }}
+            - name: S3_USE_WORKLOAD_IDENTITY
+              value: {{ .Values.app.s3.useWorkloadIdentity | quote }}
             - name: S3_SSE_MODE
               value: {{ .Values.app.compliance.s3SseMode | quote }}
             - name: S3_SSE_KMS_KEY_ID

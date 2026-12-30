@@ -1,4 +1,5 @@
 import html.parser
+import io
 import re
 
 from . import shared as _shared
@@ -80,12 +81,28 @@ def _max_block_chars():
 
 
 def _decode_text(content):
+    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return content.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     for encoding in ("utf-8-sig", "gb18030"):
         try:
             return content.decode(encoding)
         except UnicodeDecodeError:
             continue
     return content.decode("utf-8", errors="replace")
+
+
+def _iter_lines(text):
+    # Stream lines lazily via StringIO to avoid materializing millions of str
+    # objects on newline-flood files before MAX_TOTAL_BLOCKS breaks the loop.
+    stream = io.StringIO(text, newline="")
+    while True:
+        line = stream.readline()
+        if not line:
+            break
+        yield line
 
 
 def parse_markdown(source, ocr_sink=None):
@@ -98,7 +115,7 @@ def parse_markdown(source, ocr_sink=None):
     truncated = False
     max_blocks = _max_total_blocks()
     max_chars = _max_block_chars()
-    for index, raw in enumerate(_decode_text(content).splitlines(keepends=True)):
+    for index, raw in enumerate(_iter_lines(_decode_text(content))):
         line = raw.rstrip("\r\n")
         if FENCE_RE.match(line):
             in_fence = not in_fence
@@ -153,7 +170,7 @@ def parse_text(source):
     truncated = False
     max_blocks = _max_total_blocks()
     max_chars = _max_block_chars()
-    for index, raw in enumerate(_decode_text(content).splitlines(keepends=True)):
+    for index, raw in enumerate(_iter_lines(_decode_text(content))):
         line = raw.rstrip("\r\n")
         stripped = line.strip()
         if stripped:
