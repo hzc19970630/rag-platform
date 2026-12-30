@@ -226,3 +226,38 @@ func TestTailAnswerStreamExitsCleanlyOnClientDisconnect(t *testing.T) {
 		t.Fatalf("handleRequestEvents on canceled context must not write error frame, got %q", body)
 	}
 }
+
+func TestTailAnswerStreamDefaultsZeroTailTimeoutAndSanitizesDBErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, service := tailFixture(t)
+	seededEvents(t, db)
+
+	// TailTimeoutSec == 0 must default to 180s instead of immediately timing out.
+	recorder := newLockedRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	stream := newSSEStream(ctx)
+	tailAnswerStream(context.Background(), service, authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "req-tail", 0, config.Config{
+		Answer: config.AnswerConfig{PollIntervalMS: 5, TailTimeoutSec: 0},
+	}, stream, nil)
+	stream.finish()
+	if body := recorder.String(); strings.Contains(body, tailTimeoutCode) || !strings.Contains(body, "event: complete") {
+		t.Fatalf("zero TailTimeoutSec should default to 180s and finish normally, got %q", body)
+	}
+
+	// Internal DB errors from ReplayEvents must be sanitized before emitting SSE error frame.
+	if err := db.Exec("DROP TABLE stream_events").Error; err != nil {
+		t.Fatalf("drop stream_events: %v", err)
+	}
+	errRec := newLockedRecorder()
+	errCtx, _ := gin.CreateTestContext(errRec)
+	errStream := newSSEStream(errCtx)
+	tailAnswerStream(context.Background(), service, authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "req-tail", 0, tailConfig(), errStream, nil)
+	errStream.finish()
+	errBody := errRec.String()
+	if !strings.Contains(errBody, `"code":"internal_error"`) {
+		t.Fatalf("expected sanitized internal_error SSE event, got %q", errBody)
+	}
+	if strings.Contains(errBody, "stream_events") || strings.Contains(errBody, "no such table") {
+		t.Fatalf("SSE error frame leaked raw SQL error: %q", errBody)
+	}
+}

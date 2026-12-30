@@ -7,10 +7,15 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/contracts/vectorindex"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
+	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -131,24 +136,235 @@ func TestDLPRuntimeAdapterOutputDLPActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.DLPPolicy{}); err != nil {
-		t.Fatalf("migrate dlp_policies: %v", err)
+	if err := db.AutoMigrate(
+		&models.Tenant{}, &models.User{}, &models.Membership{},
+		&models.KnowledgeBase{}, &models.DLPPolicy{}, &models.AuditLog{},
+	); err != nil {
+		t.Fatalf("migrate dlp tables: %v", err)
 	}
-	adapter := dlpRuntimeAdapter{service: dlp.NewService(db, nil)}
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "tenant-1", Name: "T1", CreatedAt: now})
+	db.Create(&models.User{ID: "admin-1", Email: "admin@t1.test", DisplayName: "Admin", CreatedAt: now})
+	db.Create(&models.Membership{TenantID: "tenant-1", UserID: "admin-1", Role: "admin", CreatedAt: now})
+	for _, kbID := range []string{"kb-1", "kb-2", "kb-3", "kb-4"} {
+		db.Create(&models.KnowledgeBase{ID: kbID, TenantID: "tenant-1", OwnerID: "admin-1", Name: kbID, CreatedAt: now, UpdatedAt: now})
+	}
+
+	dlpSvc := dlp.NewService(db, nil)
+	adapter := newDLPRuntimeAdapter(db, dlpSvc)
+	ctx := context.Background()
+	admin := authz.Principal{TenantID: "tenant-1", SubjectID: "admin-1"}
 
 	// No policies configured: delta streaming is safe.
-	if active, err := adapter.OutputDLPActive(context.Background(), "tenant-1", "kb-1"); err != nil || active {
+	if active, err := adapter.OutputDLPActive(ctx, "tenant-1", "kb-1"); err != nil || active {
 		t.Fatalf("no policy OutputDLPActive = (%v, %v), want (false, nil)", active, err)
 	}
 
-	// Enabled KB-specific override: fail closed and suppress raw delta streaming.
-	if err := db.Create(&models.DLPPolicy{
-		ID: "dlp-kb", TenantID: "tenant-1", KnowledgeBaseID: "kb-1",
-		Enabled: true, Mode: dlp.ModeMask, ApplyOnOutput: true,
-	}).Error; err != nil {
-		t.Fatalf("seed kb dlp policy: %v", err)
+	// Enabling KB-specific output DLP via UpsertPolicy invalidates cache immediately (zero 30s staleness).
+	if _, err := dlpSvc.UpsertPolicy(ctx, admin, dlp.UpsertInput{
+		KnowledgeBaseID: "kb-1", Enabled: true, Mode: dlp.ModeMask, ApplyOnOutput: true,
+	}); err != nil {
+		t.Fatalf("upsert kb-1 dlp policy: %v", err)
 	}
-	if active, err := adapter.OutputDLPActive(context.Background(), "tenant-1", "kb-1"); err != nil || !active {
-		t.Fatalf("enabled kb policy OutputDLPActive = (%v, %v), want (true, nil)", active, err)
+	if active, err := adapter.OutputDLPActive(ctx, "tenant-1", "kb-1"); err != nil || !active {
+		t.Fatalf("enabled kb-1 policy OutputDLPActive = (%v, %v), want (true, nil)", active, err)
+	}
+	// kb-2 has no override and no tenant default -> inactive (does NOT bleed from kb-1!).
+	if active, err := adapter.OutputDLPActive(ctx, "tenant-1", "kb-2"); err != nil || active {
+		t.Fatalf("kb-2 OutputDLPActive = (%v, %v), want (false, nil)", active, err)
+	}
+
+	// Tenant default with ApplyOnOutput=false must still return false for kb-3.
+	if _, err := dlpSvc.UpsertPolicy(ctx, admin, dlp.UpsertInput{
+		Enabled: true, Mode: dlp.ModeMask, ApplyOnIngest: true, ApplyOnOutput: false,
+	}); err != nil {
+		t.Fatalf("upsert tenant dlp policy: %v", err)
+	}
+	if active, err := adapter.OutputDLPActive(ctx, "tenant-1", "kb-3"); err != nil || active {
+		t.Fatalf("kb-3 with ApplyOnOutput=false = (%v, %v), want (false, nil)", active, err)
+	}
+
+	// Enabling ApplyOnOutput on tenant default immediately activates kb-3 while kb-4 override disables output.
+	if _, err := dlpSvc.UpsertPolicy(ctx, admin, dlp.UpsertInput{
+		Enabled: true, Mode: dlp.ModeMask, ApplyOnIngest: true, ApplyOnOutput: true,
+	}); err != nil {
+		t.Fatalf("enable tenant ApplyOnOutput: %v", err)
+	}
+	if _, err := dlpSvc.UpsertPolicy(ctx, admin, dlp.UpsertInput{
+		KnowledgeBaseID: "kb-4", Enabled: true, Mode: dlp.ModeMask, ApplyOnOutput: false,
+	}); err != nil {
+		t.Fatalf("upsert kb-4 override: %v", err)
+	}
+	if active, err := adapter.OutputDLPActive(ctx, "tenant-1", "kb-3"); err != nil || !active {
+		t.Fatalf("kb-3 after immediate tenant enable = (%v, %v), want (true, nil)", active, err)
+	}
+	if active, err := adapter.OutputDLPActive(ctx, "tenant-1", "kb-4"); err != nil || active {
+		t.Fatalf("kb-4 override ApplyOnOutput=false = (%v, %v), want (false, nil)", active, err)
+	}
+
+	// DB errors fail closed (true, err).
+	if err := db.Exec("DROP TABLE dlp_policies").Error; err != nil {
+		t.Fatalf("drop dlp_policies: %v", err)
+	}
+	if active, err := adapter.OutputDLPActive(ctx, "tenant-1", "kb-uncached"); err == nil || !active {
+		t.Fatalf("DB error OutputDLPActive = (%v, %v), want fail-closed (true, err)", active, err)
+	}
+}
+
+func TestBuildAuditChainSignerAndKMSRotationOptions(t *testing.T) {
+	// 1. Audit chain signer rotation: verify entry signed with old HMAC key and test AllowUnkeyedLegacy toggle.
+	oldSigner := persistence.NewAuditChainSigner("old-hmac-key-2025", "hmac-v1")
+	entryOld := models.AuditLog{
+		TenantID: "t1", ChainSeq: 1, PrevHash: persistence.GenesisAuditHash,
+		ActorID: "u1", Action: "login", ResourceType: "session", ResourceID: "s1", Allowed: true,
+		CreatedAt: time.Now().UTC(),
+	}
+	entryOld.EntryHash, entryOld.HashAlg, entryOld.HashKID = oldSigner.Sign(entryOld)
+
+	unkeyedSigner := persistence.NewAuditChainSigner("", "")
+	entryLegacy := models.AuditLog{
+		TenantID: "t1", ChainSeq: 1, PrevHash: persistence.GenesisAuditHash,
+		ActorID: "u1", Action: "login", ResourceType: "session", ResourceID: "s0", Allowed: true,
+		CreatedAt: time.Now().UTC(),
+	}
+	entryLegacy.EntryHash, entryLegacy.HashAlg, entryLegacy.HashKID = unkeyedSigner.Sign(entryLegacy)
+
+	compCfg := config.ComplianceConfig{
+		AuditHMACKey:                 "new-hmac-key-2026",
+		AuditHMACKID:                 "hmac-v2",
+		AuditHMACVerifyKeys:          "hmac-v1=old-hmac-key-2025",
+		AuditChainAllowUnkeyedLegacy: false,
+	}
+	optsStrict, err := buildAuditChainSignerOptions(compCfg, cryptoagile.ProfileStandard, nil)
+	if err != nil {
+		t.Fatalf("buildAuditChainSignerOptions(strict): %v", err)
+	}
+	strictSigner := persistence.NewAuditChainSignerWithOptions(optsStrict)
+	if ok, reason := strictSigner.VerifyEntry(entryOld); !ok {
+		t.Fatalf("rotated signer failed to verify pre-rotation HMAC entry: %s", reason)
+	}
+	if ok, reason := strictSigner.VerifyEntry(entryLegacy); ok || reason != "alg_downgrade_rejected" {
+		t.Fatalf("strict signer must reject unkeyed legacy row, got ok=%v reason=%q", ok, reason)
+	}
+
+	compCfg.AuditChainAllowUnkeyedLegacy = true
+	optsLegacy, err := buildAuditChainSignerOptions(compCfg, cryptoagile.ProfileStandard, nil)
+	if err != nil {
+		t.Fatalf("buildAuditChainSignerOptions(legacy): %v", err)
+	}
+	legacySigner := persistence.NewAuditChainSignerWithOptions(optsLegacy)
+	if ok, reason := legacySigner.VerifyEntry(entryLegacy); !ok {
+		t.Fatalf("allow-legacy signer failed to verify legacy sha256 entry: %s", reason)
+	}
+
+	// 2. KMS rotation options: SM2 previous signers unwrap DEK wrapped by rotated-out key.
+	_, prevPriv, _, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair prev: %v", err)
+	}
+	_, curPriv, _, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair cur: %v", err)
+	}
+	prevSigner, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{KeyID: "sm2-v1", PrivateKey: prevPriv})
+	if err != nil {
+		t.Fatalf("prev sm2 signer: %v", err)
+	}
+	curSigner, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{KeyID: "sm2-v2", PrivateKey: curPriv})
+	if err != nil {
+		t.Fatalf("cur sm2 signer: %v", err)
+	}
+	prevMgr, err := secrets.NewKeyManager(secrets.KMSOptions{Provider: secrets.KMSProviderSM2, SM2Signer: prevSigner})
+	if err != nil {
+		t.Fatalf("prev sm2 kms: %v", err)
+	}
+	dek := []byte("0123456789abcdef")
+	aad := []byte("v3-sm4:sm2")
+	wrapped, wrappedKID, err := prevMgr.WrapKey(context.Background(), dek, aad)
+	if err != nil {
+		t.Fatalf("WrapKey(prev): %v", err)
+	}
+
+	sm2KMSOpts, err := buildKMSOptions(config.ComplianceConfig{
+		KMSProvider:           secrets.KMSProviderSM2,
+		CryptoSM2PreviousKeys: "sm2-v1=" + prevPriv,
+		KMSTimeoutSec:         5,
+		KMSDEKCacheSec:        60,
+	}, curSigner)
+	if err != nil {
+		t.Fatalf("buildKMSOptions(sm2): %v", err)
+	}
+	curMgr, err := secrets.NewKeyManager(sm2KMSOpts)
+	if err != nil {
+		t.Fatalf("NewKeyManager(sm2): %v", err)
+	}
+	unwrapped, err := curMgr.UnwrapKey(context.Background(), wrapped, wrappedKID, aad)
+	if err != nil || string(unwrapped) != string(dek) {
+		t.Fatalf("rotated SM2 KMS failed to unwrap previous-key DEK: got %q err=%v", string(unwrapped), err)
+	}
+
+	// Vault and HTTP KMS rotation options map VaultDerived, VaultAllowedKeys, and HTTPAllowedKeys.
+	vaultOpts, err := buildKMSOptions(config.ComplianceConfig{
+		KMSProvider:         secrets.KMSProviderVault,
+		KMSVaultAddr:        "https://vault.example:8200",
+		KMSVaultToken:       "tok",
+		KMSVaultMount:       "transit",
+		KMSVaultKey:         "kek-v2",
+		KMSVaultDerived:     true,
+		KMSVaultAllowedKeys: []string{"kek-v1"},
+		KMSTimeoutSec:       5,
+	}, nil)
+	if err != nil {
+		t.Fatalf("buildKMSOptions(vault): %v", err)
+	}
+	if !vaultOpts.VaultDerived || len(vaultOpts.VaultAllowedKeys) != 1 || vaultOpts.VaultAllowedKeys[0] != "kek-v1" {
+		t.Fatalf("unexpected vault KMS options: %+v", vaultOpts)
+	}
+	if _, err := secrets.NewKeyManager(vaultOpts); err != nil {
+		t.Fatalf("NewKeyManager(vault): %v", err)
+	}
+
+	httpOpts, err := buildKMSOptions(config.ComplianceConfig{
+		KMSProvider:        secrets.KMSProviderHTTP,
+		KMSHTTPEndpoint:    "https://kms.example:8443",
+		KMSKeyID:           "http-v2",
+		KMSHTTPAllowedKeys: []string{"http-v1"},
+		KMSTimeoutSec:      5,
+	}, nil)
+	if err != nil {
+		t.Fatalf("buildKMSOptions(http): %v", err)
+	}
+	if len(httpOpts.HTTPAllowedKeys) != 1 || httpOpts.HTTPAllowedKeys[0] != "http-v1" {
+		t.Fatalf("unexpected http KMS options: %+v", httpOpts)
+	}
+	if _, err := secrets.NewKeyManager(httpOpts); err != nil {
+		t.Fatalf("NewKeyManager(http): %v", err)
+	}
+}
+
+func TestMergeIndexReportsPreservesLegacyChunksHistogramWhenVariantEmpty(t *testing.T) {
+	chunks := vectorindex.CheckReport{
+		Indexes:            []vectorindex.IndexStatus{{Name: "idx_chunks_emb", Dimension: 1024, Valid: true}},
+		DimensionHistogram: []vectorindex.DimensionCount{{Dimension: 1024, Count: 42}},
+	}
+	emptyVariant := vectorindex.EmbeddingIndexReport{
+		Indexes:            []vectorindex.IndexStatus{{Name: "idx_chunk_embeddings_1024", Dimension: 1024, Valid: true}},
+		DimensionHistogram: nil,
+	}
+	merged := mergeIndexReports(chunks, emptyVariant, nil)
+	if len(merged.Indexes) != 2 {
+		t.Fatalf("merged indexes = %d, want 2", len(merged.Indexes))
+	}
+	if len(merged.DimensionHistogram) != 1 || merged.DimensionHistogram[0].Dimension != 1024 || merged.DimensionHistogram[0].Count != 42 {
+		t.Fatalf("empty variant histogram wiped legacy chunks histogram: %+v", merged.DimensionHistogram)
+	}
+
+	populatedVariant := vectorindex.EmbeddingIndexReport{
+		Indexes:            []vectorindex.IndexStatus{{Name: "idx_chunk_embeddings_1536", Dimension: 1536, Valid: true}},
+		DimensionHistogram: []vectorindex.DimensionCount{{Dimension: 1536, Count: 99}},
+	}
+	mergedPopulated := mergeIndexReports(chunks, populatedVariant, nil)
+	if len(mergedPopulated.DimensionHistogram) != 1 || mergedPopulated.DimensionHistogram[0].Dimension != 1536 || mergedPopulated.DimensionHistogram[0].Count != 99 {
+		t.Fatalf("populated variant histogram should replace legacy histogram, got %+v", mergedPopulated.DimensionHistogram)
 	}
 }

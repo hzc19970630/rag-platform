@@ -65,19 +65,24 @@ func (c *adapterCache[T]) get(key string) (T, bool) {
 }
 
 func (c *adapterCache[T]) put(key string, value T) T {
+	var evicted []T
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if existing, ok := c.entries[key]; ok {
 		c.seq++
 		existing.lastUsed = c.seq
 		c.entries[key] = existing
+		c.mu.Unlock()
 		return existing.value
 	}
 	if len(c.entries) >= c.maxSize {
-		c.evictOldestHalfLocked()
+		evicted = c.evictOldestHalfLocked()
 	}
 	c.seq++
 	c.entries[key] = cachedAdapter[T]{value: value, lastUsed: c.seq}
+	c.mu.Unlock()
+	for _, item := range evicted {
+		closeEvictedAdapter(item)
+	}
 	return value
 }
 
@@ -87,7 +92,7 @@ func (c *adapterCache[T]) len() int {
 	return len(c.entries)
 }
 
-func (c *adapterCache[T]) evictOldestHalfLocked() {
+func (c *adapterCache[T]) evictOldestHalfLocked() []T {
 	type keyAge struct {
 		key      string
 		lastUsed uint64
@@ -103,8 +108,24 @@ func (c *adapterCache[T]) evictOldestHalfLocked() {
 	if evictCount < 1 && len(items) > 0 {
 		evictCount = 1
 	}
+	evicted := make([]T, 0, evictCount)
 	for i := 0; i < evictCount; i++ {
-		delete(c.entries, items[i].key)
+		if entry, ok := c.entries[items[i].key]; ok {
+			evicted = append(evicted, entry.value)
+			delete(c.entries, items[i].key)
+		}
+	}
+	return evicted
+}
+
+func closeEvictedAdapter(value any) {
+	switch closer := value.(type) {
+	case interface{ CloseIdleConnections() }:
+		closer.CloseIdleConnections()
+	case interface{ Close() error }:
+		_ = closer.Close()
+	case interface{ Close() }:
+		closer.Close()
 	}
 }
 
@@ -240,7 +261,7 @@ func (c *routingChatter) adapter(route modelregistry.ProviderRoute) (*llm.Remote
 		SupportsTools: &supportsTools, SupportsVision: &supportsVision,
 	}
 	if options.HealthURL == "" && route.Kind == modelregistry.ProviderKindOllama {
-		options.HealthURL = strings.TrimSuffix(route.BaseURL, "/v1") + "/api/tags"
+		options.HealthURL = strings.TrimSuffix(strings.TrimRight(route.BaseURL, "/"), "/v1") + "/api/tags"
 	}
 	adapter, err := llm.NewRemoteChatter(options)
 	if err != nil {

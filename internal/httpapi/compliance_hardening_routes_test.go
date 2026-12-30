@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,11 +79,12 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 		DB: db, Cipher: cipher, Authorization: authSvc, DLP: dlpSvc, BaseEgress: baseEgress, S3SSEMode: "s3",
 	})
 
+	metricsReg := observability.New()
 	cfg := config.Config{AppEnv: "test", Auth: config.AuthConfig{DevAuthEnabled: true}}
 	router := NewRouter(cfg)
 	RegisterRoutes(router, cfg, RouteDeps{
 		Identity: idSvc, Authorization: authSvc, Compliance: compSvc, DLP: dlpSvc,
-		Limiter: ratelimit.New(0), Metrics: observability.New(),
+		Limiter: ratelimit.New(0), Metrics: metricsReg,
 	}, slog.Default())
 
 	doReq := func(method, path string, userID string, body any) *httptest.ResponseRecorder {
@@ -234,5 +236,14 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &brokenResp)
 	if brokenResp.Valid || brokenResp.BrokenAtSeq != 1 {
 		t.Fatalf("expected broken chain at seq 1, got %+v", brokenResp)
+	}
+	counters, _ := metricsReg.Snapshot()["counters"].(map[string]int64)
+	if counters["audit_chain_verify_failures_total"] != 1 {
+		t.Fatalf("expected unlabeled audit_chain_verify_failures_total=1, got counters=%v", counters)
+	}
+	for metricKey := range counters {
+		if strings.Contains(metricKey, "audit_chain_verify_failures_total") && strings.Contains(metricKey, "t-fin") {
+			t.Fatalf("audit_chain_verify_failures_total must not carry raw tenant label: %q", metricKey)
+		}
 	}
 }

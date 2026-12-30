@@ -130,3 +130,47 @@ func TestContentUnavailableDoesNotEchoStorageKeys(t *testing.T) {
 		t.Fatalf("response is missing the stable code: %s", body)
 	}
 }
+
+func TestJSONTypeErrorDoesNotLeakGoStructNames(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	type secretInternalPayload struct {
+		SecretField string `json:"name"`
+	}
+	var payload secretInternalPayload
+	err := json.Unmarshal([]byte(`{"name": 12345}`), &payload)
+	if err == nil {
+		t.Fatal("expected UnmarshalTypeError")
+	}
+
+	router := gin.New()
+	router.POST("/probe", func(c *gin.Context) { writeError(c, err) })
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/probe", nil))
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "secretInternalPayload") || strings.Contains(body, "Go struct") {
+		t.Fatalf("JSON type error leaked Go struct internals: %s", body)
+	}
+	if !strings.Contains(body, "invalid JSON payload") {
+		t.Fatalf("expected generic invalid JSON payload message, got %s", body)
+	}
+}
+
+func TestSSEErrorDataSanitizesInternalErrors(t *testing.T) {
+	rawDBErr := errors.New(`pq: relation "secret_internal_table" does not exist`)
+	got := sseErrorData(rawDBErr)
+	if got["code"] != apperror.CodeInternal {
+		t.Fatalf("code = %v, want %s", got["code"], apperror.CodeInternal)
+	}
+	if msg, _ := got["message"].(string); strings.Contains(msg, "secret_internal_table") || msg == "" {
+		t.Fatalf("internal SSE error leaked or empty: %v", got)
+	}
+
+	dlp := sseErrorData(apperror.ErrDLPBlocked)
+	if dlp["code"] != apperror.CodeDLPBlocked {
+		t.Fatalf("dlp SSE code = %v, want %s", dlp["code"], apperror.CodeDLPBlocked)
+	}
+}

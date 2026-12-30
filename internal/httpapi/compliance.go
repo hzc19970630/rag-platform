@@ -39,7 +39,7 @@ func RegisterComplianceHardeningRoutes(protected *gin.RouterGroup, deps Complian
 			return
 		}
 		if !res.Valid && deps.Metrics != nil {
-			deps.Metrics.Inc("audit_chain_verify_failures_total", observability.Labels("tenant", res.TenantID))
+			deps.Metrics.Inc("audit_chain_verify_failures_total", nil)
 		}
 		c.JSON(http.StatusOK, views.AuditChainVerify(res))
 	})

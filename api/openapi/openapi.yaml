@@ -1849,6 +1849,13 @@ components:
         vectorSheets:
           type: integer
       type: object
+    DocumentIndexModeRequest:
+      properties:
+        mode:
+          type: string
+      required:
+        - mode
+      type: object
     DocumentOCRReview:
       properties:
         activeVisionModel:
@@ -8492,6 +8499,12 @@ paths:
           required: true
           schema:
             type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentIndexModeRequest'
+        required: true
       responses:
         "202":
           content:
@@ -12899,7 +12912,7 @@ security:
   - bearerAuth: []
   - sessionCookie: []
 servers:
-  - url: /api/v1
+  - url: /
 tags:
   - name: auth
   - name: identity

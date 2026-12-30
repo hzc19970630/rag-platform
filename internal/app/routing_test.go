@@ -353,3 +353,66 @@ func TestAdapterCacheKeyDistinguishesEndpointCapabilitiesAndCredentials(t *testi
 		}
 	}
 }
+
+type closeIdleSpy struct {
+	closedIdle int
+}
+
+func (s *closeIdleSpy) CloseIdleConnections() { s.closedIdle++ }
+
+type closeErrSpy struct {
+	closed int
+}
+
+func (s *closeErrSpy) Close() error { s.closed++; return nil }
+
+func TestAdapterCacheEvictionClosesIdleConnectionsAndOllamaHealthURLTrimsTrailingSlash(t *testing.T) {
+	idleCache := newAdapterCache[*closeIdleSpy](2)
+	s1 := &closeIdleSpy{}
+	s2 := &closeIdleSpy{}
+	s3 := &closeIdleSpy{}
+	idleCache.put("k1", s1)
+	idleCache.put("k2", s2)
+	idleCache.put("k3", s3)
+	if s1.closedIdle != 1 || s2.closedIdle != 0 || s3.closedIdle != 0 {
+		t.Fatalf("expected evicted adapter s1 to close idle connections, got s1=%d s2=%d s3=%d", s1.closedIdle, s2.closedIdle, s3.closedIdle)
+	}
+
+	closeCache := newAdapterCache[*closeErrSpy](2)
+	c1 := &closeErrSpy{}
+	c2 := &closeErrSpy{}
+	c3 := &closeErrSpy{}
+	closeCache.put("k1", c1)
+	closeCache.put("k2", c2)
+	closeCache.put("k3", c3)
+	if c1.closed != 1 || c2.closed != 0 || c3.closed != 0 {
+		t.Fatalf("expected evicted adapter c1 to Close(), got c1=%d c2=%d c3=%d", c1.closed, c2.closed, c3.closed)
+	}
+
+	// Ollama route with trailing slash (/v1/) must probe /api/tags, not /v1/api/tags.
+	var gotPath string
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ollamaSrv.Close()
+
+	rc := newRoutingChatter(&stubChatter{name: "deploy"}, staticRoutes{}, 5*time.Second)
+	adapter, err := rc.adapter(modelregistry.ProviderRoute{
+		ProviderID: "ollama-1",
+		Kind:       modelregistry.ProviderKindOllama,
+		BaseURL:    ollamaSrv.URL + "/v1/",
+		Model:      "qwen2.5",
+		Capability: model.CapabilityChat,
+		UpdatedAt:  time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("build ollama adapter: %v", err)
+	}
+	if err := adapter.Probe(context.Background()); err != nil {
+		t.Fatalf("ollama probe failed: %v", err)
+	}
+	if gotPath != "/api/tags" {
+		t.Fatalf("ollama health probe path = %q, want /api/tags", gotPath)
+	}
+}

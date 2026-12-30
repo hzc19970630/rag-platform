@@ -59,6 +59,7 @@ type Config struct {
 	// TablehouseURL enables the columnar table copy and query backend. Empty
 	// keeps block-only parsing and makes table queries return not_ready.
 	TablehouseURL             string
+	TablehouseAuthToken       string
 	TablehousePrefix          string
 	TablehouseQueryTimeoutSec int
 	S3Endpoint                string
@@ -323,6 +324,7 @@ func LoadFrom(lookup Lookup) Config {
 		RedisSentinelPassword:          value(lookup, "REDIS_SENTINEL_PASSWORD", ""),
 		DocreaderAddr:                  value(lookup, "DOCREADER_GRPC_ADDR", "docreader:50051"),
 		TablehouseURL:                  strings.TrimSpace(value(lookup, "TABLEHOUSE_URL", "")),
+		TablehouseAuthToken:            strings.TrimSpace(value(lookup, "TABLEHOUSE_AUTH_TOKEN", "")),
 		TablehousePrefix:               value(lookup, "TABLEHOUSE_S3_PREFIX", "tablehouse"),
 		TablehouseQueryTimeoutSec:      int(reader.positive("TABLEHOUSE_QUERY_TIMEOUT_SECONDS", 10)),
 		S3Endpoint:                     value(lookup, "S3_ENDPOINT", "minio:9000"),
@@ -445,29 +447,35 @@ func LoadFrom(lookup Lookup) Config {
 				defaultSSEMode = "sm4"
 			}
 			return ComplianceConfig{
-				CryptoProfile:             cryptoProfile,
-				CryptoSM2PrivateKey:       strings.TrimSpace(value(lookup, "CRYPTO_SM2_PRIVATE_KEY", "")),
-				CryptoSM2PublicKey:        strings.TrimSpace(value(lookup, "CRYPTO_SM2_PUBLIC_KEY", "")),
-				CryptoSM2KeyID:            strings.TrimSpace(value(lookup, "CRYPTO_SM2_KEY_ID", "sm2-v1")),
-				CryptoSM2VerifyKeys:       strings.TrimSpace(value(lookup, "CRYPTO_SM2_VERIFY_KEYS", "")),
-				KMSProvider:               strings.ToLower(strings.TrimSpace(value(lookup, "KMS_PROVIDER", "local"))),
-				KMSVaultAddr:              strings.TrimSpace(value(lookup, "KMS_VAULT_ADDR", "")),
-				KMSVaultToken:             strings.TrimSpace(value(lookup, "KMS_VAULT_TOKEN", "")),
-				KMSVaultMount:             strings.TrimSpace(value(lookup, "KMS_VAULT_MOUNT", "transit")),
-				KMSVaultKey:               strings.TrimSpace(value(lookup, "KMS_VAULT_KEY", "")),
-				KMSHTTPEndpoint:           strings.TrimSpace(value(lookup, "KMS_HTTP_ENDPOINT", "")),
-				KMSHTTPToken:              strings.TrimSpace(value(lookup, "KMS_HTTP_TOKEN", "")),
-				KMSKeyID:                  strings.TrimSpace(value(lookup, "KMS_KEY_ID", "")),
-				KMSTimeoutSec:             int(reader.positive("KMS_TIMEOUT_SECONDS", 5)),
-				KMSDEKCacheSec:            int(reader.nonNegative("KMS_DEK_CACHE_TTL_SECONDS", 60)),
-				S3SSEMode:                 strings.ToLower(strings.TrimSpace(value(lookup, "S3_SSE_MODE", defaultSSEMode))),
-				S3SSEKMSKeyID:             strings.TrimSpace(value(lookup, "S3_SSE_KMS_KEY_ID", "")),
-				AuditHMACKey:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KEY", "")),
-				AuditHMACKID:              strings.TrimSpace(value(lookup, "AUDIT_HMAC_KID", "hmac-v1")),
-				ModelEgressMode:           strings.ToLower(strings.TrimSpace(value(lookup, "MODEL_EGRESS_MODE", "off"))),
-				ModelEgressAllowlist:      listValue(lookup, "MODEL_EGRESS_ALLOWLIST", nil),
-				ModelEgressDenyPrivateIPs: reader.boolean("MODEL_EGRESS_DENY_PRIVATE_IPS", false),
-				ModelEgressRequireHTTPS:   reader.boolean("MODEL_EGRESS_REQUIRE_HTTPS", false),
+				CryptoProfile:                cryptoProfile,
+				CryptoSM2PrivateKey:          strings.TrimSpace(value(lookup, "CRYPTO_SM2_PRIVATE_KEY", "")),
+				CryptoSM2PublicKey:           strings.TrimSpace(value(lookup, "CRYPTO_SM2_PUBLIC_KEY", "")),
+				CryptoSM2KeyID:               strings.TrimSpace(value(lookup, "CRYPTO_SM2_KEY_ID", "sm2-v1")),
+				CryptoSM2VerifyKeys:          strings.TrimSpace(value(lookup, "CRYPTO_SM2_VERIFY_KEYS", "")),
+				CryptoSM2PreviousKeys:        strings.TrimSpace(value(lookup, "CRYPTO_SM2_PREVIOUS_KEYS", "")),
+				KMSProvider:                  strings.ToLower(strings.TrimSpace(value(lookup, "KMS_PROVIDER", "local"))),
+				KMSVaultAddr:                 strings.TrimSpace(value(lookup, "KMS_VAULT_ADDR", "")),
+				KMSVaultToken:                strings.TrimSpace(value(lookup, "KMS_VAULT_TOKEN", "")),
+				KMSVaultMount:                strings.TrimSpace(value(lookup, "KMS_VAULT_MOUNT", "transit")),
+				KMSVaultKey:                  strings.TrimSpace(value(lookup, "KMS_VAULT_KEY", "")),
+				KMSVaultDerived:              reader.boolean("KMS_VAULT_DERIVED", false),
+				KMSVaultAllowedKeys:          splitValue(lookup, "KMS_VAULT_ALLOWED_KEYS", nil),
+				KMSHTTPEndpoint:              strings.TrimSpace(value(lookup, "KMS_HTTP_ENDPOINT", "")),
+				KMSHTTPToken:                 strings.TrimSpace(value(lookup, "KMS_HTTP_TOKEN", "")),
+				KMSHTTPAllowedKeys:           splitValue(lookup, "KMS_HTTP_ALLOWED_KEYS", nil),
+				KMSKeyID:                     strings.TrimSpace(value(lookup, "KMS_KEY_ID", "")),
+				KMSTimeoutSec:                int(reader.positive("KMS_TIMEOUT_SECONDS", 5)),
+				KMSDEKCacheSec:               int(reader.nonNegative("KMS_DEK_CACHE_TTL_SECONDS", 60)),
+				S3SSEMode:                    strings.ToLower(strings.TrimSpace(value(lookup, "S3_SSE_MODE", defaultSSEMode))),
+				S3SSEKMSKeyID:                strings.TrimSpace(value(lookup, "S3_SSE_KMS_KEY_ID", "")),
+				AuditHMACKey:                 strings.TrimSpace(value(lookup, "AUDIT_HMAC_KEY", "")),
+				AuditHMACKID:                 strings.TrimSpace(value(lookup, "AUDIT_HMAC_KID", "hmac-v1")),
+				AuditHMACVerifyKeys:          strings.TrimSpace(value(lookup, "AUDIT_HMAC_VERIFY_KEYS", "")),
+				AuditChainAllowUnkeyedLegacy: reader.boolean("AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY", false),
+				ModelEgressMode:              strings.ToLower(strings.TrimSpace(value(lookup, "MODEL_EGRESS_MODE", "off"))),
+				ModelEgressAllowlist:         listValue(lookup, "MODEL_EGRESS_ALLOWLIST", nil),
+				ModelEgressDenyPrivateIPs:    reader.boolean("MODEL_EGRESS_DENY_PRIVATE_IPS", false),
+				ModelEgressRequireHTTPS:      reader.boolean("MODEL_EGRESS_REQUIRE_HTTPS", false),
 			}
 		}(),
 	}
@@ -593,6 +601,9 @@ func (c Config) validateProductionCredentials(component string) error {
 		}
 		if err := validateProductionConnectorKeyring(c.Connector.EncryptionKeys); err != nil {
 			return err
+		}
+		if strings.TrimSpace(c.TablehouseAuthToken) != "" && isRepositoryDefaultSecret(c.TablehouseAuthToken) {
+			return fmt.Errorf("TABLEHOUSE_AUTH_TOKEN must not use a repository default value in production")
 		}
 	}
 	for _, candidate := range []struct {

@@ -54,6 +54,11 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 	if localLoginLimit <= 0 {
 		localLoginLimit = 5
 	}
+	const defaultAuthEndpointRateLimit = 30
+	authEndpointLimit := defaultAuthEndpointRateLimit
+	if cfg.Limits.RateLimitPerMinute > 0 && cfg.Limits.RateLimitPerMinute < authEndpointLimit {
+		authEndpointLimit = cfg.Limits.RateLimitPerMinute
+	}
 	localAuthLimiter := mw.Limiter
 	if localAuthLimiter == nil {
 		localAuthLimiter = ratelimit.New(localLoginLimit)
@@ -77,6 +82,12 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			writeError(c, apperror.ErrNotFound)
 			return
 		}
+		ip := clientIP(c)
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("oidc_login:ip:"+ip, authEndpointLimit); !allowed {
+			logger.Warn("oidc_login_rate_limited", "ip", ip)
+			writeRateLimited(c, retryAfter)
+			return
+		}
 		authorizationURL, state, nonce, verifier, err := deps.Identity.BeginOIDC(c.Request.Context())
 		if err != nil {
 			writeError(c, err)
@@ -88,13 +99,19 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.Redirect(http.StatusFound, authorizationURL)
 	})
 	auth.GET("/callback", func(c *gin.Context) {
+		ip := clientIP(c)
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("oidc_callback:ip:"+ip, authEndpointLimit); !allowed {
+			logger.Warn("oidc_callback_rate_limited", "ip", ip)
+			writeRateLimited(c, retryAfter)
+			return
+		}
 		stateCookie, _ := c.Cookie(oidcStateCookie)
 		nonce, _ := c.Cookie(oidcNonceCookie)
 		verifier, _ := c.Cookie(oidcVerifierCookie)
 		clearCookie(c, cfg, oidcStateCookie)
 		clearCookie(c, cfg, oidcNonceCookie)
 		clearCookie(c, cfg, oidcVerifierCookie)
-		if stateCookie == "" || c.Query("state") != stateCookie {
+		if strings.TrimSpace(stateCookie) == "" || strings.TrimSpace(nonce) == "" || strings.TrimSpace(verifier) == "" || c.Query("state") != stateCookie {
 			redirectAuthError(c, cfg, "state_mismatch")
 			return
 		}
@@ -102,7 +119,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			redirectAuthError(c, cfg, providerError)
 			return
 		}
-		result, err := deps.Identity.CompleteOIDC(c.Request.Context(), c.Query("code"), verifier, nonce, c.Request.UserAgent(), clientIP(c))
+		result, err := deps.Identity.CompleteOIDC(c.Request.Context(), c.Query("code"), verifier, nonce, c.Request.UserAgent(), ip)
 		if err != nil {
 			logger.Warn("oidc_callback_failed", "error", err)
 			redirectAuthError(c, cfg, "oidc_callback_failed")
@@ -246,6 +263,12 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.JSON(http.StatusOK, views.DevLogin(result))
 	})
 	auth.POST("/refresh", func(c *gin.Context) {
+		ip := clientIP(c)
+		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("auth_refresh:ip:"+ip, authEndpointLimit); !allowed {
+			logger.Warn("auth_refresh_rate_limited", "ip", ip)
+			writeRateLimited(c, retryAfter)
+			return
+		}
 		raw := bearerToken(c)
 		if raw == "" {
 			raw, _ = c.Cookie(cfg.Auth.CookieName)

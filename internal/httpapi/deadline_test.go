@@ -99,6 +99,15 @@ func TestRouteDeadlineBudgets(t *testing.T) {
 	if budget, ok := routeDeadline(http.MethodGet, "/api/v1/documents/:id/preview"); !ok || budget != transferDeadline {
 		t.Fatalf("preview budget = %s ok=%v, want %s", budget, ok, transferDeadline)
 	}
+	for _, exportPath := range []string{
+		"/api/v1/ediscovery/exports/:id/download",
+		"/api/v1/access-reviews/export",
+		"/api/v1/provenance/answers/:messageId/export",
+	} {
+		if budget, ok := routeDeadline(http.MethodGet, exportPath); !ok || budget != 5*time.Minute {
+			t.Fatalf("export route %s budget = %s ok=%v, want 5m", exportPath, budget, ok)
+		}
+	}
 	if _, ok := routeDeadline(http.MethodGet, "/api/v1/unknown"); ok {
 		t.Fatalf("unlisted route must fall back to the default budget")
 	}

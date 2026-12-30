@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -61,7 +62,7 @@ func NewRouterWithChecks(cfg config.Config, logger *slog.Logger, registry *obser
 		_ = r.SetTrustedProxies(nil)
 	}
 	r.Use(gin.CustomRecovery(func(c *gin.Context, recovered any) {
-		logger.Error("http_panic", "path", c.Request.URL.Path, "panic", recovered)
+		logger.Error("http_panic", "path", c.Request.URL.Path, "panic", recovered, "stack", string(debug.Stack()))
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "internal_server_error"})
 	}), securityHeadersMiddleware(), requestIDMiddleware(), tracingMiddleware(), corsMiddleware(cfg), requestLogger(logger), metricsMiddleware(registry), csrfProtection(cfg), requestBodyLimitForConfig(cfg, maxJSONRequestBodyBytes), requestDeadline(cfg))
 
@@ -154,14 +155,16 @@ func corsMiddleware(cfg config.Config) gin.HandlerFunc {
 	}
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
+		if origin != "" {
+			c.Header("Vary", "Origin")
+		}
 		if origin != "" && corsOriginAllowed(origin, c.Request.Host, cfg) {
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Access-Control-Allow-Credentials", "true")
-			c.Header("Vary", "Origin")
+			c.Header("Access-Control-Allow-Headers", allowHeaders)
+			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id, X-Audit-Export-SHA256, X-Audit-Export-Digest-Alg, X-Audit-Export-Digest, X-Audit-Export-Signature, X-Audit-Export-Algorithm, X-Audit-Export-Key-ID, X-Audit-Export-Count, X-Audit-Chain-Head-Seq, X-Audit-Chain-Head-Hash, X-Audit-Export-Truncated, X-Provenance-Format, X-Provenance-SHA256, X-Provenance-Digest-Alg, X-Provenance-Digest, X-Provenance-Signature, X-Provenance-Algorithm, X-Provenance-Key-ID, X-Provenance-Node-Count, X-Provenance-Generated-At")
 		}
-		c.Header("Access-Control-Allow-Headers", allowHeaders)
-		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		c.Header("Access-Control-Expose-Headers", "Content-Disposition, X-Bundle-SHA256, X-Request-ID, X-Trace-ID, Mcp-Session-Id, X-Audit-Export-SHA256, X-Audit-Export-Digest-Alg, X-Audit-Export-Digest, X-Audit-Export-Signature, X-Audit-Export-Algorithm, X-Audit-Export-Key-ID, X-Audit-Export-Count, X-Audit-Chain-Head-Seq, X-Audit-Chain-Head-Hash, X-Audit-Export-Truncated, X-Provenance-Format, X-Provenance-SHA256, X-Provenance-Digest-Alg, X-Provenance-Digest, X-Provenance-Signature, X-Provenance-Algorithm, X-Provenance-Key-ID, X-Provenance-Node-Count, X-Provenance-Generated-At")
 		if c.Request.Method == http.MethodOptions {
 			c.Status(http.StatusNoContent)
 			c.Abort()
@@ -268,19 +271,24 @@ func requestDeadline(cfg config.Config) gin.HandlerFunc {
 const (
 	// uploadDeadline matches the API server's five-minute body-read window.
 	uploadDeadline = 5 * time.Minute
+	// exportDeadline covers compliance/provenance/eDiscovery archive exports.
+	exportDeadline = 5 * time.Minute
 	// transferDeadline covers preview/download blobs and export-style scans.
 	transferDeadline = 2 * time.Minute
 )
 
 var routeDeadlines = map[string]time.Duration{
-	"POST /api/v1" + documentUploadPath:              uploadDeadline,
-	"POST /api/v1/uploads/:id/complete":              transferDeadline,
-	"GET /api/v1/documents/:id/preview":              transferDeadline,
-	"GET /api/v1/audit":                              transferDeadline,
-	"POST /api/v1/audit/verify":                      transferDeadline,
-	"GET /api/v1/audit/export":                       transferDeadline,
-	"POST /api/v1/compliance/kms/rotate-credentials": transferDeadline,
-	"POST /api/v1/ops/reconcile":                     transferDeadline,
+	"POST /api/v1" + documentUploadPath:                uploadDeadline,
+	"POST /api/v1/uploads/:id/complete":                transferDeadline,
+	"GET /api/v1/documents/:id/preview":                transferDeadline,
+	"GET /api/v1/audit":                                transferDeadline,
+	"POST /api/v1/audit/verify":                        transferDeadline,
+	"GET /api/v1/audit/export":                         transferDeadline,
+	"POST /api/v1/compliance/kms/rotate-credentials":   transferDeadline,
+	"POST /api/v1/ops/reconcile":                       transferDeadline,
+	"GET /api/v1/ediscovery/exports/:id/download":      exportDeadline,
+	"GET /api/v1/access-reviews/export":                exportDeadline,
+	"GET /api/v1/provenance/answers/:messageId/export": exportDeadline,
 }
 
 // routeDeadline returns the budget for one method+route. A zero budget with ok

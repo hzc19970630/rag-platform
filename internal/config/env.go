@@ -58,6 +58,8 @@ var repositoryDefaultSecrets = map[string]struct{}{
 	"change-me-local-only":                           {},
 	"change-me-app":                                  {},
 	"change-me-maintenance":                          {},
+	"change-me-tablehouse-local-only":                {},
+	"ha-tablehouse-secret-change-me":                 {},
 	// .env.example CONNECTOR_ENCRYPTION_KEY placeholder (lowercased for lookup;
 	// standard base64, unpadded base64, and 64-char hex encodings of the same 32-byte key).
 	"mdeymzq1njc4owfiy2rlzjaxmjm0nty3odlhymnkzwy=":                     {},

@@ -86,7 +86,7 @@ func Generate() ([]byte, error) {
 				"contracts/httpapi; every Gin business route must have a matching entry there\n" +
 				"(see openapi_test.go).",
 		},
-		"servers":  []any{map[string]any{"url": "/api/v1"}},
+		"servers":  []any{map[string]any{"url": "/"}},
 		"security": []any{map[string]any{"bearerAuth": []string{}}, map[string]any{"sessionCookie": []string{}}},
 		"tags":     tags,
 		"components": map[string]any{

@@ -376,7 +376,11 @@ func TestLDAPLoginRateLimitingAndRedirectAuthErrorEscaping(t *testing.T) {
 	}
 
 	// 2. redirectAuthError must URL-escape provider error parameter to prevent query injection.
-	injected := authRequest(t, router, http.MethodGet, "/api/v1/auth/callback?state=abc&error=access_denied%26next%3Dhttps://evil.test", "", &http.Cookie{Name: oidcStateCookie, Value: "abc"})
+	injected := authRequest(t, router, http.MethodGet, "/api/v1/auth/callback?state=abc&error=access_denied%26next%3Dhttps://evil.test", "",
+		&http.Cookie{Name: oidcStateCookie, Value: "abc"},
+		&http.Cookie{Name: oidcNonceCookie, Value: "nonce"},
+		&http.Cookie{Name: oidcVerifierCookie, Value: "verifier"},
+	)
 	if injected.Code != http.StatusFound {
 		t.Fatalf("callback status = %d, want 302", injected.Code)
 	}
@@ -425,23 +429,41 @@ func TestSyncAskIdempotentRetryStreamsRecordedAnswer(t *testing.T) {
 }
 
 func TestRouterCORSDevHeadersAndRequestIDResponseHeader(t *testing.T) {
-	// Production / DevAuthEnabled=false must NOT expose X-Dev-User-ID or X-Dev-Tenant-ID.
-	prodRouter := NewRouter(config.Config{AppEnv: "production", Auth: config.AuthConfig{DevAuthEnabled: false}})
-	prodRec := httptest.NewRecorder()
-	prodRouter.ServeHTTP(prodRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	allowProd := prodRec.Header().Get("Access-Control-Allow-Headers")
-	if strings.Contains(allowProd, "X-Dev-User-ID") || strings.Contains(allowProd, "X-Dev-Tenant-ID") {
-		t.Fatalf("production CORS must not include dev headers: %q", allowProd)
+	// Production / DevAuthEnabled=false allows configured WebPublicURL origin
+	// without exposing X-Dev-User-ID or X-Dev-Tenant-ID, and omits CORS headers
+	// when Origin is absent or disallowed.
+	prodRouter := NewRouter(config.Config{
+		AppEnv:       "production",
+		WebPublicURL: "https://app.example.com",
+		Auth:         config.AuthConfig{DevAuthEnabled: false},
+	})
+	prodNoOrigin := httptest.NewRecorder()
+	prodRouter.ServeHTTP(prodNoOrigin, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if got := prodNoOrigin.Header().Get("Access-Control-Allow-Headers"); got != "" {
+		t.Fatalf("no-origin request must not emit Access-Control-Allow-Headers: %q", got)
 	}
 	// X-Request-ID must be generated and written when absent.
-	genID := prodRec.Header().Get("X-Request-ID")
+	genID := prodNoOrigin.Header().Get("X-Request-ID")
 	if genID == "" {
 		t.Fatal("expected generated X-Request-ID response header when caller omitted it")
 	}
 
-	// DevAuthEnabled=true in development includes X-Dev-* headers and echoes caller X-Request-ID.
+	prodAllowedReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	prodAllowedReq.Header.Set("Origin", "https://app.example.com:443")
+	prodRec := httptest.NewRecorder()
+	prodRouter.ServeHTTP(prodRec, prodAllowedReq)
+	if got := prodRec.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com:443" {
+		t.Fatalf("production allowed WebPublicURL origin = %q, want https://app.example.com:443", got)
+	}
+	allowProd := prodRec.Header().Get("Access-Control-Allow-Headers")
+	if allowProd == "" || strings.Contains(allowProd, "X-Dev-User-ID") || strings.Contains(allowProd, "X-Dev-Tenant-ID") {
+		t.Fatalf("production CORS must emit headers without dev headers: %q", allowProd)
+	}
+
+	// DevAuthEnabled=true in development includes X-Dev-* headers for allowed origins and echoes caller X-Request-ID.
 	devRouter := NewRouter(config.Config{AppEnv: "development", Auth: config.AuthConfig{DevAuthEnabled: true}})
 	devReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	devReq.Header.Set("Origin", "http://localhost:5173")
 	devReq.Header.Set("X-Request-ID", "client-req-42")
 	devRec := httptest.NewRecorder()
 	devRouter.ServeHTTP(devRec, devReq)

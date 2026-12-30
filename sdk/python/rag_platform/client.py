@@ -203,8 +203,10 @@ class RagClient:
     ) -> Any:
         method, path = OPERATIONS[operation]
         url = self._url(self._format_path(path, path_args))
-        headers = self._headers("application/json")
-        retryable = method.upper() in _RETRYABLE_METHODS
+        normalized_method = method.upper()
+        has_body = json is not None and normalized_method not in ("GET", "HEAD")
+        headers = self._headers("application/json", has_body=has_body)
+        retryable = normalized_method in _RETRYABLE_METHODS
         max_attempts = (self._max_retries + 1) if retryable else 1
 
         for attempt in range(max_attempts):
@@ -213,7 +215,7 @@ class RagClient:
                     method,
                     url,
                     headers=headers,
-                    json=json,
+                    json=json if has_body else None,
                     params=params,
                 )
             except httpx.TransportError:
@@ -246,8 +248,10 @@ class RagClient:
     ) -> None:
         method, path = OPERATIONS[operation]
         url = self._url(self._format_path(path, path_args))
-        headers = self._headers("text/event-stream")
-        retryable = method.upper() in _RETRYABLE_METHODS
+        normalized_method = method.upper()
+        has_body = json is not None and normalized_method not in ("GET", "HEAD")
+        headers = self._headers("text/event-stream", has_body=has_body)
+        retryable = normalized_method in _RETRYABLE_METHODS
         max_attempts = (self._max_retries + 1) if retryable else 1
 
         for attempt in range(max_attempts):
@@ -258,7 +262,7 @@ class RagClient:
                     method,
                     url,
                     headers=headers,
-                    json=json,
+                    json=json if has_body else None,
                     params=params,
                 ) as response:
                     if response.status_code >= 300:
@@ -273,6 +277,13 @@ class RagClient:
                             response.read()
                             self._decode_error(response)
                     else:
+                        content_type = response.headers.get("content-type", "")
+                        if "text/event-stream" not in content_type.lower():
+                            raise RagApiError(
+                                response.status_code,
+                                "invalid_content_type",
+                                f"expected an event stream, got {content_type!r}",
+                            )
                         stream_started = True
                         for event in _iter_sse(response.iter_lines()):
                             handle(event)
@@ -292,12 +303,14 @@ class RagClient:
         escaped = {key: urllib.parse.quote(str(value), safe="") for key, value in path_args.items()}
         return path.format(**escaped)
 
-    def _headers(self, accept: str) -> dict[str, str]:
-        return {
+    def _headers(self, accept: str, *, has_body: bool = False) -> dict[str, str]:
+        headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Accept": accept,
-            "Content-Type": "application/json",
         }
+        if has_body:
+            headers["Content-Type"] = "application/json"
+        return headers
 
     def _url(self, path: str) -> str:
         return f"{self.base_url}{path}"

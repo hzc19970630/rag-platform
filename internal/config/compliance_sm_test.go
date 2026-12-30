@@ -190,3 +190,106 @@ func TestComplianceEnforceValidatesHealthAndKMSURLs(t *testing.T) {
 		t.Fatalf("expected malformed KMS_HTTP_ENDPOINT error, got %v", err)
 	}
 }
+
+func TestComplianceKeyRotationAuditLegacyAndTablehouseTokenConfig(t *testing.T) {
+	_, privHex1, _, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair 1: %v", err)
+	}
+	_, privHex2, _, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair 2: %v", err)
+	}
+	_, activePrivHex, activePubHex, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair active: %v", err)
+	}
+
+	env := map[string]string{
+		"AUDIT_HMAC_KEY":                   "current-audit-hmac-secret-value-2026",
+		"AUDIT_HMAC_KID":                   "hmac-v3",
+		"AUDIT_HMAC_VERIFY_KEYS":           "hmac-v1=old-secret-one; hmac-v2=old-secret-two",
+		"AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY": "true",
+		"KMS_VAULT_ALLOWED_KEYS":           "rag-kek-v1, rag-kek-v2",
+		"KMS_VAULT_DERIVED":                "true",
+		"KMS_HTTP_ALLOWED_KEYS":            "http-kek-v1,http-kek-v2",
+		"CRYPTO_PROFILE":                   "sm",
+		"CRYPTO_SM2_KEY_ID":                "sm2-v3",
+		"CRYPTO_SM2_PRIVATE_KEY":           activePrivHex,
+		"CRYPTO_SM2_PUBLIC_KEY":            activePubHex,
+		"CRYPTO_SM2_PREVIOUS_KEYS":         "sm2-v1=" + privHex1 + "," + privHex2,
+		"KMS_PROVIDER":                     "sm2",
+		"TABLEHOUSE_AUTH_TOKEN":            "th-secret-token",
+	}
+	cfg := LoadFrom(lookupFrom(env))
+
+	if cfg.TablehouseAuthToken != "th-secret-token" {
+		t.Fatalf("TablehouseAuthToken = %q, want th-secret-token", cfg.TablehouseAuthToken)
+	}
+	if !cfg.Compliance.AuditChainAllowUnkeyedLegacy {
+		t.Fatal("AuditChainAllowUnkeyedLegacy = false, want true")
+	}
+	if !cfg.Compliance.KMSVaultDerived {
+		t.Fatal("KMSVaultDerived = false, want true")
+	}
+	if len(cfg.Compliance.KMSVaultAllowedKeys) != 2 || cfg.Compliance.KMSVaultAllowedKeys[0] != "rag-kek-v1" || cfg.Compliance.KMSVaultAllowedKeys[1] != "rag-kek-v2" {
+		t.Fatalf("KMSVaultAllowedKeys = %#v", cfg.Compliance.KMSVaultAllowedKeys)
+	}
+	if len(cfg.Compliance.KMSHTTPAllowedKeys) != 2 || cfg.Compliance.KMSHTTPAllowedKeys[0] != "http-kek-v1" || cfg.Compliance.KMSHTTPAllowedKeys[1] != "http-kek-v2" {
+		t.Fatalf("KMSHTTPAllowedKeys = %#v", cfg.Compliance.KMSHTTPAllowedKeys)
+	}
+	verifyKeys, err := ParseAuditHMACVerifyKeys(cfg.Compliance.AuditHMACVerifyKeys)
+	if err != nil {
+		t.Fatalf("ParseAuditHMACVerifyKeys: %v", err)
+	}
+	if string(verifyKeys["hmac-v1"]) != "old-secret-one" || string(verifyKeys["hmac-v2"]) != "old-secret-two" {
+		t.Fatalf("unexpected verifyKeys: %#v", verifyKeys)
+	}
+	prevSigners, err := ParseSM2PreviousSigners(cfg.Compliance.CryptoSM2PreviousKeys)
+	if err != nil {
+		t.Fatalf("ParseSM2PreviousSigners: %v", err)
+	}
+	if len(prevSigners) != 2 || prevSigners[0].KeyID() != "sm2-v1" || prevSigners[1].KeyID() != "sm2-prev-2" || !prevSigners[0].CanSign() || !prevSigners[1].CanSign() {
+		t.Fatalf("unexpected prevSigners: %#v", prevSigners)
+	}
+	if err := cfg.Compliance.Validate("production", ChatConfig{}, EmbeddingConfig{}, RerankConfig{}); err != nil {
+		t.Fatalf("valid SM2 key-rotation config rejected: %v", err)
+	}
+
+	// Default AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY must be false.
+	defaultCfg := LoadFrom(func(string) (string, bool) { return "", false })
+	if defaultCfg.Compliance.AuditChainAllowUnkeyedLegacy {
+		t.Fatal("default AuditChainAllowUnkeyedLegacy must be false")
+	}
+
+	// Malformed AUDIT_HMAC_VERIFY_KEYS must fail without leaking secret material.
+	secretSentinel := "SUPER_SECRET_AUDIT_VERIFY_DO_NOT_LEAK"
+	if _, err := ParseAuditHMACVerifyKeys("missing_equals_" + secretSentinel); err == nil || strings.Contains(err.Error(), secretSentinel) {
+		t.Fatalf("expected error without leaking secret, got %v", err)
+	}
+	if _, err := ParseAuditHMACVerifyKeys("v1=a,v1=b"); err == nil {
+		t.Fatal("expected duplicate AUDIT_HMAC_VERIFY_KEYS error")
+	}
+
+	// Malformed CRYPTO_SM2_PREVIOUS_KEYS must fail without leaking raw private key.
+	sm2Sentinel := "SECRET_PREV_SM2_KEY_DO_NOT_LEAK"
+	if _, err := ParseSM2PreviousSigners("sm2-v0=" + sm2Sentinel); err == nil || strings.Contains(err.Error(), sm2Sentinel) {
+		t.Fatalf("expected SM2 previous key parse error without leaking key, got %v", err)
+	}
+
+	// Vault and HTTP invalid allowed keys fail ComplianceConfig.Validate.
+	badVaultAllowed := ComplianceConfig{
+		KMSProvider: "vault", KMSVaultAddr: "https://vault.example:8200", KMSVaultToken: "tok",
+		KMSVaultKey: "kek", KMSVaultAllowedKeys: []string{"../escape"}, KMSTimeoutSec: 5,
+	}
+	if err := badVaultAllowed.Validate("development", ChatConfig{}, EmbeddingConfig{}, RerankConfig{}); err == nil {
+		t.Fatal("expected invalid KMS_VAULT_ALLOWED_KEYS to fail validation")
+	}
+	badHTTPAllowed := ComplianceConfig{
+		KMSProvider: "http", KMSHTTPEndpoint: "https://kms.example:8443",
+		KMSHTTPAllowedKeys: []string{"bad key with spaces"}, KMSTimeoutSec: 5,
+	}
+	if err := badHTTPAllowed.Validate("development", ChatConfig{}, EmbeddingConfig{}, RerankConfig{}); err == nil {
+		t.Fatal("expected invalid KMS_HTTP_ALLOWED_KEYS to fail validation")
+	}
+}

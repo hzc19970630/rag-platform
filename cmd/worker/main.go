@@ -459,13 +459,18 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 	m.purgeRetentionTables(ctx)
 	m.runConnectorAndAnswerSweeps(ctx)
 
+	if application.Embeddings != nil {
+		if requeued, err := application.Embeddings.ReconcileStalled(ctx, 5*time.Minute); err != nil {
+			logger.Error("embedding_migration_reconcile_failed", "error", err)
+		} else if requeued > 0 {
+			logger.Info("embedding_migrations_reconciled", "requeued", requeued)
+		}
+	}
+
 	report, err := application.Ingestion.Reconcile(ctx, m.staleAfter)
 	if err != nil {
 		logger.Error("maintenance_reconcile_failed", "error", err)
-		return
-	}
-	m.runProjectionAndIdentityPasses(ctx)
-	if report.DocumentsRepaired+report.VersionsRepaired+int64(report.StagesRequeued+report.PipelinesCancelled)+report.InboxesExpired+report.DeadLettersResolved > 0 {
+	} else if report.DocumentsRepaired+report.VersionsRepaired+int64(report.StagesRequeued+report.PipelinesCancelled)+report.InboxesExpired+report.DeadLettersResolved > 0 {
 		logger.Info("maintenance_reconcile_complete",
 			"documents_repaired", report.DocumentsRepaired,
 			"versions_repaired", report.VersionsRepaired,
@@ -475,6 +480,7 @@ func (m *maintenanceRunner) tick(ctx context.Context) {
 			"dead_letters_resolved", report.DeadLettersResolved,
 		)
 	}
+	m.runProjectionAndIdentityPasses(ctx)
 }
 
 func (m *maintenanceRunner) purgeRetentionTables(ctx context.Context) {

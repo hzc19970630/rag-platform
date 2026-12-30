@@ -19,12 +19,14 @@ import (
 	"sync"
 	"time"
 
+	contract "github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/transport/mcpserver"
 )
 
 const (
-	maxResourceCountPages = 5
-	maxJSONResponseBytes  = 16 << 20
+	maxResourceCountPages   = 5
+	maxJSONResponseBytes    = 16 << 20
+	defaultIdentityCacheTTL = 60 * time.Second
 )
 
 var (
@@ -73,9 +75,12 @@ type apiClient struct {
 	http        *http.Client
 	streamHTTP  *http.Client
 
-	meMu     sync.Mutex
-	meLoaded bool
-	identity mcpserver.IdentityInfo
+	meMu        sync.Mutex
+	meLoaded    bool
+	meExpiresAt time.Time
+	identity    mcpserver.IdentityInfo
+	identityTTL time.Duration
+	now         func() time.Time
 }
 
 var _ mcpserver.Backend = (*apiClient)(nil)
@@ -111,12 +116,23 @@ func newAPIClientWithDefault(baseURL, apiKey, defaultKBID string, timeout time.D
 		defaultKBID: strings.TrimSpace(defaultKBID),
 		http:        &http.Client{Timeout: timeout},
 		streamHTTP:  newStreamHTTPClient(timeout),
+		identityTTL: defaultIdentityCacheTTL,
+		now:         time.Now,
 	}
 }
 
 func (c *apiClient) LoadIdentity(ctx context.Context) (mcpserver.IdentityInfo, error) {
+	nowFn := c.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	ttl := c.identityTTL
+	if ttl <= 0 {
+		ttl = defaultIdentityCacheTTL
+	}
 	c.meMu.Lock()
-	if c.meLoaded {
+	if c.meLoaded && now.Before(c.meExpiresAt) {
 		id := cloneIdentity(c.identity)
 		c.meMu.Unlock()
 		return id, nil
@@ -146,6 +162,7 @@ func (c *apiClient) LoadIdentity(ctx context.Context) (mcpserver.IdentityInfo, e
 			id := mcpserver.IdentityInfo{Available: false, DefaultKBID: c.defaultKBID}
 			c.meMu.Lock()
 			c.meLoaded = true
+			c.meExpiresAt = nowFn().Add(ttl)
 			c.identity = id
 			c.meMu.Unlock()
 			return id, nil
@@ -175,6 +192,7 @@ func (c *apiClient) LoadIdentity(ctx context.Context) (mcpserver.IdentityInfo, e
 	}
 	c.meMu.Lock()
 	c.meLoaded = true
+	c.meExpiresAt = nowFn().Add(ttl)
 	c.identity = cloneIdentity(id)
 	c.meMu.Unlock()
 	return id, nil
@@ -493,7 +511,7 @@ func (c *apiClient) SetFolderACL(ctx context.Context, req mcpserver.SetFolderACL
 	}
 	path := "/folders/" + url.PathEscape(req.FolderID) + "/acl"
 	var out any
-	if err := c.doJSON(ctx, http.MethodPost, path, map[string]any{"userId": req.UserID, "role": req.Role}, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, path, contract.FolderACLUpsertRequest{UserID: req.UserID, Role: req.Role}, &out); err != nil {
 		return nil, err
 	}
 	return out, nil

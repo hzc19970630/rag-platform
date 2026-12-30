@@ -42,6 +42,7 @@ const (
 )
 
 type mcpRequestMeta struct {
+	Principal authz.Principal
 	RequestID string
 	IPAddress string
 	UserAgent string
@@ -52,6 +53,7 @@ var mcpRequestMetaStore sync.Map
 func attachMCPRequestMeta(req *http.Request, authInfo mcpRemoteAuth) (*http.Request, func()) {
 	nonce := newMCPRequestID()
 	mcpRequestMetaStore.Store(nonce, mcpRequestMeta{
+		Principal: authInfo.Principal,
 		RequestID: authInfo.Principal.RequestID,
 		IPAddress: authInfo.Principal.IPAddress,
 		UserAgent: authInfo.Principal.UserAgent,
@@ -384,7 +386,8 @@ func (g *remoteSessionGuard) decrementTenantLocked(tenantID string) {
 	}
 }
 
-// checkOwner returns true when sessionID is registered to a different owner.
+// checkOwner fails closed and returns true when sessionID is unknown or
+// registered to a different owner.
 func (g *remoteSessionGuard) checkOwner(sessionID, ownerKey string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -392,7 +395,7 @@ func (g *remoteSessionGuard) checkOwner(sessionID, ownerKey string) bool {
 	g.sweepLocked(now)
 	entry, ok := g.sessions[sessionID]
 	if !ok {
-		return false
+		return true
 	}
 	if entry.ownerKey != ownerKey {
 		return true
@@ -602,12 +605,19 @@ type inProcessMCPBackend struct {
 var _ mcpserver.Backend = (*inProcessMCPBackend)(nil)
 
 // liveContext resolves the authenticated principal for one MCP operation.
-// BeforeCall caches the freshly verified principal on the per-invocation
-// context so LoadIdentity and the tool handler share a single DB lookup (O(1))
-// while every new MCP call still observes immediate key revocation/expiry.
+// It first reuses the principal already verified by mcpRemoteAuthMiddleware for
+// the active HTTP request (avoiding a duplicate DB credential lookup per call),
+// falling back to re-authentication only when no per-request verified principal
+// is attached (e.g., async legacy SSE delivery after POST returned 202).
 func (b *inProcessMCPBackend) liveContext(ctx context.Context) (context.Context, authz.Principal, error) {
 	if cached, ok := ctx.Value(mcpCallPrincipalCtxKey{}).(authz.Principal); ok && cached.TenantID != "" {
 		return tenantdb.WithTenant(ctx, cached.TenantID), cached, nil
+	}
+	if verified, ok := verifiedRequestPrincipal(ctx); ok {
+		if verified.MustChangePassword {
+			return ctx, authz.Principal{}, mapDomainError(apperror.ErrPasswordChangeRequired)
+		}
+		return tenantdb.WithTenant(ctx, verified.TenantID), verified, nil
 	}
 	if b.deps.Identity == nil {
 		return ctx, authz.Principal{}, mapDomainError(apperror.ErrUnauthenticated)
@@ -627,6 +637,19 @@ func (b *inProcessMCPBackend) liveContext(ctx context.Context) (context.Context,
 	}
 	principal = b.withFreshRequestMetadata(ctx, principal)
 	return tenantdb.WithTenant(ctx, principal.TenantID), principal, nil
+}
+
+func verifiedRequestPrincipal(ctx context.Context) (authz.Principal, bool) {
+	if headers := mcpserver.RequestHeadersFromContext(ctx); headers != nil {
+		if nonce := strings.TrimSpace(headers.Get(mcpInternalMetaHeader)); nonce != "" {
+			if raw, ok := mcpRequestMetaStore.Load(nonce); ok {
+				if meta, ok := raw.(mcpRequestMeta); ok && meta.Principal.TenantID != "" {
+					return meta.Principal, true
+				}
+			}
+		}
+	}
+	return authz.Principal{}, false
 }
 
 // withFreshRequestMetadata refreshes per-request RequestID, IPAddress, and
@@ -1025,6 +1048,7 @@ func (b *inProcessMCPBackend) Ask(ctx context.Context, req mcpserver.AskParams) 
 }
 
 func (b *inProcessMCPBackend) waitAsyncAnswer(ctx context.Context, principal authz.Principal, sessionID, requestID string) (mcpserver.AskResult, error) {
+	defer enterAnswerTail(b.deps.Metrics)()
 	poll := time.Duration(b.cfg.Answer.PollIntervalMS) * time.Millisecond
 	if poll <= 0 {
 		poll = 250 * time.Millisecond

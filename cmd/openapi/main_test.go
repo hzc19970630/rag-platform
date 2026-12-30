@@ -30,6 +30,14 @@ func TestGenerateIsDeterministic(t *testing.T) {
 	if document["openapi"] != "3.0.3" {
 		t.Fatalf("openapi version = %v, want 3.0.3", document["openapi"])
 	}
+	servers, ok := document["servers"].([]any)
+	if !ok || len(servers) == 0 {
+		t.Fatalf("servers missing from generated OpenAPI document: %#v", document["servers"])
+	}
+	firstServer, _ := servers[0].(map[string]any)
+	if firstServer["url"] != "/" {
+		t.Fatalf("servers[0].url = %v, want \"/\" (paths already include /api/v1)", firstServer["url"])
+	}
 }
 
 // TestGenerateCoversRouteManifest requires one operation per manifest entry

@@ -3896,6 +3896,9 @@ export interface components {
             vectorRows?: number;
             vectorSheets?: number;
         };
+        DocumentIndexModeRequest: {
+            mode: string;
+        };
         DocumentOCRReview: {
             activeVisionModel?: string;
             documentId?: string;
@@ -8048,7 +8051,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocumentIndexModeRequest"];
+            };
+        };
         responses: {
             /** @description Accepted */
             202: {

@@ -212,9 +212,29 @@ func TestOIDCCallbackFailures(t *testing.T) {
 		}
 	}
 
-	providerError := authRequest(t, router, http.MethodGet, "/api/v1/auth/callback?state=abc&error=access_denied", "", &http.Cookie{Name: oidcStateCookie, Value: "abc"})
+	providerError := authRequest(t, router, http.MethodGet, "/api/v1/auth/callback?state=abc&error=access_denied", "",
+		&http.Cookie{Name: oidcStateCookie, Value: "abc"},
+		&http.Cookie{Name: oidcNonceCookie, Value: "nonce"},
+		&http.Cookie{Name: oidcVerifierCookie, Value: "verifier"},
+	)
 	if providerError.Code != http.StatusFound || providerError.Header().Get("Location") != "/login?error=access_denied" {
 		t.Fatalf("provider error callback = %d %q", providerError.Code, providerError.Header().Get("Location"))
+	}
+
+	// Missing nonce or PKCE verifier cookie must be rejected as state_mismatch.
+	missingNonce := authRequest(t, router, http.MethodGet, "/api/v1/auth/callback?state=abc&code=code", "",
+		&http.Cookie{Name: oidcStateCookie, Value: "abc"},
+		&http.Cookie{Name: oidcVerifierCookie, Value: "verifier"},
+	)
+	if missingNonce.Code != http.StatusFound || missingNonce.Header().Get("Location") != "/login?error=state_mismatch" {
+		t.Fatalf("missing nonce callback = %d %q", missingNonce.Code, missingNonce.Header().Get("Location"))
+	}
+	missingVerifier := authRequest(t, router, http.MethodGet, "/api/v1/auth/callback?state=abc&code=code", "",
+		&http.Cookie{Name: oidcStateCookie, Value: "abc"},
+		&http.Cookie{Name: oidcNonceCookie, Value: "nonce"},
+	)
+	if missingVerifier.Code != http.StatusFound || missingVerifier.Header().Get("Location") != "/login?error=state_mismatch" {
+		t.Fatalf("missing verifier callback = %d %q", missingVerifier.Code, missingVerifier.Header().Get("Location"))
 	}
 
 	callbackCookies := []*http.Cookie{
@@ -554,5 +574,58 @@ func TestLocalAdminHTTPFlowRateLimitAndForcedPasswordChange(t *testing.T) {
 	limited := authRequest(t, router, http.MethodPost, "/api/v1/auth/local/login", `{"email":"admin@local.test","password":"BadPassword#2026!"}`)
 	if limited.Code != http.StatusTooManyRequests || limited.Header().Get("Retry-After") == "" {
 		t.Fatalf("expected 429 with Retry-After, got %d headers=%v body=%s", limited.Code, limited.Header(), limited.Body.String())
+	}
+}
+
+func TestAuthEndpointsEnforceIPRateLimits(t *testing.T) {
+	_, _, db := newTenantHTTPTest(t)
+	var discovery *httptest.Server
+	discovery = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_ = json.NewEncoder(writer).Encode(map[string]string{
+			"issuer":                 discovery.URL,
+			"authorization_endpoint": discovery.URL + "/authorize",
+			"token_endpoint":         discovery.URL + "/token",
+			"jwks_uri":               discovery.URL + "/jwks",
+		})
+	}))
+	t.Cleanup(discovery.Close)
+
+	identities, err := identity.NewService(db, identity.AuthOptions{
+		SigningKeys: []string{"test:secret"}, ActiveKeyID: "test", SessionTTLSeconds: 3600, APIKeyPepper: "test-pepper",
+		OIDC: identity.OIDCOptions{
+			Enabled: true, Issuer: discovery.URL, ClientID: "client-1", ClientSecret: "secret",
+			RedirectURL: "http://localhost/callback", Scopes: []string{"openid"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("identity service: %v", err)
+	}
+	cfg := config.Config{
+		AppEnv: "test",
+		Auth:   config.AuthConfig{CookieName: "rag_session"},
+		Limits: config.LimitsConfig{RateLimitPerMinute: 2},
+	}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	RegisterAuthRoutes(router, cfg, AuthDeps{Identity: identities}, MiddlewareDeps{Identity: identities, Limiter: ratelimit.New(600)}, slog.Default())
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/auth/refresh"},
+		{http.MethodGet, "/api/v1/auth/oidc/login"},
+		{http.MethodGet, "/api/v1/auth/callback"},
+	} {
+		for attempt := 1; attempt <= 2; attempt++ {
+			rec := authRequest(t, router, tc.method, tc.path, "")
+			if rec.Code == http.StatusTooManyRequests {
+				t.Fatalf("%s %s attempt %d unexpectedly rate limited", tc.method, tc.path, attempt)
+			}
+		}
+		limited := authRequest(t, router, tc.method, tc.path, "")
+		if limited.Code != http.StatusTooManyRequests || limited.Header().Get("Retry-After") == "" {
+			t.Fatalf("%s %s 3rd attempt = %d (Retry-After=%q), want 429", tc.method, tc.path, limited.Code, limited.Header().Get("Retry-After"))
+		}
 	}
 }

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -60,7 +61,12 @@ func RegisterDepartmentRoutes(protected *gin.RouterGroup, deps DepartmentDeps) {
 		}
 		raw, err := c.GetRawData()
 		if err != nil {
-			writeError(c, apperror.Invalidf("read request body: %v", err))
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeError(c, err)
+				return
+			}
+			writeError(c, apperror.Invalidf("read request body: %w", err))
 			return
 		}
 		var rawMap map[string]json.RawMessage
@@ -70,7 +76,7 @@ func RegisterDepartmentRoutes(protected *gin.RouterGroup, deps DepartmentDeps) {
 		}
 		var req httpapi.DepartmentUpdateRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
-			writeError(c, apperror.Invalidf("invalid department update payload: %v", err))
+			writeError(c, err)
 			return
 		}
 		_, parentSet := rawMap["parentId"]

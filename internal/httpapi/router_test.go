@@ -284,11 +284,51 @@ func TestDevelopmentCORSAllowsLANAndConfiguredWebPublicURL(t *testing.T) {
 		t.Fatalf("evil origin must not receive CORS allow header, got %q", got)
 	}
 
-	prodRouter := NewRouter(config.Config{AppEnv: "production", WebPublicURL: "http://10.0.0.8:5173"})
+	prodRouter := NewRouter(config.Config{AppEnv: "production", WebPublicURL: "https://app.example.com"})
 	prodResp := httptest.NewRecorder()
 	prodRouter.ServeHTTP(prodResp, lanSameHost)
 	if got := prodResp.Header().Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("production router must not emit dev CORS allow header, got %q", got)
+	}
+	if got := prodResp.Header().Get("Access-Control-Allow-Headers"); got != "" {
+		t.Fatalf("disallowed origin must not receive Access-Control-Allow-Headers, got %q", got)
+	}
+	if got := prodResp.Header().Get("Access-Control-Allow-Methods"); got != "" {
+		t.Fatalf("disallowed origin must not receive Access-Control-Allow-Methods, got %q", got)
+	}
+
+	prodAllowed := httptest.NewRequest(http.MethodOptions, "/api/v1/knowledge-bases", nil)
+	prodAllowed.Header.Set("Origin", "https://app.example.com")
+	prodAllowedResp := httptest.NewRecorder()
+	prodRouter.ServeHTTP(prodAllowedResp, prodAllowed)
+	if prodAllowedResp.Code != http.StatusNoContent {
+		t.Fatalf("production preflight status = %d, want 204", prodAllowedResp.Code)
+	}
+	if got := prodAllowedResp.Header().Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("production configured WebPublicURL CORS origin = %q, want https://app.example.com", got)
+	}
+	if got := prodAllowedResp.Header().Get("Access-Control-Allow-Credentials"); got != "true" {
+		t.Fatalf("production CORS credentials = %q, want true", got)
+	}
+}
+
+func TestPanicRecoveryLogsStackTrace(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var output bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&output, nil))
+	router := NewRouterWithLogger(config.Config{AppEnv: "test"}, logger)
+	router.GET("/boom", func(c *gin.Context) {
+		panic("kaboom")
+	})
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boom", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("panic status = %d, want 500", rec.Code)
+	}
+	logged := output.String()
+	if !strings.Contains(logged, `"msg":"http_panic"`) || !strings.Contains(logged, `"stack":`) || !strings.Contains(logged, "TestPanicRecoveryLogsStackTrace") {
+		t.Fatalf("panic log missing stack trace: %s", logged)
 	}
 }
 

@@ -17,10 +17,19 @@ import (
 	"github.com/hzc19970630/rag-platform/contracts/tasks"
 	"github.com/hzc19970630/rag-platform/internal/app"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
+	"github.com/hzc19970630/rag-platform/internal/contracts/projectioncache"
+	"github.com/hzc19970630/rag-platform/internal/conversation"
+	"github.com/hzc19970630/rag-platform/internal/datasource"
 	"github.com/hzc19970630/rag-platform/internal/embeddingmigration"
+	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection"
 	"github.com/hzc19970630/rag-platform/internal/legalhold"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
+	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -238,5 +247,131 @@ func TestMaintenanceTickTimeoutBoundsHungSubtask(t *testing.T) {
 	}
 	if parentCtx.Err() != nil {
 		t.Fatalf("parent context must stay healthy after a single tick timeout: %v", parentCtx.Err())
+	}
+}
+
+type stubMigPublisher struct {
+	mu       sync.Mutex
+	enqueued []string
+}
+
+func (p *stubMigPublisher) EnqueueEmbeddingMigration(_ context.Context, _, migrationID string, _ int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.enqueued = append(p.enqueued, migrationID)
+	return nil
+}
+
+type stubMigAuthz struct{}
+
+func (stubMigAuthz) AuthorizeResource(context.Context, authz.Principal, authz.ResourceTarget, string) (bool, error) {
+	return true, nil
+}
+
+type stubMigModels struct{}
+
+func (stubMigModels) ResolveEmbeddingModel(context.Context, string, string) (embedding.Binding, error) {
+	return embedding.Binding{Model: "m2", Dimension: 4}, nil
+}
+
+type stubMigFactory struct{}
+
+func (stubMigFactory) EmbedderForModel(context.Context, string, string) (embedding.Binding, embedding.Embedder, error) {
+	return embedding.Binding{Model: "m2", Dimension: 4}, nil, nil
+}
+
+type stubMigWriter struct{}
+
+func (stubMigWriter) WriteVariants(context.Context, string, []embeddingmigration.VariantRecord) error {
+	return nil
+}
+
+type stubMigIndexer struct{}
+
+func (stubMigIndexer) EnsureIndex(context.Context, int) error { return nil }
+
+type stubProjectionCache struct {
+	purgeCalls int
+}
+
+func (*stubProjectionCache) Get(context.Context, projectioncache.Key) ([]byte, bool, error) {
+	return nil, false, nil
+}
+func (*stubProjectionCache) Put(context.Context, projectioncache.Key, []byte) error { return nil }
+func (*stubProjectionCache) DeleteScope(context.Context, string, string, string) error {
+	return nil
+}
+func (c *stubProjectionCache) PurgeOrphans(context.Context, int) (int64, error) {
+	c.purgeCalls++
+	return 1, nil
+}
+
+func TestMaintenanceTickReconcilesStalledMigrationsAndDoesNotStarveProjectionOnIngestionError(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(
+		&models.EmbeddingMigration{},
+		&models.Connector{}, &models.SyncRun{},
+		&models.AnswerJob{},
+		&models.UploadSession{},
+		&models.Document{},
+		&models.KnowledgeBase{}, &models.EvidencePackage{},
+		&models.ProjectionChange{}, &models.KnowledgeProjectionState{}, &models.ProjectionRun{},
+	); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	staleTime := time.Now().UTC().Add(-10 * time.Minute)
+	if err := db.Create(&models.EmbeddingMigration{
+		ID: "emig-stalled", TenantID: "t1", KnowledgeBaseID: "kb1",
+		SourceModel: "m1", SourceDimension: 4, TargetModel: "m2", TargetDimension: 4,
+		Status:    embeddingmigration.StatusReembedding,
+		CreatedAt: staleTime, UpdatedAt: staleTime,
+	}).Error; err != nil {
+		t.Fatalf("seed stalled migration: %v", err)
+	}
+
+	// Intentionally omit pipeline_runs / stage_runs tables so application.Ingestion.Reconcile returns an error!
+	migPub := &stubMigPublisher{}
+	migSvc, err := embeddingmigration.NewService(embeddingmigration.Options{
+		DB: db, Authz: stubMigAuthz{}, Models: stubMigModels{}, EmbedderFactory: stubMigFactory{},
+		Writer: stubMigWriter{}, Indexer: stubMigIndexer{}, Publisher: migPub,
+	})
+	if err != nil {
+		t.Fatalf("embeddingmigration.NewService: %v", err)
+	}
+	cipher, _ := secrets.NewCipher("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	ingSvc := ingestion.NewService(db, nil, nil, nil, 1<<20, 30, ingestion.Quota{})
+	dsSvc := datasource.NewService(db, nil, cipher, ingSvc, datasource.FetchOptions{}, 0)
+	convSvc := conversation.NewService(conversation.Options{Stores: conversation.NewPostgresStores(db)})
+	projCache := &stubProjectionCache{}
+	projSvc := knowledgeprojection.NewService(knowledgeprojection.Options{DB: db, Cache: projCache})
+
+	runner := &maintenanceRunner{
+		application: &app.Application{
+			DB:           db,
+			Ingestion:    ingSvc,
+			Embeddings:   migSvc,
+			DataSources:  dsSvc,
+			Conversation: convSvc,
+			Projection:   projSvc,
+		},
+		cfg:        config.Config{},
+		logger:     discardLogger(),
+		staleAfter: 5 * time.Minute,
+	}
+
+	runner.tick(context.Background())
+
+	// 1. Stalled embedding migration was reconciled & requeued.
+	if len(migPub.enqueued) != 1 || migPub.enqueued[0] != "emig-stalled" {
+		t.Fatalf("expected stalled migration emig-stalled to be requeued, got %v", migPub.enqueued)
+	}
+	// 2. Projection pass STILL ran despite Ingestion.Reconcile failing.
+	if projCache.purgeCalls != 1 {
+		t.Fatalf("expected runProjectionAndIdentityPasses to run despite Ingestion.Reconcile error, purgeCalls=%d", projCache.purgeCalls)
 	}
 }

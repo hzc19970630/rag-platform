@@ -140,17 +140,43 @@ func hostAllowed(originScheme, originHost, requestScheme, requestHost string, cf
 	return devOriginAllowed(originHost, requestHost, cfg)
 }
 
+func normalizeOriginURL(u *url.URL) (string, bool) {
+	if u == nil {
+		return "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", false
+	}
+	port := strings.TrimSpace(u.Port())
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port), true
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]", true
+	}
+	return scheme + "://" + host, true
+}
+
 func corsOriginAllowed(origin, requestHost string, cfg config.Config) bool {
-	if cfg.AppEnv != "development" && cfg.AppEnv != "test" {
+	parsed, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || parsed.Host == "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return false
 	}
-	parsed, err := url.Parse(strings.TrimSpace(origin))
-	if err != nil || parsed.Host == "" || parsed.User != nil || (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	originNorm, ok := normalizeOriginURL(parsed)
+	if !ok {
 		return false
 	}
 	if web := strings.TrimSpace(cfg.WebPublicURL); web != "" {
-		if webURL, err := url.Parse(web); err == nil && webURL.Scheme != "" && webURL.Host != "" {
-			if strings.EqualFold(parsed.Scheme, webURL.Scheme) && strings.EqualFold(parsed.Host, webURL.Host) {
+		if webURL, err := url.Parse(web); err == nil {
+			if webNorm, ok := normalizeOriginURL(webURL); ok && originNorm == webNorm {
 				return true
 			}
 		}

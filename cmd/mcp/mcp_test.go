@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	contract "github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/transport/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -774,5 +775,93 @@ func TestAskSSEStreamUsesStreamingClientWithoutWholeBodyTimeout(t *testing.T) {
 	}
 	if res.Content != "streamed answer" || res.Status != "COMPLETED" {
 		t.Fatalf("unexpected ask result: %+v", res)
+	}
+}
+
+func TestSetFolderACLSendsContractUserIDAndLoadIdentityHonors60sTTL(t *testing.T) {
+	var rawACLPayload map[string]any
+	var boundACL contract.FolderACLUpsertRequest
+	meCalls := 0
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/folders/fld-1/acl":
+			bodyBytes, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(bodyBytes, &rawACLPayload)
+			_ = json.Unmarshal(bodyBytes, &boundACL)
+			if strings.TrimSpace(boundACL.UserID) == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_request","message":"user_id is required"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"folderId":"fld-1","userId":"user-42","role":"editor"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/me":
+			mu.Lock()
+			meCalls++
+			callNum := meCalls
+			mu.Unlock()
+			tools := `["search"]`
+			if callNum >= 2 {
+				tools = `["search","list_documents"]`
+			}
+			fmt.Fprintf(w, `{"principal":{"credentialType":"api_key","allowedMcpTools":%s},"scope":{"knowledgeBaseIds":["kb1"]}}`, tools)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	client := newAPIClient(srv.URL+"/api/v1", "test-key", 5*time.Second)
+	client.now = func() time.Time { return now }
+
+	// 1. SetFolderACL sends typed contract.FolderACLUpsertRequest ("user_id", NOT "userId").
+	out, err := client.SetFolderACL(context.Background(), mcpserver.SetFolderACLParams{
+		FolderID: "fld-1",
+		UserID:   "user-42",
+		Role:     "editor",
+	})
+	if err != nil {
+		t.Fatalf("SetFolderACL failed: %v", err)
+	}
+	if out == nil || boundACL.UserID != "user-42" || boundACL.Role != "editor" {
+		t.Fatalf("SetFolderACL bound request = %+v out=%v", boundACL, out)
+	}
+	if _, hasCamel := rawACLPayload["userId"]; hasCamel {
+		t.Fatalf("SetFolderACL must send user_id (not camelCase userId): %v", rawACLPayload)
+	}
+	if rawACLPayload["user_id"] != "user-42" {
+		t.Fatalf("SetFolderACL payload missing user_id: %v", rawACLPayload)
+	}
+
+	// 2. LoadIdentity caches /me for 60s, then refreshes after TTL expires.
+	id1, err := client.LoadIdentity(context.Background())
+	if err != nil {
+		t.Fatalf("first LoadIdentity: %v", err)
+	}
+	if len(id1.AllowedMCPTools) != 1 || id1.AllowedMCPTools[0] != "search" {
+		t.Fatalf("first LoadIdentity tools = %v, want [search]", id1.AllowedMCPTools)
+	}
+
+	// Advance 30s -> still cached (no second /me call).
+	now = now.Add(30 * time.Second)
+	id2, err := client.LoadIdentity(context.Background())
+	if err != nil {
+		t.Fatalf("cached LoadIdentity: %v", err)
+	}
+	if meCalls != 1 || len(id2.AllowedMCPTools) != 1 {
+		t.Fatalf("expected cached /me within 60s, calls=%d tools=%v", meCalls, id2.AllowedMCPTools)
+	}
+
+	// Advance past 60s -> re-fetches /me and observes updated allowed tools.
+	now = now.Add(31 * time.Second)
+	id3, err := client.LoadIdentity(context.Background())
+	if err != nil {
+		t.Fatalf("refreshed LoadIdentity: %v", err)
+	}
+	if meCalls != 2 || len(id3.AllowedMCPTools) != 2 {
+		t.Fatalf("expected /me refresh after 60s TTL, calls=%d tools=%v", meCalls, id3.AllowedMCPTools)
 	}
 }

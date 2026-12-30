@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
@@ -10,8 +12,51 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/legalhold"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
+	"gorm.io/gorm"
 )
+
+func buildAuditChainSignerOptions(cfg config.ComplianceConfig, profile cryptoagile.Profile, sm2Signer *cryptoagile.SM2Signer) (persistence.AuditChainSignerOptions, error) {
+	verifyKeys, err := config.ParseAuditHMACVerifyKeys(cfg.AuditHMACVerifyKeys)
+	if err != nil {
+		return persistence.AuditChainSignerOptions{}, fmt.Errorf("parse audit hmac verify keys: %w", err)
+	}
+	return persistence.AuditChainSignerOptions{
+		Profile:            profile,
+		HMACKey:            cfg.AuditHMACKey,
+		HMACKID:            cfg.AuditHMACKID,
+		HMACVerifyKeys:     verifyKeys,
+		SM2Signer:          sm2Signer,
+		AllowUnkeyedLegacy: cfg.AuditChainAllowUnkeyedLegacy,
+	}, nil
+}
+
+func buildKMSOptions(cfg config.ComplianceConfig, sm2Signer *cryptoagile.SM2Signer) (secrets.KMSOptions, error) {
+	sm2PrevSigners, err := config.ParseSM2PreviousSigners(cfg.CryptoSM2PreviousKeys)
+	if err != nil {
+		return secrets.KMSOptions{}, fmt.Errorf("parse sm2 previous keys: %w", err)
+	}
+	return secrets.KMSOptions{
+		Provider:           cfg.KMSProvider,
+		VaultAddr:          cfg.KMSVaultAddr,
+		VaultToken:         cfg.KMSVaultToken,
+		VaultMount:         cfg.KMSVaultMount,
+		VaultKey:           cfg.KMSVaultKey,
+		VaultDerived:       cfg.KMSVaultDerived,
+		VaultAllowedKeys:   append([]string(nil), cfg.KMSVaultAllowedKeys...),
+		HTTPEndpoint:       cfg.KMSHTTPEndpoint,
+		HTTPToken:          cfg.KMSHTTPToken,
+		HTTPAllowedKeys:    append([]string(nil), cfg.KMSHTTPAllowedKeys...),
+		KeyID:              cfg.KMSKeyID,
+		Timeout:            time.Duration(cfg.KMSTimeoutSec) * time.Second,
+		DEKCacheTTL:        time.Duration(cfg.KMSDEKCacheSec) * time.Second,
+		SM2Signer:          sm2Signer,
+		SM2PreviousSigners: sm2PrevSigners,
+	}, nil
+}
 
 func activeSigningSecret(auth config.AuthConfig) string {
 	for _, entry := range auth.SigningKeys {
@@ -166,6 +211,10 @@ type dlpRuntimeAdapter struct {
 	service *dlp.Service
 }
 
+func newDLPRuntimeAdapter(_ *gorm.DB, service *dlp.Service) dlpRuntimeAdapter {
+	return dlpRuntimeAdapter{service: service}
+}
+
 func (a dlpRuntimeAdapter) ProcessQuery(ctx context.Context, tenantID, kbID, actorID, text string) (string, error) {
 	res, err := a.service.ApplyStage(ctx, tenantID, kbID, dlp.StageQuery, text)
 	if len(res.Findings) > 0 {
@@ -182,19 +231,14 @@ func (a dlpRuntimeAdapter) ProcessOutput(ctx context.Context, tenantID, kbID, ac
 	return res.Text, err
 }
 
-// OutputDLPActive reports whether any DLP policy is enabled for the tenant,
-// allowing the conversation service to suppress raw token deltas whenever
-// output screening may redact or block generated content. Lookup errors fail
-// closed so unscreened output never bypasses DLP.
-func (a dlpRuntimeAdapter) OutputDLPActive(ctx context.Context, tenantID, _ string) (bool, error) {
+// OutputDLPActive delegates directly to *dlp.Service.OutputDLPActive so output
+// screening checks reuse its immediately-invalidated policy cache with zero
+// staleness on policy updates and fail closed on lookup errors.
+func (a dlpRuntimeAdapter) OutputDLPActive(ctx context.Context, tenantID, kbID string) (bool, error) {
 	if a.service == nil {
 		return false, nil
 	}
-	enabled, _, kbOverrides, err := a.service.SummaryForTenant(ctx, tenantID)
-	if err != nil {
-		return true, err
-	}
-	return enabled || kbOverrides > 0, nil
+	return a.service.OutputDLPActive(ctx, tenantID, kbID)
 }
 
 var _ conversation.DLPOutputPolicyChecker = dlpRuntimeAdapter{}

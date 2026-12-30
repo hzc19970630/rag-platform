@@ -269,12 +269,14 @@ export class RagClient {
     body: unknown,
     signal?: AbortSignal,
   ): Promise<Response> {
-    const retryable = RETRYABLE_METHODS.has(method.toUpperCase());
+    const normalizedMethod = method.toUpperCase();
+    const retryable = RETRYABLE_METHODS.has(normalizedMethod);
     const maxAttempts = retryable ? this.maxRetries + 1 : 1;
     const effectiveSignal = this.combinedSignal(signal);
     const url = `${this.baseUrl}${path}`;
-    const headers = this.headers(accept);
-    const serializedBody = body === undefined ? undefined : JSON.stringify(body);
+    const hasBody = body !== undefined && normalizedMethod !== "GET" && normalizedMethod !== "HEAD";
+    const headers = this.headers(accept, hasBody);
+    const serializedBody = hasBody ? JSON.stringify(body) : undefined;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let response: Response;
@@ -312,12 +314,15 @@ export class RagClient {
     throw new RagApiError(0, "retry_exhausted", "request failed after retries");
   }
 
-  private headers(accept: string): Record<string, string> {
-    return {
+  private headers(accept: string, hasBody: boolean): Record<string, string> {
+    const headers: Record<string, string> = {
       Authorization: `Bearer ${this.apiKey}`,
       Accept: accept,
-      "Content-Type": "application/json",
     };
+    if (hasBody) {
+      headers["Content-Type"] = "application/json";
+    }
+    return headers;
   }
 
   private combinedSignal(signal?: AbortSignal): AbortSignal {

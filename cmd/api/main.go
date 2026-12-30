@@ -163,18 +163,19 @@ func runAPI() error {
 	}
 
 	// In-flight requests get the configured drain window; after that the
-	// listener closes and requests still running are cut off. Metrics gets its
-	// own short timeout context so a slow API drain never starves metrics
-	// shutdown (or vice versa).
+	// listener closes and requests still running are cut off. Metrics stay
+	// available throughout the graceful API drain and shut down afterward with
+	// their own short timeout context so scrapes continue during drain.
 	logger.Info("api_shutdown_started", slog.Int("timeout_seconds", cfg.Limits.ShutdownTimeoutSeconds))
-	shutdownMetrics()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.Limits.ShutdownTimeoutSeconds)*time.Second)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("api_shutdown_incomplete", "error", err)
 		_ = server.Close()
+		shutdownMetrics()
 		return err
 	}
+	shutdownMetrics()
 	logger.Info("api_shutdown_complete")
 	return nil
 }

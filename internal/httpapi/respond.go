@@ -201,6 +201,7 @@ func classifyDomainError(err error) domainErrorSpec {
 		return domainErrorSpec{
 			status:     http.StatusBadRequest,
 			code:       apperror.CodeInvalidRequest,
+			message:    "invalid JSON payload",
 			scimType:   "invalidSyntax",
 			scimDetail: "invalid JSON payload",
 			matched:    true,
@@ -224,4 +225,25 @@ func writeError(c *gin.Context, err error) {
 	}
 	c.Set(errorCodeCtxKey, spec.code)
 	c.AbortWithStatusJSON(spec.status, response)
+}
+
+// sseErrorData produces a sanitized SSE error event payload using the shared
+// domain error classifier so internal/DB errors never leak raw details over SSE.
+func sseErrorData(err error) map[string]any {
+	spec := classifyDomainError(err)
+	message := spec.message
+	if message == "" {
+		switch {
+		case spec.status >= http.StatusBadRequest && spec.status < http.StatusInternalServerError && err != nil:
+			message = err.Error()
+		case spec.status == http.StatusGatewayTimeout:
+			message = "request timed out"
+		default:
+			message = "internal server error"
+		}
+	}
+	return map[string]any{
+		"code":    spec.code,
+		"message": message,
+	}
 }

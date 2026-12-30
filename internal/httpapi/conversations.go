@@ -169,7 +169,7 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 					writeError(c, err)
 					return
 				}
-				_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: map[string]any{"code": "internal_error", "message": err.Error()}})
+				_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: sseErrorData(err)})
 				return
 			}
 			if prepared.Existing != nil {
@@ -179,7 +179,7 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 						writeError(c, replayErr)
 						return
 					}
-					_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: map[string]any{"code": "internal_error", "message": replayErr.Error()}})
+					_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: sseErrorData(replayErr)})
 					return
 				}
 				after := 0
@@ -212,7 +212,7 @@ func RegisterConversationRoutes(protected *gin.RouterGroup, cfg config.Config, d
 				writeError(c, err)
 				return
 			}
-			_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: map[string]any{"code": "internal_error", "message": err.Error()}})
+			_ = stream.emit(conversation.Event{Type: conversation.EventError, Data: sseErrorData(err)})
 			return
 		}
 		if !stream.started() {

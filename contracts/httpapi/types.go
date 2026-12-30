@@ -1158,10 +1158,10 @@ type DocumentPreview struct {
 }
 
 type DocumentStatus struct {
-	Document     Document        `json:"document"`
-	Version      DocumentVersion `json:"version"`
-	Pipeline     PipelineRun     `json:"pipeline"`
-	Stages       []StageRun      `json:"stages"`
+	Document     Document         `json:"document"`
+	Version      DocumentVersion  `json:"version"`
+	Pipeline     PipelineRun      `json:"pipeline"`
+	Stages       []StageRun       `json:"stages"`
 	ContentReady bool             `json:"contentReady"`
 	Previewable  bool             `json:"previewable"`
 	Tags         []DocumentTagRef `json:"tags,omitempty"`
@@ -1424,13 +1424,13 @@ type S3ConnectorConfig struct {
 }
 
 type DMSFieldMap struct {
-	ItemsPath        string `json:"itemsPath,omitempty"`
-	IDField          string `json:"idField,omitempty"`
-	NameField        string `json:"nameField,omitempty"`
-	PathField        string `json:"pathField,omitempty"`
-	VersionField     string `json:"versionField,omitempty"`
-	ChecksumField    string `json:"checksumField,omitempty"`
-	DownloadURLField string `json:"downloadUrlField,omitempty"`
+	ItemsPath           string `json:"itemsPath,omitempty"`
+	IDField             string `json:"idField,omitempty"`
+	NameField           string `json:"nameField,omitempty"`
+	PathField           string `json:"pathField,omitempty"`
+	VersionField        string `json:"versionField,omitempty"`
+	ChecksumField       string `json:"checksumField,omitempty"`
+	DownloadURLField    string `json:"downloadUrlField,omitempty"`
 	DeletedField        string `json:"deletedField,omitempty"`
 	NextCursorField     string `json:"nextCursorField,omitempty"`
 	HasMoreField        string `json:"hasMoreField,omitempty"`

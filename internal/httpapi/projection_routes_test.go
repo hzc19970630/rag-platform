@@ -259,6 +259,7 @@ func newProjectionHTTPRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	presetResolver := presets.NewResolver(builtinPresets, presets.NewStore(db))
 	cfg := config.Config{
 		AppEnv: "test", MaxFileBytes: 1 << 20,
+		Answer: config.AnswerConfig{PollIntervalMS: 10, TailTimeoutSec: 1},
 		Retrieval: config.RetrievalConfig{
 			TopK: 8, EmbeddingTopK: 20, KeywordTopK: 20, VectorThreshold: 0.2,
 			RerankTopK: 8, RerankThreshold: -10, VectorEFSearch: 40, VectorOversample: 1,

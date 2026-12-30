@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,6 +79,15 @@ func TestDepartmentAndOrgPrincipalFolderACLRoutes(t *testing.T) {
 
 	if rec := devHTTPRequest(t, router, http.MethodPatch, "/api/v1/departments/"+dept.ID, "u-owner", "t-a", `{"name":"Risk Ops"}`); rec.Code != http.StatusOK {
 		t.Fatalf("PATCH /departments = %d body=%s", rec.Code, rec.Body.String())
+	}
+	// Oversized PATCH body (>1 MiB global JSON cap) must preserve 413 payload_too_large instead of 400.
+	oversized := `{"name":"` + strings.Repeat("x", maxJSONRequestBodyBytes+128) + `"}`
+	if rec := devHTTPRequest(t, router, http.MethodPatch, "/api/v1/departments/"+dept.ID, "u-owner", "t-a", oversized); rec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec.Body.String(), "payload_too_large") {
+		t.Fatalf("oversized PATCH /departments = %d body=%s, want 413 payload_too_large", rec.Code, rec.Body.String())
+	}
+	// JSON type mismatch on PATCH must return 400 without leaking Go struct names.
+	if rec := devHTTPRequest(t, router, http.MethodPatch, "/api/v1/departments/"+dept.ID, "u-owner", "t-a", `{"name":123}`); rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "DepartmentUpdateRequest") {
+		t.Fatalf("bad type PATCH /departments = %d body=%s, want sanitized 400", rec.Code, rec.Body.String())
 	}
 	if rec := devHTTPRequest(t, router, http.MethodPost, "/api/v1/departments/"+dept.ID+"/members", "u-owner", "t-a", `{"userIds":["u-mem"]}`); rec.Code != http.StatusOK {
 		t.Fatalf("POST /departments/:id/members = %d body=%s", rec.Code, rec.Body.String())

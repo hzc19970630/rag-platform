@@ -304,3 +304,31 @@ def test_ask_ignores_post_complete_events_and_handles_non_finite_sequence() -> N
         res = api.ask("hi", session_id="s1", request_id="r1", on_delta=deltas.append)
     assert res.content == "ok"
     assert deltas == ["ok"]
+
+
+def test_get_requests_omit_content_type_and_post_sets_json() -> None:
+    seen: list[tuple[str, str, str | None]] = []
+
+    def inspect_headers(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.headers.get("content-type")))
+        return httpx.Response(200, json={"items": []})
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(inspect_headers)) as api:
+        api.list_knowledge_bases()
+        api.get_document_status("d1")
+        api.search("hello", "kb1")
+
+    assert seen[0][0] == "GET" and seen[0][2] is None
+    assert seen[1][0] == "GET" and seen[1][2] is None
+    assert seen[2][0] == "POST" and seen[2][2] == "application/json"
+
+
+def test_stream_rejects_non_event_stream_content_type() -> None:
+    def html_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>oops</html>", headers={"content-type": "text/html"})
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(html_handler)) as api:
+        with pytest.raises(RagApiError) as err:
+            api.ask("hello", session_id="s1", request_id="req-html")
+        assert err.value.code == "invalid_content_type"
+        assert "event stream" in err.value.message

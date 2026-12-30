@@ -263,6 +263,7 @@ func (h *complianceRouteHarness) req(method, path, token string, body any) *http
 func TestAccessReviewRoutesLifecycleAndNegativeAuth(t *testing.T) {
 	h := newComplianceRouteHarness(t)
 	ownerTok := h.login(t, "owner-a", "tenant-a")
+	adminTok := h.login(t, "admin-a", "tenant-a")
 	viewerTok := h.login(t, "viewer-a", "tenant-a")
 	ownerBTok := h.login(t, "owner-b", "tenant-b")
 
@@ -314,17 +315,33 @@ func TestAccessReviewRoutesLifecycleAndNegativeAuth(t *testing.T) {
 	_ = json.Unmarshal(detailRec.Body.Bytes(), &detail)
 
 	// Revoke the API key via review item -> next request using rawKey fails immediately with 401!
+	// Self-confirming owner-a's own access items must be rejected with 403; admin-a confirms them instead.
+	sawSelfItem := false
 	for _, item := range detail.Items {
 		decision := "confirm"
 		if item.SubjectType == "api_key" {
 			decision = "revoke"
 		}
-		rec := h.req(http.MethodPost, "/api/v1/access-reviews/"+campaign.ID+"/items/"+item.ID+"/decision", ownerTok, contract.AccessReviewDecisionRequest{
+		tok := ownerTok
+		if (item.SubjectType == "tenant_member" || item.SubjectType == "kb_member") && item.SubjectID == "owner-a" {
+			sawSelfItem = true
+			selfRec := h.req(http.MethodPost, "/api/v1/access-reviews/"+campaign.ID+"/items/"+item.ID+"/decision", ownerTok, contract.AccessReviewDecisionRequest{
+				Decision: decision, Reason: "self-confirm",
+			})
+			if selfRec.Code != http.StatusForbidden {
+				t.Fatalf("self-confirm %s = %d, want 403: %s", item.ID, selfRec.Code, selfRec.Body.String())
+			}
+			tok = adminTok
+		}
+		rec := h.req(http.MethodPost, "/api/v1/access-reviews/"+campaign.ID+"/items/"+item.ID+"/decision", tok, contract.AccessReviewDecisionRequest{
 			Decision: decision, Reason: "reviewed",
 		})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("decide %s = %d, body=%s", item.ID, rec.Code, rec.Body.String())
 		}
+	}
+	if !sawSelfItem {
+		t.Fatal("expected at least one owner-a access review item to verify self-confirm rejection")
 	}
 	// Revoked API key fails immediately on next request!
 	if rec := h.req(http.MethodGet, "/api/v1/me", rawKey, nil); rec.Code != http.StatusUnauthorized {

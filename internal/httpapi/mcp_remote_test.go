@@ -476,6 +476,10 @@ func TestRemoteMCPStatelessAndDomainErrorMapping(t *testing.T) {
 		t.Fatal("second reserveSlot after idempotent release should succeed")
 	}
 	guard.releaseSlot("t1", "")
+	// Unknown non-empty session IDs must fail closed.
+	if !guard.checkOwner("unknown-session-id", "owner1") {
+		t.Fatal("checkOwner must fail closed on unknown session ID")
+	}
 
 	for _, err := range []error{
 		apperror.ErrUnauthenticated, apperror.ErrForbidden, apperror.ErrNotFound,
@@ -666,5 +670,95 @@ func TestRemoteMCPDisabledAndFederatedAllowlistEnforcement(t *testing.T) {
 	fedResp.Body.Close()
 	if fedResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("federated search with search-only allowlist status = %d, want 403", fedResp.StatusCode)
+	}
+}
+
+func TestRemoteMCPUnknownSessionFailsClosedReusesAuthAndTracksAsyncTailGauge(t *testing.T) {
+	h := newRemoteMCPHarness(t, nil)
+
+	// 1. Unknown Mcp-Session-Id on Streamable HTTP and unknown ?sessionid= on SSE fail closed with 403.
+	forgedStream, _ := http.NewRequest(http.MethodPost, h.server.URL+"/api/v1/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	forgedStream.Header.Set("Authorization", "Bearer "+h.keyReadToken)
+	forgedStream.Header.Set("Content-Type", "application/json")
+	forgedStream.Header.Set(mcpHeaderSessionID, "forged-unknown-session")
+	forgedStreamResp, err := http.DefaultClient.Do(forgedStream)
+	if err != nil {
+		t.Fatalf("forged streamable request: %v", err)
+	}
+	forgedStreamResp.Body.Close()
+	if forgedStreamResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unknown Mcp-Session-Id status = %d, want 403", forgedStreamResp.StatusCode)
+	}
+
+	forgedSSE, _ := http.NewRequest(http.MethodPost, h.server.URL+"/api/v1/mcp/sse?sessionid=forged-sse-session", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	forgedSSE.Header.Set("Authorization", "Bearer "+h.keyReadToken)
+	forgedSSE.Header.Set("Content-Type", "application/json")
+	forgedSSEResp, err := http.DefaultClient.Do(forgedSSE)
+	if err != nil {
+		t.Fatalf("forged sse request: %v", err)
+	}
+	forgedSSEResp.Body.Close()
+	if forgedSSEResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unknown SSE sessionid status = %d, want 403", forgedSSEResp.StatusCode)
+	}
+
+	// 2. End-to-end Streamable HTTP call reuses the principal verified by
+	// mcpRemoteAuthMiddleware without querying api_keys a second time inside inProcessMCPBackend.
+	client := mcp.NewClient(&mcp.Implementation{Name: "single-auth-probe", Version: "1.0"}, nil)
+	sess, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   h.server.URL + "/api/v1/mcp",
+		HTTPClient: &http.Client{Transport: bearerRoundTripper{token: h.keyReadToken}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect single-auth probe: %v", err)
+	}
+	defer sess.Close()
+
+	apiKeyQueries := 0
+	if err := h.db.Callback().Query().Before("gorm:query").Register("test:count_api_keys", func(tx *gorm.DB) {
+		if tx != nil && tx.Statement != nil && tx.Statement.Table == "api_keys" {
+			apiKeyQueries++
+		}
+	}); err != nil {
+		t.Fatalf("register query counter: %v", err)
+	}
+	defer func() { _ = h.db.Callback().Query().Remove("test:count_api_keys") }()
+
+	callRes, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: mcptools.ListKnowledgeBases})
+	if err != nil || callRes.IsError {
+		t.Fatalf("CallTool list_knowledge_bases: err=%v res=%+v", err, callRes)
+	}
+	if apiKeyQueries != 1 {
+		t.Fatalf("api_keys queries during one Streamable HTTP tool call = %d, want 1 (middleware only, no double DB auth)", apiKeyQueries)
+	}
+
+	// Unverified context with nil Identity must still fail closed.
+	backendNoIdentity := &inProcessMCPBackend{
+		rawToken: "rk_unused",
+		deps:     MCPRemoteDeps{Identity: nil},
+	}
+	if _, livePrincipal, liveErr := backendNoIdentity.liveContext(context.Background()); liveErr == nil || livePrincipal.TenantID != "" {
+		t.Fatalf("unverified context with nil Identity must fail, got (%+v, %v)", livePrincipal, liveErr)
+	}
+
+	// 3. waitAsyncAnswer tracks active async tails via enterAnswerTail(deps.Metrics).
+	db, convSvc := tailFixture(t)
+	seededEvents(t, db)
+	metricsReg := observability.New()
+	asyncBackend := &inProcessMCPBackend{
+		cfg:  config.Config{Answer: config.AnswerConfig{PollIntervalMS: 5}, MCP: config.MCPConfig{RemoteToolTimeoutSeconds: 5}},
+		deps: MCPRemoteDeps{Conversation: convSvc, Metrics: metricsReg},
+	}
+	baseline := activeAnswerTails.Load()
+	res, err := asyncBackend.waitAsyncAnswer(context.Background(), authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "conv-tail", "req-tail")
+	if err != nil || res.Content != "answer" || res.Status != "COMPLETED" {
+		t.Fatalf("waitAsyncAnswer = (%+v, %v)", res, err)
+	}
+	gauges, _ := metricsReg.Snapshot()["gauges"].(map[string]float64)
+	if _, recorded := gauges["sse_tails_active"]; !recorded {
+		t.Fatalf("waitAsyncAnswer did not record sse_tails_active gauge: %v", gauges)
+	}
+	if got := activeAnswerTails.Load(); got != baseline {
+		t.Fatalf("activeAnswerTails leaked after waitAsyncAnswer: got %d, want %d", got, baseline)
 	}
 }

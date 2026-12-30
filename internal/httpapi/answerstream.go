@@ -44,7 +44,11 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 	if poll <= 0 {
 		poll = 250 * time.Millisecond
 	}
-	deadline := time.Now().Add(time.Duration(cfg.Answer.TailTimeoutSec) * time.Second)
+	tailTimeout := time.Duration(cfg.Answer.TailTimeoutSec) * time.Second
+	if tailTimeout <= 0 {
+		tailTimeout = 180 * time.Second
+	}
+	deadline := time.Now().Add(tailTimeout)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -54,7 +58,7 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
-			_ = stream.emit(conversation.Event{RequestID: requestID, Type: conversation.EventError, Data: map[string]any{"code": "internal_error", "message": err.Error()}})
+			_ = stream.emit(conversation.Event{RequestID: requestID, Type: conversation.EventError, Data: sseErrorData(err)})
 			return
 		}
 		for _, event := range events {

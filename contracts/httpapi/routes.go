@@ -269,7 +269,7 @@ var Routes = []Route{
 	{Method: http.MethodPost, Path: "/api/v1/documents/{id}/pages/{page}/ocr-retry", OperationID: "post_documents_id_pages_page_ocr_retry", Tag: "documents",
 		Success: accepted((*OCRPageRetryResult)(nil)), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/documents/{id}/index-mode", OperationID: "post_documents_id_index_mode", Tag: "documents",
-		Success: accepted((*StartResult)(nil)), Errors: commonErrors},
+		Request: jsonBody((*DocumentIndexModeRequest)(nil)), Success: accepted((*StartResult)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/documents/{id}/versions", OperationID: "get_documents_id_versions", Tag: "documents",
 		Success: ok((*DocumentVersionPage)(nil)), Errors: commonErrors},
 	{Method: http.MethodGet, Path: "/api/v1/chunks/{chunkID}", OperationID: "get_chunks_chunkID", Tag: "documents",

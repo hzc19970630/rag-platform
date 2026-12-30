@@ -313,3 +313,29 @@ test("stream cancels reader on SSE error event and ignores post-complete events"
   assert.equal(res.content, "ok");
   assert.deepEqual(seenDeltas, ["ok"]);
 });
+
+test("GET requests omit Content-Type while POST requests with JSON body include it", async () => {
+  const seen: Array<{ method: string; path: string; contentType: string | null }> = [];
+  const inspectFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const headers = new Headers(init?.headers);
+    seen.push({
+      method: init?.method ?? "GET",
+      path: new URL(url).pathname,
+      contentType: headers.get("Content-Type"),
+    });
+    if (url.endsWith("/knowledge-bases")) {
+      return Promise.resolve(Response.json({ items: [] }));
+    }
+    return Promise.resolve(Response.json({ items: [] }));
+  }) as unknown as typeof fetch;
+
+  const api = client(inspectFetch);
+  await api.listKnowledgeBases();
+  await api.search({ query: "hi", knowledgeBaseId: "kb1" });
+
+  assert.equal(seen[0]?.method, "GET");
+  assert.equal(seen[0]?.contentType, null);
+  assert.equal(seen[1]?.method, "POST");
+  assert.equal(seen[1]?.contentType, "application/json");
+});

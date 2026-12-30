@@ -19,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/contracts/projectioncache"
+	"github.com/hzc19970630/rag-platform/internal/contracts/vectorindex"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/datasource"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
@@ -273,12 +274,11 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	if err != nil {
 		return nil, fmt.Errorf("initialize sm2 signer: %w", err)
 	}
-	persistence.ConfigureAuditChainSignerWithOptions(persistence.AuditChainSignerOptions{
-		Profile:   cryptoProfile,
-		HMACKey:   cfg.Compliance.AuditHMACKey,
-		HMACKID:   cfg.Compliance.AuditHMACKID,
-		SM2Signer: sm2Signer,
-	})
+	auditSignerOpts, err := buildAuditChainSignerOptions(cfg.Compliance, cryptoProfile, sm2Signer)
+	if err != nil {
+		return nil, err
+	}
+	persistence.ConfigureAuditChainSignerWithOptions(auditSignerOpts)
 	stack := &closerStack{}
 	armed := true
 	defer func() {
@@ -359,19 +359,11 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	if err := authorization.StartInvalidationWithOptions(startupCtx, authzRedisOptions(cfg)); err != nil {
 		return nil, err
 	}
-	kmsManager, err := secrets.NewKeyManager(secrets.KMSOptions{
-		Provider:     cfg.Compliance.KMSProvider,
-		VaultAddr:    cfg.Compliance.KMSVaultAddr,
-		VaultToken:   cfg.Compliance.KMSVaultToken,
-		VaultMount:   cfg.Compliance.KMSVaultMount,
-		VaultKey:     cfg.Compliance.KMSVaultKey,
-		HTTPEndpoint: cfg.Compliance.KMSHTTPEndpoint,
-		HTTPToken:    cfg.Compliance.KMSHTTPToken,
-		KeyID:        cfg.Compliance.KMSKeyID,
-		Timeout:      time.Duration(cfg.Compliance.KMSTimeoutSec) * time.Second,
-		DEKCacheTTL:  time.Duration(cfg.Compliance.KMSDEKCacheSec) * time.Second,
-		SM2Signer:    sm2Signer,
-	})
+	kmsOpts, err := buildKMSOptions(cfg.Compliance, sm2Signer)
+	if err != nil {
+		return nil, err
+	}
+	kmsManager, err := secrets.NewKeyManager(kmsOpts)
 	if err != nil {
 		return nil, fmt.Errorf("initialize kms key manager: %w", err)
 	}
@@ -482,6 +474,9 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		tables, err = tablehouse.New(cfg.TablehouseURL, time.Duration(cfg.TablehouseQueryTimeoutSec)*time.Second)
 		if err != nil {
 			return nil, err
+		}
+		if cfg.TablehouseAuthToken != "" {
+			tables.WithAuthToken(cfg.TablehouseAuthToken)
 		}
 	}
 	registry, err := prompts.Load(cfg.PromptTemplateDir)
@@ -685,7 +680,8 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		Channels: []retrieval.RecallChannel{projectionService.WikiChannel(), projectionService.RelationChannel()},
 		Rewriter: queryRewriter, Metrics: recorder, RerankModels: infra.modelCatalog, TenantParams: tenantConfigService,
 	})
-	retrievalService.SetDLPGuard(dlpRuntimeAdapter{service: infra.dlpService})
+	dlpGuard := newDLPRuntimeAdapter(database, infra.dlpService)
+	retrievalService.SetDLPGuard(dlpGuard)
 	qualityService := quality.NewService(database)
 	qualityService.SetMetrics(recorder)
 	tenantConfigService.SetQualityGate(qualityService)
@@ -714,7 +710,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 		ToolTimeout:        time.Duration(cfg.Chat.ToolTimeoutSec) * time.Second,
 	})
 
-	conversationService.SetDLPGuard(dlpRuntimeAdapter{service: infra.dlpService})
+	conversationService.SetDLPGuard(dlpGuard)
 
 	return &Application{
 		DB: database, MaintenanceDB: maintenance, Identity: infra.identity, Authorization: infra.authorization,
@@ -744,26 +740,11 @@ func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDe
 			if err != nil {
 				return confighealth.IndexReport{}, err
 			}
-			result := confighealth.IndexReport{Indexes: make([]confighealth.IndexStatus, 0, len(report.Indexes))}
-			for _, status := range report.Indexes {
-				result.Indexes = append(result.Indexes, confighealth.IndexStatus{Name: status.Name, Dimension: status.Dimension, Valid: status.Valid})
-			}
-			for _, bucket := range report.DimensionHistogram {
-				result.DimensionHistogram = append(result.DimensionHistogram, confighealth.DimensionCount{Dimension: bucket.Dimension, Count: bucket.Count})
-			}
 			// Search reads the variant table, so its indexes are part of the
 			// same health contract. A pre-0031 database errors; that is reported
 			// by the migration itself, not by hiding the chunks indexes.
-			if variant, err := infra.indexManager.CheckChunkEmbeddingIndexes(ctx); err == nil {
-				for _, status := range variant.Indexes {
-					result.Indexes = append(result.Indexes, confighealth.IndexStatus{Name: status.Name, Dimension: status.Dimension, Valid: status.Valid})
-				}
-				result.DimensionHistogram = result.DimensionHistogram[:0]
-				for _, bucket := range variant.DimensionHistogram {
-					result.DimensionHistogram = append(result.DimensionHistogram, confighealth.DimensionCount{Dimension: bucket.Dimension, Count: bucket.Count})
-				}
-			}
-			return result, nil
+			variant, variantErr := infra.indexManager.CheckChunkEmbeddingIndexes(ctx)
+			return mergeIndexReports(report, variant, variantErr), nil
 		},
 		IndexDimension: func(ctx context.Context) (int, bool, error) {
 			return infra.indexManager.ChunksIndexDimension(ctx)
@@ -803,6 +784,28 @@ func newConfigHealthService(cfg config.Config, database *gorm.DB, infra *infraDe
 			return summary.LastSeq, summary.LastVerifiedValid, nil
 		},
 	})
+}
+
+func mergeIndexReports(chunks vectorindex.CheckReport, variant vectorindex.EmbeddingIndexReport, variantErr error) confighealth.IndexReport {
+	result := confighealth.IndexReport{Indexes: make([]confighealth.IndexStatus, 0, len(chunks.Indexes)+len(variant.Indexes))}
+	for _, status := range chunks.Indexes {
+		result.Indexes = append(result.Indexes, confighealth.IndexStatus{Name: status.Name, Dimension: status.Dimension, Valid: status.Valid})
+	}
+	for _, bucket := range chunks.DimensionHistogram {
+		result.DimensionHistogram = append(result.DimensionHistogram, confighealth.DimensionCount{Dimension: bucket.Dimension, Count: bucket.Count})
+	}
+	if variantErr == nil {
+		for _, status := range variant.Indexes {
+			result.Indexes = append(result.Indexes, confighealth.IndexStatus{Name: status.Name, Dimension: status.Dimension, Valid: status.Valid})
+		}
+		if len(variant.DimensionHistogram) > 0 {
+			result.DimensionHistogram = make([]confighealth.DimensionCount, 0, len(variant.DimensionHistogram))
+			for _, bucket := range variant.DimensionHistogram {
+				result.DimensionHistogram = append(result.DimensionHistogram, confighealth.DimensionCount{Dimension: bucket.Dimension, Count: bucket.Count})
+			}
+		}
+	}
+	return result
 }
 
 func openProjectionService(cfg config.Config, recorder metrics.Recorder, database *gorm.DB, infra *infraDeps) (*knowledgeprojection.Service, error) {

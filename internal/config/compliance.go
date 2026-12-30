@@ -23,28 +23,34 @@ func validateHTTPURL(name, raw string) error {
 // ComplianceConfig groups B8 financial minimum compliance controls and B31
 // cryptographic agility / Chinese GM/T (SM2/SM3/SM4) settings.
 type ComplianceConfig struct {
-	CryptoProfile       string
-	CryptoSM2PrivateKey string
-	CryptoSM2PublicKey  string
-	CryptoSM2KeyID      string
-	CryptoSM2VerifyKeys string
+	CryptoProfile         string
+	CryptoSM2PrivateKey   string
+	CryptoSM2PublicKey    string
+	CryptoSM2KeyID        string
+	CryptoSM2VerifyKeys   string
+	CryptoSM2PreviousKeys string
 
-	KMSProvider     string
-	KMSVaultAddr    string
-	KMSVaultToken   string
-	KMSVaultMount   string
-	KMSVaultKey     string
-	KMSHTTPEndpoint string
-	KMSHTTPToken    string
-	KMSKeyID        string
-	KMSTimeoutSec   int
-	KMSDEKCacheSec  int
+	KMSProvider         string
+	KMSVaultAddr        string
+	KMSVaultToken       string
+	KMSVaultMount       string
+	KMSVaultKey         string
+	KMSVaultDerived     bool
+	KMSVaultAllowedKeys []string
+	KMSHTTPEndpoint     string
+	KMSHTTPToken        string
+	KMSHTTPAllowedKeys  []string
+	KMSKeyID            string
+	KMSTimeoutSec       int
+	KMSDEKCacheSec      int
 
 	S3SSEMode     string
 	S3SSEKMSKeyID string
 
-	AuditHMACKey string
-	AuditHMACKID string
+	AuditHMACKey                 string
+	AuditHMACKID                 string
+	AuditHMACVerifyKeys          string
+	AuditChainAllowUnkeyedLegacy bool
 
 	ModelEgressMode           string
 	ModelEgressAllowlist      []string
@@ -66,6 +72,10 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 	if err != nil {
 		return err
 	}
+	sm2PreviousSigners, err := ParseSM2PreviousSigners(c.CryptoSM2PreviousKeys)
+	if err != nil {
+		return err
+	}
 
 	provider := strings.ToLower(strings.TrimSpace(c.KMSProvider))
 	if provider == "" {
@@ -80,11 +90,32 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 		if err := validateHTTPURL("KMS_VAULT_ADDR", c.KMSVaultAddr); err != nil {
 			return err
 		}
+		if _, err := secrets.NewKeyManager(secrets.KMSOptions{
+			Provider:         provider,
+			VaultAddr:        c.KMSVaultAddr,
+			VaultToken:       c.KMSVaultToken,
+			VaultMount:       c.KMSVaultMount,
+			VaultKey:         c.KMSVaultKey,
+			VaultDerived:     c.KMSVaultDerived,
+			VaultAllowedKeys: c.KMSVaultAllowedKeys,
+			KeyID:            c.KMSKeyID,
+		}); err != nil {
+			return err
+		}
 	case secrets.KMSProviderHTTP:
 		if strings.TrimSpace(c.KMSHTTPEndpoint) == "" {
 			return fmt.Errorf("KMS_PROVIDER=http requires KMS_HTTP_ENDPOINT")
 		}
 		if err := validateHTTPURL("KMS_HTTP_ENDPOINT", c.KMSHTTPEndpoint); err != nil {
+			return err
+		}
+		if _, err := secrets.NewKeyManager(secrets.KMSOptions{
+			Provider:        provider,
+			HTTPEndpoint:    c.KMSHTTPEndpoint,
+			HTTPToken:       c.KMSHTTPToken,
+			HTTPAllowedKeys: c.KMSHTTPAllowedKeys,
+			KeyID:           c.KMSKeyID,
+		}); err != nil {
 			return err
 		}
 	case secrets.KMSProviderSM2:
@@ -93,6 +124,13 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 		}
 		if sm2Signer == nil || !sm2Signer.CanSign() {
 			return fmt.Errorf("KMS_PROVIDER=sm2 requires CRYPTO_SM2_PRIVATE_KEY")
+		}
+		if _, err := secrets.NewKeyManager(secrets.KMSOptions{
+			Provider:           provider,
+			SM2Signer:          sm2Signer,
+			SM2PreviousSigners: sm2PreviousSigners,
+		}); err != nil {
+			return err
 		}
 	default:
 		return fmt.Errorf("KMS_PROVIDER must be local, vault, http, or sm2, got %q", c.KMSProvider)
@@ -132,6 +170,17 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 
 	if appEnv == "production" && strings.TrimSpace(c.AuditHMACKey) != "" && isRepositoryDefaultSecret(c.AuditHMACKey) {
 		return fmt.Errorf("AUDIT_HMAC_KEY must not use a repository default value in production")
+	}
+	verifyKeys, err := ParseAuditHMACVerifyKeys(c.AuditHMACVerifyKeys)
+	if err != nil {
+		return err
+	}
+	if appEnv == "production" {
+		for kid, secret := range verifyKeys {
+			if isRepositoryDefaultSecret(string(secret)) {
+				return fmt.Errorf("AUDIT_HMAC_VERIFY_KEYS entry %q must not use a repository default value in production", kid)
+			}
+		}
 	}
 
 	policy, err := egress.NewPolicy(egress.Config{
@@ -224,4 +273,92 @@ func (c ComplianceConfig) ValidateExternalEgress(searchCfg SearchConfig, parserC
 		}
 	}
 	return nil
+}
+
+// ParseAuditHMACVerifyKeys parses a comma- or semicolon-separated list of
+// "kid=secret" entries for verifying pre-rotation HMAC audit chain rows.
+// Error messages never echo secret material.
+func ParseAuditHMACVerifyKeys(raw string) (map[string][]byte, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	entries := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';'
+	})
+	out := make(map[string][]byte, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		kid, secret, ok := strings.Cut(entry, "=")
+		kid = strings.TrimSpace(kid)
+		secret = strings.TrimSpace(secret)
+		if !ok || kid == "" || secret == "" {
+			return nil, fmt.Errorf("AUDIT_HMAC_VERIFY_KEYS entries must use kid=secret format")
+		}
+		if _, dup := out[kid]; dup {
+			return nil, fmt.Errorf("duplicate AUDIT_HMAC_VERIFY_KEYS key id %q", kid)
+		}
+		out[kid] = []byte(secret)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// ParseSM2PreviousSigners parses a comma- or semicolon-separated list of
+// historical SM2 private keys for zero-downtime SM2 KMS decryption rotation.
+// Each entry may be "kid=<pem|hex|base64>" or a bare "<pem|hex|base64>" key.
+// Error messages never echo raw private key material.
+func ParseSM2PreviousSigners(raw string) ([]*cryptoagile.SM2Signer, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	entries := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';'
+	})
+	signers := make([]*cryptoagile.SM2Signer, 0, len(entries))
+	seenKIDs := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		kid := ""
+		keyRaw := entry
+		if !strings.HasPrefix(entry, "-----BEGIN") {
+			if left, right, ok := strings.Cut(entry, "="); ok {
+				leftTrim := strings.TrimSpace(left)
+				rightTrim := strings.TrimSpace(right)
+				// Distinguish "kid=<key>" from a bare base64 key with trailing "=" padding.
+				if leftTrim != "" && rightTrim != "" && strings.Trim(rightTrim, "=") != "" {
+					kid = leftTrim
+					keyRaw = rightTrim
+				}
+			}
+		}
+		if kid == "" {
+			kid = fmt.Sprintf("sm2-prev-%d", len(signers)+1)
+		}
+		if _, dup := seenKIDs[kid]; dup {
+			return nil, fmt.Errorf("duplicate CRYPTO_SM2_PREVIOUS_KEYS key id %q", kid)
+		}
+		signer, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{
+			KeyID:      kid,
+			PrivateKey: keyRaw,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("parse CRYPTO_SM2_PREVIOUS_KEYS entry %q: %w", kid, err)
+		}
+		seenKIDs[kid] = struct{}{}
+		signers = append(signers, signer)
+	}
+	if len(signers) == 0 {
+		return nil, nil
+	}
+	return signers, nil
 }
