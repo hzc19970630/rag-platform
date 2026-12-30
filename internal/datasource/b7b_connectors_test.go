@@ -692,3 +692,189 @@ func TestConnectorTargetFolderTestAndLegalHoldResilientTombstone(t *testing.T) {
 		t.Fatalf("expected terminal missing-folder failure, got %+v", r3)
 	}
 }
+
+func TestTruncatedManifestsMarkedAcrossConnectorsAndSkipTombstoning(t *testing.T) {
+	ctx := context.Background()
+	fetcher := NewFetcher(FetchOptions{AllowPrivateNetworks: true})
+
+	// 1. S3 marks Truncated=true when scanned > maxScanned.
+	t.Run("s3 scan cap marks truncated", func(t *testing.T) {
+		origMult, origMin := s3MaxScannedMultiplier, s3MinMaxScanned
+		s3MaxScannedMultiplier, s3MinMaxScanned = 1, 2
+		t.Cleanup(func() {
+			s3MaxScannedMultiplier, s3MinMaxScanned = origMult, origMin
+		})
+		s3Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>archive</Name><IsTruncated>false</IsTruncated>` +
+				`<Contents><Key>a.md</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>"e1"</ETag><Size>5</Size></Contents>` +
+				`<Contents><Key>b.bin</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>"e2"</ETag><Size>5</Size></Contents>` +
+				`<Contents><Key>c.md</Key><LastModified>2026-12-01T00:00:00.000Z</LastModified><ETag>"e3"</ETag><Size>5</Size></Contents>` +
+				`</ListBucketResult>`))
+		}))
+		defer s3Server.Close()
+		port := S3Connector{}
+		cfg, err := port.NormalizeConfig(ConnectorConfig{
+			MaxItemsPerRun: 2,
+			S3:             &S3ConnectorConfig{Endpoint: s3Server.URL, Bucket: "archive", ForcePathStyle: true},
+		}, 100)
+		if err != nil {
+			t.Fatalf("normalize s3: %v", err)
+		}
+		manifest, _, err := port.FetchManifest(ctx, fetcher, "conn-s3-trunc", cfg, nil)
+		if err != nil {
+			t.Fatalf("s3 FetchManifest: %v", err)
+		}
+		if !manifest.Truncated {
+			t.Fatalf("expected S3 manifest.Truncated=true when scanned > maxScanned, got %+v", manifest)
+		}
+	})
+
+	// 2. WebDAV marks Truncated=true on maxDepth and maxDirs caps.
+	t.Run("webdav depth and dir caps mark truncated", func(t *testing.T) {
+		davServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusMultiStatus)
+			switch r.URL.Path {
+			case "/dav/":
+				_, _ = w.Write([]byte(`<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">` +
+					`<d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>` +
+					`<d:response><d:href>/dav/sub/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>` +
+					`<d:response><d:href>/dav/a.md</d:href><d:propstat><d:prop><d:getetag>"1"</d:getetag><d:getcontentlength>3</d:getcontentlength></d:prop></d:propstat></d:response>` +
+					`</d:multistatus>`))
+			case "/dav/sub/":
+				_, _ = w.Write([]byte(`<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">` +
+					`<d:response><d:href>/dav/sub/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>` +
+					`<d:response><d:href>/dav/sub/deep/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>` +
+					`</d:multistatus>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer davServer.Close()
+		port := WebDAVConnector{}
+		cfg, err := port.NormalizeConfig(ConnectorConfig{
+			MaxItemsPerRun: 50,
+			WebDAV:         &WebDAVConfig{BaseURL: davServer.URL, RootPath: "/dav/", MaxDepth: 1},
+		}, 100)
+		if err != nil {
+			t.Fatalf("normalize webdav: %v", err)
+		}
+		manifest, _, err := port.FetchManifest(ctx, fetcher, "conn-dav-depth", cfg, nil)
+		if err != nil {
+			t.Fatalf("webdav FetchManifest (depth): %v", err)
+		}
+		if !manifest.Truncated {
+			t.Fatalf("expected WebDAV manifest.Truncated=true when subdir exceeds maxDepth, got %+v", manifest)
+		}
+
+		origMinDirs, origHardDirs := webdavMinMaxDirs, webdavHardMaxDirs
+		webdavMinMaxDirs, webdavHardMaxDirs = 1, 1
+		t.Cleanup(func() {
+			webdavMinMaxDirs, webdavHardMaxDirs = origMinDirs, origHardDirs
+		})
+		cfg2, _ := port.NormalizeConfig(ConnectorConfig{
+			MaxItemsPerRun: 50,
+			WebDAV:         &WebDAVConfig{BaseURL: davServer.URL, RootPath: "/dav/", MaxDepth: 4},
+		}, 100)
+		manifest2, _, err := port.FetchManifest(ctx, fetcher, "conn-dav-dirs", cfg2, nil)
+		if err != nil {
+			t.Fatalf("webdav FetchManifest (maxDirs): %v", err)
+		}
+		if !manifest2.Truncated {
+			t.Fatalf("expected WebDAV manifest.Truncated=true when len(visitedDirs) >= maxDirs, got %+v", manifest2)
+		}
+	})
+
+	// 3. EnterpriseDMS maxPages truncation skips tombstoning in Worker.Process.
+	t.Run("dms maxPages truncation skips tombstoning in worker", func(t *testing.T) {
+		service, db := newDSFixture(t)
+		dmsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/docs":
+				if r.URL.Query().Get("cursor") == "" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"items":      []map[string]any{{"id": "d1", "name": "d1.md", "downloadUrl": "/d1.md", "version": "1"}},
+						"nextCursor": "p2",
+						"hasMore":    true,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items":      []map[string]any{{"id": "d2", "name": "d2.md", "downloadUrl": "/d2.md", "version": "1"}},
+					"nextCursor": "",
+					"hasMore":    false,
+				})
+			default:
+				_, _ = w.Write([]byte("# doc body"))
+			}
+		}))
+		defer dmsServer.Close()
+
+		owner := dsOwner()
+		conn, err := service.Connectors().Create(ctx, owner, "kb-a", CreateConnectorInput{
+			Name: "dms-trunc-test",
+			Type: TypeEnterpriseDMS,
+			Config: ConnectorConfig{
+				EnterpriseDMS: &EnterpriseDMSConfig{
+					BaseURL:  dmsServer.URL,
+					ListPath: "/api/docs",
+					MaxPages: 2,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("create connector: %v", err)
+		}
+		cipher, _ := secrets.NewCipher("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+		authzService, _ := authz.NewService(authz.NewPostgresStores(db))
+		ingester := ingestion.NewService(db, authzService, &dsObjects{data: map[string][]byte{}}, nil, 1<<20, 30, ingestion.Quota{})
+		worker := NewWorker(db, cipher, NewFetcher(FetchOptions{AllowPrivateNetworks: true}), ingester)
+
+		// Run 1: full 2 pages -> both d1 and d2 synced.
+		run1 := seedWorkerRun(t, db, "run-trunc-1", conn.ID, StatusPending)
+		if err := worker.Process(ctx, run1); err != nil {
+			t.Fatalf("run 1: %v", err)
+		}
+		if r1 := loadRun(t, db, "run-trunc-1"); r1.Status != StatusSucceeded || r1.ItemsCreated != 2 {
+			t.Fatalf("run 1 = %+v", r1)
+		}
+
+		// Lower maxPages to 1 so manifest is truncated (page 1 says hasMore=true).
+		if _, err := service.Connectors().Update(ctx, owner, conn.ID, UpdateConnectorInput{
+			Config: &ConnectorConfig{
+				EnterpriseDMS: &EnterpriseDMSConfig{
+					BaseURL:  dmsServer.URL,
+					ListPath: "/api/docs",
+					MaxPages: 1,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("update maxPages=1: %v", err)
+		}
+
+		// Run 2: truncated manifest MUST NOT tombstone d2!
+		run2 := seedWorkerRun(t, db, "run-trunc-2", conn.ID, StatusPending)
+		if err := worker.Process(ctx, run2); err != nil {
+			t.Fatalf("run 2: %v", err)
+		}
+		if r2 := loadRun(t, db, "run-trunc-2"); r2.Status != StatusSucceeded || r2.ItemsDeleted != 0 {
+			t.Fatalf("truncated run must not delete items: %+v", r2)
+		}
+		var item2 models.ConnectorItem
+		if err := db.First(&item2, "connector_id = ? AND external_id = ?", conn.ID, "d2").Error; err != nil {
+			t.Fatalf("load d2 item: %v", err)
+		}
+		if item2.Status != ItemActive {
+			t.Fatalf("d2 was accidentally tombstoned on truncated manifest: %+v", item2)
+		}
+		var doc2 models.Document
+		if err := db.First(&doc2, "id = ?", *item2.DocumentID).Error; err != nil {
+			t.Fatalf("load d2 doc: %v", err)
+		}
+		if doc2.DeletedAt != nil {
+			t.Fatalf("d2 document was soft-deleted on truncated manifest")
+		}
+	})
+}

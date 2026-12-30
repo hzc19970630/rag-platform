@@ -3,6 +3,7 @@ package knowledgebase
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -259,4 +260,106 @@ func mustAuthorizer(t *testing.T, db *gorm.DB) *authz.Service {
 		t.Fatalf("create authorizer: %v", err)
 	}
 	return service
+}
+
+type stubQualityGate struct {
+	err   error
+	calls int
+}
+
+func (g *stubQualityGate) RequireRecentEval(context.Context, string, string) error {
+	g.calls++
+	return g.err
+}
+
+func TestUpdateUsesTargetedColumnsWithoutOverwritingConcurrentCutoverOrACLVersion(t *testing.T) {
+	db := openConfigurationTestDB(t)
+	seedAuthorization(t, db)
+	ctx := context.Background()
+	service := NewService(db, mustAuthorizer(t, db), EmbeddingBinding{Model: "source-embed", Dimension: 4})
+	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb-1").
+		Updates(map[string]any{"embedding_model": "source-embed", "embedding_dimension": 4}).Error; err != nil {
+		t.Fatalf("seed initial embedding binding: %v", err)
+	}
+
+	// Simulate a concurrent embeddingmigration.Cutover + AddMember acl_version bump
+	// landing right before Update()'s targeted UPDATE statement executes.
+	simulated := false
+	const cbName = "test:concurrent_kb_cutover"
+	if err := db.Callback().Update().Before("gorm:update").Register(cbName, func(tx *gorm.DB) {
+		if simulated || tx.Statement == nil || tx.Statement.Table != "knowledge_bases" {
+			return
+		}
+		simulated = true
+		if err := tx.Session(&gorm.Session{NewDB: true}).Exec(
+			`UPDATE knowledge_bases SET embedding_model = 'target-embed', embedding_dimension = 16, acl_version = acl_version + 5 WHERE id = 'kb-1'`,
+		).Error; err != nil {
+			_ = tx.AddError(err)
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Update().Remove(cbName) }()
+
+	principal := authz.Principal{SubjectID: "editor", TenantID: "tenant-1"}
+	desc := "updated description"
+	wikiOn := retrieval.IndexingStrategy{VectorEnabled: true, KeywordEnabled: true, WikiEnabled: true, RequiredCapabilities: []string{retrieval.CapabilityEvidence}}
+	updated, err := service.Update(ctx, principal, "kb-1", UpdateInput{
+		Description:      &desc,
+		IndexingStrategy: &wikiOn,
+	})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if updated.Description != desc {
+		t.Fatalf("description = %q, want %q", updated.Description, desc)
+	}
+	if updated.EmbeddingModel != "target-embed" || updated.EmbeddingDimension != 16 {
+		t.Fatalf("Update overwrote concurrent embedding cutover: got %s/%d, want target-embed/16", updated.EmbeddingModel, updated.EmbeddingDimension)
+	}
+	// Initial acl_version=3 + concurrent bump 5 + Update wiki toggle 1 = 9!
+	if updated.ACLVersion != 9 {
+		t.Fatalf("Update overwrote concurrent acl_version increment: got %d, want 9", updated.ACLVersion)
+	}
+}
+
+func TestUpdateEnforcesQualityGateOnRetrievalConfig(t *testing.T) {
+	db := openConfigurationTestDB(t)
+	seedAuthorization(t, db)
+	ctx := context.Background()
+	service := NewService(db, mustAuthorizer(t, db), EmbeddingBinding{Model: "test-embedding", Dimension: 3})
+	gate := &stubQualityGate{err: apperror.ErrConflict}
+	service.SetQualityGate(gate)
+	principal := authz.Principal{SubjectID: "editor", TenantID: "tenant-1"}
+
+	// Enabling rerank via PATCH Update must be blocked when quality gate fails.
+	rerankOn := true
+	if _, err := service.Update(ctx, principal, "kb-1", UpdateInput{
+		RetrievalConfig: &retrieval.ParamsOverride{RerankEnabled: &rerankOn},
+	}); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("Update(RerankEnabled=true) without eval = %v, want ErrConflict", err)
+	}
+	if gate.calls != 1 {
+		t.Fatalf("quality gate calls = %d, want 1", gate.calls)
+	}
+
+	// Non-rerank retrieval tuning still succeeds.
+	topK := 6
+	if _, err := service.Update(ctx, principal, "kb-1", UpdateInput{
+		RetrievalConfig: &retrieval.ParamsOverride{TopK: &topK},
+	}); err != nil {
+		t.Fatalf("Update(TopK=6) failed unexpectedly: %v", err)
+	}
+
+	// Once quality gate passes, enabling rerank via Update succeeds.
+	gate.err = nil
+	updated, err := service.Update(ctx, principal, "kb-1", UpdateInput{
+		RetrievalConfig: &retrieval.ParamsOverride{RerankEnabled: &rerankOn},
+	})
+	if err != nil {
+		t.Fatalf("Update(RerankEnabled=true) with passing eval: %v", err)
+	}
+	if !strings.Contains(updated.RetrievalConfig, `"rerank_enabled":true`) {
+		t.Fatalf("retrieval_config did not persist rerank_enabled: %s", updated.RetrievalConfig)
+	}
 }

@@ -247,6 +247,7 @@ func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, 
 		authSecret:  authSecret,
 		allowedCred: allowedCred,
 		timeout:     timeout,
+		client:      newPluginHTTPClient(timeout),
 	}, nil
 }
 

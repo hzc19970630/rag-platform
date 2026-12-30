@@ -24,6 +24,11 @@ const (
 	propfindBody = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getetag/><D:getlastmodified/><D:getcontentlength/></D:prop></D:propfind>`
 )
 
+var (
+	webdavMinMaxDirs  = 200
+	webdavHardMaxDirs = hardWebDAVMaxDirs
+)
+
 // WebDAVConfig configures an RFC 4918 WebDAV connector (Nextcloud, OwnCloud,
 // enterprise/Xinchuang network drives, or in-house NAS).
 type WebDAVConfig struct {
@@ -126,26 +131,26 @@ type davResourceType struct {
 }
 
 func (c WebDAVConnector) FetchManifest(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error) {
-	items, err := c.walk(ctx, fetcher, connectorID, config, credential, config.WebDAV.MaxDepth, config.MaxItemsPerRun)
+	items, truncated, err := c.walk(ctx, fetcher, connectorID, config, credential, config.WebDAV.MaxDepth, config.MaxItemsPerRun)
 	if err != nil {
 		return Manifest{}, "", err
 	}
-	manifest := Manifest{Items: items}
+	manifest := Manifest{Items: items, Truncated: truncated}
 	return manifest, manifestHash(manifest), nil
 }
 
-func (c WebDAVConnector) walk(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials, maxDepth, maxItems int) ([]ManifestItem, error) {
+func (c WebDAVConnector) walk(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials, maxDepth, maxItems int) ([]ManifestItem, bool, error) {
 	dav := config.WebDAV
 	if dav == nil {
-		return nil, apperror.Invalidf("webdav configuration is required")
+		return nil, false, apperror.Invalidf("webdav configuration is required")
 	}
 	baseURL, err := ParseManifestURL(dav.BaseURL)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	startURL, err := resolveWebDAVURL(baseURL, dav.RootPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if maxDepth < 0 {
 		maxDepth = defaultWebDAVMaxDepth
@@ -164,16 +169,17 @@ func (c WebDAVConnector) walk(ctx context.Context, fetcher *Fetcher, connectorID
 	rootClean := canonicalWebDAVPath(startURL.Path)
 	rootPrefix := strings.TrimSuffix(rootClean, "/")
 	maxDirs := maxItems * 2
-	if maxDirs < 200 {
-		maxDirs = 200
+	if maxDirs < webdavMinMaxDirs {
+		maxDirs = webdavMinMaxDirs
 	}
-	if maxDirs > hardWebDAVMaxDirs {
-		maxDirs = hardWebDAVMaxDirs
+	if maxDirs > webdavHardMaxDirs {
+		maxDirs = webdavHardMaxDirs
 	}
 	queue := []dirNode{{url: startURL, depth: 0}}
 	visitedDirs := map[string]struct{}{rootClean: {}}
 	seenFiles := make(map[string]struct{}, 64)
 	items := make([]ManifestItem, 0, min(maxItems, 64))
+	truncated := false
 
 	headers := map[string]string{
 		"Depth":        "1",
@@ -185,11 +191,11 @@ func (c WebDAVConnector) walk(ctx context.Context, fetcher *Fetcher, connectorID
 		node := queue[head]
 		body, _, _, err := fetcher.DoRequest(ctx, connectorID, "PROPFIND", node.url.String(), baseURL, credential, headers, []byte(propfindBody), config.RequestsPerSecond, fetcher.MaxManifestBytes(), http.StatusMultiStatus, http.StatusOK)
 		if err != nil {
-			return nil, fmt.Errorf("webdav PROPFIND %s: %w", node.url.Path, err)
+			return nil, false, fmt.Errorf("webdav PROPFIND %s: %w", node.url.Path, err)
 		}
 		var ms davMultistatus
 		if err := xml.Unmarshal(body, &ms); err != nil {
-			return nil, fmt.Errorf("decode webdav PROPFIND %s: %w", node.url.Path, err)
+			return nil, false, fmt.Errorf("decode webdav PROPFIND %s: %w", node.url.Path, err)
 		}
 		currentPath := canonicalWebDAVPath(node.url.Path)
 		for _, resp := range ms.Responses {
@@ -217,10 +223,12 @@ func (c WebDAVConnector) walk(ctx context.Context, fetcher *Fetcher, connectorID
 				continue
 			}
 			if isDir {
-				if node.depth < maxDepth && len(visitedDirs) < maxDirs {
-					if _, seen := visitedDirs[entryPath]; !seen {
+				if _, seen := visitedDirs[entryPath]; !seen {
+					if node.depth < maxDepth && len(visitedDirs) < maxDirs {
 						visitedDirs[entryPath] = struct{}{}
 						queue = append(queue, dirNode{url: entryURL, depth: node.depth + 1})
+					} else {
+						truncated = true
 					}
 				}
 				continue
@@ -254,11 +262,11 @@ func (c WebDAVConnector) walk(ctx context.Context, fetcher *Fetcher, connectorID
 				Version:    version,
 			})
 			if len(items) > maxItems {
-				return items, nil
+				return items, true, nil
 			}
 		}
 	}
-	return items, nil
+	return items, truncated, nil
 }
 
 func (WebDAVConnector) FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, item ManifestItem, credential *Credentials) (RemoteFile, error) {
@@ -287,7 +295,7 @@ func (WebDAVConnector) FetchFile(ctx context.Context, fetcher *Fetcher, connecto
 
 func (c WebDAVConnector) TestConnection(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (TestResult, error) {
 	started := time.Now()
-	items, err := c.walk(ctx, fetcher, connectorID, config, credential, 0, 20)
+	items, _, err := c.walk(ctx, fetcher, connectorID, config, credential, 0, 20)
 	checkedAt := time.Now().UTC()
 	if err != nil {
 		return TestResult{OK: false, Message: err.Error(), LatencyMS: time.Since(started).Milliseconds(), CheckedAt: checkedAt}, nil

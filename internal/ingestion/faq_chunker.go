@@ -138,22 +138,10 @@ func extractFAQFromBlocks(blocks []DocumentBlock) faqExtraction {
 	nextOrdinal := 1
 
 	// Pass 1: structured FAQ tables (CSV, XLSX, ET, DOCX/HTML tables).
+	consumedSheetCandidates := map[string]bool{}
+	unconsumedTableSheets := map[string]bool{}
 	for blockIndex, block := range blocks {
 		if block.Kind != "table" {
-			continue
-		}
-		lines := cleanTableLines(block.Text)
-		if len(lines) < 2 {
-			continue
-		}
-		var header []string
-		if block.Table != nil && len(block.Table.Header) > 0 {
-			header = block.Table.Header
-		} else {
-			header = splitEscapedPipeCells(lines[0])
-		}
-		cols, ok := detectFAQTableColumns(header)
-		if !ok {
 			continue
 		}
 		sheet := ""
@@ -169,6 +157,22 @@ func extractFAQFromBlocks(blocks []DocumentBlock) faqExtraction {
 		}
 		if sheet == "" {
 			sheet = "default"
+		}
+		lines := cleanTableLines(block.Text)
+		if len(lines) < 2 {
+			unconsumedTableSheets[sheet] = true
+			continue
+		}
+		var header []string
+		if block.Table != nil && len(block.Table.Header) > 0 {
+			header = block.Table.Header
+		} else {
+			header = splitEscapedPipeCells(lines[0])
+		}
+		cols, ok := detectFAQTableColumns(header)
+		if !ok {
+			unconsumedTableSheets[sheet] = true
+			continue
 		}
 		rowOffset := 0
 		extractedFromBlock := 0
@@ -207,6 +211,13 @@ func extractFAQFromBlocks(blocks []DocumentBlock) faqExtraction {
 		}
 		if extractedFromBlock > 0 {
 			result.consumedBlocks[blockIndex] = true
+			consumedSheetCandidates[sheet] = true
+		} else {
+			unconsumedTableSheets[sheet] = true
+		}
+	}
+	for sheet := range consumedSheetCandidates {
+		if !unconsumedTableSheets[sheet] {
 			result.consumedSheets[sheet] = true
 		}
 	}
@@ -377,7 +388,6 @@ func extractExplicitTextFAQPairs(blocks []DocumentBlock, alreadyConsumed map[int
 	}
 
 	var current *activePair
-	inFence := false
 
 	flush := func() {
 		if current == nil {
@@ -416,6 +426,7 @@ func extractExplicitTextFAQPairs(blocks []DocumentBlock, alreadyConsumed map[int
 			flush()
 			continue
 		}
+		inFence := false
 		lines := strings.Split(block.Text, "\n")
 		for _, rawLine := range lines {
 			line := strings.TrimSpace(rawLine)

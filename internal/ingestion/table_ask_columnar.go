@@ -26,20 +26,42 @@ func escapeLikeValue(value string) string {
 	return replacer.Replace(value)
 }
 
+func resolveSQLColumn(header, sqlColumns []string, requested string) (string, bool) {
+	if requested == "" {
+		return "", false
+	}
+	for pos, raw := range header {
+		if pos < len(sqlColumns) && raw == requested {
+			return sqlColumns[pos], true
+		}
+	}
+	trimmed := strings.TrimSpace(requested)
+	if trimmed == "" {
+		return "", false
+	}
+	for _, name := range sqlColumns {
+		if strings.EqualFold(name, trimmed) {
+			return name, true
+		}
+	}
+	for pos, raw := range header {
+		if pos < len(sqlColumns) && strings.EqualFold(strings.TrimSpace(raw), trimmed) {
+			return sqlColumns[pos], true
+		}
+	}
+	return "", false
+}
+
 func columnarWhere(header []string, filters []TableFilter) (string, []any, error) {
 	columns := tableqa.SQLColumnNames(header)
-	index := make(map[string]int, len(header))
-	for position, column := range header {
-		index[strings.ToLower(strings.TrimSpace(column))] = position
-	}
 	clauses := make([]string, 0, len(filters))
 	params := make([]any, 0, len(filters))
 	for _, filter := range filters {
-		position, ok := index[strings.ToLower(strings.TrimSpace(filter.Column))]
+		resolved, ok := resolveSQLColumn(header, columns, filter.Column)
 		if !ok {
 			return "", nil, fmt.Errorf("filter column %q is not in the table header", filter.Column)
 		}
-		column := quoteSQL(columns[position])
+		column := quoteSQL(resolved)
 		value := strings.TrimSpace(filter.Value)
 		switch strings.ToLower(strings.TrimSpace(filter.Op)) {
 		case "eq":
@@ -379,10 +401,9 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 	where := combineWhere(whereFilters)
 	columns := tableqa.SQLColumnNames(header)
 	column := ""
-	for _, name := range columns {
-		if strings.EqualFold(name, plan.Column) {
-			column = quoteSQL(name)
-			break
+	if plan.Column != "" {
+		if resolved, ok := resolveSQLColumn(header, columns, plan.Column); ok {
+			column = quoteSQL(resolved)
 		}
 	}
 	if plan.Operation != tableqa.OpCount && column == "" {
@@ -418,13 +439,12 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 			order = "ASC"
 		}
 		orderColumn := column
-		if plan.OrderBy != "" && !strings.EqualFold(plan.OrderBy, plan.Column) {
-			for _, name := range columns {
-				if strings.EqualFold(name, plan.OrderBy) {
-					orderColumn = quoteSQL(name)
-					break
-				}
+		if strings.TrimSpace(plan.OrderBy) != "" {
+			resolvedOrder, ok := resolveSQLColumn(header, columns, plan.OrderBy)
+			if !ok {
+				return compiledColumnarPlan{}, fmt.Errorf("order column %q is not in the table header", plan.OrderBy)
 			}
+			orderColumn = quoteSQL(resolvedOrder)
 		}
 		sql = "SELECT * FROM t" + where + " ORDER BY TRY_CAST(" + orderColumn + " AS DOUBLE) " + order + " NULLS LAST LIMIT " + strconv.Itoa(limit)
 	default:

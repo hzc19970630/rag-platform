@@ -23,42 +23,49 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		return apperror.ErrVersionSuperseded
 	}
 	streaming, streamingOK := w.reader.(StreamingDocumentReader)
+	blockStreaming, blockStreamOK := w.reader.(BlockStreamingDocumentReader)
+	rowStreaming, rowStreamOK := w.reader.(RowStreamingDocumentReader)
+	ocrStreaming, ocrStreamOK := w.reader.(OCRStreamingDocumentReader)
+	ocrEnabled := w.ocr != nil && ocrStreamOK && w.streamChunkBytes > 0
+	if checkerKB, ok := w.ocr.(interface {
+		EnabledForKB(context.Context, string, string) bool
+	}); ok {
+		ocrEnabled = ocrEnabled && checkerKB.EnabledForKB(ctx, version.TenantID, version.KnowledgeBaseID)
+	} else if checker, ok := w.ocr.(interface {
+		EnabledFor(context.Context, string) bool
+	}); ok {
+		ocrEnabled = ocrEnabled && checker.EnabledFor(ctx, version.TenantID)
+	}
+	parseBudget := w.parseTimeout
+	if parseBudget <= 0 {
+		parseBudget = w.timeout
+	}
+	if ocrEnabled && w.parseTimeout <= 0 && w.ocrBudget > parseBudget {
+		parseBudget = w.ocrBudget
+	}
+	parseCtx := ctx
+	if parseBudget > 0 {
+		var cancel context.CancelFunc
+		parseCtx, cancel = context.WithTimeout(ctx, parseBudget)
+		defer cancel()
+	}
 	var err error
 	var content []byte
 	if !streamingOK || w.streamChunkBytes <= 0 {
-		content, err = w.objects.Get(ctx, version.SourceObjectKey)
+		content, err = w.objects.Get(parseCtx, version.SourceObjectKey)
 		if err != nil {
 			return fmt.Errorf("load source object: %w", err)
 		}
 	}
 	source := SourceObject{SchemaVersion: SchemaSourceObject, Envelope: Envelope{SchemaVersion: SchemaSourceObject, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID, DocumentID: version.DocumentID, DocumentVersionID: version.ID, ContentHash: version.ContentHash}, ObjectKey: version.SourceObjectKey, Filename: filenameFromKey(version.SourceObjectKey), MimeType: w.mimeForFilename(version.SourceObjectKey), SizeBytes: version.SizeBytes}
-	parseCtx := ctx
-	if w.parseTimeout > 0 {
-		var cancel context.CancelFunc
-		parseCtx, cancel = context.WithTimeout(ctx, w.parseTimeout)
-		defer cancel()
-	}
 	parseStarted := time.Now()
 	var result ParseResult
 	materialized := map[string]TableMaterializeResult{}
-	blockStreaming, blockStreamOK := w.reader.(BlockStreamingDocumentReader)
-	rowStreaming, rowStreamOK := w.reader.(RowStreamingDocumentReader)
-	ocrStreaming, ocrStreamOK := w.reader.(OCRStreamingDocumentReader)
 	target := TableMaterializeTarget{
 		TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID,
 		DocumentID: version.DocumentID, VersionID: version.ID,
 	}
 	ocrEntries := make([]OCROutcome, 0, 8)
-	ocrEnabled := w.ocr != nil && ocrStreamOK && w.streamChunkBytes > 0
-	if checkerKB, ok := w.ocr.(interface {
-		EnabledForKB(context.Context, string, string) bool
-	}); ok {
-		ocrEnabled = ocrEnabled && checkerKB.EnabledForKB(parseCtx, version.TenantID, version.KnowledgeBaseID)
-	} else if checker, ok := w.ocr.(interface {
-		EnabledFor(context.Context, string) bool
-	}); ok {
-		ocrEnabled = ocrEnabled && checker.EnabledFor(parseCtx, version.TenantID)
-	}
 	if ocrEnabled {
 		if w.materializer != nil && rowStreamOK {
 			if err := w.materializer.ClearVersion(parseCtx, target); err != nil {
@@ -73,7 +80,7 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 		ocrCtx := parseCtx
 		if w.ocrBudget > 0 {
 			var cancel context.CancelFunc
-			ocrCtx, cancel = context.WithTimeout(parseCtx, w.ocrBudget)
+			ocrCtx, cancel = context.WithTimeout(ctx, w.ocrBudget)
 			defer cancel()
 		}
 		onRows := func(TableRowBatch) error { return nil }

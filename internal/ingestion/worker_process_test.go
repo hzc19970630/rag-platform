@@ -831,6 +831,46 @@ func TestWorkerEmbedFailurePaths(t *testing.T) {
 		}
 	})
 
+	t.Run("cutover window pauses embedding as retryable", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		seedEmbeddableChunks(t, db, StatusChunked)
+		if err := db.Create(&models.EmbeddingMigration{
+			ID: "emig-cutover", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", Status: "cutover",
+			SourceModel: "old", SourceDimension: 4, TargetModel: "new", TargetDimension: 8,
+		}).Error; err != nil {
+			t.Fatalf("seed cutover migration: %v", err)
+		}
+		err := runStage(t, worker, db, StageEmbed)
+		if err == nil || !strings.Contains(err.Error(), "embedding_migration_in_progress") {
+			t.Fatalf("embed during cutover = %v, want embedding_migration_in_progress", err)
+		}
+		if apperror.IsTerminal(err) {
+			t.Fatalf("cutover pause must be retryable, got %v", err)
+		}
+	})
+
+	t.Run("transient embedding resolver DB error stays retryable while invalid binding is terminal", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		seedEmbeddableChunks(t, db, StatusChunked)
+		worker.SetEmbeddingResolver(staticEmbeddingResolver{
+			err: errors.New("load embedding binding: dial tcp 10.0.0.2:5432: connection refused"),
+		})
+		err := runStage(t, worker, db, StageEmbed)
+		if err == nil || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("transient resolver error = %v", err)
+		}
+		if apperror.IsTerminal(err) {
+			t.Fatalf("transient DB error must NOT be marked terminal: %v", err)
+		}
+
+		worker2, db2, _, _, _ := newWorkerFixture(t)
+		seedEmbeddableChunks(t, db2, StatusChunked)
+		worker2.SetEmbeddingResolver(staticEmbeddingResolver{
+			err: apperror.Invalidf("embedding model %q is disabled", "text-embed-3"),
+		})
+		expectTerminalStageFailure(t, worker2, db2, StageEmbed, "embedding_binding_unavailable")
+	})
+
 	t.Run("missing adapter", func(t *testing.T) {
 		worker, db, _, _, _ := newWorkerFixture(t)
 		seedEmbeddableChunks(t, db, StatusChunked)

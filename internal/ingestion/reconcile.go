@@ -80,7 +80,7 @@ func (s *Service) reconcile(ctx context.Context, tenantID string, staleAfter tim
 	}
 	report.DeadLettersResolved = deadLetters
 
-	requeued, cancelled, err := s.requeueStaleStages(ctx, s.reconcileBase(ctx, tenantID), tenantID, cutoff)
+	requeued, cancelled, err := s.requeueStaleStages(ctx, s.reconcileBase(ctx, tenantID), tenantID, now, cutoff)
 	if err != nil {
 		return report, err
 	}
@@ -106,7 +106,7 @@ func (s *Service) repairDocumentStatuses(ctx context.Context, base *gorm.DB, ten
 		tenantFilter = "AND documents.tenant_id = ?"
 		args = append(args, tenantID)
 	}
-	args = append(args, status.EvidenceReady, status.EvidenceReady)
+	args = append(args, status.EvidenceReady, status.EvidenceReady, StatusEvidenceReady, StatusFailed, StatusCancelled)
 	result := base.WithContext(ctx).Exec(`
 UPDATE documents
 SET status = ?, updated_at = ?
@@ -118,6 +118,12 @@ WHERE documents.deleted_at IS NULL
       SELECT 1 FROM evidence_packages p
       WHERE p.document_version_id = documents.latest_version_id AND p.status = ?
         AND p.tenant_id = documents.tenant_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM pipeline_runs pr
+      WHERE pr.document_version_id = documents.latest_version_id
+        AND pr.tenant_id = documents.tenant_id
+        AND pr.status NOT IN (?, ?, ?)
   )`, args...)
 	if result.Error != nil {
 		return 0, fmt.Errorf("repair document status: %w", result.Error)
@@ -127,20 +133,26 @@ WHERE documents.deleted_at IS NULL
 
 func (s *Service) repairVersionStatuses(ctx context.Context, base *gorm.DB, tenantID string, now time.Time) (int64, error) {
 	tenantFilter := ""
-	args := []any{status.EvidenceReady, now, status.EvidenceReady}
+	args := []any{status.EvidenceReady, now, status.EvidenceReady, StatusCancelled}
 	if tenantID != "" {
 		tenantFilter = "AND document_versions.tenant_id = ?"
 		args = append(args, tenantID)
 	}
-	args = append(args, status.EvidenceReady)
+	args = append(args, status.EvidenceReady, StatusEvidenceReady, StatusFailed, StatusCancelled)
 	result := base.WithContext(ctx).Exec(`
 UPDATE document_versions
 SET status = ?, error_code = '', error_message = '', updated_at = ?
-WHERE document_versions.status <> ? `+tenantFilter+`
+WHERE document_versions.status NOT IN (?, ?) `+tenantFilter+`
   AND EXISTS (
       SELECT 1 FROM evidence_packages p
       WHERE p.document_version_id = document_versions.id AND p.status = ?
         AND p.tenant_id = document_versions.tenant_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM pipeline_runs pr
+      WHERE pr.document_version_id = document_versions.id
+        AND pr.tenant_id = document_versions.tenant_id
+        AND pr.status NOT IN (?, ?, ?)
   )`, args...)
 	if result.Error != nil {
 		return 0, fmt.Errorf("repair version status: %w", result.Error)
@@ -231,10 +243,11 @@ WHERE task_dead_letters.status IN ('%s', '%s') %s
 	return result.RowsAffected, nil
 }
 
-func (s *Service) requeueStaleStages(ctx context.Context, base *gorm.DB, tenantID string, cutoff time.Time) (int, int, error) {
+func (s *Service) requeueStaleStages(ctx context.Context, base *gorm.DB, tenantID string, now, cutoff time.Time) (int, int, error) {
 	query := base.WithContext(ctx).
 		Joins("JOIN pipeline_runs p ON p.id = stage_runs.pipeline_run_id").
-		Where("stage_runs.status IN ? AND stage_runs.updated_at < ? AND p.status NOT IN ?", []string{StagePending, StageProcessing}, cutoff, []string{StatusEvidenceReady, StatusFailed, StatusCancelled})
+		Where("stage_runs.status IN ? AND stage_runs.updated_at < ? AND p.status NOT IN ?", []string{StagePending, StageProcessing}, cutoff, []string{StatusEvidenceReady, StatusFailed, StatusCancelled}).
+		Where("NOT EXISTS (SELECT 1 FROM task_inbox ti WHERE ti.idempotency_key = stage_runs.idempotency_key AND ti.status = ? AND ti.lease_until IS NOT NULL AND ti.lease_until > ?)", inboxProcessing, now)
 	if tenantID != "" {
 		query = query.Where("p.tenant_id = ?", tenantID)
 	}
@@ -257,10 +270,16 @@ func (s *Service) requeueStaleStages(ctx context.Context, base *gorm.DB, tenantI
 		}
 		var version models.DocumentVersion
 		if err := tenantdb.MustScoped(base.WithContext(ctx), pipeline.TenantID).First(&version, "id = ?", pipeline.DocumentVersionID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
 			return requeued, cancelled, fmt.Errorf("load stage version: %w", err)
 		}
 		var document models.Document
 		if err := tenantdb.MustScoped(base.WithContext(ctx), pipeline.TenantID).First(&document, "id = ?", version.DocumentID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
 			return requeued, cancelled, fmt.Errorf("load stage document: %w", err)
 		}
 		if document.DeletedAt != nil || document.LatestVersionID != version.ID {

@@ -816,12 +816,15 @@ func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID
 		return DocumentView{}, fmt.Errorf("load document version: %w", err)
 	}
 	var pipeline models.PipelineRun
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("document_version_id = ?", version.ID).Order("created_at DESC").First(&pipeline).Error; err != nil {
-		return DocumentView{}, fmt.Errorf("load pipeline: %w", err)
-	}
 	var stages []models.StageRun
-	if err := s.db.WithContext(ctx).Where("pipeline_run_id = ?", pipeline.ID).Order("id").Find(&stages).Error; err != nil {
-		return DocumentView{}, fmt.Errorf("load stages: %w", err)
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("document_version_id = ?", version.ID).Order("created_at DESC").First(&pipeline).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return DocumentView{}, fmt.Errorf("load pipeline: %w", err)
+		}
+	} else {
+		if err := s.db.WithContext(ctx).Where("pipeline_run_id = ?", pipeline.ID).Order("id").Find(&stages).Error; err != nil {
+			return DocumentView{}, fmt.Errorf("load stages: %w", err)
+		}
 	}
 	return DocumentView{Document: document, Version: version, Pipeline: pipeline, Stages: stages, Tags: docTags}, nil
 }

@@ -70,3 +70,60 @@ func TestFolderConcurrentMovesCannotFormCycle(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateFolderAcquiresKBLockAndPreservesTreeOnConcurrentMove(t *testing.T) {
+	service, principal := newPreviewFixture(t)
+	ctx := context.Background()
+	owner := principal()
+
+	a, err := service.CreateFolder(ctx, owner, "kb-a", "A", "")
+	if err != nil {
+		t.Fatalf("create A: %v", err)
+	}
+	b, err := service.CreateFolder(ctx, owner, "kb-a", "B", "")
+	if err != nil {
+		t.Fatalf("create B: %v", err)
+	}
+
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	go func() {
+		<-start
+		_, moveErr := service.UpdateFolder(ctx, owner, a.ID, FolderUpdate{ParentID: &b.ID})
+		done <- moveErr
+	}()
+	go func() {
+		<-start
+		_, createErr := service.CreateFolder(ctx, owner, "kb-a", "ChildOfA", a.ID)
+		done <- createErr
+	}()
+	close(start)
+
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent create/move error %d: %v", i, err)
+		}
+	}
+
+	var folders []models.Folder
+	if err := service.db.Where("knowledge_base_id = ?", "kb-a").Find(&folders).Error; err != nil {
+		t.Fatalf("load folders: %v", err)
+	}
+	byID := make(map[string]models.Folder, len(folders))
+	for _, folder := range folders {
+		byID[folder.ID] = folder
+	}
+	for _, folder := range folders {
+		if folder.ParentID == nil {
+			continue
+		}
+		parent, ok := byID[*folder.ParentID]
+		if !ok {
+			t.Fatalf("folder %s points at missing parent %s", folder.ID, *folder.ParentID)
+		}
+		if folder.Path != parent.Path+folder.ID+"/" || folder.Depth != parent.Depth+1 {
+			t.Fatalf("corrupted materialized path/depth on %s: got path=%q depth=%d, want path=%q depth=%d",
+				folder.Name, folder.Path, folder.Depth, parent.Path+folder.ID+"/", parent.Depth+1)
+		}
+	}
+}

@@ -432,3 +432,129 @@ func TestReconcileTenantRequeuesOnlyItsStages(t *testing.T) {
 		t.Fatalf("tenant b was requeued: %d outbox events", count)
 	}
 }
+
+func TestReconcileSkipsActiveInboxLeaseContinuesOnMissingAndProtectsCancelledOrRebuildingVersions(t *testing.T) {
+	db := newTestDB(t)
+	now := time.Now()
+	staleAt := now.Add(-2 * time.Hour)
+	liveLease := now.Add(30 * time.Minute)
+
+	// 1. Slow PROCESSING stage whose task_inbox still has a live lease_until > now MUST NOT be requeued.
+	seedStaleStage(t, db, "tenant-live", staleAt)
+	if err := db.Model(&models.StageRun{}).Where("idempotency_key = ?", "tenant-live:parse").
+		Update("status", StageProcessing).Error; err != nil {
+		t.Fatalf("mark processing: %v", err)
+	}
+	if err := db.Create(&models.TaskInbox{
+		IdempotencyKey: "tenant-live:parse", TaskType: TypeTask, Status: inboxProcessing,
+		LeaseOwner: "slow-ocr-worker", LeaseUntil: &liveLease, CreatedAt: staleAt, UpdatedAt: staleAt,
+	}).Error; err != nil {
+		t.Fatalf("seed live inbox: %v", err)
+	}
+
+	// 2. Orphaned stage whose DocumentVersion was concurrently purged MUST be skipped (continue)
+	//    without aborting reconciliation of subsequent valid stale stages.
+	if err := db.Create(&models.PipelineRun{
+		ID: "pipe-orphan", PipelineType: PipelineTypeEvidence, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-missing", DocumentVersionID: "ver-missing", RequestID: "r", TraceID: "t",
+		IdempotencyKey: "pipe-orphan", Status: StatusParsing, CreatedAt: staleAt, UpdatedAt: staleAt,
+	}).Error; err != nil {
+		t.Fatalf("seed orphan pipeline: %v", err)
+	}
+	if err := db.Create(&models.StageRun{
+		PipelineRunID: "pipe-orphan", Stage: StageParse, Status: StagePending,
+		IdempotencyKey: "pipe-orphan:parse", CreatedAt: staleAt, UpdatedAt: staleAt,
+	}).Error; err != nil {
+		t.Fatalf("seed orphan stage: %v", err)
+	}
+	seedStaleStage(t, db, "tenant-a", staleAt)
+
+	// 3. CANCELLED version and actively rebuilding STORED version with ready EvidencePackage
+	//    MUST NOT be flipped back to EVIDENCE_READY by repairVersionStatuses.
+	if err := db.Create(&models.Document{
+		ID: "doc-cancelled", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "u",
+		Filename: "c.md", MimeType: "text/markdown", Status: StatusCancelled, LatestVersionID: "ver-cancelled",
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed cancelled doc: %v", err)
+	}
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-cancelled", DocumentID: "doc-cancelled", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 1, ContentHash: "h1", SizeBytes: 1, SourceObjectKey: "k1", Status: StatusCancelled,
+		ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed cancelled version: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-cancelled", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-cancelled", ContentHash: "h1", ACLVersion: 1,
+		Status: status.EvidenceReady, PackageJSON: "{}", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed cancelled pkg: %v", err)
+	}
+
+	if err := db.Create(&models.Document{
+		ID: "doc-rebuild", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "u",
+		Filename: "r.xlsx", MimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		Status: StatusStored, LatestVersionID: "ver-rebuild", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed rebuild doc: %v", err)
+	}
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-rebuild", DocumentID: "doc-rebuild", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 1, ContentHash: "h2", SizeBytes: 1, SourceObjectKey: "k2", Status: StatusStored,
+		ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed rebuild version: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-rebuild", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-rebuild", ContentHash: "h2", ACLVersion: 1,
+		Status: status.EvidenceReady, PackageJSON: "{}", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed rebuild pkg: %v", err)
+	}
+	if err := db.Create(&models.PipelineRun{
+		ID: "pipe-rebuild", PipelineType: PipelineTypeEvidence, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-rebuild", DocumentVersionID: "ver-rebuild", RequestID: "r2", TraceID: "t2",
+		IdempotencyKey: "pipe-rebuild", Status: StatusStored, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed rebuild pipeline: %v", err)
+	}
+
+	report, err := (&Service{db: db}).Reconcile(context.Background(), time.Minute)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if report.StagesRequeued != 1 {
+		t.Fatalf("StagesRequeued = %d, want 1 (skip live lease + skip missing version + requeue tenant-a)", report.StagesRequeued)
+	}
+
+	var liveStage models.StageRun
+	if err := db.First(&liveStage, "idempotency_key = ?", "tenant-live:parse").Error; err != nil {
+		t.Fatalf("load live stage: %v", err)
+	}
+	if liveStage.Status != StageProcessing {
+		t.Fatalf("actively leased stage was reset to %q", liveStage.Status)
+	}
+	var liveOutbox int64
+	db.Model(&models.OutboxEvent{}).Where("idempotency_key = ?", "tenant-live:parse").Count(&liveOutbox)
+	if liveOutbox != 0 {
+		t.Fatalf("actively leased stage was requeued into outbox: %d", liveOutbox)
+	}
+
+	var cancelledVer, rebuildVer models.DocumentVersion
+	_ = db.First(&cancelledVer, "id = ?", "ver-cancelled")
+	_ = db.First(&rebuildVer, "id = ?", "ver-rebuild")
+	if cancelledVer.Status != StatusCancelled {
+		t.Fatalf("CANCELLED version was flipped to %q", cancelledVer.Status)
+	}
+	if rebuildVer.Status != StatusStored {
+		t.Fatalf("rebuilding STORED version was flipped to %q", rebuildVer.Status)
+	}
+	var rebuildDoc models.Document
+	_ = db.First(&rebuildDoc, "id = ?", "doc-rebuild")
+	if rebuildDoc.Status != StatusStored {
+		t.Fatalf("rebuilding STORED document was flipped to %q", rebuildDoc.Status)
+	}
+}

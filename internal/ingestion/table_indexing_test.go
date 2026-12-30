@@ -267,3 +267,19 @@ func TestResolveSheetIndexModeTiers(t *testing.T) {
 		}
 	}
 }
+
+func TestSplitTableLineUnescapesPipesAndPreservesEmptyCells(t *testing.T) {
+	got := splitTableLine(`A\|B |  | 100 | `)
+	want := []string{"A|B", "", "100", ""}
+	if len(got) != len(want) {
+		t.Fatalf("splitTableLine len = %d (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("cell[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if empty := splitTableLine(" |  | "); len(empty) != 0 {
+		t.Fatalf("all-empty row must return empty slice, got %v", empty)
+	}
+}

@@ -124,10 +124,10 @@ type TableQueryResult struct {
 	Truncated   bool           `json:"truncated,omitempty"`
 }
 
-// liveTableAsset confines table reads to documents that are not soft deleted.
-// Table assets survive the retention window so a restore brings them back, but
-// they must stay invisible to read APIs until then.
-const liveTableAsset = "EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.deleted_at IS NULL)"
+// liveTableAsset confines table reads to the latest version of documents that
+// are not soft deleted. Superseded versions and soft-deleted documents keep
+// their assets for rollback/restore, but stay invisible to read APIs.
+const liveTableAsset = "EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.tenant_id = table_assets.tenant_id AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id)"
 
 // QueryTable answers deterministic filters and TopN over a table asset. It does
 // not call a model: natural-language aggregation/Text-to-SQL is a later step.
@@ -341,7 +341,7 @@ func (s *Service) ListTableAssets(ctx context.Context, principal authz.Principal
 	if accessSQL, accessArgs, denyAll := scope.SingleKBDocumentAccessSQL("d", knowledgeBaseID); denyAll {
 		return []models.TableAsset{}, nil
 	} else if accessSQL != "" {
-		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.tenant_id = table_assets.tenant_id AND d.id = table_assets.document_id AND d.deleted_at IS NULL AND "+accessSQL+")", accessArgs...)
+		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.tenant_id = table_assets.tenant_id AND d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id AND "+accessSQL+")", accessArgs...)
 	}
 	var assets []models.TableAsset
 	err = query.Order("sheet, row_start, id").Find(&assets).Error

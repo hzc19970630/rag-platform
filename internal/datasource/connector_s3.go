@@ -17,6 +17,11 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
+var (
+	s3MaxScannedMultiplier = 20
+	s3MinMaxScanned        = 50000
+)
+
 // S3ConnectorConfig configures an S3-compatible bucket connector (MinIO, Ceph,
 // Aliyun OSS, Huawei OBS, AWS S3, or in-house financial object archive).
 type S3ConnectorConfig struct {
@@ -179,11 +184,12 @@ func (c S3Connector) FetchManifest(ctx context.Context, fetcher *Fetcher, connec
 	listCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	maxScanned := maxCap * 20
-	if maxScanned < 50000 {
-		maxScanned = 50000
+	maxScanned := maxCap * s3MaxScannedMultiplier
+	if maxScanned < s3MinMaxScanned {
+		maxScanned = s3MinMaxScanned
 	}
 	scanned := 0
+	truncated := false
 	items := make([]ManifestItem, 0, min(maxCap, 128))
 	for obj := range client.ListObjects(listCtx, config.S3.Bucket, minio.ListObjectsOptions{
 		Prefix:    config.S3.Prefix,
@@ -194,6 +200,7 @@ func (c S3Connector) FetchManifest(ctx context.Context, fetcher *Fetcher, connec
 		}
 		scanned++
 		if scanned > maxScanned {
+			truncated = true
 			cancel()
 			break
 		}
@@ -230,7 +237,7 @@ func (c S3Connector) FetchManifest(ctx context.Context, fetcher *Fetcher, connec
 			Version:    version,
 		})
 	}
-	manifest := Manifest{Items: items}
+	manifest := Manifest{Items: items, Truncated: truncated}
 	return manifest, manifestHash(manifest), nil
 }
 

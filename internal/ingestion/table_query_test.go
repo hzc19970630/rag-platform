@@ -330,3 +330,50 @@ func TestListTableAssetsHidesSoftDeletedDocument(t *testing.T) {
 		t.Fatalf("assets = %+v", assets)
 	}
 }
+
+func TestTableAssetsHideSupersededVersions(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+	now := time.Now().UTC()
+	service.SetTablehouse(&fakeTableReader{
+		result:    ColumnarTableResult{MatchedRows: 1, Rows: []TableRowView{{RowNumber: 1, Cells: map[string]string{"name": "v2"}}}},
+		sqlResult: ColumnarSQLResult{Columns: []TableSQLColumn{{Name: "n", Type: "BIGINT"}}, Rows: [][]any{{1}}, RowCount: 1, ReturnedRows: 1},
+	})
+	// Advance doc-a to ver-2 so ver-1 is superseded.
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-2", DocumentID: "doc-a", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 2, ContentHash: "hash-2", SizeBytes: 10, SourceObjectKey: "source-2",
+		Status: StatusEvidenceReady, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed ver-2: %v", err)
+	}
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Update("latest_version_id", "ver-2").Error; err != nil {
+		t.Fatalf("advance latest_version_id: %v", err)
+	}
+	for _, asset := range []models.TableAsset{
+		{ID: "asset-v1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", DocumentVersionID: "ver-1", Sheet: "Sheet1", Header: `["name"]`, StorageURI: "tablehouse/v1", MaterializeStatus: MaterializeStatusReady},
+		{ID: "asset-v2", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", DocumentVersionID: "ver-2", Sheet: "Sheet1", Header: `["name"]`, StorageURI: "tablehouse/v2", MaterializeStatus: MaterializeStatusReady},
+	} {
+		if err := db.Create(&asset).Error; err != nil {
+			t.Fatalf("seed %s: %v", asset.ID, err)
+		}
+	}
+
+	assets, err := service.ListTableAssets(ctx, principal, "kb-a")
+	if err != nil {
+		t.Fatalf("ListTableAssets: %v", err)
+	}
+	if len(assets) != 1 || assets[0].ID != "asset-v2" {
+		t.Fatalf("ListTableAssets leaked superseded asset: %+v", assets)
+	}
+	if _, err := service.QueryTable(ctx, principal, "kb-a", TableQuery{AssetID: "asset-v1"}); !errors.Is(err, apperror.ErrNotFound) {
+		t.Fatalf("QueryTable on superseded asset = %v, want ErrNotFound", err)
+	}
+	if _, err := service.QueryTableSQL(ctx, principal, "kb-a", TableSQLQuery{AssetID: "asset-v1", SQL: "SELECT 1"}); !errors.Is(err, apperror.ErrNotFound) {
+		t.Fatalf("QueryTableSQL on superseded asset = %v, want ErrNotFound", err)
+	}
+	if _, err := service.QueryTable(ctx, principal, "kb-a", TableQuery{AssetID: "asset-v2"}); err != nil {
+		t.Fatalf("QueryTable on latest asset failed: %v", err)
+	}
+}

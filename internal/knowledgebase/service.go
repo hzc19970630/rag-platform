@@ -19,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/presets"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type Service struct {
@@ -280,24 +281,22 @@ func (s *Service) Update(ctx context.Context, principal authz.Principal, id stri
 	if _, err := s.authorizedScope(ctx, principal, id, "write"); err != nil {
 		return models.KnowledgeBase{}, err
 	}
-	var row models.KnowledgeBase
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", id).First(&row).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+	var initial models.KnowledgeBase
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id = ?", id).First(&initial).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return models.KnowledgeBase{}, apperror.ErrNotFound
 		}
 		return models.KnowledgeBase{}, fmt.Errorf("load knowledge base: %w", err)
 	}
-	if input.Name != nil {
-		if strings.TrimSpace(*input.Name) == "" {
-			return models.KnowledgeBase{}, apperror.Invalidf("name cannot be empty")
-		}
-		row.Name = *input.Name
+	if input.Name != nil && strings.TrimSpace(*input.Name) == "" {
+		return models.KnowledgeBase{}, apperror.Invalidf("name cannot be empty")
 	}
-	if input.Description != nil {
-		row.Description = *input.Description
-	}
+	var (
+		hasEmbeddingUpdate bool
+		nextEmbedding      EmbeddingBinding
+	)
 	if input.EmbeddingModel != nil || input.EmbeddingDimension != nil {
-		next := EmbeddingBinding{Model: row.EmbeddingModel, Dimension: row.EmbeddingDimension}
+		next := EmbeddingBinding{Model: initial.EmbeddingModel, Dimension: initial.EmbeddingDimension}
 		if input.EmbeddingModel != nil {
 			next.Model = strings.TrimSpace(*input.EmbeddingModel)
 		}
@@ -323,128 +322,210 @@ func (s *Service) Update(ctx context.Context, principal authz.Principal, id stri
 			}
 			next = EmbeddingBinding{Model: resolved.Model, Dimension: resolved.Dimension}
 		}
-		if next != (EmbeddingBinding{Model: row.EmbeddingModel, Dimension: row.EmbeddingDimension}) {
+		hasEmbeddingUpdate = true
+		nextEmbedding = next
+	}
+	var (
+		resolvedChat   model.ModelRef
+		resolvedRerank model.ModelRef
+		err            error
+	)
+	if input.ChatModel != nil {
+		_, resolvedChat, err = s.nextModelBinding(ctx, principal.TenantID, model.CapabilityChat, *input.ChatModel, initial.ChatModel, initial.ChatModelVersion)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+	}
+	if input.RerankModel != nil {
+		_, resolvedRerank, err = s.nextModelBinding(ctx, principal.TenantID, model.CapabilityRerank, *input.RerankModel, initial.RerankModel, initial.RerankModelVersion)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+	}
+	var validatedChatFallbacks, validatedOCRFallbacks []string
+	if input.ChatFallbackModels != nil {
+		validatedChatFallbacks, err = s.validateFallbackModels(ctx, principal.TenantID, *input.ChatFallbackModels, false)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+	}
+	if input.OCRFallbackModels != nil {
+		validatedOCRFallbacks, err = s.validateFallbackModels(ctx, principal.TenantID, *input.OCRFallbackModels, true)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+	}
+	qualityPassed := false
+	if input.RetrievalConfig != nil {
+		if err := retrieval.ValidateOverride(*input.RetrievalConfig); err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		existing, err := retrieval.ParseOverride(initial.RetrievalConfig)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		merged := existing.Overlay(*input.RetrievalConfig)
+		passed, err := s.checkRetrievalQualityGate(ctx, principal.TenantID, id, initial.RetrievalConfig, merged)
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		qualityPassed = passed
+	}
+	var encodedStrategy string
+	var nextStrategy retrieval.IndexingStrategy
+	if input.IndexingStrategy != nil {
+		nextStrategy = *input.IndexingStrategy
+		if len(nextStrategy.RequiredCapabilities) == 0 {
+			nextStrategy.RequiredCapabilities = []string{retrieval.CapabilityEvidence}
+		}
+		if err := retrieval.ValidateIndexingStrategy(nextStrategy); err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		encoded, err := json.Marshal(nextStrategy)
+		if err != nil {
+			return models.KnowledgeBase{}, fmt.Errorf("encode indexing strategy: %w", err)
+		}
+		encodedStrategy = string(encoded)
+	}
+	var tableQAValue string
+	if input.TableQAEnabled != nil {
+		tableQAValue = strings.ToLower(strings.TrimSpace(*input.TableQAEnabled))
+		switch tableQAValue {
+		case "auto", "on", "off":
+		default:
+			return models.KnowledgeBase{}, apperror.Invalidf("table_qa_enabled must be auto, on or off")
+		}
+	}
+
+	var (
+		row               models.KnowledgeBase
+		bindingAudits     []modelBindingAudit
+		fallbackAudits    []fallbackBindingAudit
+		projectionChanged bool
+	)
+	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		query := tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", id)
+		if tx.Dialector.Name() == "postgres" {
+			query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := query.First(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
+			return fmt.Errorf("load knowledge base: %w", err)
+		}
+		updates := map[string]any{}
+		if input.Name != nil {
+			updates["name"] = *input.Name
+		}
+		if input.Description != nil {
+			updates["description"] = *input.Description
+		}
+		if hasEmbeddingUpdate && nextEmbedding != (EmbeddingBinding{Model: row.EmbeddingModel, Dimension: row.EmbeddingDimension}) {
 			// An empty binding is a pre-upgrade row, not a contract; adopting the
 			// deployment binding is safe even when documents already exist.
 			if row.EmbeddingModel != "" {
 				// Soft-deleted documents are still restorable, so they keep their
 				// vectors and must count as evidence that the binding is in use.
 				var documents int64
-				if err := s.db.WithContext(ctx).Model(&models.Document{}).
-					Where("tenant_id = ? AND knowledge_base_id = ?", principal.TenantID, id).
+				if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Document{}).
+					Where("knowledge_base_id = ?", id).
 					Count(&documents).Error; err != nil {
-					return models.KnowledgeBase{}, fmt.Errorf("count knowledge base documents: %w", err)
+					return fmt.Errorf("count knowledge base documents: %w", err)
 				}
 				if documents > 0 {
-					return models.KnowledgeBase{}, fmt.Errorf("embedding binding cannot be changed once documents exist")
+					return fmt.Errorf("embedding binding cannot be changed once documents exist")
 				}
 			}
-			row.EmbeddingModel = next.Model
-			row.EmbeddingDimension = next.Dimension
+			updates["embedding_model"] = nextEmbedding.Model
+			updates["embedding_dimension"] = nextEmbedding.Dimension
 		}
-	}
-	bindingAudits := make([]modelBindingAudit, 0, 2)
-	if input.ChatModel != nil {
-		audit, next, err := s.nextModelBinding(ctx, principal.TenantID, model.CapabilityChat, *input.ChatModel, row.ChatModel, row.ChatModelVersion)
-		if err != nil {
-			return models.KnowledgeBase{}, err
-		}
-		if audit != nil {
-			row.ChatModel, row.ChatModelVersion = next.Model, next.Version
-			bindingAudits = append(bindingAudits, *audit)
-		}
-	}
-	if input.RerankModel != nil {
-		audit, next, err := s.nextModelBinding(ctx, principal.TenantID, model.CapabilityRerank, *input.RerankModel, row.RerankModel, row.RerankModelVersion)
-		if err != nil {
-			return models.KnowledgeBase{}, err
-		}
-		if audit != nil {
-			row.RerankModel, row.RerankModelVersion = next.Model, next.Version
-			bindingAudits = append(bindingAudits, *audit)
-		}
-	}
-	fallbackAudits := make([]fallbackBindingAudit, 0, 2)
-	if input.ChatFallbackModels != nil {
-		validated, err := s.validateFallbackModels(ctx, principal.TenantID, *input.ChatFallbackModels, false)
-		if err != nil {
-			return models.KnowledgeBase{}, err
-		}
-		prev := decodeFallbackModels(row.ChatFallbackModels)
-		encoded := encodeFallbackModels(validated)
-		if encoded != encodeFallbackModels(prev) {
-			row.ChatFallbackModels = encoded
-			fallbackAudits = append(fallbackAudits, fallbackBindingAudit{
-				Capability: "chat_fallback", Models: validated, PreviousModels: prev,
+		bindingAudits = bindingAudits[:0]
+		if input.ChatModel != nil && (resolvedChat.Model != row.ChatModel || resolvedChat.Version != row.ChatModelVersion) {
+			updates["chat_model"] = resolvedChat.Model
+			updates["chat_model_version"] = resolvedChat.Version
+			bindingAudits = append(bindingAudits, modelBindingAudit{
+				Capability: model.CapabilityChat, Model: resolvedChat.Model, Provider: resolvedChat.Provider, Version: resolvedChat.Version,
+				PreviousModel: row.ChatModel, PreviousVersion: row.ChatModelVersion,
 			})
 		}
-	}
-	if input.OCRFallbackModels != nil {
-		validated, err := s.validateFallbackModels(ctx, principal.TenantID, *input.OCRFallbackModels, true)
-		if err != nil {
-			return models.KnowledgeBase{}, err
-		}
-		prev := decodeFallbackModels(row.OCRFallbackModels)
-		encoded := encodeFallbackModels(validated)
-		if encoded != encodeFallbackModels(prev) {
-			row.OCRFallbackModels = encoded
-			fallbackAudits = append(fallbackAudits, fallbackBindingAudit{
-				Capability: "ocr_fallback", Models: validated, PreviousModels: prev,
+		if input.RerankModel != nil && (resolvedRerank.Model != row.RerankModel || resolvedRerank.Version != row.RerankModelVersion) {
+			updates["rerank_model"] = resolvedRerank.Model
+			updates["rerank_model_version"] = resolvedRerank.Version
+			bindingAudits = append(bindingAudits, modelBindingAudit{
+				Capability: model.CapabilityRerank, Model: resolvedRerank.Model, Provider: resolvedRerank.Provider, Version: resolvedRerank.Version,
+				PreviousModel: row.RerankModel, PreviousVersion: row.RerankModelVersion,
 			})
 		}
-	}
-	if input.RetrievalConfig != nil {
-		if err := retrieval.ValidateOverride(*input.RetrievalConfig); err != nil {
-			return models.KnowledgeBase{}, err
+		fallbackAudits = fallbackAudits[:0]
+		if input.ChatFallbackModels != nil {
+			prev := decodeFallbackModels(row.ChatFallbackModels)
+			encoded := encodeFallbackModels(validatedChatFallbacks)
+			if encoded != encodeFallbackModels(prev) {
+				updates["chat_fallback_models"] = encoded
+				fallbackAudits = append(fallbackAudits, fallbackBindingAudit{
+					Capability: "chat_fallback", Models: validatedChatFallbacks, PreviousModels: prev,
+				})
+			}
 		}
-		existing, err := retrieval.ParseOverride(row.RetrievalConfig)
-		if err != nil {
-			return models.KnowledgeBase{}, err
+		if input.OCRFallbackModels != nil {
+			prev := decodeFallbackModels(row.OCRFallbackModels)
+			encoded := encodeFallbackModels(validatedOCRFallbacks)
+			if encoded != encodeFallbackModels(prev) {
+				updates["ocr_fallback_models"] = encoded
+				fallbackAudits = append(fallbackAudits, fallbackBindingAudit{
+					Capability: "ocr_fallback", Models: validatedOCRFallbacks, PreviousModels: prev,
+				})
+			}
 		}
-		merged := existing.Overlay(*input.RetrievalConfig)
-		encoded, err := json.Marshal(merged)
-		if err != nil {
-			return models.KnowledgeBase{}, fmt.Errorf("encode retrieval config: %w", err)
+		if input.RetrievalConfig != nil {
+			existing, err := retrieval.ParseOverride(row.RetrievalConfig)
+			if err != nil {
+				return err
+			}
+			merged := existing.Overlay(*input.RetrievalConfig)
+			if !qualityPassed {
+				if _, err := s.checkRetrievalQualityGate(ctx, principal.TenantID, id, row.RetrievalConfig, merged); err != nil {
+					return err
+				}
+			}
+			encoded, err := json.Marshal(merged)
+			if err != nil {
+				return fmt.Errorf("encode retrieval config: %w", err)
+			}
+			updates["retrieval_config"] = string(encoded)
 		}
-		row.RetrievalConfig = string(encoded)
-	}
-	projectionChanged := false
-	if input.IndexingStrategy != nil {
-		previous, err := retrieval.ParseIndexingStrategy(row.IndexingStrategy)
-		if err != nil {
-			return models.KnowledgeBase{}, err
+		projectionChanged = false
+		if input.IndexingStrategy != nil {
+			previous, err := retrieval.ParseIndexingStrategy(row.IndexingStrategy)
+			if err != nil {
+				return err
+			}
+			updates["indexing_strategy"] = encodedStrategy
+			// Only projection-producing switches change derived content. The
+			// vector/keyword channels affect the next retrieval plan but leave
+			// existing pages, snapshots and their ACL version intact.
+			projectionChanged = previous.WikiEnabled != nextStrategy.WikiEnabled || previous.GraphEnabled != nextStrategy.GraphEnabled
 		}
-		strategy := *input.IndexingStrategy
-		if len(strategy.RequiredCapabilities) == 0 {
-			strategy.RequiredCapabilities = []string{retrieval.CapabilityEvidence}
+		if input.TableQAEnabled != nil {
+			updates["table_qa_enabled"] = tableQAValue
 		}
-		if err := retrieval.ValidateIndexingStrategy(strategy); err != nil {
-			return models.KnowledgeBase{}, err
+		if projectionChanged {
+			updates["acl_version"] = gorm.Expr("acl_version + 1")
 		}
-		encoded, err := json.Marshal(strategy)
-		if err != nil {
-			return models.KnowledgeBase{}, fmt.Errorf("encode indexing strategy: %w", err)
+		if len(updates) > 0 {
+			updates["updated_at"] = time.Now().UTC()
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Model(&models.KnowledgeBase{}).
+				Where("id = ?", id).
+				Updates(updates).Error; err != nil {
+				return fmt.Errorf("update knowledge base: %w", err)
+			}
 		}
-		row.IndexingStrategy = string(encoded)
-		// Only projection-producing switches change derived content. The
-		// vector/keyword channels affect the next retrieval plan but leave
-		// existing pages, snapshots and their ACL version intact.
-		projectionChanged = previous.WikiEnabled != strategy.WikiEnabled || previous.GraphEnabled != strategy.GraphEnabled
-	}
-	if input.TableQAEnabled != nil {
-		value := strings.ToLower(strings.TrimSpace(*input.TableQAEnabled))
-		switch value {
-		case "auto", "on", "off":
-			row.TableQAEnabled = value
-		default:
-			return models.KnowledgeBase{}, apperror.Invalidf("table_qa_enabled must be auto, on or off")
-		}
-	}
-	if projectionChanged {
-		row.ACLVersion++
-	}
-	if err := s.db.WithContext(ctx).Save(&row).Error; err != nil {
-		return models.KnowledgeBase{}, fmt.Errorf("update knowledge base: %w", err)
+		return tenantdb.MustScoped(tx, principal.TenantID).Where("id = ?", id).First(&row).Error
+	})
+	if err != nil {
+		return models.KnowledgeBase{}, err
 	}
 	for _, audit := range bindingAudits {
 		if err := s.recordModelBindingAudit(ctx, principal, id, audit); err != nil {
@@ -472,6 +553,23 @@ func (s *Service) Update(ctx context.Context, principal authz.Principal, id stri
 		}
 	}
 	return row, nil
+}
+
+func (s *Service) checkRetrievalQualityGate(ctx context.Context, tenantID, knowledgeBaseID, existingRaw string, next retrieval.ParamsOverride) (bool, error) {
+	if s.quality == nil || next.RerankEnabled == nil || !*next.RerankEnabled {
+		return false, nil
+	}
+	var current retrieval.ParamsOverride
+	if raw, err := retrieval.ParseOverride(existingRaw); err == nil {
+		current = raw
+	}
+	if current.RerankEnabled == nil || !*current.RerankEnabled {
+		if err := s.quality.RequireRecentEval(ctx, tenantID, knowledgeBaseID); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // refreshProjection invalidates derived pages and graph snapshots after an

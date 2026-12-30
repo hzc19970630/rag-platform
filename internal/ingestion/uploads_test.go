@@ -774,3 +774,124 @@ func TestExpireUploadSessionsHandlesMissingOrCompletedAbortErrors(t *testing.T) 
 		t.Fatalf("transient/infra error should not expire session prematurely: %+v", loaded3)
 	}
 }
+
+type hookNewMultipart struct {
+	*memoryMultipart
+	onNew func()
+}
+
+func (m *hookNewMultipart) NewMultipart(ctx context.Context, key, mimeType string) (string, error) {
+	if m.onNew != nil {
+		m.onNew()
+	}
+	return m.memoryMultipart.NewMultipart(ctx, key, mimeType)
+}
+
+func TestCreateUploadSessionIdempotencyCollisionRejectsUnauthorizedCaller(t *testing.T) {
+	service, db, multipart, ownerA := newUploadFixture(t, UploadSupport{
+		Direct: true, PartSize: 4, MaxActivePerTenant: 10, MaxActivePerKB: 10,
+	})
+	ctx := context.Background()
+	if err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_upload_sessions_tenant_idem ON upload_sessions (tenant_id, idempotency_key)").Error; err != nil {
+		t.Fatalf("create unique index: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.Membership{TenantID: "tenant-a", UserID: "user-b", Role: "member", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		t.Fatalf("seed user-b membership: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeBase{ID: "kb-b", TenantID: "tenant-a", OwnerID: "user-b", Name: "KB B", ACLVersion: 1, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		t.Fatalf("seed kb-b: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeBaseMember{KnowledgeBaseID: "kb-b", UserID: "user-b", Role: "owner", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
+		t.Fatalf("seed kb-b member: %v", err)
+	}
+	if err := service.authz.BumpRevision(ctx, "tenant-a"); err != nil {
+		t.Fatalf("bump authz: %v", err)
+	}
+	userB := authz.Principal{SubjectID: "user-b", TenantID: "tenant-a", CredentialType: "session"}
+
+	// 1. Direct idempotency-key collision before insert must fail closed.
+	if _, err := service.CreateUploadSession(ctx, ownerA, CreateUploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "secret.txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: "shared-direct-key",
+	}); err != nil {
+		t.Fatalf("ownerA create: %v", err)
+	}
+	res, err := service.CreateUploadSession(ctx, userB, CreateUploadInput{
+		KnowledgeBaseID: "kb-b", Filename: "other.txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: "shared-direct-key",
+	})
+	if !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("direct idempotency collision = (%+v, %v), want ErrForbidden", res, err)
+	}
+	if len(res.Parts) != 0 {
+		t.Fatalf("unauthorized caller received upload parts: %+v", res.Parts)
+	}
+
+	// 2. Concurrent unique-index fallback path: ownerA wins the unique key AFTER
+	// userB passes the pre-insert lookup and BEFORE userB's tx.Create.
+	injected := false
+	service.uploads.Multipart = &hookNewMultipart{
+		memoryMultipart: multipart,
+		onNew: func() {
+			if injected {
+				return
+			}
+			injected = true
+			_ = db.Create(&models.UploadSession{
+				ID: "upl-owner-race", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+				DocumentID: "doc-owner-race", VersionID: "ver-owner-race",
+				Filename: "confidential.txt", MimeType: "text/plain", SizeBytes: 4,
+				PartSize: 4, PartCount: 1, ObjectKey: "tenants/tenant-a/kb-a/confidential.txt",
+				MultipartUploadID: "mp-owner-race", Transport: uploadTransportDirect,
+				Status: uploadStatusPending, ReservedBytes: 4, IdempotencyKey: "race-idem-key",
+				CreatedBy: ownerA.SubjectID, ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+			}).Error
+		},
+	}
+	raceRes, err := service.CreateUploadSession(ctx, userB, CreateUploadInput{
+		KnowledgeBaseID: "kb-b", Filename: "probe.txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: "race-idem-key",
+	})
+	if !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("concurrent unique-key fallback = (%+v, %v), want ErrForbidden", raceRes, err)
+	}
+	if len(raceRes.Parts) != 0 {
+		t.Fatalf("unauthorized caller received presigned URLs on race fallback: %+v", raceRes.Parts)
+	}
+}
+
+func TestPurgeUploadSessionsHonorsLimit(t *testing.T) {
+	service, db, _, principal := newUploadFixture(t, UploadSupport{PartSize: 4, MaxActivePerTenant: 10, MaxActivePerKB: 10})
+	ctx := context.Background()
+	past := time.Now().UTC().Add(-48 * time.Hour)
+	for i, key := range []string{"purge-lim-1", "purge-lim-2", "purge-lim-3"} {
+		created, err := service.CreateUploadSession(ctx, principal, CreateUploadInput{
+			KnowledgeBaseID: "kb-a", Filename: key + ".txt", MimeType: "text/plain", SizeBytes: 4, IdempotencyKey: key,
+		})
+		if err != nil {
+			t.Fatalf("create %s: %v", key, err)
+		}
+		if err := service.AbortUploadSession(ctx, principal, created.Session.ID); err != nil {
+			t.Fatalf("abort %s: %v", key, err)
+		}
+		if err := db.Model(&models.UploadSession{}).Where("id = ?", created.Session.ID).
+			Update("updated_at", past.Add(time.Duration(i)*time.Minute)).Error; err != nil {
+			t.Fatalf("age %s: %v", key, err)
+		}
+	}
+
+	purged, err := service.PurgeUploadSessions(ctx, time.Now().UTC().Add(-24*time.Hour), 2)
+	if err != nil {
+		t.Fatalf("purge batch 1: %v", err)
+	}
+	if purged != 2 {
+		t.Fatalf("purged batch 1 = %d, want 2", purged)
+	}
+	var remaining int64
+	db.Model(&models.UploadSession{}).Count(&remaining)
+	if remaining != 1 {
+		t.Fatalf("remaining after batch 1 = %d, want 1", remaining)
+	}
+	purged, err = service.PurgeUploadSessions(ctx, time.Now().UTC().Add(-24*time.Hour), 2)
+	if err != nil || purged != 1 {
+		t.Fatalf("purge batch 2 = (%d, %v), want (1, nil)", purged, err)
+	}
+}

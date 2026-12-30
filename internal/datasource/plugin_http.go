@@ -1,15 +1,20 @@
 package datasource
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -40,9 +45,11 @@ type PluginManifest struct {
 }
 
 // HTTPPluginConnector adapts an out-of-process HTTP connector plugin service
-// onto the standard datasource.Connector interface, inheriting Fetcher's SSRF
-// transport, cloud metadata IP blocking, per-connector rate limiting, and
-// bounded manifest/file byte caps.
+// onto the standard datasource.Connector interface. It uses a dedicated plugin
+// HTTP client honoring the plugin's configured timeout (up to 120s) and
+// allowing operator-configured internal plugin endpoints independently of
+// untrusted tenant Fetcher.allowPrivate while still blocking cloud metadata IPs
+// and inheriting per-connector rate limiting and response byte caps.
 type HTTPPluginConnector struct {
 	descriptor  ConnectorDescriptor
 	endpointURL *url.URL
@@ -51,6 +58,125 @@ type HTTPPluginConnector struct {
 	authSecret  string
 	allowedCred map[string]struct{}
 	timeout     time.Duration
+	clientOnce  sync.Once
+	client      *http.Client
+}
+
+func newPluginHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultPluginTimeout
+	}
+	guard := &ssrfGuard{allowPrivate: true}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           guard.dialContext(dialer),
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       60 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("%w: too many redirects", errSecurityRejected)
+			}
+			origin := via[0].URL
+			if !sameHost(origin, request.URL) {
+				return fmt.Errorf("%w: cross-host redirect rejected", errSecurityRejected)
+			}
+			if origin.Scheme == "https" && request.URL.Scheme != "https" {
+				return fmt.Errorf("%w: cross-scheme redirect rejected", errSecurityRejected)
+			}
+			if request.URL.Scheme != "http" && request.URL.Scheme != "https" {
+				return fmt.Errorf("%w: redirect scheme must be http or https", errSecurityRejected)
+			}
+			return nil
+		},
+	}
+}
+
+func (c *HTTPPluginConnector) httpClient() *http.Client {
+	c.clientOnce.Do(func() {
+		if c.client == nil {
+			c.client = newPluginHTTPClient(c.timeout)
+		}
+	})
+	return c.client
+}
+
+func (c *HTTPPluginConnector) doPluginRequest(ctx context.Context, fetcher *Fetcher, connectorID, pathSuffix, accept string, payload []byte, requestsPerSecond float64, maxBytes int64) ([]byte, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 2 * 1024 * 1024
+	}
+	rawURL := c.endpointStr + pathSuffix
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return nil, "", fmt.Errorf("plugin URL is invalid")
+	}
+	client := c.httpClient()
+	headers := c.pluginHeaders(accept)
+	var lastErr error
+	for attempt := 0; attempt < maxRetry; attempt++ {
+		if err := fetcher.WaitRateLimit(ctx, connectorID, requestsPerSecond); err != nil {
+			return nil, "", err
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(payload))
+		if err != nil {
+			return nil, "", fmt.Errorf("build plugin request: %w", err)
+		}
+		request.Header.Set("User-Agent", "rag-platform-connector/1.0")
+		for k, v := range headers {
+			if strings.TrimSpace(k) != "" {
+				request.Header.Set(k, v)
+			}
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			if errors.Is(err, errSecurityRejected) {
+				return nil, "", fmt.Errorf("plugin request failed: %w", err)
+			}
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			lastErr = fmt.Errorf("plugin request failed: %w", err)
+			if attempt+1 < maxRetry {
+				if err := sleepContext(ctx, retryDelay(attempt, "")); err != nil {
+					return nil, "", err
+				}
+				continue
+			}
+			break
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
+		closeErr := response.Body.Close()
+		if readErr != nil {
+			return nil, "", &RetryableError{Err: fmt.Errorf("read plugin response: %w", readErr)}
+		}
+		if closeErr != nil {
+			return nil, "", &RetryableError{Err: fmt.Errorf("close plugin response: %w", closeErr)}
+		}
+		if int64(len(body)) > maxBytes {
+			return nil, "", fmt.Errorf("plugin response exceeds the configured size limit")
+		}
+		if response.StatusCode == http.StatusOK {
+			return body, response.Header.Get("Content-Type"), nil
+		}
+		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+			lastErr = fmt.Errorf("plugin returned HTTP %d", response.StatusCode)
+			if attempt+1 < maxRetry {
+				if err := sleepContext(ctx, retryDelay(attempt, response.Header.Get("Retry-After"))); err != nil {
+					return nil, "", err
+				}
+				continue
+			}
+			break
+		}
+		return nil, "", fmt.Errorf("plugin returned HTTP %d", response.StatusCode)
+	}
+	return nil, "", &RetryableError{Err: lastErr}
 }
 
 func (c *HTTPPluginConnector) Type() string { return c.descriptor.Type }
@@ -135,11 +261,13 @@ func (c *HTTPPluginConnector) TestConnection(ctx context.Context, fetcher *Fetch
 	if err != nil {
 		return TestResult{}, fmt.Errorf("encode plugin test request: %w", err)
 	}
-	body, _, _, err := fetcher.DoRequest(
-		reqCtx, connectorID, http.MethodPost,
-		c.endpointStr+"/v1/test", c.endpointURL, nil,
-		c.pluginHeaders("application/json"), payload,
-		config.RequestsPerSecond, fetcher.MaxManifestBytes(), http.StatusOK,
+	maxBytes := int64(2 * 1024 * 1024)
+	if fetcher != nil && fetcher.MaxManifestBytes() > 0 {
+		maxBytes = fetcher.MaxManifestBytes()
+	}
+	body, _, err := c.doPluginRequest(
+		reqCtx, fetcher, connectorID, "/v1/test", "application/json",
+		payload, config.RequestsPerSecond, maxBytes,
 	)
 	checkedAt := time.Now().UTC()
 	if err != nil {
@@ -181,11 +309,13 @@ func (c *HTTPPluginConnector) FetchManifest(ctx context.Context, fetcher *Fetche
 	if err != nil {
 		return Manifest{}, "", fmt.Errorf("encode plugin manifest request: %w", err)
 	}
-	body, _, _, err := fetcher.DoRequest(
-		reqCtx, connectorID, http.MethodPost,
-		c.endpointStr+"/v1/manifest", c.endpointURL, nil,
-		c.pluginHeaders("application/json"), payload,
-		config.RequestsPerSecond, fetcher.MaxManifestBytes(), http.StatusOK,
+	maxBytes := int64(2 * 1024 * 1024)
+	if fetcher != nil && fetcher.MaxManifestBytes() > 0 {
+		maxBytes = fetcher.MaxManifestBytes()
+	}
+	body, _, err := c.doPluginRequest(
+		reqCtx, fetcher, connectorID, "/v1/manifest", "application/json",
+		payload, config.RequestsPerSecond, maxBytes,
 	)
 	if err != nil {
 		return Manifest{}, "", fmt.Errorf("plugin %s fetch manifest: %w", c.descriptor.Type, err)
@@ -242,11 +372,13 @@ func (c *HTTPPluginConnector) FetchFile(ctx context.Context, fetcher *Fetcher, c
 	if err != nil {
 		return RemoteFile{}, fmt.Errorf("encode plugin fetch request: %w", err)
 	}
-	body, contentType, _, err := fetcher.DoRequest(
-		reqCtx, connectorID, http.MethodPost,
-		c.endpointStr+"/v1/fetch", c.endpointURL, nil,
-		c.pluginHeaders("*/*"), payload,
-		config.RequestsPerSecond, fetcher.MaxFileBytes(), http.StatusOK,
+	maxBytes := int64(100 * 1024 * 1024)
+	if fetcher != nil && fetcher.MaxFileBytes() > 0 {
+		maxBytes = fetcher.MaxFileBytes()
+	}
+	body, contentType, err := c.doPluginRequest(
+		reqCtx, fetcher, connectorID, "/v1/fetch", "*/*",
+		payload, config.RequestsPerSecond, maxBytes,
 	)
 	if err != nil {
 		return RemoteFile{}, fmt.Errorf("plugin %s fetch item %q: %w", c.descriptor.Type, item.ExternalID, err)

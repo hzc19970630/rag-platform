@@ -300,22 +300,22 @@ func (EnterpriseDMSConnector) ValidateCredential(credential *Credentials) error 
 }
 
 func (c EnterpriseDMSConnector) FetchManifest(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (Manifest, string, error) {
-	items, err := c.fetchPages(ctx, fetcher, connectorID, config, credential, config.EnterpriseDMS.MaxPages, config.MaxItemsPerRun)
+	items, truncated, err := c.fetchPages(ctx, fetcher, connectorID, config, credential, config.EnterpriseDMS.MaxPages, config.MaxItemsPerRun)
 	if err != nil {
 		return Manifest{}, "", err
 	}
-	manifest := Manifest{Items: items}
+	manifest := Manifest{Items: items, Truncated: truncated}
 	return manifest, manifestHash(manifest), nil
 }
 
-func (c EnterpriseDMSConnector) fetchPages(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials, maxPages, maxItems int) ([]ManifestItem, error) {
+func (c EnterpriseDMSConnector) fetchPages(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials, maxPages, maxItems int) ([]ManifestItem, bool, error) {
 	dms := config.EnterpriseDMS
 	if dms == nil {
-		return nil, apperror.Invalidf("enterpriseDms configuration is required")
+		return nil, false, apperror.Invalidf("enterpriseDms configuration is required")
 	}
 	baseURL, err := ParseManifestURL(dms.BaseURL)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if maxPages <= 0 {
 		maxPages = defaultDMSMaxPages
@@ -338,28 +338,29 @@ func (c EnterpriseDMSConnector) fetchPages(ctx context.Context, fetcher *Fetcher
 	cursor := ""
 	page := 1
 	offset := 0
+	truncated := false
 
 	for pageCount := 0; pageCount < maxPages; pageCount++ {
 		reqURL, err := buildDMSPageURL(baseURL, dms, page, offset, cursor)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		body, _, _, err := fetcher.DoRequest(ctx, connectorID, http.MethodGet, reqURL, baseURL, credential, headers, nil, config.RequestsPerSecond, fetcher.MaxManifestBytes(), http.StatusOK)
 		if err != nil {
-			return nil, fmt.Errorf("fetch enterprise_dms page %d: %w", pageCount+1, err)
+			return nil, false, fmt.Errorf("fetch enterprise_dms page %d: %w", pageCount+1, err)
 		}
 		var doc any
 		if err := json.Unmarshal(body, &doc); err != nil {
-			return nil, fmt.Errorf("decode enterprise_dms page %d: %w", pageCount+1, err)
+			return nil, false, fmt.Errorf("decode enterprise_dms page %d: %w", pageCount+1, err)
 		}
 		rawItems, ok := lookupJSONSlice(doc, dms.FieldMap.ItemsPath)
 		if !ok {
-			return nil, fmt.Errorf("enterprise_dms response missing items array at %q", dms.FieldMap.ItemsPath)
+			return nil, false, fmt.Errorf("enterprise_dms response missing items array at %q", dms.FieldMap.ItemsPath)
 		}
 		for idx, rawItem := range rawItems {
 			item, skip, parseErr := parseDMSItem(baseURL, dms, rawItem, idx)
 			if parseErr != nil {
-				return nil, parseErr
+				return nil, false, parseErr
 			}
 			if skip {
 				continue
@@ -376,7 +377,7 @@ func (c EnterpriseDMSConnector) fetchPages(ctx context.Context, fetcher *Fetcher
 			seenIDs[item.ExternalID] = struct{}{}
 			items = append(items, item)
 			if len(items) > maxItems {
-				return items, nil
+				return items, true, nil
 			}
 		}
 
@@ -388,30 +389,37 @@ func (c EnterpriseDMSConnector) fetchPages(ctx context.Context, fetcher *Fetcher
 		if hasMorePresent && !hasMoreVal {
 			break
 		}
+		hasMore := false
 		switch dms.PaginationMode {
 		case DMSPaginationCursor:
 			nextCursor := lookupJSONString(doc, dms.FieldMap.NextCursorField)
 			if nextCursor == "" {
-				return items, nil
+				return items, hasMorePresent && hasMoreVal, nil
 			}
 			if _, loop := seenCursors[nextCursor]; loop {
-				return nil, fmt.Errorf("enterprise_dms pagination cursor loop detected")
+				return nil, false, fmt.Errorf("enterprise_dms pagination cursor loop detected")
 			}
 			seenCursors[nextCursor] = struct{}{}
 			cursor = nextCursor
+			hasMore = true
 		case DMSPaginationPage:
 			if !hasMorePresent && len(rawItems) < dms.PageSize {
-				return items, nil
+				return items, false, nil
 			}
 			page++
+			hasMore = true
 		case DMSPaginationOffset:
 			if !hasMorePresent && len(rawItems) < dms.PageSize {
-				return items, nil
+				return items, false, nil
 			}
 			offset += len(rawItems)
+			hasMore = true
+		}
+		if pageCount+1 == maxPages && hasMore {
+			truncated = true
 		}
 	}
-	return items, nil
+	return items, truncated, nil
 }
 
 func (EnterpriseDMSConnector) FetchFile(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, item ManifestItem, credential *Credentials) (RemoteFile, error) {
@@ -447,7 +455,7 @@ func (EnterpriseDMSConnector) FetchFile(ctx context.Context, fetcher *Fetcher, c
 
 func (c EnterpriseDMSConnector) TestConnection(ctx context.Context, fetcher *Fetcher, connectorID string, config ConnectorConfig, credential *Credentials) (TestResult, error) {
 	started := time.Now()
-	items, err := c.fetchPages(ctx, fetcher, connectorID, config, credential, 1, 20)
+	items, _, err := c.fetchPages(ctx, fetcher, connectorID, config, credential, 1, 20)
 	checkedAt := time.Now().UTC()
 	if err != nil {
 		return TestResult{OK: false, Message: err.Error(), LatencyMS: time.Since(started).Milliseconds(), CheckedAt: checkedAt}, nil

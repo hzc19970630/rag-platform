@@ -419,6 +419,50 @@ func TestResumableUploadSessionBindsFAQTags(t *testing.T) {
 	}
 }
 
+func TestExtractFAQUnclosedFenceAndDefaultSheetCoexistence(t *testing.T) {
+	// 1. An unclosed code fence in one block must reset at block boundary so
+	//    subsequent blocks are not swallowed.
+	blocks := []DocumentBlock{
+		{BlockID: "b1", Kind: "paragraph", Text: "Q1: 第一题？\nA1: 第一答。\n```text\nunclosed fence sample"},
+		{BlockID: "b2", Kind: "paragraph", Text: "Q2: 第二题？\nA2: 第二答。"},
+	}
+	res := extractFAQFromBlocks(blocks)
+	if len(res.pairs) != 2 {
+		t.Fatalf("expected 2 FAQ pairs despite unclosed fence in block 1, got %d: %+v", len(res.pairs), res.pairs)
+	}
+	if res.pairs[1].Question != "第二题？" || res.pairs[1].Answer != "第二答。" {
+		t.Fatalf("second pair corrupted: %+v", res.pairs[1])
+	}
+
+	// 2. When an unnamed FAQ table and an unnamed non-FAQ reference table coexist
+	//    (both defaulting to sheet "default"), "default" must NOT be masked out.
+	mixedTables := []DocumentBlock{
+		{
+			BlockID:    "t1",
+			Kind:       "table",
+			SourcePath: "table:1",
+			Text:       "问题 | 答案\n如何开户？ | 带身份证到网点办理。",
+		},
+		{
+			BlockID:    "t2",
+			Kind:       "table",
+			SourcePath: "table:2",
+			Text:       "币种 | 汇率\nUSD | 7.20",
+		},
+	}
+	mixed := extractFAQFromBlocks(mixedTables)
+	if len(mixed.pairs) != 1 || !mixed.consumedBlocks[0] || mixed.consumedBlocks[1] {
+		t.Fatalf("unexpected mixed extraction: pairs=%d consumedBlocks=%v", len(mixed.pairs), mixed.consumedBlocks)
+	}
+	if mixed.consumedSheets["default"] {
+		t.Fatalf("default sheet must not be marked consumed when a non-FAQ table coexists on default")
+	}
+	kept := filterNonFAQSheets([]SheetMeta{{Name: ""}}, mixed.consumedSheets)
+	if len(kept) != 1 {
+		t.Fatalf("filterNonFAQSheets dropped default sheet despite coexisting non-FAQ table")
+	}
+}
+
 type fakeFixedEmbedder struct{}
 
 func (fakeFixedEmbedder) Name() string   { return "test-embed" }

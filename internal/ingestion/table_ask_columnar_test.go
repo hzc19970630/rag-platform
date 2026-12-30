@@ -158,3 +158,58 @@ func TestCurrentVersionAssetsFiltersDocumentsByIDs(t *testing.T) {
 		t.Fatalf("expected documents query to filter by id IN ?, got SQL: %s", capturedSQL)
 	}
 }
+
+func TestCompileColumnarPlanWhitespaceDuplicateAndOrderBy(t *testing.T) {
+	header := []string{" 金额 ", " 金额 ", "__row_number", " 排名 "}
+
+	// Raw header with surrounding whitespace resolves to trimmed SQL column name.
+	sumPlan, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation: "sum", Column: " 金额 ", Confidence: 0.9,
+	})
+	if err != nil {
+		t.Fatalf("compile whitespace column: %v", err)
+	}
+	if !strings.Contains(sumPlan.SQL, `SUM(TRY_CAST("金额" AS DOUBLE))`) {
+		t.Fatalf("sum sql = %s", sumPlan.SQL)
+	}
+
+	// Duplicate second column resolves by SQL name.
+	dupPlan, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation: "sum", Column: "金额_2", Confidence: 0.9,
+	})
+	if err != nil {
+		t.Fatalf("compile duplicate column: %v", err)
+	}
+	if !strings.Contains(dupPlan.SQL, `SUM(TRY_CAST("金额_2" AS DOUBLE))`) {
+		t.Fatalf("dup sql = %s", dupPlan.SQL)
+	}
+
+	// Reserved __row_number header resolves via raw header position -> __row_number_2.
+	reservedPlan, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation: "max", Column: "__row_number", Confidence: 0.9,
+	})
+	if err != nil {
+		t.Fatalf("compile reserved header column: %v", err)
+	}
+	if !strings.Contains(reservedPlan.SQL, `MAX(TRY_CAST("__row_number_2" AS DOUBLE))`) {
+		t.Fatalf("reserved sql = %s", reservedPlan.SQL)
+	}
+
+	// OpTop resolves whitespace OrderBy cleanly instead of silently dropping it.
+	topPlan, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation: "top", Column: " 金额 ", OrderBy: " 排名 ", Desc: true, Limit: 5, Confidence: 0.9,
+	})
+	if err != nil {
+		t.Fatalf("compile top with whitespace orderBy: %v", err)
+	}
+	if !strings.Contains(topPlan.SQL, `ORDER BY TRY_CAST("排名" AS DOUBLE) DESC`) {
+		t.Fatalf("top sql dropped OrderBy: %s", topPlan.SQL)
+	}
+
+	// Unknown OrderBy returns an explicit error instead of silently falling back to plan.Column.
+	if _, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation: "top", Column: " 金额 ", OrderBy: "不存在列", Desc: true, Limit: 5, Confidence: 0.9,
+	}); err == nil {
+		t.Fatal("unknown OrderBy must fail instead of silently dropping")
+	}
+}

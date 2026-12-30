@@ -297,3 +297,40 @@ func TestOfflineCPUOCRPureAirGappedCacheAndVLMFallback(t *testing.T) {
 		t.Fatalf("expected single vision_unsupported fallback audit without bogus budget audit, got %v", gov3.audits)
 	}
 }
+
+func TestVisionOCRBudgetExceededFiltersTrailingVLMsOut(t *testing.T) {
+	chatter := &scriptedOCRChatter{
+		handle: func(req model.ChatRequest) (model.ChatResponse, error) {
+			return model.ChatResponse{Text: "should never run", Model: req.Model}, nil
+		},
+	}
+	offline := &fakeOfflineOCRRecognizer{
+		err: errors.New("offline engine failed"),
+	}
+	gov := &fakeOCRGovernance{budgetErr: apperror.ErrQuotaExceeded}
+	transcriber := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		Chatter:           chatter,
+		OfflineRecognizer: offline,
+		OfflineEngine:     "tesseract",
+		ChainResolver: func(context.Context, string, string) (modelregistry.VisionRoutePlan, error) {
+			return modelregistry.VisionRoutePlan{
+				Primary:    "vlm-primary",
+				Candidates: []string{"vlm-primary", "offline:tesseract", "vlm-trailing-backup"},
+			}, nil
+		},
+		Governance: gov,
+	})
+
+	res := transcriber.Transcribe(context.Background(), "tenant-a", "budget-trailing-vlm", OCRPage{
+		KnowledgeBaseID: "kb-1", PageNumber: 1, MimeType: "image/jpeg", Content: []byte("scan"),
+	})
+	if res.SkipReason != OCRSkipError {
+		t.Fatalf("expected OCRSkipError after offline failure, got %+v", res)
+	}
+	if len(chatter.calls) != 0 {
+		t.Fatalf("budget-exceeded fallback leaked to trailing VLM candidates: calls=%v", chatter.calls)
+	}
+	if offline.calls != 1 {
+		t.Fatalf("expected offline recognizer tried once, got %d", offline.calls)
+	}
+}

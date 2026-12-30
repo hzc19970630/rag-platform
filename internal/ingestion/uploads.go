@@ -264,8 +264,11 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 	})
 	if err != nil {
 		// A concurrent create with the same idempotency key wins the unique
-		// index; return that session instead of surfacing a constraint error.
+		// index; return that session only if this caller is authorized for it.
 		if existing, lookupErr := s.loadSessionByIdempotencyKey(ctx, principal.TenantID, idempotencyKey); lookupErr == nil {
+			if authErr := s.authorizeUploadSession(ctx, principal, existing); authErr != nil {
+				return UploadSessionResult{}, authErr
+			}
 			return s.sessionResult(ctx, principal, existing, true)
 		}
 		return UploadSessionResult{}, fmt.Errorf("create upload session: %w", err)
@@ -473,9 +476,22 @@ func (s *Service) PurgeUploadSessions(ctx context.Context, before time.Time, lim
 	if limit <= 0 {
 		limit = 1000
 	}
+	terminalStatuses := []string{uploadStatusCompleted, uploadStatusAborted, uploadStatusExpired}
+	var ids []string
+	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "upload session retention purge").
+		Model(&models.UploadSession{}).
+		Where("status IN ? AND updated_at < ?", terminalStatuses, before.UTC()).
+		Order("updated_at ASC, id ASC").
+		Limit(limit).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, fmt.Errorf("list upload sessions to purge: %w", err)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
 	result := tenantdb.Unscoped(s.db.WithContext(ctx), "upload session retention purge").
-		Where("status IN ? AND updated_at < ?", []string{uploadStatusCompleted, uploadStatusAborted, uploadStatusExpired}, before.UTC()).
-		Limit(limit).Delete(&models.UploadSession{})
+		Where("id IN ? AND status IN ?", ids, terminalStatuses).
+		Delete(&models.UploadSession{})
 	if result.Error != nil {
 		return 0, fmt.Errorf("purge upload sessions: %w", result.Error)
 	}

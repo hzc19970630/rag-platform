@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -175,14 +176,11 @@ func (s *Service) Start(ctx context.Context, principal authz.Principal, knowledg
 		TotalChunks: total, CreatedBy: principal.SubjectID, CreatedAt: now, UpdatedAt: now,
 	}
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		// Lock the knowledge base row to serialize Start against concurrent Start
-		// and Cutover calls (covering StatusCutover, which is not in the Postgres
-		// active partial unique index).
-		var lockedKB models.KnowledgeBase
-		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", knowledgeBaseID, principal.TenantID).Take(&lockedKB).Error; err != nil {
-			if err == gorm.ErrRecordNotFound {
-				return apperror.ErrNotFound
-			}
+		// Lock the knowledge base row first (consistent lock order across Start,
+		// Cutover, Rollback, Cancel, and Finalize) to prevent AB-BA deadlocks
+		// and serialize Start against concurrent Start/Cutover calls.
+		lockedKB, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID)
+		if err != nil {
 			return err
 		}
 		if lockedKB.EmbeddingModel != source.Model || lockedKB.EmbeddingDimension != source.Dimension {
@@ -203,7 +201,7 @@ func (s *Service) Start(ctx context.Context, principal authz.Principal, knowledg
 			fmt.Sprintf("%s/%d -> %s/%d", source.Model, source.Dimension, target.Model, target.Dimension), now)
 	})
 	if err != nil {
-		if err == apperror.ErrNotFound {
+		if errors.Is(err, apperror.ErrNotFound) {
 			return models.EmbeddingMigration{}, apperror.ErrNotFound
 		}
 		return models.EmbeddingMigration{}, fmt.Errorf("create migration: %w", err)
@@ -464,7 +462,13 @@ func (s *Service) Cutover(ctx context.Context, principal authz.Principal, knowle
 	}
 	var job models.EmbeddingMigration
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if _, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID); err != nil {
+			return err
+		}
 		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", migrationID, principal.TenantID).Take(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
 			return err
 		}
 		if job.KnowledgeBaseID != knowledgeBaseID {
@@ -478,7 +482,7 @@ func (s *Service) Cutover(ctx context.Context, principal authz.Principal, knowle
 			Updates(map[string]any{"embedding_model": job.TargetModel, "embedding_dimension": job.TargetDimension, "updated_at": now}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).
+		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusCutover, "cutover_at": now, "updated_at": now}).Error; err != nil {
 			return err
 		}
@@ -492,14 +496,21 @@ func (s *Service) Cutover(ctx context.Context, principal authz.Principal, knowle
 }
 
 // Rollback returns the binding to the source space while the source variants
-// still exist. It is only available before finalize.
+// still exist and removes orphaned target variants. It is only available before
+// finalize.
 func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowledgeBaseID, migrationID string) (models.EmbeddingMigration, error) {
 	if err := s.authorizeWrite(ctx, principal, knowledgeBaseID); err != nil {
 		return models.EmbeddingMigration{}, err
 	}
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if _, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID); err != nil {
+			return err
+		}
 		var job models.EmbeddingMigration
 		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", migrationID, principal.TenantID).Take(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
 			return err
 		}
 		if job.KnowledgeBaseID != knowledgeBaseID {
@@ -513,11 +524,15 @@ func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowl
 			Updates(map[string]any{"embedding_model": job.SourceModel, "embedding_dimension": job.SourceDimension, "updated_at": now}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).
+		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
+			Delete(&models.ChunkEmbedding{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusRolledBack, "finished_at": now, "updated_at": now}).Error; err != nil {
 			return err
 		}
-		return s.recordAuditTx(tx, job.TenantID, principal.SubjectID, "embedding_migration_rolled_back", job.ID, "restored source embedding binding", now)
+		return s.recordAuditTx(tx, job.TenantID, principal.SubjectID, "embedding_migration_rolled_back", job.ID, "restored source embedding binding and removed target space", now)
 	})
 	if err != nil {
 		return models.EmbeddingMigration{}, fmt.Errorf("roll back migration: %w", err)
@@ -532,8 +547,14 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, knowled
 		return models.EmbeddingMigration{}, err
 	}
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if _, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID); err != nil {
+			return err
+		}
 		var job models.EmbeddingMigration
 		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", migrationID, principal.TenantID).Take(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
 			return err
 		}
 		if job.KnowledgeBaseID != knowledgeBaseID {
@@ -545,12 +566,12 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, knowled
 		if job.Status == StatusCancelled || job.Status == StatusRolledBack || job.Status == StatusFailed {
 			return nil
 		}
-		if err := tx.Where("knowledge_base_id = ? AND model = ?", job.KnowledgeBaseID, job.TargetModel).
+		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
 			Delete(&models.ChunkEmbedding{}).Error; err != nil {
 			return err
 		}
 		now := time.Now()
-		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).
+		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusCancelled, "finished_at": now, "updated_at": now}).Error; err != nil {
 			return err
 		}
@@ -569,8 +590,14 @@ func (s *Service) Finalize(ctx context.Context, principal authz.Principal, knowl
 		return models.EmbeddingMigration{}, err
 	}
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if _, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID); err != nil {
+			return err
+		}
 		var job models.EmbeddingMigration
 		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", migrationID, principal.TenantID).Take(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return apperror.ErrNotFound
+			}
 			return err
 		}
 		if job.KnowledgeBaseID != knowledgeBaseID {
@@ -579,12 +606,12 @@ func (s *Service) Finalize(ctx context.Context, principal authz.Principal, knowl
 		if job.Status != StatusCutover {
 			return apperror.Invalidf("migration is %s, only a cut-over migration can be finalized", job.Status)
 		}
-		if err := tx.Where("knowledge_base_id = ? AND model = ?", job.KnowledgeBaseID, job.SourceModel).
+		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.SourceModel).
 			Delete(&models.ChunkEmbedding{}).Error; err != nil {
 			return err
 		}
 		now := time.Now()
-		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ?", job.ID).
+		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusFinalized, "finished_at": now, "updated_at": now}).Error; err != nil {
 			return err
 		}
@@ -622,6 +649,17 @@ func lockForUpdate(tx *gorm.DB) *gorm.DB {
 	return tx
 }
 
+func lockKnowledgeBaseForUpdate(tx *gorm.DB, tenantID, knowledgeBaseID string) (models.KnowledgeBase, error) {
+	var kb models.KnowledgeBase
+	if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", knowledgeBaseID, tenantID).Take(&kb).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.KnowledgeBase{}, apperror.ErrNotFound
+		}
+		return models.KnowledgeBase{}, err
+	}
+	return kb, nil
+}
+
 func (s *Service) load(ctx context.Context, id string) (models.EmbeddingMigration, error) {
 	var job models.EmbeddingMigration
 	if err := s.db.WithContext(ctx).Where("id = ?", id).Take(&job).Error; err != nil {
@@ -633,6 +671,9 @@ func (s *Service) load(ctx context.Context, id string) (models.EmbeddingMigratio
 func (s *Service) loadForTenant(ctx context.Context, tenantID, id string) (models.EmbeddingMigration, error) {
 	var job models.EmbeddingMigration
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id = ?", id).Take(&job).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.EmbeddingMigration{}, apperror.ErrNotFound
+		}
 		return models.EmbeddingMigration{}, err
 	}
 	return job, nil

@@ -8,6 +8,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/projectionintent"
 	"gorm.io/gorm"
 )
 
@@ -328,5 +329,135 @@ func TestPurgeSafetyDBBeforeS3FailClosedAndTableAssetCleanup(t *testing.T) {
 		if _, exists := objects.data[key]; exists {
 			t.Fatalf("expected S3 object %q to be deleted after metadata-only purge commit", key)
 		}
+	}
+}
+
+type spyProjectionInvalidator struct {
+	invalidatedDocs []string
+}
+
+func (s *spyProjectionInvalidator) InvalidateDocument(_ context.Context, _, _, documentID, _, _ string) error {
+	s.invalidatedDocs = append(s.invalidatedDocs, documentID)
+	return nil
+}
+
+func (s *spyProjectionInvalidator) MarkDocumentStale(context.Context, string, string, string, string, string) error {
+	return nil
+}
+
+func TestServiceGetToleratesPurgedPipelineHistory(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	uploaded, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "hist.txt", MimeType: "text/plain", Content: []byte("history body"),
+	})
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	old := time.Now().Add(-120 * 24 * time.Hour)
+	if err := db.Model(&models.PipelineRun{}).Where("id = ?", uploaded.Pipeline.ID).
+		Updates(map[string]any{"status": StatusEvidenceReady, "updated_at": old}).Error; err != nil {
+		t.Fatalf("age pipeline: %v", err)
+	}
+	if _, err := service.PurgeTaskHistory(ctx, time.Now().Add(-30*24*time.Hour), 10); err != nil {
+		t.Fatalf("PurgeTaskHistory: %v", err)
+	}
+	view, err := service.Get(ctx, principal, uploaded.Document.ID)
+	if err != nil {
+		t.Fatalf("Get after PurgeTaskHistory must succeed, got %v", err)
+	}
+	if view.Document.ID != uploaded.Document.ID || view.Version.ID != uploaded.Version.ID {
+		t.Fatalf("unexpected view: %+v", view)
+	}
+	if view.Pipeline.ID != "" || len(view.Stages) != 0 {
+		t.Fatalf("expected empty purged pipeline/stages, got pipeline=%+v stages=%+v", view.Pipeline, view.Stages)
+	}
+}
+
+func TestPurgeLiveDocumentRecordsProjectionDeleteAndInvalidates(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	invalidator := &spyProjectionInvalidator{}
+	service.SetProjectionInvalidator(invalidator)
+
+	live, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "auto-expire.txt", MimeType: "text/plain", Content: []byte("auto expire me"),
+	})
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	veryOld := time.Now().Add(-100 * 24 * time.Hour)
+	if err := db.Model(&models.Document{}).Where("id = ?", live.Document.ID).Update("created_at", veryOld).Error; err != nil {
+		t.Fatalf("backdate: %v", err)
+	}
+	service.SetLegalHoldGuard(&stubLegalHoldGuard{
+		retentionDays: 7,
+		expiryAction:  "delete",
+		autoRules: []AutoExpireRule{{
+			TenantID: "tenant-a", KnowledgeBaseID: "kb-a", AutoExpireDays: 30, ExpiryAction: "delete",
+		}},
+	})
+
+	purged, err := service.PurgeExpired(ctx, 10)
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeExpired = (%d, %v), want (1, nil)", purged, err)
+	}
+	var deleteChanges int64
+	if err := db.Model(&models.ProjectionChange{}).
+		Where("tenant_id = ? AND document_id = ? AND kind = ?", "tenant-a", live.Document.ID, projectionintent.KindDelete).
+		Count(&deleteChanges).Error; err != nil {
+		t.Fatalf("count projection delete intents: %v", err)
+	}
+	if deleteChanges != 1 {
+		t.Fatalf("expected 1 projection KindDelete intent for auto-expired live doc, got %d", deleteChanges)
+	}
+	if len(invalidator.invalidatedDocs) != 1 || invalidator.invalidatedDocs[0] != live.Document.ID {
+		t.Fatalf("expected InvalidateDocument called for %s, got %v", live.Document.ID, invalidator.invalidatedDocs)
+	}
+}
+
+func TestCancelPendingOutboxCancelsPipelineRunStages(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	uploaded, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", Filename: "stages.txt", MimeType: "text/plain", Content: []byte("stage outbox test"),
+	})
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	// Seed pending stage 2-5 outbox events whose aggregate_id is the pipeline_run ID.
+	now := time.Now().UTC()
+	for _, stage := range []string{StageNormalize, StageChunk, StageEmbed, StageIndex} {
+		if err := db.Create(&models.OutboxEvent{
+			TenantID:       "tenant-a",
+			AggregateType:  "pipeline_run",
+			AggregateID:    uploaded.Pipeline.ID,
+			EventType:      "document." + stage,
+			IdempotencyKey: uploaded.Pipeline.ID + ":" + stage,
+			Payload:        "{}",
+			CreatedAt:      now,
+		}).Error; err != nil {
+			t.Fatalf("seed stage %s outbox: %v", stage, err)
+		}
+	}
+
+	if err := service.Delete(ctx, principal, uploaded.Document.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	var pending int64
+	if err := db.Model(&models.OutboxEvent{}).
+		Where("tenant_id = ? AND aggregate_id IN ? AND published_at IS NULL",
+			"tenant-a", []string{uploaded.Version.ID, uploaded.Pipeline.ID}).
+		Count(&pending).Error; err != nil {
+		t.Fatalf("count pending outbox: %v", err)
+	}
+	if pending != 0 {
+		t.Fatalf("soft-delete left %d unpublished outbox events for stages 1-5", pending)
 	}
 }

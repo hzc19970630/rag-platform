@@ -746,3 +746,85 @@ func TestEmbeddingMigrationExcludesKeywordOnlyChunksConsistently(t *testing.T) {
 		t.Fatalf("final counts = done:%d total:%d, want 2/2", final.DoneChunks, final.TotalChunks)
 	}
 }
+
+func TestRollbackDeletesTargetEmbeddingsNotFoundMappingAndConsistentLockOrder(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 1)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+	service := newServiceWith(t, db, nil)
+
+	// Missing migration ID maps gorm.ErrRecordNotFound -> apperror.ErrNotFound across all mutations.
+	for name, call := range map[string]func() (models.EmbeddingMigration, error){
+		"cutover": func() (models.EmbeddingMigration, error) {
+			return service.Cutover(ctx, principal, "kb-1", "emig-missing")
+		},
+		"rollback": func() (models.EmbeddingMigration, error) {
+			return service.Rollback(ctx, principal, "kb-1", "emig-missing")
+		},
+		"cancel": func() (models.EmbeddingMigration, error) {
+			return service.Cancel(ctx, principal, "kb-1", "emig-missing")
+		},
+		"finalize": func() (models.EmbeddingMigration, error) {
+			return service.Finalize(ctx, principal, "kb-1", "emig-missing")
+		},
+	} {
+		if _, err := call(); !errors.Is(err, apperror.ErrNotFound) {
+			t.Fatalf("%s(missing migration) = %v, want apperror.ErrNotFound", name, err)
+		}
+	}
+
+	// Seed source embedding + a second tenant's target-embed row to prove tenant_id scoping on DELETE.
+	now := time.Now().UTC()
+	for _, row := range []models.ChunkEmbedding{
+		{ChunkID: "chunk-a", TenantID: "tenant-1", KnowledgeBaseID: "kb-1", Model: "source-embed", Dimension: 4, Embedding: "src", CreatedAt: now, UpdatedAt: now},
+		{ChunkID: "chunk-other", TenantID: "tenant-2", KnowledgeBaseID: "kb-1", Model: "target-embed", Dimension: 8, Embedding: "other", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed chunk_embedding %s: %v", row.ChunkID, err)
+		}
+	}
+
+	job, err := service.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	advanceToReady(t, service, job.ID)
+
+	// Record table query order in Cutover and Rollback to verify knowledge_bases is locked BEFORE embedding_migrations.
+	var lockTables []string
+	const cbName = "test:capture_lock_order"
+	if err := db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+		if tx.Statement != nil && (tx.Statement.Table == "knowledge_bases" || tx.Statement.Table == "embedding_migrations") {
+			lockTables = append(lockTables, tx.Statement.Table)
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() { _ = db.Callback().Query().Remove(cbName) }()
+
+	lockTables = nil
+	if _, err := service.Cutover(ctx, principal, "kb-1", job.ID); err != nil {
+		t.Fatalf("cutover: %v", err)
+	}
+	if len(lockTables) < 2 || lockTables[0] != "knowledge_bases" || lockTables[1] != "embedding_migrations" {
+		t.Fatalf("Cutover lock order = %v, want [knowledge_bases, embedding_migrations, ...]", lockTables)
+	}
+
+	lockTables = nil
+	if _, err := service.Rollback(ctx, principal, "kb-1", job.ID); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	if len(lockTables) < 2 || lockTables[0] != "knowledge_bases" || lockTables[1] != "embedding_migrations" {
+		t.Fatalf("Rollback lock order = %v, want [knowledge_bases, embedding_migrations, ...]", lockTables)
+	}
+
+	// Target rows for tenant-1 must be deleted on Rollback; source rows and tenant-2 rows must survive.
+	var t1Target, t1Source, t2Target int64
+	db.Model(&models.ChunkEmbedding{}).Where("tenant_id = ? AND model = ?", "tenant-1", "target-embed").Count(&t1Target)
+	db.Model(&models.ChunkEmbedding{}).Where("tenant_id = ? AND model = ?", "tenant-1", "source-embed").Count(&t1Source)
+	db.Model(&models.ChunkEmbedding{}).Where("tenant_id = ? AND model = ?", "tenant-2", "target-embed").Count(&t2Target)
+	if t1Target != 0 || t1Source != 1 || t2Target != 1 {
+		t.Fatalf("post-rollback chunk_embeddings: t1Target=%d t1Source=%d t2Target=%d (want 0, 1, 1)", t1Target, t1Source, t2Target)
+	}
+}

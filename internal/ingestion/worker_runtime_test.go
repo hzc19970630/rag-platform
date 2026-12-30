@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -205,4 +206,106 @@ func TestFailStageMarksPipelineFailed(t *testing.T) {
 	if version.Status != StatusFailed {
 		t.Fatalf("version status = %q", version.Status)
 	}
+}
+
+type slowParseReader struct {
+	delay time.Duration
+}
+
+func (r slowParseReader) Parse(ctx context.Context, _ SourceObject, _ []byte) (ParseResult, error) {
+	select {
+	case <-time.After(r.delay):
+		return ParseResult{Title: "Slow", ParserVersion: "v1", Blocks: []DocumentBlock{{Text: "parsed after delay"}}}, nil
+	case <-ctx.Done():
+		return ParseResult{}, ctx.Err()
+	}
+}
+
+type slowOCRReader struct{}
+
+func (slowOCRReader) Parse(context.Context, SourceObject, []byte) (ParseResult, error) {
+	return ParseResult{}, errors.New("unexpected unary call")
+}
+
+func (slowOCRReader) ParseStream(context.Context, SourceObject, io.Reader, int64, int64) (ParseResult, error) {
+	return ParseResult{}, errors.New("unexpected ParseStream call")
+}
+
+func (slowOCRReader) ParseBlocksStreamOCR(ctx context.Context, _ SourceObject, _ io.Reader, _, _ int64, _ func(TableRowBatch) error, onOCR func(OCRPage) error) (ParseResult, error) {
+	if err := onOCR(OCRPage{PageNumber: 1, MimeType: "image/png", Content: []byte("img")}); err != nil {
+		return ParseResult{}, err
+	}
+	if ctx.Err() != nil {
+		return ParseResult{}, ctx.Err()
+	}
+	return ParseResult{Title: "Scanned", ParserVersion: "v1"}, nil
+}
+
+type slowOCRTranscriber struct {
+	delay time.Duration
+}
+
+func (t slowOCRTranscriber) Transcribe(ctx context.Context, _, _ string, _ OCRPage) OCRTranscript {
+	select {
+	case <-time.After(t.delay):
+		return OCRTranscript{Text: "transcribed text", Model: "vision-slow"}
+	case <-ctx.Done():
+		return OCRTranscript{SkipReason: OCRSkipTimeout}
+	}
+}
+
+type slowEmbedder struct {
+	delay time.Duration
+}
+
+func (e slowEmbedder) Name() string   { return "slow-embed" }
+func (e slowEmbedder) Dimension() int { return 4 }
+func (e slowEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	select {
+	case <-time.After(e.delay):
+		out := make([][]float32, len(texts))
+		for i := range texts {
+			out[i] = []float32{0.1, 0.2, 0.3, 0.4}
+		}
+		return out, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestWorkerStageTimeoutsDeriveFromLeaseContextNotShorterProcessTimeout(t *testing.T) {
+	t.Run("parseTimeout exceeds shorter worker timeout", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		worker.timeout = 40 * time.Millisecond
+		worker.parseTimeout = 400 * time.Millisecond
+		worker.reader = slowParseReader{delay: 100 * time.Millisecond}
+
+		if err := runStage(t, worker, db, StageParse); err != nil {
+			t.Fatalf("StageParse must honor parseTimeout from leaseCtx, not shorter w.timeout: %v", err)
+		}
+	})
+
+	t.Run("embeddingTimeout exceeds shorter worker timeout", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		seedEmbeddableChunks(t, db, StatusChunked)
+		worker.timeout = 40 * time.Millisecond
+		worker.SetEmbeddingTimeout(400 * time.Millisecond)
+		worker.embedder = slowEmbedder{delay: 100 * time.Millisecond}
+
+		if err := runStage(t, worker, db, StageEmbed); err != nil {
+			t.Fatalf("StageEmbed must honor embeddingTimeout from leaseCtx, not shorter w.timeout: %v", err)
+		}
+	})
+
+	t.Run("ocrBudget exceeds shorter worker timeout", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		worker.timeout = 40 * time.Millisecond
+		worker.streamChunkBytes = 1024
+		worker.reader = slowOCRReader{}
+		worker.SetOCR(slowOCRTranscriber{delay: 100 * time.Millisecond}, 400*time.Millisecond)
+
+		if err := runStage(t, worker, db, StageParse); err != nil {
+			t.Fatalf("StageParse OCR must honor ocrBudget from leaseCtx, not shorter w.timeout: %v", err)
+		}
+	})
 }

@@ -203,7 +203,7 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 	if err != nil || !claimed {
 		return err
 	}
-	processCtx, releaseLease, retainLease, leaseLost := w.runtime().Heartbeat(ctx, task.IdempotencyKey)
+	leaseCtx, releaseLease, retainLease, leaseLost := w.runtime().Heartbeat(ctx, task.IdempotencyKey)
 	retainOnReturn := false
 	defer func() {
 		if retainOnReturn {
@@ -222,15 +222,19 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 	if err := w.markStageProcessing(ctx, task); err != nil {
 		return err
 	}
+	processCtx := leaseCtx
 	if w.timeout > 0 {
 		var cancel context.CancelFunc
-		processCtx, cancel = context.WithTimeout(processCtx, w.timeout)
+		processCtx, cancel = context.WithTimeout(leaseCtx, w.timeout)
 		defer cancel()
 	}
 	var processErr error
 	switch task.Stage {
 	case StageParse:
-		processErr = w.parse(processCtx, task)
+		// Parse and OCR have independent stage budgets; pass leaseCtx so
+		// parseTimeout and ocrBudget are derived from leaseCtx rather than the
+		// shorter w.timeout-capped processCtx.
+		processErr = w.parse(leaseCtx, task)
 	case StageNormalize:
 		processErr = w.normalize(processCtx, task)
 	case StageChunk:
@@ -239,7 +243,7 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 		embedCtx := processCtx
 		if w.embeddingTimeout > 0 {
 			var cancel context.CancelFunc
-			embedCtx, cancel = context.WithTimeout(processCtx, w.embeddingTimeout)
+			embedCtx, cancel = context.WithTimeout(leaseCtx, w.embeddingTimeout)
 			defer cancel()
 		}
 		processErr = w.embed(embedCtx, task)

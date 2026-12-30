@@ -56,13 +56,10 @@ func (s *Service) CreateFolder(ctx context.Context, principal authz.Principal, k
 	if _, err := s.authorizedKnowledgeBase(ctx, principal, knowledgeBaseID, "read"); err != nil {
 		return models.Folder{}, err
 	}
-	var parent *models.Folder
 	if parentID != "" {
-		loaded, err := s.loadFolder(ctx, principal.TenantID, knowledgeBaseID, parentID)
-		if err != nil {
+		if _, err := s.loadFolder(ctx, principal.TenantID, knowledgeBaseID, parentID); err != nil {
 			return models.Folder{}, err
 		}
-		parent = &loaded
 	}
 	if _, err := s.authorizedFolder(ctx, principal, knowledgeBaseID, parentID, "write"); err != nil {
 		return models.Folder{}, err
@@ -71,31 +68,45 @@ func (s *Service) CreateFolder(ctx context.Context, principal authz.Principal, k
 	if err != nil {
 		return models.Folder{}, err
 	}
-	depth := 1
-	pathPrefix := "/"
-	if parent != nil {
-		depth = parent.Depth + 1
-		pathPrefix = parent.Path
-	}
-	if depth > maxFolderDepth {
-		return models.Folder{}, apperror.Invalidf("folder depth exceeds %d", maxFolderDepth)
-	}
-	if err := s.ensureSiblingNameFree(ctx, principal.TenantID, knowledgeBaseID, parentID, name, ""); err != nil {
-		return models.Folder{}, err
-	}
 	id, err := newID("fld")
 	if err != nil {
 		return models.Folder{}, err
 	}
-	folder := models.Folder{
-		ID: id, TenantID: principal.TenantID, KnowledgeBaseID: knowledgeBaseID,
-		ParentID: nullableString(parentID), Name: name, Path: pathPrefix + id + "/", Depth: depth,
-	}
-	if err := s.db.WithContext(ctx).Create(&folder).Error; err != nil {
-		if isDuplicateSibling(err) {
-			return models.Folder{}, apperror.Invalidf("folder name already exists")
+	var folder models.Folder
+	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := persistence.LockKnowledgeBaseXact(tx, principal.TenantID, knowledgeBaseID); err != nil {
+			return err
 		}
-		return models.Folder{}, fmt.Errorf("create folder: %w", err)
+		depth := 1
+		pathPrefix := "/"
+		if parentID != "" {
+			loaded, err := s.loadFolderOn(ctx, tx, principal.TenantID, knowledgeBaseID, parentID)
+			if err != nil {
+				return err
+			}
+			depth = loaded.Depth + 1
+			pathPrefix = loaded.Path
+		}
+		if depth > maxFolderDepth {
+			return apperror.Invalidf("folder depth exceeds %d", maxFolderDepth)
+		}
+		if err := s.ensureSiblingNameFreeOn(ctx, tx, principal.TenantID, knowledgeBaseID, parentID, name, ""); err != nil {
+			return err
+		}
+		folder = models.Folder{
+			ID: id, TenantID: principal.TenantID, KnowledgeBaseID: knowledgeBaseID,
+			ParentID: nullableString(parentID), Name: name, Path: pathPrefix + id + "/", Depth: depth,
+		}
+		if err := tx.Create(&folder).Error; err != nil {
+			if isDuplicateSibling(err) {
+				return apperror.Invalidf("folder name already exists")
+			}
+			return fmt.Errorf("create folder: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return models.Folder{}, err
 	}
 	if err := s.bumpAuthorization(ctx, principal.TenantID); err != nil {
 		return models.Folder{}, err

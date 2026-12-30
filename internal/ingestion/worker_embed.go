@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -43,7 +44,7 @@ func (w *PipelineWorker) embed(ctx context.Context, task Task) error {
 	var migrating int64
 	if err := w.db.WithContext(ctx).Table("embedding_migrations").
 		Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?", version.TenantID, version.KnowledgeBaseID,
-			[]string{"pending", "building_index", "reembedding", "verifying", "ready"}).
+			[]string{"pending", "building_index", "reembedding", "verifying", "ready", "cutover"}).
 		Count(&migrating).Error; err != nil {
 		return fmt.Errorf("check embedding migration: %w", err)
 	}
@@ -54,9 +55,12 @@ func (w *PipelineWorker) embed(ctx context.Context, task Task) error {
 	}
 	binding, adapter, err := w.embeddingFor(ctx, version.TenantID, version.KnowledgeBaseID)
 	if err != nil {
-		// A missing, disabled or mismatched embedding provider is a
-		// configuration error; retrying the same document would reproduce it.
-		return apperror.Terminalf("embedding_binding_unavailable", "%v", err)
+		// Only permanent configuration/binding errors fail terminally; transient
+		// DB, network, or context errors stay retryable.
+		if isTerminalEmbeddingBindingError(err) {
+			return apperror.Terminalf("embedding_binding_unavailable", "%v", err)
+		}
+		return fmt.Errorf("resolve embedding binding: %w", err)
 	}
 	if adapter == nil {
 		return apperror.Terminalf("embedding_binding_unavailable", "knowledge base %s has no embedding adapter", version.KnowledgeBaseID)
@@ -243,6 +247,36 @@ func lockVersionForWrite(tx *gorm.DB, tenantID, versionID string) (models.Docume
 		return version, false, err
 	}
 	return version, version.Status != StatusCancelled, nil
+}
+
+func isTerminalEmbeddingBindingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, apperror.ErrNotFound) || apperror.IsTerminal(err) {
+		return true
+	}
+	if _, ok := apperror.AsValidation(err); ok {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"embedding adapter is not configured",
+		"no deployment embedding model is registered",
+		"not served by the deployment adapter",
+		"has no provider route",
+		"has no dimension",
+		"does not support embedding",
+		"returned dimension",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // cancelSupersededStage closes the pipeline of a version another writer already

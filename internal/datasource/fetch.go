@@ -27,6 +27,14 @@ const (
 	maxRedirects    = 3
 	maxManifestItem = 10000
 	maxRetry        = 3
+	limiterIdleTTL  = 30 * time.Minute
+)
+
+var (
+	// errSecurityRejected marks SSRF, cloud-metadata, or unsafe redirect
+	// rejections that must fail permanently without retries.
+	errSecurityRejected = errors.New("request blocked by security policy")
+	maxLimiterEntries   = 4096
 )
 
 // Credentials is the plaintext shape of a connector credential. It only ever
@@ -66,6 +74,7 @@ type ManifestItem struct {
 type Manifest struct {
 	Items      []ManifestItem `json:"items"`
 	DefaultACL *SourceACL     `json:"defaultAcl,omitempty"`
+	Truncated  bool           `json:"truncated,omitempty"`
 }
 
 type RemoteFile struct {
@@ -149,17 +158,17 @@ func NewFetcher(options FetchOptions) *Fetcher {
 		Timeout:   timeout,
 		CheckRedirect: func(request *http.Request, via []*http.Request) error {
 			if len(via) >= maxRedirects {
-				return fmt.Errorf("too many redirects")
+				return fmt.Errorf("%w: too many redirects", errSecurityRejected)
 			}
 			origin := via[0].URL
 			if !sameHost(origin, request.URL) {
-				return fmt.Errorf("cross-host redirect rejected")
+				return fmt.Errorf("%w: cross-host redirect rejected", errSecurityRejected)
 			}
 			if origin.Scheme == "https" && request.URL.Scheme != "https" {
-				return fmt.Errorf("cross-scheme redirect rejected")
+				return fmt.Errorf("%w: cross-scheme redirect rejected", errSecurityRejected)
 			}
 			if request.URL.Scheme != "http" && request.URL.Scheme != "https" {
-				return fmt.Errorf("redirect scheme must be http or https")
+				return fmt.Errorf("%w: redirect scheme must be http or https", errSecurityRejected)
 			}
 			return nil
 		},
@@ -364,6 +373,12 @@ func (f *Fetcher) DoRequest(ctx context.Context, connectorID, method, rawURL str
 		}
 		response, err := f.client.Do(request)
 		if err != nil {
+			if errors.Is(err, errSecurityRejected) {
+				return nil, "", 0, fmt.Errorf("remote request failed: %w", err)
+			}
+			if ctx.Err() != nil {
+				return nil, "", 0, ctx.Err()
+			}
 			lastErr = fmt.Errorf("remote request failed: %w", err)
 			if attempt+1 < maxRetry {
 				if err := sleepContext(ctx, retryDelay(attempt, "")); err != nil {
@@ -433,16 +448,47 @@ func (f *Fetcher) limiter(connectorID string, requestsPerSecond float64) *rateLi
 	if interval <= 0 {
 		interval = time.Nanosecond
 	}
+	now := time.Now()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	limiter, ok := f.limiters[connectorID]
 	// The configured rate can change through PATCH. Replacing the limiter keeps
 	// the new rate effective on the next request instead of after a restart.
 	if !ok || limiter.interval != interval {
-		limiter = &rateLimiter{interval: interval}
+		if !ok && maxLimiterEntries > 0 && len(f.limiters) >= maxLimiterEntries {
+			f.evictLimitersLocked(now)
+		}
+		limiter = &rateLimiter{interval: interval, lastUsed: now}
 		f.limiters[connectorID] = limiter
+	} else {
+		limiter.lastUsed = now
 	}
 	return limiter
+}
+
+func (f *Fetcher) evictLimitersLocked(now time.Time) {
+	cutoff := now.Add(-limiterIdleTTL)
+	for id, entry := range f.limiters {
+		if entry.lastUsed.Before(cutoff) {
+			delete(f.limiters, id)
+		}
+	}
+	for len(f.limiters) >= maxLimiterEntries {
+		var oldestID string
+		var oldestAt time.Time
+		first := true
+		for id, entry := range f.limiters {
+			if first || entry.lastUsed.Before(oldestAt) {
+				oldestID = id
+				oldestAt = entry.lastUsed
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(f.limiters, oldestID)
+	}
 }
 
 // rateLimiter spaces requests per connector. It is intentionally not a burst
@@ -452,6 +498,7 @@ type rateLimiter struct {
 	mu       sync.Mutex
 	interval time.Duration
 	next     time.Time
+	lastUsed time.Time
 }
 
 func (r *rateLimiter) wait(ctx context.Context) error {
@@ -512,7 +559,7 @@ func (g *ssrfGuard) dialContext(dialer *net.Dialer) func(context.Context, string
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
-			return nil, fmt.Errorf("remote address is invalid")
+			return nil, fmt.Errorf("%w: remote address is invalid", errSecurityRejected)
 		}
 		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 		if err != nil {
@@ -524,11 +571,11 @@ func (g *ssrfGuard) dialContext(dialer *net.Dialer) func(context.Context, string
 		var lastErr error
 		for _, candidate := range addresses {
 			if isConnectorMetadataIP(candidate.IP) {
-				lastErr = fmt.Errorf("remote host resolves to a blocked cloud metadata address")
+				lastErr = fmt.Errorf("%w: remote host resolves to a blocked cloud metadata address", errSecurityRejected)
 				continue
 			}
 			if !g.allowPrivate && blockedIP(candidate.IP) {
-				lastErr = fmt.Errorf("remote host resolves to a private or reserved address")
+				lastErr = fmt.Errorf("%w: remote host resolves to a private or reserved address", errSecurityRejected)
 				continue
 			}
 			connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))

@@ -318,3 +318,53 @@ func TestBlockedIP(t *testing.T) {
 		}
 	}
 }
+
+func TestSSRFAndRedirectRejectionsAreNonRetryable(t *testing.T) {
+	// Private IP rejection must fail immediately without RetryableError.
+	_, manifestURL := manifestServer(t, []map[string]any{{"id": "a", "url": "a.md"}})
+	started := time.Now()
+	_, _, err := testFetcher(false).FetchManifest(context.Background(), "conn-ssrf", manifestURL, nil, 50)
+	if err == nil || IsRetryable(err) {
+		t.Fatalf("private IP rejection must be permanent (non-retryable), got err=%v retryable=%t", err, IsRetryable(err))
+	}
+	if elapsed := time.Since(started); elapsed >= 400*time.Millisecond {
+		t.Fatalf("private IP rejection retried unexpectedly (elapsed=%s)", elapsed)
+	}
+
+	// Cross-host redirect must fail immediately without RetryableError.
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer target.Close()
+	var hits atomic.Int32
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Redirect(w, r, target.URL+"/m.json", http.StatusFound)
+	}))
+	defer redirector.Close()
+	parsed, _ := ParseManifestURL(redirector.URL + "/m.json")
+	_, _, err = testFetcher(true).FetchManifest(context.Background(), "conn-redir", parsed, nil, 50)
+	if err == nil || IsRetryable(err) {
+		t.Fatalf("cross-host redirect must be permanent (non-retryable), got err=%v retryable=%t", err, IsRetryable(err))
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("cross-host redirect must not retry: hits=%d, want 1", hits.Load())
+	}
+}
+
+func TestFetcherLimitersMapIsBounded(t *testing.T) {
+	origMax := maxLimiterEntries
+	maxLimiterEntries = 8
+	t.Cleanup(func() { maxLimiterEntries = origMax })
+
+	fetcher := testFetcher(true)
+	for i := 0; i < 25; i++ {
+		_ = fetcher.limiter("conn-"+strings.Repeat("x", i%5)+string(rune('a'+i)), 10)
+	}
+	fetcher.mu.Lock()
+	size := len(fetcher.limiters)
+	fetcher.mu.Unlock()
+	if size > 8 {
+		t.Fatalf("Fetcher.limiters grew unbounded: len=%d, want <= 8", size)
+	}
+}

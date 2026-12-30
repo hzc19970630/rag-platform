@@ -351,8 +351,14 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 	if hasVLM && t.chatter != nil && t.governance != nil {
 		if _, budgetErr := t.governance.CheckBudget(ctx, tenantID, page.KnowledgeBaseID, "ocr", "", "system"); budgetErr != nil {
 			if hasOffline && t.offlineRecognizer != nil && firstOfflineIdx >= 0 {
-				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidates[0], candidates[firstOfflineIdx], "budget_exceeded", "", "system")
-				candidates = candidates[firstOfflineIdx:]
+				offlineCandidates := make([]string, 0, len(candidates))
+				for _, c := range candidates {
+					if modelregistry.IsOfflineOCRModel(c) {
+						offlineCandidates = append(offlineCandidates, c)
+					}
+				}
+				t.governance.RecordFallbackAudit(ctx, tenantID, page.KnowledgeBaseID, "ocr", candidates[0], offlineCandidates[0], "budget_exceeded", "", "system")
+				candidates = offlineCandidates
 				budgetFallback = true
 			} else {
 				return OCRTranscript{SkipReason: OCRSkipBudgetExhausted}, budgetErr

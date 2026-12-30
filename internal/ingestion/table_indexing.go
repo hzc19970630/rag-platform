@@ -152,15 +152,21 @@ func (m SheetMeta) StoredStorageMode() string {
 }
 
 func splitTableLine(line string) []string {
-	parts := strings.Split(line, "|")
-	result := make([]string, 0, len(parts))
-	for _, part := range parts {
-		value := strings.TrimSpace(part)
-		if value != "" {
-			result = append(result, value)
+	if strings.TrimSpace(line) == "" {
+		return nil
+	}
+	cells := splitEscapedPipeCells(line)
+	hasNonEmpty := false
+	for _, cell := range cells {
+		if cell != "" {
+			hasNonEmpty = true
+			break
 		}
 	}
-	return result
+	if !hasNonEmpty {
+		return nil
+	}
+	return cells
 }
 
 func sheetFromSourcePath(path string) string {

@@ -3,6 +3,7 @@ package datasource
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -385,5 +386,172 @@ func TestPathACLRuleMatchingForS3AndDMSFieldExtraction(t *testing.T) {
 	}, "acl.groups", "acl.departments", "acl.users", "acl.principals")
 	if extracted == nil || len(extracted.Groups) != 2 || len(extracted.Departments) != 1 {
 		t.Fatalf("unexpected DMS extracted ACL: %+v", extracted)
+	}
+}
+
+func TestHTTPPluginConnectorDedicatedClientIsolationAndTimeout(t *testing.T) {
+	ctx := context.Background()
+	slowPlugin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		switch r.URL.Path {
+		case "/v1/test":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "ok", "sampleCount": 1})
+		case "/v1/manifest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(Manifest{
+				Items: []ManifestItem{{ExternalID: "p-1", Path: "a.md", Version: "1"}},
+			})
+		case "/v1/fetch":
+			w.Header().Set("Content-Type", "text/markdown")
+			_, _ = w.Write([]byte("# plugin doc"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer slowPlugin.Close()
+
+	// Untrusted tenant Fetcher blocks private IPs AND has a shorter 50ms timeout.
+	strictShortFetcher := NewFetcher(FetchOptions{
+		AllowPrivateNetworks:     false,
+		Timeout:                  50 * time.Millisecond,
+		MaxManifestBytes:         1 << 20,
+		MaxFileBytes:             1 << 20,
+		DefaultRequestsPerSecond: 50,
+	})
+
+	// Tenant HTTP manifest pointing at loopback is STILL blocked (non-retryable).
+	manifestURL, err := ParseManifestURL(slowPlugin.URL + "/v1/manifest")
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	if _, _, err := strictShortFetcher.FetchManifest(ctx, "tenant-conn", manifestURL, nil, 50); err == nil {
+		t.Fatal("expected strict Fetcher to block loopback tenant connector")
+	} else if IsRetryable(err) {
+		t.Fatalf("SSRF private-network rejection must not be retryable: %v", err)
+	}
+
+	// Operator-configured plugin on loopback with TimeoutSeconds=5 succeeds on its dedicated client.
+	const pluginType = "isolated_slow_plugin"
+	defer UnregisterConnectorType(pluginType)
+	manifestJSON, _ := json.Marshal(PluginManifest{
+		SchemaVersion:  pluginSchemaVersionV1,
+		Type:           pluginType,
+		DisplayName:    "Isolated Slow Plugin",
+		Endpoint:       slowPlugin.URL,
+		TimeoutSeconds: 5,
+	})
+	if _, err := LoadExternalPlugins(PluginLoadOptions{PluginsJSON: string(manifestJSON)}); err != nil {
+		t.Fatalf("load plugin: %v", err)
+	}
+	conn, ok := ConnectorFor(pluginType)
+	if !ok {
+		t.Fatal("plugin connector not registered")
+	}
+	cfg, err := conn.NormalizeConfig(ConnectorConfig{MaxItemsPerRun: 10}, 100)
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	testRes, err := conn.TestConnection(ctx, strictShortFetcher, "plug-conn", cfg, nil)
+	if err != nil || !testRes.OK {
+		t.Fatalf("plugin TestConnection failed under strict/short tenant Fetcher: res=%+v err=%v", testRes, err)
+	}
+	manifest, _, err := conn.FetchManifest(ctx, strictShortFetcher, "plug-conn", cfg, nil)
+	if err != nil || len(manifest.Items) != 1 {
+		t.Fatalf("plugin FetchManifest failed: manifest=%+v err=%v", manifest, err)
+	}
+	file, err := conn.FetchFile(ctx, strictShortFetcher, "plug-conn", cfg, manifest.Items[0], nil)
+	if err != nil || string(file.Content) != "# plugin doc" {
+		t.Fatalf("plugin FetchFile failed: file=%+v err=%v", file, err)
+	}
+}
+
+func TestSCIMGroupNameLookupDeterministicAndWorkerBumpsKBACLVersionAndFencesProgress(t *testing.T) {
+	ctx := context.Background()
+	db, svc, _ := setupD4TestEnv(t)
+	now := time.Now().UTC()
+
+	// Insert duplicate-named SCIM groups with higher ID first to verify Order("id ASC").
+	for _, g := range []models.SCIMGroup{
+		{ID: "scg-z-dup", TenantID: "t1", ExternalID: "ext-z", DisplayName: "Finance Team", CreatedAt: now, UpdatedAt: now},
+		{ID: "scg-a-dup", TenantID: "t1", ExternalID: "ext-a", DisplayName: "Finance Team", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&g).Error; err != nil {
+			t.Fatalf("seed scim group %s: %v", g.ID, err)
+		}
+	}
+	resolver, err := loadTenantPrincipalResolver(ctx, db, "t1")
+	if err != nil {
+		t.Fatalf("loadTenantPrincipalResolver: %v", err)
+	}
+	if got := resolver.groupByName["finance team"]; got != "scg-a-dup" {
+		t.Fatalf("groupByName[finance team] = %q, want deterministic lowest id scg-a-dup", got)
+	}
+
+	// Worker ACL change must bump knowledge_bases.acl_version.
+	manifestServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(Manifest{
+				Items: []ManifestItem{
+					{ExternalID: "acl-doc-1", URL: "/a.md", Path: "a.md", Version: "v1", ACL: &SourceACL{Departments: []string{"oa:risk-dept"}}},
+				},
+			})
+		default:
+			_, _ = w.Write([]byte("# ACL doc"))
+		}
+	}))
+	defer manifestServer.Close()
+
+	var kbBefore models.KnowledgeBase
+	if err := db.First(&kbBefore, "id = ?", "kb1").Error; err != nil {
+		t.Fatalf("load kb before: %v", err)
+	}
+	owner := authz.Principal{SubjectID: "u-owner", TenantID: "t1", CredentialType: "session"}
+	conn, err := svc.Connectors().Create(ctx, owner, "kb1", CreateConnectorInput{
+		Name: "ACL Version Bump Conn",
+		Type: TypeHTTPManifest,
+		Config: ConnectorConfig{
+			ManifestURL: manifestServer.URL + "/manifest.json",
+			ACLMode:     ACLModeSourceItemACL,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	run, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run.ID}); err != nil {
+		t.Fatalf("ProcessSync: %v", err)
+	}
+	var kbAfter models.KnowledgeBase
+	if err := db.First(&kbAfter, "id = ?", "kb1").Error; err != nil {
+		t.Fatalf("load kb after: %v", err)
+	}
+	if kbAfter.ACLVersion <= kbBefore.ACLVersion {
+		t.Fatalf("expected knowledge_bases.acl_version bump after ACL sync: before=%d after=%d", kbBefore.ACLVersion, kbAfter.ACLVersion)
+	}
+
+	// saveProgressTx must fence by status=RUNNING and attempts so a stale worker cannot overwrite a reclaimed run.
+	staleRun := models.SyncRun{
+		ID: "run-fence-prog", TenantID: "t1", ConnectorID: conn.ID, KnowledgeBaseID: "kb1",
+		Mode: ModeManual, Status: StatusRunning, Attempts: 2, Cursor: `{"position":5}`, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(&staleRun).Error; err != nil {
+		t.Fatalf("seed fenced run: %v", err)
+	}
+	err = svc.worker.saveProgressTx(db, "t1", staleRun.ID, 1, cursorState{Position: 1}, syncCounters{created: 1}, "stale")
+	if !errors.Is(err, errSyncLeaseLost) {
+		t.Fatalf("stale saveProgressTx err = %v, want errSyncLeaseLost", err)
+	}
+	var reloaded models.SyncRun
+	if err := db.First(&reloaded, "id = ?", staleRun.ID).Error; err != nil {
+		t.Fatalf("reload fenced run: %v", err)
+	}
+	if reloaded.Cursor != `{"position":5}` || reloaded.ItemsCreated != 0 {
+		t.Fatalf("stale saveProgressTx overwrote newer attempt state: %+v", reloaded)
 	}
 }

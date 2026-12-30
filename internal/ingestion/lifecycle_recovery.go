@@ -233,6 +233,19 @@ func cancelOtherPipelines(tx *gorm.DB, tenantID, documentID, keepVersionID strin
 // pipeline already finished every stage.
 
 func cancelPendingOutbox(tx *gorm.DB, tenantID string, versionIDs []string) error {
+	if len(versionIDs) == 0 {
+		return nil
+	}
+	aggregateIDs := append([]string(nil), versionIDs...)
+	var pipelineIDs []string
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.PipelineRun{}).
+		Where("document_version_id IN ?", versionIDs).
+		Pluck("id", &pipelineIDs).Error; err != nil {
+		return err
+	}
+	aggregateIDs = append(aggregateIDs, pipelineIDs...)
 	now := time.Now()
-	return tenantdb.MustScoped(tx, tenantID).Model(&models.OutboxEvent{}).Where("aggregate_id IN ? AND published_at IS NULL", versionIDs).Updates(map[string]any{"published_at": &now, "last_error": "cancelled"}).Error
+	return tenantdb.MustScoped(tx, tenantID).Model(&models.OutboxEvent{}).
+		Where("aggregate_id IN ? AND published_at IS NULL", aggregateIDs).
+		Updates(map[string]any{"published_at": &now, "last_error": "cancelled"}).Error
 }

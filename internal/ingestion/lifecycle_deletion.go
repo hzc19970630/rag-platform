@@ -672,6 +672,14 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 		if err := tenantdb.MustScoped(tx, tenantID).Where("document_id = ?", documentID).Delete(&models.DocumentVersion{}).Error; err != nil {
 			return err
 		}
+		if doc.DeletedAt == nil && tx.Migrator().HasTable(&models.KnowledgeProjectionState{}) && tx.Migrator().HasTable(&models.ProjectionChange{}) {
+			if _, err := projectionintent.RecordTx(tx, projectionintent.Input{
+				TenantID: doc.TenantID, KnowledgeBaseID: doc.KnowledgeBaseID, Kind: projectionintent.KindDelete,
+				DocumentID: doc.ID, DocumentVersionID: doc.LatestVersionID,
+			}); err != nil {
+				return err
+			}
+		}
 		return tenantdb.MustScoped(tx, tenantID).Where("id = ?", documentID).Delete(&models.Document{}).Error
 	})
 	if err != nil {
@@ -688,6 +696,11 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 			if err := s.index.DeleteVersion(ctx, versionID); err != nil {
 				slog.Warn("index_delete_failed", "document_id", documentID, "document_version_id", versionID, "error", err)
 			}
+		}
+	}
+	if doc.DeletedAt == nil {
+		if err := s.invalidateDeletedDocument(ctx, doc); err != nil {
+			slog.Warn("purge_projection_invalidate_failed", "document_id", documentID, "error", err)
 		}
 	}
 	return nil

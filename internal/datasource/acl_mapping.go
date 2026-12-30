@@ -478,6 +478,7 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 		var depts []models.Department
 		if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).
 			Select("id, name, external_group_key").
+			Order("id ASC").
 			Find(&depts).Error; err != nil {
 			return nil, fmt.Errorf("load tenant departments for acl resolver: %w", err)
 		}
@@ -492,6 +493,7 @@ func loadTenantPrincipalResolver(ctx context.Context, db *gorm.DB, tenantID stri
 		var groups []models.SCIMGroup
 		if err := tenantdb.MustScoped(db.WithContext(ctx), tenantID).
 			Select("id, external_id, display_name").
+			Order("id ASC").
 			Find(&groups).Error; err != nil {
 			return nil, fmt.Errorf("load tenant scim groups for acl resolver: %w", err)
 		}
