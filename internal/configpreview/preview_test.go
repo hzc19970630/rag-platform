@@ -3,6 +3,7 @@ package configpreview
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/configschema"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -343,5 +345,58 @@ func TestChunkingPreviewAlignsWithKnowledgeBaseChunkingOverrides(t *testing.T) {
 	}
 	if len(kbEmbeddingPreview.Changes) != 1 || kbEmbeddingPreview.Changes[0].Domain != "embedding" || kbEmbeddingPreview.Changes[0].Key != "dimension" {
 		t.Fatalf("embedding-only KB preview reported spurious changes: %+v", kbEmbeddingPreview.Changes)
+	}
+}
+
+func TestQualityBlockerFailsClosedOnRealDatabaseErrors(t *testing.T) {
+	// 1. Pre-0033 database without retrieval_eval_runs still allows preview without error.
+	db := openPreviewDB(t)
+	svc := service(t, db, true)
+	principal := authz.Principal{TenantID: "tenant-1"}
+	preview, err := svc.Preview(context.Background(), principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+	})
+	if err != nil {
+		t.Fatalf("missing retrieval_eval_runs table should remain tolerated: %v", err)
+	}
+	if len(preview.Blockers) != 0 {
+		t.Fatalf("expected no blockers when pre-0033 table is absent, got %+v", preview.Blockers)
+	}
+
+	// 2. Real database error (malformed schema / query failure) MUST fail closed instead of bypassing the gate.
+	if err := db.Exec(`CREATE TABLE retrieval_eval_runs (id TEXT PRIMARY KEY)`).Error; err != nil {
+		t.Fatalf("create broken eval table: %v", err)
+	}
+	if _, err := svc.Preview(context.Background(), principal, Input{
+		Scope: ScopeTenant, Retrieval: raw(t, map[string]any{"top_k": 8, "rerank_enabled": true}),
+	}); err == nil {
+		t.Fatal("tenant preview must fail closed on real database error in qualityBlocker")
+	}
+	if _, err := svc.Preview(context.Background(), principal, Input{
+		Scope: ScopeKnowledgeBase, KnowledgeBaseID: "kb-1", Retrieval: raw(t, map[string]any{"rerank_enabled": true}),
+	}); err == nil {
+		t.Fatal("knowledge-base preview must fail closed on real database error in qualityBlocker")
+	}
+
+	// 3. Verify missing-table error classification.
+	for _, missingErr := range []error{
+		&pgconn.PgError{Code: "42P01", Message: `relation "retrieval_eval_runs" does not exist`},
+		errors.New(`ERROR: relation "retrieval_eval_runs" does not exist (SQLSTATE 42P01)`),
+		errors.New(`no such table: retrieval_eval_runs`),
+	} {
+		if !isMissingTableError(missingErr) {
+			t.Fatalf("expected missing-table error to match: %v", missingErr)
+		}
+	}
+	for _, realErr := range []error{
+		errors.New("connection refused"),
+		errors.New("no such column: status"),
+		errors.New(`permission denied for table retrieval_eval_runs`),
+		&pgconn.PgError{Code: "42703", Message: `column "status" does not exist`},
+		context.DeadlineExceeded,
+	} {
+		if isMissingTableError(realErr) {
+			t.Fatalf("real DB error must NOT be treated as missing table: %v", realErr)
+		}
 	}
 }

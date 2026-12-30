@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
@@ -9,6 +10,14 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
 	"github.com/hzc19970630/rag-platform/internal/platform/storage"
 )
+
+func validateHTTPURL(name, raw string) error {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return fmt.Errorf("%s must be a valid http(s) URL", name)
+	}
+	return nil
+}
 
 // ComplianceConfig groups B8 financial minimum compliance controls and B31
 // cryptographic agility / Chinese GM/T (SM2/SM3/SM4) settings.
@@ -67,9 +76,15 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 		if strings.TrimSpace(c.KMSVaultAddr) == "" || strings.TrimSpace(c.KMSVaultToken) == "" || (strings.TrimSpace(c.KMSVaultKey) == "" && strings.TrimSpace(c.KMSKeyID) == "") {
 			return fmt.Errorf("KMS_PROVIDER=vault requires KMS_VAULT_ADDR, KMS_VAULT_TOKEN, and KMS_VAULT_KEY")
 		}
+		if err := validateHTTPURL("KMS_VAULT_ADDR", c.KMSVaultAddr); err != nil {
+			return err
+		}
 	case secrets.KMSProviderHTTP:
 		if strings.TrimSpace(c.KMSHTTPEndpoint) == "" {
 			return fmt.Errorf("KMS_PROVIDER=http requires KMS_HTTP_ENDPOINT")
+		}
+		if err := validateHTTPURL("KMS_HTTP_ENDPOINT", c.KMSHTTPEndpoint); err != nil {
+			return err
 		}
 	case secrets.KMSProviderSM2:
 		if !profile.IsSM() {
@@ -135,13 +150,31 @@ func (c ComplianceConfig) Validate(appEnv string, chat ChatConfig, embedding Emb
 		if chat.Source == "remote" && strings.TrimSpace(chat.BaseURL) != "" {
 			targets = append(targets, struct{ name, url string }{"CHAT_BASE_URL", chat.BaseURL})
 		}
+		if strings.TrimSpace(chat.HealthURL) != "" {
+			targets = append(targets, struct{ name, url string }{"CHAT_HEALTH_URL", chat.HealthURL})
+		}
 		if embedding.Source == "remote" && strings.TrimSpace(embedding.BaseURL) != "" {
 			targets = append(targets, struct{ name, url string }{"EMBEDDING_BASE_URL", embedding.BaseURL})
+		}
+		if strings.TrimSpace(embedding.HealthURL) != "" {
+			targets = append(targets, struct{ name, url string }{"EMBEDDING_HEALTH_URL", embedding.HealthURL})
 		}
 		if rerank.Source == "remote" && strings.TrimSpace(rerank.BaseURL) != "" {
 			targets = append(targets, struct{ name, url string }{"RERANK_BASE_URL", rerank.BaseURL})
 		}
+		if strings.TrimSpace(rerank.HealthURL) != "" {
+			targets = append(targets, struct{ name, url string }{"RERANK_HEALTH_URL", rerank.HealthURL})
+		}
+		if strings.TrimSpace(c.KMSVaultAddr) != "" {
+			targets = append(targets, struct{ name, url string }{"KMS_VAULT_ADDR", c.KMSVaultAddr})
+		}
+		if strings.TrimSpace(c.KMSHTTPEndpoint) != "" {
+			targets = append(targets, struct{ name, url string }{"KMS_HTTP_ENDPOINT", c.KMSHTTPEndpoint})
+		}
 		for _, target := range targets {
+			if err := validateHTTPURL(target.name, target.url); err != nil {
+				return err
+			}
 			if d := policy.ValidateURL(target.url); !d.Allowed {
 				return fmt.Errorf("%s (%s) violates MODEL_EGRESS_MODE=enforce: %s", target.name, target.url, d.Reason)
 			}

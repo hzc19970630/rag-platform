@@ -97,9 +97,15 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 		healthTimeout: healthTimeout,
 		probeClient: &http.Client{
 			Timeout: healthTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
-				DialContext:       dialer.DialContext,
-				DisableKeepAlives: true,
+				Proxy:                 http.ProxyFromEnvironment,
+				DialContext:           dialer.DialContext,
+				DisableKeepAlives:     true,
+				TLSHandshakeTimeout:   10 * time.Second,
+				ExpectContinueTimeout: 1 * time.Second,
 			},
 		},
 		logger: logger,
@@ -111,7 +117,7 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 			continue
 		}
 		parsed, err := url.Parse(trimmed)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 			return nil, fmt.Errorf("invalid upstream url %q", trimmed)
 		}
 		u := &upstream{
@@ -130,8 +136,11 @@ func newBalancer(rawUpstreams []string, healthPath string, healthTimeout time.Du
 				}
 				return conn, nil
 			},
-			MaxIdleConnsPerHost: 64,
-			IdleConnTimeout:     30 * time.Second,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 60 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
 		}
 		rp := &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
@@ -203,7 +212,7 @@ func (b *balancer) probeAll(ctx context.Context) {
 				return
 			}
 			_ = resp.Body.Close()
-			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusBadRequest {
+			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
 				up.setHealthy(b.logger, up.rawURL, true, "")
 				return
 			}
@@ -298,15 +307,27 @@ func (b *balancer) handler() http.Handler {
 	})
 }
 
-func loadConfig() config {
+func loadConfig() (config, error) {
+	healthInterval, err := parseDurationEnv("EDGEPROXY_HEALTH_INTERVAL", time.Second)
+	if err != nil {
+		return config{}, err
+	}
+	healthTimeout, err := parseDurationEnv("EDGEPROXY_HEALTH_TIMEOUT", 1500*time.Millisecond)
+	if err != nil {
+		return config{}, err
+	}
+	preserveHost, err := parseBoolEnv("EDGEPROXY_PRESERVE_HOST", true)
+	if err != nil {
+		return config{}, err
+	}
 	return config{
 		listenAddr:     envOr("EDGEPROXY_LISTEN_ADDR", ":8080"),
 		upstreams:      strings.Split(os.Getenv("EDGEPROXY_UPSTREAMS"), ","),
 		healthPath:     envOr("EDGEPROXY_HEALTH_PATH", "/readyz"),
-		healthInterval: parseDurationEnv("EDGEPROXY_HEALTH_INTERVAL", time.Second),
-		healthTimeout:  parseDurationEnv("EDGEPROXY_HEALTH_TIMEOUT", 1500*time.Millisecond),
-		preserveHost:   parseBoolEnv("EDGEPROXY_PRESERVE_HOST", true),
-	}
+		healthInterval: healthInterval,
+		healthTimeout:  healthTimeout,
+		preserveHost:   preserveHost,
+	}, nil
 }
 
 func envOr(key, fallback string) string {
@@ -316,32 +337,47 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func parseDurationEnv(key string, fallback time.Duration) time.Duration {
+func parseDurationEnv(key string, fallback time.Duration) (time.Duration, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
-		return fallback
+		return fallback, nil
 	}
-	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-		return d
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration, got %q", key, raw)
 	}
-	return fallback
+	return d, nil
 }
 
-func parseBoolEnv(key string, fallback bool) bool {
+func parseBoolEnv(key string, fallback bool) (bool, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
-		return fallback
+		return fallback, nil
 	}
 	parsed, err := strconv.ParseBool(raw)
 	if err != nil {
-		return fallback
+		return false, fmt.Errorf("%s must be a boolean, got %q", key, raw)
 	}
-	return parsed
+	return parsed, nil
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 }
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	cfg := loadConfig()
+	cfg, err := loadConfig()
+	if err != nil {
+		logger.Error("edgeproxy_config_invalid", "error", err)
+		os.Exit(1)
+	}
 	bal, err := newBalancer(cfg.upstreams, cfg.healthPath, cfg.healthTimeout, cfg.preserveHost, logger)
 	if err != nil {
 		logger.Error("edgeproxy_config_invalid", "error", err)
@@ -365,20 +401,21 @@ func main() {
 		}
 	}()
 
-	srv := &http.Server{
-		Addr:              cfg.listenAddr,
-		Handler:           bal.handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newHTTPServer(cfg.listenAddr, bal.handler())
+	serveErr := make(chan error, 1)
 	go func() {
 		logger.Info("edgeproxy_listening", "addr", cfg.listenAddr, "upstreams", len(bal.upstreams), "health_path", cfg.healthPath)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("edgeproxy_listen_failed", "error", err)
-			os.Exit(1)
+			serveErr <- err
 		}
 	}()
 
-	<-rootCtx.Done()
+	select {
+	case err := <-serveErr:
+		logger.Error("edgeproxy_listen_failed", "error", err)
+		os.Exit(1)
+	case <-rootCtx.Done():
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)

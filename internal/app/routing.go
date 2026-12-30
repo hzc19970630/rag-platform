@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,93 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 )
 
+const (
+	defaultRouteAdapterTimeout = 60 * time.Second
+	adapterCacheMaxEntries     = 256
+)
+
+type cachedAdapter[T any] struct {
+	value    T
+	lastUsed uint64
+}
+
+// adapterCache bounds cached remote model adapters per process and evicts the
+// least-recently-used half when full instead of wiping all active tenants.
+type adapterCache[T any] struct {
+	mu      sync.Mutex
+	maxSize int
+	seq     uint64
+	entries map[string]cachedAdapter[T]
+}
+
+func newAdapterCache[T any](maxSize int) *adapterCache[T] {
+	if maxSize <= 0 {
+		maxSize = adapterCacheMaxEntries
+	}
+	return &adapterCache[T]{
+		maxSize: maxSize,
+		entries: make(map[string]cachedAdapter[T]),
+	}
+}
+
+func (c *adapterCache[T]) get(key string) (T, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		var zero T
+		return zero, false
+	}
+	c.seq++
+	entry.lastUsed = c.seq
+	c.entries[key] = entry
+	return entry.value, true
+}
+
+func (c *adapterCache[T]) put(key string, value T) T {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing, ok := c.entries[key]; ok {
+		c.seq++
+		existing.lastUsed = c.seq
+		c.entries[key] = existing
+		return existing.value
+	}
+	if len(c.entries) >= c.maxSize {
+		c.evictOldestHalfLocked()
+	}
+	c.seq++
+	c.entries[key] = cachedAdapter[T]{value: value, lastUsed: c.seq}
+	return value
+}
+
+func (c *adapterCache[T]) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+func (c *adapterCache[T]) evictOldestHalfLocked() {
+	type keyAge struct {
+		key      string
+		lastUsed uint64
+	}
+	items := make([]keyAge, 0, len(c.entries))
+	for key, entry := range c.entries {
+		items = append(items, keyAge{key: key, lastUsed: entry.lastUsed})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].lastUsed < items[j].lastUsed
+	})
+	evictCount := len(items) / 2
+	if evictCount < 1 && len(items) > 0 {
+		evictCount = 1
+	}
+	for i := 0; i < evictCount; i++ {
+		delete(c.entries, items[i].key)
+	}
+}
+
 // providerRoutes resolves a model name to the tenant provider that serves it.
 // The registry owns the data; this package owns adapter construction, which is
 // why the two are separate.
@@ -31,13 +119,20 @@ type providerRoutes interface {
 type routingChatter struct {
 	fallback model.Chatter
 	routes   providerRoutes
-
-	mu    sync.Mutex
-	cache map[string]*llm.RemoteChatter
+	timeout  time.Duration
+	cache    *adapterCache[*llm.RemoteChatter]
 }
 
-func newRoutingChatter(fallback model.Chatter, routes providerRoutes) *routingChatter {
-	return &routingChatter{fallback: fallback, routes: routes, cache: make(map[string]*llm.RemoteChatter)}
+func newRoutingChatter(fallback model.Chatter, routes providerRoutes, timeout time.Duration) *routingChatter {
+	if timeout <= 0 {
+		timeout = defaultRouteAdapterTimeout
+	}
+	return &routingChatter{
+		fallback: fallback,
+		routes:   routes,
+		timeout:  timeout,
+		cache:    newAdapterCache[*llm.RemoteChatter](adapterCacheMaxEntries),
+	}
 }
 
 func (c *routingChatter) Name() string { return c.fallback.Name() }
@@ -80,47 +175,66 @@ func (c *routingChatter) SupportsVisionModel(ctx context.Context, name string) b
 	return route.SupportsVision
 }
 
-func (c *routingChatter) Complete(ctx context.Context, request model.ChatRequest) (model.ChatResponse, error) {
+func (c *routingChatter) resolveTarget(ctx context.Context, request model.ChatRequest) (model.Chatter, error) {
 	name := strings.TrimSpace(request.Model)
 	if name == "" || name == c.fallback.Name() {
-		return c.fallback.Complete(ctx, request)
+		return c.fallback, nil
 	}
 	tenantID, ok := tenantdb.TenantFrom(ctx)
 	if !ok {
-		return c.fallback.Complete(ctx, request)
+		return c.fallback, nil
 	}
 	route, err := c.routes.ProviderForModel(ctx, tenantID, name)
 	if err != nil {
 		if errors.Is(err, apperror.ErrNotFound) {
 			// A deployment alias (CHAT_MODELS) is served by the deployment
 			// adapter; only a tenant catalog entry needs a routed provider.
-			return c.fallback.Complete(ctx, request)
+			return c.fallback, nil
 		}
-		return model.ChatResponse{}, fmt.Errorf("route chat model %q: %w", name, err)
+		return nil, fmt.Errorf("route chat model %q: %w", name, err)
 	}
 	if route.Capability != model.CapabilityChat {
-		return model.ChatResponse{}, fmt.Errorf("model %q is not a chat model", name)
+		return nil, fmt.Errorf("model %q is not a chat model", name)
 	}
-	adapter, err := c.adapter(route)
+	return c.adapter(route)
+}
+
+func (c *routingChatter) Complete(ctx context.Context, request model.ChatRequest) (model.ChatResponse, error) {
+	target, err := c.resolveTarget(ctx, request)
 	if err != nil {
 		return model.ChatResponse{}, err
 	}
-	return adapter.Complete(ctx, request)
+	return target.Complete(ctx, request)
+}
+
+// StreamComplete forwards token-level streaming to the resolved tenant or
+// deployment adapter when it implements model.StreamingChatter, falling back
+// cleanly to Complete otherwise.
+func (c *routingChatter) StreamComplete(ctx context.Context, request model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+	target, err := c.resolveTarget(ctx, request)
+	if err != nil {
+		return model.ChatResponse{}, err
+	}
+	if streamer, ok := target.(model.StreamingChatter); ok {
+		return streamer.StreamComplete(ctx, request, onDelta)
+	}
+	return target.Complete(ctx, request)
 }
 
 func (c *routingChatter) adapter(route modelregistry.ProviderRoute) (*llm.RemoteChatter, error) {
 	key := adapterCacheKey(route)
-	c.mu.Lock()
-	if cached, ok := c.cache[key]; ok {
-		c.mu.Unlock()
+	if cached, ok := c.cache.get(key); ok {
 		return cached, nil
 	}
-	c.mu.Unlock()
 	supportsTools := route.SupportsTools
 	supportsVision := route.SupportsVision
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = defaultRouteAdapterTimeout
+	}
 	options := llm.RemoteChatterOptions{
 		BaseURL: route.BaseURL, APIKey: route.APIKey, Model: route.Model,
-		Timeout: 60 * time.Second, HealthURL: route.HealthURL,
+		Timeout: timeout, HealthURL: route.HealthURL,
 		SupportsTools: &supportsTools, SupportsVision: &supportsVision,
 	}
 	if options.HealthURL == "" && route.Kind == modelregistry.ProviderKindOllama {
@@ -130,33 +244,36 @@ func (c *routingChatter) adapter(route modelregistry.ProviderRoute) (*llm.Remote
 	if err != nil {
 		return nil, fmt.Errorf("build chat adapter for provider %q: %w", route.ProviderID, err)
 	}
-	c.mu.Lock()
-	if len(c.cache) > 64 {
-		c.cache = make(map[string]*llm.RemoteChatter, 8)
-	}
-	c.cache[key] = adapter
-	c.mu.Unlock()
-	return adapter, nil
+	return c.cache.put(key, adapter), nil
 }
+
+var _ model.StreamingChatter = (*routingChatter)(nil)
 
 // routingReranker mirrors the chatter for retrieval. Rerank itself always uses
 // the deployment adapter; only a knowledge-base binding selects a tenant model.
 type routingReranker struct {
 	fallback retrieval.Reranker
 	routes   providerRoutes
-
-	mu    sync.Mutex
-	cache map[string]*rerank.RemoteReranker
+	timeout  time.Duration
+	cache    *adapterCache[*rerank.RemoteReranker]
 }
 
 // newRoutingReranker wraps only adapters that already accept a per-request
 // model. Offline rerankers keep their historical behavior, including not
 // spending the tenant model budget on a resolution they would ignore.
-func newRoutingReranker(fallback retrieval.Reranker, routes providerRoutes) retrieval.Reranker {
+func newRoutingReranker(fallback retrieval.Reranker, routes providerRoutes, timeout time.Duration) retrieval.Reranker {
 	if _, ok := fallback.(retrieval.ModelReranker); !ok {
 		return fallback
 	}
-	return &routingReranker{fallback: fallback, routes: routes, cache: make(map[string]*rerank.RemoteReranker)}
+	if timeout <= 0 {
+		timeout = defaultRouteAdapterTimeout
+	}
+	return &routingReranker{
+		fallback: fallback,
+		routes:   routes,
+		timeout:  timeout,
+		cache:    newAdapterCache[*rerank.RemoteReranker](adapterCacheMaxEntries),
+	}
 }
 
 func (r *routingReranker) Name() string { return r.fallback.Name() }
@@ -196,26 +313,21 @@ func (r *routingReranker) adapter(route modelregistry.ProviderRoute) (*rerank.Re
 		return nil, fmt.Errorf("provider kind %q does not serve rerank", route.Kind)
 	}
 	key := adapterCacheKey(route)
-	r.mu.Lock()
-	if cached, ok := r.cache[key]; ok {
-		r.mu.Unlock()
+	if cached, ok := r.cache.get(key); ok {
 		return cached, nil
 	}
-	r.mu.Unlock()
+	timeout := r.timeout
+	if timeout <= 0 {
+		timeout = defaultRouteAdapterTimeout
+	}
 	adapter, err := rerank.NewRemoteReranker(rerank.RemoteRerankerOptions{
 		BaseURL: route.BaseURL, APIKey: route.APIKey, Model: route.Model,
-		Timeout: 60 * time.Second, HealthURL: route.HealthURL,
+		Timeout: timeout, HealthURL: route.HealthURL,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build rerank adapter for provider %q: %w", route.ProviderID, err)
 	}
-	r.mu.Lock()
-	if len(r.cache) > 64 {
-		r.cache = make(map[string]*rerank.RemoteReranker, 8)
-	}
-	r.cache[key] = adapter
-	r.mu.Unlock()
-	return adapter, nil
+	return r.cache.put(key, adapter), nil
 }
 
 // adapterCacheKey ties an adapter to the provider revision and model, so a

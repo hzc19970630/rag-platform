@@ -1,0 +1,242 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/glebarez/sqlite"
+	"github.com/hibiken/asynq"
+	"github.com/hzc19970630/rag-platform/contracts/tasks"
+	"github.com/hzc19970630/rag-platform/internal/app"
+	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/embeddingmigration"
+	"github.com/hzc19970630/rag-platform/internal/legalhold"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/queue"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func openWorkerTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.EmbeddingMigration{}, &models.EDiscoveryExport{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return db
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestWrapTerminalErrorAndHandlersSkipRetry(t *testing.T) {
+	if got := wrapTerminalError(nil); got != nil {
+		t.Fatalf("wrapTerminalError(nil) = %v, want nil", got)
+	}
+	transient := errors.New("temporary timeout")
+	if got := wrapTerminalError(transient); errors.Is(got, asynq.SkipRetry) || got != transient {
+		t.Fatalf("transient error must not skip retry: %v", got)
+	}
+	terminal := apperror.Terminalf("bad_input", "invalid payload")
+	wrapped := wrapTerminalError(terminal)
+	if !errors.Is(wrapped, asynq.SkipRetry) {
+		t.Fatalf("terminal error must wrap asynq.SkipRetry: %v", wrapped)
+	}
+	if !apperror.IsTerminal(wrapped) {
+		t.Fatalf("wrapped terminal error must preserve apperror.IsTerminal: %v", wrapped)
+	}
+	if term, ok := apperror.AsTerminal(wrapped); !ok || term.Code != "bad_input" {
+		t.Fatalf("wrapped terminal error must preserve code, got %+v ok=%v", term, ok)
+	}
+
+	handlers := newTaskHandlers(nil, &app.Application{}, discardLogger(), nil)
+
+	exportPayload, _ := json.Marshal(tasks.EDiscoveryExport{TenantID: "t1", ExportID: "ed-1"})
+	exportErr := handlers.ediscoveryExport(context.Background(), asynq.NewTask(queue.TaskTypeEDiscoveryExport, exportPayload))
+	if !errors.Is(exportErr, asynq.SkipRetry) || !apperror.IsTerminal(exportErr) {
+		t.Fatalf("ediscoveryExport terminal error must map to SkipRetry, got %v", exportErr)
+	}
+
+	migPayload, _ := json.Marshal(tasks.EmbeddingMigration{TenantID: "t1", MigrationID: "emig-1"})
+	migErr := handlers.embeddingMigration(context.Background(), asynq.NewTask(queue.TaskTypeEmbeddingMigration, migPayload))
+	if !errors.Is(migErr, asynq.SkipRetry) || !apperror.IsTerminal(migErr) {
+		t.Fatalf("embeddingMigration terminal error must map to SkipRetry, got %v", migErr)
+	}
+}
+
+func TestRecordEmbeddingMigrationFailurePersistsTerminalState(t *testing.T) {
+	db := openWorkerTestDB(t)
+	now := time.Now().UTC()
+	for _, row := range []models.EmbeddingMigration{
+		{ID: "emig-active", TenantID: "t1", KnowledgeBaseID: "kb1", Status: embeddingmigration.StatusReembedding, TargetModel: "m2", TargetDimension: 4, CreatedAt: now, UpdatedAt: now},
+		{ID: "emig-ready", TenantID: "t1", KnowledgeBaseID: "kb2", Status: embeddingmigration.StatusReady, TargetModel: "m2", TargetDimension: 4, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed %s: %v", row.ID, err)
+		}
+	}
+	application := &app.Application{DB: db}
+	payload, _ := json.Marshal(tasks.EmbeddingMigration{TenantID: "t1", MigrationID: "emig-active"})
+	task := asynq.NewTask(queue.TaskTypeEmbeddingMigration, payload)
+
+	// Retryable error with remaining retry budget must NOT mark the migration failed yet.
+	recordEmbeddingMigrationFailure(discardLogger(), application, context.Background(), task, errors.New("redis blip"))
+	var active models.EmbeddingMigration
+	if err := db.Where("id = ?", "emig-active").Take(&active).Error; err != nil {
+		t.Fatalf("load active: %v", err)
+	}
+	if active.Status != embeddingmigration.StatusReembedding {
+		t.Fatalf("non-exhausted retryable failure changed status to %q", active.Status)
+	}
+
+	// Terminal error (SkipRetry) must persist failed status, code, message and finished_at.
+	termErr := wrapTerminalError(apperror.Terminalf("dimension_mismatch", "provider returned 8 dimensions"))
+	recordEmbeddingMigrationFailure(discardLogger(), application, context.Background(), task, termErr)
+	if err := db.Where("id = ?", "emig-active").Take(&active).Error; err != nil {
+		t.Fatalf("reload active: %v", err)
+	}
+	if active.Status != embeddingmigration.StatusFailed || active.ErrorCode != "dimension_mismatch" || active.FinishedAt == nil {
+		t.Fatalf("expected failed migration row, got %+v", active)
+	}
+
+	// Ready migration must never be overwritten to failed by a late/duplicate failure.
+	readyPayload, _ := json.Marshal(tasks.EmbeddingMigration{TenantID: "t1", MigrationID: "emig-ready"})
+	readyTask := asynq.NewTask(queue.TaskTypeEmbeddingMigration, readyPayload)
+	recordEmbeddingMigrationFailure(discardLogger(), application, context.Background(), readyTask, termErr)
+	var ready models.EmbeddingMigration
+	if err := db.Where("id = ?", "emig-ready").Take(&ready).Error; err != nil {
+		t.Fatalf("reload ready: %v", err)
+	}
+	if ready.Status != embeddingmigration.StatusReady {
+		t.Fatalf("ready migration must stay ready, got %q", ready.Status)
+	}
+}
+
+func TestRecordEDiscoveryExportFailurePersistsTerminalState(t *testing.T) {
+	db := openWorkerTestDB(t)
+	now := time.Now().UTC()
+	for _, row := range []models.EDiscoveryExport{
+		{ID: "ed-queued", TenantID: "t1", Status: legalhold.ExportStatusQueued, RequestedBy: "u1", CreatedAt: now, UpdatedAt: now},
+		{ID: "ed-completed", TenantID: "t1", Status: legalhold.ExportStatusCompleted, RequestedBy: "u1", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed %s: %v", row.ID, err)
+		}
+	}
+	application := &app.Application{DB: db}
+	payload, _ := json.Marshal(tasks.EDiscoveryExport{TenantID: "t1", ExportID: "ed-queued"})
+	task := asynq.NewTask(queue.TaskTypeEDiscoveryExport, payload)
+
+	// Non-exhausted transient failure leaves QUEUED untouched.
+	recordEDiscoveryExportFailure(discardLogger(), application, context.Background(), task, errors.New("temporary s3 error"))
+	var queued models.EDiscoveryExport
+	if err := db.Where("id = ?", "ed-queued").Take(&queued).Error; err != nil {
+		t.Fatalf("load queued: %v", err)
+	}
+	if queued.Status != legalhold.ExportStatusQueued {
+		t.Fatalf("non-exhausted retryable failure changed status to %q", queued.Status)
+	}
+
+	// Terminal failure marks QUEUED row FAILED with code and message.
+	termErr := wrapTerminalError(apperror.Terminalf("ediscovery_unavailable", "legal hold disabled"))
+	recordEDiscoveryExportFailure(discardLogger(), application, context.Background(), task, termErr)
+	if err := db.Where("id = ?", "ed-queued").Take(&queued).Error; err != nil {
+		t.Fatalf("reload queued: %v", err)
+	}
+	if queued.Status != legalhold.ExportStatusFailed || queued.ErrorCode != "ediscovery_unavailable" || queued.ErrorMessage == "" {
+		t.Fatalf("expected failed export row, got %+v", queued)
+	}
+
+	// Completed export must never be overwritten to FAILED.
+	donePayload, _ := json.Marshal(tasks.EDiscoveryExport{TenantID: "t1", ExportID: "ed-completed"})
+	doneTask := asynq.NewTask(queue.TaskTypeEDiscoveryExport, donePayload)
+	recordEDiscoveryExportFailure(discardLogger(), application, context.Background(), doneTask, termErr)
+	var completed models.EDiscoveryExport
+	if err := db.Where("id = ?", "ed-completed").Take(&completed).Error; err != nil {
+		t.Fatalf("reload completed: %v", err)
+	}
+	if completed.Status != legalhold.ExportStatusCompleted {
+		t.Fatalf("completed export must stay COMPLETED, got %q", completed.Status)
+	}
+}
+
+func TestShutdownOrderKeepsBackgroundAliveDuringServerDrain(t *testing.T) {
+	bgCtx, cancelBackground := context.WithCancel(context.Background())
+	var bgWG sync.WaitGroup
+	var bgAliveDuringDrain atomic.Bool
+	var bgExited atomic.Bool
+
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		<-bgCtx.Done()
+		bgExited.Store(true)
+	}()
+
+	shutdownWorkerServer(func() {
+		time.Sleep(40 * time.Millisecond)
+		bgAliveDuringDrain.Store(bgCtx.Err() == nil && !bgExited.Load())
+	}, nil, time.Second, discardLogger())
+
+	if !bgAliveDuringDrain.Load() {
+		t.Fatal("background outbox context must stay alive until server.Shutdown completes")
+	}
+
+	drainBackground(cancelBackground, &bgWG, time.Second, discardLogger())
+	if !bgExited.Load() {
+		t.Fatal("background goroutine must exit cleanly during drainBackground")
+	}
+
+	// Verify forceStop fires when server.Shutdown exceeds timeout.
+	var forced atomic.Bool
+	unblock := make(chan struct{})
+	shutdownWorkerServer(func() { <-unblock }, func() { forced.Store(true) }, 40*time.Millisecond, discardLogger())
+	close(unblock)
+	if !forced.Load() {
+		t.Fatal("expected forceStop when shutdown exceeds timeout")
+	}
+}
+
+func TestMaintenanceTickTimeoutBoundsHungSubtask(t *testing.T) {
+	if got := maintenanceTickTimeout(0); got != maxMaintenanceTickTimeout {
+		t.Fatalf("maintenanceTickTimeout(0) = %v, want %v", got, maxMaintenanceTickTimeout)
+	}
+	if got := maintenanceTickTimeout(30 * time.Second); got != 30*time.Second {
+		t.Fatalf("maintenanceTickTimeout(30s) = %v, want 30s", got)
+	}
+	if got := maintenanceTickTimeout(10 * time.Minute); got != maxMaintenanceTickTimeout {
+		t.Fatalf("maintenanceTickTimeout(10m) = %v, want %v", got, maxMaintenanceTickTimeout)
+	}
+
+	parentCtx := context.Background()
+	started := time.Now()
+	var tickErr error
+	runBoundedMaintenanceTick(parentCtx, 50*time.Millisecond, discardLogger(), func(tickCtx context.Context) {
+		<-tickCtx.Done()
+		tickErr = tickCtx.Err()
+	})
+	elapsed := time.Since(started)
+	if !errors.Is(tickErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded for hung tick, got %v", tickErr)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("hung maintenance tick ran for %v", elapsed)
+	}
+	if parentCtx.Err() != nil {
+		t.Fatalf("parent context must stay healthy after a single tick timeout: %v", parentCtx.Err())
+	}
+}

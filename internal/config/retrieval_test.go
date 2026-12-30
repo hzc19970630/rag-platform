@@ -119,10 +119,32 @@ func TestApplyRetrievalDefaultsIgnoresMissingFile(t *testing.T) {
 	cfg := LoadFrom(lookupFrom(map[string]string{}))
 	cfg.RetrievalConfigFile = filepath.Join(t.TempDir(), "absent.yaml")
 	if err := applyRetrievalDefaults(&cfg); err != nil {
-		t.Fatalf("a missing file must keep the code defaults: %v", err)
+		t.Fatalf("a missing default file must keep the code defaults: %v", err)
 	}
 	if cfg.Retrieval.TopK == 0 {
 		t.Fatalf("expected the default retrieval parameters to survive")
+	}
+}
+
+func TestApplyRetrievalDefaultsFailsClosedWhenExplicitFileMissing(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "explicit-absent.yaml")
+	cfg := LoadFrom(lookupFrom(map[string]string{"RETRIEVAL_CONFIG_FILE": missing}))
+	if err := applyRetrievalDefaults(&cfg); err == nil {
+		t.Fatalf("explicitly configured missing RETRIEVAL_CONFIG_FILE must fail closed")
+	}
+
+	// Load() records the missing-file error in ConfigError so startup fails closed.
+	t.Setenv("RETRIEVAL_CONFIG_FILE", missing)
+	loaded := Load()
+	if loaded.ConfigError == nil {
+		t.Fatalf("expected Load() to record ConfigError for missing RETRIEVAL_CONFIG_FILE")
+	}
+
+	// Explicit empty env var still falls back to code defaults cleanly.
+	empty := LoadFrom(lookupFrom(map[string]string{"RETRIEVAL_CONFIG_FILE": ""}))
+	empty.RetrievalConfigFile = missing
+	if err := applyRetrievalDefaults(&empty); err != nil {
+		t.Fatalf("empty RETRIEVAL_CONFIG_FILE must keep default fallback behavior: %v", err)
 	}
 }
 

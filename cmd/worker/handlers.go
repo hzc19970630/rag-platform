@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -15,14 +16,36 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/datasource"
+	"github.com/hzc19970630/rag-platform/internal/embeddingmigration"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection"
+	"github.com/hzc19970630/rag-platform/internal/legalhold"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"gorm.io/gorm"
 )
+
+// wrapTerminalError marks terminal domain errors with asynq.SkipRetry while
+// preserving the underlying error chain so ErrorHandler hooks can inspect it.
+func wrapTerminalError(err error) error {
+	if err != nil && apperror.IsTerminal(err) {
+		return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
+	}
+	return err
+}
+
+func isExhaustedOrTerminal(ctx context.Context, taskErr error) bool {
+	if errors.Is(taskErr, asynq.SkipRetry) || apperror.IsTerminal(taskErr) {
+		return true
+	}
+	retried, hasRetried := asynq.GetRetryCount(ctx)
+	maxRetry, hasMax := asynq.GetMaxRetry(ctx)
+	return hasRetried && hasMax && retried >= maxRetry
+}
 
 // taskHandlers owns the mapping from a transport task type to the domain
 // worker. Keeping it outside main lets the registry grow without duplicating
@@ -59,7 +82,7 @@ func (h *taskHandlers) ediscoveryExport(ctx context.Context, task *asynq.Task) (
 		return fmt.Errorf("decode ediscovery export task: %w", err)
 	}
 	if h.application.LegalHold == nil {
-		return apperror.Terminalf("ediscovery_unavailable", "legal hold service is not configured")
+		return wrapTerminalError(apperror.Terminalf("ediscovery_unavailable", "legal hold service is not configured"))
 	}
 	ctx = tenantdb.WithTenant(ctx, message.TenantID)
 	ctx = observability.ExtractTraceParent(ctx, message.TraceParent)
@@ -74,7 +97,8 @@ func (h *taskHandlers) ediscoveryExport(ctx context.Context, task *asynq.Task) (
 		}
 		span.End()
 	}()
-	return h.application.LegalHold.ProcessExport(ctx, message.TenantID, message.ExportID)
+	err = h.application.LegalHold.ProcessExport(ctx, message.TenantID, message.ExportID)
+	return wrapTerminalError(err)
 }
 
 // embeddingMigration advances one managed vector-space move. The durable job
@@ -85,7 +109,7 @@ func (h *taskHandlers) embeddingMigration(ctx context.Context, task *asynq.Task)
 		return fmt.Errorf("decode embedding migration task: %w", err)
 	}
 	if h.application.Embeddings == nil {
-		return apperror.Terminalf("embedding_migration_unavailable", "embedding migration service is not configured")
+		return wrapTerminalError(apperror.Terminalf("embedding_migration_unavailable", "embedding migration service is not configured"))
 	}
 	ctx = tenantdb.WithTenant(ctx, message.TenantID)
 	ctx = observability.ExtractTraceParent(ctx, message.TraceParent)
@@ -100,7 +124,8 @@ func (h *taskHandlers) embeddingMigration(ctx context.Context, task *asynq.Task)
 		}
 		span.End()
 	}()
-	return h.application.Embeddings.Step(ctx, message.MigrationID)
+	err = h.application.Embeddings.Step(ctx, message.MigrationID)
+	return wrapTerminalError(err)
 }
 
 // answer runs one async answer job. The job row owns the lease and the event
@@ -131,7 +156,7 @@ func (h *taskHandlers) answer(ctx context.Context, task *asynq.Task) (err error)
 	}
 	h.metrics.Inc("answer_job_total", metrics.Labels("result", result))
 	h.metrics.Observe("answer_job_duration_ms", time.Since(started), metrics.Labels("result", result))
-	return err
+	return wrapTerminalError(err)
 }
 
 func (h *taskHandlers) ingest(ctx context.Context, task *asynq.Task) (err error) {
@@ -165,12 +190,9 @@ func (h *taskHandlers) ingest(ctx context.Context, task *asynq.Task) (err error)
 	if err != nil && message.Stage == ingestion.StageEmbed {
 		h.metrics.Inc("model_errors_total", metrics.Labels("model", "embedding", "stage", "embed"))
 	}
-	if err != nil && apperror.IsTerminal(err) {
-		// Terminal failures are already recorded on the stage, version and
-		// inbox. Retrying them five times only delays the operator signal.
-		return fmt.Errorf("%s: %w", err.Error(), asynq.SkipRetry)
-	}
-	return err
+	// Terminal failures are already recorded on the stage, version and
+	// inbox. Retrying them five times only delays the operator signal.
+	return wrapTerminalError(err)
 }
 
 func (h *taskHandlers) sync(ctx context.Context, task *asynq.Task) (err error) {
@@ -199,7 +221,7 @@ func (h *taskHandlers) sync(ctx context.Context, task *asynq.Task) (err error) {
 	}
 	h.metrics.Inc("connector_sync_attempt_total", metrics.Labels("result", result))
 	h.metrics.Observe("connector_sync_duration_ms", time.Since(started), metrics.Labels("mode", message.Queue))
-	return err
+	return wrapTerminalError(err)
 }
 
 func (h *taskHandlers) wiki(ctx context.Context, task *asynq.Task) error {
@@ -238,29 +260,25 @@ func (h *taskHandlers) projection(ctx context.Context, task *asynq.Task, decodeL
 	}
 	h.metrics.Inc(metricPrefix+"_stage_total", metrics.Labels("stage", message.Stage, "result", result))
 	h.metrics.Observe(metricPrefix+"_stage_duration_ms", time.Since(started), metrics.Labels("stage", message.Stage))
-	if err != nil && apperror.IsTerminal(err) {
-		// Terminal projection failures are recorded on the run/stage rows and
-		// must not retry. Evidence RAG is unaffected either way.
-		return fmt.Errorf("%s: %w", err.Error(), asynq.SkipRetry)
-	}
-	return err
+	// Terminal projection failures are recorded on the run/stage rows and
+	// must not retry. Evidence RAG is unaffected either way.
+	return wrapTerminalError(err)
 }
 
 // recordAnswerFailure is the terminal hook for an answer task whose retry
-// budget is spent. Without it the job would stay QUEUED and its stream would
-// never receive a terminal event.
+// budget is spent or which returned a terminal error. Without it the job would
+// stay QUEUED and its stream would never receive a terminal event.
 func recordAnswerFailure(logger *slog.Logger, application *app.Application, ctx context.Context, task *asynq.Task, taskErr error) {
-	if errors.Is(taskErr, asynq.SkipRetry) {
-		return
-	}
-	retried, hasRetried := asynq.GetRetryCount(ctx)
-	maxRetry, hasMax := asynq.GetMaxRetry(ctx)
-	if !hasRetried || !hasMax || retried < maxRetry {
+	if !isExhaustedOrTerminal(ctx, taskErr) {
 		return
 	}
 	var message tasks.Answer
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
 		logger.Error("answer_task_payload_invalid", "error", err)
+		return
+	}
+	if application == nil || application.Conversation == nil {
+		logger.Warn("answer_job_failed", "job_id", message.JobID, "request_id", message.RequestID, "error", taskErr)
 		return
 	}
 	recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -270,6 +288,91 @@ func recordAnswerFailure(logger *slog.Logger, application *app.Application, ctx 
 		return
 	}
 	logger.Warn("answer_job_failed", "job_id", message.JobID, "request_id", message.RequestID, "error", taskErr)
+}
+
+// recordEmbeddingMigrationFailure persists a terminal failure state onto the
+// embedding_migrations row once retries are exhausted or a terminal error fires.
+func recordEmbeddingMigrationFailure(logger *slog.Logger, application *app.Application, ctx context.Context, task *asynq.Task, taskErr error) {
+	var message tasks.EmbeddingMigration
+	if err := json.Unmarshal(task.Payload(), &message); err != nil {
+		logger.Error("embedding_migration_payload_invalid", "error", err)
+		return
+	}
+	if !isExhaustedOrTerminal(ctx, taskErr) {
+		logger.Warn("embedding_migration_task_failed", "tenant_id", message.TenantID, "migration_id", message.MigrationID, "error", taskErr)
+		return
+	}
+	code := "embedding_migration_failed"
+	if terminal, ok := apperror.AsTerminal(taskErr); ok && strings.TrimSpace(terminal.Code) != "" {
+		code = terminal.Code
+	}
+	if application != nil && application.DB != nil && strings.TrimSpace(message.TenantID) != "" && strings.TrimSpace(message.MigrationID) != "" {
+		recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		now := time.Now().UTC()
+		if err := tenantdb.InTx(recordCtx, application.DB, message.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, message.TenantID).
+				Model(&models.EmbeddingMigration{}).
+				Where("id = ? AND status IN ?", message.MigrationID, []string{
+					embeddingmigration.StatusPending,
+					embeddingmigration.StatusBuilding,
+					embeddingmigration.StatusReembedding,
+					embeddingmigration.StatusVerifying,
+				}).
+				Updates(map[string]any{
+					"status":        embeddingmigration.StatusFailed,
+					"error_code":    code,
+					"error_message": taskErr.Error(),
+					"finished_at":   now,
+					"updated_at":    now,
+				}).Error
+		}); err != nil {
+			logger.Error("embedding_migration_failure_record_failed", "tenant_id", message.TenantID, "migration_id", message.MigrationID, "error", err)
+			return
+		}
+	}
+	logger.Warn("embedding_migration_failed", "tenant_id", message.TenantID, "migration_id", message.MigrationID, "error_code", code, "error", taskErr)
+}
+
+// recordEDiscoveryExportFailure persists a terminal failure state onto the
+// ediscovery_exports row once retries are exhausted or a terminal error fires.
+func recordEDiscoveryExportFailure(logger *slog.Logger, application *app.Application, ctx context.Context, task *asynq.Task, taskErr error) {
+	var message tasks.EDiscoveryExport
+	if err := json.Unmarshal(task.Payload(), &message); err != nil {
+		logger.Error("ediscovery_export_payload_invalid", "error", err)
+		return
+	}
+	if !isExhaustedOrTerminal(ctx, taskErr) {
+		logger.Warn("ediscovery_export_task_failed", "tenant_id", message.TenantID, "export_id", message.ExportID, "error", taskErr)
+		return
+	}
+	code := "ediscovery_export_failed"
+	if terminal, ok := apperror.AsTerminal(taskErr); ok && strings.TrimSpace(terminal.Code) != "" {
+		code = terminal.Code
+	}
+	if application != nil && application.DB != nil && strings.TrimSpace(message.TenantID) != "" && strings.TrimSpace(message.ExportID) != "" {
+		recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		now := time.Now().UTC()
+		if err := tenantdb.InTx(recordCtx, application.DB, message.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, message.TenantID).
+				Model(&models.EDiscoveryExport{}).
+				Where("id = ? AND status IN ?", message.ExportID, []string{
+					legalhold.ExportStatusQueued,
+					legalhold.ExportStatusRunning,
+				}).
+				Updates(map[string]any{
+					"status":        legalhold.ExportStatusFailed,
+					"error_code":    code,
+					"error_message": taskErr.Error(),
+					"updated_at":    now,
+				}).Error
+		}); err != nil {
+			logger.Error("ediscovery_export_failure_record_failed", "tenant_id", message.TenantID, "export_id", message.ExportID, "error", err)
+			return
+		}
+	}
+	logger.Warn("ediscovery_export_failed", "tenant_id", message.TenantID, "export_id", message.ExportID, "error_code", code, "error", taskErr)
 }
 
 // recordDeadLetter only fires when the retry budget is spent. A transient
@@ -321,20 +424,19 @@ func recordDeadLetter(logger *slog.Logger, application *app.Application, ctx con
 }
 
 // recordSyncFailure is the terminal hook for a connector sync task whose retry
-// budget is spent. The durable run row is the source of truth, so retries that
-// still have budget are ignored here.
+// budget is spent or which returned a terminal error. The durable run row is
+// the source of truth, so retries that still have budget are ignored here.
 func recordSyncFailure(logger *slog.Logger, application *app.Application, ctx context.Context, task *asynq.Task, taskErr error) {
-	if errors.Is(taskErr, asynq.SkipRetry) {
-		return
-	}
-	retried, hasRetried := asynq.GetRetryCount(ctx)
-	maxRetry, hasMax := asynq.GetMaxRetry(ctx)
-	if !hasRetried || !hasMax || retried < maxRetry {
+	if !isExhaustedOrTerminal(ctx, taskErr) {
 		return
 	}
 	var message datasource.SyncTask
 	if err := json.Unmarshal(task.Payload(), &message); err != nil {
 		logger.Error("connector_sync_payload_invalid", "error", err)
+		return
+	}
+	if application == nil || application.DataSources == nil {
+		logger.Warn("connector_sync_failed", "run_id", message.SyncRunID, "connector_id", message.ConnectorID, "error", taskErr)
 		return
 	}
 	recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

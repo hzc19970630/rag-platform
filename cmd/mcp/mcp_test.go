@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/transport/mcpserver"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -658,5 +661,118 @@ func TestAllowedMCPToolsFiltersListAndRejectsDisallowedCalls(t *testing.T) {
 		if !res.IsError {
 			t.Fatalf("disallowed tool %q must return IsError=true", disallowed.name)
 		}
+	}
+}
+
+func TestUploadDocumentSanitizesCRLFAndQuotesInFilename(t *testing.T) {
+	var rawBody string
+	var gotFilename string
+	var gotInjectedHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reader, err := r.MultipartReader()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if part.FormName() == "file" {
+				gotFilename = part.FileName()
+				gotInjectedHeader = part.Header.Get("X-Injected")
+				data, _ := io.ReadAll(part)
+				rawBody = string(data)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"doc-1"}`))
+	}))
+	defer srv.Close()
+
+	client := newAPIClient(srv.URL+"/api/v1", "test-key", 5*time.Second)
+	out, err := client.UploadDocument(context.Background(), mcpserver.UploadDocumentParams{
+		KnowledgeBaseID: "kb1",
+		Filename:        "report\"\r\nX-Injected: evil\n.md",
+		MimeType:        "text/markdown\r\nX-Injected: bad",
+		Content:         []byte("hello world"),
+	})
+	if err != nil {
+		t.Fatalf("UploadDocument failed: %v", err)
+	}
+	if out == nil || rawBody != "hello world" {
+		t.Fatalf("unexpected upload output=%v body=%q", out, rawBody)
+	}
+	if gotInjectedHeader != "" {
+		t.Fatalf("CRLF header injection succeeded: X-Injected=%q", gotInjectedHeader)
+	}
+	if strings.ContainsAny(gotFilename, "\r\n\"") {
+		t.Fatalf("sanitized filename still contains forbidden chars: %q", gotFilename)
+	}
+}
+
+func TestDoJSONBoundsResponseSize(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"blob":"`))
+		chunk := strings.Repeat("a", 64*1024)
+		for written := 0; written < maxJSONResponseBytes+128*1024; written += len(chunk) {
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				return
+			}
+		}
+		_, _ = w.Write([]byte(`"}`))
+	}))
+	defer srv.Close()
+
+	client := newAPIClient(srv.URL+"/api/v1", "test-key", 10*time.Second)
+	var out map[string]any
+	if err := client.doJSON(context.Background(), http.MethodGet, "/huge", nil, &out); err == nil {
+		t.Fatal("expected doJSON to fail decoding response truncated at 16 MiB limit")
+	}
+}
+
+func TestAskSSEStreamUsesStreamingClientWithoutWholeBodyTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, sse("answer", "req-slow:1", `{"request_id":"req-slow","sequence":1,"type":"answer","data":{"content":"streamed answer","citations":[],"status":"COMPLETED"}}`))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		// Sleep longer than the client's short JSON timeout so a whole-body
+		// http.Client.Timeout would abort the stream mid-response.
+		time.Sleep(180 * time.Millisecond)
+		_, _ = fmt.Fprint(w, sse("complete", "req-slow:2", `{"request_id":"req-slow","sequence":2,"type":"complete","data":{"status":"COMPLETED"}}`))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	client := newAPIClient(srv.URL+"/api/v1", "test-key", 100*time.Millisecond)
+	if client.streamHTTP == nil || client.streamHTTP.Timeout != 0 {
+		t.Fatalf("expected streamHTTP client with unset whole-body Timeout, got %+v", client.streamHTTP)
+	}
+	streamTransport, ok := client.streamHTTP.Transport.(*http.Transport)
+	if !ok || streamTransport.ResponseHeaderTimeout != 100*time.Millisecond {
+		t.Fatalf("expected bounded ResponseHeaderTimeout on streamHTTP transport, got %+v", client.streamHTTP.Transport)
+	}
+
+	res, err := client.Ask(context.Background(), mcpserver.AskParams{
+		SessionID: "s1",
+		RequestID: "req-slow",
+		Question:  "long streaming question",
+	})
+	if err != nil {
+		t.Fatalf("long-running SSE stream should not be aborted by whole-body timeout: %v", err)
+	}
+	if res.Content != "streamed answer" || res.Status != "COMPLETED" {
+		t.Fatalf("unexpected ask result: %+v", res)
 	}
 }

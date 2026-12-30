@@ -42,9 +42,15 @@ func (s *Store) list(ctx context.Context, tenantID string) ([]models.TenantPrese
 	}
 	var rows []models.TenantPreset
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("tenant_id = ?", tenantID).
-		Order("name, version DESC").Find(&rows).Error; err != nil {
+		Order("name ASC").Find(&rows).Error; err != nil {
 		return nil, fmt.Errorf("list tenant presets: %w", err)
 	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].Name != rows[j].Name {
+			return rows[i].Name < rows[j].Name
+		}
+		return compareVersion(rows[i].Version, rows[j].Version) > 0
+	})
 	return rows, nil
 }
 
@@ -54,15 +60,26 @@ func (s *Store) get(ctx context.Context, tenantID, name, version string) (Manife
 	}
 	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 		Where("tenant_id = ? AND name = ?", tenantID, name)
-	if version != "" {
-		query = query.Where("version = ?", version)
-	}
 	var row models.TenantPreset
-	if err := query.Order("version DESC").Take(&row).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+	if version != "" {
+		if err := query.Where("version = ?", version).Take(&row).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return Manifest{}, false, nil
+			}
+			return Manifest{}, false, fmt.Errorf("load tenant preset: %w", err)
+		}
+	} else {
+		var rows []models.TenantPreset
+		if err := query.Find(&rows).Error; err != nil {
+			return Manifest{}, false, fmt.Errorf("load tenant preset: %w", err)
+		}
+		if len(rows) == 0 {
 			return Manifest{}, false, nil
 		}
-		return Manifest{}, false, fmt.Errorf("load tenant preset: %w", err)
+		sort.SliceStable(rows, func(i, j int) bool {
+			return compareVersion(rows[i].Version, rows[j].Version) > 0
+		})
+		row = rows[0]
 	}
 	var manifest Manifest
 	if err := json.Unmarshal([]byte(row.Manifest), &manifest); err != nil {
@@ -135,6 +152,14 @@ func NewResolver(builtin *Catalog, store *Store) *Resolver {
 	return &Resolver{Builtin: builtin, Store: store}
 }
 
+func (r *Resolver) isBuiltinName(name string) bool {
+	if r.Builtin == nil {
+		return false
+	}
+	_, err := r.Builtin.Get(name, "")
+	return err == nil
+}
+
 // List returns tenant packs after built-ins, sorted by name/version.
 func (r *Resolver) List(ctx context.Context, tenantID string) ([]Entry, error) {
 	result := make([]Entry, 0)
@@ -152,6 +177,9 @@ func (r *Resolver) List(ctx context.Context, tenantID string) ([]Entry, error) {
 		if err := json.Unmarshal([]byte(row.Manifest), &manifest); err != nil {
 			continue
 		}
+		if r.isBuiltinName(manifest.Name) {
+			continue
+		}
 		result = append(result, Entry{Source: SourceTenant, Manifest: manifest})
 	}
 	sort.SliceStable(result, func(i, j int) bool {
@@ -166,10 +194,8 @@ func (r *Resolver) List(ctx context.Context, tenantID string) ([]Entry, error) {
 // Get resolves one pack. Tenant packs take precedence only for names that do
 // not collide with a built-in name; built-in names are reserved.
 func (r *Resolver) Get(ctx context.Context, tenantID, name, version string) (Manifest, error) {
-	if r.Builtin != nil {
-		if manifest, err := r.Builtin.Get(name, version); err == nil {
-			return manifest, nil
-		}
+	if r.isBuiltinName(name) {
+		return r.Builtin.Get(name, version)
 	}
 	manifest, found, err := r.Store.get(ctx, tenantID, name, version)
 	if err != nil {
@@ -183,10 +209,11 @@ func (r *Resolver) Get(ctx context.Context, tenantID, name, version string) (Man
 
 // Source reports whether a visible pack is built-in or tenant-owned.
 func (r *Resolver) Source(ctx context.Context, tenantID, name, version string) string {
-	if r.Builtin != nil {
+	if r.isBuiltinName(name) {
 		if _, err := r.Builtin.Get(name, version); err == nil {
 			return SourceBuiltin
 		}
+		return ""
 	}
 	if _, found, err := r.Store.get(ctx, tenantID, name, version); err == nil && found {
 		return SourceTenant
@@ -199,10 +226,8 @@ func (r *Resolver) Create(ctx context.Context, tenantID, actor string, manifest 
 	if err := manifest.Validate(); err != nil {
 		return Manifest{}, err
 	}
-	if r.Builtin != nil {
-		if _, err := r.Builtin.Get(manifest.Name, manifest.Version); err == nil {
-			return Manifest{}, apperror.Invalidf("preset name %q is reserved by the deployment", manifest.Name)
-		}
+	if r.isBuiltinName(manifest.Name) {
+		return Manifest{}, apperror.Invalidf("preset name %q is reserved by the deployment", manifest.Name)
 	}
 	if err := r.Store.create(ctx, tenantID, actor, manifest); err != nil {
 		return Manifest{}, err
@@ -218,10 +243,8 @@ func (r *Resolver) Update(ctx context.Context, tenantID, name, version string, m
 	if err := manifest.Validate(); err != nil {
 		return Manifest{}, err
 	}
-	if r.Builtin != nil {
-		if _, err := r.Builtin.Get(name, version); err == nil {
-			return Manifest{}, apperror.Invalidf("built-in presets are immutable; clone it first")
-		}
+	if r.isBuiltinName(name) {
+		return Manifest{}, apperror.Invalidf("built-in presets are immutable; clone it first")
 	}
 	if err := r.Store.update(ctx, tenantID, name, version, manifest); err != nil {
 		return Manifest{}, err
@@ -230,10 +253,8 @@ func (r *Resolver) Update(ctx context.Context, tenantID, name, version string, m
 }
 
 func (r *Resolver) Delete(ctx context.Context, tenantID, name, version string) error {
-	if r.Builtin != nil {
-		if _, err := r.Builtin.Get(name, version); err == nil {
-			return apperror.Invalidf("built-in presets cannot be deleted")
-		}
+	if r.isBuiltinName(name) {
+		return apperror.Invalidf("built-in presets cannot be deleted")
 	}
 	return r.Store.delete(ctx, tenantID, name, version)
 }

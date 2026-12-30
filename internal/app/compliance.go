@@ -6,6 +6,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/dlp"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/legalhold"
@@ -180,3 +181,20 @@ func (a dlpRuntimeAdapter) ProcessOutput(ctx context.Context, tenantID, kbID, ac
 	}
 	return res.Text, err
 }
+
+// OutputDLPActive reports whether any DLP policy is enabled for the tenant,
+// allowing the conversation service to suppress raw token deltas whenever
+// output screening may redact or block generated content. Lookup errors fail
+// closed so unscreened output never bypasses DLP.
+func (a dlpRuntimeAdapter) OutputDLPActive(ctx context.Context, tenantID, _ string) (bool, error) {
+	if a.service == nil {
+		return false, nil
+	}
+	enabled, _, kbOverrides, err := a.service.SummaryForTenant(ctx, tenantID)
+	if err != nil {
+		return true, err
+	}
+	return enabled || kbOverrides > 0, nil
+}
+
+var _ conversation.DLPOutputPolicyChecker = dlpRuntimeAdapter{}

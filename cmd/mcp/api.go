@@ -22,7 +22,45 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/transport/mcpserver"
 )
 
-const maxResourceCountPages = 5
+const (
+	maxResourceCountPages = 5
+	maxJSONResponseBytes  = 16 << 20
+)
+
+var (
+	multipartFilenameReplacer = strings.NewReplacer("\r", "", "\n", "", `"`, "")
+	headerLineReplacer        = strings.NewReplacer("\r", "", "\n", "")
+)
+
+func sanitizeMultipartFilename(name string) string {
+	return multipartFilenameReplacer.Replace(name)
+}
+
+func newStreamHTTPClient(headerTimeout time.Duration) *http.Client {
+	var transport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		transport = dt.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	if headerTimeout <= 0 {
+		headerTimeout = 60 * time.Second
+	}
+	transport.ResponseHeaderTimeout = headerTimeout
+	return &http.Client{
+		// Leave Client.Timeout unset so long-lived SSE answer streams are not
+		// aborted mid-body; ResponseHeaderTimeout bounds initial headers and
+		// caller context cancellation bounds total request lifetime.
+		Transport: transport,
+	}
+}
 
 // apiClient is a thin HTTP client implementing mcpserver.Backend against the
 // platform API. Every call carries the caller's API key; the server resolves
@@ -33,6 +71,7 @@ type apiClient struct {
 	apiKey      string
 	defaultKBID string
 	http        *http.Client
+	streamHTTP  *http.Client
 
 	meMu     sync.Mutex
 	meLoaded bool
@@ -71,6 +110,7 @@ func newAPIClientWithDefault(baseURL, apiKey, defaultKBID string, timeout time.D
 		apiKey:      apiKey,
 		defaultKBID: strings.TrimSpace(defaultKBID),
 		http:        &http.Client{Timeout: timeout},
+		streamHTTP:  newStreamHTTPClient(timeout),
 	}
 }
 
@@ -337,9 +377,9 @@ func (c *apiClient) UploadDocument(ctx context.Context, req mcpserver.UploadDocu
 		}
 	}
 	partHeader := make(textproto.MIMEHeader)
-	partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, strings.ReplaceAll(req.Filename, `"`, "")))
+	partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, sanitizeMultipartFilename(req.Filename)))
 	if req.MimeType != "" {
-		partHeader.Set("Content-Type", req.MimeType)
+		partHeader.Set("Content-Type", headerLineReplacer.Replace(req.MimeType))
 	}
 	part, err := writer.CreatePart(partHeader)
 	if err != nil {
@@ -378,7 +418,7 @@ func (c *apiClient) UploadDocument(ctx context.Context, req mcpserver.UploadDocu
 	}
 	defer resp.Body.Close()
 	var out any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseBytes)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	return out, nil
@@ -460,6 +500,14 @@ func (c *apiClient) SetFolderACL(ctx context.Context, req mcpserver.SetFolderACL
 }
 
 func (c *apiClient) request(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
+	client := c.http
+	if accept == "text/event-stream" && c.streamHTTP != nil {
+		client = c.streamHTTP
+	}
+	return c.requestWithClient(ctx, client, method, path, body, accept)
+}
+
+func (c *apiClient) requestWithClient(ctx context.Context, client *http.Client, method, path string, body any, accept string) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		payload, err := json.Marshal(body)
@@ -480,10 +528,10 @@ func (c *apiClient) request(ctx context.Context, method, path string, body any, 
 	if tool := mcpserver.ToolFromContext(ctx); tool != "" {
 		req.Header.Set("X-MCP-Tool", tool)
 	}
-	if client := mcpserver.ClientFromContext(ctx); client != "" {
-		req.Header.Set("X-MCP-Client", client)
+	if clientName := mcpserver.ClientFromContext(ctx); clientName != "" {
+		req.Header.Set("X-MCP-Client", clientName)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -519,11 +567,12 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, in, out any
 		return err
 	}
 	defer resp.Body.Close()
+	limited := io.LimitReader(resp.Body, maxJSONResponseBytes)
 	if out == nil {
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, limited)
 		return nil
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if err := json.NewDecoder(limited).Decode(out); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
 	return nil

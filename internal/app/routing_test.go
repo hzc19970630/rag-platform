@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,7 +42,7 @@ func (s *stubChatter) Complete(_ context.Context, request model.ChatRequest) (mo
 
 func TestRoutingChatterKeepsDeploymentAliases(t *testing.T) {
 	fallback := &stubChatter{name: "deploy-chat"}
-	chatter := newRoutingChatter(fallback, staticRoutes{})
+	chatter := newRoutingChatter(fallback, staticRoutes{}, 0)
 	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
 	response, err := chatter.Complete(ctx, model.ChatRequest{Model: "chat-b", Query: "hello"})
 	if err != nil {
@@ -71,7 +73,7 @@ func TestRoutingChatterDispatchesToTenantProvider(t *testing.T) {
 		BaseURL: server.URL, APIKey: "sk-test", Model: "tenant-chat",
 		Capability: model.CapabilityChat, UpdatedAt: time.Now(),
 	}}
-	chatter := newRoutingChatter(fallback, routes)
+	chatter := newRoutingChatter(fallback, routes, 0)
 	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
 
 	response, err := chatter.Complete(ctx, model.ChatRequest{Model: "tenant-chat", Query: "hello"})
@@ -104,7 +106,7 @@ func TestRoutingRerankerDispatchesAndSkipsOffline(t *testing.T) {
 		ProviderID: "provider-2", Kind: modelregistry.ProviderKindOpenAICompatible,
 		BaseURL: server.URL, Model: "tenant-rerank", Capability: model.CapabilityRerank, UpdatedAt: time.Now(),
 	}}
-	reranker := newRoutingReranker(retrieval.LexicalReranker{}, routes)
+	reranker := newRoutingReranker(retrieval.LexicalReranker{}, routes, 0)
 	if _, ok := reranker.(retrieval.ModelReranker); ok {
 		t.Fatal("offline rerankers must not be wrapped; they ignore the resolved model")
 	}
@@ -113,7 +115,7 @@ func TestRoutingRerankerDispatchesAndSkipsOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("build deployment reranker: %v", err)
 	}
-	routed := newRoutingReranker(remote, routes)
+	routed := newRoutingReranker(remote, routes, 0)
 	candidates := []retrieval.Candidate{{ChunkID: "a", Content: "first"}, {ChunkID: "b", Content: "second"}}
 	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
 	scored, err := routed.(retrieval.ModelReranker).RerankWithModel(ctx, "tenant-rerank", "query", candidates)
@@ -147,5 +149,175 @@ func TestProbeProviderRouteUsesExplicitHealthURL(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected a credential rejection")
+	}
+}
+
+type streamingStubChatter struct {
+	name   string
+	chunks []string
+}
+
+func (s *streamingStubChatter) Name() string { return s.name }
+
+func (s *streamingStubChatter) Complete(_ context.Context, _ model.ChatRequest) (model.ChatResponse, error) {
+	return model.ChatResponse{Text: strings.Join(s.chunks, ""), Model: s.name}, nil
+}
+
+func (s *streamingStubChatter) StreamComplete(_ context.Context, _ model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+	for _, chunk := range s.chunks {
+		if onDelta != nil {
+			if err := onDelta(chunk); err != nil {
+				return model.ChatResponse{}, err
+			}
+		}
+	}
+	return model.ChatResponse{Text: strings.Join(s.chunks, ""), Model: s.name, PromptTokens: 3, CompletionTokens: 4}, nil
+}
+
+func TestRoutingChatterStreamCompleteForwardsTenantAndFallback(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Stream bool `json:"stream"`
+		}
+		_ = json.NewDecoder(request.Body).Decode(&payload)
+		if !payload.Stream {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(writer, "data: {\"model\":\"tenant-stream\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n")
+		_, _ = io.WriteString(writer, "data: {\"model\":\"tenant-stream\",\"choices\":[{\"delta\":{\"content\":\"tenant [1].\"}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5}}\n\n")
+		_, _ = io.WriteString(writer, "data: [DONE]\n\n")
+	}))
+	defer server.Close()
+
+	routes := staticRoutes{"tenant-stream": {
+		ProviderID: "provider-stream", Kind: modelregistry.ProviderKindOpenAICompatible,
+		BaseURL: server.URL, APIKey: "sk-stream", Model: "tenant-stream",
+		Capability: model.CapabilityChat, UpdatedAt: time.Now(),
+	}}
+
+	// 1. Routed tenant provider streams incremental deltas.
+	nonStreamingFallback := &stubChatter{name: "deploy-chat"}
+	chatter := newRoutingChatter(nonStreamingFallback, routes, 10*time.Second)
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
+
+	var tenantDeltas []string
+	resp, err := chatter.StreamComplete(ctx, model.ChatRequest{Model: "tenant-stream", Query: "hi"}, func(delta string) error {
+		tenantDeltas = append(tenantDeltas, delta)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("tenant StreamComplete: %v", err)
+	}
+	if resp.Text != "Hello tenant [1]." || resp.PromptTokens != 7 || resp.CompletionTokens != 5 {
+		t.Fatalf("unexpected tenant stream response: %+v", resp)
+	}
+	if strings.Join(tenantDeltas, "") != "Hello tenant [1]." || len(tenantDeltas) != 2 {
+		t.Fatalf("unexpected tenant deltas: %#v", tenantDeltas)
+	}
+
+	// 2. Non-streaming fallback degrades cleanly to Complete without calling onDelta.
+	var fallbackDeltas []string
+	resp, err = chatter.StreamComplete(ctx, model.ChatRequest{Model: "deploy-chat", Query: "hi"}, func(delta string) error {
+		fallbackDeltas = append(fallbackDeltas, delta)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("non-streaming fallback StreamComplete: %v", err)
+	}
+	if resp.Text != "deployment" || len(fallbackDeltas) != 0 {
+		t.Fatalf("expected Complete fallback without deltas, got resp=%+v deltas=%#v", resp, fallbackDeltas)
+	}
+
+	// 3. Streaming deployment fallback forwards StreamComplete directly.
+	streamingFallback := &streamingStubChatter{name: "deploy-stream", chunks: []string{"part-1 ", "part-2"}}
+	streamingChatter := newRoutingChatter(streamingFallback, routes, 10*time.Second)
+	var deployDeltas []string
+	resp, err = streamingChatter.StreamComplete(ctx, model.ChatRequest{Model: "deploy-stream", Query: "hi"}, func(delta string) error {
+		deployDeltas = append(deployDeltas, delta)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("streaming fallback StreamComplete: %v", err)
+	}
+	if resp.Text != "part-1 part-2" || len(deployDeltas) != 2 {
+		t.Fatalf("expected streaming fallback deltas, got resp=%+v deltas=%#v", resp, deployDeltas)
+	}
+}
+
+func TestRoutingAdaptersRespectConfiguredTimeouts(t *testing.T) {
+	defaultChat := newRoutingChatter(&stubChatter{name: "deploy"}, staticRoutes{}, 0)
+	if defaultChat.timeout != 60*time.Second {
+		t.Fatalf("default chat timeout = %v, want 60s", defaultChat.timeout)
+	}
+	customChat := newRoutingChatter(&stubChatter{name: "deploy"}, staticRoutes{}, 15*time.Second)
+	if customChat.timeout != 15*time.Second {
+		t.Fatalf("custom chat timeout = %v, want 15s", customChat.timeout)
+	}
+
+	remoteRerank, err := rerank.NewRemoteReranker(rerank.RemoteRerankerOptions{BaseURL: "https://rerank.example/v1", Model: "deploy-rerank"})
+	if err != nil {
+		t.Fatalf("build reranker: %v", err)
+	}
+	defaultRerank := newRoutingReranker(remoteRerank, staticRoutes{}, -5*time.Second).(*routingReranker)
+	if defaultRerank.timeout != 60*time.Second {
+		t.Fatalf("default rerank timeout = %v, want 60s", defaultRerank.timeout)
+	}
+	customRerank := newRoutingReranker(remoteRerank, staticRoutes{}, 25*time.Second).(*routingReranker)
+	if customRerank.timeout != 25*time.Second {
+		t.Fatalf("custom rerank timeout = %v, want 25s", customRerank.timeout)
+	}
+
+	// Verify the configured short timeout is wired into the constructed HTTP client.
+	slowServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		select {
+		case <-time.After(400 * time.Millisecond):
+			writer.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(writer, `{"model":"slow-chat","choices":[{"message":{"role":"assistant","content":"late"}}]}`)
+		case <-request.Context().Done():
+		}
+	}))
+	defer slowServer.Close()
+
+	routes := staticRoutes{"slow-chat": {
+		ProviderID: "provider-slow", Kind: modelregistry.ProviderKindOpenAICompatible,
+		BaseURL: slowServer.URL, Model: "slow-chat",
+		Capability: model.CapabilityChat, UpdatedAt: time.Now(),
+	}}
+	shortChat := newRoutingChatter(&stubChatter{name: "deploy"}, routes, 50*time.Millisecond)
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
+	if _, err := shortChat.Complete(ctx, model.ChatRequest{Model: "slow-chat", Query: "hi"}); err == nil {
+		t.Fatal("expected configured 50ms timeout to fail against 400ms server")
+	}
+}
+
+func TestAdapterCacheEvictsOldestHalfByLRU(t *testing.T) {
+	cache := newAdapterCache[string](4)
+	for i := 1; i <= 4; i++ {
+		cache.put(fmt.Sprintf("k%d", i), fmt.Sprintf("v%d", i))
+	}
+	// Mark k1 and k2 as recently used; k3 and k4 become the oldest half.
+	if v, ok := cache.get("k1"); !ok || v != "v1" {
+		t.Fatalf("expected k1 hit, got %q ok=%v", v, ok)
+	}
+	if v, ok := cache.get("k2"); !ok || v != "v2" {
+		t.Fatalf("expected k2 hit, got %q ok=%v", v, ok)
+	}
+
+	// Inserting k5 when full must evict only the oldest half (k3, k4), keeping hot tenants.
+	cache.put("k5", "v5")
+	if got := cache.len(); got != 3 {
+		t.Fatalf("cache len after half eviction = %d, want 3", got)
+	}
+	for _, kept := range []string{"k1", "k2", "k5"} {
+		if _, ok := cache.get(kept); !ok {
+			t.Fatalf("expected hot/new key %s to remain cached", kept)
+		}
+	}
+	for _, evicted := range []string{"k3", "k4"} {
+		if _, ok := cache.get(evicted); ok {
+			t.Fatalf("expected cold key %s to be evicted", evicted)
+		}
 	}
 }

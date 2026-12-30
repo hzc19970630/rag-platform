@@ -160,20 +160,15 @@ func runWorker() error {
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 
-	bgCtx, cancelBackground := context.WithCancel(rootCtx)
+	shutdownTimeout := time.Duration(cfg.Limits.ShutdownTimeoutSeconds) * time.Second
+
+	// Derive background loop context from context.Background() rather than
+	// rootCtx so the outbox publishers keep flushing events emitted by
+	// in-flight tasks while server.Shutdown() drains.
+	bgCtx, cancelBackground := context.WithCancel(context.Background())
 	var bgWG sync.WaitGroup
 	defer func() {
-		cancelBackground()
-		done := make(chan struct{})
-		go func() {
-			bgWG.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(time.Duration(cfg.Limits.ShutdownTimeoutSeconds) * time.Second):
-			logger.Warn("worker_background_drain_timeout", "timeout_seconds", cfg.Limits.ShutdownTimeoutSeconds)
-		}
+		drainBackground(cancelBackground, &bgWG, shutdownTimeout, logger)
 	}()
 	startBG := func(fn func()) {
 		bgWG.Add(1)
@@ -196,7 +191,8 @@ func runWorker() error {
 	})
 
 	server := asynq.NewServer(queue.AsynqConnOpt(app.QueueRedisOptions(cfg)), asynq.Config{
-		Concurrency: cfg.Limits.WorkerConcurrency,
+		Concurrency:     cfg.Limits.WorkerConcurrency,
+		ShutdownTimeout: shutdownTimeout,
 		// Separate pools keep operator retries and maintenance work from waiting
 		// behind a bulk ingestion backlog. The weights are relative.
 		Queues: map[string]int{
@@ -212,9 +208,9 @@ func runWorker() error {
 			case queue.TaskTypeAnswer:
 				recordAnswerFailure(logger, application, ctx, task, taskErr)
 			case queue.TaskTypeEmbeddingMigration:
-				logger.Warn("embedding_migration_task_failed", "error", taskErr)
+				recordEmbeddingMigrationFailure(logger, application, ctx, task, taskErr)
 			case queue.TaskTypeEDiscoveryExport:
-				logger.Warn("ediscovery_export_task_failed", "error", taskErr)
+				recordEDiscoveryExportFailure(logger, application, ctx, task, taskErr)
 			default:
 				recordDeadLetter(logger, application, ctx, task, taskErr)
 			}
@@ -224,27 +220,59 @@ func runWorker() error {
 	newTaskHandlers(pipeline, application, logger, metricsRegistry).register(mux)
 	logger.Info("worker_bootstrap_ready", slog.String("redis", strings.Join(cfg.RedisProbeAddrs(), ",")), slog.Int("concurrency", cfg.Limits.WorkerConcurrency))
 
-	go func() {
-		<-rootCtx.Done()
-		shutdownTimeout := time.Duration(cfg.Limits.ShutdownTimeoutSeconds) * time.Second
-		done := make(chan struct{})
-		go func() {
-			server.Shutdown()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(shutdownTimeout):
-			logger.Warn("worker_shutdown_timeout", "timeout_seconds", cfg.Limits.ShutdownTimeoutSeconds)
-			server.Stop()
-		}
-	}()
-	if err := server.Run(mux); err != nil {
+	if err := server.Start(mux); err != nil {
 		logger.Error("worker_stopped", "error", err)
 		return err
 	}
+	<-rootCtx.Done()
 	logger.Info("worker_shutting_down")
+	shutdownWorkerServer(server.Shutdown, server.Stop, shutdownTimeout, logger)
 	return nil
+}
+
+func shutdownWorkerServer(shutdown, forceStop func(), timeout time.Duration, logger *slog.Logger) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	done := make(chan struct{})
+	go func() {
+		shutdown()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		if logger != nil {
+			logger.Warn("worker_shutdown_timeout", "timeout_seconds", int(timeout/time.Second))
+		}
+		if forceStop != nil {
+			forceStop()
+		}
+	}
+}
+
+func drainBackground(cancelBackground context.CancelFunc, bgWG *sync.WaitGroup, timeout time.Duration, logger *slog.Logger) {
+	if cancelBackground != nil {
+		cancelBackground()
+	}
+	if bgWG == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	done := make(chan struct{})
+	go func() {
+		bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		if logger != nil {
+			logger.Warn("worker_background_drain_timeout", "timeout_seconds", int(timeout/time.Second))
+		}
+	}
 }
 
 const (
@@ -252,7 +280,24 @@ const (
 	retentionPurgeBatchSize   = 1000
 	taskHistoryPurgeBatchSize = 200
 	retentionPurgeMaxBatches  = 10
+	maxMaintenanceTickTimeout = 2 * time.Minute
 )
+
+func maintenanceTickTimeout(interval time.Duration) time.Duration {
+	if interval <= 0 || interval > maxMaintenanceTickTimeout {
+		return maxMaintenanceTickTimeout
+	}
+	return interval
+}
+
+func runBoundedMaintenanceTick(ctx context.Context, timeout time.Duration, logger *slog.Logger, fn func(context.Context)) {
+	tickCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	fn(tickCtx)
+	if errors.Is(tickCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && logger != nil {
+		logger.Warn("maintenance_tick_timeout", "timeout", timeout.String())
+	}
+}
 
 // purgeInBatches drains at most retentionPurgeMaxBatches batches so a backlog
 // shrinks without one long transaction per table.
@@ -288,6 +333,7 @@ func runMaintenance(ctx context.Context, application *app.Application, cfg confi
 		staleAfter = interval
 	}
 	runner := &maintenanceRunner{application: application, cfg: cfg, logger: logger, staleAfter: staleAfter, gauges: gauges}
+	tickTimeout := maintenanceTickTimeout(interval)
 	var lock *persistence.SessionLock
 	defer func() { lock.Release() }()
 	leader := false
@@ -296,31 +342,33 @@ func runMaintenance(ctx context.Context, application *app.Application, cfg confi
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			runner.collectGauges(ctx)
-			if !leader {
-				acquiredLock, acquired, err := persistence.TrySessionLock(ctx, application.DB, maintenanceAdvisoryLockKey)
-				if err != nil {
-					logger.Error("maintenance_lock_failed", "error", err)
-					continue
+			runBoundedMaintenanceTick(ctx, tickTimeout, logger, func(tickCtx context.Context) {
+				runner.collectGauges(tickCtx)
+				if !leader {
+					acquiredLock, acquired, err := persistence.TrySessionLock(tickCtx, application.DB, maintenanceAdvisoryLockKey)
+					if err != nil {
+						logger.Error("maintenance_lock_failed", "error", err)
+						return
+					}
+					if !acquired {
+						logger.Info("maintenance_lock_skipped")
+						return
+					}
+					lock = acquiredLock
+					leader = true
+					logger.Info("maintenance_lock_acquired")
 				}
-				if !acquired {
-					logger.Info("maintenance_lock_skipped")
-					continue
+				// A database restart closes the lock session and PostgreSQL releases
+				// the lock with it; step down so the next tick re-elects a leader.
+				if !lock.Healthy(tickCtx) {
+					logger.Warn("maintenance_lock_lost")
+					lock.Release()
+					lock = nil
+					leader = false
+					return
 				}
-				lock = acquiredLock
-				leader = true
-				logger.Info("maintenance_lock_acquired")
-			}
-			// A database restart closes the lock session and PostgreSQL releases
-			// the lock with it; step down so the next tick re-elects a leader.
-			if !lock.Healthy(ctx) {
-				logger.Warn("maintenance_lock_lost")
-				lock.Release()
-				lock = nil
-				leader = false
-				continue
-			}
-			runner.tick(ctx)
+				runner.tick(tickCtx)
+			})
 		}
 	}
 }

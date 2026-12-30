@@ -635,7 +635,7 @@ func (p *packageInfo) check() []TenancyViolation {
 			continue
 		}
 		tokens := sqlIdentifiers(statement.sql)
-		hasTenantID := tokens["tenant_id"]
+		hasTenantID := sqlHasScopedTenantID(statement.sql)
 		missing := map[string]bool{}
 		for _, table := range TenantTables {
 			if !tokens[table] || hasTenantID {
@@ -685,7 +685,7 @@ var identifierPattern = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
 var ddlPrefixes = []string{"create ", "alter ", "drop ", "comment ", "vacuum ", "analyze "}
 
 func isDDLStatement(sql string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(stripSQLComments(sql)))
+	normalized := strings.ToLower(strings.TrimSpace(stripSQLCommentsAndStrings(sql)))
 	for _, prefix := range ddlPrefixes {
 		if strings.HasPrefix(normalized, prefix) {
 			return true
@@ -696,14 +696,88 @@ func isDDLStatement(sql string) bool {
 
 func sqlIdentifiers(sql string) map[string]bool {
 	tokens := map[string]bool{}
-	for _, token := range identifierPattern.FindAllString(stripSQLComments(sql), -1) {
+	for _, token := range identifierPattern.FindAllString(stripSQLCommentsAndStrings(sql), -1) {
 		tokens[strings.ToLower(token)] = true
 	}
 	return tokens
 }
 
-func stripSQLComments(sql string) string {
+// sqlHasScopedTenantID reports whether tenant_id appears inside a filtering,
+// join, or write clause (WHERE, ON, USING, SET, VALUES, or INSERT/MERGE INTO)
+// after stripping SQL comments and string literals. Mentioning tenant_id only
+// in SELECT projections, ORDER BY, GROUP BY, or RETURNING does not scope rows.
+func sqlHasScopedTenantID(sql string) bool {
+	stripped := stripSQLCommentsAndStrings(sql)
+	inScope := false
+	var stack []bool
+	prevWord := ""
+
+	for i := 0; i < len(stripped); {
+		ch := stripped[i]
+		switch {
+		case ch == '(':
+			stack = append(stack, inScope)
+			i++
+		case ch == ')':
+			if len(stack) > 0 {
+				inScope = stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+			}
+			i++
+		case ch == ';':
+			inScope = false
+			stack = stack[:0]
+			prevWord = ""
+			i++
+		case isSQLIdentStart(ch):
+			start := i
+			i++
+			for i < len(stripped) && isSQLIdentPart(stripped[i]) {
+				i++
+			}
+			word := strings.ToLower(stripped[start:i])
+			switch word {
+			case "where", "using", "set", "values":
+				inScope = true
+			case "on":
+				if prevWord != "distinct" {
+					inScope = true
+				}
+			case "into":
+				if prevWord == "insert" || prevWord == "merge" {
+					inScope = true
+				}
+			case "select", "from", "join", "group", "order", "having", "limit",
+				"offset", "fetch", "union", "intersect", "except", "returning",
+				"window", "with", "delete", "update", "insert", "for":
+				inScope = false
+			default:
+				if word == "tenant_id" && inScope {
+					return true
+				}
+			}
+			prevWord = word
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+func isSQLIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+func isSQLIdentPart(ch byte) bool {
+	return isSQLIdentStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+// stripSQLCommentsAndStrings blanks out SQL comments (-- and /* */) as well as
+// single-quoted and PostgreSQL dollar-quoted string literals so neither
+// comments nor literal strings like 'tenant_id' can spoof tenancy checks.
+func stripSQLCommentsAndStrings(sql string) string {
 	var builder strings.Builder
+	builder.Grow(len(sql))
 	for index := 0; index < len(sql); index++ {
 		if sql[index] == '-' && index+1 < len(sql) && sql[index+1] == '-' {
 			for index < len(sql) && sql[index] != '\n' {
@@ -715,15 +789,80 @@ func stripSQLComments(sql string) string {
 			continue
 		}
 		if sql[index] == '/' && index+1 < len(sql) && sql[index+1] == '*' {
+			depth := 1
 			index += 2
-			for index+1 < len(sql) && !(sql[index] == '*' && sql[index+1] == '/') {
+			for index < len(sql) && depth > 0 {
+				if sql[index] == '/' && index+1 < len(sql) && sql[index+1] == '*' {
+					depth++
+					index += 2
+					continue
+				}
+				if sql[index] == '*' && index+1 < len(sql) && sql[index+1] == '/' {
+					depth--
+					index += 2
+					continue
+				}
 				index++
 			}
-			index++
+			index--
 			builder.WriteByte(' ')
 			continue
+		}
+		if sql[index] == '\'' {
+			escapeBackslash := index > 0 && (sql[index-1] == 'e' || sql[index-1] == 'E') &&
+				(index == 1 || !isSQLIdentPart(sql[index-2]))
+			index++
+			for index < len(sql) {
+				if escapeBackslash && sql[index] == '\\' && index+1 < len(sql) {
+					index += 2
+					continue
+				}
+				if sql[index] == '\'' {
+					if index+1 < len(sql) && sql[index+1] == '\'' {
+						index += 2
+						continue
+					}
+					break
+				}
+				index++
+			}
+			builder.WriteByte(' ')
+			continue
+		}
+		if sql[index] == '$' {
+			if tag, ok := matchDollarQuoteTag(sql[index:]); ok {
+				index += len(tag)
+				if end := strings.Index(sql[index:], tag); end >= 0 {
+					index += end + len(tag) - 1
+				} else {
+					index = len(sql)
+				}
+				builder.WriteByte(' ')
+				continue
+			}
 		}
 		builder.WriteByte(sql[index])
 	}
 	return builder.String()
+}
+
+func matchDollarQuoteTag(rest string) (string, bool) {
+	if len(rest) < 2 || rest[0] != '$' {
+		return "", false
+	}
+	if rest[1] == '$' {
+		return "$$", true
+	}
+	if !isSQLIdentStart(rest[1]) {
+		return "", false
+	}
+	for i := 2; i < len(rest); i++ {
+		if rest[i] == '$' {
+			return rest[:i+1], true
+		}
+		if !isSQLIdentPart(rest[i]) {
+			return "", false
+		}
+	}
+	return "", false
 }

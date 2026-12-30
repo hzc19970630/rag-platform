@@ -6,6 +6,7 @@ package configpreview
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/tenantconfig"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
@@ -215,7 +217,11 @@ func (s *Service) previewTenant(ctx context.Context, principal authz.Principal, 
 		blockers = append(blockers, *embeddingBlocker)
 	}
 	blockers = append(blockers, rebuildBlockers(changes)...)
-	if blocker := s.qualityBlocker(ctx, principal.TenantID, "", changes); blocker != nil {
+	blocker, err := s.qualityBlocker(ctx, principal.TenantID, "", changes)
+	if err != nil {
+		return Preview{}, err
+	}
+	if blocker != nil {
 		blockers = append(blockers, *blocker)
 	}
 	return summarize(ScopeTenant, "", changes, blockers, Affected{
@@ -296,7 +302,11 @@ func (s *Service) previewKnowledgeBase(ctx context.Context, principal authz.Prin
 	if changed || len(embeddingChanges) > 0 {
 		affected = Affected{KnowledgeBases: 1, Documents: documents, Chunks: chunks}
 	}
-	if blocker := s.qualityBlocker(ctx, principal.TenantID, kb.ID, changes); blocker != nil {
+	blocker, err := s.qualityBlocker(ctx, principal.TenantID, kb.ID, changes)
+	if err != nil {
+		return Preview{}, err
+	}
+	if blocker != nil {
 		blockers = append(blockers, *blocker)
 	}
 	return summarize(ScopeKnowledgeBase, kb.ID, changes, blockers, affected), nil
@@ -390,7 +400,7 @@ func embeddingChange(key string, oldValue, newValue any) Change {
 // retrieval change (such as enabling Rerank) is saved. Disabling Rerank is
 // never blocked so operators can roll back cleanly. Embedding changes are
 // excluded: they go through the managed migration, which has its own verification.
-func (s *Service) qualityBlocker(ctx context.Context, tenantID, knowledgeBaseID string, changes []Change) *Blocker {
+func (s *Service) qualityBlocker(ctx context.Context, tenantID, knowledgeBaseID string, changes []Change) (*Blocker, error) {
 	required := false
 	for _, change := range changes {
 		if change.Risk != configschema.RiskHigh || change.Domain == "embedding" {
@@ -408,7 +418,7 @@ func (s *Service) qualityBlocker(ctx context.Context, tenantID, knowledgeBaseID 
 		break
 	}
 	if !required || s.db == nil {
-		return nil
+		return nil, nil
 	}
 	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.RetrievalEvalRun{}).
 		Where("tenant_id = ? AND status = ? AND created_at >= ?", tenantID, evalStatusPassed, time.Now().Add(-7*24*time.Hour))
@@ -418,17 +428,36 @@ func (s *Service) qualityBlocker(ctx context.Context, tenantID, knowledgeBaseID 
 	var count int64
 	if err := query.Count(&count).Error; err != nil {
 		// A pre-0033 database has no eval table yet; leave the change to the
-		// migration rather than blocking every save.
-		return nil
+		// migration rather than blocking every save. All other database errors
+		// fail closed so outages cannot silently bypass the quality gate.
+		if isMissingTableError(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("check retrieval quality gate: %w", err)
 	}
 	if count > 0 {
-		return nil
+		return nil, nil
 	}
 	return &Blocker{
 		Code:        "quality_eval_required",
 		Message:     "该检索变更属于高风险项，保存前必须有一次 7 天内通过的评估集回放。",
 		Remediation: "先在评估集上跑 m3/rerank 对比并导入通过报告（运维 → 检索质量），再保存该变更。",
+	}, nil
+}
+
+func isMissingTableError(err error) bool {
+	if err == nil {
+		return false
 	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "no such table") || strings.Contains(msg, "sqlstate 42p01") {
+		return true
+	}
+	return strings.Contains(msg, "relation ") && strings.Contains(msg, "does not exist")
 }
 
 func rebuildBlockers(changes []Change) []Blocker {

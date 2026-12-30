@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/config"
@@ -35,11 +34,14 @@ type embeddingRouter struct {
 	retryAfterMax  time.Duration
 	timeout        time.Duration
 
-	mu    sync.Mutex
-	cache map[string]*ingestion.RemoteEmbedder
+	cache *adapterCache[*ingestion.RemoteEmbedder]
 }
 
 func newEmbeddingRouter(fallback embedding.Embedder, spaces embeddingSpaceResolver, cfg config.Config) *embeddingRouter {
+	timeout := time.Duration(cfg.Embedding.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = defaultRouteAdapterTimeout
+	}
 	return &embeddingRouter{
 		fallback:       fallback,
 		spaces:         spaces,
@@ -48,8 +50,8 @@ func newEmbeddingRouter(fallback embedding.Embedder, spaces embeddingSpaceResolv
 		tpmBudget:      cfg.Embedding.TPMBudget,
 		charsPerToken:  cfg.Embedding.CharsPerToken,
 		retryAfterMax:  time.Duration(cfg.Embedding.RetryAfterMaxSec) * time.Second,
-		timeout:        time.Duration(cfg.Embedding.TimeoutSec) * time.Second,
-		cache:          make(map[string]*ingestion.RemoteEmbedder),
+		timeout:        timeout,
+		cache:          newAdapterCache[*ingestion.RemoteEmbedder](adapterCacheMaxEntries),
 	}
 }
 
@@ -107,12 +109,9 @@ func (r *embeddingRouter) adapter(space modelregistry.EmbeddingSpace) (*ingestio
 		return nil, fmt.Errorf("embedding model %q has no provider route", space.Binding.Model)
 	}
 	key := adapterCacheKey(route) + fmt.Sprintf("|%d", space.Binding.Dimension)
-	r.mu.Lock()
-	if cached, ok := r.cache[key]; ok {
-		r.mu.Unlock()
+	if cached, ok := r.cache.get(key); ok {
 		return cached, nil
 	}
-	r.mu.Unlock()
 	var httpClient *http.Client
 	if guard := egress.DefaultGuard(); guard != nil {
 		httpClient = guard.HTTPClient(r.timeout)
@@ -134,13 +133,7 @@ func (r *embeddingRouter) adapter(space modelregistry.EmbeddingSpace) (*ingestio
 	if err != nil {
 		return nil, fmt.Errorf("build embedding adapter for provider %q: %w", route.ProviderID, err)
 	}
-	r.mu.Lock()
-	if len(r.cache) > 64 {
-		r.cache = make(map[string]*ingestion.RemoteEmbedder, 8)
-	}
-	r.cache[key] = adapter
-	r.mu.Unlock()
-	return adapter, nil
+	return r.cache.put(key, adapter), nil
 }
 
 var _ embedding.Resolver = (*embeddingRouter)(nil)

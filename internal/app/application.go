@@ -130,6 +130,10 @@ func (s *closerStack) closeAll() error {
 	return firstErr
 }
 
+// startupTimeout bounds blocking dependency checks during process boot so a
+// hung PostgreSQL, MinIO or Redis fails fast instead of hanging pods forever.
+const startupTimeout = 30 * time.Second
+
 // Role selects the process wiring. The API runs tenant requests on the
 // non-bypass role and keeps a maintenance handle for authentication; the worker
 // owns cross-tenant sweeps and runs entirely on the maintenance role.
@@ -282,11 +286,14 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 		}
 	}()
 
-	database, maintenance, err := openDatabases(cfg, role, stack)
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancelStartup()
+
+	database, maintenance, err := openDatabases(startupCtx, cfg, role, stack)
 	if err != nil {
 		return nil, err
 	}
-	infra, err := openInfraDeps(cfg, recorder, role, database, maintenance, cryptoProfile, sm2Signer, stack)
+	infra, err := openInfraDeps(startupCtx, cfg, recorder, role, database, maintenance, cryptoProfile, sm2Signer, stack)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +305,7 @@ func Open(cfg config.Config, recorder metrics.Recorder, role Role) (*Application
 	return application, nil
 }
 
-func openDatabases(cfg config.Config, role Role, stack *closerStack) (*gorm.DB, *gorm.DB, error) {
+func openDatabases(startupCtx context.Context, cfg config.Config, role Role, stack *closerStack) (*gorm.DB, *gorm.DB, error) {
 	pool := persistence.PoolOptions{
 		MaxOpenConns:    cfg.DatabaseMaxOpenConns,
 		MaxIdleConns:    cfg.DatabaseMaxIdleConns,
@@ -320,7 +327,7 @@ func openDatabases(cfg config.Config, role Role, stack *closerStack) (*gorm.DB, 
 	maintenance := database
 	if enforced {
 		if role == RoleAPI {
-			if err := tenantdb.VerifyRuntimeRole(context.Background(), database); err != nil {
+			if err := tenantdb.VerifyRuntimeRole(startupCtx, database); err != nil {
 				return nil, nil, err
 			}
 			maintenance, err = persistence.Open(cfg.MaintenanceDatabaseURL, pool)
@@ -328,27 +335,27 @@ func openDatabases(cfg config.Config, role Role, stack *closerStack) (*gorm.DB, 
 				return nil, nil, err
 			}
 			stack.add(func() error { return closeDatabaseErr(maintenance) })
-			if err := tenantdb.VerifyMaintenanceRole(context.Background(), maintenance); err != nil {
+			if err := tenantdb.VerifyMaintenanceRole(startupCtx, maintenance); err != nil {
 				return nil, nil, err
 			}
 			// Enforce tenant RLS per database operation (via short operation
 			// transactions or explicit InTx blocks) so requests never pin pooled
 			// connections and recall channels run concurrently.
 			tenantdb.InstallRequestTxCallbacks(database)
-		} else if err := tenantdb.VerifyMaintenanceRole(context.Background(), database); err != nil {
+		} else if err := tenantdb.VerifyMaintenanceRole(startupCtx, database); err != nil {
 			return nil, nil, err
 		}
 	}
 	return database, maintenance, nil
 }
 
-func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, database, maintenance *gorm.DB, cryptoProfile cryptoagile.Profile, sm2Signer *cryptoagile.SM2Signer, stack *closerStack) (*infraDeps, error) {
+func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metrics.Recorder, role Role, database, maintenance *gorm.DB, cryptoProfile cryptoagile.Profile, sm2Signer *cryptoagile.SM2Signer, stack *closerStack) (*infraDeps, error) {
 	authorization, err := authz.NewService(authz.NewPostgresStores(database))
 	if err != nil {
 		return nil, fmt.Errorf("initialize authorization: %w", err)
 	}
 	stack.add(authorization.Close)
-	if err := authorization.StartInvalidationWithOptions(context.Background(), authzRedisOptions(cfg)); err != nil {
+	if err := authorization.StartInvalidationWithOptions(startupCtx, authzRedisOptions(cfg)); err != nil {
 		return nil, err
 	}
 	kmsManager, err := secrets.NewKeyManager(secrets.KMSOptions{
@@ -446,10 +453,10 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 	}
 	identityService.SetAuthorizationChangedHook(authorization.BumpRevision)
 	binding := knowledgebase.EmbeddingBinding{Model: embedder.Name(), Dimension: embedder.Dimension()}
-	if _, err := knowledgebase.BackfillEmbeddingBinding(context.Background(), maintenance, binding); err != nil {
+	if _, err := knowledgebase.BackfillEmbeddingBinding(startupCtx, maintenance, binding); err != nil {
 		return nil, err
 	}
-	if err := objects.EnsureBucket(context.Background()); err != nil {
+	if err := objects.EnsureBucket(startupCtx); err != nil {
 		return nil, err
 	}
 	publisher := queue.NewPublisherWithOptions(QueueRedisOptions(cfg))
@@ -485,7 +492,7 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 	}
 	var limiter ratelimit.Limiter = ratelimit.New(cfg.Limits.RateLimitPerMinute)
 	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.RedisTargetConfigured() {
-		redisLimiter, err := ratelimit.NewRedisFromOptions(context.Background(), rateLimitRedisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
+		redisLimiter, err := ratelimit.NewRedisFromOptions(startupCtx, rateLimitRedisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
 		if err != nil {
 			return nil, err
 		}
@@ -500,8 +507,8 @@ func openInfraDeps(cfg config.Config, recorder metrics.Recorder, role Role, data
 		embedder:          embedder,
 		chatter:           chatter,
 		reranker:          reranker,
-		routedChatter:     newRoutingChatter(chatter, modelCatalog),
-		routedReranker:    newRoutingReranker(reranker, modelCatalog),
+		routedChatter:     newRoutingChatter(chatter, modelCatalog, time.Duration(cfg.Chat.TimeoutSec)*time.Second),
+		routedReranker:    newRoutingReranker(reranker, modelCatalog, time.Duration(cfg.Rerank.TimeoutSec)*time.Second),
 		presetResolver:    presetResolver,
 		identity:          identityService,
 		objects:           objects,

@@ -1352,3 +1352,59 @@ func TestConnectorConfigAllowsEmptyLocalKeysWithExternalKMS(t *testing.T) {
 		t.Fatalf("expected worker rejection for default connector key, got %v", err)
 	}
 }
+
+func TestProjectionConfigValidationAndComponentChecks(t *testing.T) {
+	// Projection quiet window exceeding max wait fails for both api and worker.
+	for _, component := range []string{"api", "worker"} {
+		env := productionAPIEnv()
+		env["PROJECTION_BATCH_QUIET_SECONDS"] = "120"
+		env["PROJECTION_BATCH_MAX_WAIT_SECONDS"] = "60"
+		if err := LoadFrom(lookupFrom(env)).Validate(component); err == nil || !strings.Contains(err.Error(), "PROJECTION_BATCH_QUIET_SECONDS") {
+			t.Fatalf("%s: expected projection quiet>maxWait error, got %v", component, err)
+		}
+	}
+
+	// Equal quiet and max wait (or zero quiet) is valid.
+	validProj := ProjectionConfig{
+		UnitTimeoutSec:       600,
+		UnitChunks:           32,
+		RelationCharsPerCall: 1500,
+		BatchQuietSeconds:    60,
+		BatchMaxWaitSeconds:  60,
+	}
+	if err := validProj.Validate(); err != nil {
+		t.Fatalf("equal quiet and maxWait should validate: %v", err)
+	}
+	validProj.BatchQuietSeconds = 0
+	if err := validProj.Validate(); err != nil {
+		t.Fatalf("zero quiet window should validate: %v", err)
+	}
+
+	// adminctl validates Auth.validateLocalAdmin().
+	badAdmin := productionAPIEnv()
+	badAdmin["LOCAL_ADMIN_PASSWORD_MIN_LENGTH"] = "8"
+	if err := LoadFrom(lookupFrom(badAdmin)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "LOCAL_ADMIN_PASSWORD_MIN_LENGTH") {
+		t.Fatalf("adminctl must validate LOCAL_ADMIN_PASSWORD_MIN_LENGTH, got %v", err)
+	}
+	badAdminRate := productionAPIEnv()
+	badAdminRate["LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE"] = "61"
+	if err := LoadFrom(lookupFrom(badAdminRate)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE") {
+		t.Fatalf("adminctl must validate LOCAL_ADMIN_LOGIN_RATE_LIMIT_PER_MINUTE, got %v", err)
+	}
+
+	// worker validates LDAP settings when LDAP_ENABLED=true.
+	badWorkerLDAP := productionAPIEnv()
+	badWorkerLDAP["LDAP_ENABLED"] = "true"
+	badWorkerLDAP["LDAP_URL"] = "ldap://ldap.internal:389"
+	badWorkerLDAP["LDAP_BIND_DN"] = "cn=bind,dc=example,dc=com"
+	badWorkerLDAP["LDAP_BIND_PASSWORD"] = "secret"
+	badWorkerLDAP["LDAP_BASE_DN"] = "dc=example,dc=com"
+	badWorkerLDAP["LDAP_TENANT_ID"] = "tenant-1"
+	if err := LoadFrom(lookupFrom(badWorkerLDAP)).Validate("worker"); err == nil || !strings.Contains(err.Error(), "LDAP") {
+		t.Fatalf("worker must reject insecure production LDAP config, got %v", err)
+	}
+	badWorkerLDAP["LDAP_START_TLS"] = "true"
+	if err := LoadFrom(lookupFrom(badWorkerLDAP)).Validate("worker"); err != nil {
+		t.Fatalf("worker with valid StartTLS LDAP config rejected: %v", err)
+	}
+}

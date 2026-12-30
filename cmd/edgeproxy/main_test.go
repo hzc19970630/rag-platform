@@ -239,3 +239,133 @@ func TestReadTrackingBodyAndNoRetryAfterConsumed(t *testing.T) {
 		t.Fatalf("expected retry=true when dial failed before reading any request body bytes")
 	}
 }
+
+func TestNewBalancerRejectsNonHTTPSchemesAndConfiguresTimeouts(t *testing.T) {
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for _, bad := range []string{
+		"ftp://example.com:21",
+		"file:///etc/passwd",
+		"ws://example.com:8080",
+		"gopher://127.0.0.1:70",
+		"example.com:8080",
+		"://missing-scheme",
+	} {
+		if _, err := newBalancer([]string{bad}, "/readyz", time.Second, false, discard); err == nil {
+			t.Fatalf("expected non-http(s) upstream %q to be rejected", bad)
+		}
+	}
+
+	bal, err := newBalancer([]string{"http://127.0.0.1:8081", "https://127.0.0.1:8443"}, "/readyz", time.Second, false, discard)
+	if err != nil {
+		t.Fatalf("valid http/https upstreams rejected: %v", err)
+	}
+	transport, ok := bal.upstreams[0].proxy.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport on upstream proxy")
+	}
+	if transport.ResponseHeaderTimeout != 60*time.Second ||
+		transport.TLSHandshakeTimeout != 10*time.Second ||
+		transport.ExpectContinueTimeout != time.Second {
+		t.Fatalf("unexpected upstream transport timeouts: header=%v tls=%v expect=%v",
+			transport.ResponseHeaderTimeout, transport.TLSHandshakeTimeout, transport.ExpectContinueTimeout)
+	}
+	probeTransport, ok := bal.probeClient.Transport.(*http.Transport)
+	if !ok || probeTransport.Proxy == nil {
+		t.Fatalf("expected probeClient transport with ProxyFromEnvironment configured")
+	}
+	srv := newHTTPServer(":8080", bal.handler())
+	if srv.ReadHeaderTimeout != 10*time.Second || srv.IdleTimeout != 120*time.Second || srv.MaxHeaderBytes != 1<<20 {
+		t.Fatalf("unexpected http.Server limits: readHeader=%v idle=%v maxHeader=%d",
+			srv.ReadHeaderTimeout, srv.IdleTimeout, srv.MaxHeaderBytes)
+	}
+}
+
+func TestProbeDoesNotFollowRedirectsAndRequires2xx(t *testing.T) {
+	var followed atomic.Int32
+	var status atomic.Int32
+	status.Store(http.StatusFound)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			followed.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		code := int(status.Load())
+		if code >= 300 && code < 400 {
+			w.Header().Set("Location", "/ok")
+		}
+		w.WriteHeader(code)
+	}))
+	defer srv.Close()
+
+	bal, err := newBalancer([]string{srv.URL}, "/readyz", time.Second, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("newBalancer: %v", err)
+	}
+
+	// 302 redirect to a 200 endpoint must NOT be followed and must mark upstream unhealthy.
+	bal.probeAll(context.Background())
+	if followed.Load() != 0 {
+		t.Fatalf("probeClient must not follow redirects, hit /ok %d times", followed.Load())
+	}
+	if bal.healthyCount() != 0 {
+		t.Fatalf("302 redirect must not be treated as healthy")
+	}
+
+	// 204 No Content is 2xx and must mark upstream healthy.
+	status.Store(http.StatusNoContent)
+	bal.probeAll(context.Background())
+	if bal.healthyCount() != 1 {
+		t.Fatalf("204 status must be treated as healthy")
+	}
+
+	// 301 Moved Permanently must mark upstream unhealthy.
+	status.Store(http.StatusMovedPermanently)
+	bal.probeAll(context.Background())
+	if bal.healthyCount() != 0 {
+		t.Fatalf("301 status must not be treated as healthy")
+	}
+}
+
+func TestParseEnvHelpersAndLoadConfigFailClosed(t *testing.T) {
+	t.Setenv("TEST_DUR_EMPTY", "")
+	if got, err := parseDurationEnv("TEST_DUR_EMPTY", 2*time.Second); err != nil || got != 2*time.Second {
+		t.Fatalf("empty duration = (%v, %v), want (2s, nil)", got, err)
+	}
+	t.Setenv("TEST_DUR_GOOD", "3s")
+	if got, err := parseDurationEnv("TEST_DUR_GOOD", 2*time.Second); err != nil || got != 3*time.Second {
+		t.Fatalf("valid duration = (%v, %v), want (3s, nil)", got, err)
+	}
+	for _, bad := range []string{"abc", "0s", "-5s"} {
+		t.Setenv("TEST_DUR_BAD", bad)
+		if _, err := parseDurationEnv("TEST_DUR_BAD", time.Second); err == nil {
+			t.Fatalf("expected parseDurationEnv error for %q", bad)
+		}
+	}
+
+	t.Setenv("TEST_BOOL_EMPTY", "")
+	if got, err := parseBoolEnv("TEST_BOOL_EMPTY", true); err != nil || !got {
+		t.Fatalf("empty bool = (%v, %v), want (true, nil)", got, err)
+	}
+	t.Setenv("TEST_BOOL_GOOD", "false")
+	if got, err := parseBoolEnv("TEST_BOOL_GOOD", true); err != nil || got {
+		t.Fatalf("valid bool = (%v, %v), want (false, nil)", got, err)
+	}
+	for _, bad := range []string{"ture", "maybe", "yes"} {
+		t.Setenv("TEST_BOOL_BAD", bad)
+		if _, err := parseBoolEnv("TEST_BOOL_BAD", true); err == nil {
+			t.Fatalf("expected parseBoolEnv error for %q", bad)
+		}
+	}
+
+	t.Setenv("EDGEPROXY_HEALTH_INTERVAL", "not-a-duration")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected loadConfig to fail closed on malformed EDGEPROXY_HEALTH_INTERVAL")
+	}
+	t.Setenv("EDGEPROXY_HEALTH_INTERVAL", "2s")
+	t.Setenv("EDGEPROXY_PRESERVE_HOST", "invalid-bool")
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected loadConfig to fail closed on malformed EDGEPROXY_PRESERVE_HOST")
+	}
+}

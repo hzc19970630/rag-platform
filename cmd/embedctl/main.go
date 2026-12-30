@@ -17,6 +17,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/vectorindex"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/logging"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/evidenceindex"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/vector"
@@ -61,6 +62,10 @@ func main() {
 	logger := logging.New(cfg.LogLevel)
 	if err := cfg.Validate("embedctl"); err != nil {
 		logger.Error("configuration_invalid", "component", "embedctl", "error", err)
+		os.Exit(1)
+	}
+	if _, err := configureEgressGuard(cfg); err != nil {
+		logger.Error("egress_policy_invalid", "component", "embedctl", "error", err)
 		os.Exit(1)
 	}
 	db, err := persistence.Open(cfg.AdminDBURL(), persistence.PoolOptions{
@@ -249,6 +254,21 @@ func confirmIndexBuild(confirmed bool, dimension int) error {
 	default:
 		return fmt.Errorf("index build cancelled; pass --confirm or set EMBED_INDEX_CONFIRM=1 for non-interactive runs")
 	}
+}
+
+func configureEgressGuard(cfg config.Config) (*egress.Guard, error) {
+	policy, err := egress.NewPolicy(egress.Config{
+		Mode:           cfg.Compliance.ModelEgressMode,
+		Allowlist:      cfg.Compliance.ModelEgressAllowlist,
+		DenyPrivateIPs: cfg.Compliance.ModelEgressDenyPrivateIPs,
+		RequireHTTPS:   cfg.Compliance.ModelEgressRequireHTTPS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize model egress policy: %w", err)
+	}
+	guard := egress.NewGuard(policy, nil, nil)
+	egress.SetDefaultGuard(guard)
+	return guard, nil
 }
 
 func fatal(logger *slog.Logger, event string, err error) {

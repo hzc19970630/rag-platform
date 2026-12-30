@@ -335,7 +335,7 @@ func gormChainScoped(calls []gormCall, source *ast.CallExpr) bool {
 			}
 		case "Where", "Joins":
 			for _, argument := range call.call.Args {
-				if strings.Contains(strings.ToLower(literalString(argument)), "tenant_id") {
+				if sqlIdentifiers(literalString(argument))["tenant_id"] {
 					return true
 				}
 			}
@@ -372,7 +372,7 @@ var pointKeyPattern = regexp.MustCompile(`(?i)(^|[^a-z0-9_])([a-z0-9_]+\.)?id\s*
 // tenant predicate.
 func pointKeyPredicate(call *ast.CallExpr) bool {
 	for _, argument := range call.Args {
-		if pointKeyPattern.MatchString(literalString(argument)) {
+		if pointKeyPattern.MatchString(stripSQLCommentsAndStrings(literalString(argument))) {
 			return true
 		}
 	}

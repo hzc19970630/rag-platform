@@ -86,12 +86,16 @@ func load(db *gorm.DB, rows *[]models.Chunk) {
 	db.Unscoped().Model(&models.Chunk{}).Where("status = ?", "DELETED").Find(rows)
 	// Projecting tenant_id in Select() is NOT a tenant filter.
 	db.Model(&models.Chunk{}).Select("id, tenant_id").Find(rows)
+	// String literals and SQL comments mentioning tenant_id or id = 1 must NOT bypass tenancy checks.
+	db.Model(&models.Chunk{}).Where("note = 'tenant_id'").Find(rows)
+	db.Model(&models.Chunk{}).Where("status = ? -- tenant_id", "READY").Find(rows)
+	db.Model(&models.Chunk{}).Where("note = 'id = 1'").Find(rows)
 	// Explicit tenantdb.Unscoped(db, reason) remains allowed.
 	tenantdb.Unscoped(db, "maintenance sweep").Model(&models.Chunk{}).Find(rows)
 }`
 	violations := gormCheck(t, source)
-	if len(violations) != 2 {
-		t.Fatalf("expected 2 violations (db.Unscoped() and Select(tenant_id)), got %#v", violations)
+	if len(violations) != 5 {
+		t.Fatalf("expected 5 violations (db.Unscoped(), Select(tenant_id), string/comment spoofs), got %#v", violations)
 	}
 	for _, violation := range violations {
 		if violation.Table != "chunks" {

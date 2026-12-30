@@ -114,7 +114,8 @@ type Config struct {
 	TrustedProxies []string
 	// RetrievalConfigFile is the YAML file holding the global retrieval
 	// parameter defaults (the first tier of the override chain).
-	RetrievalConfigFile string
+	RetrievalConfigFile         string
+	retrievalConfigFileExplicit bool
 	// RetrievalFileKeys records which retrieval keys the YAML file stated
 	// explicitly. A key that is absent is reported as the schema default instead
 	// of a deployment value that merely happens to equal it.
@@ -173,6 +174,8 @@ func LoadFrom(lookup Lookup) Config {
 		}
 	}
 	reader := &envReader{lookup: lookup}
+	retrievalConfigFileRaw, retrievalConfigFileSet := lookup("RETRIEVAL_CONFIG_FILE")
+	retrievalConfigFileExplicit := retrievalConfigFileSet && strings.TrimSpace(retrievalConfigFileRaw) != ""
 	cfg := Config{
 		APIAddr:              value(lookup, "API_ADDR", ":8080"),
 		MetricsAddr:          value(lookup, "METRICS_ADDR", ""),
@@ -345,6 +348,7 @@ func LoadFrom(lookup Lookup) Config {
 		ParserVersion:                  value(lookup, "PARSER_VERSION", DefaultParserVersion),
 		SupportedFormats:               formats.Names(),
 		RetrievalConfigFile:            value(lookup, "RETRIEVAL_CONFIG_FILE", "config/config.yaml"),
+		retrievalConfigFileExplicit:    retrievalConfigFileExplicit,
 		BackupDir:                      value(lookup, "BACKUP_DIR", ""),
 		BackupMaxAgeHours:              int(reader.positive("BACKUP_MAX_AGE_HOURS", 24)),
 		LicenseExpiresAt:               strings.TrimSpace(value(lookup, "LICENSE_EXPIRES_AT", "")),
@@ -720,6 +724,7 @@ func (c Config) validateComponentSubsystems(component string) error {
 			c.Answer.Validate(),
 			c.Rerank.Validate(),
 			c.MCP.Validate(),
+			c.Projection.Validate(),
 		} {
 			if err != nil {
 				return err
@@ -735,6 +740,8 @@ func (c Config) validateComponentSubsystems(component string) error {
 			c.Chat.Validate(c.AppEnv),
 			c.Answer.Validate(),
 			c.Chunk.Validate(),
+			c.Projection.Validate(),
+			c.Auth.validateLDAP(c.AppEnv),
 		} {
 			if err != nil {
 				return err
@@ -743,6 +750,8 @@ func (c Config) validateComponentSubsystems(component string) error {
 		return c.validateSharedRuntimePolicies(false)
 	case "embedctl":
 		return c.Embedding.Validate(c.AppEnv)
+	case "adminctl":
+		return c.Auth.validateLocalAdmin()
 	}
 	return nil
 }

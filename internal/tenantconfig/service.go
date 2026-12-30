@@ -116,7 +116,7 @@ func (s *Service) Put(ctx context.Context, principal authz.Principal, input Inpu
 	if err != nil {
 		return View{}, err
 	}
-	chunkingJSON, err := normalizeChunking(input.Chunking)
+	chunkingJSON, err := normalizeChunking(input.Chunking, s.effectiveDeploymentChunk())
 	if err != nil {
 		return View{}, err
 	}
@@ -353,7 +353,24 @@ func normalizeRetrieval(values map[string]json.RawMessage) (retrieval.ParamsOver
 	return override, string(normalized), nil
 }
 
-func normalizeChunking(values map[string]json.RawMessage) (string, error) {
+func (s *Service) effectiveDeploymentChunk() ChunkPolicy {
+	base := s.deployment.Chunk
+	if base.Size <= 0 {
+		base.Size = configschema.IntDefault("size")
+		if base.Overlap == 0 {
+			base.Overlap = configschema.IntDefault("overlap")
+		}
+		if base.MinSize == 0 {
+			base.MinSize = configschema.IntDefault("min_size")
+		}
+		if len(base.Markers) == 0 {
+			base.Markers = configschema.StringsDefault("split_markers")
+		}
+	}
+	return base
+}
+
+func normalizeChunking(values map[string]json.RawMessage, deployment ChunkPolicy) (string, error) {
 	if values == nil {
 		values = map[string]json.RawMessage{}
 	}
@@ -363,6 +380,15 @@ func normalizeChunking(values map[string]json.RawMessage) (string, error) {
 	encoded, err := json.Marshal(values)
 	if err != nil {
 		return "", apperror.Invalidf("encode chunking parameters: %w", err)
+	}
+	if len(values) > 0 {
+		var typed chunkingOverride
+		if err := json.Unmarshal(encoded, &typed); err != nil {
+			return "", apperror.Invalidf("decode chunking parameters: %w", err)
+		}
+		if err := typed.Apply(deployment).Validate(); err != nil {
+			return "", err
+		}
 	}
 	return string(encoded), nil
 }

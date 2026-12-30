@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,22 +21,47 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 )
 
+const metricsShutdownTimeout = 5 * time.Second
+
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--version" {
 		fmt.Println(buildinfo.String())
 		return
 	}
+	if err := runAPI(); err != nil {
+		os.Exit(1)
+	}
+}
+
+func shutdownMetricsServer(server *http.Server, logger *slog.Logger, timeout time.Duration) {
+	if server == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = metricsShutdownTimeout
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		if logger != nil {
+			logger.Error("metrics_shutdown_incomplete", "error", err)
+		}
+		_ = server.Close()
+	}
+}
+
+func runAPI() error {
 	cfg := config.Load()
 	logger := logging.New(cfg.LogLevel)
 	buildinfo.Log(logger)
 	if err := cfg.Validate("api"); err != nil {
 		logger.Error("configuration_invalid", "component", "api", "error", err)
-		os.Exit(1)
+		return err
 	}
 	shutdownTracing, err := observability.InitTracing(context.Background(), cfg.OTELExporterEndpoint, cfg.OTELServiceName)
 	if err != nil {
 		logger.Error("tracing_bootstrap_failed", "component", "api", "error", err)
-		os.Exit(1)
+		return err
 	}
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -48,7 +74,7 @@ func main() {
 	application, err := app.Open(cfg, metricsRegistry, app.RoleAPI)
 	if err != nil {
 		logger.Error("application_bootstrap_failed", "error", err)
-		os.Exit(1)
+		return err
 	}
 	defer application.Close()
 	// /readyz asks the live database and bucket rather than dialing TCP ports,
@@ -81,6 +107,12 @@ func main() {
 	}
 
 	var metricsServer *http.Server
+	var metricsShutdownOnce sync.Once
+	shutdownMetrics := func() {
+		metricsShutdownOnce.Do(func() {
+			shutdownMetricsServer(metricsServer, logger, metricsShutdownTimeout)
+		})
+	}
 	if metricsAddr := strings.TrimSpace(cfg.MetricsAddr); metricsAddr != "" {
 		metricsServer = &http.Server{
 			Addr:              metricsAddr,
@@ -97,12 +129,23 @@ func main() {
 				logger.Error("metrics_listener_stopped", "error", err)
 			}
 		}()
+		defer shutdownMetrics()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	go watchDBPool(metricsRegistry, application.DB, ctx.Done())
+	poolCtx, cancelPool := context.WithCancel(ctx)
+	var poolWG sync.WaitGroup
+	poolWG.Add(1)
+	go func() {
+		defer poolWG.Done()
+		watchDBPool(metricsRegistry, application.DB, poolCtx.Done())
+	}()
+	defer func() {
+		cancelPool()
+		poolWG.Wait()
+	}()
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -115,25 +158,23 @@ func main() {
 	select {
 	case err := <-serveErr:
 		logger.Error("api_stopped", "error", err)
-		os.Exit(1)
+		return err
 	case <-ctx.Done():
 	}
 
 	// In-flight requests get the configured drain window; after that the
-	// listener closes and requests still running are cut off.
+	// listener closes and requests still running are cut off. Metrics gets its
+	// own short timeout context so a slow API drain never starves metrics
+	// shutdown (or vice versa).
 	logger.Info("api_shutdown_started", slog.Int("timeout_seconds", cfg.Limits.ShutdownTimeoutSeconds))
+	shutdownMetrics()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.Limits.ShutdownTimeoutSeconds)*time.Second)
 	defer cancel()
-	if metricsServer != nil {
-		if err := metricsServer.Shutdown(shutdownCtx); err != nil {
-			logger.Error("metrics_shutdown_incomplete", "error", err)
-			_ = metricsServer.Close()
-		}
-	}
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error("api_shutdown_incomplete", "error", err)
 		_ = server.Close()
-		os.Exit(1)
+		return err
 	}
 	logger.Info("api_shutdown_complete")
+	return nil
 }

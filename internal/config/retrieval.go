@@ -113,9 +113,10 @@ func defaultRetrievalConfig() RetrievalConfig {
 	}
 }
 
-// applyRetrievalDefaults reads the global retrieval parameter file. A missing
-// file keeps the code defaults; a malformed one is reported rather than
-// silently ignored.
+// applyRetrievalDefaults reads the global retrieval parameter file. When
+// RETRIEVAL_CONFIG_FILE is unset, a missing default file keeps the code
+// defaults; an explicitly configured file that does not exist fails closed,
+// and a malformed file is always reported rather than silently ignored.
 func applyRetrievalDefaults(cfg *Config) error {
 	path := strings.TrimSpace(cfg.RetrievalConfigFile)
 	if path == "" {
@@ -123,7 +124,7 @@ func applyRetrievalDefaults(cfg *Config) error {
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) && !cfg.retrievalConfigFileExplicit {
 			return nil
 		}
 		return fmt.Errorf("read retrieval config %s: %w", path, err)

@@ -78,6 +78,28 @@ type ProjectionConfig struct {
 	BatchMaxWaitSeconds int
 }
 
+func (p ProjectionConfig) Validate() error {
+	if p.UnitTimeoutSec <= 0 {
+		return fmt.Errorf("PROJECTION_UNIT_TIMEOUT_SECONDS must be positive")
+	}
+	if p.UnitChunks <= 0 {
+		return fmt.Errorf("PROJECTION_UNIT_MAX_CHUNKS must be positive")
+	}
+	if p.RelationCharsPerCall <= 0 {
+		return fmt.Errorf("PROJECTION_RELATION_CHARS_PER_CALL must be positive")
+	}
+	if p.BatchQuietSeconds < 0 {
+		return fmt.Errorf("PROJECTION_BATCH_QUIET_SECONDS must not be negative")
+	}
+	if p.BatchMaxWaitSeconds <= 0 {
+		return fmt.Errorf("PROJECTION_BATCH_MAX_WAIT_SECONDS must be positive")
+	}
+	if p.BatchQuietSeconds > p.BatchMaxWaitSeconds {
+		return fmt.Errorf("PROJECTION_BATCH_QUIET_SECONDS (%d) must not exceed PROJECTION_BATCH_MAX_WAIT_SECONDS (%d)", p.BatchQuietSeconds, p.BatchMaxWaitSeconds)
+	}
+	return nil
+}
+
 func (c ConnectorConfig) Validate(appEnv string) error {
 	return c.ValidateWithKMS(appEnv, "")
 }

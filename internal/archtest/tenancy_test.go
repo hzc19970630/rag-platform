@@ -236,6 +236,79 @@ func load(db *gorm.DB) { db.Raw("SELECT id FROM chunks -- tenant_id is added els
 			wantTables: []string{"chunks"},
 		},
 		{
+			name: "selecting tenant_id column without filtering does not count",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB) { db.Raw("SELECT id, tenant_id FROM chunks").Rows() }`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "ordering or grouping by tenant_id without filtering does not count",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB) { db.Raw("SELECT id, tenant_id FROM chunks ORDER BY tenant_id").Rows() }`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "string literal tenant_id in where clause does not count",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB) { db.Raw("SELECT * FROM chunks WHERE note = 'tenant_id'").Rows() }`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "escaped single quote and dollar-quoted string literal do not spoof tenant_id",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB) {
+	db.Raw("SELECT * FROM chunks WHERE note = 'it''s tenant_id' AND body = $$tenant_id$$").Rows()
+}`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "distinct on tenant_id and returning tenant_id do not count as filters",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB) {
+	db.Raw("SELECT DISTINCT ON (tenant_id) id FROM chunks").Rows()
+	db.Exec("DELETE FROM chunks WHERE id = $1 RETURNING tenant_id", "c1")
+}`,
+			wantCount:  2,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "subquery projecting tenant_id inside where does not satisfy outer filter",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB) {
+	db.Raw("SELECT id FROM chunks WHERE id IN (SELECT tenant_id FROM users)").Rows()
+}`,
+			wantCount:  1,
+			wantTables: []string{"chunks"},
+		},
+		{
+			name: "outer where filter after subquery passes",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB, tenantID string) {
+	db.Raw("SELECT id FROM chunks WHERE id IN (SELECT id FROM users) AND tenant_id = ?", tenantID).Rows()
+}`,
+		},
+		{
+			name: "insert into with tenant_id column and join on/using tenant_id pass",
+			source: `package sample
+import "gorm.io/gorm"
+func load(db *gorm.DB, tenantID string) {
+	db.Exec("INSERT INTO chunks (id, tenant_id, content) VALUES ($1, $2, $3)", "c1", tenantID, "x")
+	db.Raw("SELECT c.id FROM chunks c JOIN documents d ON d.tenant_id = c.tenant_id").Rows()
+	db.Raw("SELECT c.id FROM chunks c JOIN documents d USING (tenant_id)").Rows()
+}`,
+		},
+		{
 			name: "allowlisted retention sweep",
 			path: "internal/authz/audit_store.go",
 			source: `package authz

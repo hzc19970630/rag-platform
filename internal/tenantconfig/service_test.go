@@ -133,6 +133,46 @@ func TestPutRejectsUnknownAndOutOfRange(t *testing.T) {
 	}
 }
 
+func TestPutValidatesPartialChunkingAgainstDeploymentDefaults(t *testing.T) {
+	db := openTenantConfigDB(t)
+	// Deployment defaults: size=900, overlap=120, min_size=0.
+	service := NewService(db, allowOperator{}, testDeployment())
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+
+	for _, tc := range []struct {
+		name  string
+		patch map[string]any
+	}{
+		{"overlap larger than deployment size", map[string]any{"overlap": 1000}},
+		{"overlap equal to deployment size", map[string]any{"overlap": 900}},
+		{"size smaller than deployment overlap", map[string]any{"size": 100}},
+		{"size equal to deployment overlap", map[string]any{"size": 120}},
+		{"min_size equal to deployment size", map[string]any{"min_size": 900}},
+		{"min_size larger than deployment size", map[string]any{"min_size": 1200}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := service.Put(context.Background(), principal, Input{
+				Chunking: rawValues(t, tc.patch),
+			}); err == nil {
+				t.Fatalf("partial chunking patch %v must be rejected against deployment defaults", tc.patch)
+			}
+		})
+	}
+
+	// Paired override lowering both size and overlap must succeed.
+	if _, err := service.Put(context.Background(), principal, Input{
+		Chunking: rawValues(t, map[string]any{"size": 100, "overlap": 50}),
+	}); err != nil {
+		t.Fatalf("paired chunking override rejected: %v", err)
+	}
+	// Clearing chunking overrides back to empty map must succeed.
+	if _, err := service.Put(context.Background(), principal, Input{
+		Chunking: map[string]json.RawMessage{},
+	}); err != nil {
+		t.Fatalf("clearing chunking overrides rejected: %v", err)
+	}
+}
+
 func TestPutIsTenantScoped(t *testing.T) {
 	db := openTenantConfigDB(t)
 	service := NewService(db, allowOperator{}, testDeployment())

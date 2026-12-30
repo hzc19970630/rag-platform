@@ -8,6 +8,8 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/dlp"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/ratelimit"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -117,5 +119,36 @@ func TestIdentityOptionsMapsOIDCRoleSettings(t *testing.T) {
 	}
 	if !opts.SCIM.Enabled || opts.SCIM.GroupRoleMap != "Eng-Admins=admin;Staff=member" || opts.SCIM.DefaultRole != "viewer" {
 		t.Fatalf("SCIM options = %+v", opts.SCIM)
+	}
+}
+
+func TestDLPRuntimeAdapterOutputDLPActive(t *testing.T) {
+	if active, err := (dlpRuntimeAdapter{}).OutputDLPActive(context.Background(), "tenant-1", "kb-1"); err != nil || active {
+		t.Fatalf("nil service OutputDLPActive = (%v, %v), want (false, nil)", active, err)
+	}
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.DLPPolicy{}); err != nil {
+		t.Fatalf("migrate dlp_policies: %v", err)
+	}
+	adapter := dlpRuntimeAdapter{service: dlp.NewService(db, nil)}
+
+	// No policies configured: delta streaming is safe.
+	if active, err := adapter.OutputDLPActive(context.Background(), "tenant-1", "kb-1"); err != nil || active {
+		t.Fatalf("no policy OutputDLPActive = (%v, %v), want (false, nil)", active, err)
+	}
+
+	// Enabled KB-specific override: fail closed and suppress raw delta streaming.
+	if err := db.Create(&models.DLPPolicy{
+		ID: "dlp-kb", TenantID: "tenant-1", KnowledgeBaseID: "kb-1",
+		Enabled: true, Mode: dlp.ModeMask, ApplyOnOutput: true,
+	}).Error; err != nil {
+		t.Fatalf("seed kb dlp policy: %v", err)
+	}
+	if active, err := adapter.OutputDLPActive(context.Background(), "tenant-1", "kb-1"); err != nil || !active {
+		t.Fatalf("enabled kb policy OutputDLPActive = (%v, %v), want (true, nil)", active, err)
 	}
 }
