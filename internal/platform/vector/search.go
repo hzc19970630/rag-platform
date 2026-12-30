@@ -74,7 +74,7 @@ WHERE c.status = ?
 ORDER BY ann.score DESC
 LIMIT ?`
 
-const vectorTagFilter = "\n  AND (SELECT count(*) FROM document_tags dt WHERE dt.document_id = dv.document_id AND dt.tenant_id = ? AND dt.tag_id IN ?) = ?"
+const vectorTagFilter = "\n  AND (SELECT count(*) FROM document_tags dt WHERE dt.document_id = dv.document_id AND dt.tenant_id = ? AND dt.tag_id IN ?) = ?\n"
 
 const vectorEFSearchStatement = "SET LOCAL hnsw.ef_search = %d"
 

@@ -129,3 +129,113 @@ func TestChunkExpanderSQLiteIntegration(t *testing.T) {
 		t.Fatal("expected error querying dropped chunks table")
 	}
 }
+
+func TestChunkExpanderSkipsNeighboursForFAQChunks(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE documents (id TEXT PRIMARY KEY, latest_version_id TEXT, deleted_at TEXT)`,
+		`CREATE TABLE document_versions (id TEXT PRIMARY KEY, document_id TEXT)`,
+		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT, knowledge_base_id TEXT, document_version_id TEXT, parent_id TEXT, ordinal INTEGER, content TEXT, content_hash TEXT, heading_path TEXT, page_number INTEGER, source_path TEXT, status TEXT, current_revision INTEGER NOT NULL DEFAULT 1)`,
+		`INSERT INTO documents VALUES ('d-faq', 'dv-faq', NULL)`,
+		`INSERT INTO document_versions VALUES ('dv-faq', 'd-faq')`,
+		`INSERT INTO chunks (id, tenant_id, knowledge_base_id, document_version_id, parent_id, ordinal, content, content_hash, heading_path, page_number, source_path, status) VALUES
+			('p-faq-1', 't1', 'kb1', 'dv-faq', NULL, 0, '问题：Q1\n答案：A1', 'hp1', 'Q1', 0, 'faq:pair:1', '` + status.Parent + `'),
+			('p-faq-2', 't1', 'kb1', 'dv-faq', NULL, 1, '问题：Q2\n答案：OLD-A2', 'hp2', 'Q2', 0, 'faq:pair:2', '` + status.Parent + `'),
+			('p-faq-long', 't1', 'kb1', 'dv-faq', NULL, 2, '问题：Q4\n答案：Part1+Part2', 'hpl', 'Q4', 0, 'faq:pair:4', '` + status.Parent + `'),
+			('p-prose', 't1', 'kb1', 'dv-faq', NULL, 3, '常规说明段落', 'hp3', '说明', 0, 'section:1', '` + status.Parent + `'),
+			('c-faq-1', 't1', 'kb1', 'dv-faq', 'p-faq-1', 0, '问题：Q1\n答案：A1', 'hc1', 'Q1', 0, 'faq:pair:1', '` + status.EvidenceReady + `'),
+			('c-faq-2', 't1', 'kb1', 'dv-faq', 'p-faq-2', 1, '问题：Q2\n答案：EDITED-A2', 'hc2', 'Q2', 0, 'faq:pair:2', '` + status.EvidenceReady + `'),
+			('c-faq-3', 't1', 'kb1', 'dv-faq', 'p-faq-2', 2, '问题：Q3\n答案：A3', 'hc3', 'Q3', 0, 'faq:pair:3', '` + status.EvidenceReady + `'),
+			('c-faq-4p1', 't1', 'kb1', 'dv-faq', 'p-faq-long', 3, '问题：Q4\n答案：Part1', 'hc4', 'Q4', 0, 'faq:pair:4#part1', '` + status.EvidenceReady + `'),
+			('c-prose-1', 't1', 'kb1', 'dv-faq', 'p-prose', 4, '常规说明段落', 'hc5', '说明', 0, 'section:1', '` + status.EvidenceReady + `')`,
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+
+	expander := NewChunkExpander(db)
+	// 1. Single-part FAQ chunk skips both parent (prevents stale pre-B24 parent) and neighbours.
+	selected := []ports.Candidate{{
+		ChunkID:           "c-faq-2",
+		DocumentID:        "d-faq",
+		DocumentVersionID: "dv-faq",
+		KnowledgeBaseID:   "kb1",
+		ParentID:          "p-faq-2",
+		Ordinal:           1,
+		Content:           "问题：Q2\n答案：EDITED-A2",
+		SourcePath:        "faq:pair:2",
+		Score:             0.9,
+		Channels:          []string{ports.ChannelVector},
+	}}
+	out, err := expander.Expand(context.Background(), ports.RecallRequest{TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}}, selected, ports.ExpansionOptions{
+		PerSide:     1,
+		MaxTotal:    4,
+		ScoreFactor: 0.5,
+	})
+	if err != nil {
+		t.Fatalf("expand failed: %v", err)
+	}
+	seen := map[string]bool{}
+	for _, item := range out {
+		seen[item.ChunkID] = true
+	}
+	if !seen["c-faq-2"] {
+		t.Fatalf("expected selected FAQ chunk, got %+v", out)
+	}
+	if seen["p-faq-2"] || seen["c-faq-1"] || seen["c-faq-3"] {
+		t.Fatalf("single-part FAQ must not pull stale parent or neighbour chunks, got %+v", out)
+	}
+
+	// 2. Multi-part split FAQ (#part1) keeps its parent for full answer context, still skips neighbours.
+	splitOut, err := expander.Expand(context.Background(), ports.RecallRequest{TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}}, []ports.Candidate{{
+		ChunkID:           "c-faq-4p1",
+		DocumentID:        "d-faq",
+		DocumentVersionID: "dv-faq",
+		KnowledgeBaseID:   "kb1",
+		ParentID:          "p-faq-long",
+		Ordinal:           3,
+		Content:           "问题：Q4\n答案：Part1",
+		SourcePath:        "faq:pair:4#part1",
+		Score:             0.9,
+		Channels:          []string{ports.ChannelVector},
+	}}, ports.ExpansionOptions{PerSide: 1, MaxTotal: 4, ScoreFactor: 0.5})
+	if err != nil {
+		t.Fatalf("expand split FAQ failed: %v", err)
+	}
+	splitSeen := map[string]bool{}
+	for _, item := range splitOut {
+		splitSeen[item.ChunkID] = true
+	}
+	if !splitSeen["c-faq-4p1"] || !splitSeen["p-faq-long"] {
+		t.Fatalf("split FAQ should retain its own parent, got %+v", splitOut)
+	}
+	if splitSeen["c-faq-3"] || splitSeen["c-prose-1"] {
+		t.Fatalf("split FAQ must not pull neighbour chunks, got %+v", splitOut)
+	}
+
+	// 3. Non-FAQ chunk in a mixed document must not pull an adjacent faq: chunk as a neighbour.
+	mixedOut, err := expander.Expand(context.Background(), ports.RecallRequest{TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}}, []ports.Candidate{{
+		ChunkID:           "c-prose-1",
+		DocumentID:        "d-faq",
+		DocumentVersionID: "dv-faq",
+		KnowledgeBaseID:   "kb1",
+		ParentID:          "p-prose",
+		Ordinal:           4,
+		Content:           "常规说明段落",
+		SourcePath:        "section:1",
+		Score:             0.8,
+		Channels:          []string{ports.ChannelKeyword},
+	}}, ports.ExpansionOptions{PerSide: 1, MaxTotal: 4, ScoreFactor: 0.5})
+	if err != nil {
+		t.Fatalf("expand mixed doc failed: %v", err)
+	}
+	for _, item := range mixedOut {
+		if strings.HasPrefix(item.SourcePath, "faq:") {
+			t.Fatalf("non-FAQ chunk must not pull adjacent FAQ pair as neighbour: %+v", item)
+		}
+	}
+}

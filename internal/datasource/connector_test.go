@@ -77,3 +77,23 @@ func TestBuiltinConnectorsAreRegistered(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeTargetTagNames(t *testing.T) {
+	cfg, err := HTTPManifestConnector{}.NormalizeConfig(ConnectorConfig{
+		ManifestURL:    "https://example.com/manifest.json",
+		TargetTagNames: []string{" faq ", "FAQ", "", "Compliance", "compliance"},
+	}, 100)
+	if err != nil {
+		t.Fatalf("NormalizeConfig failed: %v", err)
+	}
+	if len(cfg.TargetTagNames) != 2 || cfg.TargetTagNames[0] != "faq" || cfg.TargetTagNames[1] != "Compliance" {
+		t.Fatalf("unexpected normalized TargetTagNames: %v", cfg.TargetTagNames)
+	}
+	tooMany := []string{"t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11"}
+	if _, err := normalizeTargetTagNames(tooMany); err == nil {
+		t.Fatalf("expected error when exceeding maxConnectorTargetTags")
+	}
+	if _, err := normalizeTargetTagNames([]string{string(make([]rune, maxConnectorTagNameRunes+1))}); err == nil {
+		t.Fatalf("expected error for oversized tag name")
+	}
+}

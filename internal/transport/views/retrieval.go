@@ -97,5 +97,6 @@ func EvidenceCandidate(view retrieval.Candidate) httpapi.EvidenceCandidate {
 		KeywordScore:      view.KeywordScore,
 		Channels:          cloneStrings(view.Channels),
 		RerankScore:       view.RerankScore,
+		EvidenceKind:      view.EvidenceKind,
 	}
 }

@@ -252,12 +252,16 @@ func StageRuns(rows []models.StageRun) []httpapi.StageRun {
 }
 
 func DocumentView(view ingestion.DocumentView) httpapi.DocumentView {
-	return httpapi.DocumentView{
+	out := httpapi.DocumentView{
 		Document: Document(view.Document),
 		Version:  DocumentVersion(view.Version),
 		Pipeline: PipelineRun(view.Pipeline),
 		Stages:   StageRuns(view.Stages),
 	}
+	if len(view.Tags) > 0 {
+		out.Tags = DocumentTagRefs(view.Tags)
+	}
+	return out
 }
 
 func UploadResult(view ingestion.UploadResult) httpapi.DocumentView {
@@ -470,7 +474,7 @@ func DocumentPreview(view ingestion.DocumentPreview) httpapi.DocumentPreview {
 }
 
 func DocumentStatus(view ingestion.DocumentStatusView) httpapi.DocumentStatus {
-	return httpapi.DocumentStatus{
+	out := httpapi.DocumentStatus{
 		Document:     Document(view.Document),
 		Version:      DocumentVersion(view.Version),
 		Pipeline:     PipelineRun(view.Pipeline),
@@ -478,6 +482,10 @@ func DocumentStatus(view ingestion.DocumentStatusView) httpapi.DocumentStatus {
 		ContentReady: view.ContentReady,
 		Previewable:  view.Previewable,
 	}
+	if len(view.Tags) > 0 {
+		out.Tags = DocumentTagRefs(view.Tags)
+	}
+	return out
 }
 
 func DocumentVersionView(view ingestion.DocumentVersionView) httpapi.DocumentVersionView {

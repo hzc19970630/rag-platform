@@ -34,6 +34,7 @@ type preparedAnswer struct {
 	// sessionOverride is the request-tier retrieval parameter payload. It is
 	// configuration, not identity, so the async job may carry it.
 	sessionOverride  string
+	tagIDs           []string
 	history          []model.Turn
 	chatModel        string
 	chatCandidates   []string
@@ -44,6 +45,31 @@ type preparedAnswer struct {
 	started          time.Time
 }
 
+const maxAskTagFilters = 20
+
+func normalizeAskTagIDs(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // prepare runs the pre-flight half of an answer. It returns an existing answer
 // for an idempotent retry, so neither path spends a second model call.
 func (s *Service) prepare(ctx context.Context, principal authz.Principal, input AskInput) (preparedAnswer, *AnswerResult, error) {
@@ -51,6 +77,10 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	query := strings.Join(strings.Fields(strings.TrimSpace(input.Query)), " ")
 	if query == "" {
 		return preparedAnswer{}, nil, apperror.Invalidf("query is required")
+	}
+	tagIDs := normalizeAskTagIDs(input.TagIDs)
+	if len(tagIDs) > maxAskTagFilters {
+		return preparedAnswer{}, nil, apperror.Invalidf("too many tag filters")
 	}
 	conversation, err := s.loadConversation(ctx, principal, input.ConversationID)
 	if err != nil {
@@ -113,7 +143,7 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	}
 	return preparedAnswer{
 		conversation: conversation, principal: principal, scope: scope,
-		requestID: requestID, query: query, sessionOverride: input.SessionOverride, history: history,
+		requestID: requestID, query: query, sessionOverride: input.SessionOverride, tagIDs: tagIDs, history: history,
 		chatModel: chatModel, chatCandidates: plan.Candidates, primaryChatModel: plan.Primary,
 		preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
 		answerModel: answerModel, started: started,
@@ -179,6 +209,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 
 	evidence, err := s.retrieval.Retrieve(ctx, scope, retrieval.QueryInput{
 		RequestID: requestID, Query: query, KnowledgeBaseID: conversation.KnowledgeBaseID, SessionOverride: prepared.sessionOverride,
+		TagIDs:  prepared.tagIDs,
 		History: retrievalHistory(history),
 	})
 	if err != nil {
@@ -193,8 +224,11 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		}
 		return s.failAnswer(ctx, emitEvent, conversation, principal, requestID, scope, query, started, answerModel, CodeModelError, err)
 	}
-	toolMode := s.toolsEnabled(ctx, scope, conversation.KnowledgeBaseID, chatModel)
-	if !toolMode && !evidence.Relevance() && s.tableFallback != nil {
+	// When the caller explicitly narrows an answer by tagIds, skip untagged
+	// table-tool and table-fallback paths so evidence cannot bypass tag scope.
+	tagFiltered := len(prepared.tagIDs) > 0
+	toolMode := !tagFiltered && s.toolsEnabled(ctx, scope, conversation.KnowledgeBaseID, chatModel)
+	if !toolMode && !tagFiltered && !evidence.Relevance() && s.tableFallback != nil {
 		if content, items, ok := s.tableFallback.Answer(ctx, principal, conversation.KnowledgeBaseID, query); ok {
 			_ = content
 			for _, item := range items {

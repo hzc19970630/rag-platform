@@ -167,7 +167,7 @@ func (EnterpriseDMSConnector) NormalizeConfig(input ConnectorConfig, maxItemsPer
 	if input.EnterpriseDMS == nil {
 		return ConnectorConfig{}, apperror.Invalidf("enterpriseDms configuration is required for enterprise_dms connector")
 	}
-	rps, maxItems, aclMode, targetFolderID, err := normalizeCommonConfig(input, maxItemsPerRun)
+	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
@@ -250,6 +250,7 @@ func (EnterpriseDMSConnector) NormalizeConfig(input ConnectorConfig, maxItemsPer
 		MaxItemsPerRun:    maxItems,
 		ACLMode:           aclMode,
 		TargetFolderID:    targetFolderID,
+		TargetTagNames:    targetTagNames,
 		EnterpriseDMS: &EnterpriseDMSConfig{
 			Preset:               preset,
 			BaseURL:              strings.TrimRight(baseURL.String(), "/"),

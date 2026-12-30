@@ -220,6 +220,8 @@ type UploadInput struct {
 	KnowledgeBaseID string
 	DocumentID      string
 	FolderID        string
+	TagIDs          []string
+	TagNames        []string
 	Filename        string
 	MimeType        string
 	Content         []byte
@@ -257,6 +259,7 @@ type ExternalUploadInput struct {
 	KnowledgeBaseID string
 	DocumentID      string
 	FolderID        string
+	TagNames        []string
 	Filename        string
 	MimeType        string
 	Content         []byte
@@ -271,6 +274,7 @@ type DocumentView struct {
 	Version  models.DocumentVersion `json:"version"`
 	Pipeline models.PipelineRun     `json:"pipeline"`
 	Stages   []models.StageRun      `json:"stages"`
+	Tags     []TagRef               `json:"tags,omitempty"`
 }
 
 // ServiceOptions bundles required and optional dependencies for constructing a
@@ -422,6 +426,14 @@ func (s *Service) Upload(ctx context.Context, principal authz.Principal, input U
 			return UploadResult{}, err
 		}
 	}
+	if len(input.TagIDs) > 0 || len(input.TagNames) > 0 {
+		tagIDs, tagNames, err := s.validateRequestedTags(ctx, principal.TenantID, input.KnowledgeBaseID, input.TagIDs, input.TagNames)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		input.TagIDs = tagIDs
+		input.TagNames = tagNames
+	}
 	return s.storeVersion(ctx, principal, knowledgeBase, input, false, false)
 }
 
@@ -429,8 +441,12 @@ func (s *Service) IngestExternal(ctx context.Context, input ExternalUploadInput)
 	if strings.TrimSpace(input.TenantID) == "" || strings.TrimSpace(input.KnowledgeBaseID) == "" || strings.TrimSpace(input.DocumentID) == "" || strings.TrimSpace(input.ActorID) == "" {
 		return UploadResult{}, apperror.Invalidf("connector tenant, knowledge base, document and actor are required")
 	}
+	tagNames, err := normalizeTagNames(input.TagNames)
+	if err != nil {
+		return UploadResult{}, err
+	}
 	upload := UploadInput{
-		KnowledgeBaseID: input.KnowledgeBaseID, DocumentID: input.DocumentID, FolderID: input.FolderID, Filename: input.Filename,
+		KnowledgeBaseID: input.KnowledgeBaseID, DocumentID: input.DocumentID, FolderID: input.FolderID, TagNames: tagNames, Filename: input.Filename,
 		MimeType: input.MimeType, Content: input.Content, IdempotencyKey: input.IdempotencyKey,
 		RequestID: input.RequestID, TraceID: input.TraceID, ActorID: input.ActorID,
 	}
@@ -557,6 +573,13 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 				// redundant, so drop it instead of leaving an orphan.
 				_ = s.objects.Delete(ctx, input.StoredObject.Key)
 			}
+			if len(input.TagIDs) > 0 || len(input.TagNames) > 0 {
+				if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+					return attachDocumentTagsTx(tx, principal.TenantID, input.KnowledgeBaseID, duplicate.DocumentID, input.TagIDs, input.TagNames)
+				}); err != nil {
+					return UploadResult{}, err
+				}
+			}
 			return s.loadResult(ctx, principal.TenantID, duplicate.DocumentID, duplicate.ID, pipeline.ID)
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return UploadResult{}, fmt.Errorf("check document duplicate: %w", err)
@@ -654,6 +677,9 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		if err := tx.Model(&document).Where("tenant_id = ?", principal.TenantID).Updates(map[string]any{"status": StatusStored, "latest_version_id": versionID, "updated_at": time.Now()}).Error; err != nil {
 			return err
 		}
+		if err := attachDocumentTagsTx(tx, principal.TenantID, input.KnowledgeBaseID, documentID, input.TagIDs, input.TagNames); err != nil {
+			return err
+		}
 		changeKind := projectionintent.KindUpdate
 		if isNewDocument {
 			changeKind = projectionintent.KindAdd
@@ -733,8 +759,16 @@ func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID
 	if _, err := s.authorizedFolder(ctx, principal, document.KnowledgeBaseID, document.FolderID, "read"); err != nil {
 		return DocumentView{}, err
 	}
+	var docTags []TagRef
+	if s.db.Migrator().HasTable(&models.Tag{}) && s.db.Migrator().HasTable(&models.DocumentTag{}) {
+		tagMap, err := s.documentTags(ctx, principal.TenantID, document.KnowledgeBaseID, []models.Document{document})
+		if err != nil {
+			return DocumentView{}, err
+		}
+		docTags = tagMap[document.ID]
+	}
 	if document.LatestVersionID == "" {
-		return DocumentView{Document: document}, nil
+		return DocumentView{Document: document, Tags: docTags}, nil
 	}
 	var version models.DocumentVersion
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).First(&version, "id = ?", document.LatestVersionID).Error; err != nil {
@@ -748,7 +782,7 @@ func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID
 	if err := s.db.WithContext(ctx).Where("pipeline_run_id = ?", pipeline.ID).Order("id").Find(&stages).Error; err != nil {
 		return DocumentView{}, fmt.Errorf("load stages: %w", err)
 	}
-	return DocumentView{Document: document, Version: version, Pipeline: pipeline, Stages: stages}, nil
+	return DocumentView{Document: document, Version: version, Pipeline: pipeline, Stages: stages, Tags: docTags}, nil
 }
 
 func (s *Service) authorizedKnowledgeBase(ctx context.Context, principal authz.Principal, id, action string) (models.KnowledgeBase, error) {

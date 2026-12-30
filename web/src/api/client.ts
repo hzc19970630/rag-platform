@@ -256,6 +256,7 @@ export type UploadSession = {
   id: string;
   knowledgeBaseId: string;
   documentId: string;
+  tagIds?: string[];
   filename: string;
   sizeBytes: number;
   partSize: number;
@@ -275,6 +276,8 @@ export type UploadSessionInput = {
   mimeType?: string;
   documentId?: string;
   folderId?: string;
+  tagIds?: string[];
+  tagNames?: string[];
 };
 
 export function createUploadSession(knowledgeBaseId: string, input: UploadSessionInput, idempotencyKey: string): Promise<UploadSession> {

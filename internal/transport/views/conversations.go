@@ -110,5 +110,6 @@ func AskInput(conversationID string, input httpapi.MessageCreateRequest, request
 		Query:           input.Query,
 		RequestID:       requestID,
 		SessionOverride: input.SessionOverride,
+		TagIDs:          cloneStrings(input.TagIDs),
 	}
 }

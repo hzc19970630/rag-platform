@@ -3513,6 +3513,7 @@ export interface components {
             requestsPerSecond?: number;
             s3?: components["schemas"]["S3ConnectorConfig"];
             targetFolderId?: string;
+            targetTagNames?: string[];
             webdav?: components["schemas"]["WebDAVConfig"];
         };
         ConnectorCreateRequest: {
@@ -3857,6 +3858,7 @@ export interface components {
             pipeline?: components["schemas"]["PipelineRun"];
             previewable?: boolean;
             stages?: components["schemas"]["StageRun"][];
+            tags?: components["schemas"]["DocumentTagRef"][];
             version?: components["schemas"]["DocumentVersion"];
         };
         DocumentSummary: {
@@ -3874,6 +3876,9 @@ export interface components {
             document_id?: string;
             /** Format: binary */
             file: string;
+            folder_id?: string;
+            tag_ids?: string;
+            tag_names?: string;
         };
         DocumentVersion: {
             /** Format: int64 */
@@ -3952,6 +3957,7 @@ export interface components {
             document?: components["schemas"]["Document"];
             pipeline?: components["schemas"]["PipelineRun"];
             stages?: components["schemas"]["StageRun"][];
+            tags?: components["schemas"]["DocumentTagRef"][];
             version?: components["schemas"]["DocumentVersion"];
         };
         EDiscoveryDownloadLink: {
@@ -4107,6 +4113,7 @@ export interface components {
             contentHash?: string;
             documentId?: string;
             documentVersionId?: string;
+            evidenceKind?: string;
             headingPath?: string;
             keywordRank?: number;
             keywordScore?: number;
@@ -4676,6 +4683,7 @@ export interface components {
             query: string;
             requestId?: string;
             sessionOverride?: string;
+            tagIds?: string[];
         };
         MessageList: {
             items?: components["schemas"]["MessageView"][];
@@ -6115,6 +6123,8 @@ export interface components {
             mimeType?: string;
             /** Format: int64 */
             sizeBytes: number;
+            tagIds?: string[];
+            tagNames?: string[];
         };
         UploadSessionView: {
             /** Format: date-time */
@@ -6136,6 +6146,7 @@ export interface components {
             /** Format: int64 */
             sizeBytes?: number;
             status?: string;
+            tagIds?: string[];
             transport?: string;
         };
         User: {

@@ -955,10 +955,11 @@ type StageRun struct {
 }
 
 type DocumentView struct {
-	Document Document        `json:"document"`
-	Version  DocumentVersion `json:"version"`
-	Pipeline PipelineRun     `json:"pipeline"`
-	Stages   []StageRun      `json:"stages"`
+	Document Document         `json:"document"`
+	Version  DocumentVersion  `json:"version"`
+	Pipeline PipelineRun      `json:"pipeline"`
+	Stages   []StageRun       `json:"stages"`
+	Tags     []DocumentTagRef `json:"tags,omitempty"`
 }
 
 type DocumentVersionSummary struct {
@@ -1147,8 +1148,9 @@ type DocumentStatus struct {
 	Version      DocumentVersion `json:"version"`
 	Pipeline     PipelineRun     `json:"pipeline"`
 	Stages       []StageRun      `json:"stages"`
-	ContentReady bool            `json:"contentReady"`
-	Previewable  bool            `json:"previewable"`
+	ContentReady bool             `json:"contentReady"`
+	Previewable  bool             `json:"previewable"`
+	Tags         []DocumentTagRef `json:"tags,omitempty"`
 }
 
 type DocumentVersionView struct {
@@ -1179,6 +1181,9 @@ type DocumentEnvelope struct {
 type DocumentUploadRequest struct {
 	File       string `json:"file" binding:"required" oa:"binary"`
 	DocumentID string `json:"document_id"`
+	FolderID   string `json:"folder_id,omitempty"`
+	TagIDs     string `json:"tag_ids,omitempty"`
+	TagNames   string `json:"tag_names,omitempty"`
 }
 
 // UploadSessionCreateRequest opens one resumable upload. A batch upload creates
@@ -1189,8 +1194,10 @@ type UploadSessionCreateRequest struct {
 	SizeBytes int64  `json:"sizeBytes" binding:"required"`
 	MimeType  string `json:"mimeType"`
 	// DocumentID is set only when replacing the content of an existing document.
-	DocumentID string `json:"documentId"`
-	FolderID   string `json:"folderId"`
+	DocumentID string   `json:"documentId"`
+	FolderID   string   `json:"folderId"`
+	TagIDs     []string `json:"tagIds,omitempty"`
+	TagNames   []string `json:"tagNames,omitempty"`
 }
 
 // UploadPartView is one byte range of the session. URL is present for direct
@@ -1206,6 +1213,7 @@ type UploadSessionView struct {
 	ID              string           `json:"id"`
 	KnowledgeBaseID string           `json:"knowledgeBaseId"`
 	DocumentID      string           `json:"documentId"`
+	TagIDs          []string         `json:"tagIds,omitempty"`
 	Filename        string           `json:"filename"`
 	SizeBytes       int64            `json:"sizeBytes"`
 	PartSize        int64            `json:"partSize"`
@@ -1283,6 +1291,7 @@ type EvidenceCandidate struct {
 	KeywordScore      float64  `json:"keywordScore,omitempty"`
 	Channels          []string `json:"channels"`
 	RerankScore       *float64 `json:"rerankScore,omitempty"`
+	EvidenceKind      string   `json:"evidenceKind,omitempty"`
 }
 
 type EvidenceSet struct {
@@ -1317,9 +1326,10 @@ type ConversationCreateRequest struct {
 }
 
 type MessageCreateRequest struct {
-	Query           string `json:"query" binding:"required"`
-	RequestID       string `json:"requestId"`
-	SessionOverride string `json:"sessionOverride"`
+	Query           string   `json:"query" binding:"required"`
+	RequestID       string   `json:"requestId"`
+	SessionOverride string   `json:"sessionOverride"`
+	TagIDs          []string `json:"tagIds,omitempty"`
 }
 
 type Conversation struct {
@@ -1452,6 +1462,7 @@ type ConnectorConfig struct {
 	MaxItemsPerRun    int                  `json:"maxItemsPerRun"`
 	ACLMode           string               `json:"aclMode"`
 	TargetFolderID    string               `json:"targetFolderId,omitempty"`
+	TargetTagNames    []string             `json:"targetTagNames,omitempty"`
 	S3                *S3ConnectorConfig   `json:"s3,omitempty"`
 	EnterpriseDMS     *EnterpriseDMSConfig `json:"enterpriseDms,omitempty"`
 	WebDAV            *WebDAVConfig        `json:"webdav,omitempty"`

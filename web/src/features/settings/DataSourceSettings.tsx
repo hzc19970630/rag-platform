@@ -44,6 +44,7 @@ type FormState = {
   requestsPerSecond: number;
   maxItemsPerRun: number;
   targetFolderId: string;
+  targetTagNames: string;
   // http_manifest
   manifestUrl: string;
   // s3
@@ -111,6 +112,7 @@ function defaultFormState(connector?: Connector): FormState {
     requestsPerSecond: cfg?.requestsPerSecond ?? 5,
     maxItemsPerRun: cfg?.maxItemsPerRun ?? 1000,
     targetFolderId: cfg?.targetFolderId || FOLDER_ROOT,
+    targetTagNames: joinCSVList(cfg?.targetTagNames),
     manifestUrl: cfg?.manifestUrl ?? "",
     s3Endpoint: cfg?.s3?.endpoint ?? "",
     s3Region: cfg?.s3?.region ?? "us-east-1",
@@ -149,10 +151,12 @@ function buildConnectorConfig(values: FormState): ConnectorConfig {
   const targetFolderId = values.targetFolderId && values.targetFolderId !== FOLDER_ROOT
     ? values.targetFolderId
     : undefined;
+  const targetTagNames = parseCSVList(values.targetTagNames);
   const base: ConnectorConfig = {
     requestsPerSecond: values.requestsPerSecond || undefined,
     maxItemsPerRun: values.maxItemsPerRun || undefined,
     targetFolderId,
+    targetTagNames: targetTagNames && targetTagNames.length > 0 ? targetTagNames : undefined,
   };
   switch (values.type) {
     case "s3":
@@ -469,6 +473,9 @@ function ConnectorCard({
             {connector.config?.targetFolderId && (
               <Tag color="geekblue">{targetFolderName || connector.config.targetFolderId}</Tag>
             )}
+            {(connector.config?.targetTagNames ?? []).map((tagName) => (
+              <Tag key={tagName} color="purple">{tagName}</Tag>
+            ))}
           </Space>
           <div className="setting-help">
             {t("dataSource.url")}: <code>{connectorEndpointSummary(connector)}</code>
@@ -801,6 +808,14 @@ function ConnectorFormModal({
             ariaLabel={t("dataSource.targetFolder")}
             style={{ width: "100%" }}
           />
+        </Form.Item>
+
+        <Form.Item
+          name="targetTagNames"
+          label={t("dataSource.targetTags")}
+          extra={t("dataSource.targetTagsHint")}
+        >
+          <Input placeholder="faq" aria-label={t("dataSource.targetTags")} />
         </Form.Item>
 
         <Flex gap={12}>

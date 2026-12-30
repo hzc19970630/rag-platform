@@ -1145,6 +1145,10 @@ components:
           $ref: '#/components/schemas/S3ConnectorConfig'
         targetFolderId:
           type: string
+        targetTagNames:
+          items:
+            type: string
+          type: array
         webdav:
           $ref: '#/components/schemas/WebDAVConfig'
       type: object
@@ -1865,6 +1869,10 @@ components:
           items:
             $ref: '#/components/schemas/StageRun'
           type: array
+        tags:
+          items:
+            $ref: '#/components/schemas/DocumentTagRef'
+          type: array
         version:
           $ref: '#/components/schemas/DocumentVersion'
       type: object
@@ -1896,6 +1904,12 @@ components:
           type: string
         file:
           format: binary
+          type: string
+        folder_id:
+          type: string
+        tag_ids:
+          type: string
+        tag_names:
           type: string
       required:
         - file
@@ -2040,6 +2054,10 @@ components:
         stages:
           items:
             $ref: '#/components/schemas/StageRun'
+          type: array
+        tags:
+          items:
+            $ref: '#/components/schemas/DocumentTagRef'
           type: array
         version:
           $ref: '#/components/schemas/DocumentVersion'
@@ -2367,6 +2385,8 @@ components:
         documentId:
           type: string
         documentVersionId:
+          type: string
+        evidenceKind:
           type: string
         headingPath:
           type: string
@@ -3508,6 +3528,10 @@ components:
           type: string
         sessionOverride:
           type: string
+        tagIds:
+          items:
+            type: string
+          type: array
       required:
         - query
       type: object
@@ -6415,6 +6439,14 @@ components:
         sizeBytes:
           format: int64
           type: integer
+        tagIds:
+          items:
+            type: string
+          type: array
+        tagNames:
+          items:
+            type: string
+          type: array
       required:
         - filename
         - sizeBytes
@@ -6456,6 +6488,10 @@ components:
           type: integer
         status:
           type: string
+        tagIds:
+          items:
+            type: string
+          type: array
         transport:
           type: string
       type: object

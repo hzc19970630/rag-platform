@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -72,6 +73,8 @@ type CreateUploadInput struct {
 	KnowledgeBaseID string
 	DocumentID      string
 	FolderID        string
+	TagIDs          []string
+	TagNames        []string
 	Filename        string
 	MimeType        string
 	SizeBytes       int64
@@ -163,6 +166,13 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 			return UploadSessionResult{}, err
 		}
 	}
+	var requestedTagIDs, requestedTagNames []string
+	if len(input.TagIDs) > 0 || len(input.TagNames) > 0 {
+		requestedTagIDs, requestedTagNames, err = s.validateRequestedTags(ctx, principal.TenantID, input.KnowledgeBaseID, input.TagIDs, input.TagNames)
+		if err != nil {
+			return UploadSessionResult{}, err
+		}
+	}
 	partSize := s.uploads.PartSize
 	partCount := int((input.SizeBytes + partSize - 1) / partSize)
 	if partCount < 1 || partCount > maxUploadParts {
@@ -207,7 +217,7 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 	}()
 	session := models.UploadSession{
 		ID: sessionID, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID,
-		DocumentID: documentID, VersionID: versionID, FolderID: folderID,
+		DocumentID: documentID, VersionID: versionID, FolderID: folderID, TagIDs: "[]",
 		Filename: input.Filename, MimeType: mimeType, SizeBytes: input.SizeBytes,
 		PartSize: partSize, PartCount: partCount, ObjectKey: objectKey, MultipartUploadID: uploadID,
 		Transport: s.uploadTransport(), Status: uploadStatusPending, ReservedBytes: input.SizeBytes,
@@ -227,6 +237,23 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 		}
 		if err := s.checkActiveUploadSessions(tx, principal.TenantID, knowledgeBase.ID); err != nil {
 			return err
+		}
+		if len(requestedTagIDs) > 0 || len(requestedTagNames) > 0 {
+			resolvedTagIDs := append([]string(nil), requestedTagIDs...)
+			if len(requestedTagNames) > 0 && tx.Migrator().HasTable(&models.Tag{}) {
+				namedIDs, err := ensureTagIDsByNameTx(tx, principal.TenantID, input.KnowledgeBaseID, requestedTagNames)
+				if err != nil {
+					return err
+				}
+				resolvedTagIDs = uniqueStrings(append(resolvedTagIDs, namedIDs...))
+			}
+			if len(resolvedTagIDs) > 0 {
+				encodedTags, err := json.Marshal(resolvedTagIDs)
+				if err != nil {
+					return fmt.Errorf("encode upload session tags: %w", err)
+				}
+				session.TagIDs = string(encodedTags)
+			}
 		}
 		return tx.Create(&session).Error
 	})
@@ -690,10 +717,12 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 		return UploadResult{}, err
 	}
 	completedAt := time.Now().UTC()
+	sessionTagIDs := decodeUploadSessionTagIDs(session.TagIDs)
 	result, err := s.storeVersion(ctx, principal, knowledgeBase, UploadInput{
 		KnowledgeBaseID: session.KnowledgeBaseID,
 		DocumentID:      session.DocumentID,
 		FolderID:        session.FolderID,
+		TagIDs:          sessionTagIDs,
 		Filename:        session.Filename,
 		MimeType:        session.MimeType,
 		StoredObject:    &StoredObject{Key: session.ObjectKey, SizeBytes: session.SizeBytes, ContentHash: hash},
@@ -880,4 +909,21 @@ func (g *uploadGate) acquire(sessionID, tenantID string) (func(), bool) {
 		<-g.slots
 		g.mu.Unlock()
 	}, true
+}
+
+// DecodeUploadSessionTagIDs parses the JSON array stored on upload_sessions.tag_ids.
+func DecodeUploadSessionTagIDs(raw string) []string {
+	return decodeUploadSessionTagIDs(raw)
+}
+
+func decodeUploadSessionTagIDs(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return nil
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(trimmed), &ids); err != nil {
+		return nil
+	}
+	return uniqueStrings(ids)
 }

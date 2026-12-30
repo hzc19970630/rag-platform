@@ -48,7 +48,7 @@ func (S3Connector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int) (C
 	if input.S3 == nil {
 		return ConnectorConfig{}, apperror.Invalidf("s3 configuration is required for s3 connector")
 	}
-	rps, maxItems, aclMode, targetFolderID, err := normalizeCommonConfig(input, maxItemsPerRun)
+	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
@@ -103,6 +103,7 @@ func (S3Connector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int) (C
 		MaxItemsPerRun:    maxItems,
 		ACLMode:           aclMode,
 		TargetFolderID:    targetFolderID,
+		TargetTagNames:    targetTagNames,
 		S3: &S3ConnectorConfig{
 			Endpoint:             endpoint,
 			Bucket:               bucket,

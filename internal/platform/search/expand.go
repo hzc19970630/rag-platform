@@ -93,9 +93,17 @@ func (e *ChunkExpander) Expand(ctx context.Context, request ports.RecallRequest,
 func (e *ChunkExpander) appendParents(ctx context.Context, request ports.RecallRequest, selected []ports.Candidate, result *[]ports.Candidate, seen map[string]bool, anchorScore map[string]float64, scoreFactor float64) error {
 	parentIDs := make([]string, 0, len(selected))
 	for _, candidate := range selected {
-		if candidate.ParentID != "" && !seen[candidate.ParentID] {
-			parentIDs = append(parentIDs, candidate.ParentID)
+		if candidate.ParentID == "" || seen[candidate.ParentID] {
+			continue
 		}
+		// Single-part FAQ chunks already contain the complete Q&A pair; expanding
+		// their parent would duplicate context and could re-introduce stale
+		// unedited parent text after B24 revision edits. Split long-answer parts
+		// ("#partN") keep parent expansion to recover full answer context.
+		if strings.HasPrefix(candidate.SourcePath, "faq:") && !strings.Contains(candidate.SourcePath, "#part") {
+			continue
+		}
+		parentIDs = append(parentIDs, candidate.ParentID)
 	}
 	if len(parentIDs) == 0 {
 		return nil
@@ -130,6 +138,11 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 		if candidate.DocumentVersionID == "" {
 			continue
 		}
+		// B26 FAQ entries are self-contained Q&A pairs: adjacent ordinals in the
+		// same document belong to unrelated questions and must not be pulled in.
+		if strings.HasPrefix(candidate.SourcePath, "faq:") {
+			continue
+		}
 		ordinalsByVersion[candidate.DocumentVersionID] = append(ordinalsByVersion[candidate.DocumentVersionID], candidate.Ordinal)
 	}
 	// The cap makes iteration order observable: without a stable order the same
@@ -162,7 +175,7 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 			if added >= options.MaxTotal {
 				return nil
 			}
-			if seen[hit.ChunkID] || !withinWindow(hit.Ordinal, ordinals, options.PerSide) {
+			if seen[hit.ChunkID] || !withinWindow(hit.Ordinal, ordinals, options.PerSide) || strings.HasPrefix(hit.SourcePath, "faq:") {
 				continue
 			}
 			anchor := bestAnchor(selected, hit.ChunkID, anchorScore)

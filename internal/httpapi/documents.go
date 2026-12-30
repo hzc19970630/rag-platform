@@ -41,6 +41,8 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 			KnowledgeBaseID: c.Param("id"),
 			DocumentID:      c.PostForm("document_id"),
 			FolderID:        c.PostForm("folder_id"),
+			TagIDs:          splitCSV(c.PostForm("tag_ids")),
+			TagNames:        splitCSV(c.PostForm("tag_names")),
 			Filename:        header.Filename,
 			MimeType:        header.Header.Get("Content-Type"),
 			Content:         content,

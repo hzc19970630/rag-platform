@@ -65,6 +65,7 @@ type ConnectorConfig struct {
 	// TargetFolderID is set).
 	ACLMode        string               `json:"aclMode"`
 	TargetFolderID string               `json:"targetFolderId,omitempty"`
+	TargetTagNames []string             `json:"targetTagNames,omitempty"`
 	S3             *S3ConnectorConfig   `json:"s3,omitempty"`
 	EnterpriseDMS  *EnterpriseDMSConfig `json:"enterpriseDms,omitempty"`
 	WebDAV         *WebDAVConfig        `json:"webdav,omitempty"`

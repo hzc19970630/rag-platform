@@ -22,16 +22,18 @@ export type UploadJob = {
   uploadedBytes: number;
   error: string;
   uploadId: string;
+  tagNames?: string[];
 };
 
 const CONCURRENCY = 2;
 const RESUME_PREFIX = "rag-upload-resume:";
 
-export function resumeKey(knowledgeBaseId: string, file: File): string {
-  return `${RESUME_PREFIX}${knowledgeBaseId}:${file.name}:${file.size}:${file.lastModified}`;
+export function resumeKey(knowledgeBaseId: string, file: File, tagNames?: string[]): string {
+  const tagSuffix = tagNames && tagNames.length > 0 ? `:tags=${tagNames.join(",")}` : "";
+  return `${RESUME_PREFIX}${knowledgeBaseId}:${file.name}:${file.size}:${file.lastModified}${tagSuffix}`;
 }
 
-export function createUploadJobs(files: File[]): UploadJob[] {
+export function createUploadJobs(files: File[], tagNames?: string[]): UploadJob[] {
   return files.map((file) => ({
     id: randomUUID(),
     file,
@@ -42,6 +44,7 @@ export function createUploadJobs(files: File[]): UploadJob[] {
     uploadedBytes: 0,
     error: "",
     uploadId: "",
+    tagNames,
   }));
 }
 
@@ -94,8 +97,8 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
     patch(job.id, { status: "running", progress: 0, uploadedBytes: 0, error: "" });
     let session: UploadSession | undefined;
     try {
-      const storedId = job.uploadId || localStorage.getItem(resumeKey(kbId, job.file)) || "";
-      localStorage.removeItem(resumeKey(kbId, job.file));
+      const storedId = job.uploadId || localStorage.getItem(resumeKey(kbId, job.file, job.tagNames)) || "";
+      localStorage.removeItem(resumeKey(kbId, job.file, job.tagNames));
       if (storedId) {
         try {
           const resumed = await getUploadSession(storedId);
@@ -115,9 +118,10 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
           sizeBytes: job.file.size,
           mimeType: job.file.type,
           folderId: currentFolder || undefined,
+          tagNames: job.tagNames && job.tagNames.length > 0 ? job.tagNames : undefined,
         }, `web-${randomUUID()}`);
       }
-      localStorage.setItem(resumeKey(kbId, job.file), session.id);
+      localStorage.setItem(resumeKey(kbId, job.file, job.tagNames), session.id);
       patch(job.id, { uploadId: session.id });
       let parts = session.parts ?? (await getUploadSession(session.id)).parts ?? [];
       if (session.transport === "direct" && parts.some((part) => !part.uploaded && !part.url)) {
@@ -150,7 +154,7 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
         patch(job.id, { uploadedBytes, progress: job.size > 0 ? uploadedBytes / job.size : 0 });
       }
       await completeUploadSession(session.id);
-      localStorage.removeItem(resumeKey(kbId, job.file));
+      localStorage.removeItem(resumeKey(kbId, job.file, job.tagNames));
       patch(job.id, { status: "done", progress: 1, uploadedBytes: job.size });
       await uploaded();
     } catch (cause) {
@@ -174,9 +178,9 @@ export function useUploadQueue(options: { knowledgeBaseId: string; folderId: str
     void runJob(next);
   }, [jobs, runJob, scheduleTick]);
 
-  const enqueue = useCallback((files: File[]) => {
+  const enqueue = useCallback((files: File[], enqueueOptions?: { tagNames?: string[] }) => {
     if (files.length === 0) return;
-    const next = createUploadJobs(files);
+    const next = createUploadJobs(files, enqueueOptions?.tagNames);
     setJobs((current) => [...current, ...next]);
     setOpen(true);
   }, []);

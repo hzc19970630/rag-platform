@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 )
 
@@ -170,6 +171,7 @@ type DocumentStatusView struct {
 	Stages       []models.StageRun      `json:"stages"`
 	ContentReady bool                   `json:"contentReady"`
 	Previewable  bool                   `json:"previewable"`
+	Tags         []TagRef               `json:"tags,omitempty"`
 }
 
 // Preview returns DocumentPreviewV1 for the current version.
@@ -376,12 +378,14 @@ func (s *Service) documentTags(ctx context.Context, tenantID, knowledgeBaseID st
 		Name       string
 	}
 	var rows []row
-	err := s.db.WithContext(ctx).Table("document_tags").
-		Select("document_tags.document_id AS document_id, tags.id AS id, tags.name AS name").
-		Joins("JOIN tags ON tags.id = document_tags.tag_id").
-		Where("document_tags.tenant_id = ? AND document_tags.knowledge_base_id = ? AND document_tags.document_id IN ?", tenantID, knowledgeBaseID, ids).
-		Order("tags.name").
-		Scan(&rows).Error
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Table("document_tags").
+			Select("document_tags.document_id AS document_id, tags.id AS id, tags.name AS name").
+			Joins("JOIN tags ON tags.id = document_tags.tag_id AND tags.tenant_id = document_tags.tenant_id").
+			Where("document_tags.tenant_id = ? AND document_tags.knowledge_base_id = ? AND document_tags.document_id IN ?", tenantID, knowledgeBaseID, ids).
+			Order("tags.name").
+			Find(&rows).Error
+	})
 	if err != nil {
 		return nil, fmt.Errorf("load document tags: %w", err)
 	}
@@ -469,10 +473,19 @@ func (s *Service) Status(ctx context.Context, principal authz.Principal, documen
 			return DocumentStatusView{}, fmt.Errorf("load stages: %w", err)
 		}
 	}
+	var docTags []TagRef
+	if s.db.Migrator().HasTable(&models.Tag{}) && s.db.Migrator().HasTable(&models.DocumentTag{}) {
+		tagMap, err := s.documentTags(ctx, principal.TenantID, document.KnowledgeBaseID, []models.Document{document})
+		if err != nil {
+			return DocumentStatusView{}, err
+		}
+		docTags = tagMap[document.ID]
+	}
 	return DocumentStatusView{
 		Document: document, Version: version, Pipeline: pipeline, Stages: stages,
 		ContentReady: version.Status == StatusEvidenceReady,
 		Previewable:  version.Status != StatusCancelled && version.SourceObjectKey != "",
+		Tags:         docTags,
 	}, nil
 }
 

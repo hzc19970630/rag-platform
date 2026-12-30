@@ -39,6 +39,7 @@ func ConnectorConfig(view datasource.ConnectorConfig) httpapi.ConnectorConfig {
 		MaxItemsPerRun:    view.MaxItemsPerRun,
 		ACLMode:           view.ACLMode,
 		TargetFolderID:    view.TargetFolderID,
+		TargetTagNames:    cloneStrings(view.TargetTagNames),
 	}
 	if view.S3 != nil {
 		out.S3 = &httpapi.S3ConnectorConfig{
@@ -187,6 +188,7 @@ func connectorConfig(view httpapi.ConnectorConfig) datasource.ConnectorConfig {
 		MaxItemsPerRun:    view.MaxItemsPerRun,
 		ACLMode:           view.ACLMode,
 		TargetFolderID:    view.TargetFolderID,
+		TargetTagNames:    cloneStrings(view.TargetTagNames),
 	}
 	if view.S3 != nil {
 		out.S3 = &datasource.S3ConnectorConfig{

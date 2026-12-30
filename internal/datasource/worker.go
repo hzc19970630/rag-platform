@@ -268,6 +268,7 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	result, err := w.ingestion.IngestExternal(ctx, ingestion.ExternalUploadInput{
 		TenantID: exec.connector.TenantID, KnowledgeBaseID: exec.connector.KnowledgeBaseID,
 		DocumentID: stableDocumentID(exec.connector.ID, item.ExternalID), FolderID: strings.TrimSpace(exec.config.TargetFolderID),
+		TagNames: exec.config.TargetTagNames,
 		Filename: filename, Content: file.Content,
 		IdempotencyKey: stableSyncKey(exec.connector.ID, item.ExternalID, file.ContentHash),
 		RequestID:      exec.run.ID, TraceID: exec.run.ID, ActorID: exec.connector.CreatedBy,

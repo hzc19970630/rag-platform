@@ -1,6 +1,8 @@
 import {
   DeleteOutlined,
+  DownloadOutlined,
   FolderOutlined,
+  QuestionCircleOutlined,
   ReloadOutlined,
   SyncOutlined,
   TagsOutlined,
@@ -9,6 +11,7 @@ import {
 import {
   App,
   Button,
+  Dropdown,
   Flex,
   Input,
   Modal,
@@ -18,6 +21,7 @@ import {
   Tag,
   Tooltip,
   Typography,
+  type MenuProps,
   type TableColumnsType,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
@@ -33,12 +37,14 @@ import { FOLDER_ALL, FOLDER_ROOT, FolderTree } from "../../components/FolderTree
 import { FolderTreeSelect } from "../../components/FolderTreeSelect";
 import { LoadingBlock, QueryFallback } from "../../components/QueryFallback";
 import { usePermissions } from "../../session";
+import { FAQ_CSV_TEMPLATE, FAQ_MARKDOWN_TEMPLATE, FAQ_TAG_NAME, triggerTextDownload } from "../../utils/faq";
 import { formatSize, formatTime } from "../../utils/format";
 import { FolderACLModal } from "../settings/FolderACLModal";
 import { UploadQueueModal } from "../upload/UploadQueueModal";
 import { useUploadQueue } from "../upload/useUploadQueue";
 
 const accept = ".pdf,.docx,.xlsx,.csv,.pptx,.wps,.et,.dps,.md,.txt,.html,.htm,.png,.jpg,.jpeg,.webp,.bmp";
+const faqAccept = ".csv,.xlsx,.et,.md,.txt,.docx,.html,.htm,.wps";
 const EMPTY_FOLDERS: Folder[] = [];
 const EMPTY_TAGS: TagView[] = [];
 
@@ -100,6 +106,7 @@ export function KbDocumentsTab({
   const [moveTarget, setMoveTarget] = useState(FOLDER_ROOT);
   const [replacing, setReplacing] = useState("");
   const uploadRef = useRef<HTMLInputElement>(null);
+  const faqUploadRef = useRef<HTMLInputElement>(null);
   const replaceRef = useRef<HTMLInputElement>(null);
   const replaceTarget = useRef("");
   const folders = useFolders(knowledgeBaseId).data ?? EMPTY_FOLDERS;
@@ -328,6 +335,35 @@ export function KbDocumentsTab({
     if (files.length > 0) uploadQueue.enqueue(files);
   }
 
+  function uploadFaq(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []);
+    event.target.value = "";
+    if (files.length > 0) uploadQueue.enqueue(files, { tagNames: [FAQ_TAG_NAME] });
+  }
+
+  const faqMenuItems: MenuProps["items"] = [
+    {
+      key: "upload-faq",
+      icon: <UploadOutlined />,
+      label: t("knowledgeBase.importFaqFiles"),
+      disabled: !canWriteCurrent,
+      onClick: () => faqUploadRef.current?.click(),
+    },
+    { type: "divider" },
+    {
+      key: "template-csv",
+      icon: <DownloadOutlined />,
+      label: t("knowledgeBase.downloadFaqCsvTemplate"),
+      onClick: () => triggerTextDownload("faq-template.csv", FAQ_CSV_TEMPLATE, "text/csv;charset=utf-8"),
+    },
+    {
+      key: "template-md",
+      icon: <DownloadOutlined />,
+      label: t("knowledgeBase.downloadFaqMdTemplate"),
+      onClick: () => triggerTextDownload("faq-template.md", FAQ_MARKDOWN_TEMPLATE, "text/markdown;charset=utf-8"),
+    },
+  ];
+
   async function replace(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
@@ -483,9 +519,16 @@ export function KbDocumentsTab({
               {canWriteAnywhere && (
                 <>
                   {canWriteCurrent ? (
-                    <Button size="small" shape="round" type="primary" icon={<UploadOutlined />} onClick={() => uploadRef.current?.click()}>
-                      {t("knowledgeBase.upload")}
-                    </Button>
+                    <>
+                      <Dropdown menu={{ items: faqMenuItems }} trigger={["click"]}>
+                        <Button size="small" shape="round" icon={<QuestionCircleOutlined />} data-testid="import-faq-btn">
+                          {t("knowledgeBase.importFaq")}
+                        </Button>
+                      </Dropdown>
+                      <Button size="small" shape="round" type="primary" icon={<UploadOutlined />} onClick={() => uploadRef.current?.click()}>
+                        {t("knowledgeBase.upload")}
+                      </Button>
+                    </>
                   ) : (
                     <Tooltip title={t("folder.selectWritableFolderToUpload")}>
                       <Button size="small" shape="round" type="primary" icon={<UploadOutlined />} disabled>
@@ -497,6 +540,7 @@ export function KbDocumentsTab({
                     <Button size="small" shape="round" onClick={() => uploadQueue.setOpen(true)}>{t("upload.title")}</Button>
                   )}
                   <input ref={uploadRef} data-testid="document-upload-input" type="file" accept={accept} multiple hidden onChange={(event) => void upload(event)} />
+                  <input ref={faqUploadRef} data-testid="faq-upload-input" type="file" accept={faqAccept} multiple hidden onChange={(event) => void uploadFaq(event)} />
                   <input ref={replaceRef} data-testid="document-replace-input" type="file" accept={accept} hidden onChange={(event) => void replace(event)} />
                 </>
               )}

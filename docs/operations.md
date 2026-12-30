@@ -730,3 +730,17 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 - **数据保留策略配置**：`GET/PUT /api/v1/retention-policies` 支持配置租户默认与知识库级 `retentionDays`（0 继承 `DOCUMENT_RETENTION_DAYS`）、`autoExpireDays`（0 关闭）以及到期动作 `delete`（彻底删除）或 `keep_metadata_only`（删除原文件/解析对象、切片、证据包与向量索引，保留 `documents`/`document_versions` 元数据并标记 `metadata_only=true`，禁止恢复为在线正文）。
 - **异步 eDiscovery 导出与短期链接**：`POST /api/v1/ediscovery/exports` 强制限定至少一个范围条件（`legalHoldId`/`caseNumber`/`custodian`/`knowledgeBaseId`/`documentIds`），经 `authz.BuildScope` + `FilterReadable` 排除一切未授权文档后由 Worker 异步打包 ZIP（含 `scope_declaration.json`、`metadata/{documents,versions,citations,audit_logs}.jsonl`、`files/...`、`parsed/...`、`manifest.json` 及可供 `sha256sum -c` 逐文件校验的 `manifest.sha256`）。通过 `POST /api/v1/ediscovery/exports/:id/download-link` 签发与操作人、租户及导出 ID 绑定的短期 HMAC 下载链接（`EDISCOVERY_DOWNLOAD_TTL_SECONDS`，默认 `300` 秒；归档有效期 `EDISCOVERY_EXPORT_TTL_HOURS`，默认 `24` 小时，到期后由 Worker 维护循环自动清理）。
 - **实栈验收命令**：`make b32-acceptance`（`scripts/b32_acceptance.sh`，隔离 PostgreSQL + Redis + MinIO + API + Worker + `TENANT_RLS_MODE=enforce`）。
+
+## 25. 标准问答 FAQ 证据条目（B26）
+
+- **不新增独立知识库类型与顶层路由**：标准问答作为普通文档存放在现有知识库中，通过知识库级 **`faq` 标签**（不区分大小写，与 `tags` 唯一名规则一致）归类并触发结构化问答成对切分；未带 `faq` 标签的文档行为保持 100% 不变。
+- **支持格式与 $O(n)$ 成对切分**：
+  - **表格类（`.csv` / `.xlsx` / `.et` 及 Word/HTML 内嵌问答表）**：自动识别中英文标准列（`问题`/`question`、`答案`/`answer`，及可选 `相似问`/`similar_questions`、`关键词`/`keywords`、`分类`/`category`），按行生成 `1:1` 父子证据块（`source_path=faq:pair:<N>!sheet:<sheet>!row:<row>`、`index_role=both`、`table_asset_id=NULL`），不生成多余的 `TableAsset` 列式表。
+  - **文本/Markdown 显式 Q/A（`.md` / `.txt` / `.docx` / `.pdf` / `.html` / `.wps`）**：单遍状态机识别 `Q:`/`Q1:`/`问：` 与 `A:`/`A1:`/`答：`，支持多行答案、代码块保护、`相似问：`与`关键词：`行。
+  - **标题即问题兜底**：未命中上述两类模式时，将 Markdown/文档叶子级标题与紧随正文配对；仍无结构化对时平滑降级回标准 `RuneChunker` 切分。
+  - **超长答案保护**：单条问答超过长度阈值时使用知识库 `RuneChunker` 切分答案，并在每个子块保留 `问题：<Q>` 前缀与 `#part<k>` 定位，同时受 `EMBEDDING_MAX_CHUNKS_PER_DOCUMENT` 预算保护。
+- **导入、检索、修订与导出闭环**：
+  - **导入（零竞态）**：单次上传 `POST /api/v1/knowledge-bases/:id/documents`（可选表单字段 `tag_ids`、`tag_names`）、B30 分片续传 `POST /api/v1/knowledge-bases/:id/uploads`（可选 `tagIds`/`tagNames`，持久化于 `upload_sessions.tag_ids`，迁移 `0059_b26_upload_session_tags`）与 B7b 数据源连接器（`config.targetTagNames`，如 `["faq"]`）均在入库注册事务内原子绑定标签；既有文档事后补打 `faq` 标签后执行「重新处理（Reparse）」即可切换为 FAQ 切分。
+  - **检索与问答护栏**：FAQ 证据块以 `evidenceKind=faq_pair` 作为一等证据进入 BM25 + 向量混合检索、引用校验与 M3 拒答；`ChunkExpander` 自动跳过 `faq:` 片段的相邻兄弟块扩展，避免无关问答污染上下文；`POST /api/v1/search` 与 `POST /api/v1/sessions/:id/messages` 均支持可选 `tagIds` 过滤（携带 `tagIds` 时问答禁用未按标签过滤的 `tableFallback`/工具表旁路），且始终与租户 RLS、知识库及目录/部门 ACL 取交集，绝不扩大权限。
+  - **单条修订与导出**：因 `table_asset_id` 为空，每条 FAQ 天然支持 B24 不可变分块修订与单块局部重嵌入；文档详情页除原文件下载（`GET /documents/:id/preview`）外，还复用 `/documents/:id/chunks` 提供最新修订的 UTF-8 BOM CSV 与 Markdown 导出（可无损往返重导入）。
+- **实栈验收命令**：`make b26-acceptance`（`scripts/b26_acceptance.sh`）。

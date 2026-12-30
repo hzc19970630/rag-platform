@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 )
@@ -86,31 +87,72 @@ func ConnectorTypes() []string {
 	return types
 }
 
+const (
+	maxConnectorTargetTags   = 10
+	maxConnectorTagNameRunes = 64
+)
+
+// normalizeTargetTagNames validates and case-insensitively deduplicates
+// connector-level document tags (e.g. ["faq"]) in O(T).
+func normalizeTargetTagNames(values []string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if utf8.RuneCountInString(name) > maxConnectorTagNameRunes {
+			return nil, apperror.Invalidf("targetTagNames entry must be at most %d characters", maxConnectorTagNameRunes)
+		}
+		key := strings.ToLower(name)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, name)
+	}
+	if len(out) > maxConnectorTargetTags {
+		return nil, apperror.Invalidf("at most %d targetTagNames are allowed", maxConnectorTargetTags)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 // normalizeCommonConfig validates the source-agnostic fields shared across all
-// connector types in O(1).
-func normalizeCommonConfig(input ConnectorConfig, maxItemsPerRun int) (float64, int, string, string, error) {
+// connector types in O(1) + O(T).
+func normalizeCommonConfig(input ConnectorConfig, maxItemsPerRun int) (float64, int, string, string, []string, error) {
 	if input.RequestsPerSecond < 0 || input.RequestsPerSecond > 50 {
-		return 0, 0, "", "", apperror.Invalidf("requests per second must be between 0 and 50")
+		return 0, 0, "", "", nil, apperror.Invalidf("requests per second must be between 0 and 50")
 	}
 	maxItems := input.MaxItemsPerRun
 	if maxItems == 0 {
 		maxItems = min(maxItemsPerRun, defaultMaxItemsPerRun)
 	}
 	if maxItems < 1 || maxItems > maxItemsPerRun {
-		return 0, 0, "", "", apperror.Invalidf("max items per run must be between 1 and %d", maxItemsPerRun)
+		return 0, 0, "", "", nil, apperror.Invalidf("max items per run must be between 1 and %d", maxItemsPerRun)
 	}
 	aclMode := strings.TrimSpace(input.ACLMode)
 	if aclMode == "" {
 		aclMode = ACLModeKnowledgeBase
 	}
 	if aclMode != ACLModeKnowledgeBase {
-		return 0, 0, "", "", apperror.Invalidf("unsupported ACL mode")
+		return 0, 0, "", "", nil, apperror.Invalidf("unsupported ACL mode")
 	}
 	targetFolderID := strings.TrimSpace(input.TargetFolderID)
 	if len(targetFolderID) > 64 {
-		return 0, 0, "", "", apperror.Invalidf("targetFolderId must be at most 64 characters")
+		return 0, 0, "", "", nil, apperror.Invalidf("targetFolderId must be at most 64 characters")
 	}
-	return input.RequestsPerSecond, maxItems, aclMode, targetFolderID, nil
+	targetTagNames, err := normalizeTargetTagNames(input.TargetTagNames)
+	if err != nil {
+		return 0, 0, "", "", nil, err
+	}
+	return input.RequestsPerSecond, maxItems, aclMode, targetFolderID, targetTagNames, nil
 }
 
 // HTTPManifestConnector fetches an allow-listed HTTP JSON manifest and its
@@ -123,7 +165,7 @@ func (HTTPManifestConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerR
 	if _, err := ParseManifestURL(input.ManifestURL); err != nil {
 		return ConnectorConfig{}, err
 	}
-	rps, maxItems, aclMode, targetFolderID, err := normalizeCommonConfig(input, maxItemsPerRun)
+	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
@@ -133,6 +175,7 @@ func (HTTPManifestConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerR
 		MaxItemsPerRun:    maxItems,
 		ACLMode:           aclMode,
 		TargetFolderID:    targetFolderID,
+		TargetTagNames:    targetTagNames,
 	}, nil
 }
 

@@ -27,6 +27,8 @@ func RegisterUploadRoutes(protected *gin.RouterGroup, cfg config.Config, deps In
 			KnowledgeBaseID: c.Param("id"),
 			DocumentID:      input.DocumentID,
 			FolderID:        input.FolderID,
+			TagIDs:          input.TagIDs,
+			TagNames:        input.TagNames,
 			Filename:        input.Filename,
 			MimeType:        input.MimeType,
 			SizeBytes:       input.SizeBytes,

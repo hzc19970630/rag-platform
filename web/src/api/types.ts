@@ -128,7 +128,7 @@ export type DocumentIndexEstimate = DeepRequired<Schemas["DocumentIndexEstimate"
 
 export type DocumentStatus = Omit<
   DeepRequired<Schemas["DocumentStatus"]>,
-  "document" | "version" | "pipeline" | "stages"
+  "document" | "version" | "pipeline" | "stages" | "tags"
 > & {
   document: WithOptional<
     Pick<
@@ -146,6 +146,7 @@ export type DocumentStatus = Omit<
     "errorCode"
   >;
   stages: StageRun[];
+  tags?: Pick<DeepRequired<Schemas["DocumentTagRef"]>, "id" | "name">[];
 };
 
 export type DocumentSummary = Omit<

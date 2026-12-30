@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **B26 标准问答 FAQ 证据条目**:
+  - 复用既有标准知识库、标签与入库/连接器/预览链路（不新增 FAQ 知识库类型与顶层路由）：新增迁移 `0059_b26_upload_session_tags` 为 `upload_sessions` 增加 `tag_ids JSONB` 列，在直传上传（`tag_ids`/`tag_names`）、B30 分片上传会话（`tagIds`/`tagNames`）与 B7b 数据源连接器（`config.targetTagNames`）事务内原子绑定标签（自动创建缺失知识库标签），并在 `GET /documents/:id` 与 `GET /documents/:id/status` 返回文档标签。
+  - 新增严格 $O(n)$ FAQ 成对切分器 [internal/ingestion/faq_chunker.go](internal/ingestion/faq_chunker.go)：当文档带有 `faq` 标签（大小写无关）时自动解析表格型（CSV/XLSX/ET/Markdown 表格，支持转义 `\|` 与空列，且跳过 FAQ 表生成冗余 `TableAsset`）、显式 `Q:/A:` / `问：/答：` 状态机与 Markdown 标题问答三类结构，产出 `source_path=faq:pair:...` 一等证据条目（`index_role=both`、`table_asset_id=NULL`），可完整进入混合检索、引用校验、M3 拒答与 B24 不可变分块修订；解析为 0 条时自动回退标准 `RuneChunker`。
+  - 检索与问答支持：在 [internal/retrieval](internal/retrieval) 暴露 `evidenceKind=faq_pair`，并在 [planner.go](internal/retrieval/planner.go) 与 [retrieval_channels.go](internal/knowledgeprojection/retrieval_channels.go) 中对带 `tagIds` 的查询保持纯证据通道以防止未打标 Wiki/图谱投影绕过标签过滤；在 [internal/platform/search/expand.go](internal/platform/search/expand.go) 跳过 `faq:` 片段双向邻块扩展与单段 FAQ 父块回补（防止跨问答串味及 B24 修订后拉回旧父块）；在 [internal/conversation](internal/conversation) 问答入口新增可选 `tagIds` 过滤（严守既有租户/知识库/文件夹 ACL 边界，仅在授权范围内收窄，带标签过滤时关闭无标签表兜底与 toolMode）。
+  - 契约与前端体验：同步 OpenAPI、`sdk/typescript` 与 `web/src/api/generated.ts`；新增 [web/src/utils/faq.ts](web/src/utils/faq.ts) 与测试；在文档列表新增「导入 FAQ」（含 CSV/Markdown 模板下载，复用 B30 上传队列）、文档详情页新增 FAQ 问答卡片视图、B24 修订编辑与最新修订 CSV/Markdown 导出、聊天面板新增可选知识库标签过滤、数据源设置新增默认标签配置；同步 [docs/operations.md](docs/operations.md) §25 与隔离实栈验收脚本 [scripts/b26_acceptance.sh](scripts/b26_acceptance.sh)（`make b26-acceptance`）。
+
+### Fixed
+
+- 修复 [internal/platform/vector/search.go](internal/platform/vector/search.go) 中 `vectorTagFilter` 缺少尾随换行符导致带 `tagIds` 向量召回拼接出 `$NORDER BY`（PostgreSQL `SQLSTATE 42601`）的既有缺陷，并补充回归单测。
+- 修复 [internal/ingestion/preview.go](internal/ingestion/preview.go)（`documentTags`）与 [internal/ingestion/tags.go](internal/ingestion/tags.go)（`hasFAQTag`）在 `TENANT_RLS_MODE=enforce` 下因独立 `.Scan()` 未包裹在 `tenantdb.InTx` 中而未设置 `app.tenant_id` 导致标签查询静默返回空结果的缺陷。
+
 ## [0.15.0] - 2026-12-30
 
 ### Added

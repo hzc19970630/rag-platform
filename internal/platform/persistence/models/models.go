@@ -299,6 +299,7 @@ type UploadSession struct {
 	DocumentID        string     `gorm:"size:64;not null" json:"documentId"`
 	VersionID         string     `gorm:"size:64;not null" json:"versionId"`
 	FolderID          string     `gorm:"size:64" json:"folderId,omitempty"`
+	TagIDs            string     `gorm:"column:tag_ids;type:jsonb;not null;default:'[]'" json:"-"`
 	Filename          string     `gorm:"size:512;not null" json:"filename"`
 	MimeType          string     `gorm:"size:128;not null" json:"mimeType"`
 	SizeBytes         int64      `gorm:"not null" json:"sizeBytes"`

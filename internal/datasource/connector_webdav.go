@@ -52,7 +52,7 @@ func (WebDAVConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int
 	if input.WebDAV == nil {
 		return ConnectorConfig{}, apperror.Invalidf("webdav configuration is required for webdav connector")
 	}
-	rps, maxItems, aclMode, targetFolderID, err := normalizeCommonConfig(input, maxItemsPerRun)
+	rps, maxItems, aclMode, targetFolderID, targetTagNames, err := normalizeCommonConfig(input, maxItemsPerRun)
 	if err != nil {
 		return ConnectorConfig{}, err
 	}
@@ -83,6 +83,7 @@ func (WebDAVConnector) NormalizeConfig(input ConnectorConfig, maxItemsPerRun int
 		MaxItemsPerRun:    maxItems,
 		ACLMode:           aclMode,
 		TargetFolderID:    targetFolderID,
+		TargetTagNames:    targetTagNames,
 		WebDAV: &WebDAVConfig{
 			BaseURL:              strings.TrimRight(baseURL.String(), "/"),
 			RootPath:             rootPath,

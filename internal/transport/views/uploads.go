@@ -11,6 +11,7 @@ func UploadSession(result ingestion.UploadSessionResult) httpapi.UploadSessionVi
 		ID:              session.ID,
 		KnowledgeBaseID: session.KnowledgeBaseID,
 		DocumentID:      session.DocumentID,
+		TagIDs:          ingestion.DecodeUploadSessionTagIDs(session.TagIDs),
 		Filename:        session.Filename,
 		SizeBytes:       session.SizeBytes,
 		PartSize:        session.PartSize,

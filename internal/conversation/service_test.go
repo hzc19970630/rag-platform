@@ -329,3 +329,13 @@ func TestCoverageInstructionWarnsAboutSummaryAndSampledSheets(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeAskTagIDsAndLimit(t *testing.T) {
+	got := normalizeAskTagIDs([]string{" tag-faq ", "", "tag-faq", "tag-hr"})
+	if len(got) != 2 || got[0] != "tag-faq" || got[1] != "tag-hr" {
+		t.Fatalf("unexpected normalized tags: %v", got)
+	}
+	if normalizeAskTagIDs([]string{" ", ""}) != nil {
+		t.Fatalf("empty tag inputs must normalize to nil")
+	}
+}

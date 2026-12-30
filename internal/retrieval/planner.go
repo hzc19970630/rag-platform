@@ -56,6 +56,12 @@ func (p AdaptivePlanner) Plan(ctx context.Context, input PlanInput) (QueryPlan, 
 	if !input.Strategy.WikiEnabled && !input.Strategy.GraphEnabled {
 		return plan, nil
 	}
+	// Derived wiki and relation projections are KB-scoped and do not carry
+	// document-tag filters; stay on evidence-only channels whenever tagIds
+	// narrows the query so untagged documents cannot bypass tag scope.
+	if len(input.Query.TagIDs) > 0 {
+		return plan, nil
+	}
 	intent := classifyQueryIntent(input.Query.Query)
 	if intent == IntentFact {
 		return plan, nil

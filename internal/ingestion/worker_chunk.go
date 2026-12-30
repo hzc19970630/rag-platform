@@ -312,10 +312,35 @@ func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 	if version.IndexMode != "" {
 		documentMode = version.IndexMode
 	}
-	indexMode := resolveIndexMode(documentMode, normalized.Blocks)
-	blockAsset, assets := buildTableAssets(version, normalized.Blocks, normalized.Sheets)
+	isFAQ, err := hasFAQTag(ctx, w.db, version.TenantID, version.KnowledgeBaseID, version.DocumentID)
+	if err != nil {
+		return err
+	}
+	var extracted faqExtraction
+	if isFAQ {
+		extracted = extractFAQFromBlocks(normalized.Blocks)
+		if len(extracted.pairs) == 0 {
+			slog.Info("faq_chunking_fallback_standard", "document_id", version.DocumentID, "document_version_id", version.ID)
+		}
+	}
+
+	tableBlocks := normalized.Blocks
+	tableSheets := normalized.Sheets
+	coverageDoc := normalized
+	if len(extracted.pairs) > 0 {
+		tableBlocks = filterNonFAQTableBlocks(normalized.Blocks, extracted.consumedBlocks)
+		tableSheets = filterNonFAQSheets(normalized.Sheets, extracted.consumedSheets)
+		coverageDoc.Sheets = tableSheets
+		if len(tableSheets) == 0 {
+			coverageDoc.StorageMode = StorageModeFull
+			coverageDoc.Truncated = false
+		}
+	}
+
+	indexMode := resolveIndexMode(documentMode, tableBlocks)
+	blockAsset, assets := buildTableAssets(version, tableBlocks, tableSheets)
 	applyMaterialize(assets, normalized.Materialize)
-	profile := tableProfile(normalized.Blocks)
+	profile := tableProfile(tableBlocks)
 	assetByID := make(map[string]models.TableAsset, len(assets))
 	for index := range assets {
 		assets[index].IndexMode = resolveSheetIndexMode(documentMode, assets[index], profile)
@@ -325,27 +350,32 @@ func (w *PipelineWorker) chunk(ctx context.Context, task Task) error {
 		indexMode = aggregateAssetMode(assets, indexMode)
 	}
 
-	rows := make([]chunkRow, 0, len(normalized.Blocks)*2)
 	emittedSummary := map[string]bool{}
 	coverage := newChunkCoverage()
-	childOrdinal := 0
-	for blockIndex, block := range normalized.Blocks {
-		assetID := blockAsset[blockIndex]
-		parentID := stableID("parent", version.ID, fmt.Sprint(blockIndex), block.Text)
-		rows = append(rows, chunkRow{ID: parentID, Content: block.Text, ContentHash: hashString(block.Text), HeadingPath: block.HeadingPath, PageNumber: block.PageNumber, SourcePath: block.SourcePath, StartOffset: block.StartOffset, EndOffset: block.EndOffset, Ordinal: blockIndex, IndexRole: IndexRoleBoth, TableAssetID: assetID})
-		for _, item := range planBlockChunks(block, assetByID[assetID], indexMode, chunker, emittedSummary, &coverage) {
-			if item.content == "" {
-				continue
+	var rows []chunkRow
+	if len(extracted.pairs) > 0 {
+		rows = buildFAQChunkRows(version, normalized.Blocks, extracted, blockAsset, assetByID, indexMode, chunker, emittedSummary, &coverage)
+	} else {
+		rows = make([]chunkRow, 0, len(normalized.Blocks)*2)
+		childOrdinal := 0
+		for blockIndex, block := range normalized.Blocks {
+			assetID := blockAsset[blockIndex]
+			parentID := stableID("parent", version.ID, fmt.Sprint(blockIndex), block.Text)
+			rows = append(rows, chunkRow{ID: parentID, Content: block.Text, ContentHash: hashString(block.Text), HeadingPath: block.HeadingPath, PageNumber: block.PageNumber, SourcePath: block.SourcePath, StartOffset: block.StartOffset, EndOffset: block.EndOffset, Ordinal: blockIndex, IndexRole: IndexRoleBoth, TableAssetID: assetID})
+			for _, item := range planBlockChunks(block, assetByID[assetID], indexMode, chunker, emittedSummary, &coverage) {
+				if item.content == "" {
+					continue
+				}
+				sourcePath := block.SourcePath
+				if item.sourcePath != "" {
+					sourcePath = item.sourcePath
+				}
+				rows = append(rows, chunkRow{ID: stableID("chunk", version.ID, fmt.Sprint(childOrdinal), item.content), ParentID: parentID, Content: item.content, ContentHash: hashString(item.content), HeadingPath: block.HeadingPath, PageNumber: block.PageNumber, SourcePath: sourcePath, StartOffset: block.StartOffset, EndOffset: block.EndOffset, Ordinal: childOrdinal, IndexRole: item.role, TableAssetID: assetID})
+				childOrdinal++
 			}
-			sourcePath := block.SourcePath
-			if item.sourcePath != "" {
-				sourcePath = item.sourcePath
-			}
-			rows = append(rows, chunkRow{ID: stableID("chunk", version.ID, fmt.Sprint(childOrdinal), item.content), ParentID: parentID, Content: item.content, ContentHash: hashString(item.content), HeadingPath: block.HeadingPath, PageNumber: block.PageNumber, SourcePath: sourcePath, StartOffset: block.StartOffset, EndOffset: block.EndOffset, Ordinal: childOrdinal, IndexRole: item.role, TableAssetID: assetID})
-			childOrdinal++
 		}
 	}
-	coverage.finalize(normalized, assets)
+	coverage.finalize(coverageDoc, assets)
 	if len(rows) == 0 {
 		return apperror.Terminalf("empty_document", "chunker returned no chunks")
 	}

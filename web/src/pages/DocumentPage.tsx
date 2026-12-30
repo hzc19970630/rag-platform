@@ -1,4 +1,4 @@
-import { ArrowLeftOutlined, CopyOutlined, EditOutlined, EyeOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
+import { ArrowLeftOutlined, CopyOutlined, DownloadOutlined, EditOutlined, EyeOutlined, FileSearchOutlined, HistoryOutlined, ReloadOutlined, SyncOutlined } from "@ant-design/icons";
 import { Alert, App, Button, Card, Collapse, Drawer, Flex, Input, Modal, Space, Table, Tag, Typography, type TableColumnsType } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
 import { startTransition, useEffect, useState } from "react";
@@ -14,7 +14,7 @@ import {
   useDocumentStatus,
   useDocumentVersions,
 } from "../api/hooks";
-import type { ChunkView, DocumentVersionView } from "../api/types";
+import type { ChunkPage, ChunkView, DocumentVersionView } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { IndexCoverageCard } from "../features/documents/IndexCoverageCard";
 import { OcrReviewDrawer } from "../features/documents/OcrReviewDrawer";
@@ -24,6 +24,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { usePermissions } from "../session";
 import { copyTextToClipboard } from "../utils/clipboard";
 import { documentFailureText, documentStageLabel, documentStatusLabel } from "../utils/enums";
+import { buildFaqCsv, buildFaqMarkdown, hasFaqTag, isFaqChunk, parseFaqChunkContent, triggerTextDownload } from "../utils/faq";
 import { formatSize, formatTime } from "../utils/format";
 
 export function DocumentPage() {
@@ -135,6 +136,36 @@ export function DocumentPage() {
   }
   const [restoring, setRestoring] = useState("");
   const [reparsing, setReparsing] = useState(false);
+  const [exportingFaq, setExportingFaq] = useState<"" | "csv" | "md">("");
+
+  async function exportFaq(format: "csv" | "md") {
+    if (!documentId || exportingFaq) return;
+    setExportingFaq(format);
+    try {
+      const allChunks: ChunkView[] = [];
+      let cursor = 0;
+      let hasMore = true;
+      let guard = 0;
+      while (hasMore && guard < 100) {
+        guard += 1;
+        const page = await api<ChunkPage>(`/documents/${encodeURIComponent(documentId)}/chunks?cursor=${cursor}&limit=200`);
+        allChunks.push(...page.items);
+        hasMore = Boolean(page.hasMore && page.nextCursor > cursor);
+        cursor = page.nextCursor;
+      }
+      const stem = (status.data?.document.filename || "faq").replace(/\.[^.]+$/, "");
+      if (format === "csv") {
+        triggerTextDownload(`${stem}-faq.csv`, buildFaqCsv(allChunks), "text/csv;charset=utf-8");
+      } else {
+        triggerTextDownload(`${stem}-faq.md`, buildFaqMarkdown(allChunks), "text/markdown;charset=utf-8");
+      }
+      message.success(t("document.faqExportSuccess"));
+    } catch (cause) {
+      message.error(cause instanceof Error ? cause.message : t("document.faqExportFailed"));
+    } finally {
+      setExportingFaq("");
+    }
+  }
 
   if (status.isLoading) return <LoadingBlock variant="detail" />;
   if (status.error) return <QueryFallback error={status.error} retry={() => void status.refetch()} />;
@@ -220,6 +251,7 @@ export function DocumentPage() {
   ];
 
   const chunkItems = chunks.data?.pages.flatMap((page) => page.items) ?? [];
+  const hasFaqChunks = chunkItems.some(isFaqChunk);
   const currentVersion = versions.data?.items.find((version) => version.current);
   const supportsOcrReview = isVisualPagedDocument(data.document.filename, data.document.mimeType);
 
@@ -255,6 +287,11 @@ export function DocumentPage() {
       <Card className="detail-card" title={t("document.status")}>
         <Space size={8} wrap>
           <DocumentStatusBadge status={data.version.status} />
+          {(data.tags ?? []).map((tag) => (
+            <Tag key={tag.id} color={tag.name.trim().toLowerCase() === "faq" ? "purple" : "blue"}>
+              {tag.name}
+            </Tag>
+          ))}
           {!data.contentReady && data.version.status !== "FAILED" && (
             <Typography.Text type="secondary">{t("document.processing")}</Typography.Text>
           )}
@@ -412,7 +449,50 @@ export function DocumentPage() {
             )}
           </Card>
 
-          <Card className="detail-card" title={t("document.chunks")} extra={<Tag className="tabular-nums">{t("document.chunkCount", { count: chunkItems.length })}</Tag>}>
+          <Card
+            className="detail-card"
+            title={hasFaqChunks ? t("document.faqEntries") : t("document.chunks")}
+            extra={(
+              <Space size={6} wrap>
+                {hasFaqChunks && (
+                  <>
+                    <Button
+                      size="small"
+                      icon={<DownloadOutlined />}
+                      loading={exportingFaq === "csv"}
+                      onClick={() => void exportFaq("csv")}
+                      data-testid="export-faq-csv-btn"
+                    >
+                      {t("document.exportFaqCsv")}
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={<DownloadOutlined />}
+                      loading={exportingFaq === "md"}
+                      onClick={() => void exportFaq("md")}
+                      data-testid="export-faq-md-btn"
+                    >
+                      {t("document.exportFaqMd")}
+                    </Button>
+                  </>
+                )}
+                <Tag className="tabular-nums">{t("document.chunkCount", { count: chunkItems.length })}</Tag>
+              </Space>
+            )}
+          >
+            {hasFaqTag(data.tags) && !chunks.isLoading && chunkItems.length > 0 && !hasFaqChunks && (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 12 }}
+                title={t("document.faqReparseHint")}
+                action={canWrite ? (
+                  <Button size="small" loading={reparsing} onClick={() => void reparse()}>
+                    {t("document.reparse")}
+                  </Button>
+                ) : undefined}
+              />
+            )}
             {chunks.isLoading && <LoadingBlock variant="list" />}
             {chunks.error && <QueryFallback error={chunks.error} retry={() => void chunks.refetch()} />}
             {!chunks.isLoading && chunkItems.length === 0 && <Alert type="info" showIcon title={t("document.noChunks")} />}
@@ -421,6 +501,7 @@ export function DocumentPage() {
                 {chunkItems.map((chunk) => {
                   const isParent = chunk.parentId === "";
                   const rev = chunk.currentRevision || chunk.chunkRevision || 1;
+                  const faqParsed = isFaqChunk(chunk) ? parseFaqChunkContent(chunk.content, chunk.headingPath, chunk.sourcePath) : null;
                   const itemClass = [
                     "chunk",
                     isParent ? "chunk-parent" : "chunk-child",
@@ -432,8 +513,11 @@ export function DocumentPage() {
                         <Flex justify="space-between" align="center" gap={8} wrap="wrap">
                           <Space size={8} wrap className="chunk-meta-row">
                             <span className="chunk-ordinal">#{chunk.ordinal}</span>
+                            {faqParsed && <Tag color="purple">{t("document.faqBadge")}</Tag>}
                             <Typography.Text type="secondary">
-                              {t("document.position", { page: chunk.pageNumber })} · {chunk.headingPath || t("document.noHeading")}
+                              {faqParsed
+                                ? (faqParsed.category || chunk.sourcePath)
+                                : `${t("document.position", { page: chunk.pageNumber })} · ${chunk.headingPath || t("document.noHeading")}`}
                             </Typography.Text>
                             <Tag color={isParent ? undefined : rev > 1 ? "blue" : undefined} className="tabular-nums">
                               {t("document.revisionTag", { revision: rev })}
@@ -455,7 +539,32 @@ export function DocumentPage() {
                             )}
                           </Space>
                         </Flex>
-                        <Typography.Paragraph className="chunk-text">{chunk.content}</Typography.Paragraph>
+                        {faqParsed ? (
+                          <div style={{ marginTop: 8 }}>
+                            <Typography.Text strong style={{ display: "block", marginBottom: 4 }}>
+                              {`Q: ${faqParsed.question}`}
+                            </Typography.Text>
+                            {(faqParsed.similarQuestions || faqParsed.keywords) && (
+                              <Space size={6} wrap style={{ marginBottom: 6 }}>
+                                {faqParsed.similarQuestions && (
+                                  <Typography.Text type="secondary" style={{ fontSize: "0.85em" }}>
+                                    {`${t("document.faqSimilarQuestions")}: ${faqParsed.similarQuestions}`}
+                                  </Typography.Text>
+                                )}
+                                {faqParsed.keywords && (
+                                  <Typography.Text type="secondary" style={{ fontSize: "0.85em" }}>
+                                    {`${t("document.faqKeywords")}: ${faqParsed.keywords}`}
+                                  </Typography.Text>
+                                )}
+                              </Space>
+                            )}
+                            <Typography.Paragraph className="chunk-text" style={{ marginBottom: 0 }}>
+                              {faqParsed.answer}
+                            </Typography.Paragraph>
+                          </div>
+                        ) : (
+                          <Typography.Paragraph className="chunk-text">{chunk.content}</Typography.Paragraph>
+                        )}
                       </div>
                     </li>
                   );

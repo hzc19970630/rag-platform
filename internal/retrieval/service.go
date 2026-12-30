@@ -448,6 +448,8 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 
 func evidenceKind(sourcePath string) string {
 	switch {
+	case strings.HasPrefix(sourcePath, "faq:"):
+		return EvidenceKindFAQ
 	case strings.Contains(sourcePath, "!summary"):
 		return EvidenceKindSummary
 	case strings.Contains(sourcePath, "!truncated"):

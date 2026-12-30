@@ -97,10 +97,11 @@ type Answer struct {
 	TenantID        string `json:"tenant_id"`
 	SubjectID       string `json:"subject_id"`
 	ConversationID  string `json:"conversation_id"`
-	RequestID       string `json:"request_id"`
-	SessionOverride string `json:"session_override,omitempty"`
-	TimeoutSeconds  int    `json:"timeout_seconds,omitempty"`
-	TraceParent     string `json:"trace_parent,omitempty"`
+	RequestID       string   `json:"request_id"`
+	SessionOverride string   `json:"session_override,omitempty"`
+	TagIDs          []string `json:"tag_ids,omitempty"`
+	TimeoutSeconds  int      `json:"timeout_seconds,omitempty"`
+	TraceParent     string   `json:"trace_parent,omitempty"`
 }
 
 // EmbeddingMigration asks a worker to advance one managed embedding migration.

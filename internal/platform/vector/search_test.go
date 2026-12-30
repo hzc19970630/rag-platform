@@ -110,4 +110,7 @@ func TestTagFilterUsesAllMatchSubquery(t *testing.T) {
 	if strings.Count(vectorTagFilter, "?") != 3 {
 		t.Fatalf("tag filter expects tenant, tag list and count placeholders, got %q", vectorTagFilter)
 	}
+	if !strings.HasSuffix(vectorTagFilter, "\n") {
+		t.Fatalf("tag filter must end with newline before ORDER BY so postgres does not see '?ORDER', got %q", vectorTagFilter)
+	}
 }

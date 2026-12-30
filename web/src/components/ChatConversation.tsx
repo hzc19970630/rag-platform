@@ -13,6 +13,7 @@ import {
   Empty,
   Flex,
   Input,
+  Select,
   Space,
   Spin,
   Tag,
@@ -25,7 +26,7 @@ import { randomUUID } from "../utils/uuid";
 import { useNavigate } from "react-router-dom";
 import { streamAnswer, type AnswerStreamPhase } from "../api/answerStream";
 import { api, jsonInit } from "../api/client";
-import { queryKeys, useMessages } from "../api/hooks";
+import { queryKeys, useMessages, useTags } from "../api/hooks";
 import type { Citation, Conversation, MessageView, StreamEvent } from "../api/types";
 import { answerFailureText, statusLabel } from "../utils/enums";
 import { formatTime } from "../utils/format";
@@ -64,7 +65,14 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const messages = useMessages(conversation.id);
+  const tagsQuery = useTags(conversation.knowledgeBaseId);
+  const kbTags = tagsQuery.data ?? [];
   const [question, setQuestion] = useState("");
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const kbTagIdSet = new Set(kbTags.map((tag) => tag.id));
+  const validSelectedTagIds = kbTagIdSet.size > 0
+    ? selectedTagIds.filter((id) => kbTagIdSet.has(id))
+    : [];
   const [asking, setAsking] = useState(false);
   const [states, setStates] = useState<string[]>([]);
   const [pendingUser, setPendingUser] = useState("");
@@ -84,6 +92,10 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
       activeStream.current?.abort();
     };
   }, []);
+
+  useEffect(() => {
+    setSelectedTagIds([]);
+  }, [conversation.knowledgeBaseId]);
 
   useEffect(() => {
     activeStream.current?.abort();
@@ -114,6 +126,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
         conversationId: conversation.id,
         query,
         requestId: randomUUID(),
+        tagIds: validSelectedTagIds.length > 0 ? validSelectedTagIds : undefined,
         signal: controller.signal,
         onStatus: setStreamPhase,
         onEvent: (event: StreamEvent) => {
@@ -288,8 +301,24 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
             {asking ? t("chat.asking") : t("chat.ask")}
           </Button>
         </div>
-        <div className="chat-composer-hint">
+        <div className="chat-composer-hint" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <span>{t("chat.composerHint", { defaultValue: "Enter 发送 · Shift+Enter 换行" })}</span>
+          {kbTags.length > 0 && (
+            <Select
+              mode="multiple"
+              allowClear
+              size="small"
+              maxTagCount="responsive"
+              style={{ minWidth: 168, maxWidth: 280 }}
+              placeholder={t("chat.tagScopePlaceholder")}
+              aria-label={t("chat.tagScopePlaceholder")}
+              value={validSelectedTagIds}
+              onChange={(values) => setSelectedTagIds(values.slice(0, 20))}
+              options={kbTags.map((tag) => ({ value: tag.id, label: tag.name }))}
+              disabled={asking}
+              data-testid="chat-tag-filter"
+            />
+          )}
         </div>
       </div>
 

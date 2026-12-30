@@ -7,6 +7,7 @@ export type AnswerStreamOptions = {
   conversationId: string;
   query: string;
   requestId: string;
+  tagIds?: string[];
   signal: AbortSignal;
   onEvent: (event: StreamEvent) => void;
   onStatus?: (phase: AnswerStreamPhase) => void;
@@ -36,7 +37,11 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   try {
     await streamPost(
       `/sessions/${encodeURIComponent(options.conversationId)}/messages`,
-      { query: options.query, requestId: options.requestId },
+      {
+        query: options.query,
+        requestId: options.requestId,
+        ...(options.tagIds && options.tagIds.length > 0 ? { tagIds: options.tagIds } : {}),
+      },
       handle,
       { signal: options.signal },
     );

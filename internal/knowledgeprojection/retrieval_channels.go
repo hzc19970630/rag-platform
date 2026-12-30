@@ -29,7 +29,7 @@ type wikiRecallChannel struct {
 func (c wikiRecallChannel) Name() string { return retrieval.ChannelWiki }
 
 func (c wikiRecallChannel) Recall(ctx context.Context, request retrieval.RecallRequest, params retrieval.Params) ([]retrieval.Hit, error) {
-	if c.service == nil || c.service.db == nil || len(request.KnowledgeBaseIDs) == 0 {
+	if c.service == nil || c.service.db == nil || len(request.KnowledgeBaseIDs) == 0 || len(request.TagIDs) > 0 {
 		return nil, nil
 	}
 	scope := effectiveRecallScope(request)
@@ -76,7 +76,7 @@ type relationRecallChannel struct {
 func (c relationRecallChannel) Name() string { return retrieval.ChannelRelation }
 
 func (c relationRecallChannel) Recall(ctx context.Context, request retrieval.RecallRequest, params retrieval.Params) ([]retrieval.Hit, error) {
-	if c.service == nil || c.service.store == nil || len(request.KnowledgeBaseIDs) == 0 {
+	if c.service == nil || c.service.store == nil || len(request.KnowledgeBaseIDs) == 0 || len(request.TagIDs) > 0 {
 		return nil, nil
 	}
 	scope := effectiveRecallScope(request)

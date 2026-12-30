@@ -116,4 +116,16 @@ func TestAdaptivePlannerRoutesDerivedPlanesWhenReady(t *testing.T) {
 	if unreadyPlan.Intent != IntentFact || unreadyPlan.Mode != ModeEvidence || len(unreadyPlan.Channels) != 2 {
 		t.Fatalf("unready projections should stay on evidence plan: %+v", unreadyPlan)
 	}
+
+	// Tag-filtered queries must stay on evidence channels so untagged wiki/graph
+	// projections never bypass document_tags filtering.
+	taggedInput := relInput
+	taggedInput.Query.TagIDs = []string{"tag-faq"}
+	taggedPlan, err := (AdaptivePlanner{Join: stubJoinStatus{status: CapabilityStatus{WikiReady: true, RelationReady: true}}}).Plan(context.Background(), taggedInput)
+	if err != nil {
+		t.Fatalf("tagged plan: %v", err)
+	}
+	if taggedPlan.Intent != IntentFact || taggedPlan.Mode != ModeEvidence || len(taggedPlan.Channels) != 2 {
+		t.Fatalf("tag-filtered query must stay on evidence-only plan, got: %+v", taggedPlan)
+	}
 }

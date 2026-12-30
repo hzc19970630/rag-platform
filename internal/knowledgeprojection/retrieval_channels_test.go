@@ -37,6 +37,18 @@ func TestRelationRecallChannelRespectsAuthorizationAndExcludesDeniedChunks(t *te
 		}
 	}
 
+	// Tag-filtered recall skips derived relation projections so untagged edges cannot leak.
+	taggedHits, err := channel.Recall(context.Background(), retrieval.RecallRequest{
+		TenantID:         "t1",
+		KnowledgeBaseIDs: []string{"kb1"},
+		Scope:            authz.AuthorizationScope{TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, ACLVersion: "tenant:t1:1"},
+		Query:            "Alpha",
+		TagIDs:           []string{"tag-faq"},
+	}, retrieval.Params{TopK: 10})
+	if err != nil || len(taggedHits) != 0 {
+		t.Fatalf("tagged relation recall must return empty hits, got %+v, %v", taggedHits, err)
+	}
+
 	// Nil service / empty KB list returns cleanly without error.
 	if empty, err := (&Service{}).WikiChannel().Recall(context.Background(), retrieval.RecallRequest{}, retrieval.Params{TopK: 5}); err != nil || len(empty) != 0 {
 		t.Fatalf("empty wiki channel = %+v, %v", empty, err)
@@ -73,6 +85,16 @@ func TestWikiRecallChannelAndRankTrimHelpers(t *testing.T) {
 		Query:            "   ",
 	}, retrieval.Params{TopK: 3}); err == nil {
 		t.Fatal("blank query with wiki enabled must propagate invalid error")
+	}
+
+	// Tag-filtered recall skips derived wiki projections cleanly.
+	if taggedWiki, err := wikiChannel.Recall(context.Background(), retrieval.RecallRequest{
+		TenantID:         "t1",
+		KnowledgeBaseIDs: []string{"kb1"},
+		Query:            "   ",
+		TagIDs:           []string{"tag-faq"},
+	}, retrieval.Params{TopK: 3}); err != nil || len(taggedWiki) != 0 {
+		t.Fatalf("tagged wiki recall must return empty hits, got %+v, %v", taggedWiki, err)
 	}
 
 	scope := effectiveRecallScope(retrieval.RecallRequest{

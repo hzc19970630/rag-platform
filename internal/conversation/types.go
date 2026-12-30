@@ -90,6 +90,9 @@ type AskInput struct {
 	RequestID      string
 	// SessionOverride is the third (request) tier of retrieval parameters.
 	SessionOverride string
+	// TagIDs optionally restricts retrieval to documents carrying every listed
+	// tag (AND semantics). Tags only narrow evidence; they never widen access.
+	TagIDs []string
 }
 
 // CitationView is an expanded, validated citation returned to the client.

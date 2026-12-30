@@ -104,7 +104,7 @@ func (s *Service) PrepareAnswer(ctx context.Context, principal authz.Principal, 
 	if err := s.answers.PublishAnswer(ctx, tasks.Answer{
 		SchemaVersion: tasks.SchemaAnswer, JobID: job.ID, TenantID: job.TenantID, SubjectID: job.UserID,
 		ConversationID: job.ConversationID, RequestID: job.RequestID,
-		SessionOverride: prepared.sessionOverride, TimeoutSeconds: timeout,
+		SessionOverride: prepared.sessionOverride, TagIDs: prepared.tagIDs, TimeoutSeconds: timeout,
 		TraceParent: observability.InjectTraceParent(ctx),
 	}); err != nil {
 		return PreparedAnswer{}, s.abortAnswerJob(ctx, &job, CodeQueueUnavailable, fmt.Errorf("enqueue answer job: %w", err))
@@ -180,6 +180,7 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	prepared := preparedAnswer{
 		conversation: conversation, principal: principal, scope: scope,
 		requestID: task.RequestID, query: query, sessionOverride: task.SessionOverride,
+		tagIDs:  normalizeAskTagIDs(task.TagIDs),
 		history: history, chatModel: chatModel, chatCandidates: plan.Candidates,
 		primaryChatModel: plan.Primary, preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
 		answerModel: answerModel, started: time.Now(),

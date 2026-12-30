@@ -35,6 +35,7 @@ const (
 	EvidenceKindRow      = "table_row"
 	EvidenceKindSummary  = "table_summary"
 	EvidenceKindCoverage = "coverage_notice"
+	EvidenceKindFAQ      = "faq_pair"
 
 	// MaxFederatedKnowledgeBases bounds one federated search request so IN(...)
 	// clauses and embedding-space fan-out remain strictly O(n) and bounded.
