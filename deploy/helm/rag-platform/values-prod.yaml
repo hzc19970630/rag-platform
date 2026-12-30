@@ -49,6 +49,11 @@ app:
     model: "bge-m3"
     baseUrl: "https://llm-gateway.corp.example.com/v1"
     dimension: 1024
+  mcp:
+    remoteEnabled: true
+    # Multi-replica HA deployments must run remote MCP statelessly so requests
+    # routed across API pods do not fail on pod-local in-memory session state.
+    remoteStateless: true
 
 secrets:
   existingSecret: "rag-platform-secrets"

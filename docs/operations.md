@@ -767,7 +767,7 @@ WHERE (ti.tenant_id IS NULL OR ti.tenant_id = '')
 ## 27. 连接器插件化与源权限 ACL 映射（D4）
 
 - **进程外 HTTP 插件协议（`connector-plugin/v1`）**：为保持主镜像 `CGO_ENABLED=0` 静态二进制与只读根文件系统安全边界，平台**不加载** Go `.so` 动态库也不通过 `os/exec` 拉起子进程，而是通过运维显式配置的 `CONNECTOR_PLUGIN_DIR`（目录内 `*.json` 清单）或 `CONNECTOR_PLUGINS_JSON` 在 `api` 与 `worker` 启动时同步注册外部 HTTP 连接器插件。
-  - **清单字段**：`schemaVersion: "connector-plugin/v1"`、`type`（不可与内置 `http_manifest`/`s3`/`enterprise_dms`/`webdav` 冲突）、`displayName`、`endpoint`（插件服务基础 URL）、可选 `authHeader` + `authSecretEnv`（仅引用环境变量名，绝不将密钥写死在清单中）、`supportedCredentialTypes`、`supportsSourceAcl`、`timeoutSeconds`。
+  - **清单字段**：`schemaVersion: "connector-plugin/v1"`、`type`（不可与内置 `http_manifest`/`s3`/`enterprise_dms`/`webdav` 冲突）、`displayName`、`endpoint`（插件服务基础 URL）、可选 `authHeader` + `authSecretEnv`（仅引用环境变量名且必须以 `CONNECTOR_PLUGIN_SECRET_` 为前缀，绝不将密钥写死在清单中）、`supportedCredentialTypes`、`supportsSourceAcl`、`timeoutSeconds`。
   - **协议端点**：插件服务实现 `POST /v1/test`、`POST /v1/manifest`（返回 `defaultAcl` 与逐条 `items[].acl`）与 `POST /v1/fetch`（返回原始文件字节流）。所有请求统一走平台 `Fetcher.DoRequest`（复用 SSRF 校验、云元数据 IP 封禁、每连接器限流与清单/文件体积上限）。
   - **动态发现与健康检查**：`GET /api/v1/connector-types` 返回内置连接器与已加载外部插件元数据；`GET /api/v1/tenant/config/health` 自动报告 `connectors.plugins` 状态。
 - **三种 `aclMode` 权限映射模式**：

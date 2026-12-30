@@ -23,14 +23,14 @@ Open <http://localhost:5173>, create a knowledge base, upload `examples/demo/ret
 
 - **Evidence is a first-class citizen**: citation registration and validation, unauthorized-citation rejection, permission-negative tests, and refusal without evidence are all on the answer path.
 - **Upgrades you can roll back**: per-knowledge-base vector-space migration (variant table + backfill + cutover/rollback), with a reproducible v0.1.0 → current release upgrade drill.
-- **Reviewable governance**: tenant/KB/folder/department RBAC (`B6-c`/`B6-d`), OIDC claim mapping & SCIM 2.0 (`B3-B1`/`B3-B2`), scoped API keys (`allowedMcpTools`), KMS envelope encryption, PII/DLP, model egress allowlist, tamper-evident hash-chain audit & signed W3C PROV-O export (`B8`/`B18`), legal holds & eDiscovery (`B32`), periodic access reviews (`B33`), quotas, and PostgreSQL RLS (`ENABLE+FORCE`, 71 tenant + 4 child = 75 tables).
+- **Reviewable governance**: tenant/KB/folder/department RBAC (`B6-c`/`B6-d`), 3-mode connector source ACL mapping & `connector-plugin/v1` (`D4`), OIDC claim mapping & SCIM 2.0 (`B3-B1`/`B3-B2`), default-off break-glass local bootstrap admin (`B25`), scoped API keys (`allowedMcpTools`), KMS envelope encryption, domestic GM `SM2/SM3/SM4` crypto-agility (`B31`), PII/DLP, model egress allowlist, tamper-evident hash-chain audit & signed W3C PROV-O export (`B8`/`B18`), legal holds & eDiscovery (`B32`), periodic access reviews (`B33`), quotas, and PostgreSQL RLS (`ENABLE+FORCE`, 72 tenant + 4 child = 76 tables).
 - **Zero-config without a fork**: preset packs are data; defaults are copied at creation, tenants can clone/edit their own packs, and built-in packs stay read-only.
 - **Integrable**: unified `stdio` + hosted remote Streamable HTTP / Legacy SSE MCP (`B22-C`, 21 tools incl. cross-KB `search_federated` and 7 opt-in gated write tools, 3 Resources, 2 Prompts, `allowedMcpTools` allowlists, per-key rate limits, `npx`/`uvx` launchers) plus TypeScript / Python SDKs.
 
-**Highlights through v0.14.0**: `B1` HA topology & failover drills, `B2` official Kubernetes Helm v3 Chart (`deploy/helm/rag-platform`, k3s verified), `B3-B1`/`B3-B2` OIDC claim mapping & SCIM 2.0, `B6-c`/`B6-d` folder ACLs & department-tree principals, `B7b` S3/OA/DMS/WebDAV connectors, `B8` financial compliance hardening, `B18` W3C PROV-O provenance & snapshots, `B22-C` hosted remote MCP & federated search, `B32`/`B33` legal holds & access reviews, and `B41`–`B43` budgets/fallbacks, WPS + offline CPU OCR, and MCP tool allowlists. See [CHANGELOG](CHANGELOG.md) for the full list.
+**Highlights through v0.17.0**: building on the `v0.14.0` governance baseline (`B1` HA, `B2` Helm v3, `B3-B1`/`B3-B2` OIDC claims & SCIM 2.0, `B6-c`/`B6-d` folder & department-tree ACLs, `B7b` S3/OA/DMS/WebDAV connectors, `B8` financial compliance, `B18` W3C PROV-O, `B22-C` remote MCP, `B32`/`B33` legal holds & access reviews, `B41`–`B43` budgets/WPS+offline OCR/MCP allowlists), releases `v0.15.0`–`v0.17.0` add `B31` domestic GM `SM2/SM3/SM4` crypto-agility & GM/T 0024 gateway templates (`v0.15.0`), `B25` break-glass local bootstrap admin (`cmd/adminctl`) & `B26` paired FAQ first-class evidence entries (`v0.16.0`), and `D4` out-of-process `connector-plugin/v1` HTTP connector plugins & 3-mode source ACL mapping (`v0.17.0`). See [CHANGELOG](CHANGELOG.md) for the full list.
 
-> Current release: [v0.14.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.14.0).
-> Before production or commercial redistribution, read the [capability boundaries](#capability-boundaries), [security policy](SECURITY.md), and [compliance baseline](docs/compliance-assessment.md): real-corpus OCR quality gates (`B7a-3`), domestic SM crypto (`B31`), industry packs (`B23-V`), and `AGPL-3.0` commercial legal sign-off (`A2`) remain customer-/distribution-triggered.
+> Current release: [v0.17.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.17.0).
+> Before production or commercial redistribution, read the [capability boundaries](#capability-boundaries), [security policy](SECURITY.md), and [compliance baseline](docs/compliance-assessment.md): real-corpus OCR quality gates (`B7a-3`), hardware HSM/SDF integration, bundled SaaS/IM connector plugin implementations, industry packs (`B23-V`), and `AGPL-3.0` commercial legal sign-off (`A2`) remain customer-/distribution-triggered.
 
 [Quickstart](docs/quickstart.md) · [Docs](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [Comparison](docs/comparison.md)
 
@@ -90,23 +90,24 @@ The quickstart uses local deterministic models and the development identity, **f
 
 | Capability | Status | Notes |
 | --- | --- | --- |
-| Document ingestion | Available | PDF (digital and scanned/mixed via VLM/CPU OCR), DOCX (with textboxes/charts/tables), XLSX/CSV, PPTX (with SmartArt/charts/image slides), WPS (`.wps/.et/.dps`), Markdown, TXT, HTML, PNG/JPEG/WEBP/BMP (15 registered formats) |
-| Hybrid retrieval & planner | Available | `AdaptivePlanner` coordinates Evidence (BM25 + vector), Wiki, and Relation channels concurrently, plus cross-KB federated search (`search_federated` up to 20 KBs), RRF fusion, and optional rerank |
+| Document ingestion | Available | PDF (digital and scanned/mixed via VLM/CPU OCR), DOCX (with textboxes/charts/tables), XLSX/CSV, PPTX (with SmartArt/charts/image slides), WPS (`.wps/.et/.dps`), Markdown, TXT, HTML, PNG/JPEG/WEBP/BMP (15 registered formats), plus `faq`-tagged paired Q&A evidence splitting & import/export (`B26`) |
+| Hybrid retrieval & planner | Available | `AdaptivePlanner` coordinates Evidence (BM25 + vector), Wiki, and Relation channels concurrently, plus cross-KB federated search (`search_federated` up to 20 KBs), tag-scoped search/chat, RRF fusion, and optional rerank |
 | Large tables & Q&A tools | Available | `tablehouse` (S3 Parquet + DuckDB read-only SQL), tiered indexing, and built-in read-only Q&A tools with row-level citations |
 | Retrieval quality loop | Available | Helpful/unhelpful feedback, citation clicks, evaluation import (plus tool-calling matrix) and regression alerts; high-risk changes require a recent evaluation |
 | Zero-config presets | Available | Built-in general enterprise pack; defaults copied at creation; tenants can clone/import/edit their own packs; built-in packs are read-only |
 | Citations and refusal | Available | Citations resolve to chunks (incl. immutable `chunkRevision`), document versions, and table row spans; unauthorized or unregistered citations are rejected; signed W3C PROV-O export & point-in-time snapshots (`B18`) |
-| Multi-tenancy & governance | Available | Owner/Admin/Editor/Viewer, department/IdP-group & folder ACLs (`B6-c`/`B6-d`), OIDC claims & SCIM 2.0 (`B3-B1`/`B3-B2`), LDAP, KMS/DLP/egress/hash-chain audit (`B8`), legal holds/eDiscovery (`B32`), access reviews (`B33`), and Valkey rate limiting |
+| Multi-tenancy & governance | Available | Owner/Admin/Editor/Viewer, department/IdP-group & folder ACLs (`B6-c`/`B6-d`), per-document source ACLs (`D4`), OIDC claims & SCIM 2.0 (`B3-B1`/`B3-B2`), LDAP, default-off break-glass local admin (`B25`), KMS/GM `SM2/SM3/SM4`/DLP/egress/hash-chain audit (`B8`/`B31`), legal holds/eDiscovery (`B32`), access reviews (`B33`), and Valkey rate limiting |
 | Document lifecycle | Available | Resumable multipart/batch uploads, versions, immutable chunk revisions (`B24`), re-parse, rollback, soft delete, legal holds, retention cleanup |
-| External data sources | Available | `http_manifest`, `s3` (MinIO/Ceph/OSS/OBS), `enterprise_dms` (Generic REST / Weaver OA / Landray OA / Documentum presets), and `webdav` with `POST /connectors/{id}/test`, `targetFolderId` ACL inheritance, and legal-hold-safe tombstones (`B7b`) |
+| External data sources & plugins | Available | Built-in `http_manifest`, `s3`, `enterprise_dms` (Generic REST / Weaver OA / Landray OA / Documentum presets), and `webdav` (`B7b`), plus out-of-process `connector-plugin/v1` HTTP plugins and 3-mode source ACL mapping (`knowledge_base`, `external_group_mapping`, `source_item_acl`, `D4`) |
 | Wiki / relation projection | Available (optional) | Per-KB switch, batch epochs, and work-unit retries; projection failures do not block Evidence RAG |
 | Async answers | Available | Worker generation, SSE resume, leases, terminal-state convergence |
 | Budgets & vector migration | Available | Org/KB token & estimated-cost warning/hard caps plus ordered Chat/OCR fallback chains (`B41`); per-KB embedding migration (`build → verify → cutover → rollback`) |
 | Browser E2E | Available | Playwright covers the main chain, admin console, accessibility, embedding migration entry, retrieval quality feedback, and presets |
-| Observability | Available | Prometheus metrics, OTLP tracing, 25 alert rules, Grafana dashboards |
+| Observability | Available | Prometheus metrics, OTLP tracing, 25 alert rules (synced between Compose & Helm `PrometheusRule`), Grafana dashboards |
 | MCP / SDK | Available | Unified `stdio` + hosted remote Streamable HTTP & Legacy SSE MCP (21 tools incl. 7 opt-in gated write tools, 3 Resources, 2 Prompts, per-key `allowedMcpTools` allowlist, per-key rate limits, `npx`/`uvx` wrappers) plus TypeScript/Python SDKs |
 | Vision + offline OCR | Available (corpus gate pending) | Hot-reloaded VLM OCR (`OCR_VISION_MODEL`), bundled air-gapped offline CPU OCR (Tesseract 5 + optional RapidOCR, `OCR_OFFLINE_MODE`), `ocr_cache`, and `OcrReviewDrawer` page review/retry; `B7a-3` real-corpus quality gate pending |
-| Kubernetes / Helm | Available | Official Helm v3 Chart (`deploy/helm/rag-platform`, `values-prod.yaml` HA & `values-airgap.yaml`, verified on k3s); air-gapped tarball packaging (`H4`) & GM/Xinchuang (`B31`) await customer trigger |
+| GM crypto & Xinchuang | Available (software layer) | `CRYPTO_PROFILE=sm` pure-Go `SM2/SM3/SM4` (SM3/HMAC-SM3 audit chains, `KMS_PROVIDER=sm2`, streaming `S3_SSE_MODE=sm4`, `gm_verify.py`) and GM/T 0024 (TLCP 1.1) gateway template (`B31`, see [GM/Xinchuang guide](docs/xinchuang-and-gm.md)); hardware HSM/SDF & certified domestic DBs remain customer-triggered |
+| Kubernetes / Helm | Available | Official Helm v3 Chart (`deploy/helm/rag-platform`, `values-prod.yaml` HA with stateless remote MCP & `extraVolumes`/`extraVolumeMounts`, `values-airgap.yaml`, verified on k3s); air-gapped tarball packaging (`H4`) awaits customer trigger |
 
 ## Release and verification
 
@@ -115,7 +116,7 @@ A `v*.*.*` tag triggers the release: full verification, image build and scan, Cy
 Download and verify release artifacts:
 
 ```bash
-VERSION=v0.14.0
+VERSION=v0.17.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 
@@ -141,6 +142,7 @@ Online docs: <https://hzc19970630.github.io/rag-platform/> (built from `docs/` b
 | [Operations](docs/operations.md) | Migrations, backups, drills, metrics, alerts |
 | [Kubernetes & Helm](docs/kubernetes.md) | Helm v3 deployment, NetworkPolicy, upgrades & rollback |
 | [Compliance baseline](docs/compliance-assessment.md) | MLPS 2.0 Level-3 / ISO 27001 mapping & security checklist |
+| [GM crypto & Xinchuang](docs/xinchuang-and-gm.md) | `SM2/SM3/SM4` crypto-agility, GM/T 0024 gateway, domestic stack notes |
 | [Release manual](docs/releases.md) | Artifact verification, upgrades, rollback |
 | [API](docs/api.md) | OpenAPI contract and how to browse it |
 | [Comparison](docs/comparison.md) | Positioning against Dify/RAGFlow and others |
@@ -183,8 +185,9 @@ go run ./cmd/openapi -check
 - A knowledge base has exactly one active embedding model and dimension at a time; switching uses migration + backfill + cutover/rollback. After `finalize`, old vectors are removed and only a backup can restore them.
 - Rerank is off by default and must be enabled explicitly based on an evaluation set; built-in table Q&A tools auto-enable (`table_qa_enabled=auto`) on knowledge bases with table assets.
 - Relation projection uses PostgreSQL relation tables; there is no separate graph database or standalone graph visualization UI.
-- Built-in connectors cover `http_manifest`, `s3`, `enterprise_dms`, and `webdav`, alongside folder trees, subtree folder ACLs (`B6-c`), and department/IdP-group principals (`B6-d`); per-item connector ACL mapping sync (`D4`) and SaaS/IM connectors await customer demand.
-- Docker Compose (single-node + single-region HA [ha.compose.yml](deploy/docker-compose/ha.compose.yml)) and the official Kubernetes Helm v3 Chart ([deploy/helm/rag-platform](deploy/helm/rag-platform)) are both supported; multi-region active-active, air-gapped tarball image bundles (`H4`), GM/Xinchuang baseline (`B31`), and industry vertical packs (`B23-V`) are customer-triggered.
+- Built-in connectors cover `http_manifest`, `s3`, `enterprise_dms`, and `webdav`, alongside folder trees, subtree folder ACLs (`B6-c`), department/IdP-group principals (`B6-d`), and `D4` out-of-process `connector-plugin/v1` HTTP plugins + 3-mode source ACL mapping (including fail-closed per-document `source_item_acl`); concrete third-party SaaS/IM plugins (SharePoint/Confluence/Feishu/WeCom/mail archives) are built via the plugin protocol on demand rather than bundled.
+- Pure-Go domestic GM cryptography (`CRYPTO_PROFILE=sm`, `SM2/SM3/SM4`, `KMS_PROVIDER=sm2`, `S3_SSE_MODE=sm4`) and a GM/T 0024 (TLCP 1.1) gateway template are shipped (`B31`); hardware HSM / GM/T 0018 SDF devices and production certification on domestic databases (openGauss/Kingbase) remain customer-triggered.
+- Docker Compose (single-node + single-region HA [ha.compose.yml](deploy/docker-compose/ha.compose.yml)) and the official Kubernetes Helm v3 Chart ([deploy/helm/rag-platform](deploy/helm/rag-platform)) are both supported; multi-region active-active, air-gapped tarball image bundles (`H4`), industry vertical packs (`B23-V`), and `AGPL-3.0` commercial redistribution sign-off (`A2` for ParadeDB & MinIO) are customer-triggered.
 
 See [architecture](docs/architecture.md) and the [roadmap](ROADMAP.md) for the full capability and limitation list.
 

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.14.x | Yes |
-| < 0.14 | No |
+| 0.17.x | Yes |
+| < 0.17 | No |
 
 Security fixes are applied to the latest release line. Upgrade to the latest patch
 release before reporting an issue that may already be fixed.
@@ -60,11 +60,12 @@ The defaults are designed for local development. Before exposing a deployment:
 
 - Set `APP_ENV=production`; startup rejects development identity and placeholder
   credentials in this mode.
-- Set `DEV_AUTH_ENABLED=false` and configure OIDC with your identity provider.
+- Set `DEV_AUTH_ENABLED=false` and configure OIDC or LDAP/AD (keep `LOCAL_ADMIN_LOGIN_ENABLED=false` unless break-glass bootstrap via `adminctl` is explicitly required for an offline site without an IdP, and disable it immediately once IdP login is active).
 - Replace every `change-me-*` and `replace-*` value in `.env`; use managed secrets.
 - Put PostgreSQL, Valkey (Redis-compatible), MinIO, `tablehouse`, and metrics listeners on private networks.
-- Use TLS at the ingress and set `AUTH_COOKIE_SECURE=true`.
-- Evaluate `TENANT_RLS_MODE=enforce` for strong tenant isolation.
+- Use TLS at the ingress (or the optional `deploy/tls/gm/` GM/T 0024 dual-certificate gateway for SM deployments) and set `AUTH_COOKIE_SECURE=true`.
+- Evaluate `TENANT_RLS_MODE=enforce` for strong tenant isolation (76 protected tables: 72 tenant + 4 child).
+- For external `connector-plugin/v1` plugins, register manifests strictly via read-only `CONNECTOR_PLUGIN_DIR` or `CONNECTOR_PLUGINS_JSON`, inject auth tokens via `authSecretEnv`, and prefer `aclMode=source_item_acl` for restricted sources so unmapped external principals fail closed.
 - Enable backups/PITR and object-storage versioning; see
   [docs/operations.md](docs/operations.md).
 - Pin release images by digest and verify signatures/SBOMs; see

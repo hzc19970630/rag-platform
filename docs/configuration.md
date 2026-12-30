@@ -206,7 +206,7 @@ dimension with `EMBEDDING_DIMENSION`.
 | `MODEL_EGRESS_MODE` / `MODEL_EGRESS_ALLOWLIST` | outbound model egress allowlist mode (`off`, `audit`, `enforce`) and comma-separated host/wildcard/CIDR rules |
 | `MODEL_EGRESS_DENY_PRIVATE_IPS` / `MODEL_EGRESS_REQUIRE_HTTPS` | block loopback/RFC1918/link-local IPs after DNS resolution (cloud metadata IPs are always blocked when active) and enforce HTTPS on outbound model endpoints |
 | `CONNECTOR_PLUGIN_DIR` | read-only directory containing operator-managed `connector-plugin/v1` JSON plugin manifests loaded by both `api` and `worker` at startup |
-| `CONNECTOR_PLUGINS_JSON` | inline JSON array/object of `connector-plugin/v1` external HTTP connector plugin manifests (secrets referenced only via `authSecretEnv`) |
+| `CONNECTOR_PLUGINS_JSON` | inline JSON array/object of `connector-plugin/v1` external HTTP connector plugin manifests (secrets referenced only via `authSecretEnv` with `CONNECTOR_PLUGIN_SECRET_` prefix) |
 
 The API container must see `BACKUP_DIR` for the backup check to be meaningful.
 Mount it read-only; the check never writes.

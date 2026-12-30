@@ -39,6 +39,11 @@ app:
     model: "bge-m3"
     baseUrl: "https://embedding.intranet.local/v1"
     dimension: 1024
+  mcp:
+    remoteEnabled: true
+    # Multi-replica HA air-gapped deployments must run remote MCP statelessly so
+    # requests across API pods do not fail on pod-local in-memory session state.
+    remoteStateless: true
 
 secrets:
   existingSecret: "rag-platform-airgap-secrets"

@@ -31,42 +31,262 @@ metadata:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
+  # Synced with deploy/observability/alerts.yml (all 25 production alerts).
   groups:
-    - name: rag-platform.rules
+    - name: rag-platform-availability
       rules:
-        - alert: RagApiHigh5xxRate
-          expr: |
-            sum(rate(http_requests_total{status=~"5.."}[5m]))
-              / clamp_min(sum(rate(http_requests_total[5m])), 1) > 0.05
-          for: 5m
-          labels:
-            severity: critical
-            route: page
-          annotations:
-            summary: "RAG API 5xx error rate above 5%"
-        - alert: RagQueueStalled
-          expr: |
-            max(queue_depth{state="pending"}) > 0 and sum(queue_depth{state="active"}) == 0
-          for: 10m
-          labels:
-            severity: critical
-            route: page
-          annotations:
-            summary: "RAG worker queues have pending tasks with zero active consumers"
-        - alert: RagModelBudgetExceeded
-          expr: increase(model_budget_blocked_total[15m]) > 0
-          for: 1m
-          labels:
-            severity: warning
-            route: ticket
-          annotations:
-            summary: "Tenant or knowledge base hit a hard model cost/token budget limit"
-        - alert: RagModelFallbackActive
-          expr: increase(model_fallback_total[10m]) > 0
+        - alert: RagTargetDown
+          expr: up == 0
           for: 2m
           labels:
-            severity: warning
-            route: ticket
+            severity: page
+            service: rag-platform
           annotations:
-            summary: "Chat or OCR model fallback chain triggered"
+            summary: "{{ "{{ $labels.job }}" }} cannot be scraped"
+            description: "Prometheus cannot reach {{ "{{ $labels.instance }}" }} (job {{ "{{ $labels.job }}" }}). Check the process, port and METRICS_ADDR."
+        - alert: RagApi5xxRate
+          expr: |
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+            > 0.02
+          for: 5m
+          labels:
+            severity: page
+            service: rag-api
+          annotations:
+            summary: "API 5xx rate is above 2%"
+            description: "5xx ratio has stayed above 2% for 5 minutes; check recent deploy, database and model provider health."
+        - alert: RagApiLatencyP95
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(http_request_duration_ms_bucket[5m]))
+            ) > 1500
+          for: 10m
+          labels:
+            severity: ticket
+            service: rag-api
+          annotations:
+            summary: "API P95 latency is above 1.5s"
+            description: "P95 has exceeded 1.5s for 10 minutes. Inspect retrieval, model provider and database latency."
+    - name: rag-platform-pipeline
+      rules:
+        - alert: RagParseFailureRate
+          expr: |
+            sum(rate(ingestion_stage_total{stage="parse",result="failure"}[10m]))
+            /
+            clamp_min(sum(rate(ingestion_stage_total{stage="parse"}[10m])), 0.001)
+            > 0.1
+          for: 10m
+          labels:
+            severity: page
+            service: rag-ingestion
+          annotations:
+            summary: "Document parse failure rate is above 10%"
+            description: "At least 10% of parse attempts failed over 10 minutes. Check docreader, unsupported formats and dead letters."
+        - alert: RagQueueBacklog
+          expr: max by (queue) (queue_depth{state="pending"}) > 100
+          for: 10m
+          labels:
+            severity: page
+            service: rag-worker
+          annotations:
+            summary: "Queue {{ "{{ $labels.queue }}" }} has more than 100 pending tasks"
+            description: "Pending depth has stayed above 100 for 10 minutes. Check worker health and pool weights."
+        - alert: RagQueueStalled
+          expr: (max by (queue) (queue_depth{state="pending"}) > 0) and on() (max(queue_depth{state="active"}) == 0)
+          for: 10m
+          labels:
+            severity: page
+            service: rag-worker
+          annotations:
+            summary: "Queue {{ "{{ $labels.queue }}" }} has pending tasks with no active worker"
+            description: "A task has waited 10 minutes while every queue reports zero active tasks. The worker is down, disconnected or Redis is unavailable; check the container state and Redis health. Waits behind a busy pool raise no alert."
+        - alert: RagQueueRetries
+          expr: max by (queue) (queue_depth{state="retry"}) > 0
+          for: 15m
+          labels:
+            severity: ticket
+            service: rag-worker
+          annotations:
+            summary: "Queue {{ "{{ $labels.queue }}" }} has retrying tasks"
+            description: "Tasks have been in retry for 15 minutes; inspect dead letters and dependency health."
+        - alert: RagOutboxBacklog
+          expr: max(outbox_backlog) > 100
+          for: 10m
+          labels:
+            severity: page
+            service: rag-worker
+          annotations:
+            summary: "Outbox backlog is above 100 events"
+            description: "Unpublished outbox events are piling up; check Redis and the outbox publisher."
+        - alert: RagInboxExpiredLeases
+          expr: max(inbox_expired_leases) > 0
+          for: 5m
+          labels:
+            severity: page
+            service: rag-worker
+          annotations:
+            summary: "Expired inbox leases are present"
+            description: "A worker lease expired while the task is still PROCESSING; check worker crashes and reconcile."
+        - alert: RagProjectionLag
+          expr: max(projection_lag_seconds) > 900
+          for: 10m
+          labels:
+            severity: ticket
+            service: rag-projection
+          annotations:
+            summary: "Projection has been pending for over 15 minutes"
+            description: "The oldest non-terminal projection run is older than 15 minutes. Check the projection queue and provider health."
+        - alert: RagModelErrors
+          expr: sum(increase(model_errors_total[10m])) > 3
+          for: 5m
+          labels:
+            severity: page
+            service: rag-model
+          annotations:
+            summary: "Model errors exceeded 3 in 10 minutes"
+            description: "Chat or embedding calls are failing; check provider health, quota and network from api/worker."
+        - alert: RagModelBudgetWarning
+          expr: sum(increase(model_budget_warnings_total[15m])) > 0
+          for: 1m
+          labels:
+            severity: ticket
+            service: rag-model
+          annotations:
+            summary: "Model token or cost budget warning threshold reached"
+            description: "A tenant or knowledge base crossed its daily/monthly model warning threshold. Inspect /ops Budgets & Usage."
+        - alert: RagModelBudgetExceeded
+          expr: sum(increase(model_budget_blocked_total[5m])) > 0
+          for: 1m
+          labels:
+            severity: page
+            service: rag-model
+          annotations:
+            summary: "Model budget hard cap blocked requests"
+            description: "Requests were rejected with 429 because a tenant or knowledge base reached its configured model token/cost hard limit."
+        - alert: RagModelFallbackActive
+          expr: sum(increase(model_fallback_total[10m])) > 0
+          for: 2m
+          labels:
+            severity: ticket
+            service: rag-model
+          annotations:
+            summary: "Chat or OCR model fallback chain was triggered"
+            description: "Primary model requests failed over to a backup model due to 429, pre-first-byte 5xx, or pre-flight failure. Inspect provider health and audit logs."
+        - alert: RagRetrievalQualityRegression
+          expr: increase(retrieval_quality_regressions_total[1h]) > 0
+          for: 1m
+          labels:
+            severity: ticket
+            service: rag-retrieval
+          annotations:
+            summary: "A retrieval evaluation marked quality regressed"
+            description: "An imported eval run dropped a compared metric by more than 0.02. Review /ops quality before saving retrieval changes."
+        - alert: RagMcpToolErrorRate
+          expr: |
+            sum(rate(mcp_tool_calls_total{outcome=~"error|timeout"}[5m]))
+            /
+            clamp_min(sum(rate(mcp_tool_calls_total[5m])), 0.001)
+            > 0.05
+          for: 5m
+          labels:
+            severity: page
+            service: rag-mcp
+          annotations:
+            summary: "MCP tool error rate is above 5%"
+            description: "More than 5% of MCP tool requests returned server or timeout errors over 5 minutes. Inspect /ops MCP connections and API health."
+        - alert: RagMcpAuthDenialRate
+          expr: |
+            sum(rate(mcp_tool_calls_total{status=~"401|403"}[5m]))
+            /
+            clamp_min(sum(rate(mcp_tool_calls_total[5m])), 0.001)
+            > 0.2
+          for: 5m
+          labels:
+            severity: ticket
+            service: rag-mcp
+          annotations:
+            summary: "MCP 401/403 denial ratio is above 20%"
+            description: "Over 20% of MCP tool requests were rejected as unauthenticated or forbidden over 5 minutes; check revoked/expired keys or KB scope configuration."
+        - alert: RagMcpToolTimeoutRate
+          expr: |
+            sum(rate(mcp_tool_calls_total{outcome="timeout"}[5m]))
+            /
+            clamp_min(sum(rate(mcp_tool_calls_total[5m])), 0.001)
+            > 0.02
+          for: 5m
+          labels:
+            severity: page
+            service: rag-mcp
+          annotations:
+            summary: "MCP tool timeout rate is above 2%"
+            description: "Over 2% of MCP tool requests timed out over 5 minutes; inspect retrieval/chat model latency and RAG_MCP_TIMEOUT_SECONDS."
+    - name: rag-platform-capacity
+      rules:
+        - alert: RagSSETailConcurrency
+          expr: sse_tails_active > 100
+          for: 10m
+          labels:
+            severity: ticket
+            service: rag-api
+          annotations:
+            summary: "SSE tail concurrency is above 100"
+            description: "D7 trigger reached: more than 100 answer tails are polling every poll interval. Evaluate LISTEN/NOTIFY or Redis Streams before scaling polls further."
+        - alert: RagGraphSnapshotLarge
+          expr: graph_snapshot_entities > 10000 or graph_snapshot_relations > 10000
+          for: 5m
+          labels:
+            severity: ticket
+            service: rag-api
+          annotations:
+            summary: "A graph snapshot exceeds 10k entities or relations"
+            description: "D6 trigger reached: graph queries load the whole snapshot into memory. Move to paged, visibility-filtered SQL before evaluating Neo4j."
+        - alert: RagDBPoolSaturated
+          expr: (db_pool_in_use / clamp_min(db_pool_max_open, 1)) > 0.9
+          for: 10m
+          labels:
+            severity: ticket
+            service: rag-api
+          annotations:
+            summary: "Database connection pool is above 90% in use"
+            description: "D9 trigger candidate: long-lived requests are holding pooled connections. Check SSE/preview concurrency before moving to operation-level transactions."
+        - alert: RagDBPoolWaiters
+          expr: delta(db_pool_wait_count[10m]) > 0
+          for: 5m
+          labels:
+            severity: ticket
+            service: rag-api
+          annotations:
+            summary: "Requests waited for a database connection"
+            description: "The pool handed out no connection immediately. Correlate with db_pool_in_use and sse_tails_active; sustained waits are the D9 trigger."
+    - name: rag-platform-compliance
+      rules:
+        - alert: RagAuditChainTampered
+          expr: sum(increase(audit_chain_verify_failures_total[15m])) > 0
+          for: 1m
+          labels:
+            severity: page
+            service: rag-compliance
+          annotations:
+            summary: "Audit hash chain integrity verification failed"
+            description: "One or more tenant audit_logs hash-chain verifications reported a broken sequence or digest mismatch. Investigate immediate unauthorized DB tampering."
+        - alert: RagModelEgressBlocked
+          expr: sum(increase(model_egress_decisions_total{decision="blocked"}[10m])) > 0
+          for: 2m
+          labels:
+            severity: ticket
+            service: rag-compliance
+          annotations:
+            summary: "Outbound model egress requests were blocked by allowlist"
+            description: "One or more model provider or inference calls attempted to reach an endpoint outside the effective model egress allowlist."
+        - alert: RagDLPBlockedSpike
+          expr: sum(increase(dlp_detections_total{action="block"}[10m])) >= 5
+          for: 2m
+          labels:
+            severity: ticket
+            service: rag-compliance
+          annotations:
+            summary: "Repeated DLP sensitive-data blocks detected"
+            description: "At least 5 ingestion, query, or output operations were blocked by DLP policies over 10 minutes. Inspect audit logs for rule hits."
 {{- end }}

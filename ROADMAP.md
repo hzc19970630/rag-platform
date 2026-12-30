@@ -28,22 +28,22 @@ Delivery sequencing is demand-led: self-verifiable product gaps come first;
 commercial packaging, licensing, pricing, and hosted operations start only after
 a paid POC or design partner is signed.
 
-## Now — corpus benchmarks, vertical packs, and commercial readiness (`v0.14.0` baseline)
+## Now — corpus benchmarks, vertical packs, and commercial readiness (`v0.17.0` baseline)
 
-Delivered core platform & governance capabilities (`B1` HA, `B2` Helm v3/Kubernetes, `B3-B1` OIDC claim mapping, `B3-B2` SCIM 2.0, `B6-c`/`B6-d` folder & department-tree ACLs, `B7b` S3/enterprise DMS/WebDAV connectors, `B8` financial compliance minimum with KMS/DLP/egress/hash-chain audit, `B18` signed W3C PROV-O export & point-in-time snapshots, `B22-C` hosted remote HTTP/SSE MCP & federated search/gated write tools, `B24` immutable chunk revisions, `B32` legal holds & eDiscovery, `B33` periodic access reviews, and `B41`–`B43` token/cost budgets, fallback chains, WPS + offline CPU OCR, and MCP tool allowlists) are now in `main`.
+Delivered core platform & governance capabilities (`B1` HA, `B2` Helm v3/Kubernetes, `B3-B1` OIDC claim mapping, `B3-B2` SCIM 2.0, `B6-c`/`B6-d` folder & department-tree ACLs, `B7b` S3/enterprise DMS/WebDAV connectors, `B8` financial compliance minimum with KMS/DLP/egress/hash-chain audit, `B18` signed W3C PROV-O export & point-in-time snapshots, `B22-C` hosted remote HTTP/SSE MCP & federated search/gated write tools, `B24` immutable chunk revisions, `B25` break-glass local bootstrap admin, `B26` paired FAQ first-class evidence entries, `B31` pure-Go `SM2/SM3/SM4` crypto-agility & GM/T 0024 gateway template, `B32` legal holds & eDiscovery, `B33` periodic access reviews, `B41`–`B43` token/cost budgets, fallback chains, WPS + offline CPU OCR, and MCP tool allowlists, and `D4` `connector-plugin/v1` out-of-process plugins & 3-mode source ACL mapping across 76 RLS-protected tables) are now in `main`.
 
 Remaining near-term focus:
 
 - **OCR quality gate (`B7a-3`)**: validate the delivered VLM + offline CPU OCR pipeline (`OCR_OFFLINE_MODE`, `OcrReviewDrawer`) against real finance and healthcare scanned document corpora.
 - **Public evaluation reproduction (`B17`)**: run the live CI credentialed evaluation workflow, verify external third-party reproduction, and publish finalized baselines.
-- **Documentation parity**: keep [comparison](docs/comparison.md), [architecture](docs/architecture.md), and capability overviews synced to `main` (`v0.14.0`).
+- **Documentation parity**: keep [comparison](docs/comparison.md), [architecture](docs/architecture.md), and capability overviews synced to `main` (`v0.17.0`).
 
-## Next — customer-triggered vertical & regulatory packs
+## Next — customer-triggered vertical, plugin & hardware packs
 
 - **First vertical packs (`B23-V`)**: **finance first, healthcare second** once a named customer provides domain documents and acceptance criteria—preset document types, parsing policies, terminology, permission templates, **healthcare PHI masking vocabularies**, compliance checklists, and vertical evaluation suites (`documentHitRate >= 0.85`).
-- **Domestic GM & Xinchuang adaptation (`B31`)**: `sm` crypto profile (`SM2`/`SM3`/`SM4` for audit chains, secret wrapping, and storage), `GM/T 0024` gateway deployment docs, domestic OS/CPU baseline build & smoke verification, openGauss/Kingbase RLS compatibility assessment, and MLPS/cipher gap report when required by financial/public-sector customers.
-- **Item-level connector ACL sync & ecosystem channels (`D4`, customer-triggered)**: extend the connector port to sync per-item/group ACLs from upstream sources and add SharePoint/Confluence/Feishu/WeCom/mail-archive connectors when customer scope requires them.
-- **Site-specific ingestion/auth options (`B25`, `B26`, `B38-P4a`/`B38-P4b`)**: break-glass local bootstrap admin (`cmd/adminctl`) only if a customer site has no IdP and refuses Keycloak; paired FAQ evidence entries; and explicit column/range RAG subsets or external read-only table queries (`TableDetailQuerier`) for Tier-B/C large tables.
+- **Concrete SaaS/IM connector plugins (on `D4` `connector-plugin/v1`)**: the out-of-process plugin protocol and 3-mode fail-closed source ACL enforcement (`knowledge_base`, `external_group_mapping`, `source_item_acl`) are shipped in `v0.17.0`; production SharePoint, Confluence, Feishu, WeCom, and mail-archive plugin services will be built on demand when customer scope requires them.
+- **Hardware HSM / SDF & domestic DB certification (extending `B31`)**: software `SM2/SM3/SM4` crypto-agility and the GM/T 0024 dual-cert gateway template shipped in `v0.15.0`; hardware HSM / PKCS#11 / GM/T 0018 SDF integration, openGauss/Kingbase production certification, and formal cipher assessment reports await customer engagement.
+- **Large-table external query extensions (`B38-P4a`/`B38-P4b`)**: explicit column/range RAG subsets or external read-only table queries (`TableDetailQuerier`) for Tier-B/C large tables when customer workloads require them.
 
 ## Later — commercialization, OEM packaging, and conditional scale
 

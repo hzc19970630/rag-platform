@@ -324,6 +324,8 @@ api:
     targetCPUUtilizationPercentage: 70
     targetMemoryUtilizationPercentage: 80
   podAnnotations: {}
+  extraVolumes: []
+  extraVolumeMounts: []
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -373,6 +375,8 @@ worker:
     targetCPUUtilizationPercentage: 75
     targetMemoryUtilizationPercentage: 80
   podAnnotations: {}
+  extraVolumes: []
+  extraVolumeMounts: []
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -581,6 +585,10 @@ networkPolicy:
   allowExternalEgress: true
   # Optional explicit CIDR rules for external PostgreSQL/Valkey/S3 when tightening egress.
   tablehouseExternalEgressCidrs: []
+  # Configurable TCP ports for tablehouse external S3/object-storage egress.
+  tablehouseExternalEgressPorts:
+    - 443
+    - 9000
 
 monitoring:
   serviceMonitor:

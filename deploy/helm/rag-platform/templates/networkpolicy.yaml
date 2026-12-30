@@ -89,6 +89,7 @@ spec:
         - protocol: TCP
           port: 9000
     {{- end }}
+    {{- $thPorts := .Values.networkPolicy.tablehouseExternalEgressPorts | default (list 443 9000) }}
     {{- if .Values.networkPolicy.tablehouseExternalEgressCidrs }}
     - to:
         {{- range $cidr := .Values.networkPolicy.tablehouseExternalEgressCidrs }}
@@ -96,16 +97,16 @@ spec:
             cidr: {{ $cidr }}
         {{- end }}
       ports:
+        {{- range $port := $thPorts }}
         - protocol: TCP
-          port: 443
-        - protocol: TCP
-          port: 9000
+          port: {{ $port }}
+        {{- end }}
     {{- else if and .Values.networkPolicy.allowExternalEgress (not .Values.bundledDependencies.enabled) }}
     - ports:
+        {{- range $port := $thPorts }}
         - protocol: TCP
-          port: 443
-        - protocol: TCP
-          port: 9000
+          port: {{ $port }}
+        {{- end }}
     {{- end }}
 {{- end }}
 ---
