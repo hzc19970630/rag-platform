@@ -37,7 +37,7 @@ export function KnowledgeBasePage() {
   const knowledgeBase = useKnowledgeBase(knowledgeBaseId);
   const configuration = useConfiguration(knowledgeBaseId, Boolean(knowledgeBaseId));
   const [tab, setTab] = useState("documents");
-  const { canWrite, canManage, canDelete, canChat, canOperate } = usePermissions();
+  const { canWrite, canManage, canDelete, canChat, canAdmin } = usePermissions();
   const queryClient = useQueryClient();
   const settingsOpen = searchParams.get("settings") === "1";
   const wideChat = useMinWidth(CHAT_PANEL_QUERY);
@@ -167,7 +167,7 @@ export function KnowledgeBasePage() {
           canWrite={canWrite}
           canManage={canManage}
           canDelete={canDelete}
-          canOperate={canOperate}
+          canOperate={canAdmin}
           onChanged={changed}
         />
       )}

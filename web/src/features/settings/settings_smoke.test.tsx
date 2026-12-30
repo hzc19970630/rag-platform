@@ -242,7 +242,7 @@ describe("settings panels", () => {
     expect(migration.container.textContent).toContain("向量模型");
     migration.unmount();
 
-    renderPanel(
+    const nonAdminDrawer = renderPanel(
       <SettingsDrawer
         open
         onClose={() => undefined}
@@ -256,6 +256,25 @@ describe("settings panels", () => {
       />,
     );
     expect(document.body.textContent).toContain(knowledgeBase.name);
+    // Non-tenant-admin KB managers must not see Data Sources (backend enforces RequireTenantOperator).
+    expect(document.body.textContent).not.toContain(i18n.t("settings.dataSource"));
+    nonAdminDrawer.unmount();
+
+    renderPanel(
+      <SettingsDrawer
+        open
+        onClose={() => undefined}
+        knowledgeBase={knowledgeBase}
+        configuration={configurationFixture()}
+        canWrite
+        canManage
+        canDelete
+        canOperate
+        onChanged={() => undefined}
+      />,
+      ["knowledge_base:read", "knowledge_base:write", "tenant:admin"],
+    );
+    expect(document.body.textContent).toContain(i18n.t("settings.dataSource"));
   });
 
   it("renders and submits the schema form without a redundant inherit option on boolean fields", async () => {
@@ -351,7 +370,15 @@ describe("tenant configuration and preview", () => {
   it("renders tenant configuration domains and health", async () => {
     const domain = { ...retrievalSchemaFixture(), tenantOverride: {} };
     stubFetch((url) => {
-      if (url.endsWith("/tenant/config/health")) return { status: "ok", checks: [] };
+      if (url.endsWith("/tenant/config/health")) {
+        return {
+          status: "ok",
+          highRisk: 0,
+          checks: [
+            { id: "connectors.plugins", status: "ok", severity: "info", summary: "1 plugin loaded" },
+          ],
+        };
+      }
       if (url.endsWith("/tenant/config")) {
         return {
           retrieval: { schema: retrievalSchemaFixture(), tenantOverride: {}, fields: {} },
@@ -363,6 +390,7 @@ describe("tenant configuration and preview", () => {
     const { TenantConfigurationTab } = await import("./TenantConfigurationTab");
     const page = renderPanel(<TenantConfigurationTab />);
     await waitFor(() => expect(page.container.querySelectorAll("input").length).toBeGreaterThan(0));
+    await waitFor(() => expect(page.container.textContent).toContain(i18n.t("configuration.checkConnectorPlugins")));
     void domain;
   });
 

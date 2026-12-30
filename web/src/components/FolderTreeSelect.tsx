@@ -7,7 +7,7 @@ type Props = {
   folders: Folder[];
   knowledgeBaseName: string;
   value?: string;
-  onChange: (value: string) => void;
+  onChange?: (value: string) => void;
   disabledValues?: string[];
   disableRoot?: boolean;
   placeholder?: string;
@@ -70,7 +70,7 @@ export function FolderTreeSelect(props: Props) {
     <TreeSelect
       treeData={treeData}
       value={value}
-      onChange={(next) => { if (next) onChange(String(next)); }}
+      onChange={(next) => { if (next) onChange?.(String(next)); }}
       treeExpandedKeys={expandedKeys}
       onTreeExpand={(keys) => setExpandedKeys(keys.map(String))}
       showSearch

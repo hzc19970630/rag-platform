@@ -237,7 +237,7 @@ export function uploadDocument(knowledgeBaseId: string, file: File, documentId?:
   form.append("file", file);
   if (documentId) form.append("document_id", documentId);
   if (folderId) form.append("folder_id", folderId);
-  return api<DocumentView>(`/knowledge-bases/${knowledgeBaseId}/documents`, {
+  return api<DocumentView>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents`, {
     method: "POST",
     headers: { "Idempotency-Key": `web-${randomUUID()}` },
     body: form,
@@ -281,7 +281,7 @@ export type UploadSessionInput = {
 };
 
 export function createUploadSession(knowledgeBaseId: string, input: UploadSessionInput, idempotencyKey: string): Promise<UploadSession> {
-  return api<UploadSession>(`/knowledge-bases/${knowledgeBaseId}/uploads`, {
+  return api<UploadSession>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/uploads`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
     body: JSON.stringify(input),
@@ -290,53 +290,80 @@ export function createUploadSession(knowledgeBaseId: string, input: UploadSessio
 }
 
 export function getUploadSession(uploadId: string): Promise<UploadSession> {
-  return api<UploadSession>(`/uploads/${uploadId}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+  return api<UploadSession>(`/uploads/${encodeURIComponent(uploadId)}`, { timeoutMs: LONG_REQUEST_TIMEOUT_MS });
 }
 
 export function refreshUploadPartURLs(uploadId: string): Promise<UploadSession> {
-  return api<UploadSession>(`/uploads/${uploadId}/urls`, { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS });
+  return api<UploadSession>(`/uploads/${encodeURIComponent(uploadId)}/urls`, { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS });
 }
 
 export function completeUploadSession(uploadId: string): Promise<DocumentView> {
-  return api<DocumentView>(`/uploads/${uploadId}/complete`, { method: "POST", timeoutMs: UPLOAD_TIMEOUT_MS });
+  return api<DocumentView>(`/uploads/${encodeURIComponent(uploadId)}/complete`, { method: "POST", timeoutMs: UPLOAD_TIMEOUT_MS });
 }
 
 export function abortUploadSession(uploadId: string): Promise<void> {
-  return api<void>(`/uploads/${uploadId}`, { method: "DELETE" });
+  return api<void>(`/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE" });
 }
 
-function xhrPut(url: string, blob: Blob, headers: Record<string, string>, onProgress?: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<void> {
+function xhrPut(
+  url: string,
+  blob: Blob,
+  headers: Record<string, string>,
+  onProgress?: (loaded: number, total: number) => void,
+  signal?: AbortSignal,
+  options: { withCredentials?: boolean; timeoutMs?: number } = {},
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
+    xhr.withCredentials = options.withCredentials ?? true;
+    xhr.timeout = options.timeoutMs ?? UPLOAD_TIMEOUT_MS;
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     for (const [key, value] of Object.entries(headers)) xhr.setRequestHeader(key, value);
+
+    const onAbort = () => xhr.abort();
+    const cleanup = () => {
+      signal?.removeEventListener("abort", onAbort);
+    };
+
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress?.(event.loaded, event.total);
     };
     xhr.onload = () => {
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve();
         return;
       }
       reject(new ApiError(xhr.status, friendlyStatusMessage(xhr.status)));
     };
-    xhr.onerror = () => reject(new ApiError(0, friendlyStatusMessage(0)));
-    xhr.onabort = () => reject(new DOMException("upload aborted", "AbortError"));
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError(0, friendlyStatusMessage(0)));
+    };
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new ApiError(0, friendlyTimeoutMessage(), "request_timeout"));
+    };
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("upload aborted", "AbortError"));
+    };
     if (signal) {
       if (signal.aborted) {
-        xhr.abort();
+        cleanup();
+        reject(new DOMException("upload aborted", "AbortError"));
         return;
       }
-      signal.addEventListener("abort", () => xhr.abort(), { once: true });
+      signal.addEventListener("abort", onAbort, { once: true });
     }
     xhr.send(blob);
   });
 }
 
 // uploadSessionPart sends one part through the transport the session selected.
-// Direct parts go to the presigned storage URL with no application headers;
-// proxy parts go to the API with the development identity headers.
+// Direct parts go to the presigned storage URL with no application headers or cookies;
+// proxy parts go to the API with credentials and development identity headers.
 export function uploadSessionPart(
   session: UploadSession,
   part: UploadPart,
@@ -347,14 +374,21 @@ export function uploadSessionPart(
 ): Promise<void> {
   if (session.transport === "direct") {
     if (!url) return Promise.reject(new ApiError(0, "upload part URL is missing"));
-    return xhrPut(url, blob, {}, onProgress, signal);
+    return xhrPut(url, blob, {}, onProgress, signal, { withCredentials: false });
   }
-  return xhrPut(`${apiBase}/uploads/${session.id}/parts/${part.number}`, blob, devHeaders(), onProgress, signal);
+  return xhrPut(
+    `${apiBase}/uploads/${encodeURIComponent(session.id)}/parts/${encodeURIComponent(String(part.number))}`,
+    blob,
+    devHeaders(),
+    onProgress,
+    signal,
+    { withCredentials: true },
+  );
 }
 
 export function openDocumentPreview(documentId: string): Promise<void> {
   return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS }, async (timedInit) => {
-    const response = await request(`/documents/${documentId}/preview`, timedInit);
+    const response = await request(`/documents/${encodeURIComponent(documentId)}/preview`, timedInit);
     if (!response.ok) throw await toApiError(response);
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -365,7 +399,7 @@ export function openDocumentPreview(documentId: string): Promise<void> {
 
 export function fetchDocumentPageImage(documentId: string, page: number, signal?: AbortSignal): Promise<Blob> {
   return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS, signal }, async (timedInit) => {
-    const response = await request(`/documents/${documentId}/pages/${page}/image`, timedInit);
+    const response = await request(`/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(String(page))}/image`, timedInit);
     if (!response.ok) throw await toApiError(response);
     return response.blob();
   });
@@ -375,7 +409,7 @@ export function fetchDocumentPageImage(documentId: string, page: number, signal?
 // endpoint already enforces document permissions, so this adds no new surface.
 export function downloadDocument(documentId: string, filename: string): Promise<void> {
   return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS }, async (timedInit) => {
-    const response = await request(`/documents/${documentId}/preview`, timedInit);
+    const response = await request(`/documents/${encodeURIComponent(documentId)}/preview`, timedInit);
     if (!response.ok) throw await toApiError(response);
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -389,11 +423,13 @@ export function downloadDocument(documentId: string, filename: string): Promise<
   });
 }
 
+const SSE_FRAME_SEPARATOR = /\r?\n\r?\n/;
+
 function parseSSEBlock(raw: string): StreamEvent | undefined {
   let eventType = "message";
   let eventId = "";
   const dataLines: string[] = [];
-  for (const line of raw.split("\n")) {
+  for (const line of raw.split(/\r?\n/)) {
     if (line.startsWith("event:")) eventType = line.slice(6).trim();
     else if (line.startsWith("id:")) eventId = line.slice(3).trim();
     else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
@@ -405,6 +441,24 @@ function parseSSEBlock(raw: string): StreamEvent | undefined {
   } catch {
     return undefined;
   }
+}
+
+function drainSSEBuffer(buffer: string, onEvent: (event: StreamEvent) => void, flushEOF: boolean): string {
+  let remaining = buffer;
+  for (;;) {
+    const match = SSE_FRAME_SEPARATOR.exec(remaining);
+    if (!match) break;
+    const block = remaining.slice(0, match.index);
+    remaining = remaining.slice(match.index + match[0].length);
+    const event = parseSSEBlock(block);
+    if (event) onEvent(event);
+  }
+  if (flushEOF && remaining.trim().length > 0) {
+    const event = parseSSEBlock(remaining);
+    if (event) onEvent(event);
+    return "";
+  }
+  return remaining;
 }
 
 export type StreamOptions = {
@@ -423,14 +477,11 @@ async function consumeSSE(response: Response, onEvent: (event: StreamEvent) => v
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      let separator = buffer.indexOf("\n\n");
-      while (separator >= 0) {
-        const block = buffer.slice(0, separator);
-        buffer = buffer.slice(separator + 2);
-        const event = parseSSEBlock(block);
-        if (event) onEvent(event);
-        separator = buffer.indexOf("\n\n");
-      }
+      buffer = drainSSEBuffer(buffer, onEvent, false);
+    }
+    if (!signal?.aborted) {
+      buffer += decoder.decode();
+      drainSSEBuffer(buffer, onEvent, true);
     }
   } finally {
     reader.releaseLock();

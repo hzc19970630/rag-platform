@@ -8,6 +8,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-route
 import { ApiError } from "./api/client";
 import { queryKeys, useMe } from "./api/hooks";
 import { AppShell } from "./components/AppShell";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ForcePasswordChangeView } from "./components/ForcePasswordChangeView";
 import i18n from "./i18n";
 import { LoginPage } from "./pages/LoginPage";
@@ -23,12 +24,16 @@ const KnowledgeBasesPage = lazy(() => import("./pages/KnowledgeBasesPage").then(
 const McpPage = lazy(() => import("./pages/McpPage").then((module) => ({ default: module.McpPage })));
 const OpsPage = lazy(() => import("./pages/OpsPage").then((module) => ({ default: module.OpsPage })));
 
+export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
+  return failureCount < 2 && (!(error instanceof ApiError) || error.status >= 500);
+}
+
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 15_000,
       refetchOnWindowFocus: false,
-      retry: (failureCount, error) => !(error instanceof ApiError) || (error.status >= 500 && failureCount < 2),
+      retry: shouldRetryQuery,
     },
   },
 });
@@ -86,6 +91,29 @@ function NotFound() {
   );
 }
 
+function AppRoutes() {
+  const location = useLocation();
+  return (
+    <ErrorBoundary resetKey={`${location.pathname}${location.search}`}>
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+        <Route element={<ProtectedShell />}>
+          <Route path="/knowledge-bases" element={<KnowledgeBasesPage />} />
+          <Route path="/knowledge-bases/:knowledgeBaseId" element={<KnowledgeBasePage />} />
+          <Route path="/documents/:documentId" element={<DocumentPage />} />
+          <Route path="/chat" element={<ChatPage />} />
+          <Route path="/chat/:conversationId" element={<ChatPage />} />
+          <Route path="/admin" element={<AdminPage />} />
+          <Route path="/ops" element={<OpsPage />} />
+          <Route path="/mcp" element={<McpPage />} />
+        </Route>
+        <Route path="/" element={<Navigate to="/knowledge-bases" replace />} />
+        <Route path="*" element={<NotFound />} />
+      </Routes>
+    </ErrorBoundary>
+  );
+}
+
 export function App() {
   const { config } = useResolvedTheme();
   const language = usePreferences((state) => state.language);
@@ -99,23 +127,11 @@ export function App() {
     <QueryClientProvider client={queryClient}>
       <ConfigProvider theme={config} locale={language === "zh-CN" ? zhCN : enUS}>
         <AntdApp>
-          <BrowserRouter>
-            <Routes>
-              <Route path="/login" element={<LoginPage />} />
-              <Route element={<ProtectedShell />}>
-                <Route path="/knowledge-bases" element={<KnowledgeBasesPage />} />
-                <Route path="/knowledge-bases/:knowledgeBaseId" element={<KnowledgeBasePage />} />
-                <Route path="/documents/:documentId" element={<DocumentPage />} />
-                <Route path="/chat" element={<ChatPage />} />
-                <Route path="/chat/:conversationId" element={<ChatPage />} />
-                <Route path="/admin" element={<AdminPage />} />
-                <Route path="/ops" element={<OpsPage />} />
-                <Route path="/mcp" element={<McpPage />} />
-              </Route>
-              <Route path="/" element={<Navigate to="/knowledge-bases" replace />} />
-              <Route path="*" element={<NotFound />} />
-            </Routes>
-          </BrowserRouter>
+          <ErrorBoundary>
+            <BrowserRouter>
+              <AppRoutes />
+            </BrowserRouter>
+          </ErrorBoundary>
         </AntdApp>
       </ConfigProvider>
     </QueryClientProvider>

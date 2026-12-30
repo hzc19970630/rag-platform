@@ -127,4 +127,96 @@ describe("streamAnswer", () => {
 
     expect(sequences).toEqual([1, 2]);
   });
+
+  it("delivers sequence=0 error events and terminates without reconnecting (R6)", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      sseResponse([
+        eventBlock(0, "error", { code: "model_error", message: "provider unavailable" }),
+      ]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    const phases: AnswerStreamPhase[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-1",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0, 0, 0],
+      onEvent: (event) => events.push(event),
+      onStatus: (phase) => phases.push(phase),
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0].type).toBe("error");
+    expect(events[0].data?.message).toBe("provider unavailable");
+    expect(phases).not.toContain("reconnecting");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("delivers terminal error frames with sequence <= lastSequence after status frames without reconnecting (R6)", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      sseResponse([
+        eventBlock(1, "status", { state: "RETRIEVING" }),
+        eventBlock(0, "error", { code: "timeout", message: "stream timed out" }),
+      ]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-1",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0, 0],
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(events.map((event) => event.type)).toEqual(["status", "error"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores non-terminal tail_timeout error frames (sequence=0) and resumes via replay reconnect", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(1, "status", { state: "RETRIEVING" }),
+          eventBlock(0, "error", {
+            code: "tail_timeout",
+            message: "the answer is still running; reconnect to /api/v1/requests/req-1/events",
+          }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(2, "answer", { content: "final answer", status: "COMPLETED" }),
+          eventBlock(3, "complete", { status: "COMPLETED" }),
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    const phases: AnswerStreamPhase[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-1",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0],
+      onEvent: (event) => events.push(event),
+      onStatus: (phase) => phases.push(phase),
+    });
+
+    expect(events.map((event) => ({ seq: event.sequence, type: event.type }))).toEqual([
+      { seq: 1, type: "status" },
+      { seq: 2, type: "answer" },
+      { seq: 3, type: "complete" },
+    ]);
+    expect(phases).toContain("reconnecting");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain("/requests/req-1/events?stream=1&after=1");
+  });
 });

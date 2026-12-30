@@ -24,10 +24,18 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   let complete = false;
 
   const handle = (event: StreamEvent) => {
-    if (event.sequence <= lastSequence) return;
-    lastSequence = event.sequence;
-    if (event.type === "complete") complete = true;
-    if (lastSequence === event.sequence && event.type !== "complete") {
+    const isError = event.type === "error";
+    // tail_timeout is a non-terminal transport hint emitted with sequence=0 when
+    // the server-side SSE tail budget expires; ignore it so the reconnect loop
+    // resumes cleanly from lastSequence without surfacing a false error.
+    if (isError && event.data?.code === "tail_timeout") return;
+    if (!isError && event.sequence <= lastSequence) return;
+    if (event.sequence > lastSequence) {
+      lastSequence = event.sequence;
+    }
+    if (event.type === "complete" || isError) {
+      complete = true;
+    } else {
       options.onStatus?.("streaming");
     }
     options.onEvent(event);

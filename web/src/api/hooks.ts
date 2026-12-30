@@ -263,7 +263,7 @@ export function useProjectionStatus(id: string, enabled = true) {
 export function useConnectors(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.connectors(id),
-    queryFn: () => api<{ connectors: Connector[] }>(`/knowledge-bases/${id}/connectors`),
+    queryFn: () => api<{ connectors: Connector[] }>(`/knowledge-bases/${encodeURIComponent(id)}/connectors`),
     select: (data) => data.connectors,
     enabled,
   });
@@ -282,7 +282,7 @@ export function useConnectorTypes(enabled = true) {
 export function useConnectorRuns(id: string, enabled = true) {
   return useQuery({
     queryKey: queryKeys.connectorRuns(id),
-    queryFn: () => api<{ runs: ConnectorRun[] }>(`/connectors/${id}/runs?limit=10`),
+    queryFn: () => api<{ runs: ConnectorRun[] }>(`/connectors/${encodeURIComponent(id)}/runs?limit=10`),
     select: (data) => data.runs,
     enabled,
   });
@@ -291,7 +291,7 @@ export function useConnectorRuns(id: string, enabled = true) {
 export function useConnectorPermissions(id: string | undefined, enabled = true) {
   return useQuery({
     queryKey: queryKeys.connectorPermissions(id ?? ""),
-    queryFn: () => api<ConnectorPermissions>(`/connectors/${id}/permissions`),
+    queryFn: () => api<ConnectorPermissions>(`/connectors/${encodeURIComponent(id ?? "")}/permissions`),
     enabled: Boolean(id) && enabled,
   });
 }

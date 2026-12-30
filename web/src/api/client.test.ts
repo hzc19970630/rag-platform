@@ -1,5 +1,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, DEFAULT_REQUEST_TIMEOUT_MS, api, apiBlob, devHeaders, resolveApiBase } from "./client";
+import {
+  ApiError,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  UPLOAD_TIMEOUT_MS,
+  api,
+  apiBlob,
+  createUploadSession,
+  devHeaders,
+  fetchDocumentPageImage,
+  getUploadSession,
+  resolveApiBase,
+  streamGet,
+  uploadSessionPart,
+  type UploadSession,
+} from "./client";
+import type { StreamEvent } from "./types";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -132,5 +147,109 @@ describe("api client", () => {
 
     const third = await apiBlob("/access-reviews/export?format=json");
     expect(third.filename).toBe("export.json");
+  });
+
+  it("parses CRLF-delimited SSE frames and flushes trailing frames at EOF (R6)", async () => {
+    const crlfFrame = `id: req-1:1\r\nevent: status\r\ndata: ${JSON.stringify({ request_id: "req-1", sequence: 1, type: "status", data: { state: "RETRIEVING" } })}\r\n\r\n`;
+    const eofFrameWithoutSeparator = `id: req-1:2\r\nevent: complete\r\ndata: ${JSON.stringify({ request_id: "req-1", sequence: 2, type: "complete", data: { status: "COMPLETED" } })}`;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(crlfFrame.slice(0, 20)));
+        controller.enqueue(new TextEncoder().encode(crlfFrame.slice(20) + eofFrameWithoutSeparator));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
+      new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+    ));
+
+    const events: StreamEvent[] = [];
+    await streamGet("/requests/req-1/events", (event) => events.push(event));
+
+    expect(events.map((event) => ({ seq: event.sequence, type: event.type }))).toEqual([
+      { seq: 1, type: "status" },
+      { seq: 2, type: "complete" },
+    ]);
+  });
+
+  it("encodes path parameters with encodeURIComponent across client helpers (R6)", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ id: "u1" }))
+      .mockResolvedValueOnce(jsonResponse({ id: "u1" }))
+      .mockResolvedValueOnce(new Response(new Blob(["img"]), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createUploadSession("kb/a?b#c", { filename: "a.pdf", sizeBytes: 10 }, "idem-1");
+    await getUploadSession("up/1?x=2");
+    await fetchDocumentPageImage("doc/1#frag", 3);
+
+    expect(String(fetchMock.mock.calls[0][0])).toContain("/knowledge-bases/kb%2Fa%3Fb%23c/uploads");
+    expect(String(fetchMock.mock.calls[1][0])).toContain("/uploads/up%2F1%3Fx%3D2");
+    expect(String(fetchMock.mock.calls[2][0])).toContain("/documents/doc%2F1%23frag/pages/3/image");
+  });
+
+  it("configures xhrPut with withCredentials, timeout, encoded URL, and cleans up abort listener (R6)", async () => {
+    const instances: FakeXHR[] = [];
+    class FakeXHR {
+      method = "";
+      url = "";
+      withCredentials = false;
+      timeout = 0;
+      status = 200;
+      headers: Record<string, string> = {};
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      constructor() {
+        instances.push(this);
+      }
+      open(method: string, url: string) {
+        this.method = method;
+        this.url = url;
+      }
+      setRequestHeader(k: string, v: string) {
+        this.headers[k] = v;
+      }
+      abort() {
+        this.onabort?.();
+      }
+      send() {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    vi.stubGlobal("XMLHttpRequest", FakeXHR as unknown as typeof XMLHttpRequest);
+
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    const session: UploadSession = {
+      id: "upl/a b",
+      knowledgeBaseId: "kb-1",
+      documentId: "doc-1",
+      filename: "test.pdf",
+      sizeBytes: 4,
+      partSize: 4,
+      partCount: 1,
+      transport: "proxy",
+      status: "pending",
+      expiresAt: "2026-12-31T00:00:00Z",
+    };
+
+    await uploadSessionPart(
+      session,
+      { number: 1, sizeBytes: 4, uploaded: false },
+      undefined,
+      new Blob(["test"]),
+      undefined,
+      controller.signal,
+    );
+
+    expect(instances).toHaveLength(1);
+    expect(instances[0].withCredentials).toBe(true);
+    expect(instances[0].timeout).toBe(UPLOAD_TIMEOUT_MS);
+    expect(instances[0].url).toContain("/uploads/upl%2Fa%20b/parts/1");
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
   });
 });

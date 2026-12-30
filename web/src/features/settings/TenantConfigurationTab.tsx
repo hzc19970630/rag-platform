@@ -34,6 +34,8 @@ function checkLabelKey(id: string): string {
       return "configuration.checkFileDrift";
     case "drift.stored_config":
       return "configuration.checkStoredDrift";
+    case "connectors.plugins":
+      return "configuration.checkConnectorPlugins";
     default:
       return id;
   }
