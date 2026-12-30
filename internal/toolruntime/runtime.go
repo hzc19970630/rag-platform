@@ -54,14 +54,24 @@ func (r *Runtime) Enabled(ctx context.Context, scope authz.AuthorizationScope, k
 	query := tenantdb.MustScoped(r.db.WithContext(ctx), scope.TenantID).
 		Model(&models.TableAsset{}).
 		Where("knowledge_base_id = ?", knowledgeBaseID)
-	if access, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
-		if len(access.FolderIDs) == 0 {
+	docClause := ""
+	var docArgs []any
+	_, folderRestricted := scope.FolderScopes[knowledgeBaseID]
+	if folderRestricted || scope.HasSourceACLRestriction([]string{knowledgeBaseID}) {
+		var denyAll bool
+		docClause, docArgs, denyAll = scope.SingleKBDocumentAccessSQL("d", knowledgeBaseID)
+		if denyAll {
 			return false
 		}
-		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id AND d.folder_id IN ?)", access.FolderIDs)
-	} else {
-		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id)")
 	}
+	existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id"
+	existsArgs := []any{scope.TenantID}
+	if docClause != "" {
+		existsSQL += " AND " + docClause
+		existsArgs = append(existsArgs, docArgs...)
+	}
+	existsSQL += ")"
+	query = query.Where(existsSQL, existsArgs...)
 	err = query.Count(&assets).Error
 	return err == nil && assets > 0
 }

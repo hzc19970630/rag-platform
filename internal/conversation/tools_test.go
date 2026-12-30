@@ -112,11 +112,106 @@ func TestGenerateWithToolsRegistersEvidenceAndEmitsEvents(t *testing.T) {
 	if len(second.Tools) != 1 || second.Evidence != nil {
 		t.Fatalf("second request tools=%d evidence=%d", len(second.Tools), len(second.Evidence))
 	}
-	if len(second.History) != 2 || second.History[0].Role != "assistant" || second.History[1].Role != "tool" {
+	if second.Query != "" || second.ContextTemplate != "" {
+		t.Fatalf("round 1+ must not duplicate user query/template: query=%q template=%q", second.Query, second.ContextTemplate)
+	}
+	if len(second.History) != 3 || second.History[0].Role != "user" || second.History[1].Role != "assistant" || second.History[2].Role != "tool" {
 		t.Fatalf("tool history = %+v", second.History)
 	}
-	if second.History[1].ToolCallID != "call-1" {
-		t.Fatalf("tool result call id = %q", second.History[1].ToolCallID)
+	if !strings.Contains(second.History[0].Content, "金额合计") {
+		t.Fatalf("round-0 user prompt was not preserved: %q", second.History[0].Content)
+	}
+	if second.History[2].ToolCallID != "call-1" {
+		t.Fatalf("tool result call id = %q", second.History[2].ToolCallID)
+	}
+}
+
+func TestGenerateWithToolsMultiRoundPreservesEvidenceAndRespectsRoundBudget(t *testing.T) {
+	promptRegistry, err := prompts.Load("../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	chatter := &scriptedChatter{
+		supports: true,
+		responses: []model.ChatResponse{
+			{ToolCalls: []model.ToolCall{{ID: "call-1", Name: "table_query", Arguments: `{"question":"part1"}`}}},
+			{ToolCalls: []model.ToolCall{{ID: "call-2", Name: "table_query", Arguments: `{"question":"part2"}`}}},
+			// After toolRounds (2) tool-calling rounds, the loop must stop calling
+			// tools and issue one final text-only synthesis request (request #3).
+			{Text: "综合检索与表格结果，合计是 300 [1][2]"},
+		},
+	}
+	initialEvidence := retrieval.EvidenceSet{
+		SchemaVersion: retrieval.SchemaEvidenceSet,
+		Items: []retrieval.Candidate{
+			{ChunkID: "chunk-1", DocumentID: "doc-1", KnowledgeBaseID: "kb-1", HeadingPath: "概览", Content: "初始检索证据段落"},
+		},
+	}
+	priorHistory := []model.Turn{
+		{Role: "user", Content: "上一轮问题"},
+		{Role: "assistant", Content: "上一轮回答"},
+	}
+	service := &Service{
+		chat: chatter, tools: &fakeRuntime{registry: toolRegistry(t), enabled: true},
+		toolRounds: 2, toolCalls: 8, prompts: promptRegistry,
+	}
+	response, _, err := service.generateWithTools(
+		context.Background(), "当前金额合计", NewRegistry(initialEvidence), initialEvidence,
+		priorHistory, "", authz.Principal{}, authz.AuthorizationScope{}, "kb-1",
+		func(string, map[string]any) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	if response.Text != "综合检索与表格结果，合计是 300 [1][2]" {
+		t.Fatalf("unexpected answer: %q", response.Text)
+	}
+	// Exactly 2 tool rounds + 1 final synthesis call without tools = 3 requests.
+	if len(chatter.requests) != 3 {
+		t.Fatalf("model requests = %d, want 3 (2 tool rounds + 1 final synthesis)", len(chatter.requests))
+	}
+
+	// Round 0 carries priorHistory + Query + Evidence + ContextTemplate.
+	r0 := chatter.requests[0]
+	if len(r0.History) != 2 || r0.Query != "当前金额合计" || len(r0.Evidence) != 1 || r0.ContextTemplate == "" {
+		t.Fatalf("round 0 request mismatch: history=%d query=%q evidence=%d template=%q", len(r0.History), r0.Query, len(r0.Evidence), r0.ContextTemplate)
+	}
+
+	// Round 1 preserves [priorUser, priorAssistant, user(evidence+query), assistant(call-1), tool(call-1)]
+	// without duplicating Query or ContextTemplate.
+	r1 := chatter.requests[1]
+	if r1.Query != "" || r1.ContextTemplate != "" || len(r1.Evidence) != 0 {
+		t.Fatalf("round 1 must not duplicate query/template/evidence: query=%q template=%q evidence=%d", r1.Query, r1.ContextTemplate, len(r1.Evidence))
+	}
+	wantRolesR1 := []string{"user", "assistant", "user", "assistant", "tool"}
+	if len(r1.History) != len(wantRolesR1) {
+		t.Fatalf("round 1 history len = %d, want %d: %+v", len(r1.History), len(wantRolesR1), r1.History)
+	}
+	for i, role := range wantRolesR1 {
+		if r1.History[i].Role != role {
+			t.Fatalf("round 1 history[%d].Role = %q, want %q", i, r1.History[i].Role, role)
+		}
+	}
+	if !strings.Contains(r1.History[2].Content, "初始检索证据段落") || !strings.Contains(r1.History[2].Content, "当前金额合计") {
+		t.Fatalf("round 1 dropped round-0 evidence or query: %q", r1.History[2].Content)
+	}
+
+	// Final synthesis call has no Tools and preserves all rounds cleanly.
+	rFinal := chatter.requests[2]
+	if len(rFinal.Tools) != 0 || rFinal.Query != "" || rFinal.ContextTemplate != "" {
+		t.Fatalf("final call must omit tools and duplicate query: tools=%d query=%q template=%q", len(rFinal.Tools), rFinal.Query, rFinal.ContextTemplate)
+	}
+	wantRolesFinal := []string{"user", "assistant", "user", "assistant", "tool", "assistant", "tool"}
+	if len(rFinal.History) != len(wantRolesFinal) {
+		t.Fatalf("final history len = %d, want %d: %+v", len(rFinal.History), len(wantRolesFinal), rFinal.History)
+	}
+	for i, role := range wantRolesFinal {
+		if rFinal.History[i].Role != role {
+			t.Fatalf("final history[%d].Role = %q, want %q", i, rFinal.History[i].Role, role)
+		}
+	}
+	if !strings.Contains(rFinal.History[2].Content, "初始检索证据段落") {
+		t.Fatalf("final call dropped round-0 evidence: %q", rFinal.History[2].Content)
 	}
 }
 
@@ -158,6 +253,9 @@ func TestGenerateWithToolsRetriesOnceWhenToolAnswerIsUncited(t *testing.T) {
 	last := retry.History[len(retry.History)-1]
 	if last.Role != "user" || !strings.Contains(last.Content, "[1]") {
 		t.Fatalf("citation retry history tail = %+v", last)
+	}
+	if retry.Query != "" || retry.ContextTemplate != "" {
+		t.Fatalf("citation retry must not append a duplicate user query: query=%q template=%q", retry.Query, retry.ContextTemplate)
 	}
 }
 

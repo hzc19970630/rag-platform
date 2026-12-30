@@ -318,7 +318,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 			slog.Warn("rerank_degraded", "reason", degradeReason, "knowledge_base_id", singleKBID)
 		}
 		if degradeReason == "" {
-			reranked, err := s.rerank(ctx, rerankModel, query, deduped)
+			reranked, err := s.rerank(ctx, rerankModel, retrievalQuery, deduped)
 			if err != nil {
 				modelLabel := rerankModel
 				if modelLabel == "" {
@@ -354,13 +354,16 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	// counters govern sibling neighbours only, so zeroing them must not drop the
 	// parent context as well.
 	if s.expander != nil {
-		expanded, err = s.expander.Expand(ctx, recall, deduped, ExpansionOptions{
+		var expandErr error
+		expanded, expandErr = s.expander.Expand(ctx, recall, deduped, ExpansionOptions{
 			PerSide:     params.AdjacentExpansion,
 			MaxTotal:    params.MaxAdjacentChunks,
 			ScoreFactor: params.ExpansionScoreFactor,
 		})
-		if err != nil {
-			return EvidenceSet{}, fmt.Errorf("expand evidence context: %w", err)
+		if expandErr != nil {
+			slog.Warn("chunk_expansion_degraded", "knowledge_base_id", singleKBID, "error", expandErr)
+			span.SetAttributes(attribute.String("expansion.degraded_error", expandErr.Error()))
+			expanded = deduped
 		}
 	}
 	expanded = dedupe(expanded)
@@ -468,11 +471,22 @@ func (s *Service) coverageNotices(ctx context.Context, scope authz.Authorization
 	if s.db == nil || len(knowledgeBaseIDs) == 0 {
 		return nil
 	}
-	var versions []models.DocumentVersion
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
+	filterClause, filterArgs, denyAll := FolderSQLFilter("d", knowledgeBaseIDs, scope)
+	if denyAll {
+		return nil
+	}
+	query := tenantdb.MustScoped(s.db.WithContext(ctx), scope.TenantID).
 		Where("knowledge_base_id IN ? AND status = ? AND (storage_mode <> ? OR parse_truncated = ? OR skipped_images > 0 OR skipped_charts > 0 OR skipped_notes > 0)",
-			knowledgeBaseIDs, "EVIDENCE_READY", "full", true).
-		Order("updated_at DESC").Limit(20).Find(&versions).Error; err != nil {
+			knowledgeBaseIDs, "EVIDENCE_READY", "full", true)
+	if filterClause != "" {
+		existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = document_versions.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = document_versions.id AND " + filterClause + ")"
+		args := append([]any{scope.TenantID}, filterArgs...)
+		query = query.Where(existsSQL, args...)
+	} else {
+		query = query.Where("EXISTS (SELECT 1 FROM documents d WHERE d.id = document_versions.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = document_versions.id)", scope.TenantID)
+	}
+	var versions []models.DocumentVersion
+	if err := query.Order("updated_at DESC").Limit(20).Find(&versions).Error; err != nil {
 		return nil
 	}
 	notices := make([]CoverageNotice, 0, len(versions))
@@ -507,14 +521,22 @@ func fuseFRL(vectorHits, keywordHits []Hit, rrfK int) []Candidate {
 	}, Params{RRFK: rrfK})
 }
 
+func candidateDedupKey(candidate Candidate) string {
+	if candidate.FusionKey != "" {
+		return candidate.FusionKey
+	}
+	return candidate.ChunkID
+}
+
 func dedupe(candidates []Candidate) []Candidate {
 	seen := map[string]bool{}
 	result := make([]Candidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if candidate.ChunkID == "" || seen[candidate.ChunkID] {
+		key := candidateDedupKey(candidate)
+		if key == "" || seen[key] {
 			continue
 		}
-		seen[candidate.ChunkID] = true
+		seen[key] = true
 		result = append(result, candidate)
 	}
 	return result
@@ -554,7 +576,10 @@ func SortCandidates(candidates []Candidate) {
 		if left, right := orderScore(candidates[i]), orderScore(candidates[j]); left != right {
 			return left > right
 		}
-		return candidates[i].ChunkID < candidates[j].ChunkID
+		if candidates[i].ChunkID != candidates[j].ChunkID {
+			return candidates[i].ChunkID < candidates[j].ChunkID
+		}
+		return candidates[i].FusionKey < candidates[j].FusionKey
 	})
 }
 

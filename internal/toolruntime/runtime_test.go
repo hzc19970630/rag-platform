@@ -101,3 +101,80 @@ func TestRuntimeEnabledEnforcesFolderScopesForAutoTableQA(t *testing.T) {
 		t.Fatal("folder-restricted user granted doc-1 folder should enable auto table tools")
 	}
 }
+
+func TestRuntimeEnabledEnforcesSourceACLForAutoTableQA(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.Document{}, &models.TableAsset{}, &models.DocumentSourceACL{}); err != nil {
+		t.Fatalf("migrate tables: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-acl", TenantID: "t1", OwnerID: "u1", Name: "ACL KB", ACLVersion: 1, TableQAEnabled: "auto", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kb: %v", err)
+	}
+	if err := db.Create(&models.Document{
+		ID: "doc-acl", TenantID: "t1", KnowledgeBaseID: "kb-acl", OwnerID: "u1",
+		Filename: "restricted-budget.xlsx", MimeType: "text/csv", LatestVersionID: "ver-1",
+		SourceACLEnforced: true, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed doc: %v", err)
+	}
+	if err := db.Create(&models.TableAsset{
+		ID: "tbl-acl", TenantID: "t1", KnowledgeBaseID: "kb-acl", DocumentID: "doc-acl", DocumentVersionID: "ver-1",
+		Sheet: "Sheet1", Header: `["a"]`, RowCount: 1, ColumnCount: 1, MaterializeStatus: "READY", CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed asset: %v", err)
+	}
+	if err := db.Create(&models.DocumentSourceACL{
+		TenantID: "t1", KnowledgeBaseID: "kb-acl", DocumentID: "doc-acl",
+		PrincipalType: "user", PrincipalID: "user-allowed", CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed source acl: %v", err)
+	}
+
+	reg := agenttools.NewRegistry()
+	if err := reg.Register(agenttools.Tool{
+		Spec:    builtin.Specs()[0],
+		Version: "v1",
+		Execute: func(context.Context, agenttools.Call) (agenttools.Result, error) { return agenttools.Result{}, nil },
+	}); err != nil {
+		t.Fatalf("register tool: %v", err)
+	}
+	rt := New(db, reg, true)
+	ctx := context.Background()
+
+	// Source-ACL-restricted user without a grant on doc-acl must NOT enable auto tools.
+	deniedScope := authz.AuthorizationScope{
+		TenantID:               "t1",
+		SubjectID:              "user-denied",
+		SourceACLRestrictedKBs: map[string]bool{"kb-acl": true},
+	}
+	if rt.Enabled(ctx, deniedScope, "kb-acl") {
+		t.Fatal("user without source ACL grant must not enable auto table tools")
+	}
+
+	// Source-ACL-restricted user WITH a grant on doc-acl enables auto tools.
+	allowedScope := authz.AuthorizationScope{
+		TenantID:               "t1",
+		SubjectID:              "user-allowed",
+		SourceACLRestrictedKBs: map[string]bool{"kb-acl": true},
+	}
+	if !rt.Enabled(ctx, allowedScope, "kb-acl") {
+		t.Fatal("user with source ACL grant should enable auto table tools")
+	}
+
+	// Admin with BypassSourceACL enables auto tools.
+	adminScope := authz.AuthorizationScope{
+		TenantID:               "t1",
+		SubjectID:              "admin-1",
+		BypassSourceACL:        true,
+		SourceACLRestrictedKBs: map[string]bool{"kb-acl": true},
+	}
+	if !rt.Enabled(ctx, adminScope, "kb-acl") {
+		t.Fatal("admin with BypassSourceACL should enable auto table tools")
+	}
+}

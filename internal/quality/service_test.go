@@ -158,3 +158,81 @@ func TestRequireRecentEvalBlocksUntilAReportExists(t *testing.T) {
 		t.Fatalf("recent run must satisfy the gate: %v", err)
 	}
 }
+
+func TestRequireRecentEvalRejectsFailedAndRegressedRuns(t *testing.T) {
+	db := openQualityDB(t)
+	service := NewService(db)
+	ctx := context.Background()
+
+	// A failed evaluation run must NOT satisfy the high-risk config change gate.
+	if _, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-1", Status: EvalStatusFailed,
+		Metrics: map[string]float64{"documentHitRate": 0.4}, Report: []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("record failed eval: %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-1"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("failed eval run must not pass gate, got %v", err)
+	}
+
+	// A regressed evaluation run (seeded directly as the only recent run) must NOT satisfy the gate.
+	now := time.Now().UTC()
+	if err := db.Create(&models.RetrievalEvalRun{
+		ID: "eval-regressed", TenantID: "tenant-1", KnowledgeBaseID: "kb-2", Kind: "m3",
+		Status: EvalStatusRegressed, Metrics: `{"documentHitRate":0.6}`, Report: `{}`, CreatedAt: now.Add(-3 * time.Hour),
+	}).Error; err != nil {
+		t.Fatalf("seed regressed eval: %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-2"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("regressed eval run must not pass gate, got %v", err)
+	}
+
+	// Only a newer passed evaluation run unlocks the gate.
+	passedRun, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-2", Status: EvalStatusPassed,
+		Metrics: map[string]float64{"documentHitRate": 0.95}, Report: []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("record passed eval: %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-2"); err != nil {
+		t.Fatalf("passed eval run must satisfy the gate: %v", err)
+	}
+
+	// A newer regressed run MUST close the gate even when an older passed run
+	// exists in the 7-day window!
+	if err := db.Model(&models.RetrievalEvalRun{}).Where("id = ?", passedRun.ID).
+		Update("created_at", now.Add(-time.Hour)).Error; err != nil {
+		t.Fatalf("age passed kb-2 run: %v", err)
+	}
+	regressed, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-2", Status: EvalStatusPassed,
+		Metrics: map[string]float64{"documentHitRate": 0.70}, Report: []byte(`{}`),
+	})
+	if err != nil {
+		t.Fatalf("record regressed eval: %v", err)
+	}
+	if regressed.Status != EvalStatusRegressed {
+		t.Fatalf("expected regression status, got %q", regressed.Status)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-2"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("newer regressed eval must close gate despite older passed run, got %v", err)
+	}
+
+	// Likewise, a newer failed run after an older passed run MUST close the gate.
+	if err := db.Create(&models.RetrievalEvalRun{
+		ID: "eval-kb3-passed", TenantID: "tenant-1", KnowledgeBaseID: "kb-3", Kind: "m3",
+		Status: EvalStatusPassed, Metrics: `{"documentHitRate":0.95}`, Report: `{}`, CreatedAt: now.Add(-time.Hour),
+	}).Error; err != nil {
+		t.Fatalf("seed older passed eval: %v", err)
+	}
+	if _, err := service.RecordEvalRun(ctx, "tenant-1", EvalRunInput{
+		Kind: "m3", KnowledgeBaseID: "kb-3", Status: EvalStatusFailed,
+		Metrics: map[string]float64{"documentHitRate": 0.40}, Report: []byte(`{}`),
+	}); err != nil {
+		t.Fatalf("record newer failed eval: %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-3"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("newer failed eval must close gate despite older passed run, got %v", err)
+	}
+}

@@ -132,7 +132,8 @@ func (s *Service) extractUnitPayload(ctx context.Context, run *models.Projection
 	if len(chunks) == 0 {
 		return "", apperror.Terminalf("empty_relation_unit", "unit %s has no chunks", unit.ID)
 	}
-	extracted, stats, err := s.relation.ExtractUnit(ctx, pkg, unit.ID, chunks)
+	unitKey := relationUnitCacheKey(run.KnowledgeBaseID, unit)
+	extracted, stats, err := s.relation.ExtractUnit(ctx, pkg, unitKey, chunks)
 	if err != nil {
 		return "", err
 	}
@@ -142,6 +143,13 @@ func (s *Service) extractUnitPayload(ctx context.Context, run *models.Projection
 		return "", fmt.Errorf("encode relation unit: %w", err)
 	}
 	return string(encoded), nil
+}
+
+// relationUnitCacheKey derives a deterministic cross-run cache key from
+// (knowledgeBaseID, packageID, batchIndex) rather than unit.ID (which includes
+// the per-run ID) so unchanged batches hit the extraction cache across rebuilds.
+func relationUnitCacheKey(knowledgeBaseID string, unit models.ProjectionUnit) string {
+	return fmt.Sprintf("%s:%s:%d", knowledgeBaseID, unit.PackageID, unit.BatchIndex)
 }
 
 // AbandonRelationUnit is the queue's terminal hook: the unit exhausted its retry

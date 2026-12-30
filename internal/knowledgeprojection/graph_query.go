@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
@@ -365,10 +367,12 @@ func (g *snapshotGraph) matchSeeds(query string) []string {
 	seen := map[string]bool{}
 	var seeds []string
 	for _, entity := range g.entities {
-		match := relation.NormalizeEntityKey(entity.Canonical) == normalized || relation.NormalizeEntityKey(entity.Name) == normalized
+		match := entityKeyMatchesQuery(normalized, relation.NormalizeEntityKey(entity.Canonical)) ||
+			entityKeyMatchesQuery(normalized, relation.NormalizeEntityKey(entity.Name))
 		if !match {
 			for _, alias := range entity.Aliases {
-				if alias.Normalized == normalized || relation.NormalizeEntityKey(alias.Alias) == normalized {
+				if entityKeyMatchesQuery(normalized, alias.Normalized) ||
+					entityKeyMatchesQuery(normalized, relation.NormalizeEntityKey(alias.Alias)) {
 					match = true
 					break
 				}
@@ -381,6 +385,69 @@ func (g *snapshotGraph) matchSeeds(query string) []string {
 	}
 	sort.Strings(seeds)
 	return seeds
+}
+
+func entityKeyMatchesQuery(queryKey, candidate string) bool {
+	if candidate == "" || queryKey == "" {
+		return false
+	}
+	if candidate == queryKey {
+		return true
+	}
+	if utf8.RuneCountInString(candidate) < 2 {
+		return false
+	}
+	if hasCJK(candidate) {
+		return strings.Contains(queryKey, candidate)
+	}
+	return wordBoundaryContains(queryKey, candidate)
+}
+
+func hasCJK(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTokenRune(r rune) bool {
+	if unicode.In(r, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul) {
+		return false
+	}
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func wordBoundaryContains(haystack, needle string) bool {
+	offset := 0
+	for offset <= len(haystack)-len(needle) {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		leftOK := start == 0
+		if !leftOK {
+			prev, _ := utf8.DecodeLastRuneInString(haystack[:start])
+			leftOK = !isTokenRune(prev)
+		}
+		rightOK := end == len(haystack)
+		if !rightOK {
+			next, _ := utf8.DecodeRuneInString(haystack[end:])
+			rightOK = !isTokenRune(next)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		_, step := utf8.DecodeRuneInString(haystack[start:])
+		if step <= 0 {
+			step = 1
+		}
+		offset = start + step
+	}
+	return false
 }
 
 func (g *snapshotGraph) nodeIndex() map[string]graphEntityRecord {

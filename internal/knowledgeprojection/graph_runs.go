@@ -7,6 +7,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
 )
 
@@ -22,7 +23,8 @@ func (s *Service) ListRelationRuns(ctx context.Context, principal authz.Principa
 		limit = 20
 	}
 	var runs []models.ProjectionRun
-	if err := s.db.WithContext(ctx).Where("knowledge_base_id = ? AND projection_type = ?", knowledgeBaseID, ProjectionTypeRelation).
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+		Where("knowledge_base_id = ? AND projection_type = ?", knowledgeBaseID, ProjectionTypeRelation).
 		Order("created_at DESC, id DESC").Limit(limit).Find(&runs).Error; err != nil {
 		return nil, err
 	}

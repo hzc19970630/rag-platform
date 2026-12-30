@@ -118,11 +118,17 @@ type Hit struct {
 	Score             float64
 	Rank              int
 	Channel           string
+	// FusionKey optionally distinguishes derived recall hits (such as wiki pages
+	// or relation edges) from their underlying evidence ChunkID during RRF fusion
+	// and deduplication, preventing derived summaries from overwriting full chunk
+	// content while preserving the real ChunkID for authorization and citations.
+	FusionKey string
 }
 
 // Candidate is a fused evidence candidate with per-channel provenance.
 type Candidate struct {
 	ChunkID           string   `json:"chunkId"`
+	FusionKey         string   `json:"-"`
 	ChunkRevision     int      `json:"chunkRevision,omitempty"`
 	DocumentID        string   `json:"documentId"`
 	DocumentVersionID string   `json:"documentVersionId"`

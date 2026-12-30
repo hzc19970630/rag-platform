@@ -72,7 +72,7 @@ func (s *Service) ListPages(ctx context.Context, principal authz.Principal, know
 		}
 	}
 	var versionReadable map[string]bool
-	if _, restricted := scope.FolderScopes[knowledgeBaseID]; restricted && len(pages) > 0 {
+	if scopeRestrictedForKB(scope, knowledgeBaseID) && len(pages) > 0 {
 		activeIDs := make([]string, 0, len(activeVersionByPage))
 		for _, versionID := range activeVersionByPage {
 			activeIDs = append(activeIDs, versionID)
@@ -123,7 +123,7 @@ func (s *Service) GetPage(ctx context.Context, principal authz.Principal, pageID
 	if page.PublishedVersionID != nil {
 		versionID = page.PublishedVersionID
 	}
-	_, restricted := scope.FolderScopes[page.KnowledgeBaseID]
+	restricted := scopeRestrictedForKB(scope, page.KnowledgeBaseID)
 	detail := PageDetail{Page: page}
 	if versionID == nil {
 		if restricted {
@@ -167,7 +167,7 @@ func (s *Service) ListVersions(ctx context.Context, principal authz.Principal, p
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("wiki_page_id = ?", pageID).Order("version DESC").Find(&versions).Error; err != nil {
 		return nil, err
 	}
-	if _, restricted := scope.FolderScopes[page.KnowledgeBaseID]; restricted && len(versions) > 0 {
+	if scopeRestrictedForKB(scope, page.KnowledgeBaseID) && len(versions) > 0 {
 		ids := make([]string, 0, len(versions))
 		for _, version := range versions {
 			ids = append(ids, version.ID)
@@ -188,6 +188,13 @@ func (s *Service) ListVersions(ctx context.Context, principal authz.Principal, p
 		return filtered, nil
 	}
 	return versions, nil
+}
+
+func scopeRestrictedForKB(scope authz.AuthorizationScope, knowledgeBaseID string) bool {
+	if _, restricted := scope.FolderScopes[knowledgeBaseID]; restricted {
+		return true
+	}
+	return scope.HasSourceACLRestriction([]string{knowledgeBaseID})
 }
 
 func (s *Service) sourcesReadable(ctx context.Context, scope authz.AuthorizationScope, sources []models.WikiPageSource) (bool, error) {

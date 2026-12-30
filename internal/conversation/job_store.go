@@ -2,6 +2,8 @@ package conversation
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -60,7 +62,30 @@ func (s *PostgresAnswerJobStore) CreateOrLoad(ctx context.Context, job models.An
 	return existing, false, nil
 }
 
+// fencedAnswerJobStore is an optional extension on AnswerJobStore providing
+// lease-owner-fenced state transitions so a stalled worker cannot overwrite
+// terminal states, clobber another worker's lease, or emit post-loss events.
+type fencedAnswerJobStore interface {
+	UpdateIfOwned(ctx context.Context, jobID, tenantID, leaseOwner string, values map[string]any) (bool, error)
+	UpdateNonTerminal(ctx context.Context, jobID, tenantID string, values map[string]any) (bool, error)
+	RequeueIfFailed(ctx context.Context, jobID, tenantID string, values map[string]any) (bool, error)
+	NextSequenceIfOwned(ctx context.Context, jobID, tenantID, leaseOwner string) (int, bool, error)
+	VerifyLease(ctx context.Context, jobID, tenantID, leaseOwner string) (bool, error)
+}
+
+func newClaimToken(jobID string) (string, error) {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return jobID + ":" + hex.EncodeToString(buf), nil
+}
+
 func (s *PostgresAnswerJobStore) Claim(ctx context.Context, jobID, tenantID string, leaseUntil, now time.Time) (models.AnswerJob, bool, error) {
+	claimToken, err := newClaimToken(jobID)
+	if err != nil {
+		return models.AnswerJob{}, false, fmt.Errorf("generate answer job claim token: %w", err)
+	}
 	var job models.AnswerJob
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		return tx.Raw(`
@@ -70,7 +95,7 @@ func (s *PostgresAnswerJobStore) Claim(ctx context.Context, jobID, tenantID stri
 			  AND (status = ? OR (status = ? AND (lease_until IS NULL OR lease_until < ?)))
 			RETURNING id, tenant_id, user_id, conversation_id, request_id, status, attempts,
 			          lease_owner, lease_until, next_sequence, scope_json, error_code, created_at, updated_at`,
-			AnswerJobRunning, jobID, leaseUntil, now,
+			AnswerJobRunning, claimToken, leaseUntil, now,
 			jobID, tenantID,
 			AnswerJobQueued, AnswerJobRunning, now,
 		).Scan(&job).Error
@@ -110,6 +135,78 @@ func (s *PostgresAnswerJobStore) Update(ctx context.Context, jobID, tenantID str
 		return fmt.Errorf("update answer job %s: %w", jobID, err)
 	}
 	return nil
+}
+
+func (s *PostgresAnswerJobStore) UpdateIfOwned(ctx context.Context, jobID, tenantID, leaseOwner string, values map[string]any) (bool, error) {
+	if leaseOwner == "" {
+		return false, nil
+	}
+	res := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
+		Where("id = ? AND status = ? AND lease_owner = ?", jobID, AnswerJobRunning, leaseOwner).
+		Updates(values)
+	if res.Error != nil {
+		return false, fmt.Errorf("fenced update answer job %s: %w", jobID, res.Error)
+	}
+	return res.RowsAffected > 0, nil
+}
+
+func (s *PostgresAnswerJobStore) UpdateNonTerminal(ctx context.Context, jobID, tenantID string, values map[string]any) (bool, error) {
+	now := time.Now()
+	res := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
+		Where(
+			"id = ? AND status NOT IN ? AND NOT (status = ? AND lease_owner <> '' AND lease_until IS NOT NULL AND lease_until > ?)",
+			jobID, []string{AnswerJobCompleted, AnswerJobFailed}, AnswerJobRunning, now,
+		).
+		Updates(values)
+	if res.Error != nil {
+		return false, fmt.Errorf("non-terminal update answer job %s: %w", jobID, res.Error)
+	}
+	return res.RowsAffected > 0, nil
+}
+
+func (s *PostgresAnswerJobStore) RequeueIfFailed(ctx context.Context, jobID, tenantID string, values map[string]any) (bool, error) {
+	res := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
+		Where("id = ? AND status = ?", jobID, AnswerJobFailed).
+		Updates(values)
+	if res.Error != nil {
+		return false, fmt.Errorf("requeue failed answer job %s: %w", jobID, res.Error)
+	}
+	return res.RowsAffected > 0, nil
+}
+
+func (s *PostgresAnswerJobStore) NextSequenceIfOwned(ctx context.Context, jobID, tenantID, leaseOwner string) (int, bool, error) {
+	if leaseOwner == "" {
+		return 0, false, nil
+	}
+	var sequence int
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Raw(
+			`UPDATE answer_jobs SET next_sequence = next_sequence + 1, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = ? AND lease_owner = ? RETURNING next_sequence`,
+			time.Now(), jobID, tenantID, AnswerJobRunning, leaseOwner,
+		).Scan(&sequence).Error
+	}); err != nil {
+		return 0, false, fmt.Errorf("allocate fenced answer event sequence: %w", err)
+	}
+	if sequence <= 0 {
+		return 0, false, nil
+	}
+	return sequence, true, nil
+}
+
+func (s *PostgresAnswerJobStore) VerifyLease(ctx context.Context, jobID, tenantID, leaseOwner string) (bool, error) {
+	if leaseOwner == "" {
+		return false, nil
+	}
+	var owned bool
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tx.Raw(
+			"SELECT EXISTS (SELECT 1 FROM answer_jobs WHERE id = ? AND tenant_id = ? AND status = ? AND lease_owner = ?)",
+			jobID, tenantID, AnswerJobRunning, leaseOwner,
+		).Scan(&owned).Error
+	}); err != nil {
+		return false, fmt.Errorf("verify answer job lease %s: %w", jobID, err)
+	}
+	return owned, nil
 }
 
 func (s *PostgresAnswerJobStore) SweepStale(ctx context.Context, now time.Time, limit int) ([]StaleJob, error) {

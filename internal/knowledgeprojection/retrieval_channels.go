@@ -54,6 +54,7 @@ func (c wikiRecallChannel) Recall(ctx context.Context, request retrieval.RecallR
 			src := item.Sources[0]
 			hits = append(hits, retrieval.Hit{
 				ChunkID:           src.ChunkID,
+				FusionKey:         "wiki:" + item.PageID,
 				DocumentID:        src.DocumentID,
 				DocumentVersionID: src.DocumentVersionID,
 				KnowledgeBaseID:   item.KnowledgeBaseID,
@@ -102,6 +103,7 @@ func (c relationRecallChannel) Recall(ctx context.Context, request retrieval.Rec
 			src := edge.Sources[0]
 			hits = append(hits, retrieval.Hit{
 				ChunkID:           src.ChunkID,
+				FusionKey:         "relation:" + edge.ID,
 				DocumentID:        src.DocumentID,
 				DocumentVersionID: src.DocumentVersionID,
 				KnowledgeBaseID:   kbID,
@@ -136,7 +138,10 @@ func rankTrimHits(hits []retrieval.Hit, limit int) []retrieval.Hit {
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
 		}
-		return hits[i].ChunkID < hits[j].ChunkID
+		if hits[i].ChunkID != hits[j].ChunkID {
+			return hits[i].ChunkID < hits[j].ChunkID
+		}
+		return hits[i].FusionKey < hits[j].FusionKey
 	})
 	if limit > 0 && len(hits) > limit {
 		hits = hits[:limit]

@@ -90,15 +90,48 @@ func (s *Service) authorizeAnswer(ctx context.Context, principal authz.Principal
 		return models.Message{}, false, apperror.ErrForbidden
 	}
 	if s.authz != nil {
-		allowed, err := s.authz.AuthorizeResource(ctx, principal, authz.ResourceTarget{KnowledgeBaseID: msg.KnowledgeBaseID}, "read")
-		if err != nil {
-			return models.Message{}, false, err
-		}
-		if !allowed {
-			return models.Message{}, false, apperror.ErrForbidden
+		if strings.TrimSpace(msg.KnowledgeBaseID) != "" {
+			allowed, err := s.authz.AuthorizeResource(ctx, principal, authz.ResourceTarget{KnowledgeBaseID: msg.KnowledgeBaseID}, "read")
+			if err != nil {
+				return models.Message{}, false, err
+			}
+			if !allowed {
+				return models.Message{}, false, apperror.ErrForbidden
+			}
+		} else {
+			scope, err := s.authz.BuildScope(ctx, principal, authz.QueryTarget{})
+			if err != nil {
+				return models.Message{}, false, err
+			}
+			if len(scope.KnowledgeBaseIDs) == 0 {
+				return models.Message{}, false, apperror.ErrForbidden
+			}
+			var citedKBs []string
+			if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+				Model(&models.MessageCitation{}).
+				Where("message_id = ? AND knowledge_base_id <> ''", msg.ID).
+				Distinct().Pluck("knowledge_base_id", &citedKBs).Error; err != nil {
+				return models.Message{}, false, fmt.Errorf("load cited knowledge bases: %w", err)
+			}
+			if len(citedKBs) > 0 && !anyKBAllowed(citedKBs, scope.KnowledgeBaseIDs) {
+				return models.Message{}, false, apperror.ErrForbidden
+			}
 		}
 	}
 	return msg, false, nil
+}
+
+func anyKBAllowed(citedKBs, allowedKBs []string) bool {
+	allowed := make(map[string]struct{}, len(allowedKBs))
+	for _, id := range allowedKBs {
+		allowed[id] = struct{}{}
+	}
+	for _, id := range citedKBs {
+		if _, ok := allowed[id]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // GetAnswerProvenance returns the structured provenance chain for one answer.
@@ -144,7 +177,10 @@ func (s *Service) ExportAnswerProvenance(ctx context.Context, principal authz.Pr
 	if err != nil {
 		return ExportResult{}, err
 	}
-	res := signExport(body, fmtNorm, contentType, fmt.Sprintf("provenance-%s.%s", msg.ID, ext), nodeCount, prov.GeneratedAt)
+	res, err := signExport(body, fmtNorm, contentType, fmt.Sprintf("provenance-%s.%s", msg.ID, ext), nodeCount, prov.GeneratedAt)
+	if err != nil {
+		return ExportResult{}, fmt.Errorf("sign provenance export: %w", err)
+	}
 	_ = s.audit(ctx, principal, "provenance_export", msg.ID, fmt.Sprintf("format=%s;includeText=%t;nodes=%d;%s=%s", fmtNorm, includeText, nodeCount, res.DigestAlg, res.Digest))
 	return res, nil
 }
@@ -206,7 +242,10 @@ func (s *Service) ExportPointInTimeSnapshot(ctx context.Context, principal authz
 		return ExportResult{}, err
 	}
 	tsSlug := snap.SnapshotAt.UTC().Format("20060102T150405Z")
-	res := signExport(body, fmtNorm, contentType, fmt.Sprintf("snapshot-%s-%s.%s", kb.ID, tsSlug, ext), nodeCount, snap.GeneratedAt)
+	res, err := signExport(body, fmtNorm, contentType, fmt.Sprintf("snapshot-%s-%s.%s", kb.ID, tsSlug, ext), nodeCount, snap.GeneratedAt)
+	if err != nil {
+		return ExportResult{}, fmt.Errorf("sign provenance snapshot: %w", err)
+	}
 	_ = s.audit(ctx, principal, "provenance_snapshot", kb.ID, fmt.Sprintf("format=%s;at=%s;docs=%d;%s=%s", fmtNorm, snap.SnapshotAt.UTC().Format(time.RFC3339), len(snap.Documents), res.DigestAlg, res.Digest))
 	return res, nil
 }
@@ -278,11 +317,14 @@ func sanitizeFilename(name string) string {
 	return out
 }
 
-func signExport(body []byte, format, contentType, filename string, nodeCount int, generatedAt time.Time) ExportResult {
+func signExport(body []byte, format, contentType, filename string, nodeCount int, generatedAt time.Time) (ExportResult, error) {
 	signer := persistence.DefaultAuditChainSigner()
 	digestAlg := signer.DigestAlgorithm()
 	digestHex := hex.EncodeToString(signer.DigestBytes(body))
-	sig, alg, kid := signer.SignExportPayload(body)
+	sig, alg, kid, err := signer.SignExportPayloadStrict(body)
+	if err != nil {
+		return ExportResult{}, err
+	}
 	sha256Val := ""
 	if !signer.Profile().IsSM() {
 		sha256Val = digestHex
@@ -300,7 +342,7 @@ func signExport(body []byte, format, contentType, filename string, nodeCount int
 		SignKID:     kid,
 		NodeCount:   nodeCount,
 		GeneratedAt: generatedAt,
-	}
+	}, nil
 }
 
 func (s *Service) audit(ctx context.Context, principal authz.Principal, action, resourceID, reason string) error {

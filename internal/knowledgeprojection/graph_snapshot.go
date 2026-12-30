@@ -56,7 +56,7 @@ func (s *Service) GetGraphSnapshot(ctx context.Context, principal authz.Principa
 	if err != nil {
 		return GraphSnapshotDetail{}, err
 	}
-	_, filterSources := scope.FolderScopes[snapshot.KnowledgeBaseID]
+	filterSources := scopeRestrictedForKB(scope, snapshot.KnowledgeBaseID)
 	graph, err := s.loadSnapshotGraph(ctx, scope, *snapshot, filterSources)
 	if err != nil {
 		return GraphSnapshotDetail{}, err

@@ -153,20 +153,26 @@ func (s *Service) RecordEvalRun(ctx context.Context, tenantID string, input Eval
 	return row, nil
 }
 
-// RequireRecentEval enforces the high-risk change gate: a tenant or knowledge
-// base must have an evaluation run within the last seven days.
+// RequireRecentEval enforces the high-risk change gate: the latest evaluation
+// run covering the tenant or knowledge base must have passed within the last
+// seven days. A newer failed or regressed run closes the gate even if an older
+// run in the window passed.
 func (s *Service) RequireRecentEval(ctx context.Context, tenantID, knowledgeBaseID string) error {
-	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.RetrievalEvalRun{}).
-		Where("tenant_id = ? AND created_at >= ?", tenantID, time.Now().Add(-7*24*time.Hour))
+	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+	query := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.RetrievalEvalRun{})
 	if knowledgeBaseID != "" {
 		query = query.Where("knowledge_base_id = '' OR knowledge_base_id = ?", knowledgeBaseID)
 	}
-	var count int64
-	if err := query.Count(&count).Error; err != nil {
+	var latest models.RetrievalEvalRun
+	err := query.Order("created_at DESC, id DESC").Limit(1).Take(&latest).Error
+	if err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return fmt.Errorf("%w: quality_eval_required: no passed evaluation run in the last 7 days", apperror.ErrConflict)
+		}
 		return fmt.Errorf("check eval runs: %w", err)
 	}
-	if count == 0 {
-		return fmt.Errorf("%w: quality_eval_required: no evaluation run in the last 7 days", apperror.ErrConflict)
+	if latest.CreatedAt.Before(cutoff) || latest.Status != EvalStatusPassed {
+		return fmt.Errorf("%w: quality_eval_required: latest evaluation run must have passed within the last 7 days (status=%s)", apperror.ErrConflict, latest.Status)
 	}
 	return nil
 }

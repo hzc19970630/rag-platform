@@ -214,6 +214,7 @@ type finishInput struct {
 	citations        []CitationView
 	promptTokens     int
 	completionTokens int
+	verifyLease      func(context.Context) (bool, error)
 }
 
 func truncateRunes(value string, limit int) string {

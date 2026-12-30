@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 )
@@ -115,5 +116,51 @@ func TestRegistryTruncatesOutputAndMarshalsData(t *testing.T) {
 	}
 	if outcome := registry.Invoke(context.Background(), "data", Scope{}, `{"question":"x"}`); outcome.Content != `{"rows":2}` {
 		t.Fatalf("data content = %q", outcome.Content)
+	}
+}
+
+func TestTruncateNeverSplitsMultiByteUTF8CJKRunes(t *testing.T) {
+	cjk := strings.Repeat("中文测试数据", 10)
+	// Test every byte limit across rune boundaries, both below and above marker size.
+	for _, limit := range []int{1, 2, 3, 4, 5, 7, 25, 26, 27, 28, 30, 31, 32, 35} {
+		out, truncated := truncate(cjk, limit)
+		if !truncated {
+			t.Fatalf("limit=%d expected truncation", limit)
+		}
+		if len(out) > limit {
+			t.Fatalf("limit=%d exceeded byte cap: len=%d out=%q", limit, len(out), out)
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("limit=%d produced invalid UTF-8 by splitting multi-byte rune: %x", limit, []byte(out))
+		}
+	}
+	// Verify via Registry.Invoke as well.
+	registry := NewRegistry()
+	tool := echoTool("cjk_long")
+	tool.OutputLimit = 32 // 32 - 24 (marker) = 8 bytes -> must cut at 6 bytes (2 Chinese runes), never 8!
+	tool.Execute = func(context.Context, Call) (Result, error) {
+		return Result{Content: "中文财务报表汇总金额共计三百万元整"}, nil
+	}
+	if err := registry.Register(tool); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	outcome := registry.Invoke(context.Background(), "cjk_long", Scope{}, `{"question":"x"}`)
+	if !outcome.Truncated || !utf8.ValidString(outcome.Content) || !strings.HasPrefix(outcome.Content, "中文\n[tool output truncated]") {
+		t.Fatalf("unexpected CJK truncation outcome: valid=%v content=%q", utf8.ValidString(outcome.Content), outcome.Content)
+	}
+}
+
+func TestTruncateUTF8BytesHandlesInvalidUTF8BeforeCJKWithoutSplittingRunes(t *testing.T) {
+	// Invalid byte (0xff) immediately followed by 3-byte CJK rune '中' (0xe4 0xb8 0xad) + 'x'.
+	// range + utf8.RuneLen(utf8.RuneError) miscounted 0xff as 3 bytes and cut into '中' ("\xff\xe4\xb8").
+	raw := "\xff中x"
+	if got := truncateUTF8Bytes(raw, 3); got != "\xff" {
+		t.Fatalf("truncateUTF8Bytes(%x, 3) = %x, want %x (must not split valid CJK rune)", []byte(raw), []byte(got), []byte("\xff"))
+	}
+	if got := truncateUTF8Bytes(raw, 4); got != "\xff中" {
+		t.Fatalf("truncateUTF8Bytes(%x, 4) = %x, want %x", []byte(raw), []byte(got), []byte("\xff中"))
+	}
+	if got := truncateUTF8Bytes("\xffabcd", 4); got != "\xffabc" {
+		t.Fatalf("truncateUTF8Bytes invalid+ASCII = %x, want %x", []byte(got), []byte("\xffabc"))
 	}
 }

@@ -142,12 +142,25 @@ func (RRFusion) Fuse(channels map[string][]Hit, params Params) []Candidate {
 	result := make([]Candidate, 0, len(byID))
 	for _, candidate := range byID {
 		if candidate.VectorRank > 0 && candidate.KeywordRank > 0 {
-			candidate.Channels = []string{ChannelBoth}
+			extras := make([]string, 0, len(candidate.Channels))
+			for _, ch := range candidate.Channels {
+				if ch != ChannelVector && ch != ChannelKeyword {
+					extras = append(extras, ch)
+				}
+			}
+			candidate.Channels = append([]string{ChannelBoth}, extras...)
 		}
 		result = append(result, *candidate)
 	}
 	SortCandidates(result)
 	return result
+}
+
+func hitFusionKey(hit Hit) string {
+	if hit.FusionKey != "" {
+		return hit.FusionKey
+	}
+	return hit.ChunkID
 }
 
 func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int) {
@@ -156,10 +169,12 @@ func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int)
 		if rank <= 0 {
 			rank = index + 1
 		}
-		candidate, exists := byID[hit.ChunkID]
+		key := hitFusionKey(hit)
+		candidate, exists := byID[key]
 		if !exists {
 			candidate = &Candidate{
 				ChunkID:           hit.ChunkID,
+				FusionKey:         hit.FusionKey,
 				ChunkRevision:     hit.ChunkRevision,
 				DocumentID:        hit.DocumentID,
 				DocumentVersionID: hit.DocumentVersionID,
@@ -172,7 +187,7 @@ func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int)
 				PageNumber:        hit.PageNumber,
 				SourcePath:        hit.SourcePath,
 			}
-			byID[hit.ChunkID] = candidate
+			byID[key] = candidate
 		}
 		candidate.Score += 1.0 / float64(rrfK+rank)
 		switch channel {

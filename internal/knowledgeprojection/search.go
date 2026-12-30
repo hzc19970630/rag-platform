@@ -125,7 +125,7 @@ func (s *Service) searchScope(ctx context.Context, scope authz.AuthorizationScop
 	}
 
 	fetchLimit := limit
-	if _, restricted := scope.FolderScopes[knowledgeBaseID]; restricted && fetchLimit < 50 {
+	if scopeRestrictedForKB(scope, knowledgeBaseID) && fetchLimit < 50 {
 		fetchLimit *= 4
 		if fetchLimit > 50 {
 			fetchLimit = 50

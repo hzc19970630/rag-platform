@@ -34,6 +34,31 @@ const (
 // this error lets Asynq retry instead of silently acking the task.
 var errAnswerJobNotVisible = errors.New("answer job is not visible yet")
 
+// errAnswerLeaseLost is returned inside RunAnswer when a stalled worker loses
+// its lease before persisting a terminal assistant message.
+var errAnswerLeaseLost = errors.New("answer job lease lost")
+
+// storedPrincipalMeta persists the non-secret Principal scope metadata inside
+// answer_jobs.scope_json so API-key restrictions and audit correlation survive
+// async hand-off without placing secrets in the queue or database.
+type storedPrincipalMeta struct {
+	CredentialType         string   `json:"credentialType,omitempty"`
+	Capabilities           []string `json:"capabilities,omitempty"`
+	APIKeyKnowledgeBaseIDs []string `json:"apiKeyKnowledgeBaseIds,omitempty"`
+	APIKeyAllowedMCPTools  []string `json:"apiKeyAllowedMcpTools,omitempty"`
+	CredentialID           string   `json:"credentialId,omitempty"`
+	RequestID              string   `json:"requestId,omitempty"`
+}
+
+// storedAnswerScope wraps authz.AuthorizationScope with backward-compatible
+// JSON fields: legacy rows lacking the extra fields still decode cleanly.
+type storedAnswerScope struct {
+	authz.AuthorizationScope
+	Principal          *storedPrincipalMeta `json:"principal,omitempty"`
+	HasDepartmentScope bool                 `json:"hasDepartmentScope,omitempty"`
+	HasGroupScope      bool                 `json:"hasGroupScope,omitempty"`
+}
+
 // PreparedAnswer is the API-side result of accepting one question. Existing is
 // set for an idempotent retry; the caller should replay the recorded answer
 // instead of waiting for a new terminal event.
@@ -75,8 +100,12 @@ func (s *Service) PrepareAnswer(ctx context.Context, principal authz.Principal, 
 		if job.Status != AnswerJobFailed {
 			return PreparedAnswer{RequestID: prepared.requestID}, nil
 		}
-		if err := s.requeueAnswerJob(ctx, &job); err != nil {
+		requeued, err := s.requeueAnswerJob(ctx, &job, prepared)
+		if err != nil {
 			return PreparedAnswer{}, err
+		}
+		if !requeued {
+			return PreparedAnswer{RequestID: prepared.requestID}, nil
 		}
 	} else {
 		if _, err := s.persistMessage(ctx, models.Message{
@@ -126,17 +155,18 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if !claimed {
 		return nil
 	}
-	principal := authz.Principal{SubjectID: task.SubjectID, TenantID: task.TenantID}
+	principal := authz.Principal{SubjectID: task.SubjectID, TenantID: task.TenantID, RequestID: task.RequestID}
 	if recorded, ok, err := s.loadAnswer(ctx, principal, task.ConversationID, task.RequestID); err != nil {
 		return s.releaseAnswerJob(ctx, &job, err)
 	} else if ok {
 		return s.completeAnswerJob(ctx, &job, recorded.Status, recorded.ErrorCode)
 	}
-	conversation, err := s.loadConversation(ctx, principal, task.ConversationID)
+	stored, principalMeta, err := decodeAuthorizationScope(job.ScopeJSON)
 	if err != nil {
 		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
 	}
-	stored, err := decodeAuthorizationScope(job.ScopeJSON)
+	applyStoredPrincipalMeta(&principal, principalMeta)
+	conversation, err := s.loadConversation(ctx, principal, task.ConversationID)
 	if err != nil {
 		return s.failAnswerJob(ctx, &job, CodeForbidden, err)
 	}
@@ -184,9 +214,15 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		history: history, chatModel: chatModel, chatCandidates: plan.Candidates,
 		primaryChatModel: plan.Primary, preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
 		answerModel: answerModel, started: time.Now(),
+		verifyLease: func(checkCtx context.Context) (bool, error) {
+			return s.verifyAnswerJobLease(checkCtx, &job)
+		},
 	}
-	result, execErr := s.execute(ctx, prepared, s.jobEvents(ctx, &job, nil))
+	result, execErr := s.execute(ctx, prepared, s.fencedJobEvents(ctx, &job, nil))
 	if execErr != nil {
+		if errors.Is(execErr, errAnswerLeaseLost) {
+			return nil
+		}
 		return s.releaseAnswerJob(ctx, &job, execErr)
 	}
 	return s.completeAnswerJob(ctx, &job, result.Status, result.ErrorCode)
@@ -234,7 +270,7 @@ func (s *Service) FailAnswerJob(ctx context.Context, jobID, code, message string
 	if job.Status == AnswerJobCompleted || job.Status == AnswerJobFailed {
 		return nil
 	}
-	return s.failAnswerJob(ctx, &job, code, errors.New(message))
+	return s.failAnswerJobUnclaimed(ctx, &job, code, errors.New(message))
 }
 
 func (s *Service) ensureAnswerJob(ctx context.Context, prepared preparedAnswer) (models.AnswerJob, bool, error) {
@@ -242,11 +278,10 @@ func (s *Service) ensureAnswerJob(ctx context.Context, prepared preparedAnswer) 
 	if err != nil {
 		return models.AnswerJob{}, false, err
 	}
-	scope, err := json.Marshal(prepared.scope)
+	value, err := encodeAuthorizationScope(prepared.scope, prepared.principal)
 	if err != nil {
-		return models.AnswerJob{}, false, fmt.Errorf("marshal answer scope: %w", err)
+		return models.AnswerJob{}, false, err
 	}
-	value := string(scope)
 	job := models.AnswerJob{
 		ID: jobID, TenantID: prepared.principal.TenantID, UserID: prepared.principal.SubjectID,
 		ConversationID: prepared.conversation.ID, RequestID: prepared.requestID,
@@ -275,28 +310,64 @@ func (s *Service) claimAnswerJob(ctx context.Context, task tasks.Answer) (models
 	return models.AnswerJob{}, false, nil
 }
 
-func (s *Service) requeueAnswerJob(ctx context.Context, job *models.AnswerJob) error {
+func (s *Service) requeueAnswerJob(ctx context.Context, job *models.AnswerJob, prepared preparedAnswer) (bool, error) {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
-	if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, map[string]any{
-		"status": AnswerJobQueued, "lease_owner": "", "lease_until": nil, "error_code": "", "updated_at": time.Now(),
-	}); err != nil {
-		return fmt.Errorf("requeue answer job: %w", err)
+	scopeJSON, err := encodeAuthorizationScope(prepared.scope, prepared.principal)
+	if err != nil {
+		return false, err
+	}
+	values := map[string]any{
+		"status": AnswerJobQueued, "lease_owner": "", "lease_until": nil,
+		"error_code": "", "scope_json": &scopeJSON, "updated_at": time.Now(),
+	}
+	if fenced, ok := s.jobs.(fencedAnswerJobStore); ok {
+		updated, err := fenced.RequeueIfFailed(writeCtx, job.ID, job.TenantID, values)
+		if err != nil {
+			return false, fmt.Errorf("requeue answer job: %w", err)
+		}
+		if !updated {
+			return false, nil
+		}
+	} else if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, values); err != nil {
+		return false, fmt.Errorf("requeue answer job: %w", err)
 	}
 	job.Status = AnswerJobQueued
 	job.LeaseOwner = ""
 	job.LeaseUntil = nil
 	job.ErrorCode = ""
-	return nil
+	job.ScopeJSON = &scopeJSON
+	return true, nil
+}
+
+func (s *Service) verifyAnswerJobLease(ctx context.Context, job *models.AnswerJob) (bool, error) {
+	fenced, ok := s.jobs.(fencedAnswerJobStore)
+	if !ok || job.LeaseOwner == "" {
+		return true, nil
+	}
+	return fenced.VerifyLease(ctx, job.ID, job.TenantID, job.LeaseOwner)
 }
 
 func (s *Service) releaseAnswerJob(ctx context.Context, job *models.AnswerJob, cause error) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
-	if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, map[string]any{
+	values := map[string]any{
 		"status": AnswerJobQueued, "lease_owner": "", "lease_until": nil,
 		"error_code": CodeWorkerError, "updated_at": time.Now(),
-	}); err != nil {
+	}
+	if fenced, ok := s.jobs.(fencedAnswerJobStore); ok && job.LeaseOwner != "" {
+		updated, err := fenced.UpdateIfOwned(writeCtx, job.ID, job.TenantID, job.LeaseOwner, values)
+		if err != nil {
+			return fmt.Errorf("release answer job %s: %w (original: %v)", job.ID, err, cause)
+		}
+		if !updated {
+			// Lease was already reclaimed or finalized; ack this stale delivery
+			// instead of returning an error that could trigger FailAnswerJob.
+			return nil
+		}
+		return cause
+	}
+	if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, values); err != nil {
 		return fmt.Errorf("release answer job %s: %w (original: %v)", job.ID, err, cause)
 	}
 	return cause
@@ -310,9 +381,16 @@ func (s *Service) completeAnswerJob(ctx context.Context, job *models.AnswerJob, 
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
-	if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, map[string]any{
+	values := map[string]any{
 		"status": status, "error_code": code, "lease_owner": "", "lease_until": nil, "updated_at": time.Now(),
-	}); err != nil {
+	}
+	if fenced, ok := s.jobs.(fencedAnswerJobStore); ok && job.LeaseOwner != "" {
+		if _, err := fenced.UpdateIfOwned(writeCtx, job.ID, job.TenantID, job.LeaseOwner, values); err != nil {
+			return fmt.Errorf("complete answer job %s: %w", job.ID, err)
+		}
+		return nil
+	}
+	if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, values); err != nil {
 		return fmt.Errorf("complete answer job %s: %w", job.ID, err)
 	}
 	return nil
@@ -321,20 +399,58 @@ func (s *Service) completeAnswerJob(ctx context.Context, job *models.AnswerJob, 
 // abortAnswerJob marks a job failed after the request could not enqueue or
 // record its pre-flight work. It returns the original error.
 func (s *Service) abortAnswerJob(ctx context.Context, job *models.AnswerJob, code string, cause error) error {
-	_ = s.failAnswerJob(ctx, job, code, cause)
+	_ = s.failAnswerJobUnclaimed(ctx, job, code, cause)
 	return cause
 }
 
-// failAnswerJob records a terminal failure and appends the terminal events the
-// SSE tail waits for. Event failures are best effort: the job row is the
-// durable signal.
+// failAnswerJob records a terminal failure for a claimed worker job, fenced by
+// the worker's lease token so a stalled worker cannot overwrite terminal states
+// or emit duplicate failure events.
 func (s *Service) failAnswerJob(ctx context.Context, job *models.AnswerJob, code string, cause error) error {
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
-	if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, map[string]any{
+	values := map[string]any{
 		"status": AnswerJobFailed, "error_code": code, "lease_owner": "", "lease_until": nil, "updated_at": time.Now(),
-	}); err != nil {
-		return fmt.Errorf("fail answer job %s: %w", job.ID, err)
+	}
+	if fenced, ok := s.jobs.(fencedAnswerJobStore); ok && job.LeaseOwner != "" {
+		updated, err := fenced.UpdateIfOwned(writeCtx, job.ID, job.TenantID, job.LeaseOwner, values)
+		if err != nil {
+			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
+		}
+		if !updated {
+			return nil
+		}
+	} else {
+		if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, values); err != nil {
+			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
+		}
+	}
+	emit := s.jobEvents(ctx, job, nil)
+	_ = emit(EventError, map[string]any{"code": code, "message": cause.Error()})
+	_ = emit(EventComplete, map[string]any{"status": AnswerFailed, "code": code})
+	return nil
+}
+
+// failAnswerJobUnclaimed fails a non-terminal job from outside a worker lease
+// (enqueue abort or queue retry exhaustion), fenced against terminal states.
+func (s *Service) failAnswerJobUnclaimed(ctx context.Context, job *models.AnswerJob, code string, cause error) error {
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
+	defer cancel()
+	values := map[string]any{
+		"status": AnswerJobFailed, "error_code": code, "lease_owner": "", "lease_until": nil, "updated_at": time.Now(),
+	}
+	if fenced, ok := s.jobs.(fencedAnswerJobStore); ok {
+		updated, err := fenced.UpdateNonTerminal(writeCtx, job.ID, job.TenantID, values)
+		if err != nil {
+			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
+		}
+		if !updated {
+			return nil
+		}
+	} else {
+		if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, values); err != nil {
+			return fmt.Errorf("fail answer job %s: %w", job.ID, err)
+		}
 	}
 	emit := s.jobEvents(ctx, job, nil)
 	_ = emit(EventError, map[string]any{"code": code, "message": cause.Error()})
@@ -345,6 +461,17 @@ func (s *Service) failAnswerJob(ctx context.Context, job *models.AnswerJob, code
 // jobEvents appends events at the job's shared sequence. emit is nil for worker
 // runs; the HTTP tail replays the persisted rows.
 func (s *Service) jobEvents(ctx context.Context, job *models.AnswerJob, emit Emitter) func(string, map[string]any) error {
+	return s.jobEventsWithFencing(ctx, job, emit, false)
+}
+
+// fencedJobEvents appends events only while the claimed worker still owns the
+// job lease, returning errAnswerLeaseLost if another worker or stale sweeper
+// took over.
+func (s *Service) fencedJobEvents(ctx context.Context, job *models.AnswerJob, emit Emitter) func(string, map[string]any) error {
+	return s.jobEventsWithFencing(ctx, job, emit, true)
+}
+
+func (s *Service) jobEventsWithFencing(ctx context.Context, job *models.AnswerJob, emit Emitter, fenceLease bool) func(string, map[string]any) error {
 	return func(eventType string, data map[string]any) error {
 		sequenceCtx := ctx
 		cancel := func() {}
@@ -354,7 +481,26 @@ func (s *Service) jobEvents(ctx context.Context, job *models.AnswerJob, emit Emi
 			sequenceCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 		}
 		defer cancel()
-		sequence, err := s.nextAnswerSequence(sequenceCtx, job.ID, job.TenantID)
+		var (
+			sequence int
+			err      error
+		)
+		if fenceLease && job.LeaseOwner != "" {
+			if fenced, ok := s.jobs.(fencedAnswerJobStore); ok {
+				var owned bool
+				sequence, owned, err = fenced.NextSequenceIfOwned(sequenceCtx, job.ID, job.TenantID, job.LeaseOwner)
+				if err != nil {
+					return err
+				}
+				if !owned {
+					return errAnswerLeaseLost
+				}
+			} else {
+				sequence, err = s.nextAnswerSequence(sequenceCtx, job.ID, job.TenantID)
+			}
+		} else {
+			sequence, err = s.nextAnswerSequence(sequenceCtx, job.ID, job.TenantID)
+		}
 		if err != nil {
 			return err
 		}
@@ -366,15 +512,57 @@ func (s *Service) nextAnswerSequence(ctx context.Context, jobID, tenantID string
 	return s.jobs.NextSequence(ctx, jobID, tenantID)
 }
 
-func decodeAuthorizationScope(value *string) (authz.AuthorizationScope, error) {
+func encodeAuthorizationScope(scope authz.AuthorizationScope, principal authz.Principal) (string, error) {
+	payload := storedAnswerScope{
+		AuthorizationScope: scope,
+		Principal: &storedPrincipalMeta{
+			CredentialType:         principal.CredentialType,
+			Capabilities:           append([]string(nil), principal.Capabilities...),
+			APIKeyKnowledgeBaseIDs: append([]string(nil), principal.APIKeyKnowledgeBaseIDs...),
+			APIKeyAllowedMCPTools:  append([]string(nil), principal.APIKeyAllowedMCPTools...),
+			CredentialID:           principal.CredentialID,
+			RequestID:              principal.RequestID,
+		},
+		HasDepartmentScope: true,
+		HasGroupScope:      true,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("marshal answer scope: %w", err)
+	}
+	return string(raw), nil
+}
+
+func decodeAuthorizationScope(value *string) (authz.AuthorizationScope, *storedPrincipalMeta, error) {
 	if value == nil || strings.TrimSpace(*value) == "" {
-		return authz.AuthorizationScope{}, fmt.Errorf("answer job has no recorded authorization scope")
+		return authz.AuthorizationScope{}, nil, fmt.Errorf("answer job has no recorded authorization scope")
 	}
-	var scope authz.AuthorizationScope
-	if err := json.Unmarshal([]byte(*value), &scope); err != nil {
-		return authz.AuthorizationScope{}, fmt.Errorf("decode answer authorization scope: %w", err)
+	var payload storedAnswerScope
+	if err := json.Unmarshal([]byte(*value), &payload); err != nil {
+		return authz.AuthorizationScope{}, nil, fmt.Errorf("decode answer authorization scope: %w", err)
 	}
-	return scope, nil
+	scope := payload.AuthorizationScope
+	if payload.HasDepartmentScope && scope.EffectiveDepartmentIDs == nil {
+		scope.EffectiveDepartmentIDs = []string{}
+	}
+	if payload.HasGroupScope && scope.EffectiveGroupIDs == nil {
+		scope.EffectiveGroupIDs = []string{}
+	}
+	return scope, payload.Principal, nil
+}
+
+func applyStoredPrincipalMeta(principal *authz.Principal, meta *storedPrincipalMeta) {
+	if principal == nil || meta == nil {
+		return
+	}
+	principal.CredentialType = meta.CredentialType
+	principal.Capabilities = append([]string(nil), meta.Capabilities...)
+	principal.APIKeyKnowledgeBaseIDs = append([]string(nil), meta.APIKeyKnowledgeBaseIDs...)
+	principal.APIKeyAllowedMCPTools = append([]string(nil), meta.APIKeyAllowedMCPTools...)
+	principal.CredentialID = meta.CredentialID
+	if meta.RequestID != "" {
+		principal.RequestID = meta.RequestID
+	}
 }
 
 // intersectAuthorizationScope keeps the narrower of the current role scope and
@@ -456,14 +644,8 @@ func intersectAuthorizationScope(fresh, stored authz.AuthorizationScope) authz.A
 			}
 		}
 	}
-	effDepts := fresh.EffectiveDepartmentIDs
-	if len(stored.EffectiveDepartmentIDs) > 0 {
-		effDepts = intersectStrings(fresh.EffectiveDepartmentIDs, stored.EffectiveDepartmentIDs)
-	}
-	effGroups := fresh.EffectiveGroupIDs
-	if len(stored.EffectiveGroupIDs) > 0 {
-		effGroups = intersectStrings(fresh.EffectiveGroupIDs, stored.EffectiveGroupIDs)
-	}
+	effDepts := intersectStrings(fresh.EffectiveDepartmentIDs, stored.EffectiveDepartmentIDs)
+	effGroups := intersectStrings(fresh.EffectiveGroupIDs, stored.EffectiveGroupIDs)
 	return authz.AuthorizationScope{
 		SubjectID: fresh.SubjectID, TenantID: fresh.TenantID,
 		KnowledgeBaseIDs: keptKnowledgeBase, ResourceIDs: keptKnowledgeBase,

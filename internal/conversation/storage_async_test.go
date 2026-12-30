@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gorm.io/gorm"
 )
 
@@ -190,6 +191,41 @@ func TestConversationServiceSessionReads(t *testing.T) {
 	if _, err := service.ListMessages(ctx, authz.Principal{SubjectID: "user-b", TenantID: "tenant-a"}, conversation.ID); !errors.Is(err, apperror.ErrNotFound) {
 		t.Fatalf("cross-user messages = %v, want not found", err)
 	}
+
+	// Revoking a member's KB access must block reading historical messages/citations.
+	member := authz.Principal{SubjectID: "member-a", TenantID: "tenant-a", CredentialType: "session"}
+	if err := db.Create(&models.Membership{TenantID: "tenant-a", UserID: "member-a", Role: "member"}).Error; err != nil {
+		t.Fatalf("seed member: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeBaseMember{KnowledgeBaseID: "kb-a", UserID: "member-a", Role: "viewer"}).Error; err != nil {
+		t.Fatalf("seed kb member: %v", err)
+	}
+	if err := service.authz.BumpRevision(ctx, "tenant-a"); err != nil {
+		t.Fatalf("bump revision: %v", err)
+	}
+	memberConv, err := service.CreateConversation(ctx, member, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "member"})
+	if err != nil {
+		t.Fatalf("member CreateConversation: %v", err)
+	}
+	if err := db.Create(&models.Message{
+		ID: "msg-member-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", ConversationID: memberConv.ID,
+		UserID: "member-a", RequestID: "req-m1", Role: MessageRoleAssistant, Content: "secret [1]",
+		Status: MessageStatusCompleted, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed member message: %v", err)
+	}
+	if views, err := service.ListMessages(ctx, member, memberConv.ID); err != nil || len(views) != 1 {
+		t.Fatalf("member ListMessages before revocation = %+v, %v", views, err)
+	}
+	if err := db.Where("knowledge_base_id = ? AND user_id = ?", "kb-a", "member-a").Delete(&models.KnowledgeBaseMember{}).Error; err != nil {
+		t.Fatalf("revoke kb membership: %v", err)
+	}
+	if err := service.authz.BumpRevision(ctx, "tenant-a"); err != nil {
+		t.Fatalf("bump authz revision: %v", err)
+	}
+	if _, err := service.ListMessages(ctx, member, memberConv.ID); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("ListMessages after KB revocation = %v, want ErrForbidden", err)
+	}
 }
 
 func TestFailAnswerJobIsTerminalAndIdempotent(t *testing.T) {
@@ -342,5 +378,228 @@ func TestPrepareAnswerRequiresPublisherAndReportsQueueFailure(t *testing.T) {
 
 	if purged, err := service.SweepStaleAnswers(ctx, time.Now().UTC(), 0); err != nil || purged != 0 {
 		t.Fatalf("empty sweep = %d, %v", purged, err)
+	}
+}
+
+func TestAsyncPreservesAPIKeyPrincipalScopeAndLegacyJSON(t *testing.T) {
+	service, db, chat, publisher := newAsyncFixture(t, "The answer is 42 [1].")
+	ctx := context.Background()
+
+	// Seed a second KB kb-b that user-a can read via role, while the API key is
+	// restricted strictly to kb-a.
+	if err := db.Create(&models.KnowledgeBase{ID: "kb-b", TenantID: "tenant-a", Name: "KB B", OwnerID: "user-a"}).Error; err != nil {
+		t.Fatalf("seed kb-b: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeBaseMember{KnowledgeBaseID: "kb-b", UserID: "user-a", Role: "viewer"}).Error; err != nil {
+		t.Fatalf("seed kb-b member: %v", err)
+	}
+
+	apiKeyPrincipal := authz.Principal{
+		SubjectID:              "user-a",
+		TenantID:               "tenant-a",
+		CredentialType:         "api_key",
+		CredentialID:           "key-123",
+		Capabilities:           []string{"knowledge_base:read", "chat"},
+		APIKeyKnowledgeBaseIDs: []string{"kb-a"},
+		APIKeyAllowedMCPTools:  []string{"search_kb"},
+		RequestID:              "req-apikey-1",
+	}
+	conv, err := service.CreateConversation(ctx, apiKeyPrincipal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "apikey"})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	if _, err := service.PrepareAnswer(ctx, apiKeyPrincipal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-apikey-1",
+	}); err != nil {
+		t.Fatalf("PrepareAnswer: %v", err)
+	}
+	task := publisher.tasks[0]
+	var job models.AnswerJob
+	if err := db.First(&job, "id = ?", task.JobID).Error; err != nil {
+		t.Fatalf("load job: %v", err)
+	}
+	stored, meta, err := decodeAuthorizationScope(job.ScopeJSON)
+	if err != nil {
+		t.Fatalf("decodeAuthorizationScope: %v", err)
+	}
+	if meta == nil || meta.CredentialType != "api_key" || meta.CredentialID != "key-123" ||
+		len(meta.APIKeyKnowledgeBaseIDs) != 1 || meta.APIKeyKnowledgeBaseIDs[0] != "kb-a" ||
+		len(meta.APIKeyAllowedMCPTools) != 1 || meta.APIKeyAllowedMCPTools[0] != "search_kb" {
+		t.Fatalf("principal metadata not preserved in scope_json: %+v", meta)
+	}
+	if stored.EffectiveDepartmentIDs == nil || stored.EffectiveGroupIDs == nil {
+		t.Fatalf("empty dept/group slices must round-trip explicitly: depts=%#v groups=%#v", stored.EffectiveDepartmentIDs, stored.EffectiveGroupIDs)
+	}
+
+	// Verify RunAnswer succeeds with restored API-key principal.
+	if err := service.RunAnswer(ctx, task); err != nil {
+		t.Fatalf("RunAnswer with api_key principal: %v", err)
+	}
+	if chat.calls != 1 {
+		t.Fatalf("expected 1 chat call, got %d", chat.calls)
+	}
+
+	// Verify an API-key job whose stored principal denies the conversation KB is
+	// rejected during RunAnswer (not widened to user-a's full session access!).
+	convB, err := service.CreateConversation(ctx, authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "session"}, CreateConversationInput{KnowledgeBaseID: "kb-b", Title: "kb-b"})
+	if err != nil {
+		t.Fatalf("CreateConversation kb-b: %v", err)
+	}
+	// Craft a job with API-key principal scoped only to kb-a targeting convB (kb-b).
+	restrictedScopeJSON, err := encodeAuthorizationScope(
+		authz.AuthorizationScope{SubjectID: "user-a", TenantID: "tenant-a", KnowledgeBaseIDs: []string{"kb-b"}, Capabilities: []string{"knowledge_base:read", "chat"}},
+		apiKeyPrincipal,
+	)
+	if err != nil {
+		t.Fatalf("encode scope: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.AnswerJob{
+		ID: "job-denied-apikey", TenantID: "tenant-a", UserID: "user-a",
+		ConversationID: convB.ID, RequestID: "req-denied-apikey",
+		Status: AnswerJobQueued, ScopeJSON: &restrictedScopeJSON, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed denied apikey job: %v", err)
+	}
+	if err := service.RunAnswer(ctx, tasks.Answer{
+		JobID: "job-denied-apikey", TenantID: "tenant-a", SubjectID: "user-a",
+		ConversationID: convB.ID, RequestID: "req-denied-apikey",
+	}); err != nil {
+		t.Fatalf("RunAnswer denied apikey returned unexpected retryable err: %v", err)
+	}
+	var deniedJob models.AnswerJob
+	if err := db.First(&deniedJob, "id = ?", "job-denied-apikey").Error; err != nil {
+		t.Fatalf("load denied job: %v", err)
+	}
+	if deniedJob.Status != AnswerJobFailed || deniedJob.ErrorCode != CodeForbidden {
+		t.Fatalf("API-key KB restriction must fail job with forbidden, got %+v", deniedJob)
+	}
+	if chat.calls != 1 {
+		t.Fatalf("denied API-key job must not invoke chat, calls=%d", chat.calls)
+	}
+
+	// Backward compatibility: legacy JSON containing only AuthorizationScope still decodes cleanly.
+	legacyJSON := `{"subjectId":"user-a","tenantId":"tenant-a","knowledgeBaseIds":["kb-a"],"capabilities":["knowledge_base:read"],"aclVersion":"v1"}`
+	legacyScope, legacyMeta, err := decodeAuthorizationScope(&legacyJSON)
+	if err != nil || legacyMeta != nil || len(legacyScope.KnowledgeBaseIDs) != 1 || legacyScope.KnowledgeBaseIDs[0] != "kb-a" {
+		t.Fatalf("legacy scope decode failed: scope=%+v meta=%+v err=%v", legacyScope, legacyMeta, err)
+	}
+}
+
+func TestAsyncLeaseTokenIsUniqueAndFencesStalledWorker(t *testing.T) {
+	service, db, _, publisher := newAsyncFixture(t, "The answer is 42 [1].")
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "dev"}
+	conv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "fencing"})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	if _, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-fence",
+	}); err != nil {
+		t.Fatalf("PrepareAnswer: %v", err)
+	}
+	task := publisher.tasks[0]
+
+	// Worker 1 claims the job and receives a unique token distinct from static jobID.
+	worker1Job, ok, err := service.claimAnswerJob(ctx, task)
+	if err != nil || !ok {
+		t.Fatalf("worker 1 claim: ok=%v err=%v", ok, err)
+	}
+	if worker1Job.LeaseOwner == task.JobID || !strings.HasPrefix(worker1Job.LeaseOwner, task.JobID+":") {
+		t.Fatalf("expected unique claim token with jobID prefix, got %q", worker1Job.LeaseOwner)
+	}
+
+	// Expire worker 1's lease so worker 2 can reclaim with a different claim token.
+	past := time.Now().Add(-time.Minute)
+	if err := db.Model(&models.AnswerJob{}).Where("id = ?", task.JobID).Update("lease_until", past).Error; err != nil {
+		t.Fatalf("expire lease: %v", err)
+	}
+	worker2Job, ok, err := service.claimAnswerJob(ctx, task)
+	if err != nil || !ok {
+		t.Fatalf("worker 2 reclaim: ok=%v err=%v", ok, err)
+	}
+	if worker2Job.LeaseOwner == worker1Job.LeaseOwner {
+		t.Fatalf("reclaim must mint a distinct claim token: %q", worker2Job.LeaseOwner)
+	}
+
+	// Stalled worker 1 tries to release, fail, complete, and emit fenced events:
+	// NONE may affect worker 2's lease, and releaseAnswerJob must return nil on
+	// lost lease so the queue does not trigger FailAnswerJob against worker 2!
+	if relErr := service.releaseAnswerJob(ctx, &worker1Job, errors.New("stale transient error")); relErr != nil {
+		t.Fatalf("releaseAnswerJob on lost lease = %v, want nil", relErr)
+	}
+	_ = service.failAnswerJob(ctx, &worker1Job, CodeModelError, errors.New("stale fatal error"))
+	_ = service.completeAnswerJob(ctx, &worker1Job, AnswerCompleted, "")
+	if emitErr := service.fencedJobEvents(ctx, &worker1Job, nil)(EventStatus, map[string]any{"state": AnswerRetrieving}); !errors.Is(emitErr, errAnswerLeaseLost) {
+		t.Fatalf("stalled worker fencedJobEvents = %v, want errAnswerLeaseLost", emitErr)
+	}
+	// FailAnswerJob (e.g. from a stale retry exhaustion) must NOT kill worker 2's
+	// active unexpired RUNNING lease!
+	if err := service.FailAnswerJob(ctx, task.JobID, CodeWorkerLost, "stale retry exhausted"); err != nil {
+		t.Fatalf("FailAnswerJob while worker 2 holds active lease: %v", err)
+	}
+	// RequeueIfFailed must NOT overwrite worker 2's active RUNNING job.
+	requeued, err := service.requeueAnswerJob(ctx, &worker1Job, preparedAnswer{
+		principal: principal,
+		scope:     authz.AuthorizationScope{SubjectID: principal.SubjectID, TenantID: principal.TenantID, KnowledgeBaseIDs: []string{"kb-a"}},
+	})
+	if err != nil || requeued {
+		t.Fatalf("requeueAnswerJob on RUNNING job = (%v, %v), want (false, nil)", requeued, err)
+	}
+
+	var reloaded models.AnswerJob
+	if err := db.First(&reloaded, "id = ?", task.JobID).Error; err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if reloaded.Status != AnswerJobRunning || reloaded.LeaseOwner != worker2Job.LeaseOwner {
+		t.Fatalf("stalled worker 1 clobbered worker 2 lease: %+v", reloaded)
+	}
+
+	// Stalled worker 1 entering finishAnswer must abort before writing a duplicate message.
+	_, finishErr := service.finishAnswer(ctx, service.fencedJobEvents(ctx, &worker1Job, nil), finishInput{
+		conversation: conv, principal: principal, requestID: task.RequestID,
+		query: "What is the answer?", started: time.Now(),
+		content: "stale answer [1]", status: AnswerCompleted, model: "chat",
+		verifyLease: func(checkCtx context.Context) (bool, error) {
+			return service.verifyAnswerJobLease(checkCtx, &worker1Job)
+		},
+	})
+	if !errors.Is(finishErr, errAnswerLeaseLost) {
+		t.Fatalf("stalled worker finishAnswer = %v, want errAnswerLeaseLost", finishErr)
+	}
+	var msgCount int64
+	if err := db.Model(&models.Message{}).Where("request_id = ? AND role = ?", task.RequestID, MessageRoleAssistant).Count(&msgCount).Error; err != nil {
+		t.Fatalf("count assistant messages: %v", err)
+	}
+	if msgCount != 0 {
+		t.Fatalf("stalled worker must not persist assistant message, got %d", msgCount)
+	}
+
+	// Worker 2 completes cleanly; afterwards stalled worker 1 still cannot overwrite COMPLETED.
+	if err := service.completeAnswerJob(ctx, &worker2Job, AnswerCompleted, ""); err != nil {
+		t.Fatalf("worker 2 complete: %v", err)
+	}
+	_ = service.failAnswerJob(ctx, &worker1Job, CodeModelError, errors.New("late fail"))
+	if err := db.First(&reloaded, "id = ?", task.JobID).Error; err != nil {
+		t.Fatalf("reload completed job: %v", err)
+	}
+	if reloaded.Status != AnswerJobCompleted {
+		t.Fatalf("completed job was overwritten by stalled worker: %+v", reloaded)
+	}
+}
+
+func TestEvidenceChunkIDsDeduplicatesSharedBackingChunks(t *testing.T) {
+	ids := evidenceChunkIDs(retrieval.EvidenceSet{
+		Items: []retrieval.Candidate{
+			{ChunkID: "c1"},
+			{ChunkID: "c1", FusionKey: "relation:e1"},
+			{ChunkID: ""},
+			{ChunkID: "c2"},
+			{ChunkID: "c1", FusionKey: "wiki:p1"},
+		},
+	})
+	if len(ids) != 2 || ids[0] != "c1" || ids[1] != "c2" {
+		t.Fatalf("evidenceChunkIDs = %v, want [c1 c2]", ids)
 	}
 }

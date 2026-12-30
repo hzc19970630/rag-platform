@@ -128,12 +128,53 @@ func validate(answer string, evidence retrieval.EvidenceSet) Validation {
 		validation.Reason = CodeUngroundedAnswer
 		return validation
 	}
-	// Conflicting sources are flagged, never silently resolved: when the
-	// evidence spans several documents but the answer draws on only one, the
-	// caller decides whether that is acceptable.
-	validation.ConflictSuspected = len(validation.EvidenceDocuments) > 1 && len(validation.CitedDocuments) < len(validation.EvidenceDocuments)
+	// Conflicting sources are flagged, never silently resolved: flag when the
+	// evidence spans multiple documents, the answer draws on only a single
+	// document, and at least one uncited document has comparable relevance
+	// (avoiding false positives when an answer synthesizes multiple documents or
+	// ignores low-scoring tail noise).
+	validation.ConflictSuspected = conflictSuspected(validation.CitedDocuments, validation.EvidenceDocuments, evidence)
 	validation.Valid = true
 	return validation
+}
+
+const conflictScoreRatioThreshold = 0.8
+
+func conflictSuspected(citedDocs, evidenceDocs []string, evidence retrieval.EvidenceSet) bool {
+	if len(evidenceDocs) <= 1 || len(citedDocs) != 1 {
+		return false
+	}
+	citedDoc := citedDocs[0]
+	citedMax := 0.0
+	uncitedMax := 0.0
+	hasScored := false
+	for _, item := range evidence.Items {
+		if item.DocumentID == "" {
+			continue
+		}
+		score := candidateScore(item)
+		if score > 0 {
+			hasScored = true
+		}
+		if item.DocumentID == citedDoc {
+			if score > citedMax {
+				citedMax = score
+			}
+		} else if score > uncitedMax {
+			uncitedMax = score
+		}
+	}
+	if !hasScored || citedMax <= 0 {
+		return true
+	}
+	return uncitedMax >= citedMax*conflictScoreRatioThreshold
+}
+
+func candidateScore(item retrieval.Candidate) float64 {
+	if item.RerankScore != nil {
+		return *item.RerankScore
+	}
+	return item.Score
 }
 
 func evidenceDocuments(evidence retrieval.EvidenceSet) []string {

@@ -28,6 +28,30 @@ type evidenceSetFallback struct {
 	ChunkRevision     int    `json:"chunkRevision"`
 }
 
+type answerCitationBundle struct {
+	citations       []models.MessageCitation
+	fallbackByChunk map[string]evidenceSetFallback
+	fallbackByDoc   map[string]evidenceSetFallback
+	docIDSet        map[string]struct{}
+	verIDSet        map[string]struct{}
+	docByVerFromCit map[string]string
+	chunkIDSet      map[string]struct{}
+	tableAssetIDSet map[string]struct{}
+	tableAssetsByID map[string]models.TableAsset
+	chunksByID      map[string]models.Chunk
+	revsByChunkRev  map[chunkRevKey]models.ChunkRevision
+	versByID        map[string]models.DocumentVersion
+	docsByID        map[string]models.Document
+}
+
+type pipelineArtifactBundle struct {
+	runsByVersion     map[string][]models.PipelineRun
+	runIDs            []string
+	packagesByVersion map[string]models.EvidencePackage
+	stagesByRun       map[string][]models.StageRun
+	connectorByDoc    map[string]models.ConnectorItem
+}
+
 // buildAnswerProvenance assembles the complete provenance graph for a single
 // assistant message using strictly bounded batched IN queries (<= 10 queries,
 // zero N+1) and single-pass O(n) in-memory joins.
@@ -38,591 +62,32 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 		return tenantdb.MustScoped(s.db.WithContext(ctx), tenantID)
 	}
 
-	// 1. Optional paired user question in the same conversation/request.
-	var questionNode *QuestionNode
-	if strings.TrimSpace(answer.RequestID) != "" {
-		var qMsg models.Message
-		if err := scoped().Where("conversation_id = ? AND request_id = ? AND role = ?", answer.ConversationID, answer.RequestID, "user").
-			Order("created_at ASC").First(&qMsg).Error; err == nil {
-			q := &QuestionNode{
-				MessageID:     qMsg.ID,
-				UserID:        qMsg.UserID,
-				ContentSHA256: sha256Hex(qMsg.Content),
-				ContentLength: len(qMsg.Content),
-				CreatedAt:     qMsg.CreatedAt.UTC(),
-			}
-			if includeText {
-				q.Content = qMsg.Content
-			}
-			questionNode = q
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return AnswerProvenance{}, fmt.Errorf("load paired question: %w", err)
-		}
+	questionNode, err := s.loadPairedQuestion(scoped, answer, includeText)
+	if err != nil {
+		return AnswerProvenance{}, err
 	}
-
-	// 2. Load message citations ordered deterministically.
-	var citations []models.MessageCitation
-	if err := scoped().Where("message_id = ?", answer.ID).
-		Order("citation_index ASC, id ASC").Find(&citations).Error; err != nil {
-		return AnswerProvenance{}, fmt.Errorf("load message citations: %w", err)
+	bundle, err := s.loadAnswerCitationsAndChunks(scoped, answer)
+	if err != nil {
+		return AnswerProvenance{}, err
 	}
+	restrictedDocs := s.resolveRestrictedDocs(ctx, principal, isAdmin, answer, bundle)
 
-	// Parse evidence_set fallback metadata (helps reconstruct tombstoned stubs if
-	// source rows were physically purged after retention expiry).
-	fallbackByChunk, fallbackByDoc := parseEvidenceSetFallback(answer.EvidenceSet)
-
-	docIDSet := make(map[string]struct{}, len(citations))
-	verIDSet := make(map[string]struct{}, len(citations))
-	docByVerFromCit := make(map[string]string, len(citations))
-	chunkIDSet := make(map[string]struct{}, len(citations))
-	tableAssetIDSet := make(map[string]struct{}, 4)
-
-	for _, cit := range citations {
-		if cit.DocumentID != "" {
-			docIDSet[cit.DocumentID] = struct{}{}
-		}
-		if cit.DocumentVersionID != nil && *cit.DocumentVersionID != "" {
-			verIDSet[*cit.DocumentVersionID] = struct{}{}
-			if cit.DocumentID != "" {
-				docByVerFromCit[*cit.DocumentVersionID] = cit.DocumentID
-			}
-		}
-		if cit.ChunkID != nil && *cit.ChunkID != "" {
-			chunkIDSet[*cit.ChunkID] = struct{}{}
-		}
-		if cit.TableAssetID != "" {
-			tableAssetIDSet[cit.TableAssetID] = struct{}{}
-		}
+	artifacts, err := s.loadPipelineArtifacts(ctx, scoped, bundle.verIDSet, bundle.docIDSet)
+	if err != nil {
+		return AnswerProvenance{}, err
 	}
-
-	// 3. Batch-load table assets (if any table-row citations exist) so we also
-	// learn their DocumentVersionIDs before loading versions & pipelines.
-	tableAssetsByID := make(map[string]models.TableAsset, len(tableAssetIDSet))
-	if len(tableAssetIDSet) > 0 {
-		ids := sortedKeys(tableAssetIDSet)
-		var rows []models.TableAsset
-		if err := forEachBatch(ids, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.TableAsset
-			if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
-				return err
-			}
-			rows = append(rows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load table assets: %w", err)
-		}
-		for _, ta := range rows {
-			tableAssetsByID[ta.ID] = ta
-			if ta.DocumentID != "" {
-				docIDSet[ta.DocumentID] = struct{}{}
-			}
-			if ta.DocumentVersionID != "" {
-				verIDSet[ta.DocumentVersionID] = struct{}{}
-			}
-		}
-	}
-
-	// 4. Batch-load chunks + chunk revisions.
-	chunksByID := make(map[string]models.Chunk, len(chunkIDSet))
-	revsByChunkRev := make(map[chunkRevKey]models.ChunkRevision, len(chunkIDSet))
-	if len(chunkIDSet) > 0 {
-		ids := sortedKeys(chunkIDSet)
-		var chunkRows []models.Chunk
-		if err := forEachBatch(ids, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.Chunk
-			if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
-				return err
-			}
-			chunkRows = append(chunkRows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load chunks: %w", err)
-		}
-		for _, ch := range chunkRows {
-			chunksByID[ch.ID] = ch
-			if ch.DocumentVersionID != "" {
-				verIDSet[ch.DocumentVersionID] = struct{}{}
-			}
-		}
-		var revRows []models.ChunkRevision
-		if err := forEachBatch(ids, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.ChunkRevision
-			if err := scoped().Where("chunk_id IN ?", batch).Order("chunk_id ASC, revision ASC").Find(&part).Error; err != nil {
-				return err
-			}
-			revRows = append(revRows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load chunk revisions: %w", err)
-		}
-		for _, rev := range revRows {
-			revsByChunkRev[chunkRevKey{chunkID: rev.ChunkID, revision: rev.Revision}] = rev
-		}
-	}
-
-	// 5. Batch-load document versions first so any DocumentID discovered through
-	// chunks/versions is included in the single batched documents query.
-	versByID := make(map[string]models.DocumentVersion, len(verIDSet))
-	if len(verIDSet) > 0 {
-		ids := sortedKeys(verIDSet)
-		var rows []models.DocumentVersion
-		if err := forEachBatch(ids, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.DocumentVersion
-			if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
-				return err
-			}
-			rows = append(rows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load document versions: %w", err)
-		}
-		for _, ver := range rows {
-			versByID[ver.ID] = ver
-			if ver.DocumentID != "" {
-				docIDSet[ver.DocumentID] = struct{}{}
-			}
-		}
-	}
-
-	docsByID := make(map[string]models.Document, len(docIDSet))
-	if len(docIDSet) > 0 {
-		ids := sortedKeys(docIDSet)
-		var rows []models.Document
-		if err := forEachBatch(ids, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.Document
-			if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
-				return err
-			}
-			rows = append(rows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load documents: %w", err)
-		}
-		for _, doc := range rows {
-			docsByID[doc.ID] = doc
-		}
-	}
-
-	// For non-admin callers, enforce B6-c folder-ACL readability in a single
-	// batched FilterReadable call so documents moved into restricted folders
-	// cannot have their text/quote leaked via provenance export.
-	folderRestrictedDocs := make(map[string]struct{})
-	if !isAdmin && s.authz != nil && len(docsByID) > 0 {
-		scope, scopeErr := s.authz.BuildScope(ctx, principal, authz.QueryTarget{KnowledgeBaseID: answer.KnowledgeBaseID})
-		if scopeErr == nil && (len(scope.FolderScopes) > 0 || scope.HasSourceACLRestriction([]string{answer.KnowledgeBaseID})) {
-			refs := make([]authz.ResourceRef, 0, len(docsByID))
-			for _, doc := range docsByID {
-				refs = append(refs, authz.ResourceRef{
-					TenantID:        tenantID,
-					KnowledgeBaseID: doc.KnowledgeBaseID,
-					ResourceType:    "document",
-					ResourceID:      doc.ID,
-					FolderID:        doc.FolderID,
-				})
-			}
-			if readable, fErr := s.authz.FilterReadable(ctx, scope, refs); fErr == nil {
-				allowedSet := make(map[string]struct{}, len(readable))
-				for _, r := range readable {
-					allowedSet[r.ResourceID] = struct{}{}
-				}
-				for docID := range docsByID {
-					if _, ok := allowedSet[docID]; !ok {
-						folderRestrictedDocs[docID] = struct{}{}
-					}
-				}
-			}
-		}
-	}
-
-	// 6. Batch-load pipeline runs, stage runs, evidence packages, and connector items.
-	runsByVersion := make(map[string][]models.PipelineRun, len(verIDSet))
-	runIDs := make([]string, 0, len(verIDSet))
-	packagesByVersion := make(map[string]models.EvidencePackage, len(verIDSet))
-	if len(verIDSet) > 0 {
-		verIDs := sortedKeys(verIDSet)
-		var runRows []models.PipelineRun
-		if err := forEachBatch(verIDs, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.PipelineRun
-			if err := scoped().Where("document_version_id IN ?", batch).Order("created_at ASC, id ASC").Find(&part).Error; err != nil {
-				return err
-			}
-			runRows = append(runRows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load pipeline runs: %w", err)
-		}
-		for _, pr := range runRows {
-			runsByVersion[pr.DocumentVersionID] = append(runsByVersion[pr.DocumentVersionID], pr)
-			runIDs = append(runIDs, pr.ID)
-		}
-
-		var pkgRows []models.EvidencePackage
-		if err := forEachBatch(verIDs, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.EvidencePackage
-			if err := scoped().Where("document_version_id IN ?", batch).Order("created_at ASC, id ASC").Find(&part).Error; err != nil {
-				return err
-			}
-			pkgRows = append(pkgRows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load evidence packages: %w", err)
-		}
-		for _, pkg := range pkgRows {
-			packagesByVersion[pkg.DocumentVersionID] = pkg
-		}
-	}
-
-	stagesByRun := make(map[string][]models.StageRun, len(runIDs))
-	if len(runIDs) > 0 {
-		var stageRows []models.StageRun
-		if err := forEachBatch(runIDs, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.StageRun
-			// stage_runs is a child table scoped via pipeline_run_id (already tenant-verified).
-			if err := s.db.WithContext(ctx).Where("pipeline_run_id IN ?", batch).Order("id ASC").Find(&part).Error; err != nil {
-				return err
-			}
-			stageRows = append(stageRows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load stage runs: %w", err)
-		}
-		for _, st := range stageRows {
-			stagesByRun[st.PipelineRunID] = append(stagesByRun[st.PipelineRunID], st)
-		}
-	}
-
-	connectorByDoc := make(map[string]models.ConnectorItem, len(docIDSet))
-	if len(docIDSet) > 0 {
-		docIDs := sortedKeys(docIDSet)
-		var connRows []models.ConnectorItem
-		if err := forEachBatch(docIDs, maxBatchedINClauseSize, func(batch []string) error {
-			var part []models.ConnectorItem
-			if err := scoped().Where("document_id IN ?", batch).Order("updated_at DESC, id DESC").Find(&part).Error; err != nil {
-				return err
-			}
-			connRows = append(connRows, part...)
-			return nil
-		}); err != nil {
-			return AnswerProvenance{}, fmt.Errorf("load connector items: %w", err)
-		}
-		for _, ci := range connRows {
-			if ci.DocumentID != nil && *ci.DocumentID != "" {
-				if _, exists := connectorByDoc[*ci.DocumentID]; !exists {
-					connectorByDoc[*ci.DocumentID] = ci
-				}
-			}
-		}
-	}
-
-	// 7. Load related B8 audit anchors (by request_id or resource_id in answer/docs).
-	auditAnchors, err := s.loadAuditAnchors(ctx, tenantID, answer, sortedKeys(docIDSet))
+	auditAnchors, err := s.loadAuditAnchors(ctx, tenantID, principal, isAdmin, answer, bundle.docIDSet, restrictedDocs)
 	if err != nil {
 		return AnswerProvenance{}, err
 	}
 
-	// 8. Assemble nodes in deterministic single-pass O(n) order.
-	docLifecycle := make(map[string]string, len(docIDSet))
-	docNodes := make([]DocumentNode, 0, len(docIDSet))
-	for _, docID := range sortedKeys(docIDSet) {
-		doc, ok := docsByID[docID]
-		if !ok {
-			docLifecycle[docID] = LifecyclePurged
-			fb := fallbackByDoc[docID]
-			docNodes = append(docNodes, DocumentNode{
-				DocumentID:      docID,
-				KnowledgeBaseID: answer.KnowledgeBaseID,
-				Filename:        fb.Filename,
-				Status:          "PURGED",
-				LifecycleStatus: LifecyclePurged,
-				Available:       false,
-			})
-			continue
-		}
-		lc := classifyDocumentLifecycle(doc)
-		docLifecycle[docID] = lc
-		created := doc.CreatedAt.UTC()
-		docNodes = append(docNodes, DocumentNode{
-			DocumentID:      doc.ID,
-			KnowledgeBaseID: doc.KnowledgeBaseID,
-			Filename:        doc.Filename,
-			MimeType:        doc.MimeType,
-			FolderID:        doc.FolderID,
-			OwnerID:         doc.OwnerID,
-			LatestVersionID: doc.LatestVersionID,
-			Status:          doc.Status,
-			LifecycleStatus: lc,
-			Available:       lc == LifecycleActive || lc == LifecycleSoftDeleted,
-			MetadataOnly:    doc.MetadataOnly,
-			DeletedAt:       utcPtr(doc.DeletedAt),
-			DeletedBy:       doc.DeletedBy,
-			PurgeAfter:      utcPtr(doc.PurgeAfter),
-			PurgedContentAt: utcPtr(doc.PurgedContentAt),
-			CreatedAt:       &created,
-		})
-	}
-
-	verNodes := make([]DocumentVersionNode, 0, len(verIDSet))
-	for _, verID := range sortedKeys(verIDSet) {
-		ver, ok := versByID[verID]
-		if !ok {
-			verNodes = append(verNodes, DocumentVersionNode{
-				DocumentVersionID: verID,
-				DocumentID:        docByVerFromCit[verID],
-				Status:            "PURGED",
-				Available:         false,
-				LifecycleStatus:   LifecyclePurged,
-				CreatedAt:         answer.CreatedAt.UTC(),
-			})
-			continue
-		}
-		lc := docLifecycle[ver.DocumentID]
-		if lc == "" {
-			lc = LifecycleActive
-		}
-		verNodes = append(verNodes, DocumentVersionNode{
-			DocumentVersionID: ver.ID,
-			DocumentID:        ver.DocumentID,
-			Version:           ver.Version,
-			ContentHash:       ver.ContentHash,
-			SizeBytes:         ver.SizeBytes,
-			ACLVersion:        ver.ACLVersion,
-			Status:            ver.Status,
-			IndexMode:         ver.IndexMode,
-			StorageMode:       ver.StorageMode,
-			ParseStatus:       ver.ParseStatus,
-			Available:         lc != LifecycleMetadataOnly && lc != LifecyclePurged,
-			LifecycleStatus:   lc,
-			CreatedAt:         ver.CreatedAt.UTC(),
-		})
-	}
-
-	pipelineNodes := make([]PipelineRunNode, 0, len(runIDs))
-	for _, verID := range sortedKeys(verIDSet) {
-		for _, pr := range runsByVersion[verID] {
-			rawStages := stagesByRun[pr.ID]
-			stageNodes := make([]StageRunNode, 0, len(rawStages))
-			for _, st := range rawStages {
-				stageNodes = append(stageNodes, StageRunNode{
-					Stage:       st.Stage,
-					Status:      st.Status,
-					Attempts:    st.Attempts,
-					ErrorCode:   st.ErrorCode,
-					StartedAt:   utcPtr(st.StartedAt),
-					CompletedAt: utcPtr(st.CompletedAt),
-				})
-			}
-			pipelineNodes = append(pipelineNodes, PipelineRunNode{
-				PipelineRunID:     pr.ID,
-				PipelineType:      pr.PipelineType,
-				DocumentID:        pr.DocumentID,
-				DocumentVersionID: pr.DocumentVersionID,
-				RequestID:         pr.RequestID,
-				TraceID:           pr.TraceID,
-				Status:            pr.Status,
-				ErrorCode:         pr.ErrorCode,
-				Stages:            stageNodes,
-				CreatedAt:         pr.CreatedAt.UTC(),
-				UpdatedAt:         pr.UpdatedAt.UTC(),
-			})
-		}
-	}
-
-	pkgNodes := make([]EvidencePackageNode, 0, len(packagesByVersion))
-	for _, verID := range sortedKeys(verIDSet) {
-		pkg, ok := packagesByVersion[verID]
-		if !ok {
-			continue
-		}
-		pkgNodes = append(pkgNodes, EvidencePackageNode{
-			PackageID:         pkg.ID,
-			DocumentVersionID: pkg.DocumentVersionID,
-			ContentHash:       pkg.ContentHash,
-			ACLVersion:        pkg.ACLVersion,
-			Status:            pkg.Status,
-			PublishedAt:       utcPtr(pkg.PublishedAt),
-			CreatedAt:         pkg.CreatedAt.UTC(),
-		})
-	}
-
-	connNodes := make([]ConnectorSourceNode, 0, len(connectorByDoc))
-	for _, docID := range sortedKeys(docIDSet) {
-		ci, ok := connectorByDoc[docID]
-		if !ok {
-			continue
-		}
-		verID := ""
-		if ci.DocumentVersionID != nil {
-			verID = *ci.DocumentVersionID
-		}
-		connNodes = append(connNodes, ConnectorSourceNode{
-			ConnectorID:       ci.ConnectorID,
-			DocumentID:        docID,
-			DocumentVersionID: verID,
-			ExternalID:        ci.ExternalID,
-			RemotePath:        ci.RemotePath,
-			RemoteVersion:     ci.RemoteVersion,
-			ContentHash:       ci.ContentHash,
-			Status:            ci.Status,
-			LastSyncedAt:      utcPtr(ci.LastSyncedAt),
-		})
-	}
-
-	citationNodes := make([]CitationNode, 0, len(citations))
-	chunkNodes := make([]ChunkNode, 0, len(chunkIDSet))
-	tableSpanNodes := make([]TableSpanNode, 0, len(tableAssetIDSet))
-	emittedChunks := make(map[string]struct{}, len(chunkIDSet))
-	emittedTableSpans := make(map[string]struct{}, len(tableAssetIDSet))
-	drift := DriftSummary{TotalCitations: len(citations)}
-
-	for _, cit := range citations {
-		lc := docLifecycle[cit.DocumentID]
-		if lc == "" {
-			lc = LifecyclePurged
-		}
-		doc, docExists := docsByID[cit.DocumentID]
-		verID := ""
-		if cit.DocumentVersionID != nil {
-			verID = *cit.DocumentVersionID
-		}
-		if verID == "" && cit.TableAssetID != "" {
-			if ta, ok := tableAssetsByID[cit.TableAssetID]; ok {
-				verID = ta.DocumentVersionID
-			}
-		}
-		chunkID := ""
-		if cit.ChunkID != nil {
-			chunkID = *cit.ChunkID
-		}
-		citedRev := 0
-		if cit.ChunkRevision != nil {
-			citedRev = *cit.ChunkRevision
-		}
-		if chunkID != "" && verID == "" {
-			if ch, ok := chunksByID[chunkID]; ok {
-				verID = ch.DocumentVersionID
-			}
-		}
-
-		// Compute drift status for this citation.
-		driftStatus := DriftUnchanged
-		switch lc {
-		case LifecyclePurged:
-			driftStatus = DriftSourcePurged
-			drift.PurgedCount++
-		case LifecycleMetadataOnly:
-			driftStatus = DriftContentPurged
-			drift.PurgedCount++
-		case LifecycleSoftDeleted:
-			driftStatus = DriftDocumentDeleted
-			drift.DeletedCount++
-		default:
-			if docExists && verID != "" && doc.LatestVersionID != "" && doc.LatestVersionID != verID {
-				driftStatus = DriftNewVersion
-				drift.NewVersionCount++
-			} else if chunkID != "" {
-				if ch, ok := chunksByID[chunkID]; ok && citedRev > 0 && ch.CurrentRevision > citedRev {
-					driftStatus = DriftChunkEdited
-					drift.ChunkEditedCount++
-				} else {
-					drift.UnchangedCount++
-				}
-			} else {
-				drift.UnchangedCount++
-			}
-		}
-
-		// Enforce B32 metadata_only redaction and B6-c folder-ACL revocation:
-		// never leak original text/quote after content purge or folder revocation.
-		_, folderRestricted := folderRestrictedDocs[cit.DocumentID]
-		contentPurged := lc == LifecycleMetadataOnly || lc == LifecyclePurged || folderRestricted
-		quote := cit.Quote
-		quoteHash := ""
-		if quote != "" {
-			quoteHash = sha256Hex(quote)
-		}
-		if contentPurged {
-			quote = ""
-		}
-
-		citationNodes = append(citationNodes, CitationNode{
-			CitationID:        cit.ID,
-			CitationIndex:     cit.CitationIndex,
-			Rank:              cit.Rank,
-			Score:             cit.Score,
-			DocumentID:        cit.DocumentID,
-			DocumentVersionID: verID,
-			ChunkID:           chunkID,
-			ChunkRevision:     citedRev,
-			TableAssetID:      cit.TableAssetID,
-			Sheet:             cit.Sheet,
-			RowStart:          cit.RowStart,
-			RowEnd:            cit.RowEnd,
-			Quote:             quote,
-			QuoteSHA256:       quoteHash,
-			ContentPurged:     contentPurged,
-			LifecycleStatus:   lc,
-			DriftStatus:       driftStatus,
-			CreatedAt:         cit.CreatedAt.UTC(),
-		})
-
-		if chunkID != "" {
-			if _, seen := emittedChunks[chunkID]; !seen {
-				emittedChunks[chunkID] = struct{}{}
-				chunkIncludeText := includeText && !folderRestricted
-				chunkNodes = append(chunkNodes, buildChunkNode(chunkID, cit.DocumentID, verID, citedRev, lc, driftStatus, chunkIncludeText, chunksByID, revsByChunkRev, fallbackByChunk, answer.CreatedAt))
-			}
-		}
-		if cit.TableAssetID != "" {
-			spanID := fmt.Sprintf("%s:%s:%d-%d", cit.TableAssetID, cit.Sheet, cit.RowStart, cit.RowEnd)
-			if _, seen := emittedTableSpans[spanID]; !seen {
-				emittedTableSpans[spanID] = struct{}{}
-				ta, taOK := tableAssetsByID[cit.TableAssetID]
-				span := TableSpanNode{
-					SpanID:            spanID,
-					TableAssetID:      cit.TableAssetID,
-					DocumentID:        cit.DocumentID,
-					DocumentVersionID: verID,
-					Sheet:             cit.Sheet,
-					RowStart:          cit.RowStart,
-					RowEnd:            cit.RowEnd,
-					Available:         taOK && !contentPurged,
-					LifecycleStatus:   lc,
-					CreatedAt:         cit.CreatedAt.UTC(),
-				}
-				if taOK {
-					span.RowCount = int64(ta.RowCount)
-					span.StorageMode = ta.StorageMode
-					if span.DocumentVersionID == "" {
-						span.DocumentVersionID = ta.DocumentVersionID
-					}
-				}
-				tableSpanNodes = append(tableSpanNodes, span)
-			}
-		}
-	}
-	drift.HasDrift = drift.ChunkEditedCount > 0 || drift.NewVersionCount > 0 || drift.DeletedCount > 0 || drift.PurgedCount > 0
-
-	endedAt := answer.CreatedAt.UTC()
-	startedAt := endedAt
-	if answer.LatencyMS > 0 {
-		startedAt = endedAt.Add(-time.Duration(answer.LatencyMS) * time.Millisecond)
-	}
-	ansNode := AnswerNode{
-		MessageID:                 answer.ID,
-		UserID:                    answer.UserID,
-		Status:                    answer.Status,
-		ContentSHA256:             sha256Hex(answer.Content),
-		ContentLength:             len(answer.Content),
-		AuthorizationScopeVersion: answer.AuthorizationScopeVersion,
-		ErrorCode:                 answer.ErrorCode,
-		CreatedAt:                 endedAt,
-	}
-	// Redact answer body when any cited source was content-purged, hard-purged,
-	// or folder-ACL restricted so extractive/quoted document text cannot leak
-	// indirectly via includeText=true.
-	if includeText && drift.PurgedCount == 0 && len(folderRestrictedDocs) == 0 {
-		ansNode.Content = answer.Content
-	}
+	docNodes, docLifecycle := assembleDocumentNodes(answer, isAdmin, bundle, restrictedDocs)
+	verNodes := assembleDocumentVersionNodes(answer, bundle, docLifecycle, restrictedDocs)
+	pipelineNodes := assemblePipelineRunNodes(bundle.verIDSet, artifacts)
+	pkgNodes := assembleEvidencePackageNodes(bundle.verIDSet, artifacts)
+	connNodes := assembleConnectorSourceNodes(bundle.docIDSet, isAdmin, artifacts, restrictedDocs)
+	citationNodes, chunkNodes, tableSpanNodes, drift := assembleCitationAndEvidenceNodes(answer, isAdmin, includeText, bundle, docLifecycle, restrictedDocs)
+	ansNode, startedAt, endedAt := assembleAnswerNode(answer, includeText, drift, restrictedDocs)
 
 	return AnswerProvenance{
 		TenantID:        tenantID,
@@ -656,6 +121,799 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 		AuditAnchors:     auditAnchors,
 		Drift:            drift,
 	}, nil
+}
+
+func (s *Service) loadPairedQuestion(scoped func() *gorm.DB, answer models.Message, includeText bool) (*QuestionNode, error) {
+	if strings.TrimSpace(answer.RequestID) == "" {
+		return nil, nil
+	}
+	var qMsg models.Message
+	err := scoped().Where("conversation_id = ? AND request_id = ? AND role = ?", answer.ConversationID, answer.RequestID, "user").
+		Order("created_at ASC").First(&qMsg).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load paired question: %w", err)
+	}
+	q := &QuestionNode{
+		MessageID:     qMsg.ID,
+		UserID:        qMsg.UserID,
+		ContentSHA256: sha256Hex(qMsg.Content),
+		ContentLength: len(qMsg.Content),
+		CreatedAt:     qMsg.CreatedAt.UTC(),
+	}
+	if includeText {
+		q.Content = qMsg.Content
+	}
+	return q, nil
+}
+
+func (s *Service) loadAnswerCitationsAndChunks(scoped func() *gorm.DB, answer models.Message) (answerCitationBundle, error) {
+	var citations []models.MessageCitation
+	if err := scoped().Where("message_id = ?", answer.ID).
+		Order("citation_index ASC, id ASC").Find(&citations).Error; err != nil {
+		return answerCitationBundle{}, fmt.Errorf("load message citations: %w", err)
+	}
+	fallbackByChunk, fallbackByDoc := parseEvidenceSetFallback(answer.EvidenceSet)
+	bundle := answerCitationBundle{
+		citations:       citations,
+		fallbackByChunk: fallbackByChunk,
+		fallbackByDoc:   fallbackByDoc,
+		docIDSet:        make(map[string]struct{}, len(citations)),
+		verIDSet:        make(map[string]struct{}, len(citations)),
+		docByVerFromCit: make(map[string]string, len(citations)),
+		chunkIDSet:      make(map[string]struct{}, len(citations)),
+		tableAssetIDSet: make(map[string]struct{}, 4),
+	}
+	for _, cit := range citations {
+		if cit.DocumentID != "" {
+			bundle.docIDSet[cit.DocumentID] = struct{}{}
+		}
+		if cit.DocumentVersionID != nil && *cit.DocumentVersionID != "" {
+			bundle.verIDSet[*cit.DocumentVersionID] = struct{}{}
+			if cit.DocumentID != "" {
+				bundle.docByVerFromCit[*cit.DocumentVersionID] = cit.DocumentID
+			}
+		}
+		if cit.ChunkID != nil && *cit.ChunkID != "" {
+			bundle.chunkIDSet[*cit.ChunkID] = struct{}{}
+		}
+		if cit.TableAssetID != "" {
+			bundle.tableAssetIDSet[cit.TableAssetID] = struct{}{}
+		}
+	}
+	if err := s.loadTableAssets(scoped, &bundle); err != nil {
+		return answerCitationBundle{}, err
+	}
+	if err := s.loadChunksAndRevisions(scoped, &bundle); err != nil {
+		return answerCitationBundle{}, err
+	}
+	if err := s.loadDocumentVersionsAndDocs(scoped, &bundle); err != nil {
+		return answerCitationBundle{}, err
+	}
+	return bundle, nil
+}
+
+func (s *Service) loadTableAssets(scoped func() *gorm.DB, bundle *answerCitationBundle) error {
+	bundle.tableAssetsByID = make(map[string]models.TableAsset, len(bundle.tableAssetIDSet))
+	if len(bundle.tableAssetIDSet) == 0 {
+		return nil
+	}
+	var rows []models.TableAsset
+	if err := forEachBatch(sortedKeys(bundle.tableAssetIDSet), maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.TableAsset
+		if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
+			return err
+		}
+		rows = append(rows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load table assets: %w", err)
+	}
+	for _, ta := range rows {
+		bundle.tableAssetsByID[ta.ID] = ta
+		if ta.DocumentID != "" {
+			bundle.docIDSet[ta.DocumentID] = struct{}{}
+		}
+		if ta.DocumentVersionID != "" {
+			bundle.verIDSet[ta.DocumentVersionID] = struct{}{}
+		}
+	}
+	return nil
+}
+
+func (s *Service) loadChunksAndRevisions(scoped func() *gorm.DB, bundle *answerCitationBundle) error {
+	bundle.chunksByID = make(map[string]models.Chunk, len(bundle.chunkIDSet))
+	bundle.revsByChunkRev = make(map[chunkRevKey]models.ChunkRevision, len(bundle.chunkIDSet))
+	if len(bundle.chunkIDSet) == 0 {
+		return nil
+	}
+	ids := sortedKeys(bundle.chunkIDSet)
+	var chunkRows []models.Chunk
+	if err := forEachBatch(ids, maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.Chunk
+		if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
+			return err
+		}
+		chunkRows = append(chunkRows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load chunks: %w", err)
+	}
+	for _, ch := range chunkRows {
+		bundle.chunksByID[ch.ID] = ch
+		if ch.DocumentVersionID != "" {
+			bundle.verIDSet[ch.DocumentVersionID] = struct{}{}
+		}
+	}
+	var revRows []models.ChunkRevision
+	if err := forEachBatch(ids, maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.ChunkRevision
+		if err := scoped().Where("chunk_id IN ?", batch).Order("chunk_id ASC, revision ASC").Find(&part).Error; err != nil {
+			return err
+		}
+		revRows = append(revRows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load chunk revisions: %w", err)
+	}
+	for _, rev := range revRows {
+		bundle.revsByChunkRev[chunkRevKey{chunkID: rev.ChunkID, revision: rev.Revision}] = rev
+	}
+	return nil
+}
+
+func (s *Service) loadDocumentVersionsAndDocs(scoped func() *gorm.DB, bundle *answerCitationBundle) error {
+	bundle.versByID = make(map[string]models.DocumentVersion, len(bundle.verIDSet))
+	if len(bundle.verIDSet) > 0 {
+		var rows []models.DocumentVersion
+		if err := forEachBatch(sortedKeys(bundle.verIDSet), maxBatchedINClauseSize, func(batch []string) error {
+			var part []models.DocumentVersion
+			if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
+				return err
+			}
+			rows = append(rows, part...)
+			return nil
+		}); err != nil {
+			return fmt.Errorf("load document versions: %w", err)
+		}
+		for _, ver := range rows {
+			bundle.versByID[ver.ID] = ver
+			if ver.DocumentID != "" {
+				bundle.docIDSet[ver.DocumentID] = struct{}{}
+			}
+		}
+	}
+	bundle.docsByID = make(map[string]models.Document, len(bundle.docIDSet))
+	if len(bundle.docIDSet) == 0 {
+		return nil
+	}
+	var rows []models.Document
+	if err := forEachBatch(sortedKeys(bundle.docIDSet), maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.Document
+		if err := scoped().Where("id IN ?", batch).Find(&part).Error; err != nil {
+			return err
+		}
+		rows = append(rows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load documents: %w", err)
+	}
+	for _, doc := range rows {
+		bundle.docsByID[doc.ID] = doc
+	}
+	return nil
+}
+
+// resolveRestrictedDocs enforces KB membership, folder-ACL, and D4 per-document
+// source-ACL readability for non-admin callers across single-KB and multi-KB
+// answers — including missing/hard-purged cited documents. It fails CLOSED on
+// any authorization error so a transient lookup failure never leaks document
+// text, quotes, or metadata.
+func (s *Service) resolveRestrictedDocs(ctx context.Context, principal authz.Principal, isAdmin bool, answer models.Message, bundle answerCitationBundle) map[string]struct{} {
+	restricted := make(map[string]struct{})
+	if isAdmin || s.authz == nil || len(bundle.docIDSet) == 0 {
+		return restricted
+	}
+	// QueryTarget{} builds the caller's full current authorization scope across
+	// every readable KB, supporting both single-KB and multi-KB conversations.
+	scope, scopeErr := s.authz.BuildScope(ctx, principal, authz.QueryTarget{})
+	if scopeErr != nil {
+		return markAllDocIDsRestricted(bundle.docIDSet)
+	}
+	docKB := collectDocKBs(answer.KnowledgeBaseID, bundle)
+	allowedKBs := make(map[string]struct{}, len(scope.KnowledgeBaseIDs))
+	for _, id := range scope.KnowledgeBaseIDs {
+		allowedKBs[id] = struct{}{}
+	}
+	// Missing/hard-purged documents cannot be checked by FilterReadable; fail
+	// closed if their KB is unknown/revoked or subject to folder/source-ACL
+	// narrowing so EvidenceSet fallback metadata never leaks.
+	for docID := range bundle.docIDSet {
+		if _, exists := bundle.docsByID[docID]; exists {
+			continue
+		}
+		kbID := docKB[docID]
+		_, allowed := allowedKBs[kbID]
+		_, folderRestricted := scope.FolderScopes[kbID]
+		if kbID == "" || !allowed || folderRestricted || scope.HasSourceACLRestriction([]string{kbID}) {
+			restricted[docID] = struct{}{}
+		}
+	}
+	if len(bundle.docsByID) == 0 {
+		return restricted
+	}
+	distinctKBs := collectDistinctDocKBs(answer.KnowledgeBaseID, bundle.docsByID)
+	needsCheck := len(scope.FolderScopes) > 0 || scope.HasSourceACLRestriction(distinctKBs) || anyKBOutsideScope(distinctKBs, scope.KnowledgeBaseIDs)
+	if !needsCheck {
+		return restricted
+	}
+	refs := make([]authz.ResourceRef, 0, len(bundle.docsByID))
+	for _, doc := range bundle.docsByID {
+		refs = append(refs, authz.ResourceRef{
+			TenantID:        principal.TenantID,
+			KnowledgeBaseID: doc.KnowledgeBaseID,
+			ResourceType:    "document",
+			ResourceID:      doc.ID,
+			FolderID:        doc.FolderID,
+		})
+	}
+	readable, fErr := s.authz.FilterReadable(ctx, scope, refs)
+	if fErr != nil {
+		return markAllDocIDsRestricted(bundle.docIDSet)
+	}
+	allowedSet := make(map[string]struct{}, len(readable))
+	for _, r := range readable {
+		allowedSet[r.ResourceID] = struct{}{}
+	}
+	for docID := range bundle.docsByID {
+		if _, ok := allowedSet[docID]; !ok {
+			restricted[docID] = struct{}{}
+		}
+	}
+	return restricted
+}
+
+func markAllDocIDsRestricted(docIDSet map[string]struct{}) map[string]struct{} {
+	restricted := make(map[string]struct{}, len(docIDSet))
+	for docID := range docIDSet {
+		restricted[docID] = struct{}{}
+	}
+	return restricted
+}
+
+func collectDocKBs(answerKB string, bundle answerCitationBundle) map[string]string {
+	docKB := make(map[string]string, len(bundle.docIDSet))
+	for docID, doc := range bundle.docsByID {
+		if kb := strings.TrimSpace(doc.KnowledgeBaseID); kb != "" {
+			docKB[docID] = kb
+		}
+	}
+	for _, cit := range bundle.citations {
+		if cit.DocumentID == "" || docKB[cit.DocumentID] != "" {
+			continue
+		}
+		if kb := strings.TrimSpace(cit.KnowledgeBaseID); kb != "" {
+			docKB[cit.DocumentID] = kb
+		}
+	}
+	fallbackKB := strings.TrimSpace(answerKB)
+	if fallbackKB != "" {
+		for docID := range bundle.docIDSet {
+			if docKB[docID] == "" {
+				docKB[docID] = fallbackKB
+			}
+		}
+	}
+	return docKB
+}
+
+func collectDistinctDocKBs(answerKB string, docsByID map[string]models.Document) []string {
+	set := make(map[string]struct{}, len(docsByID)+1)
+	if kb := strings.TrimSpace(answerKB); kb != "" {
+		set[kb] = struct{}{}
+	}
+	for _, doc := range docsByID {
+		if kb := strings.TrimSpace(doc.KnowledgeBaseID); kb != "" {
+			set[kb] = struct{}{}
+		}
+	}
+	return sortedKeys(set)
+}
+
+func anyKBOutsideScope(kbIDs, allowedKBs []string) bool {
+	if len(kbIDs) == 0 {
+		return false
+	}
+	allowed := make(map[string]struct{}, len(allowedKBs))
+	for _, id := range allowedKBs {
+		allowed[id] = struct{}{}
+	}
+	for _, id := range kbIDs {
+		if _, ok := allowed[id]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) loadPipelineArtifacts(ctx context.Context, scoped func() *gorm.DB, verIDSet, docIDSet map[string]struct{}) (pipelineArtifactBundle, error) {
+	artifacts := pipelineArtifactBundle{
+		runsByVersion:     make(map[string][]models.PipelineRun, len(verIDSet)),
+		runIDs:            make([]string, 0, len(verIDSet)),
+		packagesByVersion: make(map[string]models.EvidencePackage, len(verIDSet)),
+		stagesByRun:       make(map[string][]models.StageRun),
+		connectorByDoc:    make(map[string]models.ConnectorItem, len(docIDSet)),
+	}
+	if err := s.loadRunsAndPackages(scoped, verIDSet, &artifacts); err != nil {
+		return pipelineArtifactBundle{}, err
+	}
+	if err := s.loadStageRuns(ctx, &artifacts); err != nil {
+		return pipelineArtifactBundle{}, err
+	}
+	if err := s.loadConnectorItems(scoped, docIDSet, &artifacts); err != nil {
+		return pipelineArtifactBundle{}, err
+	}
+	return artifacts, nil
+}
+
+func (s *Service) loadRunsAndPackages(scoped func() *gorm.DB, verIDSet map[string]struct{}, artifacts *pipelineArtifactBundle) error {
+	if len(verIDSet) == 0 {
+		return nil
+	}
+	verIDs := sortedKeys(verIDSet)
+	var runRows []models.PipelineRun
+	if err := forEachBatch(verIDs, maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.PipelineRun
+		if err := scoped().Where("document_version_id IN ?", batch).Order("created_at ASC, id ASC").Find(&part).Error; err != nil {
+			return err
+		}
+		runRows = append(runRows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load pipeline runs: %w", err)
+	}
+	for _, pr := range runRows {
+		artifacts.runsByVersion[pr.DocumentVersionID] = append(artifacts.runsByVersion[pr.DocumentVersionID], pr)
+		artifacts.runIDs = append(artifacts.runIDs, pr.ID)
+	}
+	var pkgRows []models.EvidencePackage
+	if err := forEachBatch(verIDs, maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.EvidencePackage
+		if err := scoped().Where("document_version_id IN ?", batch).Order("created_at ASC, id ASC").Find(&part).Error; err != nil {
+			return err
+		}
+		pkgRows = append(pkgRows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load evidence packages: %w", err)
+	}
+	for _, pkg := range pkgRows {
+		artifacts.packagesByVersion[pkg.DocumentVersionID] = pkg
+	}
+	return nil
+}
+
+func (s *Service) loadStageRuns(ctx context.Context, artifacts *pipelineArtifactBundle) error {
+	if len(artifacts.runIDs) == 0 {
+		return nil
+	}
+	var stageRows []models.StageRun
+	if err := forEachBatch(artifacts.runIDs, maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.StageRun
+		// stage_runs is a child table scoped via pipeline_run_id (already tenant-verified).
+		if err := s.db.WithContext(ctx).Where("pipeline_run_id IN ?", batch).Order("id ASC").Find(&part).Error; err != nil {
+			return err
+		}
+		stageRows = append(stageRows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load stage runs: %w", err)
+	}
+	for _, st := range stageRows {
+		artifacts.stagesByRun[st.PipelineRunID] = append(artifacts.stagesByRun[st.PipelineRunID], st)
+	}
+	return nil
+}
+
+func (s *Service) loadConnectorItems(scoped func() *gorm.DB, docIDSet map[string]struct{}, artifacts *pipelineArtifactBundle) error {
+	if len(docIDSet) == 0 {
+		return nil
+	}
+	var connRows []models.ConnectorItem
+	if err := forEachBatch(sortedKeys(docIDSet), maxBatchedINClauseSize, func(batch []string) error {
+		var part []models.ConnectorItem
+		if err := scoped().Where("document_id IN ?", batch).Order("updated_at DESC, id DESC").Find(&part).Error; err != nil {
+			return err
+		}
+		connRows = append(connRows, part...)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load connector items: %w", err)
+	}
+	for _, ci := range connRows {
+		if ci.DocumentID != nil && *ci.DocumentID != "" {
+			if _, exists := artifacts.connectorByDoc[*ci.DocumentID]; !exists {
+				artifacts.connectorByDoc[*ci.DocumentID] = ci
+			}
+		}
+	}
+	return nil
+}
+
+func assembleDocumentNodes(answer models.Message, isAdmin bool, bundle answerCitationBundle, restrictedDocs map[string]struct{}) ([]DocumentNode, map[string]string) {
+	docLifecycle := make(map[string]string, len(bundle.docIDSet))
+	docNodes := make([]DocumentNode, 0, len(bundle.docIDSet))
+	for _, docID := range sortedKeys(bundle.docIDSet) {
+		doc, ok := bundle.docsByID[docID]
+		if !ok {
+			docLifecycle[docID] = LifecyclePurged
+			fb := bundle.fallbackByDoc[docID]
+			filename := fb.Filename
+			if !isAdmin {
+				if _, restricted := restrictedDocs[docID]; restricted {
+					filename = ""
+				}
+			}
+			docNodes = append(docNodes, DocumentNode{
+				DocumentID:      docID,
+				KnowledgeBaseID: answer.KnowledgeBaseID,
+				Filename:        filename,
+				Status:          "PURGED",
+				LifecycleStatus: LifecyclePurged,
+				Available:       false,
+			})
+			continue
+		}
+		lc := classifyDocumentLifecycle(doc)
+		docLifecycle[docID] = lc
+		created := doc.CreatedAt.UTC()
+		_, restricted := restrictedDocs[docID]
+		node := DocumentNode{
+			DocumentID:      doc.ID,
+			KnowledgeBaseID: doc.KnowledgeBaseID,
+			Filename:        doc.Filename,
+			MimeType:        doc.MimeType,
+			FolderID:        doc.FolderID,
+			OwnerID:         doc.OwnerID,
+			LatestVersionID: doc.LatestVersionID,
+			Status:          doc.Status,
+			LifecycleStatus: lc,
+			Available:       (lc == LifecycleActive || lc == LifecycleSoftDeleted) && !restricted,
+			MetadataOnly:    doc.MetadataOnly,
+			DeletedAt:       utcPtr(doc.DeletedAt),
+			DeletedBy:       doc.DeletedBy,
+			PurgeAfter:      utcPtr(doc.PurgeAfter),
+			PurgedContentAt: utcPtr(doc.PurgedContentAt),
+			CreatedAt:       &created,
+		}
+		if !isAdmin && restricted {
+			node.Filename = ""
+			node.FolderID = ""
+			node.OwnerID = ""
+			node.DeletedBy = ""
+		}
+		docNodes = append(docNodes, node)
+	}
+	return docNodes, docLifecycle
+}
+
+func assembleDocumentVersionNodes(answer models.Message, bundle answerCitationBundle, docLifecycle map[string]string, restrictedDocs map[string]struct{}) []DocumentVersionNode {
+	verNodes := make([]DocumentVersionNode, 0, len(bundle.verIDSet))
+	for _, verID := range sortedKeys(bundle.verIDSet) {
+		ver, ok := bundle.versByID[verID]
+		if !ok {
+			verNodes = append(verNodes, DocumentVersionNode{
+				DocumentVersionID: verID,
+				DocumentID:        bundle.docByVerFromCit[verID],
+				Status:            "PURGED",
+				Available:         false,
+				LifecycleStatus:   LifecyclePurged,
+				CreatedAt:         answer.CreatedAt.UTC(),
+			})
+			continue
+		}
+		lc := docLifecycle[ver.DocumentID]
+		if lc == "" {
+			lc = LifecycleActive
+		}
+		_, restricted := restrictedDocs[ver.DocumentID]
+		verNodes = append(verNodes, DocumentVersionNode{
+			DocumentVersionID: ver.ID,
+			DocumentID:        ver.DocumentID,
+			Version:           ver.Version,
+			ContentHash:       ver.ContentHash,
+			SizeBytes:         ver.SizeBytes,
+			ACLVersion:        ver.ACLVersion,
+			Status:            ver.Status,
+			IndexMode:         ver.IndexMode,
+			StorageMode:       ver.StorageMode,
+			ParseStatus:       ver.ParseStatus,
+			Available:         lc != LifecycleMetadataOnly && lc != LifecyclePurged && !restricted,
+			LifecycleStatus:   lc,
+			CreatedAt:         ver.CreatedAt.UTC(),
+		})
+	}
+	return verNodes
+}
+
+func assemblePipelineRunNodes(verIDSet map[string]struct{}, artifacts pipelineArtifactBundle) []PipelineRunNode {
+	pipelineNodes := make([]PipelineRunNode, 0, len(artifacts.runIDs))
+	for _, verID := range sortedKeys(verIDSet) {
+		for _, pr := range artifacts.runsByVersion[verID] {
+			rawStages := artifacts.stagesByRun[pr.ID]
+			stageNodes := make([]StageRunNode, 0, len(rawStages))
+			for _, st := range rawStages {
+				stageNodes = append(stageNodes, StageRunNode{
+					Stage:       st.Stage,
+					Status:      st.Status,
+					Attempts:    st.Attempts,
+					ErrorCode:   st.ErrorCode,
+					StartedAt:   utcPtr(st.StartedAt),
+					CompletedAt: utcPtr(st.CompletedAt),
+				})
+			}
+			pipelineNodes = append(pipelineNodes, PipelineRunNode{
+				PipelineRunID:     pr.ID,
+				PipelineType:      pr.PipelineType,
+				DocumentID:        pr.DocumentID,
+				DocumentVersionID: pr.DocumentVersionID,
+				RequestID:         pr.RequestID,
+				TraceID:           pr.TraceID,
+				Status:            pr.Status,
+				ErrorCode:         pr.ErrorCode,
+				Stages:            stageNodes,
+				CreatedAt:         pr.CreatedAt.UTC(),
+				UpdatedAt:         pr.UpdatedAt.UTC(),
+			})
+		}
+	}
+	return pipelineNodes
+}
+
+func assembleEvidencePackageNodes(verIDSet map[string]struct{}, artifacts pipelineArtifactBundle) []EvidencePackageNode {
+	pkgNodes := make([]EvidencePackageNode, 0, len(artifacts.packagesByVersion))
+	for _, verID := range sortedKeys(verIDSet) {
+		pkg, ok := artifacts.packagesByVersion[verID]
+		if !ok {
+			continue
+		}
+		pkgNodes = append(pkgNodes, EvidencePackageNode{
+			PackageID:         pkg.ID,
+			DocumentVersionID: pkg.DocumentVersionID,
+			ContentHash:       pkg.ContentHash,
+			ACLVersion:        pkg.ACLVersion,
+			Status:            pkg.Status,
+			PublishedAt:       utcPtr(pkg.PublishedAt),
+			CreatedAt:         pkg.CreatedAt.UTC(),
+		})
+	}
+	return pkgNodes
+}
+
+func assembleConnectorSourceNodes(docIDSet map[string]struct{}, isAdmin bool, artifacts pipelineArtifactBundle, restrictedDocs map[string]struct{}) []ConnectorSourceNode {
+	connNodes := make([]ConnectorSourceNode, 0, len(artifacts.connectorByDoc))
+	for _, docID := range sortedKeys(docIDSet) {
+		ci, ok := artifacts.connectorByDoc[docID]
+		if !ok {
+			continue
+		}
+		verID := ""
+		if ci.DocumentVersionID != nil {
+			verID = *ci.DocumentVersionID
+		}
+		remotePath := ci.RemotePath
+		if !isAdmin {
+			if _, restricted := restrictedDocs[docID]; restricted {
+				remotePath = ""
+			}
+		}
+		connNodes = append(connNodes, ConnectorSourceNode{
+			ConnectorID:       ci.ConnectorID,
+			DocumentID:        docID,
+			DocumentVersionID: verID,
+			ExternalID:        ci.ExternalID,
+			RemotePath:        remotePath,
+			RemoteVersion:     ci.RemoteVersion,
+			ContentHash:       ci.ContentHash,
+			Status:            ci.Status,
+			LastSyncedAt:      utcPtr(ci.LastSyncedAt),
+		})
+	}
+	return connNodes
+}
+
+func assembleCitationAndEvidenceNodes(
+	answer models.Message,
+	isAdmin bool,
+	includeText bool,
+	bundle answerCitationBundle,
+	docLifecycle map[string]string,
+	restrictedDocs map[string]struct{},
+) ([]CitationNode, []ChunkNode, []TableSpanNode, DriftSummary) {
+	citationNodes := make([]CitationNode, 0, len(bundle.citations))
+	chunkNodes := make([]ChunkNode, 0, len(bundle.chunkIDSet))
+	tableSpanNodes := make([]TableSpanNode, 0, len(bundle.tableAssetIDSet))
+	emittedChunks := make(map[string]struct{}, len(bundle.chunkIDSet))
+	emittedTableSpans := make(map[string]struct{}, len(bundle.tableAssetIDSet))
+	drift := DriftSummary{TotalCitations: len(bundle.citations)}
+
+	for _, cit := range bundle.citations {
+		lc := docLifecycle[cit.DocumentID]
+		if lc == "" {
+			lc = LifecyclePurged
+		}
+		doc, docExists := bundle.docsByID[cit.DocumentID]
+		verID, chunkID, citedRev := resolveCitationRefs(cit, bundle)
+		driftStatus := computeCitationDrift(lc, doc, docExists, verID, chunkID, citedRev, bundle.chunksByID, &drift)
+
+		// Enforce B32 metadata_only redaction and ACL revocation: never leak
+		// original text/quote or identifying metadata after content purge or
+		// access revocation.
+		_, docRestricted := restrictedDocs[cit.DocumentID]
+		redactMetadata := !isAdmin && docRestricted
+		contentPurged := lc == LifecycleMetadataOnly || lc == LifecyclePurged || docRestricted
+		quote := cit.Quote
+		quoteHash := ""
+		if quote != "" {
+			quoteHash = sha256Hex(quote)
+		}
+		if contentPurged {
+			quote = ""
+		}
+		sheet := cit.Sheet
+		if redactMetadata {
+			sheet = ""
+		}
+		citationNodes = append(citationNodes, CitationNode{
+			CitationID:        cit.ID,
+			CitationIndex:     cit.CitationIndex,
+			Rank:              cit.Rank,
+			Score:             cit.Score,
+			DocumentID:        cit.DocumentID,
+			DocumentVersionID: verID,
+			ChunkID:           chunkID,
+			ChunkRevision:     citedRev,
+			TableAssetID:      cit.TableAssetID,
+			Sheet:             sheet,
+			RowStart:          cit.RowStart,
+			RowEnd:            cit.RowEnd,
+			Quote:             quote,
+			QuoteSHA256:       quoteHash,
+			ContentPurged:     contentPurged,
+			LifecycleStatus:   lc,
+			DriftStatus:       driftStatus,
+			CreatedAt:         cit.CreatedAt.UTC(),
+		})
+		if chunkID != "" {
+			if _, seen := emittedChunks[chunkID]; !seen {
+				emittedChunks[chunkID] = struct{}{}
+				chunkIncludeText := includeText && !docRestricted
+				node := buildChunkNode(chunkID, cit.DocumentID, verID, citedRev, lc, driftStatus, chunkIncludeText, bundle.chunksByID, bundle.revsByChunkRev, bundle.fallbackByChunk, answer.CreatedAt)
+				if docRestricted {
+					node.ContentPurged = true
+					node.Available = false
+					node.Content = ""
+				}
+				if redactMetadata {
+					node.HeadingPath = ""
+					node.SourcePath = ""
+					node.Editor = ""
+					node.EditReason = ""
+				}
+				chunkNodes = append(chunkNodes, node)
+			}
+		}
+		if cit.TableAssetID != "" {
+			spanID := fmt.Sprintf("%s:%s:%d-%d", cit.TableAssetID, sheet, cit.RowStart, cit.RowEnd)
+			if _, seen := emittedTableSpans[spanID]; !seen {
+				emittedTableSpans[spanID] = struct{}{}
+				tableSpanNodes = append(tableSpanNodes, buildTableSpanNode(spanID, cit, sheet, verID, lc, contentPurged, bundle.tableAssetsByID))
+			}
+		}
+	}
+	drift.HasDrift = drift.ChunkEditedCount > 0 || drift.NewVersionCount > 0 || drift.DeletedCount > 0 || drift.PurgedCount > 0
+	return citationNodes, chunkNodes, tableSpanNodes, drift
+}
+
+func resolveCitationRefs(cit models.MessageCitation, bundle answerCitationBundle) (verID, chunkID string, citedRev int) {
+	if cit.DocumentVersionID != nil {
+		verID = *cit.DocumentVersionID
+	}
+	if verID == "" && cit.TableAssetID != "" {
+		if ta, ok := bundle.tableAssetsByID[cit.TableAssetID]; ok {
+			verID = ta.DocumentVersionID
+		}
+	}
+	if cit.ChunkID != nil {
+		chunkID = *cit.ChunkID
+	}
+	if cit.ChunkRevision != nil {
+		citedRev = *cit.ChunkRevision
+	}
+	if chunkID != "" && verID == "" {
+		if ch, ok := bundle.chunksByID[chunkID]; ok {
+			verID = ch.DocumentVersionID
+		}
+	}
+	return verID, chunkID, citedRev
+}
+
+func computeCitationDrift(lc string, doc models.Document, docExists bool, verID, chunkID string, citedRev int, chunksByID map[string]models.Chunk, drift *DriftSummary) string {
+	switch lc {
+	case LifecyclePurged:
+		drift.PurgedCount++
+		return DriftSourcePurged
+	case LifecycleMetadataOnly:
+		drift.PurgedCount++
+		return DriftContentPurged
+	case LifecycleSoftDeleted:
+		drift.DeletedCount++
+		return DriftDocumentDeleted
+	default:
+		if docExists && verID != "" && doc.LatestVersionID != "" && doc.LatestVersionID != verID {
+			drift.NewVersionCount++
+			return DriftNewVersion
+		}
+		if chunkID != "" {
+			if ch, ok := chunksByID[chunkID]; ok && citedRev > 0 && ch.CurrentRevision > citedRev {
+				drift.ChunkEditedCount++
+				return DriftChunkEdited
+			}
+		}
+		drift.UnchangedCount++
+		return DriftUnchanged
+	}
+}
+
+func buildTableSpanNode(spanID string, cit models.MessageCitation, sheet, verID, lc string, contentPurged bool, tableAssetsByID map[string]models.TableAsset) TableSpanNode {
+	ta, taOK := tableAssetsByID[cit.TableAssetID]
+	span := TableSpanNode{
+		SpanID:            spanID,
+		TableAssetID:      cit.TableAssetID,
+		DocumentID:        cit.DocumentID,
+		DocumentVersionID: verID,
+		Sheet:             sheet,
+		RowStart:          cit.RowStart,
+		RowEnd:            cit.RowEnd,
+		Available:         taOK && !contentPurged,
+		LifecycleStatus:   lc,
+		CreatedAt:         cit.CreatedAt.UTC(),
+	}
+	if taOK {
+		span.RowCount = int64(ta.RowCount)
+		span.StorageMode = ta.StorageMode
+		if span.DocumentVersionID == "" {
+			span.DocumentVersionID = ta.DocumentVersionID
+		}
+	}
+	return span
+}
+
+func assembleAnswerNode(answer models.Message, includeText bool, drift DriftSummary, restrictedDocs map[string]struct{}) (AnswerNode, time.Time, time.Time) {
+	endedAt := answer.CreatedAt.UTC()
+	startedAt := endedAt
+	if answer.LatencyMS > 0 {
+		startedAt = endedAt.Add(-time.Duration(answer.LatencyMS) * time.Millisecond)
+	}
+	ansNode := AnswerNode{
+		MessageID:                 answer.ID,
+		UserID:                    answer.UserID,
+		Status:                    answer.Status,
+		ContentSHA256:             sha256Hex(answer.Content),
+		ContentLength:             len(answer.Content),
+		AuthorizationScopeVersion: answer.AuthorizationScopeVersion,
+		ErrorCode:                 answer.ErrorCode,
+		CreatedAt:                 endedAt,
+	}
+	// Redact answer body when any cited source was content-purged, hard-purged,
+	// or access-restricted so extractive/quoted document text cannot leak
+	// indirectly via includeText=true.
+	if includeText && drift.PurgedCount == 0 && len(restrictedDocs) == 0 {
+		ansNode.Content = answer.Content
+	}
+	return ansNode, startedAt, endedAt
 }
 
 func buildChunkNode(
@@ -987,14 +1245,24 @@ func (s *Service) buildPointInTimeSnapshot(ctx context.Context, tenantID string,
 	}, nil
 }
 
-func (s *Service) loadAuditAnchors(ctx context.Context, tenantID string, answer models.Message, docIDs []string) ([]AuditAnchorNode, error) {
+func (s *Service) loadAuditAnchors(ctx context.Context, tenantID string, principal authz.Principal, isAdmin bool, answer models.Message, docIDSet, restrictedDocs map[string]struct{}) ([]AuditAnchorNode, error) {
 	scoped := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID)
-	resourceIDs := make([]string, 0, len(docIDs)+2)
+	resourceIDs := make([]string, 0, len(docIDSet)+2)
 	resourceIDs = append(resourceIDs, answer.ID, answer.ConversationID)
-	resourceIDs = append(resourceIDs, docIDs...)
+	for _, docID := range sortedKeys(docIDSet) {
+		if !isAdmin {
+			if _, restricted := restrictedDocs[docID]; restricted {
+				continue
+			}
+		}
+		resourceIDs = append(resourceIDs, docID)
+	}
 
 	var rows []models.AuditLog
 	q := scoped.Order("created_at ASC, id ASC").Limit(maxLinkedAuditAnchors)
+	if !isAdmin {
+		q = q.Where("actor_id = ?", principal.SubjectID)
+	}
 	if strings.TrimSpace(answer.RequestID) != "" {
 		q = q.Where("request_id = ? OR resource_id IN ?", answer.RequestID, resourceIDs)
 	} else {
@@ -1005,6 +1273,11 @@ func (s *Service) loadAuditAnchors(ctx context.Context, tenantID string, answer 
 	}
 	anchors := make([]AuditAnchorNode, 0, len(rows))
 	for _, row := range rows {
+		if !isAdmin {
+			if _, restricted := restrictedDocs[row.ResourceID]; restricted {
+				continue
+			}
+		}
 		anchors = append(anchors, AuditAnchorNode{
 			AuditID:      row.ID,
 			ActorID:      row.ActorID,

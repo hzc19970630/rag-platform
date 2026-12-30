@@ -163,20 +163,21 @@ func (s *Service) ensureProjectionState(ctx context.Context, knowledgeBase model
 	if err != nil {
 		return models.KnowledgeProjectionState{}, err
 	}
-	previousACL := state.ACLVersion
 	if !found {
 		state = models.KnowledgeProjectionState{TenantID: knowledgeBase.TenantID, KnowledgeBaseID: knowledgeBase.ID}
-	} else if previousACL != knowledgeBase.ACLVersion {
-		state.WikiExpectedHash = ""
-		state.RelationExpectedHash = ""
 	}
+	// Packages were just loaded; always refresh all enabled expected hashes from
+	// current evidence (and clear them when no packages remain) so a partial-state
+	// refresh never stamps UpdatedAt over a stale hash from another projection.
 	state.ACLVersion = knowledgeBase.ACLVersion
+	state.WikiExpectedHash = ""
+	state.RelationExpectedHash = ""
 	if len(packages) > 0 {
-		if strategy.WikiEnabled && (state.WikiExpectedHash == "" || state.WikiPromptVersion != wikiPrompt || state.WikiModel != wikiModel) {
+		if strategy.WikiEnabled {
 			state.WikiExpectedHash, _ = packagesSourceHash(packages, knowledgeBase.ACLVersion, wikiPrompt, wikiModel)
 			state.WikiPromptVersion, state.WikiModel = wikiPrompt, wikiModel
 		}
-		if strategy.GraphEnabled && s.relation != nil && (state.RelationExpectedHash == "" || state.RelationPromptVersion != relationPrompt || state.RelationModel != relationModel) {
+		if strategy.GraphEnabled && s.relation != nil {
 			state.RelationExpectedHash = s.relationSourceHash(packages, knowledgeBase.ACLVersion)
 			state.RelationPromptVersion, state.RelationModel = relationPrompt, relationModel
 		}

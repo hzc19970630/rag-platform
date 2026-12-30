@@ -101,3 +101,40 @@ func TestIntersectAuthorizationScopeSourceACL(t *testing.T) {
 		t.Fatalf("source ACL KB maps must be preserved: restricted=%+v only=%+v", got.SourceACLRestrictedKBs, got.SourceACLOnlyKBs)
 	}
 }
+
+func TestIntersectAuthorizationScopeEmptyStoredDeptAndGroupNeverWidens(t *testing.T) {
+	fresh := authz.AuthorizationScope{
+		SubjectID:              "u1",
+		TenantID:               "t1",
+		KnowledgeBaseIDs:       []string{"kb-a"},
+		Capabilities:           []string{"read"},
+		EffectiveDepartmentIDs: []string{"dept-secret"},
+		EffectiveGroupIDs:      []string{"grp-secret"},
+	}
+	for name, stored := range map[string]authz.AuthorizationScope{
+		"nil slices": {
+			SubjectID:        "u1",
+			TenantID:         "t1",
+			KnowledgeBaseIDs: []string{"kb-a"},
+			Capabilities:     []string{"read"},
+		},
+		"explicit empty slices": {
+			SubjectID:              "u1",
+			TenantID:               "t1",
+			KnowledgeBaseIDs:       []string{"kb-a"},
+			Capabilities:           []string{"read"},
+			EffectiveDepartmentIDs: []string{},
+			EffectiveGroupIDs:      []string{},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := intersectAuthorizationScope(fresh, stored)
+			if len(got.EffectiveDepartmentIDs) != 0 {
+				t.Fatalf("empty stored departments must not widen to fresh: got %v", got.EffectiveDepartmentIDs)
+			}
+			if len(got.EffectiveGroupIDs) != 0 {
+				t.Fatalf("empty stored groups must not widen to fresh: got %v", got.EffectiveGroupIDs)
+			}
+		})
+	}
+}

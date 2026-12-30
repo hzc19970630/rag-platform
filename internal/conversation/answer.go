@@ -43,6 +43,7 @@ type preparedAnswer struct {
 	preFlightReason  string
 	answerModel      string
 	started          time.Time
+	verifyLease      func(context.Context) (bool, error)
 }
 
 const maxAskTagFilters = 20
@@ -199,6 +200,10 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		guard.markEvent(eventType, data)
 		return rawEmit(eventType, data)
 	}
+	finish := func(in finishInput) (AnswerResult, error) {
+		in.verifyLease = prepared.verifyLease
+		return s.finishAnswer(ctx, emitEvent, in)
+	}
 	if prepared.preFlightFrom != "" && chatModel != "" && prepared.preFlightFrom != chatModel {
 		s.recordFallbackAudit(ctx, principal, conversation.KnowledgeBaseID, prepared.preFlightFrom, chatModel, prepared.preFlightReason, requestID)
 	}
@@ -215,14 +220,20 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	if err != nil {
 		if errors.Is(err, apperror.ErrDLPBlocked) {
 			validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: 0}
-			return s.finishAnswer(ctx, emitEvent, finishInput{
+			return finish(finishInput{
 				conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 				query: query, started: started, evidence: retrieval.EvidenceSet{}, validation: validation,
 				content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
 				model: answerModel, message: err.Error(),
 			})
 		}
-		return s.failAnswer(ctx, emitEvent, conversation, principal, requestID, scope, query, started, answerModel, CodeModelError, err)
+		return finish(finishInput{
+			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+			query: query, started: started, evidence: retrieval.EvidenceSet{},
+			validation: Validation{Valid: false, Reason: CodeModelError},
+			content:    s.fallbackText(), status: AnswerFailed, code: CodeModelError,
+			model: answerModel, message: err.Error(),
+		})
 	}
 	// When the caller explicitly narrows an answer by tagIds, skip untagged
 	// table-tool and table-fallback paths so evidence cannot bypass tag scope.
@@ -254,7 +265,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	// tools enabled the model gets a chance to discover and query a table.
 	if !evidence.Relevance() && !toolMode {
 		validation := Validation{Valid: false, Reason: CodeInsufficientEvidence, RegisteredIndexes: 0}
-		return s.finishAnswer(ctx, emitEvent, finishInput{
+		return finish(finishInput{
 			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 			query: query, started: started, evidence: evidence, validation: validation,
 			content: s.fallbackText(), status: AnswerRefused, code: CodeInsufficientEvidence,
@@ -298,7 +309,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		}
 		s.metrics.Inc("model_errors_total", metrics.Labels("model", s.chatName(), "stage", "generate", "code", code))
 		validation := Validation{Valid: false, Reason: code, RegisteredIndexes: registry.Len()}
-		result, finishErr := s.finishAnswer(ctx, emitEvent, finishInput{
+		result, finishErr := finish(finishInput{
 			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 			query: query, started: started, evidence: evidence, validation: validation,
 			content: s.fallbackText(), status: statusForCode(code), code: code,
@@ -313,7 +324,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		maskedAnswer, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, response.Text)
 		if dlpErr != nil {
 			validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: registry.Len()}
-			return s.finishAnswer(ctx, emitEvent, finishInput{
+			return finish(finishInput{
 				conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 				query: query, started: started, evidence: evidence, validation: validation,
 				content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
@@ -335,7 +346,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		if validation.InjectionSuspected {
 			_ = emitEvent(EventThinking, map[string]any{"injectionSuspected": true})
 		}
-		return s.finishAnswer(ctx, emitEvent, finishInput{
+		return finish(finishInput{
 			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 			query: query, started: started, evidence: evidence, validation: validation,
 			content: s.fallbackText(), status: AnswerRefused, code: validation.Reason,
@@ -352,7 +363,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		validation.Valid = false
 		validation.Reason = CodeCitationRejected
 		_ = emitEvent(EventThinking, map[string]any{"reason": CodeCitationRejected, "droppedCitations": dropped})
-		return s.finishAnswer(ctx, emitEvent, finishInput{
+		return finish(finishInput{
 			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 			query: query, started: started, evidence: evidence, validation: validation,
 			content: s.fallbackText(), status: AnswerRefused, code: CodeCitationRejected,
@@ -366,7 +377,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 				masked, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, citations[idx].Quote)
 				if dlpErr != nil {
 					validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: registry.Len()}
-					return s.finishAnswer(ctx, emitEvent, finishInput{
+					return finish(finishInput{
 						conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 						query: query, started: started, evidence: evidence, validation: validation,
 						content: s.fallbackText(), status: AnswerRefused, code: apperror.CodeDLPBlocked,
@@ -383,7 +394,7 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	}
 	// The validated answer keeps its citation markers: they are all registered
 	// ids, and the client renders them as links into the chunk preview.
-	return s.finishAnswer(ctx, emitEvent, finishInput{
+	return finish(finishInput{
 		conversation: conversation, principal: principal, requestID: requestID, scope: scope,
 		query: query, started: started, evidence: evidence, validation: validation,
 		content: response.Text, status: AnswerCompleted,
@@ -407,6 +418,19 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 	// context, so a disconnect does not spend a model call on it.
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
+
+	// Fence async worker persistence: if another worker reclaimed the job or a
+	// stale sweep failed it while generation ran, abort before persisting a
+	// duplicate assistant message or terminal events.
+	if input.verifyLease != nil {
+		owned, err := input.verifyLease(writeCtx)
+		if err != nil {
+			return AnswerResult{}, err
+		}
+		if !owned {
+			return AnswerResult{}, errAnswerLeaseLost
+		}
+	}
 
 	assistant := models.Message{
 		ConversationID: input.conversation.ID, TenantID: input.principal.TenantID, KnowledgeBaseID: input.conversation.KnowledgeBaseID,
@@ -595,8 +619,16 @@ const citationQuoteMaxRunes = 200
 // emitted with the answer so a client (or the evaluation harness) can verify
 // that every citation came from this run's evidence.
 func evidenceChunkIDs(evidence retrieval.EvidenceSet) []string {
+	seen := make(map[string]struct{}, len(evidence.Items))
 	ids := make([]string, 0, len(evidence.Items))
 	for _, item := range evidence.Items {
+		if item.ChunkID == "" {
+			continue
+		}
+		if _, exists := seen[item.ChunkID]; exists {
+			continue
+		}
+		seen[item.ChunkID] = struct{}{}
 		ids = append(ids, item.ChunkID)
 	}
 	return ids

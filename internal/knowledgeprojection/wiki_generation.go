@@ -244,6 +244,10 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 	if len(mappings) == 0 {
 		return models.WikiGeneration{}, fmt.Errorf("%w: generation has no pages", apperror.ErrConflict)
 	}
+	knowledgeBase, err := s.loadKnowledgeBase(ctx, principal.TenantID, knowledgeBaseID)
+	if err != nil {
+		return models.WikiGeneration{}, apperror.ErrNotFound
+	}
 	now := time.Now().UTC()
 	type rollbackPage struct {
 		page    models.WikiPage
@@ -266,6 +270,12 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 		if version.ReviewStatus != ReviewApproved {
 			return models.WikiGeneration{}, fmt.Errorf("%w: generation contains an unapproved page version", apperror.ErrConflict)
 		}
+		if version.ACLVersion != knowledgeBase.ACLVersion {
+			return models.WikiGeneration{}, fmt.Errorf("%w: acl_changed: rebuild and review the generation under the current ACL", apperror.ErrConflict)
+		}
+		if err := s.validateSources(ctx, version.ID); err != nil {
+			return models.WikiGeneration{}, err
+		}
 		var record models.KnowledgeIndexRecord
 		lookup := s.db.WithContext(ctx).Where("wiki_page_version_id = ?", version.ID).First(&record)
 		if lookup.Error != nil {
@@ -283,7 +293,7 @@ func (s *Service) RollbackGeneration(ctx context.Context, principal authz.Princi
 		}
 		pages = append(pages, rollbackPage{page: page, version: version, record: record})
 	}
-	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if state.ActiveWikiGenerationID != nil {
 			if err := tx.Model(&models.WikiGeneration{}).Where("id = ?", *state.ActiveWikiGenerationID).
 				Updates(map[string]any{"status": status.Superseded, "updated_at": now}).Error; err != nil {

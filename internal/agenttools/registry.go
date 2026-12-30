@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
@@ -211,7 +212,28 @@ func truncate(content string, limit int) (string, bool) {
 	}
 	marker := "\n[tool output truncated]"
 	if limit <= len(marker) {
-		return content[:limit], true
+		return truncateUTF8Bytes(content, limit), true
 	}
-	return content[:limit-len(marker)] + marker, true
+	return truncateUTF8Bytes(content, limit-len(marker)) + marker, true
+}
+
+// truncateUTF8Bytes returns the longest prefix of s whose byte length does not
+// exceed maxBytes without ever splitting a valid multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		if i+size > maxBytes {
+			break
+		}
+		i += size
+		cut = i
+	}
+	return s[:cut]
 }

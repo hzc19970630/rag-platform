@@ -70,6 +70,7 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 		return model.ChatResponse{}, evidence, fmt.Errorf("context template is not configured")
 	}
 	items := evidenceItems(registry)
+	initialUserPrompt := model.ApplyContextTemplate(contextTemplate, query, items)
 	current := append([]model.Turn{}, history...)
 	calls := 0
 	toolEvidence := false
@@ -79,7 +80,11 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	totalPromptTokens := 0
 	totalCompletionTokens := 0
 	route := tableqa.Classify(query).Route
-	for round := 0; round <= s.toolRounds; round++ {
+	maxRounds := s.toolRounds
+	if maxRounds <= 0 {
+		maxRounds = 1
+	}
+	for round := 0; round < maxRounds; round++ {
 		toolChoice := "auto"
 		if round == 0 && (route == tableqa.RouteLookup || route == tableqa.RouteAggregate) {
 			// Table questions must go through the structured path instead of
@@ -87,14 +92,14 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 			toolChoice = "required"
 		}
 		request := model.ChatRequest{
-			SystemInstruction: instruction, Query: query, History: current,
-			Tools: tools, ToolChoice: toolChoice, Model: activeModel,
+			SystemInstruction: instruction,
+			History:           append([]model.Turn(nil), current...),
+			Tools:             tools, ToolChoice: toolChoice, Model: activeModel,
 		}
 		if round == 0 {
+			request.Query = query
 			request.ContextTemplate = contextTemplate
 			request.Evidence = items
-		} else {
-			request.ContextTemplate = "{{query}}"
 		}
 		response, selectedModel, err := s.completeWithFallback(ctx, activeCall, request)
 		if err != nil {
@@ -111,10 +116,17 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 		totalCompletionTokens += response.CompletionTokens
 		last = response
 		if len(response.ToolCalls) == 0 {
-			corrected := s.retryWithCitations(ctx, registry, instruction, query, activeModel, current, response, toolEvidence, evidence, activeCall, &totalPromptTokens, &totalCompletionTokens)
+			corrected := s.retryWithCitations(ctx, registry, instruction, activeModel, current, response, toolEvidence, evidence, activeCall, &totalPromptTokens, &totalCompletionTokens)
 			corrected.PromptTokens = totalPromptTokens
 			corrected.CompletionTokens = totalCompletionTokens
 			return corrected, evidence, nil
+		}
+		if round == 0 {
+			// Preserve the round-0 user message (including retrieved <evidence>
+			// blocks) before appending the assistant's tool calls so later rounds
+			// follow a valid [user, assistant(tool_calls), tool, ...] sequence
+			// without dropping round-0 evidence or duplicating the user query.
+			current = append(current, model.Turn{Role: "user", Content: initialUserPrompt})
 		}
 		current = append(current, model.Turn{Role: "assistant", Content: response.Text, ToolCalls: response.ToolCalls})
 		for _, toolCall := range response.ToolCalls {
@@ -170,8 +182,9 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	// more without tools so the answer is text built from the collected rows
 	// instead of an empty tool-call response the citation validator rejects.
 	final, _, finalErr := s.completeWithFallback(ctx, activeCall, model.ChatRequest{
-		SystemInstruction: instruction, Query: query, History: current, Model: activeModel,
-		ContextTemplate: "{{query}}",
+		SystemInstruction: instruction,
+		History:           append([]model.Turn(nil), current...),
+		Model:             activeModel,
 	})
 	if finalErr != nil {
 		last.PromptTokens = totalPromptTokens
@@ -180,7 +193,7 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	}
 	totalPromptTokens += final.PromptTokens
 	totalCompletionTokens += final.CompletionTokens
-	corrected := s.retryWithCitations(ctx, registry, instruction, query, activeModel, current, final, toolEvidence, evidence, activeCall, &totalPromptTokens, &totalCompletionTokens)
+	corrected := s.retryWithCitations(ctx, registry, instruction, activeModel, current, final, toolEvidence, evidence, activeCall, &totalPromptTokens, &totalCompletionTokens)
 	corrected.PromptTokens = totalPromptTokens
 	corrected.CompletionTokens = totalCompletionTokens
 	return corrected, evidence, nil
@@ -204,7 +217,7 @@ func reorderCandidatesFrom(candidates []string, active string) []string {
 // would fail citation validation: models drop [n] markers even though the tool
 // results carry them, and refusing a correct table value over formatting is
 // worse than asking once more with the available indexes spelled out.
-func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, instruction, query, chatModel string, history []model.Turn, response model.ChatResponse, toolEvidence bool, evidence retrieval.EvidenceSet, call chatCallContext, totalPrompt, totalCompletion *int) model.ChatResponse {
+func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, instruction, chatModel string, history []model.Turn, response model.ChatResponse, toolEvidence bool, evidence retrieval.EvidenceSet, call chatCallContext, totalPrompt, totalCompletion *int) model.ChatResponse {
 	if !toolEvidence || !shouldRetryCitation(response.Text, evidence) {
 		return response
 	}
@@ -216,13 +229,14 @@ func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, in
 		}
 		retryNote += " 可用序号：" + strings.Join(parts, "、")
 	}
-	turns := append(append([]model.Turn{}, history...),
+	turns := append(append([]model.Turn(nil), history...),
 		model.Turn{Role: "assistant", Content: response.Text},
 		model.Turn{Role: "user", Content: retryNote},
 	)
 	corrected, _, err := s.completeWithFallback(ctx, call, model.ChatRequest{
-		SystemInstruction: instruction, Query: query, History: turns, Model: chatModel,
-		ContextTemplate: "{{query}}",
+		SystemInstruction: instruction,
+		History:           turns,
+		Model:             chatModel,
 	})
 	if err != nil {
 		return response

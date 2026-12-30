@@ -52,6 +52,9 @@ func (s *Service) ListMessages(ctx context.Context, principal authz.Principal, c
 	if err != nil {
 		return nil, err
 	}
+	if _, err := s.authorizedKnowledgeBase(ctx, principal, conversation.KnowledgeBaseID); err != nil {
+		return nil, err
+	}
 	messages, err := s.sessions.Messages(ctx, principal.TenantID, conversation.ID)
 	if err != nil {
 		return nil, err
