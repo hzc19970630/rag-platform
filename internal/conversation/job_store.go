@@ -87,6 +87,15 @@ type leaseFencedTxStore interface {
 	WithOwnedLeaseTx(ctx context.Context, jobID, tenantID, leaseOwner string, fn func(txCtx context.Context) error) (bool, error)
 }
 
+// cancellableAnswerJobStore is an optional extension on AnswerJobStore that
+// supports tenant-scoped request lookup and atomic transition from non-terminal
+// states (QUEUED/PENDING/RUNNING) to CANCELLED.
+type cancellableAnswerJobStore interface {
+	FindByRequest(ctx context.Context, tenantID, userID, requestID string) (models.AnswerJob, bool, error)
+	FindByRequestAnyUser(ctx context.Context, tenantID, requestID string) (models.AnswerJob, bool, error)
+	CancelNonTerminal(ctx context.Context, jobID, tenantID string, now time.Time) (bool, error)
+}
+
 func newClaimToken(jobID string) (string, error) {
 	buf := make([]byte, 12)
 	if _, err := rand.Read(buf); err != nil {
@@ -169,11 +178,59 @@ func (s *PostgresAnswerJobStore) UpdateNonTerminal(ctx context.Context, jobID, t
 	res := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
 		Where(
 			"id = ? AND status NOT IN ? AND NOT (status = ? AND lease_owner <> '' AND lease_until IS NOT NULL AND lease_until > ?)",
-			jobID, []string{AnswerJobCompleted, AnswerJobFailed}, AnswerJobRunning, now,
+			jobID, []string{AnswerJobCompleted, AnswerJobFailed, AnswerJobCancelled, AnswerTimedOut}, AnswerJobRunning, now,
 		).
 		Updates(values)
 	if res.Error != nil {
 		return false, fmt.Errorf("non-terminal update answer job %s: %w", jobID, res.Error)
+	}
+	return res.RowsAffected > 0, nil
+}
+
+func (s *PostgresAnswerJobStore) FindByRequest(ctx context.Context, tenantID, userID, requestID string) (models.AnswerJob, bool, error) {
+	var job models.AnswerJob
+	err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("user_id = ? AND request_id = ?", userID, requestID).
+		Order("created_at DESC, id DESC").
+		First(&job).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.AnswerJob{}, false, nil
+		}
+		return models.AnswerJob{}, false, fmt.Errorf("find answer job by request %s: %w", requestID, err)
+	}
+	return job, true, nil
+}
+
+func (s *PostgresAnswerJobStore) FindByRequestAnyUser(ctx context.Context, tenantID, requestID string) (models.AnswerJob, bool, error) {
+	var job models.AnswerJob
+	err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("request_id = ?", requestID).
+		Order("created_at DESC, id DESC").
+		First(&job).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.AnswerJob{}, false, nil
+		}
+		return models.AnswerJob{}, false, fmt.Errorf("find answer job %s: %w", requestID, err)
+	}
+	return job, true, nil
+}
+
+func (s *PostgresAnswerJobStore) CancelNonTerminal(ctx context.Context, jobID, tenantID string, now time.Time) (bool, error) {
+	res := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
+		Where("id = ? AND status NOT IN ?", jobID, []string{
+			AnswerJobCompleted, AnswerJobFailed, AnswerJobCancelled, AnswerTimedOut,
+		}).
+		Updates(map[string]any{
+			"status":      AnswerJobCancelled,
+			"error_code":  CodeCancelled,
+			"lease_owner": "",
+			"lease_until": nil,
+			"updated_at":  now,
+		})
+	if res.Error != nil {
+		return false, fmt.Errorf("cancel answer job %s: %w", jobID, res.Error)
 	}
 	return res.RowsAffected > 0, nil
 }

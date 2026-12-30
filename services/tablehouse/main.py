@@ -50,6 +50,7 @@ SQL_MAX_JOINS = max(0, _env_int("TABLEHOUSE_SQL_MAX_JOINS", 2))
 SQL_MAX_TABLE_REFS = max(1, _env_int("TABLEHOUSE_SQL_MAX_TABLE_REFS", 2))
 SQL_MAX_CTES = max(1, _env_int("TABLEHOUSE_SQL_MAX_CTES", 6))
 SQL_MAX_SET_OPS = max(0, _env_int("TABLEHOUSE_SQL_MAX_SET_OPS", 4))
+SQL_MAX_GROUPING_SETS = max(1, _env_int("TABLEHOUSE_SQL_MAX_GROUPING_SETS", 8))
 SQL_MAX_CELL_CHARS = max(64, _env_int("TABLEHOUSE_SQL_MAX_CELL_CHARS", 8192))
 SQL_MAX_RESPONSE_BYTES = max(1024, _env_int("TABLEHOUSE_SQL_MAX_RESPONSE_BYTES", 4 * 1024 * 1024))
 SQL_FETCH_BATCH_SIZE = 64
@@ -418,6 +419,30 @@ def _escape_like(value):
     return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ISO_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?$")
+
+
+def _is_iso_date(value):
+    if not ISO_DATE_RE.match(value):
+        return False
+    try:
+        date.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_iso_timestamp(value):
+    if not ISO_TIMESTAMP_RE.match(value):
+        return False
+    try:
+        datetime.fromisoformat(value)
+        return True
+    except ValueError:
+        return False
+
+
 def _sql_filter(col_ref, op, value, column_type):
     op = (op or "").strip().lower()
     value = (value or "").strip()
@@ -433,6 +458,10 @@ def _sql_filter(col_ref, op, value, column_type):
     sql_op = operators[op]
     if column_type in ("int", "float") and _is_number(value):
         return f"TRY_CAST({col_ref} AS DOUBLE) {sql_op} ?", float(value)
+    if _is_iso_date(value):
+        return f"TRY_CAST(CAST({col_ref} AS VARCHAR) AS DATE) {sql_op} CAST(? AS DATE)", value
+    if _is_iso_timestamp(value):
+        return f"TRY_CAST(CAST({col_ref} AS VARCHAR) AS TIMESTAMP) {sql_op} CAST(? AS TIMESTAMP)", value
     return f"LOWER(COALESCE({col_ref}, '')) {sql_op} ?", value.lower()
 
 
@@ -709,6 +738,10 @@ def _validate_ast_node(node, active_ctes, depth=0, state=None):
         next_ctes = frozenset(local_ctes)
 
     node_type = node.get("type")
+    if node_type == "SELECT_NODE":
+        group_sets = node.get("group_sets")
+        if isinstance(group_sets, list) and len(group_sets) > SQL_MAX_GROUPING_SETS:
+            raise RequestError(400, f"at most {SQL_MAX_GROUPING_SETS} grouping sets are allowed")
     if node_type == "RECURSIVE_CTE_NODE":
         raise RequestError(400, "recursive CTEs are not allowed")
     if node_type == "CROSS_PRODUCT":

@@ -28,6 +28,17 @@ func (f *fakeColumnarReader) RunTableSQL(_ context.Context, _ TableMaterializeTa
 		rows = [][]any{{"商品-0150", "南仓", int64(150), int64(1), int64(151)}}
 	}
 	switch {
+	case strings.Contains(upper, "GROUP BY"):
+		return ColumnarSQLResult{
+			Columns: []TableSQLColumn{
+				{Name: "客户", Type: "VARCHAR"},
+				{Name: "metric_value", Type: "DOUBLE"},
+				{Name: "row_count", Type: "BIGINT"},
+			},
+			Rows:         [][]any{{"张三", float64(5), int64(2)}, {"李四", float64(3), int64(1)}},
+			RowCount:     2,
+			ReturnedRows: 2,
+		}, nil
 	case strings.Contains(upper, "COUNT(*)"):
 		return ColumnarSQLResult{Columns: []TableSQLColumn{{Name: "value", Type: "BIGINT"}}, Rows: [][]any{{float64(len(rows))}}, RowCount: 1, ReturnedRows: 1}, nil
 	case strings.Contains(upper, "SUM("):
@@ -211,5 +222,97 @@ func TestCompileColumnarPlanWhitespaceDuplicateAndOrderBy(t *testing.T) {
 		Operation: "top", Column: " 金额 ", OrderBy: "不存在列", Desc: true, Limit: 5, Confidence: 0.9,
 	}); err == nil {
 		t.Fatal("unknown OrderBy must fail instead of silently dropping")
+	}
+}
+
+func TestCompileColumnarPlanGroupByDateRangeAndOffset(t *testing.T) {
+	header := []string{"部门", "地区", "下单日期", "营收"}
+
+	// 1. Grouped SUM with 2 columns (deduplicated), ISO date & timestamp filters, limit cap, offset.
+	compiled, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation: "sum",
+		Column:    "营收",
+		GroupBy:   []string{"部门", "地区", "部门"},
+		Filters: []TableFilter{
+			{Column: "下单日期", Op: "gte", Value: "2026-01-01"},
+			{Column: "下单日期", Op: "lte", Value: "2026-12-31 23:59:59"},
+		},
+		Desc:       true,
+		Limit:      100, // capped at 50 for grouped queries
+		Offset:     20,
+		Confidence: 0.95,
+	})
+	if err != nil {
+		t.Fatalf("compile grouped plan: %v", err)
+	}
+	wantFragments := []string{
+		`SELECT "部门", "地区", SUM(TRY_CAST("营收" AS DOUBLE)) AS metric_value, COUNT(*) AS row_count FROM t WHERE`,
+		`TRY_CAST(CAST("下单日期" AS VARCHAR) AS DATE) >= CAST(? AS DATE)`,
+		`TRY_CAST(CAST("下单日期" AS VARCHAR) AS TIMESTAMP) <= CAST(? AS TIMESTAMP)`,
+		`GROUP BY "部门", "地区"`,
+		`ORDER BY metric_value DESC NULLS LAST LIMIT ? OFFSET ?`,
+	}
+	for _, frag := range wantFragments {
+		if !strings.Contains(compiled.SQL, frag) {
+			t.Fatalf("grouped SQL missing %q:\n%s", frag, compiled.SQL)
+		}
+	}
+	if compiled.Limit != 50 {
+		t.Fatalf("grouped limit = %d, want capped at 50", compiled.Limit)
+	}
+	if len(compiled.WhereParams) != 2 || compiled.WhereParams[0] != "2026-01-01" || compiled.WhereParams[1] != "2026-12-31 23:59:59" {
+		t.Fatalf("WhereParams = %#v", compiled.WhereParams)
+	}
+	if len(compiled.Params) != 4 || compiled.Params[2] != 50 || compiled.Params[3] != 20 {
+		t.Fatalf("Params = %#v", compiled.Params)
+	}
+
+	// 2. Grouped COUNT with ASC ordering and no Column required.
+	countGroup, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation:  "count",
+		GroupBy:    []string{"部门"},
+		Desc:       false,
+		Limit:      15,
+		Offset:     5,
+		Confidence: 0.9,
+	})
+	if err != nil {
+		t.Fatalf("compile grouped count: %v", err)
+	}
+	if !strings.Contains(countGroup.SQL, `COUNT(*) AS metric_value, COUNT(*) AS row_count`) ||
+		!strings.Contains(countGroup.SQL, `ORDER BY metric_value ASC NULLS LAST LIMIT ? OFFSET ?`) {
+		t.Fatalf("grouped count SQL = %s", countGroup.SQL)
+	}
+
+	// 3. Top with pagination offset.
+	topPaged, err := compileColumnarPlan(header, TableAskSQLPlan{
+		Operation:  "top",
+		Column:     "营收",
+		Desc:       true,
+		Limit:      10,
+		Offset:     30,
+		Confidence: 0.9,
+	})
+	if err != nil {
+		t.Fatalf("compile paged top: %v", err)
+	}
+	if !strings.Contains(topPaged.SQL, `LIMIT ? OFFSET ?`) || len(topPaged.Params) != 2 || topPaged.Params[0] != 10 || topPaged.Params[1] != 30 {
+		t.Fatalf("topPaged = %+v", topPaged)
+	}
+
+	// 4. Reject invalid groupBy / offset / range filter values fail-closed.
+	badPlans := []TableAskSQLPlan{
+		{Operation: "top", Column: "营收", GroupBy: []string{"部门"}, Confidence: 0.9},
+		{Operation: "sum", Column: "营收", GroupBy: []string{"部门", "地区", "下单日期"}, Confidence: 0.9},
+		{Operation: "sum", Column: "营收", GroupBy: []string{"不存在"}, Confidence: 0.9},
+		{Operation: "top", Column: "营收", Offset: -1, Confidence: 0.9},
+		{Operation: "top", Column: "营收", Offset: 5001, Confidence: 0.9},
+		{Operation: "sum", Column: "营收", Filters: []TableFilter{{Column: "下单日期", Op: "gte", Value: "2026-02-30"}}, Confidence: 0.9},
+		{Operation: "sum", Column: "营收", Filters: []TableFilter{{Column: "下单日期", Op: "gte", Value: "not-a-date"}}, Confidence: 0.9},
+	}
+	for i, bad := range badPlans {
+		if _, err := compileColumnarPlan(header, bad); err == nil {
+			t.Fatalf("badPlans[%d] unexpectedly compiled: %+v", i, bad)
+		}
 	}
 }

@@ -842,6 +842,92 @@ class TablehouseStatelessTests(unittest.TestCase):
         finally:
             worker.FILESYSTEM = prev_fs
 
+    def test_sql_group_by_iso_date_range_filters_offset_and_blocks_malicious_queries(self):
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["dept", "region", "order_date", "revenue"],
+            "column_types": ["string", "string", "string", "float"],
+            "row_start": 2,
+            "rows": [
+                ["Sales", "East", "2026-01-15", "100"],
+                ["Sales", "West", "2026-02-20", "200"],
+                ["Eng", "East", "2026-01-10", "50"],
+                ["Eng", "East", "2026-03-05 12:30:00", "75"],
+                ["HR", "North", "2026-02-01", "25"],
+                ["HR", "North", "not-a-date", "999"],
+            ],
+            "parsed_rows": 6,
+            "sheet_done": True,
+        })
+
+        # 1. Single-column GROUP BY with ISO DATE range filter + ORDER BY + LIMIT/OFFSET.
+        grouped = worker._run_sql({
+            **self.target,
+            "sql": (
+                'SELECT "dept", SUM(TRY_CAST("revenue" AS DOUBLE)) AS metric_value, COUNT(*) AS row_count '
+                'FROM t WHERE TRY_CAST(CAST("order_date" AS VARCHAR) AS DATE) >= CAST(? AS DATE) '
+                'GROUP BY "dept" ORDER BY metric_value DESC NULLS LAST LIMIT ? OFFSET ?'
+            ),
+            "params": ["2026-01-15", 10, 0],
+            "limit": 50,
+        })
+        self.assertEqual([c["name"] for c in grouped["columns"]], ["dept", "metric_value", "row_count"])
+        self.assertEqual(grouped["rows"], [["Sales", 300.0, 2], ["Eng", 75.0, 1], ["HR", 25.0, 1]])
+
+        # 2. Pagination with OFFSET skips top group accurately.
+        paged = worker._run_sql({
+            **self.target,
+            "sql": (
+                'SELECT "dept", SUM(TRY_CAST("revenue" AS DOUBLE)) AS metric_value, COUNT(*) AS row_count '
+                'FROM t WHERE TRY_CAST(CAST("order_date" AS VARCHAR) AS DATE) >= CAST(? AS DATE) '
+                'GROUP BY "dept" ORDER BY metric_value DESC NULLS LAST LIMIT ? OFFSET ?'
+            ),
+            "params": ["2026-01-15", 1, 1],
+            "limit": 50,
+        })
+        self.assertEqual(paged["rows"], [["Eng", 75.0, 1]])
+
+        # 3. Two-column GROUP BY with TIMESTAMP range filter + ASC ordering.
+        two_col = worker._run_sql({
+            **self.target,
+            "sql": (
+                'SELECT "dept", "region", AVG(TRY_CAST("revenue" AS DOUBLE)) AS metric_value, COUNT(*) AS row_count '
+                'FROM t WHERE TRY_CAST(CAST("order_date" AS VARCHAR) AS TIMESTAMP) >= CAST(? AS TIMESTAMP) '
+                'AND TRY_CAST(CAST("order_date" AS VARCHAR) AS TIMESTAMP) <= CAST(? AS TIMESTAMP) '
+                'GROUP BY "dept", "region" ORDER BY metric_value ASC NULLS LAST LIMIT ? OFFSET ?'
+            ),
+            "params": ["2026-02-01T00:00:00", "2026-03-05 23:59:59", 10, 0],
+            "limit": 50,
+        })
+        self.assertEqual(two_col["rows"], [["HR", "North", 25.0, 1], ["Eng", "East", 75.0, 1], ["Sales", "West", 200.0, 1]])
+
+        # 4. /query endpoint ISO DATE range filter ignores dirty non-date cells safely.
+        q_date = worker._query({
+            **self.target,
+            "filters": [{"column": "order_date", "op": "gte", "value": "2026-02-01"}],
+            "order_by": "revenue",
+            "desc": True,
+            "limit": 10,
+        })
+        self.assertEqual(q_date["matchedRows"], 3)
+        self.assertEqual([r["cells"]["dept"] for r in q_date["rows"]], ["Sales", "Eng", "HR"])
+
+        # 5. Malicious queries mixing GROUP BY / OFFSET / CAST with DoS/exfiltration remain blocked.
+        malicious = [
+            'SELECT "dept", string_agg("region", \',\') FROM t GROUP BY "dept"',
+            'SELECT "dept", COUNT(*) FROM t GROUP BY "dept" UNION ALL SELECT * FROM read_parquet(\'/tmp/x.parquet\')',
+            'SELECT "dept", COUNT(*) FROM t AS a CROSS JOIN t AS b GROUP BY "dept"',
+            'SELECT "dept", repeat(\'A\', 100000) FROM t GROUP BY "dept" LIMIT 1 OFFSET 0',
+            'SELECT * FROM __sheet GROUP BY c0',
+            'SELECT "dept", "region", "order_date", "revenue", COUNT(*) FROM t GROUP BY CUBE("dept", "region", "order_date", "revenue")',
+            'SELECT "dept", COUNT(*) FROM t GROUP BY "dept"; DROP TABLE t',
+        ]
+        for bad_sql in malicious:
+            with self.assertRaises(worker.RequestError, msg=f"expected block: {bad_sql}") as ctx:
+                worker._run_sql({**self.target, "sql": bad_sql})
+            self.assertEqual(ctx.exception.status, 400, bad_sql)
+
 
 if __name__ == "__main__":
     unittest.main()

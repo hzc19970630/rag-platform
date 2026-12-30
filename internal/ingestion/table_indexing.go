@@ -140,17 +140,6 @@ func sheetMetaInfo(meta SheetMeta) tableMetaInfo {
 	return info
 }
 
-// StoredStorageMode preserves the parser tier even for a truncated sheet.
-func (m SheetMeta) StoredStorageMode() string {
-	if m.ParseStatus == ParseStatusMetadata {
-		return StorageModeMetadata
-	}
-	if m.ParseStatus == ParseStatusSampled || m.ParseStatus == ParseStatusTruncated || m.ParseStatus == ParseStatusSkipped {
-		return StorageModeSampled
-	}
-	return StorageModeFull
-}
-
 func splitTableLine(line string) []string {
 	if strings.TrimSpace(line) == "" {
 		return nil

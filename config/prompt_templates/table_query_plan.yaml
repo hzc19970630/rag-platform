@@ -11,16 +11,20 @@ template: |
   {
     "operation": "count|sum|avg|min|max|top",
     "column": "列名，count 可省略；其余必填且必须来自列清单",
+    "groupBy": ["可选，分组列名，最多 2 列且必须来自列清单；仅用于 count|sum|avg|min|max"],
     "filters": [{"column": "列名", "op": "eq|ne|contains|gt|gte|lt|lte", "value": "字符串"}],
     "orderBy": "top 时的排序列，必须来自列清单",
     "desc": true,
     "limit": 10,
+    "offset": 0,
     "confidence": 0.0
   }
 
   规则：
   - 只能选择列清单中存在的列，不得虚构表或列。
   - operation 只能用于聚合/TopN；查找具体行请返回 operation=top 并给出合适的 orderBy。
-  - filters 最多 5 个；op 仅允许 eq|ne|contains|gt|gte|lt|lte（gt/gte/lt/lte 仅用于数值范围比较）；值一律用字符串；不得写 SQL、表达式或子查询。
+  - 分组聚合（如“各部门营收总和”“按地区统计记录数”）请填写 groupBy（最多 2 列，且不可与 operation=top 同时使用）；分组结果按 metric_value 排序，limit 最多 50。
+  - filters 最多 5 个；op 仅允许 eq|ne|contains|gt|gte|lt|lte；gt/gte/lt/lte 仅允许有限数值或 ISO-8601 日期/时间戳（如 "2026-01-01" 或 "2026-01-01 00:00:00"）；值一律用字符串；不得写 SQL、表达式或子查询。
+  - 分页可通过 offset 指定（范围 0~5000，仅用于 top 或分组聚合查询）。
   - confidence 是 0 到 1 的小数，低于 0.7 时服务端会回退到确定性筛选。
   - 只输出一个 JSON 对象。

@@ -35,7 +35,9 @@ type TableAskResult struct {
 	Sheet        string         `json:"sheet"`
 	Header       []string       `json:"header"`
 	Column       string         `json:"column,omitempty"`
+	GroupBy      []string       `json:"groupBy,omitempty"`
 	TopN         int            `json:"topN,omitempty"`
+	Offset       int            `json:"offset,omitempty"`
 	Desc         bool           `json:"desc,omitempty"`
 	Value        *float64       `json:"value,omitempty"`
 	Rows         []TableRowView `json:"rows"`

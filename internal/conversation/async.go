@@ -29,6 +29,7 @@ const (
 	AnswerJobRunning   = status.AnswerRunning
 	AnswerJobCompleted = status.AnswerCompleted
 	AnswerJobFailed    = status.Failed
+	AnswerJobCancelled = status.Cancelled
 )
 
 // errAnswerJobNotVisible is returned when a worker consumes the Asynq task
@@ -160,29 +161,34 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	}
 	runCtx, stopHeartbeat, leaseLost := s.startAnswerLeaseHeartbeat(ctx, &job)
 	defer stopHeartbeat()
+	workCtx, cancelEntry, unregisterCancel := s.registerActiveCancel(runCtx, job.TenantID, job.UserID, job.ConversationID, job.RequestID)
+	defer unregisterCancel()
+	cancelledOrLost := func() bool {
+		return leaseLost() || cancelEntry.explicitCancel.Load()
+	}
 	finalizeRelease := func(cause error) error {
 		stopHeartbeat()
-		if leaseLost() {
+		if cancelledOrLost() {
 			return nil
 		}
 		return s.releaseAnswerJob(ctx, &job, cause)
 	}
 	finalizeFail := func(code string, cause error) error {
 		stopHeartbeat()
-		if leaseLost() {
+		if cancelledOrLost() {
 			return nil
 		}
 		return s.failAnswerJob(ctx, &job, code, cause)
 	}
 	finalizeComplete := func(answerStatus, code string) error {
 		stopHeartbeat()
-		if leaseLost() {
+		if cancelledOrLost() {
 			return nil
 		}
 		return s.completeAnswerJob(ctx, &job, answerStatus, code)
 	}
 	principal := authz.Principal{SubjectID: task.SubjectID, TenantID: task.TenantID, RequestID: task.RequestID}
-	if recorded, ok, err := s.loadAnswer(runCtx, principal, task.ConversationID, task.RequestID); err != nil {
+	if recorded, ok, err := s.loadAnswer(workCtx, principal, task.ConversationID, task.RequestID); err != nil {
 		return finalizeRelease(err)
 	} else if ok {
 		return finalizeComplete(recorded.Status, recorded.ErrorCode)
@@ -192,14 +198,14 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		return finalizeFail(CodeForbidden, err)
 	}
 	applyStoredPrincipalMeta(&principal, principalMeta)
-	conversation, err := s.loadConversation(runCtx, principal, task.ConversationID)
+	conversation, err := s.loadConversation(workCtx, principal, task.ConversationID)
 	if err != nil {
 		return finalizeFail(CodeForbidden, err)
 	}
 	// Rebuild the scope from current membership and intersect it with the scope
 	// recorded at acceptance. A revoked membership or API-key grant therefore
 	// narrows the worker's access instead of being replayed from the queue.
-	fresh, err := s.authorizedKnowledgeBase(runCtx, principal, conversation.KnowledgeBaseID)
+	fresh, err := s.authorizedKnowledgeBase(workCtx, principal, conversation.KnowledgeBaseID)
 	if err != nil {
 		return finalizeFail(CodeForbidden, err)
 	}
@@ -207,13 +213,13 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if !containsString(scope.KnowledgeBaseIDs, conversation.KnowledgeBaseID) {
 		return finalizeFail(CodeForbidden, apperror.ErrForbidden)
 	}
-	if err := s.checkModelBudget(runCtx, principal, conversation.KnowledgeBaseID, task.RequestID); err != nil {
+	if err := s.checkModelBudget(workCtx, principal, conversation.KnowledgeBaseID, task.RequestID); err != nil {
 		if errors.Is(err, apperror.ErrQuotaExceeded) {
 			return finalizeFail(apperror.CodeQuotaExceeded, err)
 		}
 		return finalizeRelease(err)
 	}
-	plan, err := s.resolveChatRoute(runCtx, principal.TenantID, conversation.KnowledgeBaseID)
+	plan, err := s.resolveChatRoute(workCtx, principal.TenantID, conversation.KnowledgeBaseID)
 	if err != nil {
 		return finalizeRelease(err)
 	}
@@ -225,11 +231,11 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 	if strings.TrimSpace(answerModel) == "" {
 		answerModel = s.chatName()
 	}
-	history, err := s.loadHistory(runCtx, principal, conversation.ID)
+	history, err := s.loadHistory(workCtx, principal, conversation.ID)
 	if err != nil {
 		history = nil
 	}
-	query := s.conversationQuery(runCtx, job, task)
+	query := s.conversationQuery(workCtx, job, task)
 	if strings.TrimSpace(query) == "" {
 		return finalizeFail(CodeJobInvalid, fmt.Errorf("answer job has no recorded question"))
 	}
@@ -253,11 +259,11 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		withOwnedLeaseTx: withOwnedLeaseTx,
 		emitEventInCtx:   emitCtx,
 	}
-	result, execErr := s.execute(runCtx, prepared, func(eventType string, data map[string]any) error {
-		return emitCtx(runCtx, eventType, data)
+	result, execErr := s.execute(workCtx, prepared, func(eventType string, data map[string]any) error {
+		return emitCtx(workCtx, eventType, data)
 	})
 	if execErr != nil {
-		if errors.Is(execErr, errAnswerLeaseLost) {
+		if errors.Is(execErr, errAnswerLeaseLost) || errors.Is(execErr, errAnswerCancelled) || cancelledOrLost() {
 			stopHeartbeat()
 			return nil
 		}
@@ -373,7 +379,7 @@ func (s *Service) FailAnswerJob(ctx context.Context, jobID, code, message string
 	if err != nil {
 		return err
 	}
-	if job.Status == AnswerJobCompleted || job.Status == AnswerJobFailed {
+	if isTerminalAnswerJobStatus(job.Status) {
 		return nil
 	}
 	return s.failAnswerJobUnclaimed(ctx, &job, code, errors.New(message))

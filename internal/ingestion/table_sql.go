@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +22,9 @@ const (
 	tableAskSQLDefaultMinConfidence = 0.7
 	tableAskSQLDefaultTimeout       = 20 * time.Second
 	tableAskSQLMaxFilters           = 5
+	tableAskSQLMaxGroupBy           = 2
+	tableAskSQLMaxGroupLimit        = 50
+	tableAskSQLMaxOffset            = 5000
 )
 
 // TableAskSQLPlan is the only shape the model may return. The server compiles it
@@ -31,10 +33,12 @@ const (
 type TableAskSQLPlan struct {
 	Operation  string        `json:"operation"`
 	Column     string        `json:"column,omitempty"`
+	GroupBy    []string      `json:"groupBy,omitempty"`
 	Filters    []TableFilter `json:"filters,omitempty"`
 	OrderBy    string        `json:"orderBy,omitempty"`
 	Desc       bool          `json:"desc,omitempty"`
 	Limit      int           `json:"limit,omitempty"`
+	Offset     int           `json:"offset,omitempty"`
 	Confidence float64       `json:"confidence"`
 }
 
@@ -282,7 +286,8 @@ func parseTableAskSQLPlan(text string, header []string, maxRows int) (TableAskSQ
 	default:
 		return TableAskSQLPlan{}, fmt.Errorf("unsupported operation %q", plan.Operation)
 	}
-	if column, ok := whitelistedColumn(columnByLower(header), plan.Column); ok {
+	colMap := columnByLower(header)
+	if column, ok := whitelistedColumn(colMap, plan.Column); ok {
 		plan.Column = column
 	} else if plan.Column != "" {
 		return TableAskSQLPlan{}, fmt.Errorf("column %q is not in the table header", plan.Column)
@@ -290,11 +295,47 @@ func parseTableAskSQLPlan(text string, header []string, maxRows int) (TableAskSQ
 	if plan.Operation != tableqa.OpCount && plan.Column == "" {
 		return TableAskSQLPlan{}, fmt.Errorf("operation %s requires a column", plan.Operation)
 	}
+	if plan.Offset < 0 || plan.Offset > tableAskSQLMaxOffset {
+		return TableAskSQLPlan{}, fmt.Errorf("offset %d is out of range [0, %d]", plan.Offset, tableAskSQLMaxOffset)
+	}
+	if len(plan.GroupBy) > 0 {
+		if plan.Operation == tableqa.OpTop {
+			return TableAskSQLPlan{}, fmt.Errorf("groupBy is not supported for operation %s", plan.Operation)
+		}
+		deduped := make([]string, 0, len(plan.GroupBy))
+		seenGroup := make(map[string]struct{}, len(plan.GroupBy))
+		for _, rawGroup := range plan.GroupBy {
+			groupCol, ok := whitelistedColumn(colMap, rawGroup)
+			if !ok {
+				return TableAskSQLPlan{}, fmt.Errorf("groupBy column %q is not in the table header", rawGroup)
+			}
+			key := strings.ToLower(strings.TrimSpace(groupCol))
+			if _, dup := seenGroup[key]; dup {
+				continue
+			}
+			seenGroup[key] = struct{}{}
+			deduped = append(deduped, groupCol)
+		}
+		if len(deduped) > tableAskSQLMaxGroupBy {
+			return TableAskSQLPlan{}, fmt.Errorf("too many groupBy columns: %d (max %d)", len(deduped), tableAskSQLMaxGroupBy)
+		}
+		plan.GroupBy = deduped
+		if plan.Limit <= 0 {
+			plan.Limit = 10
+		}
+		groupCap := tableAskSQLMaxGroupLimit
+		if maxRows > 0 && maxRows < groupCap {
+			groupCap = maxRows
+		}
+		if plan.Limit > groupCap {
+			plan.Limit = groupCap
+		}
+	}
 	if len(plan.Filters) > tableAskSQLMaxFilters {
 		return TableAskSQLPlan{}, fmt.Errorf("too many filters: %d", len(plan.Filters))
 	}
 	for index := range plan.Filters {
-		column, ok := whitelistedColumn(columnByLower(header), plan.Filters[index].Column)
+		column, ok := whitelistedColumn(colMap, plan.Filters[index].Column)
 		if !ok {
 			return TableAskSQLPlan{}, fmt.Errorf("filter column %q is not in the table header", plan.Filters[index].Column)
 		}
@@ -306,10 +347,11 @@ func parseTableAskSQLPlan(text string, header []string, maxRows int) (TableAskSQ
 		switch plan.Filters[index].Op {
 		case "eq", "ne", "contains":
 		case "gt", "gte", "lt", "lte":
-			number, err := strconv.ParseFloat(strings.TrimSpace(plan.Filters[index].Value), 64)
-			if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
-				return TableAskSQLPlan{}, fmt.Errorf("numeric filter %q on column %q is not a finite number", plan.Filters[index].Value, column)
+			kind, _, normalized := parseRangeFilterValue(plan.Filters[index].Value)
+			if kind == rangeFilterInvalid {
+				return TableAskSQLPlan{}, fmt.Errorf("range filter %q on column %q must be a finite number or ISO-8601 date/timestamp", plan.Filters[index].Value, column)
 			}
+			plan.Filters[index].Value = normalized
 		default:
 			return TableAskSQLPlan{}, fmt.Errorf("unsupported filter op %q", plan.Filters[index].Op)
 		}
@@ -318,7 +360,7 @@ func parseTableAskSQLPlan(text string, header []string, maxRows int) (TableAskSQ
 		if plan.OrderBy == "" {
 			plan.OrderBy = plan.Column
 		}
-		column, ok := whitelistedColumn(columnByLower(header), plan.OrderBy)
+		column, ok := whitelistedColumn(colMap, plan.OrderBy)
 		if !ok {
 			return TableAskSQLPlan{}, fmt.Errorf("order column %q is not in the table header", plan.OrderBy)
 		}
@@ -326,7 +368,7 @@ func parseTableAskSQLPlan(text string, header []string, maxRows int) (TableAskSQ
 		if plan.Limit <= 0 {
 			plan.Limit = 10
 		}
-		if plan.Limit > maxRows {
+		if maxRows > 0 && plan.Limit > maxRows {
 			plan.Limit = maxRows
 		}
 	}

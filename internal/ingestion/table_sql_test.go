@@ -165,3 +165,70 @@ func TestAskTableSQLRangeFilters(t *testing.T) {
 		t.Fatalf("range filter preview unexpectedly fell back or dropped operator: %+v", preview)
 	}
 }
+
+func TestAskTableSQLGroupByDateRangeAndPagination(t *testing.T) {
+	header := []string{"订单号", "客户", "数量", "金额", "下单日期"}
+
+	// Valid ISO-8601 date and timestamp range filters pass validation.
+	for _, validVal := range []string{"2026-01-15", "2026-01-15T08:30:00", "2026-01-15 08:30:00", "2026-01-15T08:30:00.125"} {
+		raw := `{"operation":"sum","column":"金额","groupBy":["客户","客户"],"filters":[{"column":"下单日期","op":"gte","value":"` + validVal + `"}],"desc":true,"limit":100,"offset":10,"confidence":0.92}`
+		plan, err := parseTableAskSQLPlan(raw, header, 200)
+		if err != nil {
+			t.Fatalf("parseTableAskSQLPlan(%s) rejected valid date/groupBy plan: %v", validVal, err)
+		}
+		if len(plan.GroupBy) != 1 || plan.GroupBy[0] != "客户" {
+			t.Fatalf("expected deduplicated groupBy [客户], got %v", plan.GroupBy)
+		}
+		if plan.Limit != 50 || plan.Offset != 10 {
+			t.Fatalf("expected capped limit=50 offset=10, got limit=%d offset=%d", plan.Limit, plan.Offset)
+		}
+	}
+
+	// Invalid date strings, excessive groupBy, groupBy on top, and out-of-bounds offset fail closed.
+	invalidPlans := []string{
+		`{"operation":"sum","column":"金额","filters":[{"column":"下单日期","op":"gte","value":"2026-02-30"}],"confidence":0.9}`,
+		`{"operation":"sum","column":"金额","filters":[{"column":"下单日期","op":"gte","value":"2026/01/15"}],"confidence":0.9}`,
+		`{"operation":"sum","column":"金额","filters":[{"column":"下单日期","op":"lt","value":"yesterday"}],"confidence":0.9}`,
+		`{"operation":"sum","column":"金额","groupBy":["客户","订单号","下单日期"],"confidence":0.9}`,
+		`{"operation":"sum","column":"金额","groupBy":["未知列"],"confidence":0.9}`,
+		`{"operation":"top","column":"金额","groupBy":["客户"],"confidence":0.9}`,
+		`{"operation":"top","column":"金额","offset":-1,"confidence":0.9}`,
+		`{"operation":"top","column":"金额","offset":5001,"confidence":0.9}`,
+	}
+	for _, raw := range invalidPlans {
+		if _, err := parseTableAskSQLPlan(raw, header, 200); err == nil {
+			t.Fatalf("expected plan to be rejected: %s", raw)
+		}
+	}
+
+	// End-to-end AskTableSQL grouped execution returns structured grouped rows and reuses precomputed count.
+	chatter := &scriptedChatter{
+		reply: `{"operation":"sum","column":"数量","groupBy":["客户"],"desc":true,"limit":20,"offset":0,"confidence":0.95}`,
+	}
+	service, reader := newTableSQLFixture(t, chatter)
+	executed, err := service.AskTableSQL(context.Background(), ownerPrincipal(), "kb-a", TableAskSQLInput{
+		Question: "按客户统计数量总和是多少", AssetID: "asset-orders",
+	})
+	if err != nil {
+		t.Fatalf("AskTableSQL grouped execute: %v", err)
+	}
+	if executed.Fallback || executed.Result == nil {
+		t.Fatalf("grouped execute fell back unexpectedly: %+v", executed)
+	}
+	if !strings.Contains(executed.SQL, `GROUP BY "客户"`) || !strings.Contains(executed.SQL, `LIMIT ? OFFSET ?`) {
+		t.Fatalf("grouped SQL = %s", executed.SQL)
+	}
+	if len(executed.Result.Rows) != 2 {
+		t.Fatalf("expected 2 grouped rows, got %+v", executed.Result.Rows)
+	}
+	if executed.Result.Rows[0].Cells["客户"] != "张三" || executed.Result.Rows[0].Cells["metric_value"] != "5" || executed.Result.Rows[0].Cells["row_count"] != "2" {
+		t.Fatalf("unexpected first grouped row: %+v", executed.Result.Rows[0])
+	}
+	if len(executed.Result.Header) != 3 || executed.Result.Header[0] != "客户" || executed.Result.Header[1] != "metric_value" || executed.Result.Header[2] != "row_count" {
+		t.Fatalf("unexpected grouped header: %v", executed.Result.Header)
+	}
+	// Ensure no redundant standalone COUNT(*) call (1 pre-count + 1 grouped query = 2 total calls).
+	if len(reader.calls) != 2 {
+		t.Fatalf("expected 2 SQL calls (estimated count + grouped query), got %d: %v", len(reader.calls), reader.calls)
+	}
+}

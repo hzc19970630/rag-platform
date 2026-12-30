@@ -174,9 +174,12 @@ func (s *Service) Ask(ctx context.Context, principal authz.Principal, input AskI
 		return *existing, nil
 	}
 
+	askCtx, _, unregisterCancel := s.registerActiveCancel(ctx, principal.TenantID, principal.SubjectID, prepared.conversation.ID, prepared.requestID)
+	defer unregisterCancel()
+
 	sequence := 0
 	emitEvent := func(eventType string, data map[string]any) error {
-		return s.appendEvent(ctx, prepared.requestID, principal.TenantID, principal.SubjectID, &sequence, eventType, data, emit)
+		return s.appendEvent(askCtx, prepared.requestID, principal.TenantID, principal.SubjectID, &sequence, eventType, data, emit)
 	}
 	if emit != nil {
 		// Unvalidated token deltas are streamed live ONLY over the ephemeral
@@ -193,7 +196,7 @@ func (s *Service) Ask(ctx context.Context, principal authz.Principal, input AskI
 			})
 		}
 	}
-	if _, err := s.persistMessage(ctx, models.Message{
+	if _, err := s.persistMessage(askCtx, models.Message{
 		ConversationID: prepared.conversation.ID, TenantID: principal.TenantID, KnowledgeBaseID: prepared.conversation.KnowledgeBaseID,
 		UserID: principal.SubjectID, RequestID: prepared.requestID, Role: MessageRoleUser, Content: prepared.query,
 		Status: MessageStatusCompleted, AuthorizationScopeVersion: prepared.scope.ACLVersion,
@@ -209,7 +212,7 @@ func (s *Service) Ask(ctx context.Context, principal authz.Principal, input AskI
 	if err := emitEvent(EventStatus, map[string]any{"state": AnswerPlanned, "intent": retrieval.IntentFact, "mode": retrieval.ModeEvidence, "model": prepared.answerModel}); err != nil {
 		return AnswerResult{}, err
 	}
-	return s.execute(ctx, prepared, emitEvent)
+	return s.execute(askCtx, prepared, emitEvent)
 }
 
 // execute runs retrieval, generation and collapse into the terminal answer. It
@@ -247,6 +250,18 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		QueryDLPScreened: prepared.queryDLPScreened,
 	})
 	if err != nil {
+		if isExplicitCancel(ctx) {
+			if prepared.asyncStream {
+				return AnswerResult{}, errAnswerCancelled
+			}
+			return finish(finishInput{
+				conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+				query: query, started: started, evidence: retrieval.EvidenceSet{},
+				validation: Validation{Valid: false, Reason: CodeCancelled},
+				content:    s.fallbackText(), status: AnswerCancelled, code: CodeCancelled,
+				model: answerModel, message: "answer generation was cancelled",
+			})
+		}
 		if errors.Is(err, apperror.ErrDLPBlocked) {
 			validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: 0}
 			return finish(finishInput{
@@ -396,6 +411,18 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		if errors.Is(generateErr, errAnswerLeaseLost) {
 			return AnswerResult{}, generateErr
 		}
+		if isExplicitCancel(ctx) {
+			if prepared.asyncStream {
+				return AnswerResult{}, errAnswerCancelled
+			}
+			validation := Validation{Valid: false, Reason: CodeCancelled, RegisteredIndexes: registry.Len()}
+			return finish(finishInput{
+				conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+				query: query, started: started, evidence: evidence, validation: validation,
+				content: s.fallbackText(), status: AnswerCancelled, code: CodeCancelled,
+				model: answerModel, message: "answer generation was cancelled",
+			})
+		}
 		if errors.Is(generateErr, apperror.ErrDLPBlocked) {
 			validation := Validation{Valid: false, Reason: apperror.CodeDLPBlocked, RegisteredIndexes: registry.Len()}
 			return finish(finishInput{
@@ -428,6 +455,19 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 			return AnswerResult{}, finishErr
 		}
 		return result, nil
+	}
+	if isExplicitCancel(ctx) {
+		if prepared.asyncStream {
+			return AnswerResult{}, errAnswerCancelled
+		}
+		validation := Validation{Valid: false, Reason: CodeCancelled, RegisteredIndexes: registry.Len()}
+		return finish(finishInput{
+			conversation: conversation, principal: principal, requestID: requestID, scope: scope,
+			query: query, started: started, evidence: evidence, validation: validation,
+			content: s.fallbackText(), status: AnswerCancelled, code: CodeCancelled,
+			model: answerModel, message: "answer generation was cancelled",
+			promptTokens: response.PromptTokens, completionTokens: response.CompletionTokens,
+		})
 	}
 	if s.dlp != nil && strings.TrimSpace(response.Text) != "" {
 		maskedAnswer, dlpErr := s.dlp.ProcessOutput(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, response.Text)
@@ -596,6 +636,12 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 					return input.emitEventInCtx(txCtx, eventType, data)
 				}
 			}
+			if input.code == CodeCancelled {
+				if err := emitTx(EventError, map[string]any{"code": CodeCancelled, "message": input.message}); err != nil {
+					return err
+				}
+				return emitTx(EventComplete, completePayload)
+			}
 			if err := emitTx(EventAnswer, answerPayload); err != nil {
 				return err
 			}
@@ -634,11 +680,20 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 		if err := s.touchConversation(ctx, input.conversation, input.query); err != nil && ctx.Err() == nil {
 			return AnswerResult{}, err
 		}
-		if err := emitEvent(EventAnswer, answerPayload); err != nil {
-			return AnswerResult{}, err
-		}
-		if err := emitEvent(EventComplete, completePayload); err != nil {
-			return AnswerResult{}, err
+		if input.code == CodeCancelled {
+			if err := emitEvent(EventError, map[string]any{"code": CodeCancelled, "message": input.message}); err != nil {
+				return AnswerResult{}, err
+			}
+			if err := emitEvent(EventComplete, completePayload); err != nil {
+				return AnswerResult{}, err
+			}
+		} else {
+			if err := emitEvent(EventAnswer, answerPayload); err != nil {
+				return AnswerResult{}, err
+			}
+			if err := emitEvent(EventComplete, completePayload); err != nil {
+				return AnswerResult{}, err
+			}
 		}
 	}
 	return AnswerResult{

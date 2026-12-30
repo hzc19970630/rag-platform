@@ -182,33 +182,15 @@ func Resolve(question string, header []string) Classification {
 	return result
 }
 
-// MatchColumns lists header columns named by the question, longest alias first.
-// It is used both for column binding and for selecting among several tables.
+// MatchColumns lists header columns matched by the question, ranked by exact
+// alias match > bilingual synonym concept match > normalized token/CJK-bigram
+// similarity match. It is used both for column binding and for selecting among
+// several tables.
 func MatchColumns(question string, header []string) []string {
-	text := strings.ToLower(question)
-	type match struct {
-		column string
-		runes  int
-	}
-	matches := make([]match, 0, len(header))
-	for _, column := range header {
-		longest := 0
-		for _, alias := range aliases(column) {
-			if !meaningfulAlias(alias) || !strings.Contains(text, alias) {
-				continue
-			}
-			if size := len([]rune(alias)); size > longest {
-				longest = size
-			}
-		}
-		if longest > 0 {
-			matches = append(matches, match{column: column, runes: longest})
-		}
-	}
-	sort.SliceStable(matches, func(i, j int) bool { return matches[i].runes > matches[j].runes })
+	matches := MatchColumnsWithScores(question, header)
 	columns := make([]string, 0, len(matches))
 	for _, item := range matches {
-		columns = append(columns, item.column)
+		columns = append(columns, item.Column)
 	}
 	return columns
 }

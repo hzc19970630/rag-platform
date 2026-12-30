@@ -24,6 +24,12 @@ type MessageStore interface {
 	CountRoleSince(ctx context.Context, tenantID, role string, since time.Time) (int64, error)
 }
 
+// requestLookupMessageStore is an optional extension on MessageStore used by
+// CancelAnswer to inspect recorded synchronous requests.
+type requestLookupMessageStore interface {
+	FindRequestMessages(ctx context.Context, tenantID, requestID string) ([]models.Message, error)
+}
+
 type PostgresMessageStore struct {
 	db *gorm.DB
 }
@@ -102,4 +108,15 @@ func (s *PostgresMessageStore) CountRoleSince(ctx context.Context, tenantID, rol
 		return 0, fmt.Errorf("check daily chat quota: %w", err)
 	}
 	return count, nil
+}
+
+func (s *PostgresMessageStore) FindRequestMessages(ctx context.Context, tenantID, requestID string) ([]models.Message, error) {
+	var rows []models.Message
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("request_id = ?", requestID).
+		Order("created_at ASC, id ASC").
+		Find(&rows).Error; err != nil {
+		return nil, fmt.Errorf("find request messages %s: %w", requestID, err)
+	}
+	return rows, nil
 }

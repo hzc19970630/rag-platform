@@ -4,15 +4,58 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/tableqa"
 )
+
+type rangeFilterKind int
+
+const (
+	rangeFilterInvalid rangeFilterKind = iota
+	rangeFilterNumber
+	rangeFilterDate
+	rangeFilterTimestamp
+)
+
+var (
+	isoDatePattern      = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+	isoTimestampPattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?$`)
+)
+
+func parseRangeFilterValue(raw string) (rangeFilterKind, float64, string) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return rangeFilterInvalid, 0, ""
+	}
+	if number, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(number) && !math.IsInf(number, 0) {
+		return rangeFilterNumber, number, value
+	}
+	if isoDatePattern.MatchString(value) {
+		if _, err := time.Parse("2006-01-02", value); err == nil {
+			return rangeFilterDate, 0, value
+		}
+		return rangeFilterInvalid, 0, ""
+	}
+	if isoTimestampPattern.MatchString(value) {
+		layout := "2006-01-02 15:04:05.999999"
+		if value[10] == 'T' {
+			layout = "2006-01-02T15:04:05.999999"
+		}
+		if _, err := time.Parse(layout, value); err == nil {
+			return rangeFilterTimestamp, 0, value
+		}
+		return rangeFilterInvalid, 0, ""
+	}
+	return rangeFilterInvalid, 0, ""
+}
 
 func quoteSQL(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
@@ -75,13 +118,21 @@ func columnarWhere(header []string, filters []TableFilter) (string, []any, error
 			clauses = append(clauses, "LOWER(CAST("+column+" AS VARCHAR)) LIKE ? ESCAPE '!'")
 			params = append(params, "%"+escapeLikeValue(strings.ToLower(value))+"%")
 		case "gt", "gte", "lt", "lte":
-			number, err := strconv.ParseFloat(value, 64)
-			if err != nil || math.IsNaN(number) || math.IsInf(number, 0) {
-				return "", nil, fmt.Errorf("numeric filter %q is not a number", value)
+			operator := map[string]string{"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[strings.ToLower(strings.TrimSpace(filter.Op))]
+			kind, number, normalized := parseRangeFilterValue(value)
+			switch kind {
+			case rangeFilterNumber:
+				clauses = append(clauses, "TRY_CAST("+column+" AS DOUBLE) "+operator+" ?")
+				params = append(params, number)
+			case rangeFilterDate:
+				clauses = append(clauses, "TRY_CAST(CAST("+column+" AS VARCHAR) AS DATE) "+operator+" CAST(? AS DATE)")
+				params = append(params, normalized)
+			case rangeFilterTimestamp:
+				clauses = append(clauses, "TRY_CAST(CAST("+column+" AS VARCHAR) AS TIMESTAMP) "+operator+" CAST(? AS TIMESTAMP)")
+				params = append(params, normalized)
+			default:
+				return "", nil, fmt.Errorf("range filter %q must be a finite number or ISO-8601 date/timestamp", value)
 			}
-			operator := map[string]string{"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[strings.ToLower(filter.Op)]
-			clauses = append(clauses, "TRY_CAST("+column+" AS DOUBLE) "+operator+" ?")
-			params = append(params, number)
 		default:
 			return "", nil, fmt.Errorf("unsupported filter op %q", filter.Op)
 		}
@@ -297,6 +348,70 @@ func (s *Service) columnarSampleRows(ctx context.Context, principal authz.Princi
 	return columnarRows(header, result), nil
 }
 
+func formatGroupedCellValue(value any) string {
+	if value == nil {
+		return ""
+	}
+	switch typed := value.(type) {
+	case float64:
+		if math.IsNaN(typed) || math.IsInf(typed, 0) {
+			return ""
+		}
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case float32:
+		v := float64(typed)
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return ""
+		}
+		return strconv.FormatFloat(v, 'f', -1, 32)
+	default:
+		return fmt.Sprint(value)
+	}
+}
+
+func groupedColumnarRows(header, groupBy []string, offset int, result TableSQLResult) []TableRowView {
+	sqlCols := tableqa.SQLColumnNames(header)
+	positions := make(map[string]int, len(result.Columns))
+	for index, column := range result.Columns {
+		positions[strings.ToLower(column.Name)] = index
+	}
+	groupIndexes := make([]int, len(groupBy))
+	for i, rawGroup := range groupBy {
+		groupIndexes[i] = -1
+		if resolved, ok := resolveSQLColumn(header, sqlCols, rawGroup); ok {
+			if pos, exists := positions[strings.ToLower(resolved)]; exists {
+				groupIndexes[i] = pos
+			}
+		}
+		if groupIndexes[i] < 0 && i < len(result.Columns) {
+			groupIndexes[i] = i
+		}
+	}
+	metricIdx, hasMetric := positions["metric_value"]
+	rowCountIdx, hasRowCount := positions["row_count"]
+
+	rows := make([]TableRowView, 0, len(result.Rows))
+	for idx, values := range result.Rows {
+		cells := make(map[string]string, len(groupBy)+2)
+		for i, groupName := range groupBy {
+			pos := groupIndexes[i]
+			if pos >= 0 && pos < len(values) && values[pos] != nil {
+				cells[groupName] = formatGroupedCellValue(values[pos])
+			} else {
+				cells[groupName] = ""
+			}
+		}
+		if hasMetric && metricIdx < len(values) {
+			cells["metric_value"] = formatGroupedCellValue(values[metricIdx])
+		}
+		if hasRowCount && rowCountIdx < len(values) {
+			cells["row_count"] = formatGroupedCellValue(values[rowCountIdx])
+		}
+		rows = append(rows, TableRowView{RowNumber: offset + idx + 1, Cells: cells})
+	}
+	return rows
+}
+
 func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal, knowledgeBaseID string, asset models.TableAsset, header []string, plan TableAskSQLPlan, precomputedCount *int64) (TableAskResult, error) {
 	compiled, err := compileColumnarPlan(header, plan)
 	if err != nil {
@@ -305,7 +420,8 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 	answer := TableAskResult{
 		Route: tableqa.RouteAggregate, Operation: plan.Operation, Confidence: plan.Confidence,
 		MatchedRules: []string{"table_sql"}, AssetID: asset.ID, DocumentID: asset.DocumentID,
-		Sheet: asset.Sheet, Header: header, Column: plan.Column, TopN: plan.Limit, Desc: plan.Desc,
+		Sheet: asset.Sheet, Header: header, Column: plan.Column,
+		GroupBy: append([]string(nil), plan.GroupBy...), TopN: compiled.Limit, Offset: plan.Offset, Desc: plan.Desc,
 		TotalRows: asset.RowCount, SourceRows: asset.TotalRows, IndexMode: asset.IndexMode,
 		StorageMode: asset.StorageMode, ParseStatus: asset.ParseStatus, Truncated: asset.Truncated,
 		Rows: []TableRowView{},
@@ -314,14 +430,37 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 		if precomputedCount != nil {
 			return *precomputedCount, nil
 		}
-		return s.columnarCount(ctx, principal, knowledgeBaseID, asset, compiled.Where, compiled.Params)
+		return s.columnarCount(ctx, principal, knowledgeBaseID, asset, compiled.Where, compiled.WhereParams)
+	}
+	if len(plan.GroupBy) > 0 {
+		result, err := s.executeColumnarSQL(ctx, principal, knowledgeBaseID, asset, compiled.SQL, compiled.Params, false, compiled.Limit)
+		if err != nil {
+			return TableAskResult{}, err
+		}
+		answer.Header = append(append([]string(nil), plan.GroupBy...), "metric_value", "row_count")
+		answer.Rows = groupedColumnarRows(header, plan.GroupBy, plan.Offset, result)
+		matched, err := matchedCount()
+		if err != nil {
+			return TableAskResult{}, err
+		}
+		answer.MatchedRows = int(matched)
+		if len(answer.Rows) == 0 {
+			answer.Notes = append(answer.Notes, "no rows matched the generated filters")
+			return answer, nil
+		}
+		order := "descending"
+		if !plan.Desc {
+			order = "ascending"
+		}
+		answer.Notes = append(answer.Notes, "grouped by "+strings.Join(plan.GroupBy, ", ")+", ordered by metric_value "+order)
+		return answer, nil
 	}
 	if plan.Operation == tableqa.OpCount {
 		if precomputedCount != nil {
 			value := float64(*precomputedCount)
 			answer.Value = &value
 			answer.MatchedRows = int(*precomputedCount)
-			sample, err := s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, compiled.Where, compiled.Params, 10)
+			sample, err := s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, compiled.Where, compiled.WhereParams, 10)
 			if err != nil {
 				return TableAskResult{}, err
 			}
@@ -339,7 +478,7 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 			}
 			answer.Value = &value
 			answer.MatchedRows = int(value)
-			sample, err := s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, compiled.Where, compiled.Params, 10)
+			sample, err := s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, compiled.Where, compiled.WhereParams, 10)
 			if err != nil {
 				return TableAskResult{}, err
 			}
@@ -366,7 +505,7 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 			return TableAskResult{}, err
 		}
 		answer.MatchedRows = int(matched)
-		sample, err := s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, compiled.Where, compiled.Params, 10)
+		sample, err := s.columnarSampleRows(ctx, principal, knowledgeBaseID, asset, header, compiled.Where, compiled.WhereParams, 10)
 		if err != nil {
 			return TableAskResult{}, err
 		}
@@ -388,10 +527,11 @@ func (s *Service) runColumnarPlan(ctx context.Context, principal authz.Principal
 }
 
 type compiledColumnarPlan struct {
-	SQL    string
-	Where  string
-	Params []any
-	Limit  int
+	SQL         string
+	Where       string
+	WhereParams []any
+	Params      []any
+	Limit       int
 }
 
 func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumnarPlan, error) {
@@ -400,6 +540,9 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 		return compiledColumnarPlan{}, err
 	}
 	where := combineWhere(whereFilters)
+	if plan.Offset < 0 || plan.Offset > tableAskSQLMaxOffset {
+		return compiledColumnarPlan{}, fmt.Errorf("offset %d is out of range [0, %d]", plan.Offset, tableAskSQLMaxOffset)
+	}
 	columns := tableqa.SQLColumnNames(header)
 	column := ""
 	if plan.Column != "" {
@@ -410,6 +553,59 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 	if plan.Operation != tableqa.OpCount && column == "" {
 		return compiledColumnarPlan{}, fmt.Errorf("column %q is not in the table header", plan.Column)
 	}
+	if len(plan.GroupBy) > 0 {
+		var aggExpr string
+		switch plan.Operation {
+		case tableqa.OpCount:
+			aggExpr = "COUNT(*)"
+		case tableqa.OpSum:
+			aggExpr = "SUM(TRY_CAST(" + column + " AS DOUBLE))"
+		case tableqa.OpAvg:
+			aggExpr = "AVG(TRY_CAST(" + column + " AS DOUBLE))"
+		case tableqa.OpMin:
+			aggExpr = "MIN(TRY_CAST(" + column + " AS DOUBLE))"
+		case tableqa.OpMax:
+			aggExpr = "MAX(TRY_CAST(" + column + " AS DOUBLE))"
+		default:
+			return compiledColumnarPlan{}, fmt.Errorf("groupBy is not supported for operation %q", plan.Operation)
+		}
+		groupExprs := make([]string, 0, len(plan.GroupBy))
+		seenGroup := make(map[string]struct{}, len(plan.GroupBy))
+		for _, rawGroup := range plan.GroupBy {
+			resolved, ok := resolveSQLColumn(header, columns, rawGroup)
+			if !ok {
+				return compiledColumnarPlan{}, fmt.Errorf("groupBy column %q is not in the table header", rawGroup)
+			}
+			key := strings.ToLower(resolved)
+			if _, dup := seenGroup[key]; dup {
+				continue
+			}
+			seenGroup[key] = struct{}{}
+			groupExprs = append(groupExprs, quoteSQL(resolved))
+		}
+		if len(groupExprs) == 0 {
+			return compiledColumnarPlan{}, fmt.Errorf("groupBy requires at least one valid column")
+		}
+		if len(groupExprs) > tableAskSQLMaxGroupBy {
+			return compiledColumnarPlan{}, fmt.Errorf("too many groupBy columns: %d (max %d)", len(groupExprs), tableAskSQLMaxGroupBy)
+		}
+		limit := plan.Limit
+		if limit <= 0 {
+			limit = 10
+		}
+		if limit > tableAskSQLMaxGroupLimit {
+			limit = tableAskSQLMaxGroupLimit
+		}
+		order := "DESC"
+		if !plan.Desc {
+			order = "ASC"
+		}
+		groupCols := strings.Join(groupExprs, ", ")
+		sql := "SELECT " + groupCols + ", " + aggExpr + " AS metric_value, COUNT(*) AS row_count FROM t" + where +
+			" GROUP BY " + groupCols + " ORDER BY metric_value " + order + " NULLS LAST LIMIT ? OFFSET ?"
+		params := append(append([]any{}, filterParams...), limit, plan.Offset)
+		return compiledColumnarPlan{SQL: sql, Where: where, WhereParams: filterParams, Params: params, Limit: limit}, nil
+	}
 	limit := plan.Limit
 	if limit <= 0 {
 		limit = 10
@@ -417,7 +613,10 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 	if limit > 500 {
 		limit = 500
 	}
-	var sql string
+	var (
+		sql    string
+		params = filterParams
+	)
 	switch plan.Operation {
 	case tableqa.OpCount:
 		sql = "SELECT COUNT(*) AS value FROM t" + where
@@ -447,11 +646,12 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 			}
 			orderColumn = quoteSQL(resolvedOrder)
 		}
-		sql = "SELECT * FROM t" + where + " ORDER BY TRY_CAST(" + orderColumn + " AS DOUBLE) " + order + " NULLS LAST LIMIT " + strconv.Itoa(limit)
+		sql = "SELECT * FROM t" + where + " ORDER BY TRY_CAST(" + orderColumn + " AS DOUBLE) " + order + " NULLS LAST LIMIT ? OFFSET ?"
+		params = append(append([]any{}, filterParams...), limit, plan.Offset)
 	default:
 		return compiledColumnarPlan{}, fmt.Errorf("unsupported operation %q", plan.Operation)
 	}
-	return compiledColumnarPlan{SQL: sql, Where: where, Params: filterParams, Limit: limit}, nil
+	return compiledColumnarPlan{SQL: sql, Where: where, WhereParams: filterParams, Params: params, Limit: limit}, nil
 }
 
 func (s *Service) askTableSQLColumnar(ctx context.Context, principal authz.Principal, knowledgeBaseID string, asset models.TableAsset, header []string, plan TableAskSQLPlan, preview bool) (TableAskSQLResult, error) {
@@ -459,7 +659,7 @@ func (s *Service) askTableSQLColumnar(ctx context.Context, principal authz.Princ
 	if err != nil {
 		return TableAskSQLResult{}, err
 	}
-	estimated, err := s.columnarCount(ctx, principal, knowledgeBaseID, asset, compiled.Where, compiled.Params)
+	estimated, err := s.columnarCount(ctx, principal, knowledgeBaseID, asset, compiled.Where, compiled.WhereParams)
 	if err != nil {
 		return TableAskSQLResult{}, err
 	}
