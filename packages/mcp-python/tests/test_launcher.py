@@ -2,25 +2,35 @@ from __future__ import annotations
 
 import hashlib
 import http.server
+import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from importlib import metadata as importlib_metadata
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from rag_platform_mcp import cli
 from rag_platform_mcp.cli import (
+    MAX_BINARY_BYTES,
+    PACKAGE_VERSION,
     _SafeRedirectHandler,
+    _forward_signal,
+    _read_bounded,
     ensure_binary,
     parse_sha256sums,
     resolve_asset_name,
+    resolve_package_version,
     validate_download_url,
 )
 
@@ -35,16 +45,62 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid rag-mcp version"):
             resolve_asset_name("../../evil", "Linux", "x86_64")
 
-    def test_downloads_verifies_sha256_and_never_persists_secret(self) -> None:
+    def test_parse_sha256sums_validates_strict_64_hex(self) -> None:
+        valid = "A1" * 32
+        non_hex = "z" * 64
+        short = "a" * 63
+        text = (
+            f"{valid}  *dir/rag-mcp-v0.5.0-linux-amd64\n"
+            f"{non_hex}  rag-mcp-v0.5.0-darwin-arm64\n"
+            f"{short}  rag-mcp-v0.5.0-windows-amd64.exe\n"
+        )
+        parsed = parse_sha256sums(text)
+        self.assertEqual(parsed, {"rag-mcp-v0.5.0-linux-amd64": valid.lower()})
+
+    def test_resolve_package_version_uses_metadata_with_fallback(self) -> None:
+        with mock.patch.object(importlib_metadata, "version", return_value="1.4.2"):
+            self.assertEqual(resolve_package_version(), "1.4.2")
+        with mock.patch.object(
+            importlib_metadata,
+            "version",
+            side_effect=importlib_metadata.PackageNotFoundError("rag-platform-mcp"),
+        ):
+            self.assertEqual(resolve_package_version(), PACKAGE_VERSION)
+
+    def test_windows_signal_forwarding_uses_terminate_instead_of_send_signal(self) -> None:
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+
+        with mock.patch.object(cli.os, "name", "nt"):
+            _forward_signal(proc, signal.SIGINT)
+        proc.terminate.assert_called_once_with()
+        proc.send_signal.assert_not_called()
+
+        proc.reset_mock()
+        proc.poll.return_value = None
+        with mock.patch.object(cli.os, "name", "posix"):
+            _forward_signal(proc, signal.SIGINT)
+        proc.send_signal.assert_called_once_with(signal.SIGINT)
+        proc.terminate.assert_not_called()
+
+        # Already-exited process should be a no-op.
+        proc.reset_mock()
+        proc.poll.return_value = 0
+        with mock.patch.object(cli.os, "name", "nt"):
+            _forward_signal(proc, signal.SIGINT)
+        proc.terminate.assert_not_called()
+
+    def test_downloads_verifies_sha256_cache_integrity_and_never_persists_secret(self) -> None:
         payload = b"#!/bin/sh\necho rag-mcp-ok\n"
         digest = hashlib.sha256(payload).hexdigest()
         asset = resolve_asset_name("v0.5.0")
-        state = {"sums": f"{digest}  {asset}\n"}
+        state = {"sums": f"{digest}  {asset}\n", "calls": 0}
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
+                state["calls"] = int(state["calls"]) + 1
                 if self.path == "/SHA256SUMS":
-                    body = state["sums"].encode("utf-8")
+                    body = str(state["sums"]).encode("utf-8")
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(body)
@@ -63,8 +119,8 @@ class LauncherTests(unittest.TestCase):
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
-        self.addCleanup(srv.shutdown)
         self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
 
         with tempfile.TemporaryDirectory() as tmp:
             env = {
@@ -81,9 +137,90 @@ class LauncherTests(unittest.TestCase):
             state["sums"] = f"{digest}  {asset}\n"
             bin_path = ensure_binary(env=env)
             self.assertEqual(bin_path, Path(tmp) / asset)
-            files = list(Path(tmp).iterdir())
-            self.assertEqual([f.name for f in files], [asset])
-            self.assertNotIn(b"rk_secret_never_persist", bin_path.read_bytes())
+            files = sorted(f.name for f in Path(tmp).iterdir())
+            self.assertEqual(files, sorted([asset, f"{asset}.sha256"]))
+            for name in files:
+                self.assertNotIn(b"rk_secret_never_persist", (Path(tmp) / name).read_bytes())
+
+            # Cache hit verifies SHA-256 locally via sidecar without hitting the network.
+            calls_before = state["calls"]
+            self.assertEqual(ensure_binary(env=env), bin_path)
+            self.assertEqual(state["calls"], calls_before)
+
+            # Tampering with cached binary must fail checksum verification.
+            bin_path.write_bytes(b"#!/bin/sh\necho tampered\n")
+            with self.assertRaisesRegex(RuntimeError, "Cached binary checksum mismatch"):
+                ensure_binary(env=env)
+
+            # Planted/tampered cached binary without sidecar is rejected via SHA256SUMS.
+            Path(f"{bin_path}.sha256").unlink()
+            with self.assertRaisesRegex(RuntimeError, "Cached binary checksum mismatch"):
+                ensure_binary(env=env)
+
+            # Genuine legacy cached binary without sidecar verifies via SHA256SUMS and writes sidecar.
+            bin_path.write_bytes(payload)
+            self.assertEqual(ensure_binary(env=env), bin_path)
+            self.assertEqual(Path(f"{bin_path}.sha256").read_text(encoding="utf-8").strip(), digest)
+
+            # Corrupted sidecar digest (not 64 hex) must be rejected.
+            Path(f"{bin_path}.sha256").write_text("not-valid-hex\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Invalid cached checksum file"):
+                ensure_binary(env=env)
+
+    def test_download_size_cap_rejects_oversized_header_and_stream(self) -> None:
+        self.assertEqual(MAX_BINARY_BYTES, 128 * 1024 * 1024)
+
+        class FakeHeaderResp:
+            headers = {"Content-Length": str(MAX_BINARY_BYTES + 1)}
+
+            def read(self, _n: int = -1) -> bytes:
+                raise AssertionError("body should not be read when Content-Length exceeds cap")
+
+        with self.assertRaisesRegex(RuntimeError, "exceeds maximum allowed size"):
+            _read_bounded(FakeHeaderResp(), MAX_BINARY_BYTES, "https://example.com/bin")
+
+        # Chunked/unknown Content-Length stream exceeding cap aborts mid-stream.
+        oversized_stream = io.BytesIO(b"x" * 600)
+        with self.assertRaisesRegex(RuntimeError, "exceeds maximum allowed size"):
+            _read_bounded(oversized_stream, 256, "https://example.com/bin")
+
+        # End-to-end ensure_binary enforces max_binary_bytes cap.
+        payload = b"A" * 512
+        digest = hashlib.sha256(payload).hexdigest()
+        asset = resolve_asset_name("v0.5.0")
+
+        class LargeHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/SHA256SUMS":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(f"{digest}  {asset}\n".encode("utf-8"))
+                    return
+                if self.path == f"/{asset}":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LargeHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "RAG_MCP_VERSION": "v0.5.0",
+                "RAG_MCP_CACHE_DIR": tmp,
+                "RAG_MCP_DOWNLOAD_BASE_URL": f"http://127.0.0.1:{srv.server_address[1]}",
+            }
+            with self.assertRaisesRegex(RuntimeError, "exceeds maximum allowed size"):
+                ensure_binary(env=env, max_binary_bytes=256)
 
     def test_rejects_insecure_download_url_schemes(self) -> None:
         self.assertEqual(validate_download_url("https://github.com/org/repo/releases"), "https://github.com/org/repo/releases")

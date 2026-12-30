@@ -8,6 +8,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "codegen": "openapi-typescript ../../api/openapi/openapi.yaml -o src/generated.ts",
     "codegen:check": "npm run codegen && git diff --exit-code -- src/generated.ts",

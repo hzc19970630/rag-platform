@@ -8,6 +8,13 @@ type DocumentStatus = components["schemas"]["DocumentStatus"];
 type KnowledgeBaseList = components["schemas"]["KnowledgeBaseList"];
 type StreamEvent = components["schemas"]["StreamEvent"];
 
+const DEFAULT_TIMEOUT_MS = 180_000;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 250;
+const MAX_RETRY_DELAY_MS = 30_000;
+const RETRYABLE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
 export type RagClientOptions = {
   /** API base URL, including /api/v1, e.g. http://localhost:8082/api/v1 */
   baseUrl: string;
@@ -15,6 +22,10 @@ export type RagClientOptions = {
   apiKey: string;
   /** Whole-request timeout in milliseconds (default 180000). */
   timeoutMs?: number;
+  /** Maximum retry attempts for safe/idempotent transient failures (default 2). */
+  maxRetries?: number;
+  /** Base exponential backoff delay in milliseconds before jitter (default 250). */
+  retryBaseDelayMs?: number;
   /** Injectable fetch for tests/proxies. */
   fetch?: typeof fetch;
 };
@@ -32,6 +43,8 @@ export type AskInput = {
   title?: string;
   requestId?: string;
   signal?: AbortSignal;
+  /** Optional callback invoked as streaming delta chunks arrive. */
+  onDelta?: (delta: string) => void;
 };
 
 export type AskResult = {
@@ -54,16 +67,23 @@ export class RagApiError extends Error {
   }
 }
 
+export const RagPlatformError = RagApiError;
+export type RagPlatformError = RagApiError;
+
 export class RagClient {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: RagClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.apiKey = options.apiKey;
-    this.timeoutMs = options.timeoutMs ?? 180_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = Math.max(0, Math.floor(options.maxRetries ?? DEFAULT_MAX_RETRIES));
+    this.retryBaseDelayMs = Math.max(0, options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS);
     this.fetchImpl = options.fetch ?? globalThis.fetch;
   }
 
@@ -105,6 +125,7 @@ export class RagClient {
     }
     const requestId = input.requestId ?? `sdk-${globalThis.crypto.randomUUID()}`;
     let content = "";
+    let hasFinalAnswer = false;
     let status = "";
     let code = "";
     let citations: Citation[] = [];
@@ -113,11 +134,36 @@ export class RagClient {
     let tailTimeout = false;
 
     const handle = (event: StreamEvent) => {
-      if (event.sequence > lastSequence) lastSequence = event.sequence;
-      const data = (event.data ?? {}) as Record<string, unknown>;
+      const sequence = typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
+      if (event.type !== "error" && sequence > 0 && sequence <= lastSequence) {
+        return;
+      }
+      if (sequence > lastSequence) lastSequence = sequence;
+      const data =
+        event.data !== null && typeof event.data === "object" && !Array.isArray(event.data)
+          ? (event.data as Record<string, unknown>)
+          : {};
       switch (event.type) {
+        case "delta": {
+          const chunk =
+            typeof data.delta === "string"
+              ? data.delta
+              : typeof data.content === "string"
+                ? data.content
+                : typeof data.text === "string"
+                  ? data.text
+                  : "";
+          if (chunk !== "") {
+            if (!hasFinalAnswer) content += chunk;
+            input.onDelta?.(chunk);
+          }
+          break;
+        }
         case "answer":
-          content = typeof data.content === "string" ? data.content : content;
+          if (typeof data.content === "string") {
+            content = data.content;
+            hasFinalAnswer = true;
+          }
           status = typeof data.status === "string" ? data.status : status;
           if (Array.isArray(data.citations)) citations = data.citations as Citation[];
           break;
@@ -171,13 +217,7 @@ export class RagClient {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<T> {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers: this.headers("application/json"),
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: this.combinedSignal(signal),
-    });
-    if (!response.ok) throw await toApiError(response);
+    const response = await this.fetchWithRetry(method, path, "application/json", body, signal);
     return (await response.json()) as T;
   }
 
@@ -188,13 +228,7 @@ export class RagClient {
     onEvent: (event: StreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers: this.headers("text/event-stream"),
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: this.combinedSignal(signal),
-    });
-    if (!response.ok) throw await toApiError(response);
+    const response = await this.fetchWithRetry(method, path, "text/event-stream", body, signal);
     if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
       throw new Error(`expected an event stream, got ${response.headers.get("content-type")}`);
     }
@@ -207,22 +241,67 @@ export class RagClient {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        let separator = buffer.indexOf("\n\n");
-        while (separator >= 0) {
-          const block = buffer.slice(0, separator);
-          buffer = buffer.slice(separator + 2);
-          const payload = block
-            .split(/\r?\n/)
-            .filter((line) => line.startsWith("data:"))
-            .map((line) => line.slice(5).trimStart())
-            .join("\n");
-          if (payload.trim() !== "") onEvent(JSON.parse(payload) as StreamEvent);
-          separator = buffer.indexOf("\n\n");
-        }
+        // Normalize CRLF and non-trailing CR to LF so \r\n\r\n proxy framing works
+        // without creating false boundaries when \r\n splits across chunks.
+        buffer = buffer.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
+        buffer = drainSseBuffer(buffer, onEvent, false);
       }
+      buffer += decoder.decode();
+      buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      drainSseBuffer(buffer, onEvent, true);
     } finally {
       reader.releaseLock();
     }
+  }
+
+  private async fetchWithRetry(
+    method: string,
+    path: string,
+    accept: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const retryable = RETRYABLE_METHODS.has(method.toUpperCase());
+    const maxAttempts = retryable ? this.maxRetries + 1 : 1;
+    const effectiveSignal = this.combinedSignal(signal);
+    const url = `${this.baseUrl}${path}`;
+    const headers = this.headers(accept);
+    const serializedBody = body === undefined ? undefined : JSON.stringify(body);
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let response: Response;
+      try {
+        response = await this.fetchImpl(url, {
+          method,
+          headers,
+          body: serializedBody,
+          signal: effectiveSignal,
+        });
+      } catch (err) {
+        if (!retryable || attempt >= maxAttempts - 1 || effectiveSignal.aborted) {
+          throw err;
+        }
+        const waitMs = computeBackoffMs(attempt, this.retryBaseDelayMs);
+        await delay(waitMs, effectiveSignal);
+        continue;
+      }
+
+      if (response.ok) {
+        return response;
+      }
+
+      if (retryable && RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts - 1) {
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        await response.body?.cancel().catch(() => {});
+        const waitMs = retryAfterMs ?? computeBackoffMs(attempt, this.retryBaseDelayMs);
+        await delay(waitMs, effectiveSignal);
+        continue;
+      }
+
+      throw await toApiError(response);
+    }
+
+    throw new RagApiError(0, "retry_exhausted", "request failed after retries");
   }
 
   private headers(accept: string): Record<string, string> {
@@ -236,21 +315,123 @@ export class RagClient {
   private combinedSignal(signal?: AbortSignal): AbortSignal {
     const timeout = AbortSignal.timeout(this.timeoutMs);
     if (!signal) return timeout;
-    return (AbortSignal as unknown as { any(signals: AbortSignal[]): AbortSignal }).any([signal, timeout]);
+    return AbortSignal.any([signal, timeout]);
   }
+}
+
+function drainSseBuffer(
+  buffer: string,
+  onEvent: (event: StreamEvent) => void,
+  flushEof: boolean,
+): string {
+  let remaining = buffer;
+  let separator = remaining.indexOf("\n\n");
+  while (separator >= 0) {
+    const block = remaining.slice(0, separator);
+    remaining = remaining.slice(separator + 2);
+    const event = parseSseBlock(block);
+    if (event) onEvent(event);
+    separator = remaining.indexOf("\n\n");
+  }
+  if (flushEof && remaining.trim() !== "") {
+    const event = parseSseBlock(remaining);
+    if (event) onEvent(event);
+    return "";
+  }
+  return remaining;
+}
+
+function stripSingleLeadingSpace(value: string): string {
+  return value.startsWith(" ") ? value.slice(1) : value;
+}
+
+function parseSseBlock(block: string): StreamEvent | null {
+  let eventType = "";
+  let eventId = "";
+  const dataLines: string[] = [];
+  for (const line of block.split("\n")) {
+    if (line === "" || line.startsWith(":")) continue;
+    if (line.startsWith("event:")) {
+      eventType = stripSingleLeadingSpace(line.slice(6)).trim();
+    } else if (line.startsWith("id:")) {
+      eventId = stripSingleLeadingSpace(line.slice(3)).trim();
+    } else if (line.startsWith("data:")) {
+      dataLines.push(stripSingleLeadingSpace(line.slice(5)));
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join("\n");
+  if (payload.trim() === "") return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new RagPlatformError(0, "invalid_sse_event", `failed to parse SSE event JSON: ${detail}`);
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RagPlatformError(0, "invalid_sse_event", "SSE event JSON payload must be an object");
+  }
+  const event = parsed as StreamEvent;
+  if (!event.type && eventType) {
+    event.type = eventType;
+  }
+  if (!event.event_id && eventId) {
+    event.event_id = eventId;
+  }
+  return event;
 }
 
 async function toApiError(response: Response): Promise<RagApiError> {
   let code = "http_error";
   let message = "";
   try {
-    const payload = (await response.json()) as { error?: string; message?: string };
-    if (payload.error) code = payload.error;
-    if (payload.message) message = payload.message;
+    const payload: unknown = await response.json();
+    if (payload !== null && typeof payload === "object" && !Array.isArray(payload)) {
+      const record = payload as Record<string, unknown>;
+      if (typeof record.error === "string" && record.error) {
+        code = record.error;
+      } else if (
+        record.error !== null &&
+        typeof record.error === "object" &&
+        !Array.isArray(record.error)
+      ) {
+        const nested = record.error as Record<string, unknown>;
+        if (typeof nested.code === "string" && nested.code) code = nested.code;
+        if (typeof nested.message === "string" && nested.message) message = nested.message;
+      }
+      if (typeof record.message === "string" && record.message) {
+        message = record.message;
+      }
+    }
   } catch {
     // keep the defaults
   }
   return new RagApiError(response.status, code, message);
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.round(seconds * 1000), MAX_RETRY_DELAY_MS);
+    }
+    return undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), MAX_RETRY_DELAY_MS);
+  }
+  return undefined;
+}
+
+function computeBackoffMs(attempt: number, baseDelayMs: number): number {
+  const exp = Math.min(baseDelayMs * 2 ** attempt, MAX_RETRY_DELAY_MS);
+  return Math.round(exp * (0.5 + Math.random() * 0.5));
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {

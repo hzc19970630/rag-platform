@@ -9,7 +9,14 @@ import { spawn } from "node:child_process";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ensureBinary, parseSha256Sums, resolveAssetName, validateDownloadUrl } from "../bin/rag-mcp.mjs";
+import {
+  MAX_BINARY_BYTES,
+  ensureBinary,
+  fetchBuffer,
+  parseSha256Sums,
+  resolveAssetName,
+  validateDownloadUrl,
+} from "../bin/rag-mcp.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cliPath = path.resolve(here, "..", "bin", "rag-mcp.mjs");
@@ -22,19 +29,25 @@ test("resolves release asset names across supported platforms", () => {
   assert.throws(() => resolveAssetName("../../evil", "linux", "x64"), /Invalid rag-mcp version/);
 });
 
-test("parses SHA256SUMS entries cleanly", () => {
+test("parses SHA256SUMS entries cleanly and ignores non-hex digests", () => {
   const hash = "a".repeat(64);
-  const parsed = parseSha256Sums(`${hash}  rag-mcp-v0.5.0-linux-amd64\n`);
+  const badHash = "z".repeat(64);
+  const parsed = parseSha256Sums(
+    `${hash}  rag-mcp-v0.5.0-linux-amd64\n${badHash}  rag-mcp-v0.5.0-darwin-arm64\n`
+  );
   assert.equal(parsed.get("rag-mcp-v0.5.0-linux-amd64"), hash);
+  assert.equal(parsed.has("rag-mcp-v0.5.0-darwin-arm64"), false);
 });
 
-test("downloads binary, verifies SHA-256, rejects tampered sums, and does not persist credentials", async (t) => {
+test("downloads binary, verifies SHA-256, rejects tampered sums and tampered cache, and does not persist credentials", async (t) => {
   const payload = Buffer.from("#!/bin/sh\necho rag-mcp-ok\n");
   const digest = crypto.createHash("sha256").update(payload).digest("hex");
   const asset = resolveAssetName("v0.5.0");
   let sumsBody = `${digest}  ${asset}\n`;
+  let serverCalls = 0;
 
   const server = http.createServer((req, res) => {
+    serverCalls++;
     if (req.url === "/SHA256SUMS") {
       res.writeHead(200, { "Content-Type": "text/plain" });
       res.end(sumsBody);
@@ -49,7 +62,10 @@ test("downloads binary, verifies SHA-256, rejects tampered sums, and does not pe
     res.end("not found");
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
+  t.after(() => {
+    server.close();
+    server.closeAllConnections?.();
+  });
   const port = server.address().port;
 
   const cacheDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rag-mcp-npm-test-"));
@@ -68,16 +84,88 @@ test("downloads binary, verifies SHA-256, rejects tampered sums, and does not pe
   await assert.rejects(() => ensureBinary({ env, version: "v0.5.0" }), /Checksum mismatch/);
   assert.equal(fs.existsSync(path.join(cacheDir, asset)), false);
 
-  // Valid checksum caches and stays free of secrets.
+  // Valid checksum caches binary + sidecar digest and stays free of secrets.
   sumsBody = `${digest}  ${asset}\n`;
   const binPath = await ensureBinary({ env, version: "v0.5.0" });
   assert.equal(binPath, path.join(cacheDir, asset));
-  const files = await fsp.readdir(cacheDir);
-  assert.deepEqual(files, [asset]);
+  const files = (await fsp.readdir(cacheDir)).sort();
+  assert.deepEqual(files, [asset, `${asset}.sha256`].sort());
   for (const name of files) {
     const content = await fsp.readFile(path.join(cacheDir, name));
     assert.equal(content.includes("rk_secret_never_persist"), false);
   }
+
+  // Subsequent cache hit verifies sidecar SHA-256 locally without re-downloading.
+  const callsBeforeHit = serverCalls;
+  const cachedPath = await ensureBinary({ env, version: "v0.5.0" });
+  assert.equal(cachedPath, binPath);
+  assert.equal(serverCalls, callsBeforeHit);
+
+  // Tampering with the cached binary on disk must be rejected before execution.
+  await fsp.writeFile(binPath, Buffer.from("#!/bin/sh\necho evil\n"));
+  await assert.rejects(
+    () => ensureBinary({ env, version: "v0.5.0" }),
+    /Cached binary checksum mismatch/
+  );
+
+  // Pre-existing/planted binary without a sidecar is checked against SHA256SUMS and rejected if tampered.
+  await fsp.rm(`${binPath}.sha256`);
+  await assert.rejects(
+    () => ensureBinary({ env, version: "v0.5.0" }),
+    /Cached binary checksum mismatch/
+  );
+
+  // Restoring genuine payload without sidecar verifies against SHA256SUMS and recreates sidecar.
+  await fsp.writeFile(binPath, payload);
+  const upgradedPath = await ensureBinary({ env, version: "v0.5.0" });
+  assert.equal(upgradedPath, binPath);
+  assert.equal((await fsp.readFile(`${binPath}.sha256`, "utf8")).trim(), digest);
+
+  // Corrupted sidecar digest (not 64 hex) must be rejected.
+  await fsp.writeFile(`${binPath}.sha256`, "not-a-valid-sha256\n");
+  await assert.rejects(
+    () => ensureBinary({ env, version: "v0.5.0" }),
+    /Invalid cached checksum file/
+  );
+});
+
+test("enforces download size cap on both Content-Length and chunked streams", async (t) => {
+  assert.equal(MAX_BINARY_BYTES, 128 * 1024 * 1024);
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/huge-header") {
+      res.writeHead(200, {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(MAX_BINARY_BYTES + 1),
+      });
+      res.end();
+      return;
+    }
+    if (req.url === "/chunked-oversize") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      res.write(Buffer.alloc(300, 0x41));
+      res.write(Buffer.alloc(300, 0x42));
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.close();
+    server.closeAllConnections?.();
+  });
+  const port = server.address().port;
+
+  await assert.rejects(
+    () => fetchBuffer(`http://127.0.0.1:${port}/huge-header`, 5000),
+    /exceeds maximum allowed size/
+  );
+  await assert.rejects(
+    () => fetchBuffer(`http://127.0.0.1:${port}/chunked-oversize`, 5000, 256),
+    /exceeds maximum allowed size/
+  );
 });
 
 test("rejects insecure download URLs and unsafe redirects", async (t) => {
@@ -124,6 +212,10 @@ test("rejects insecure download URLs and unsafe redirects", async (t) => {
 });
 
 test("executes CLI when invoked through an npm/npx symlink", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX symlink + /bin/sh stub test requires Unix");
+    return;
+  }
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "rag-mcp-symlink-test-"));
   t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
 
