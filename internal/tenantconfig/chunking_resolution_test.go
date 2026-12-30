@@ -69,4 +69,33 @@ func TestChunkingForKnowledgeBaseOverlaysTenantPolicy(t *testing.T) {
 	if _, err := service.ChunkingForKnowledgeBase(ctx, "tenant-1", "kb-unknown-key"); err == nil {
 		t.Fatal("unknown chunking key must fail validation")
 	}
+
+	// Strategy resolution: tenant strategy applies by default and KB override wins.
+	if err := db.Model(&models.Tenant{}).Where("id = ?", "tenant-1").Update("chunking_config", `{"size":600,"strategy":"token_aware"}`).Error; err != nil {
+		t.Fatalf("seed tenant strategy: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-hier", TenantID: "tenant-1", OwnerID: "owner", Name: "hier",
+		ChunkingConfig: `{"strategy":"hierarchical"}`, ACLVersion: 1,
+	}).Error; err != nil {
+		t.Fatalf("seed kb-hier: %v", err)
+	}
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-bad-strategy", TenantID: "tenant-1", OwnerID: "owner", Name: "bad-strat",
+		ChunkingConfig: `{"strategy":"unsupported"}`, ACLVersion: 1,
+	}).Error; err != nil {
+		t.Fatalf("seed kb-bad-strategy: %v", err)
+	}
+
+	tenantStrat, err := service.ChunkingForKnowledgeBase(ctx, "tenant-1", "kb-empty")
+	if err != nil || tenantStrat.Strategy != "token_aware" {
+		t.Fatalf("tenant strategy = (%+v, %v), want token_aware", tenantStrat, err)
+	}
+	kbStrat, err := service.ChunkingForKnowledgeBase(ctx, "tenant-1", "kb-hier")
+	if err != nil || kbStrat.Strategy != "hierarchical" {
+		t.Fatalf("kb strategy = (%+v, %v), want hierarchical", kbStrat, err)
+	}
+	if _, err := service.ChunkingForKnowledgeBase(ctx, "tenant-1", "kb-bad-strategy"); err == nil {
+		t.Fatal("unsupported strategy must fail validation")
+	}
 }

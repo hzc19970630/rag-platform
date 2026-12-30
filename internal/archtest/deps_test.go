@@ -101,6 +101,36 @@ func TestCheckRejectsIllegalEdges(t *testing.T) {
 			imports: []string{module + "/internal/ingestion"},
 			rule:    RuleAdapterDomain,
 		},
+		{
+			name:    "contracts/ports imports ingestion domain",
+			pkg:     module + "/internal/contracts/ports",
+			imports: []string{module + "/internal/ingestion"},
+			rule:    RuleContractsNoDomain,
+		},
+		{
+			name:    "contracts/ports imports retrieval domain",
+			pkg:     module + "/internal/contracts/ports",
+			imports: []string{module + "/internal/retrieval"},
+			rule:    RuleContractsNoDomain,
+		},
+		{
+			name:    "contracts/ports imports platform adapter",
+			pkg:     module + "/internal/contracts/ports",
+			imports: []string{module + "/internal/platform/vector"},
+			rule:    RuleContractsNoDomain,
+		},
+		{
+			name:    "contracts/ports imports composition root",
+			pkg:     module + "/internal/contracts/ports",
+			imports: []string{module + "/internal/app"},
+			rule:    RuleContractsNoDomain,
+		},
+		{
+			name:    "contracts/mcptools imports authz domain",
+			pkg:     module + "/internal/contracts/mcptools",
+			imports: []string{module + "/internal/authz"},
+			rule:    RuleContractsNoDomain,
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -125,6 +155,12 @@ func TestCheckAllowsPortAndSharedEdges(t *testing.T) {
 		{ImportPath: module + "/internal/platform/vector", Imports: []string{module + "/internal/contracts/ports"}},
 		{ImportPath: module + "/internal/platform/search", Imports: []string{module + "/internal/contracts/ports"}},
 		{ImportPath: module + "/internal/platform/docreader", Imports: []string{module + "/internal/contracts/ports"}},
+		{ImportPath: module + "/internal/contracts/ports", Imports: []string{
+			module + "/internal/authz",
+			module + "/internal/contracts/evidence",
+			module + "/internal/status",
+		}},
+		{ImportPath: module + "/internal/contracts/projectioncache", Imports: []string{module + "/internal/contracts/evidence"}},
 		{ImportPath: module + "/internal/platform/relationstore", Imports: []string{module + "/internal/relationstore"}},
 		{ImportPath: module + "/internal/platform/evidencestore", Imports: []string{module + "/internal/status", module + "/internal/apperror", module + "/internal/contracts/evidence"}},
 		{ImportPath: module + "/contracts/httpapi", Imports: []string{"time", "encoding/json"}},

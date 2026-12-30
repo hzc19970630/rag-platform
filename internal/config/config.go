@@ -416,10 +416,11 @@ func LoadFrom(lookup Lookup) Config {
 			IndexStatementTimeoutSec: int(reader.nonNegative("EMBED_INDEX_STATEMENT_TIMEOUT_SECONDS", 0)),
 		},
 		Chunk: ChunkConfig{
-			Size:    int(reader.nonNegative("CHUNK_SIZE", int64(configschema.IntDefault("size")))),
-			Overlap: int(reader.nonNegative("CHUNK_OVERLAP", int64(configschema.IntDefault("overlap")))),
-			Markers: listValue(lookup, "CHUNK_SPLIT_MARKERS", configschema.StringsDefault("split_markers")),
-			MinSize: int(reader.nonNegative("CHUNK_MIN_SIZE", int64(configschema.IntDefault("min_size")))),
+			Strategy: strings.ToLower(strings.TrimSpace(value(lookup, "CHUNK_STRATEGY", configschema.StringDefault("strategy")))),
+			Size:     int(reader.nonNegative("CHUNK_SIZE", int64(configschema.IntDefault("size")))),
+			Overlap:  int(reader.nonNegative("CHUNK_OVERLAP", int64(configschema.IntDefault("overlap")))),
+			Markers:  listValue(lookup, "CHUNK_SPLIT_MARKERS", configschema.StringsDefault("split_markers")),
+			MinSize:  int(reader.nonNegative("CHUNK_MIN_SIZE", int64(configschema.IntDefault("min_size")))),
 		},
 		Search: SearchConfig{
 			Backend:               strings.ToLower(strings.TrimSpace(value(lookup, "SEARCH_BACKEND", DefaultSearchBackend))),
@@ -480,6 +481,7 @@ func LoadFrom(lookup Lookup) Config {
 		}(),
 	}
 	for env, key := range map[string]string{
+		"CHUNK_STRATEGY":      "strategy",
 		"CHUNK_SIZE":          "size",
 		"CHUNK_OVERLAP":       "overlap",
 		"CHUNK_SPLIT_MARKERS": "split_markers",

@@ -33,6 +33,13 @@ type FusionStrategy interface {
 	Fuse(channels map[string][]Hit, params Params) []Candidate
 }
 
+// WeightedFusionStrategy is optionally implemented by fusion strategies that
+// adapt channel weights using the executed QueryPlan (such as QueryProfile and
+// ChannelWeights). Existing FusionStrategy implementations remain compatible.
+type WeightedFusionStrategy interface {
+	FuseWithPlan(channels map[string][]Hit, params Params, plan QueryPlan) []Candidate
+}
+
 // PlanExecutor runs the channels and fusion named by a QueryPlan. A single
 // failing channel is dropped while the others may still ground the answer;
 // every attempted channel failing fails the query.
@@ -161,6 +168,9 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 	if !ok {
 		return nil, fmt.Errorf("unsupported fusion strategy %q", plan.Fusion)
 	}
+	if weighted, ok := fusion.(WeightedFusionStrategy); ok {
+		return weighted.FuseWithPlan(hits, params, plan), nil
+	}
 	return fusion.Fuse(hits, params), nil
 }
 
@@ -225,12 +235,33 @@ func FuseRankedLists[T any](lists [][]T, rrfK int, key func(T) string) []RRFRank
 
 // RRFusion is the default reciprocal rank fusion: BM25 and cosine scores are
 // not comparable, so results are merged by rank with the damping constant from
-// the resolved retrieval parameters.
-type RRFusion struct{}
+// the resolved retrieval parameters. Optional ChannelWeights scale per-channel
+// contributions; when empty, all channels default to 1.0 (or adaptive weights
+// derived from QueryPlan.QueryProfile in FuseWithPlan).
+type RRFusion struct {
+	ChannelWeights map[string]float64
+}
 
 func (RRFusion) Name() string { return FusionRRF }
 
-func (RRFusion) Fuse(channels map[string][]Hit, params Params) []Candidate {
+func (r RRFusion) Fuse(channels map[string][]Hit, params Params) []Candidate {
+	return r.fuseWeighted(channels, params, r.ChannelWeights)
+}
+
+func (r RRFusion) FuseWithPlan(channels map[string][]Hit, params Params, plan QueryPlan) []Candidate {
+	weights := r.ChannelWeights
+	if len(weights) == 0 {
+		switch {
+		case len(plan.ChannelWeights) > 0:
+			weights = plan.ChannelWeights
+		case plan.QueryProfile != "" && plan.QueryProfile != QueryProfileBalanced:
+			weights = AdaptiveWeights(plan.QueryProfile)
+		}
+	}
+	return r.fuseWeighted(channels, params, weights)
+}
+
+func (RRFusion) fuseWeighted(channels map[string][]Hit, params Params, weights map[string]float64) []Candidate {
 	names := make([]string, 0, len(channels))
 	for name := range channels {
 		names = append(names, name)
@@ -238,7 +269,7 @@ func (RRFusion) Fuse(channels map[string][]Hit, params Params) []Candidate {
 	sort.Strings(names)
 	byID := map[string]*Candidate{}
 	for _, channel := range names {
-		mergeHits(byID, channels[channel], channel, params.RRFK)
+		mergeHits(byID, channels[channel], channel, params.RRFK, channelWeight(weights, channel))
 	}
 	result := make([]Candidate, 0, len(byID))
 	for _, candidate := range byID {
@@ -257,6 +288,19 @@ func (RRFusion) Fuse(channels map[string][]Hit, params Params) []Candidate {
 	return result
 }
 
+func channelWeight(weights map[string]float64, channel string) float64 {
+	if len(weights) == 0 {
+		return 1.0
+	}
+	if w, ok := weights[channel]; ok && w > 0 {
+		return w
+	}
+	if w, ok := weights[strings.ToLower(channel)]; ok && w > 0 {
+		return w
+	}
+	return 1.0
+}
+
 func hitFusionKey(hit Hit) string {
 	if hit.FusionKey != "" {
 		return hit.FusionKey
@@ -264,7 +308,10 @@ func hitFusionKey(hit Hit) string {
 	return hit.ChunkID
 }
 
-func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int) {
+func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int, weight float64) {
+	if weight <= 0 {
+		weight = 1.0
+	}
 	seenInChannel := make(map[string]struct{}, len(hits))
 	for index, hit := range hits {
 		key := hitFusionKey(hit)
@@ -301,7 +348,7 @@ func mergeHits(byID map[string]*Candidate, hits []Hit, channel string, rrfK int)
 		} else if len(hit.SourceChunkIDs) > 0 {
 			candidate.SourceChunkIDs = appendUniqueStrings(candidate.SourceChunkIDs, hit.SourceChunkIDs)
 		}
-		candidate.Score += RRFScore(rrfK, rank)
+		candidate.Score += weight * RRFScore(rrfK, rank)
 		switch channel {
 		case ChannelVector:
 			candidate.VectorRank = rank

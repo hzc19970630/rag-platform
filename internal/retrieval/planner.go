@@ -18,6 +18,7 @@ func (EvidencePlanner) Plan(_ context.Context, input PlanInput) (QueryPlan, erro
 	if input.Strategy.VectorEnabled {
 		channels = append(channels, ChannelVector)
 	}
+	profile := ClassifyQueryProfile(input.Query.Query)
 	return QueryPlan{
 		SchemaVersion:             SchemaQueryPlan,
 		RequestID:                 input.Query.RequestID,
@@ -33,6 +34,8 @@ func (EvidencePlanner) Plan(_ context.Context, input PlanInput) (QueryPlan, erro
 		RerankEnabled:             input.Params.RerankEnabled,
 		Channels:                  channels,
 		Fusion:                    FusionRRF,
+		QueryProfile:              profile,
+		ChannelWeights:            AdaptiveWeights(profile),
 		RequiredCapabilities:      input.Strategy.RequiredCapabilities,
 		Params:                    input.Params,
 		HistoryTurns:              len(input.History),

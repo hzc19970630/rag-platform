@@ -1,6 +1,8 @@
 package config
 
 import (
+	"strings"
+
 	"github.com/hzc19970630/rag-platform/internal/configschema"
 )
 
@@ -13,7 +15,12 @@ func RetrievalValues(cfg RetrievalConfig) map[string]any {
 
 // ChunkingValues exposes the deployment chunking tier as schema-keyed values.
 func ChunkingValues(cfg ChunkConfig) map[string]any {
+	strategy := strings.TrimSpace(cfg.Strategy)
+	if strategy == "" {
+		strategy = configschema.StringDefault("strategy")
+	}
 	return map[string]any{
+		"strategy":      strategy,
 		"size":          cfg.Size,
 		"overlap":       cfg.Overlap,
 		"min_size":      cfg.MinSize,

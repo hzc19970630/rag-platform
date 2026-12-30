@@ -207,8 +207,12 @@ func cleanNormalizedBlockText(block DocumentBlock, text string) string {
 	if block.Kind == "table" {
 		return cleanTableText(text)
 	}
+	normalized := normalizeNewlines(text)
+	if block.Kind == "code" || containsCodeFence(normalized) {
+		return trimOuterBlankLines(normalized)
+	}
 	if strings.HasPrefix(block.SourcePath, "ocr:") {
-		return cleanMultilineText(text)
+		return cleanMultilineText(normalized)
 	}
 	return cleanText(text)
 }

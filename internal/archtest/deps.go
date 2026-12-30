@@ -26,6 +26,7 @@ const (
 	RuleAdapterComposition = "platform adapters must not import composition or transport"
 	RuleAdapterDomain      = "platform adapters may only import port-owner domains"
 	RuleContractIsolation  = "contracts/httpapi must not import internal packages"
+	RuleContractsNoDomain  = "internal/contracts must not import domain business packages, composition, transport, or platform adapters"
 )
 
 // providerAdapters are integration packages that own a provider SDK or wire
@@ -38,10 +39,11 @@ var providerAdapters = []string{
 	"internal/platform/queue",
 }
 
-// portPackages are the only domain-side packages platform adapters may import.
-// ingestion/retrieval expose their port types through contracts/ports; the
-// relationstore package is itself the port definition. Subpackages are not
-// allowed, so an adapter cannot reach into an implementation file.
+// portPackages are the only port-definition packages platform adapters may
+// import. contracts/ports owns the shared ingestion/retrieval port types
+// directly (domain packages alias inward from contracts/ports); relationstore
+// is itself the port definition. Subpackages are not allowed, so an adapter
+// cannot reach into an implementation file.
 var portPackages = []string{
 	"internal/contracts/ports",
 	"internal/relationstore",
@@ -75,6 +77,17 @@ func classify(pkg, dep string) string {
 	case hasPrefix(pkg, "contracts/httpapi"):
 		if hasPrefix(dep, "internal") {
 			return RuleContractIsolation
+		}
+	case hasPrefix(pkg, "internal/contracts"):
+		if dep == "internal/config" || isComposition(dep) || hasPrefix(dep, "internal/platform") {
+			return RuleContractsNoDomain
+		}
+		// contracts/ports needs authz.AuthorizationScope for scope-bearing recall
+		// ports; no other contract package may import domain packages, and
+		// contracts/ports itself must never import ingestion, retrieval, or other
+		// business domains.
+		if isDomain(dep) && !(pkg == "internal/contracts/ports" && dep == "internal/authz") {
+			return RuleContractsNoDomain
 		}
 	case isDomain(pkg):
 		if dep == "internal/config" && !hasPrefix(pkg, "internal/knowledgebase") {

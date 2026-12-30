@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/status"
@@ -97,24 +98,25 @@ func TestBuildFTSScoreAndMatchShapes(t *testing.T) {
 		t.Fatalf("unexpected latin args: score=%v match=%v", scoreArgs, matchArgs)
 	}
 
-	// CJK-only uses weighted strpos(lower(...), ?) normalized score and OR match.
+	// CJK-only uses weighted lower(...) LIKE ? ESCAPE '\' normalized score and OR match.
 	scoreExpr, scoreArgs, matchExpr, matchArgs = buildFTSScoreAndMatch("c.content", nil, []string{"数据库", "数据", "据库"})
 	if !strings.Contains(scoreExpr, "THEN 2.0 ELSE 0.0") || !strings.Contains(scoreExpr, "THEN 1.0 ELSE 0.0") || !strings.Contains(scoreExpr, "/ 4.0") {
 		t.Fatalf("unexpected cjk scoreExpr: %s", scoreExpr)
 	}
-	if strings.Count(matchExpr, "strpos(lower(c.content), ?) > 0") != 3 {
+	if strings.Count(matchExpr, `lower(c.content) LIKE ? ESCAPE '\'`) != 3 {
 		t.Fatalf("unexpected cjk matchExpr: %s", matchExpr)
 	}
-	if len(scoreArgs) != 3 || len(matchArgs) != 3 {
-		t.Fatalf("unexpected cjk arg counts: %d, %d", len(scoreArgs), len(matchArgs))
+	wantCJKPatterns := []any{"%数据库%", "%数据%", "%据库%"}
+	if !reflect.DeepEqual(scoreArgs, wantCJKPatterns) || !reflect.DeepEqual(matchArgs, wantCJKPatterns) {
+		t.Fatalf("unexpected cjk args: score=%v match=%v", scoreArgs, matchArgs)
 	}
 
 	// Mixed combines both expressions.
 	scoreExpr, scoreArgs, matchExpr, matchArgs = buildFTSScoreAndMatch("c.content", []string{"pg17"}, []string{"检索"})
-	if !strings.Contains(scoreExpr, "ts_rank_cd") || !strings.Contains(scoreExpr, "strpos(lower(c.content), ?)") {
+	if !strings.Contains(scoreExpr, "ts_rank_cd") || !strings.Contains(scoreExpr, `lower(c.content) LIKE ? ESCAPE '\'`) {
 		t.Fatalf("mixed scoreExpr missing branch: %s", scoreExpr)
 	}
-	if !strings.Contains(matchExpr, "@@ to_tsquery") || !strings.Contains(matchExpr, "OR strpos(lower(c.content), ?) > 0") {
+	if !strings.Contains(matchExpr, "@@ to_tsquery") || !strings.Contains(matchExpr, `OR lower(c.content) LIKE ? ESCAPE '\'`) {
 		t.Fatalf("mixed matchExpr missing branch: %s", matchExpr)
 	}
 	if len(scoreArgs) != 2 || len(matchArgs) != 2 {
@@ -249,7 +251,8 @@ func TestPostgresFTSSearcherSQLScopingACLTagsAndThreshold(t *testing.T) {
 		"d.deleted_at IS NULL",
 		"to_tsvector('simple', c.content) @@ to_tsquery('simple',",
 		"ts_rank_cd(to_tsvector('simple', c.content), to_tsquery('simple',",
-		"strpos(lower(c.content),",
+		`lower(c.content) LIKE`,
+		`ESCAPE '\'`,
 		"d.folder_id IN",
 		"d.source_acl_enforced =",
 		"EXISTS (SELECT 1 FROM document_source_acls dsa WHERE dsa.tenant_id =",
@@ -297,7 +300,8 @@ func TestPostgresFTSSearcherKnowledgeKeywordRecall(t *testing.T) {
 		"kb.acl_version = k.acl_version",
 		"p.status =",
 		"p.published_version_id = k.wiki_page_version_id",
-		"strpos(lower(k.content),",
+		`lower(k.content) LIKE`,
+		`ESCAPE '\'`,
 	} {
 		if !strings.Contains(sqlText, mustContain) {
 			t.Fatalf("knowledge SQL missing %q:\n%s", mustContain, sqlText)
@@ -536,26 +540,34 @@ func TestPostgresFTSSearcherLivePostgres17(t *testing.T) {
 		}
 	}
 
-	// Execute migration 0063 up -> down -> up (verifying idempotency and rollback).
-	upSQL, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", "postgres", "0063_postgres_fts_indexes.sql"))
-	if err != nil {
-		t.Fatalf("read 0063 up migration: %v", err)
-	}
-	downSQL, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", "postgres", "0063_postgres_fts_indexes.down.sql"))
-	if err != nil {
-		t.Fatalf("read 0063 down migration: %v", err)
-	}
-	for _, script := range []struct {
-		name string
-		sql  string
+	// Execute migrations 0063 & 0064 up -> idempotent -> down -> up.
+	for _, mig := range []struct {
+		upFile   string
+		downFile string
 	}{
-		{"up-1", string(upSQL)},
-		{"up-idempotent", string(upSQL)},
-		{"down", string(downSQL)},
-		{"up-2", string(upSQL)},
+		{"0063_postgres_fts_indexes.sql", "0063_postgres_fts_indexes.down.sql"},
+		{"0064_postgres_fts_cjk_trgm.sql", "0064_postgres_fts_cjk_trgm.down.sql"},
 	} {
-		if err := db.Exec(script.sql).Error; err != nil {
-			t.Fatalf("migration %s failed: %v", script.name, err)
+		upSQL, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", "postgres", mig.upFile))
+		if err != nil {
+			t.Fatalf("read %s: %v", mig.upFile, err)
+		}
+		downSQL, err := os.ReadFile(filepath.Join("..", "..", "..", "migrations", "postgres", mig.downFile))
+		if err != nil {
+			t.Fatalf("read %s: %v", mig.downFile, err)
+		}
+		for _, script := range []struct {
+			name string
+			sql  string
+		}{
+			{mig.upFile + ":up-1", string(upSQL)},
+			{mig.upFile + ":up-idempotent", string(upSQL)},
+			{mig.downFile + ":down", string(downSQL)},
+			{mig.upFile + ":up-2", string(upSQL)},
+		} {
+			if err := db.Exec(script.sql).Error; err != nil {
+				t.Fatalf("migration %s failed: %v", script.name, err)
+			}
 		}
 	}
 
@@ -613,6 +625,22 @@ func TestPostgresFTSSearcherLivePostgres17(t *testing.T) {
 		plan = strings.Join(planLines, "\n")
 		if !strings.Contains(plan, "knowledge_index_records_fts_simple_gin_idx") {
 			t.Fatalf("expected planner to use knowledge_index_records_fts_simple_gin_idx, got:\n%s", plan)
+		}
+		planLines = nil
+		if err := tx.Raw(`EXPLAIN SELECT id FROM chunks WHERE lower(content) LIKE '%企业知识库%' ESCAPE '\'`).Pluck("QUERY PLAN", &planLines).Error; err != nil {
+			return err
+		}
+		plan = strings.Join(planLines, "\n")
+		if !strings.Contains(plan, "chunks_content_trgm_idx") {
+			t.Fatalf("expected planner to use chunks_content_trgm_idx, got:\n%s", plan)
+		}
+		planLines = nil
+		if err := tx.Raw(`EXPLAIN SELECT id FROM knowledge_index_records WHERE lower(content) LIKE '%企业知识库%' ESCAPE '\'`).Pluck("QUERY PLAN", &planLines).Error; err != nil {
+			return err
+		}
+		plan = strings.Join(planLines, "\n")
+		if !strings.Contains(plan, "knowledge_index_content_trgm_idx") {
+			t.Fatalf("expected planner to use knowledge_index_content_trgm_idx, got:\n%s", plan)
 		}
 		return nil
 	}); err != nil {
@@ -697,16 +725,108 @@ func TestBuildFTSScoreAndMatchBoundsCJKPredicatesTo16(t *testing.T) {
 		t.Fatalf("extractFTSTerms returned %d CJK terms, want %d", len(cjkTerms), maxBM25QueryTerms)
 	}
 	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatch("c.content", nil, cjkTerms)
-	matchPreds := strings.Count(matchExpr, "strpos(lower(c.content), ?) > 0")
-	scorePreds := strings.Count(scoreExpr, "strpos(lower(c.content), ?) > 0")
+	matchPreds := strings.Count(matchExpr, `lower(c.content) LIKE ? ESCAPE '\'`)
+	scorePreds := strings.Count(scoreExpr, `lower(c.content) LIKE ? ESCAPE '\'`)
 	if matchPreds > maxPostgresFTSCJKTerms || scorePreds > maxPostgresFTSCJKTerms {
-		t.Fatalf("expected <= %d CJK strpos predicates, got match=%d score=%d", maxPostgresFTSCJKTerms, matchPreds, scorePreds)
+		t.Fatalf("expected <= %d CJK LIKE predicates, got match=%d score=%d", maxPostgresFTSCJKTerms, matchPreds, scorePreds)
 	}
 	if len(matchArgs) != maxPostgresFTSCJKTerms || len(scoreArgs) != maxPostgresFTSCJKTerms {
 		t.Fatalf("expected %d CJK args, got match=%d score=%d", maxPostgresFTSCJKTerms, len(matchArgs), len(scoreArgs))
 	}
-	// Whole CJK run (> 2 runes) must be prioritized first.
-	if matchArgs[0] != cjkTerms[0] {
-		t.Fatalf("expected whole CJK run %q prioritized first, got %v", cjkTerms[0], matchArgs[0])
+	// Whole CJK run (> 2 runes) must be prioritized first (wrapped in LIKE %...%).
+	wantFirst := escapeLikeContains(cjkTerms[0])
+	if matchArgs[0] != wantFirst {
+		t.Fatalf("expected whole CJK run %q prioritized first, got %v", wantFirst, matchArgs[0])
+	}
+}
+
+func TestEscapeLikeContainsEscapesWildcards(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"数据库", "%数据库%"},
+		{"100%_test", `%100\%\_test%`},
+		{`path\to\file`, `%path\\to\\file%`},
+		{`\%_知识库_%`, `%\\\%\_知识库\_\%%`},
+	}
+	for _, tc := range cases {
+		if got := escapeLikeContains(tc.in); got != tc.want {
+			t.Fatalf("escapeLikeContains(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatch("c.content", nil, []string{`50%_折扣\测试`})
+	if !strings.Contains(scoreExpr, `ESCAPE '\'`) || !strings.Contains(matchExpr, `ESCAPE '\'`) {
+		t.Fatalf("expected ESCAPE clause in score/match: score=%s match=%s", scoreExpr, matchExpr)
+	}
+	want := `%50\%\_折扣\\测试%`
+	if !reflect.DeepEqual(scoreArgs, []any{want}) || !reflect.DeepEqual(matchArgs, []any{want}) {
+		t.Fatalf("escaped wildcard args = (score:%v, match:%v), want [%q]", scoreArgs, matchArgs, want)
+	}
+}
+
+func TestPostgresFTSSearcherSQLiteCJKAndWildcardEscaping(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	ddl := []string{
+		`CREATE TABLE knowledge_bases (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, acl_version INTEGER NOT NULL DEFAULT 1)`,
+		`CREATE TABLE documents (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, knowledge_base_id TEXT NOT NULL, status TEXT NOT NULL, latest_version_id TEXT, folder_id TEXT, deleted_at TEXT, source_acl_enforced INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE document_versions (id TEXT PRIMARY KEY, document_id TEXT NOT NULL, tenant_id TEXT NOT NULL)`,
+		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, knowledge_base_id TEXT NOT NULL, document_version_id TEXT NOT NULL, parent_id TEXT, ordinal INTEGER NOT NULL DEFAULT 0, content TEXT NOT NULL, content_hash TEXT NOT NULL DEFAULT '', heading_path TEXT NOT NULL DEFAULT '', page_number INTEGER NOT NULL DEFAULT 0, source_path TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, current_revision INTEGER NOT NULL DEFAULT 1)`,
+		`CREATE TABLE wiki_pages (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, knowledge_base_id TEXT NOT NULL, status TEXT NOT NULL, published_version_id TEXT)`,
+		`CREATE TABLE knowledge_index_records (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, knowledge_base_id TEXT NOT NULL, wiki_page_id TEXT NOT NULL, wiki_page_version_id TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, acl_version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'ACTIVE')`,
+	}
+	for _, stmt := range ddl {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatalf("sqlite ddl: %v", err)
+		}
+	}
+	seed := []string{
+		`INSERT INTO knowledge_bases VALUES ('kb1', 't1', 1)`,
+		`INSERT INTO documents VALUES ('d1', 't1', 'kb1', 'EVIDENCE_READY', 'dv1', '', NULL, 0), ('d2', 't1', 'kb1', 'EVIDENCE_READY', 'dv2', '', NULL, 0)`,
+		`INSERT INTO document_versions VALUES ('dv1', 'd1', 't1'), ('dv2', 'd2', 't1')`,
+		`INSERT INTO chunks VALUES
+			('c-full', 't1', 'kb1', 'dv1', 'p1', 1, '企业知识库全文检索架构设计', 'h1', '架构', 1, 'a.md', 'EVIDENCE_READY', 1),
+			('c-partial', 't1', 'kb1', 'dv2', 'p2', 1, '普通文档仅提及知识管理', 'h2', '其他', 1, 'b.md', 'EVIDENCE_READY', 1),
+			('c-literal', 't1', 'kb1', 'dv1', 'p1', 2, '折扣率 50%_测试\目录', 'h3', '符号', 2, 'c.md', 'EVIDENCE_READY', 1),
+			('c-nonlit', 't1', 'kb1', 'dv2', 'p2', 2, '折扣率 509X测试X目录', 'h4', '符号', 2, 'd.md', 'EVIDENCE_READY', 1)`,
+		`INSERT INTO wiki_pages VALUES ('wp1', 't1', 'kb1', 'PUBLISHED', 'wpv1')`,
+		`INSERT INTO knowledge_index_records VALUES ('kir1', 't1', 'kb1', 'wp1', 'wpv1', '知识库检索', '企业知识库全文检索方案', 1, 'ACTIVE')`,
+	}
+	for _, stmt := range seed {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatalf("sqlite seed: %v", err)
+		}
+	}
+
+	searcher := NewPostgresFTSSearcher(db)
+	hits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "知识库检索", TopK: 5,
+	})
+	if err != nil {
+		t.Fatalf("sqlite CJK SearchKeyword: %v", err)
+	}
+	if len(hits) != 2 || hits[0].ChunkID != "c-full" || hits[0].Score <= hits[1].Score {
+		t.Fatalf("expected c-full ranked above c-partial, got %+v", hits)
+	}
+
+	khits, err := searcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb1", "知识库检索", 5)
+	if err != nil || len(khits) != 1 || khits[0].PageID != "wp1" || khits[0].Score <= 0 {
+		t.Fatalf("sqlite CJK SearchKnowledgeKeyword = (%+v, %v)", khits, err)
+	}
+
+	// Verify ESCAPE '\' treats %, _, and \ as literal characters in real SQL execution.
+	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatch("c.content", nil, []string{`50%_测试\目录`})
+	var matchedIDs []string
+	rawSQL := "SELECT c.id FROM chunks c WHERE (" + matchExpr + ") AND (" + scoreExpr + ") > 0 ORDER BY c.id ASC"
+	args := append(append([]any{}, matchArgs...), scoreArgs...)
+	if err := db.Raw(rawSQL, args...).Pluck("id", &matchedIDs).Error; err != nil {
+		t.Fatalf("sqlite escaped LIKE query: %v", err)
+	}
+	if !reflect.DeepEqual(matchedIDs, []string{"c-literal"}) {
+		t.Fatalf("wildcard escaping failed: matched %v, want [c-literal] only", matchedIDs)
 	}
 }

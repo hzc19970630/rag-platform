@@ -712,7 +712,7 @@ func TestValidateWorkerChecksEmbeddingAndChunk(t *testing.T) {
 
 func TestChunkConfigDefaults(t *testing.T) {
 	cfg := LoadFrom(func(string) (string, bool) { return "", false })
-	if cfg.Chunk.Size != 900 || cfg.Chunk.Overlap != 120 {
+	if cfg.Chunk.Size != 900 || cfg.Chunk.Overlap != 120 || cfg.Chunk.Strategy != "marker_aware_window" {
 		t.Fatalf("unexpected defaults: %+v", cfg.Chunk)
 	}
 	if len(cfg.Chunk.Markers) == 0 {
@@ -725,6 +725,7 @@ func TestChunkConfigDefaults(t *testing.T) {
 
 func TestChunkConfigReadsOverrides(t *testing.T) {
 	env := map[string]string{
+		"CHUNK_STRATEGY": "token_aware",
 		"CHUNK_SIZE":     "512",
 		"CHUNK_OVERLAP":  "50",
 		"CHUNK_MIN_SIZE": "20",
@@ -733,8 +734,11 @@ func TestChunkConfigReadsOverrides(t *testing.T) {
 		"CHUNK_SPLIT_MARKERS": `\n\n,\n,。`,
 	}
 	cfg := LoadFrom(func(key string) (string, bool) { value, ok := env[key]; return value, ok })
-	if cfg.Chunk.Size != 512 || cfg.Chunk.Overlap != 50 || cfg.Chunk.MinSize != 20 {
+	if cfg.Chunk.Strategy != "token_aware" || cfg.Chunk.Size != 512 || cfg.Chunk.Overlap != 50 || cfg.Chunk.MinSize != 20 {
 		t.Fatalf("unexpected overrides: %+v", cfg.Chunk)
+	}
+	if !cfg.ChunkingTier().Explicit["strategy"] {
+		t.Fatalf("expected strategy to be marked explicit in ChunkingTier")
 	}
 	if len(cfg.Chunk.Markers) != 3 {
 		t.Fatalf("expected 3 markers, got %v", cfg.Chunk.Markers)
@@ -754,6 +758,7 @@ func TestChunkConfigAllowsZeroOverlap(t *testing.T) {
 
 func TestChunkConfigRejectsInvalidRanges(t *testing.T) {
 	cases := []map[string]string{
+		{"CHUNK_STRATEGY": "invalid_strategy"},
 		{"CHUNK_SIZE": "0"},
 		{"CHUNK_SIZE": "100", "CHUNK_OVERLAP": "100"},
 		{"CHUNK_SIZE": "100", "CHUNK_MIN_SIZE": "150"},

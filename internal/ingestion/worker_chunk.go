@@ -203,6 +203,17 @@ type plannedChunk struct {
 func planBlockChunks(block DocumentBlock, asset models.TableAsset, indexMode string, chunker Chunker, emittedSummary map[string]bool, coverage *chunkCoverage) []plannedChunk {
 	info, isTable := tableMetaFor(block)
 	if !isTable {
+		if blockChunker, ok := chunker.(BlockChunker); ok {
+			parts := blockChunker.SplitBlock(block)
+			planned := make([]plannedChunk, 0, len(parts))
+			for _, content := range parts {
+				cleaned := cleanBlockChunkContent(block, content)
+				if cleaned != "" {
+					planned = append(planned, plannedChunk{content: cleaned, role: IndexRoleBoth})
+				}
+			}
+			return planned
+		}
 		parts := chunker.Split(block.Text)
 		planned := make([]plannedChunk, 0, len(parts))
 		for _, content := range parts {
@@ -215,6 +226,20 @@ func planBlockChunks(block DocumentBlock, asset models.TableAsset, indexMode str
 		return planSummaryOnlyTableChunks(block, asset, info, emittedSummary, coverage)
 	}
 	return planFullTableChunks(block, asset, info, indexMode, chunker, emittedSummary, coverage)
+}
+
+// cleanBlockChunkContent preserves fenced code block formatting and multiline
+// breadcrumbs emitted by a BlockChunker while normalizing plain single-line
+// prose chunks cleanly.
+func cleanBlockChunkContent(block DocumentBlock, content string) string {
+	normalized := normalizeNewlines(content)
+	if block.Kind == "code" || containsCodeFence(normalized) {
+		return trimOuterBlankLines(normalized)
+	}
+	if strings.Contains(normalized, "\n") || strings.HasPrefix(block.SourcePath, "ocr:") {
+		return cleanMultilineText(normalized)
+	}
+	return cleanNormalizedBlockText(block, normalized)
 }
 
 func planSummaryOnlyTableChunks(block DocumentBlock, asset models.TableAsset, info tableMetaInfo, emittedSummary map[string]bool, coverage *chunkCoverage) []plannedChunk {
@@ -290,38 +315,60 @@ func (w *PipelineWorker) resolveChunker(ctx context.Context, tenantID, knowledge
 
 // coalesceShortParagraphBlocks merges consecutive short sibling paragraph
 // blocks that share the same PageNumber, HeadingPath, and OCR provenance up to
-// the chunker's target ChunkSize, preventing one-line fragmentation without
-// crossing page, section, or non-paragraph block boundaries.
+// the chunker's target budget (TargetTokens for TokenBudgetChunker, or
+// ChunkSize in runes for SizedChunker), preventing one-line fragmentation
+// without crossing page, section, or non-paragraph block boundaries.
 func coalesceShortParagraphBlocks(blocks []DocumentBlock, chunker Chunker) []DocumentBlock {
-	sized, ok := chunker.(SizedChunker)
-	if !ok || sized.ChunkSize() <= 0 || len(blocks) <= 1 {
+	if len(blocks) <= 1 || chunker == nil {
 		return blocks
 	}
-	maxRunes := sized.ChunkSize()
 	const sep = "\n\n"
-	sepRunes := len([]rune(sep))
-
 	isMergeableParagraph := func(b DocumentBlock) bool {
 		return b.Kind == "paragraph" && b.Table == nil && strings.TrimSpace(b.Text) != ""
 	}
-	canMerge := func(cur, next DocumentBlock, curRunes, nextRunes int) bool {
+	sameScope := func(cur, next DocumentBlock) bool {
 		if !isMergeableParagraph(cur) || !isMergeableParagraph(next) {
 			return false
 		}
 		if cur.PageNumber != next.PageNumber || cur.HeadingPath != next.HeadingPath {
 			return false
 		}
-		if strings.HasPrefix(cur.SourcePath, "ocr:") != strings.HasPrefix(next.SourcePath, "ocr:") {
-			return false
-		}
-		return curRunes+sepRunes+nextRunes <= maxRunes
+		return strings.HasPrefix(cur.SourcePath, "ocr:") == strings.HasPrefix(next.SourcePath, "ocr:")
 	}
+
+	if tokenChunker, ok := chunker.(TokenBudgetChunker); ok && tokenChunker.TargetTokens() > 0 {
+		maxTokens := tokenChunker.TargetTokens()
+		out := make([]DocumentBlock, 0, len(blocks))
+		curTokens := 0
+		for _, block := range blocks {
+			nextTokens := EstimateTokens(block.Text)
+			if len(out) > 0 && sameScope(out[len(out)-1], block) && curTokens+1+nextTokens <= maxTokens {
+				last := &out[len(out)-1]
+				last.Text += sep + block.Text
+				if block.EndOffset > last.EndOffset {
+					last.EndOffset = block.EndOffset
+				}
+				curTokens = EstimateTokens(last.Text)
+				continue
+			}
+			out = append(out, block)
+			curTokens = nextTokens
+		}
+		return out
+	}
+
+	sized, ok := chunker.(SizedChunker)
+	if !ok || sized.ChunkSize() <= 0 {
+		return blocks
+	}
+	maxRunes := sized.ChunkSize()
+	sepRunes := len([]rune(sep))
 
 	out := make([]DocumentBlock, 0, len(blocks))
 	curRunes := 0
 	for _, block := range blocks {
 		nextRunes := len([]rune(block.Text))
-		if len(out) > 0 && canMerge(out[len(out)-1], block, curRunes, nextRunes) {
+		if len(out) > 0 && sameScope(out[len(out)-1], block) && curRunes+sepRunes+nextRunes <= maxRunes {
 			last := &out[len(out)-1]
 			last.Text += sep + block.Text
 			if block.EndOffset > last.EndOffset {

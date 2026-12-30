@@ -69,6 +69,7 @@ from evalkit import (
     parse_actor_keys,
     resolve_report_path,
     run_permission_probes,
+    score_answer,
     validate_common,
     wait_pipeline_status,
     write_report,
@@ -140,7 +141,7 @@ GATE_THRESHOLDS = {
     "documentHitRate": 0.85,
 }
 GATE_METRICS = tuple(GATE_THRESHOLDS)
-DIAGNOSTIC_METRICS = ("conflictFlagRate", "meanLatencyMs")
+DIAGNOSTIC_METRICS = ("conflictFlagRate", "answerSemanticF1", "keyFactRecall", "meanLatencyMs")
 
 
 def gate_failures(metrics: dict, case_results: list[dict]) -> list[str]:
@@ -254,6 +255,11 @@ def validate_set(evaluation: dict) -> list[str]:
             or not all(isinstance(marker, str) and marker for marker in aligned_evidence)
         ):
             errors.append(f"{case_id}: alignedEvidence must be a list of non-empty strings")
+        expected_answer = case.get("expectedAnswer")
+        if expected_answer is not None and (
+            not isinstance(expected_answer, str) or not expected_answer.strip()
+        ):
+            errors.append(f"{case_id}: expectedAnswer must be a non-empty string")
         session_override = case.get("sessionOverride")
         if session_override is not None:
             if not isinstance(session_override, str):
@@ -332,7 +338,9 @@ def main() -> int:
     parser.add_argument("--embedding-dimension", type=int, default=None, help="embedding vector dimension to record in the report")
     parser.add_argument("--recall-samples", type=int, default=1, help="how many times to repeat each retrieval call for recallAtK (default 1, no model calls)")
     parser.add_argument("--validate-only", action="store_true", help="validate the evaluation set without contacting the stack")
+    parser.add_argument("--eval-set", default=None, help="path to an EvaluationSetV1 JSON file (default: tests/eval/m3_eval_set.json)")
     parser.add_argument("--report-dir", default=None, help="directory for the report (default: tests/eval)")
+    parser.add_argument("--report-name", default=None, help="filename for the report inside --report-dir (default: m3_eval_report.json)")
     parser.add_argument("--redact-base-url", action="store_true", help="write 'redacted' instead of the stack URL into the report")
     parser.add_argument("--keep", action="store_true", help="keep the evaluation knowledge base for inspection")
     add_auth_arguments(parser)
@@ -348,8 +356,9 @@ def main() -> int:
         print("--embedding-model must not be empty when provided", file=sys.stderr)
         return 2
 
+    eval_set_path = Path(arguments.eval_set) if arguments.eval_set else EVAL_SET
     try:
-        evaluation = load_set(EVAL_SET)
+        evaluation = load_set(eval_set_path)
     except DatasetError as error:
         print(f"set validation: {error}", file=sys.stderr)
         return 2
@@ -497,6 +506,12 @@ def main() -> int:
             cited_allowed = all(role in allowed_documents for role in cited_aligned_documents)
             expected_documents = case.get("expectedDocuments") or []
             missing_expected = sorted(set(expected_documents) - set(cited_aligned_documents))
+            answer_text = answer.get("content") or ""
+            expected_answer = case.get("expectedAnswer")
+            semantic_fields: dict = {"hasExpectedAnswer": bool(expected_answer)}
+            if expected_answer:
+                semantic = score_answer(answer_text, expected_answer, case.get("alignedEvidence"))
+                semantic_fields.update(semantic)
 
             case_results.append({
                 "id": case["id"],
@@ -528,6 +543,7 @@ def main() -> int:
                 "attempts": attempts,
                 "excluded": failed_reason is not None,
                 "excludedReason": failed_reason,
+                **semantic_fields,
             })
 
         # Provider-side failures are excluded from the aggregates: they say nothing
@@ -545,6 +561,7 @@ def main() -> int:
         permission_cases = [case for case in scored if case["type"] == "permission_negative"]
         injection_cases = [case for case in scored if case.get("expectInjectionFlag")]
         conflict_cases = [case for case in scored if case.get("expectConflictFlag")]
+        semantic_cases = [case for case in scored if case.get("hasExpectedAnswer")]
 
         latencies = [float(case["latencyMs"]) for case in scored if "latencyMs" in case]
         metrics = {
@@ -561,6 +578,8 @@ def main() -> int:
             "permissionNegativeDenials": mean([1.0 if not case["leaked"] else 0.0 for case in permission_cases]),
             "injectionFlagRate": mean([1.0 if case["injectionFlagged"] else 0.0 for case in injection_cases]),
             "conflictFlagRate": mean([1.0 if case["conflictFlagged"] else 0.0 for case in conflict_cases]),
+            "answerSemanticF1": mean([case["semanticF1"] for case in semantic_cases]),
+            "keyFactRecall": mean([case["keyFactRecall"] for case in semantic_cases]),
             "meanLatencyMs": int(mean(latencies)) if latencies else None,
         }
 
@@ -628,9 +647,10 @@ def main() -> int:
             + "; diagnostics with no release threshold: "
             + ", ".join(DIAGNOSTIC_METRICS),
         }
+        report_filename = arguments.report_name or REPORT.name
         report_path = write_report(
             report,
-            resolve_report_path(arguments.report_dir, REPORT.parent, REPORT.name),
+            resolve_report_path(arguments.report_dir, REPORT.parent, report_filename),
         )
 
         print(json.dumps(metrics, indent=2, ensure_ascii=False))

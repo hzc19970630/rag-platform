@@ -21,8 +21,9 @@ import (
 // Latin/alphanumeric terms use `to_tsvector('simple', ...) @@ to_tsquery('simple', ?)`
 // with `ts_rank_cd(...)` (backed by the GIN expression indexes in migration 0063).
 // CJK runs, which PostgreSQL's built-in `'simple'` tokenizer does not segment,
-// are matched and scored via weighted `strpos(lower(...), ?)` disjunctions over
-// the whole run and its bigrams.
+// are matched and scored via weighted `lower(...) LIKE ? ESCAPE '\'` disjunctions
+// over the whole run and its bigrams (accelerated by the `pg_trgm` GIN indexes
+// in migration 0064 and portable to SQLite tests).
 type PostgresFTSSearcher struct {
 	db *gorm.DB
 }
@@ -212,7 +213,7 @@ func (s *PostgresFTSSearcher) SearchKnowledgeKeyword(ctx context.Context, tenant
 
 // extractFTSTerms partitions user input into sanitized Latin/alphanumeric terms
 // (suitable for PostgreSQL `to_tsquery('simple', ...)`) and CJK runs/bigrams
-// (suitable for `strpos(lower(...), ?)`). Mixed tokens such as "PostgreSQL数据库"
+// (suitable for `lower(...) LIKE ? ESCAPE '\'`). Mixed tokens such as "PostgreSQL数据库"
 // are split along script boundaries so Latin words are never fragmented into
 // 2-character ASCII bigrams.
 func extractFTSTerms(query string) (latinTerms, cjkTerms []string) {
@@ -319,8 +320,8 @@ func sanitizeTSQueryLexeme(term string) string {
 
 const maxPostgresFTSCJKTerms = 16
 
-// boundFTSCJKTerms caps the number of CJK strpos predicates emitted into SQL
-// so long CJK queries do not evaluate 64 redundant strpos scans per row.
+// boundFTSCJKTerms caps the number of CJK LIKE predicates emitted into SQL
+// so long CJK queries do not evaluate 64 redundant substring scans per row.
 // Whole CJK runs (> 2 runes, 2x weight) are kept first, followed by evenly
 // distributed bigrams spanning the query.
 func boundFTSCJKTerms(cjkTerms []string, limit int) []string {
@@ -369,6 +370,24 @@ func boundFTSCJKTerms(cjkTerms []string, limit int) []string {
 	return selected
 }
 
+// escapeLikeContains wraps term in SQL LIKE substring wildcards (`%term%`)
+// while escaping literal backslash, percent, and underscore characters for use
+// with `ESCAPE '\'`.
+func escapeLikeContains(term string) string {
+	var b strings.Builder
+	b.Grow(len(term) + 2)
+	b.WriteByte('%')
+	for _, r := range term {
+		switch r {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
 // buildFTSScoreAndMatch builds parameterized score and WHERE predicate SQL
 // fragments for contentCol (strictly a trusted internal column reference such
 // as "c.content" or "k.content").
@@ -396,11 +415,12 @@ func buildFTSScoreAndMatch(contentCol string, latinTerms, cjkTerms []string) (sc
 				weight = 2.0
 			}
 			totalWeight += weight
-			cjkCaseParts = append(cjkCaseParts, fmt.Sprintf("CASE WHEN strpos(lower(%s), ?) > 0 THEN %.1f ELSE 0.0 END", contentCol, weight))
-			scoreArgs = append(scoreArgs, term)
+			pattern := escapeLikeContains(term)
+			cjkCaseParts = append(cjkCaseParts, fmt.Sprintf(`CASE WHEN lower(%s) LIKE ? ESCAPE '\' THEN %.1f ELSE 0.0 END`, contentCol, weight))
+			scoreArgs = append(scoreArgs, pattern)
 
-			matchParts = append(matchParts, fmt.Sprintf("strpos(lower(%s), ?) > 0", contentCol))
-			matchArgs = append(matchArgs, term)
+			matchParts = append(matchParts, fmt.Sprintf(`lower(%s) LIKE ? ESCAPE '\'`, contentCol))
+			matchArgs = append(matchArgs, pattern)
 		}
 		scoreParts = append(scoreParts, fmt.Sprintf("((%s) / %.1f)", strings.Join(cjkCaseParts, " + "), totalWeight))
 	}

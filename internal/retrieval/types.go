@@ -6,6 +6,8 @@ package retrieval
 
 import (
 	"encoding/json"
+
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 )
 
 const (
@@ -23,14 +25,14 @@ const (
 	ModeHybrid   = "hybrid"
 
 	// Channel labels recorded on candidates for diagnostics and evaluation.
-	ChannelVector   = "vector"
-	ChannelKeyword  = "keyword"
+	ChannelVector   = ports.ChannelVector
+	ChannelKeyword  = ports.ChannelKeyword
 	ChannelWiki     = "wiki"
 	ChannelRelation = "relation"
 	ChannelBoth     = "both"
-	ChannelParent   = "parent"
-	ChannelNeighbor = "neighbor"
-	ChannelReranked = "reranked"
+	ChannelParent   = ports.ChannelParent
+	ChannelNeighbor = ports.ChannelNeighbor
+	ChannelReranked = ports.ChannelReranked
 
 	EvidenceKindRow      = "table_row"
 	EvidenceKindSummary  = "table_summary"
@@ -59,10 +61,12 @@ type QueryPlan struct {
 	RerankEnabled             bool     `json:"rerankEnabled"`
 	// Channels and Fusion make the plan executable: the executor runs exactly
 	// these recall channels and applies the named fusion strategy.
-	Channels             []string `json:"channels,omitempty"`
-	Fusion               string   `json:"fusion,omitempty"`
-	RequiredCapabilities []string `json:"requiredCapabilities"`
-	Params               Params   `json:"params"`
+	Channels             []string           `json:"channels,omitempty"`
+	Fusion               string             `json:"fusion,omitempty"`
+	QueryProfile         QueryProfile       `json:"queryProfile,omitempty"`
+	ChannelWeights       map[string]float64 `json:"channelWeights,omitempty"`
+	RequiredCapabilities []string           `json:"requiredCapabilities"`
+	Params               Params             `json:"params"`
 	// HistoryTurns records how much conversation context was supplied. The
 	// content is never persisted in the plan.
 	HistoryTurns int `json:"historyTurns,omitempty"`
@@ -102,68 +106,10 @@ type Params struct {
 }
 
 // Hit is a single recall result as returned by a search adapter.
-type Hit struct {
-	ChunkID           string
-	ChunkRevision     int
-	DocumentID        string
-	DocumentVersionID string
-	KnowledgeBaseID   string
-	ParentID          string
-	Ordinal           int
-	Content           string
-	ContentHash       string
-	HeadingPath       string
-	PageNumber        int
-	SourcePath        string
-	Score             float64
-	Rank              int
-	Channel           string
-	// FusionKey optionally distinguishes derived recall hits (such as wiki pages
-	// or relation edges) from their underlying evidence ChunkID during RRF fusion
-	// and deduplication, preventing derived summaries from overwriting full chunk
-	// content while preserving the real ChunkID for authorization and citations.
-	FusionKey string
-	// SourceChunkIDs optionally lists every backing evidence chunk for a derived
-	// hit (such as a wiki page or relation edge synthesized from multiple chunks)
-	// so post-recall authorization re-checks enforce the intersection of all
-	// source permissions.
-	SourceChunkIDs []string
-}
+type Hit = ports.Hit
 
 // Candidate is a fused evidence candidate with per-channel provenance.
-type Candidate struct {
-	ChunkID           string   `json:"chunkId"`
-	FusionKey         string   `json:"-"`
-	SourceChunkIDs    []string `json:"sourceChunkIds,omitempty"`
-	ChunkRevision     int      `json:"chunkRevision,omitempty"`
-	DocumentID        string   `json:"documentId"`
-	DocumentVersionID string   `json:"documentVersionId"`
-	KnowledgeBaseID   string   `json:"knowledgeBaseId"`
-	ParentID          string   `json:"parentId,omitempty"`
-	Ordinal           int      `json:"ordinal"`
-	Content           string   `json:"content"`
-	ContentHash       string   `json:"contentHash"`
-	HeadingPath       string   `json:"headingPath"`
-	PageNumber        int      `json:"pageNumber"`
-	SourcePath        string   `json:"sourcePath"`
-	Score             float64  `json:"score"`
-	VectorRank        int      `json:"vectorRank,omitempty"`
-	KeywordRank       int      `json:"keywordRank,omitempty"`
-	VectorScore       float64  `json:"vectorScore,omitempty"`
-	KeywordScore      float64  `json:"keywordScore,omitempty"`
-	Channels          []string `json:"channels"`
-	RerankScore       *float64 `json:"rerankScore,omitempty"`
-	// EvidenceKind distinguishes exact table rows from table summaries and
-	// coverage markers. Summaries help locate a sheet but are not row evidence.
-	EvidenceKind string `json:"evidenceKind,omitempty"`
-	// TableAssetID/Sheet/RowStart/RowEnd identify tool-derived row evidence.
-	// The tool executor already enforced KB access, so citation re-checks skip
-	// chunk-level authorization for these candidates.
-	TableAssetID string `json:"tableAssetId,omitempty"`
-	Sheet        string `json:"sheet,omitempty"`
-	RowStart     int    `json:"rowStart,omitempty"`
-	RowEnd       int    `json:"rowEnd,omitempty"`
-}
+type Candidate = ports.Candidate
 
 type CoverageNotice struct {
 	DocumentID     string `json:"documentId"`

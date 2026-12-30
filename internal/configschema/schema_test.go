@@ -35,8 +35,15 @@ func TestDefaultsComeFromSchema(t *testing.T) {
 	if got := len(FieldsFor(DomainRetrieval)); got != 17 {
 		t.Fatalf("retrieval field count = %d", got)
 	}
-	if got := len(FieldsFor(DomainChunking)); got != 4 {
+	if got := len(FieldsFor(DomainChunking)); got != 5 {
 		t.Fatalf("chunking field count = %d", got)
+	}
+	if got := StringDefault("strategy"); got != ChunkStrategyMarkerAwareWindow {
+		t.Fatalf("chunking strategy default = %q, want %q", got, ChunkStrategyMarkerAwareWindow)
+	}
+	strategyField, ok := FieldByKey(DomainChunking, "strategy")
+	if !ok || strategyField.Kind != KindString || len(strategyField.Enum) != 3 {
+		t.Fatalf("strategy field metadata = %+v, ok=%v", strategyField, ok)
 	}
 	topK, _ := FieldByKey(DomainRetrieval, "top_k")
 	if topK.Impact != ImpactHot || topK.RebuildScope != RebuildNone || topK.Risk != RiskNormal {
@@ -97,6 +104,20 @@ func TestValidateChunkingRejectsRelations(t *testing.T) {
 	}
 	if err := Validate(DomainChunking, rawMap(t, map[string]any{"min_size": 900})); err == nil || !strings.Contains(err.Error(), "min_size must be smaller than size") {
 		t.Fatalf("partial min_size=900 must be rejected against default size 900, got %v", err)
+	}
+	for _, validStrategy := range []string{ChunkStrategyMarkerAwareWindow, ChunkStrategyTokenAware, ChunkStrategyHierarchical} {
+		if err := Validate(DomainChunking, rawMap(t, map[string]any{"strategy": validStrategy})); err != nil {
+			t.Fatalf("strategy %q rejected: %v", validStrategy, err)
+		}
+	}
+	if err := Validate(DomainChunking, rawMap(t, map[string]any{"strategy": "unknown_strategy"})); err == nil || !strings.Contains(err.Error(), "strategy must be one of") {
+		t.Fatalf("unknown strategy error = %v", err)
+	}
+	if err := Validate(DomainChunking, rawMap(t, map[string]any{"strategy": 42})); err == nil || !strings.Contains(err.Error(), "strategy must be a string") {
+		t.Fatalf("non-string strategy error = %v", err)
+	}
+	if defaults := DefaultValuesFor(DomainChunking); defaults["strategy"] != ChunkStrategyMarkerAwareWindow {
+		t.Fatalf("DefaultValuesFor(chunking)[strategy] = %v", defaults["strategy"])
 	}
 }
 

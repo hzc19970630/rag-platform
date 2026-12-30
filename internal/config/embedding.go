@@ -14,6 +14,9 @@ import (
 // values does not require a rebuild; already-ingested documents keep their
 // chunks until they are explicitly reprocessed.
 type ChunkConfig struct {
+	// Strategy selects the chunking algorithm: marker_aware_window (default),
+	// token_aware, or hierarchical.
+	Strategy string
 	// Size is the target maximum chunk length in runes.
 	Size int
 	// Overlap is how many runes each child chunk shares with its predecessor.
@@ -26,12 +29,16 @@ type ChunkConfig struct {
 }
 
 func (c ChunkConfig) Validate() error {
-	return configschema.ValidateNative(configschema.DomainChunking, map[string]any{
+	values := map[string]any{
 		"size":          c.Size,
 		"overlap":       c.Overlap,
 		"min_size":      c.MinSize,
 		"split_markers": c.Markers,
-	})
+	}
+	if strings.TrimSpace(c.Strategy) != "" {
+		values["strategy"] = c.Strategy
+	}
+	return configschema.ValidateNative(configschema.DomainChunking, values)
 }
 
 // EmbeddingConfig describes the embedding model used by the ingest pipeline.

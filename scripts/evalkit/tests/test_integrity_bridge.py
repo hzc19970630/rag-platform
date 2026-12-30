@@ -18,6 +18,11 @@ from scripts.evalkit.test_integrity import (  # noqa: E402, F401
     LegacyCheckedInSetsAuditTests,
     RealisticSuiteIntegrityTests,
 )
+from scripts.evalkit.test_semantic import (  # noqa: E402, F401
+    M3EvalSemanticCompatibilityTests,
+    SemanticScoringTests,
+    SemanticTokenizerTests,
+)
 
 if __name__ == "__main__":
     unittest.main()

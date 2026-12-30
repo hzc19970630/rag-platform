@@ -25,16 +25,21 @@ const SchemaVersion = "TenantConfigurationV1"
 // ChunkPolicy mirrors the deployment chunking values without importing the
 // config loader into this domain.
 type ChunkPolicy struct {
-	Size    int
-	Overlap int
-	MinSize int
-	Markers []string
+	Strategy string
+	Size     int
+	Overlap  int
+	MinSize  int
+	Markers  []string
 }
 
 func (p ChunkPolicy) Validate() error {
-	return configschema.ValidateNative(configschema.DomainChunking, map[string]any{
+	values := map[string]any{
 		"size": p.Size, "overlap": p.Overlap, "min_size": p.MinSize, "split_markers": p.Markers,
-	})
+	}
+	if strings.TrimSpace(p.Strategy) != "" {
+		values["strategy"] = p.Strategy
+	}
+	return configschema.ValidateNative(configschema.DomainChunking, values)
 }
 
 // Deployment is the read-only deployment tier handed in by the composition
@@ -306,6 +311,7 @@ func (s *Service) domainView(domain string, deployment configschema.Tier, tenant
 }
 
 type chunkingOverride struct {
+	Strategy     *string   `json:"strategy,omitempty"`
 	Size         *int      `json:"size,omitempty"`
 	Overlap      *int      `json:"overlap,omitempty"`
 	MinSize      *int      `json:"min_size,omitempty"`
@@ -313,6 +319,9 @@ type chunkingOverride struct {
 }
 
 func (o chunkingOverride) Apply(base ChunkPolicy) ChunkPolicy {
+	if o.Strategy != nil {
+		base.Strategy = strings.TrimSpace(*o.Strategy)
+	}
 	if o.Size != nil {
 		base.Size = *o.Size
 	}
@@ -355,6 +364,9 @@ func normalizeRetrieval(values map[string]json.RawMessage) (retrieval.ParamsOver
 
 func (s *Service) effectiveDeploymentChunk() ChunkPolicy {
 	base := s.deployment.Chunk
+	if strings.TrimSpace(base.Strategy) == "" {
+		base.Strategy = configschema.StringDefault("strategy")
+	}
 	if base.Size <= 0 {
 		base.Size = configschema.IntDefault("size")
 		if base.Overlap == 0 {

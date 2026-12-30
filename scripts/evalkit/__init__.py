@@ -19,6 +19,15 @@ from .dataset import DatasetError, load_set, validate_common
 from .metrics import mean, percentile, rate
 from .probes import PERMISSION_PROBES, run_permission_probes
 from .report import base_url_for_report, resolve_report_path, write_report
+from .semantic import (
+    SemanticScore,
+    extract_key_facts,
+    normalize_answer_text,
+    score_answer,
+    score_key_fact_recall,
+    score_semantic_f1,
+    tokenize_bilingual,
+)
 from .stack import wait_document_ready, wait_for, wait_pipeline_status
 
 __all__ = [
@@ -32,18 +41,25 @@ __all__ = [
     "DatasetError",
     "IntegrityFinding",
     "PERMISSION_PROBES",
+    "SemanticScore",
     "add_auth_arguments",
     "base_url_for_report",
     "dev_headers",
     "evaluate_integrity",
+    "extract_key_facts",
     "load_set",
     "mean",
+    "normalize_answer_text",
     "parse_actor_keys",
     "parse_sse",
     "percentile",
     "rate",
     "resolve_report_path",
     "run_permission_probes",
+    "score_answer",
+    "score_key_fact_recall",
+    "score_semantic_f1",
+    "tokenize_bilingual",
     "validate_common",
     "validate_integrity_file",
     "wait_document_ready",

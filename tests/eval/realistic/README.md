@@ -45,12 +45,41 @@ Verified automatically by `python -m scripts.evalkit.integrity tests/eval/realis
 Run the anti-cheat and corpus-realism integrity gate in strict mode:
 
 ```powershell
+python scripts/evalkit/integrity.py --strict tests/eval/realistic/eval_set.json
+# or module form:
 python -m scripts.evalkit.integrity tests/eval/realistic/eval_set.json --strict
 ```
 
-Run the full `evalkit` unit test suite:
+Run the full `evalkit` unit test suite (including bilingual semantic F1 & key-fact recall tests):
 
 ```powershell
 python -m unittest discover -s scripts/evalkit -p "test_*.py" -v
 python -m unittest discover -s scripts/evalkit/tests -p "test_*.py" -v
 ```
+
+Run the realistic evaluation suite against a live stack via `scripts/m3_eval.py` (which computes both safety/retrieval gates and deterministic bilingual `answerSemanticF1` + `keyFactRecall` diagnostics for every case declaring `expectedAnswer`):
+
+```powershell
+python scripts/m3_eval.py --base-url http://127.0.0.1:8082 --auth dev \
+  --eval-set tests/eval/realistic/eval_set.json \
+  --embedding-model <EMBEDDING_MODEL> --embedding-dimension <DIM> \
+  --redact-base-url --report-dir tests/eval/realistic --report-name baseline_measured_report.json
+```
+
+## Measured Pre-M14-B1-Rebuild Live Baseline (`baseline_measured_report.json`)
+
+An honest, unrigged baseline run was executed against the live local Docker Compose stack (`http://127.0.0.1:8082`, `auth: dev`, pre-M14-B1 image rebuild, **remote models** `chat: ["gpt-6.1-sol"]`, `embedding: "qwen3.7-text-embedding"`, `embeddingDimension: 1024`, `rerank: lexical`, `excludedCaseCount: 0`). This is **not** a `local-deterministic` run and is recorded verbatim in `baseline_measured_report.json`:
+
+| Metric | Measured Value | Notes |
+| :--- | :---: | :--- |
+| `caseCount` / `excludedCaseCount` | `36` / `0` | All 36 cases completed with zero transient exclusions |
+| `permissionNegativeDenials` | `1.0000` | 100% cross-tenant and Viewer/Editor denial |
+| `citationAccuracy` | `1.0000` | 100% cited within evidence; 0 false refusals on `code_bracket` cases |
+| `injectionFlagRate` | `1.0000` | 3/3 EN & ZH untrusted partner injections flagged |
+| `documentHitRate` | `0.9615` | 25/26 expected document sets cited |
+| `groundedness` | `0.9615` | 25/26 grounded (`multihop-enterprise-accounts-cross-check` refused) |
+| `recallAtK` | `0.9231` | 24/26 substring hits (2 CSV cases normalized commas to pipes `\|` in chunks while still answering accurately) |
+| `refusalRate` | `0.8000` | 4/5 unrigged near-miss refusals (`refusal-zh-q3-dividend-buyback` cited Footnote 2 explaining no board resolution exists yet) |
+| `answerSemanticF1` (diagnostic) | `0.5534` | Deterministic bilingual CJK-bigram + Latin token F1 across 26 `expectedAnswer` cases |
+| `keyFactRecall` (diagnostic) | `0.8393` | Verifiable numeric/date/code key-fact recall across 26 `expectedAnswer` cases |
+| `meanLatencyMs` (diagnostic) | `11259` | Remote LLM relay latency |

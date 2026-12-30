@@ -10,6 +10,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -23,11 +24,7 @@ const (
 	maxAuditSQLRunes     = 2000
 )
 
-type TableFilter struct {
-	Column string `json:"column"`
-	Op     string `json:"op"`
-	Value  string `json:"value"`
-}
+type TableFilter = ports.TableFilter
 
 type TableQuery struct {
 	AssetID string        `json:"assetId"`
@@ -37,34 +34,19 @@ type TableQuery struct {
 	Limit   int           `json:"limit"`
 }
 
-type TableRowView struct {
-	RowNumber int               `json:"rowNumber"`
-	Cells     map[string]string `json:"cells"`
-}
+type TableRowView = ports.TableRowView
 
 // ColumnarTableQuery is the server-built filter plan sent to tablehouse. User
 // SQL is not part of P0.
-type ColumnarTableQuery struct {
-	Filters []TableFilter `json:"filters,omitempty"`
-	OrderBy string        `json:"orderBy,omitempty"`
-	Desc    bool          `json:"desc,omitempty"`
-	Limit   int           `json:"limit"`
-}
+type ColumnarTableQuery = ports.ColumnarTableQuery
 
 // ColumnarTableResult is the backend's answer. TotalRows comes from the sheet
 // manifest and is informational; the handler uses the asset metadata.
-type ColumnarTableResult struct {
-	Rows        []TableRowView
-	MatchedRows int
-	TotalRows   int
-}
+type ColumnarTableResult = ports.ColumnarTableResult
 
 // ColumnarTableReader executes filter plans and read-only SQL over the
 // Parquet copy.
-type ColumnarTableReader interface {
-	QueryTable(ctx context.Context, target TableMaterializeTarget, sheet string, query ColumnarTableQuery) (ColumnarTableResult, error)
-	RunTableSQL(ctx context.Context, target TableMaterializeTarget, sheet string, query ColumnarSQLQuery) (ColumnarSQLResult, error)
-}
+type ColumnarTableReader = ports.ColumnarTableReader
 
 // TableSQLQuery is a bounded, read-only statement over one materialized sheet.
 // The tablehouse analyzer rejects writes, multiple statements and unknown
@@ -77,10 +59,7 @@ type TableSQLQuery struct {
 	Limit   int    `json:"limit,omitempty"`
 }
 
-type TableSQLColumn struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-}
+type TableSQLColumn = ports.TableSQLColumn
 
 type TableSQLResult struct {
 	AssetID      string           `json:"assetId"`
@@ -95,21 +74,9 @@ type TableSQLResult struct {
 	ElapsedMs    int64            `json:"elapsedMs"`
 }
 
-type ColumnarSQLQuery struct {
-	SQL     string
-	Params  []any
-	Preview bool
-	Limit   int
-}
+type ColumnarSQLQuery = ports.ColumnarSQLQuery
 
-type ColumnarSQLResult struct {
-	Columns      []TableSQLColumn
-	Rows         [][]any
-	RowCount     int
-	ReturnedRows int
-	Truncated    bool
-	ElapsedMs    int64
-}
+type ColumnarSQLResult = ports.ColumnarSQLResult
 
 type TableQueryResult struct {
 	AssetID     string         `json:"assetId"`

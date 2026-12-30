@@ -21,7 +21,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .dataset import DatasetError, load_set, validate_common
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from scripts.evalkit.dataset import DatasetError, load_set, validate_common
+else:
+    from .dataset import DatasetError, load_set, validate_common
 
 REPORT_SCHEMA_VERSION = "EvalIntegrityReportV1"
 

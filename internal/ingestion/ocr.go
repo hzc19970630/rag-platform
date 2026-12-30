@@ -10,6 +10,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
+	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -103,18 +104,12 @@ type PageCoverageEntry struct {
 }
 
 // OfflineOCRResult holds one page's text recognized by a local CPU OCR engine.
-type OfflineOCRResult struct {
-	Text      string
-	Engine    string
-	ElapsedMS int
-}
+type OfflineOCRResult = ports.OfflineOCRResult
 
 // OfflineOCRRecognizer runs a pluggable, non-network CPU OCR engine (typically
 // inside the hardened docreader sandbox) as a pure-intranet OCR option or
 // fallback when no external VLM is configured or reachable (B42).
-type OfflineOCRRecognizer interface {
-	RecognizePage(ctx context.Context, page OCRPage, engine, languages string) (OfflineOCRResult, error)
-}
+type OfflineOCRRecognizer = ports.OfflineOCRRecognizer
 
 // OCRModelGovernance provides optional B41 budget checks, usage recording, and
 // fallback audit logging for vision OCR calls.

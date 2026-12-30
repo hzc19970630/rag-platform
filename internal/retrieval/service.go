@@ -458,6 +458,7 @@ func (s *Service) Retrieve(ctx context.Context, scope authz.AuthorizationScope, 
 	}
 
 	span.SetAttributes(
+		attribute.String("query.profile", string(plan.QueryProfile)),
 		attribute.Int("evidence.count", len(authorized)),
 		attribute.Int("evidence.dropped_by_authorization", dropped),
 		attribute.Int("evidence.dropped_duplicate_in_document", duplicates),

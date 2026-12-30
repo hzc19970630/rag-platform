@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -15,10 +16,15 @@ import (
 // way out, so neither is expected to hold a current embedding.
 var activeChildChunkStatuses = []string{StatusEmbedded, StatusEvidenceReady}
 
-// RebuildResult reports what a rebuild pass touched. Scanned counts every
-// active child chunk seen; Reembedded counts the ones that received a new
-// vector; Versions counts document versions whose evidence package was
-// refreshed.
+// RebuildResult reports what a legacy global rebuild pass touched. Scanned
+// counts every active child chunk seen; Reembedded counts the ones that
+// received a new vector; Versions counts document versions whose evidence
+// package was refreshed.
+//
+// Deprecated: Legacy global in-place re-embedding via cmd/embedctl is
+// deprecated. Use managed per-KB embedding migrations in
+// internal/embeddingmigration (POST /api/v1/knowledge-bases/:id/embedding-migrations)
+// for dual-write shadow indexing and zero-downtime cutover.
 type RebuildResult struct {
 	Scanned    int64
 	Reembedded int64
@@ -33,12 +39,18 @@ type chunkToEmbed struct {
 
 // RebuildEmbeddings re-embeds every active child chunk whose stored vector does
 // not match the configured model and dimension. It is the data half of the
-// managed dimension switch: the matching halfvec(N) index is created first, then
-// this runs, then VerifyEmbeddings confirms no old-dimension chunks remain.
+// legacy global dimension switch: the matching halfvec(N) index is created
+// first, then this runs, then VerifyEmbeddings confirms no old-dimension chunks
+// remain.
 //
 // Chunk status is preserved so a rebuilt chunk stays part of the same published
 // set; the affected evidence packages are refreshed in place so their
 // embedding_dimension metadata matches the new vectors.
+//
+// Deprecated: Global in-place re-embedding via cmd/embedctl is deprecated in
+// favor of managed per-KB embedding migrations in internal/embeddingmigration
+// (POST /api/v1/knowledge-bases/:id/embedding-migrations), which support
+// shadow vector indexing, resumable batching, and atomic cutover.
 func RebuildEmbeddings(ctx context.Context, db *gorm.DB, writer EvidenceIndexWriter, embedder Embedder, batchSize int) (RebuildResult, error) {
 	if embedder == nil {
 		return RebuildResult{}, fmt.Errorf("embedder is required")
@@ -51,6 +63,13 @@ func RebuildEmbeddings(ctx context.Context, db *gorm.DB, writer EvidenceIndexWri
 	}
 	dimension := embedder.Dimension()
 	model := embedder.Name()
+	slog.Warn("legacy_global_reembed_deprecated",
+		"operation", "RebuildEmbeddings",
+		"model", model,
+		"dimension", dimension,
+		"replacement_endpoint", "POST /api/v1/knowledge-bases/:id/embedding-migrations",
+		"replacement_package", "internal/embeddingmigration",
+	)
 	result := RebuildResult{}
 	if err := db.WithContext(ctx).Table("chunks").
 		Where("parent_id IS NOT NULL AND status IN ? AND COALESCE(index_role, '') <> ?", activeChildChunkStatuses, IndexRoleKeyword).
@@ -179,6 +198,10 @@ func rebuildKnowledgeBaseEmbeddings(ctx context.Context, db *gorm.DB, writer Evi
 // VerifyEmbeddings counts active child chunks that still carry a vector from a
 // different model or dimension. A non-zero result means retrieval would mix
 // incomparable vectors and the switch must not be completed.
+//
+// Deprecated: Legacy global embedding verification via cmd/embedctl is
+// deprecated. Use per-KB embedding migration verification via
+// internal/embeddingmigration (POST /api/v1/knowledge-bases/:id/embedding-migrations).
 func VerifyEmbeddings(ctx context.Context, db *gorm.DB, model string, dimension int) (int64, error) {
 	if dimension <= 0 {
 		return 0, fmt.Errorf("vector dimension must be a positive integer, got %d", dimension)
@@ -250,7 +273,17 @@ func projectChunks(rows []models.Chunk) []Chunk {
 // BackfillEmbeddingVariants copies the legacy chunk vectors into the variant
 // table. It is idempotent and batched: the upgrade sequence runs it once before
 // the new read path starts, and a resumed run skips rows already copied.
+//
+// Deprecated: Legacy global backfill via cmd/embedctl is retained only for
+// historical single-column upgrades. New embedding model transitions should use
+// per-KB embedding migrations in internal/embeddingmigration
+// (POST /api/v1/knowledge-bases/:id/embedding-migrations).
 func BackfillEmbeddingVariants(ctx context.Context, db *gorm.DB, batchSize int) (int64, error) {
+	slog.Warn("legacy_global_reembed_deprecated",
+		"operation", "BackfillEmbeddingVariants",
+		"replacement_endpoint", "POST /api/v1/knowledge-bases/:id/embedding-migrations",
+		"replacement_package", "internal/embeddingmigration",
+	)
 	if batchSize <= 0 {
 		batchSize = 1000
 	}

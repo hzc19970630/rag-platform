@@ -8,6 +8,7 @@ package configschema
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 )
@@ -64,11 +65,19 @@ const (
 	KindInt        Kind = "int"
 	KindFloat      Kind = "float"
 	KindBool       Kind = "bool"
+	KindString     Kind = "string"
 	KindStringList Kind = "string_list"
 )
 
+// Supported chunking strategies declared in the chunking config domain.
+const (
+	ChunkStrategyMarkerAwareWindow = "marker_aware_window"
+	ChunkStrategyTokenAware        = "token_aware"
+	ChunkStrategyHierarchical      = "hierarchical"
+)
+
 // Field is one business configuration parameter. Default is stored as raw JSON
-// so one declaration covers int, float, bool and string-list parameters.
+// so one declaration covers int, float, bool, string and string-list parameters.
 type Field struct {
 	Key            string          `json:"key"`
 	Domain         string          `json:"domain"`
@@ -78,6 +87,7 @@ type Field struct {
 	Min            *float64        `json:"min,omitempty"`
 	Max            *float64        `json:"max,omitempty"`
 	Step           *float64        `json:"step,omitempty"`
+	Enum           []string        `json:"enum,omitempty"`
 	UnitKey        string          `json:"unitKey,omitempty"`
 	ApplyMode      string          `json:"applyMode"`
 	Impact         string          `json:"impact"`
@@ -160,6 +170,7 @@ var fields = []Field{
 	{Key: "context_token_limit", Domain: DomainRetrieval, Group: "context", Kind: KindInt, Default: raw(3000), Min: ptr(1), Step: ptr(1), UnitKey: "retrieval.unitTokens", ApplyMode: ApplyNextRetrieval, Sensitivity: SensitivityNormal, LabelKey: "retrieval.context_token_limit"},
 	{Key: "max_per_document", Domain: DomainRetrieval, Group: "context", Kind: KindInt, Default: raw(3), Min: ptr(0), Max: ptr(50), Step: ptr(1), UnitKey: "retrieval.unitChunks", ApplyMode: ApplyNextRetrieval, Sensitivity: SensitivityNormal, LabelKey: "retrieval.max_per_document"},
 	// chunking
+	{Key: "strategy", Domain: DomainChunking, Group: "chunking", Kind: KindString, Default: raw(ChunkStrategyMarkerAwareWindow), Enum: []string{ChunkStrategyMarkerAwareWindow, ChunkStrategyTokenAware, ChunkStrategyHierarchical}, ApplyMode: ApplyNextIngest, Sensitivity: SensitivityNormal, LabelKey: "chunking.strategy"},
 	{Key: "size", Domain: DomainChunking, Group: "chunking", Kind: KindInt, Default: raw(900), Min: ptr(1), Step: ptr(1), UnitKey: "chunking.unitChars", ApplyMode: ApplyNextIngest, Sensitivity: SensitivityNormal, LabelKey: "chunking.size"},
 	{Key: "overlap", Domain: DomainChunking, Group: "chunking", Kind: KindInt, Default: raw(120), Min: ptr(0), Step: ptr(1), UnitKey: "chunking.unitChars", ApplyMode: ApplyNextIngest, Sensitivity: SensitivityNormal, LabelKey: "chunking.overlap"},
 	{Key: "min_size", Domain: DomainChunking, Group: "chunking", Kind: KindInt, Default: raw(0), Min: ptr(0), Step: ptr(1), UnitKey: "chunking.unitChars", ApplyMode: ApplyNextIngest, Sensitivity: SensitivityNormal, LabelKey: "chunking.minSize"},
@@ -243,6 +254,12 @@ func decodeDefault(field Field) any {
 			panic("configschema: " + field.Key + " is not a bool")
 		}
 		return value
+	case KindString:
+		var value string
+		if err := json.Unmarshal(field.Default, &value); err != nil {
+			panic("configschema: " + field.Key + " is not a string")
+		}
+		return value
 	case KindStringList:
 		var value []string
 		if err := json.Unmarshal(field.Default, &value); err != nil {
@@ -295,6 +312,14 @@ func BoolDefault(key string) bool {
 	var value bool
 	if err := json.Unmarshal(defaultOf(key), &value); err != nil {
 		panic("configschema: " + key + " is not a bool")
+	}
+	return value
+}
+
+func StringDefault(key string) string {
+	var value string
+	if err := json.Unmarshal(defaultOf(key), &value); err != nil {
+		panic("configschema: " + key + " is not a string")
 	}
 	return value
 }
@@ -375,6 +400,25 @@ func decode(field Field, rawValue json.RawMessage) (any, error) {
 		var value bool
 		if err := json.Unmarshal(rawValue, &value); err != nil {
 			return nil, apperror.Invalidf("%s must be a boolean", field.Key)
+		}
+		return value, nil
+	case KindString:
+		var value string
+		if err := json.Unmarshal(rawValue, &value); err != nil {
+			return nil, apperror.Invalidf("%s must be a string", field.Key)
+		}
+		value = strings.TrimSpace(value)
+		if len(field.Enum) > 0 {
+			allowed := false
+			for _, candidate := range field.Enum {
+				if value == candidate {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return nil, apperror.Invalidf("%s must be one of %s, got %q", field.Key, strings.Join(field.Enum, ", "), value)
+			}
 		}
 		return value, nil
 	case KindStringList:

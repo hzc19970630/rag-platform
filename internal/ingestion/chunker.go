@@ -16,6 +16,21 @@ type SizedChunker interface {
 	ChunkSize() int
 }
 
+// TokenBudgetChunker is optionally implemented by chunkers that measure chunk
+// capacity in estimated tokens rather than raw runes. When present, the chunk
+// stage coalesces consecutive short sibling paragraph blocks up to TargetTokens.
+type TokenBudgetChunker interface {
+	TargetTokens() int
+}
+
+// BlockChunker is optionally implemented by structure-aware chunkers that use
+// DocumentBlock metadata (Kind, HeadingPath, SourcePath) when splitting into
+// child chunks—such as preserving fenced code blocks and prepending compact
+// hierarchical heading breadcrumbs on multi-chunk sections.
+type BlockChunker interface {
+	SplitBlock(block DocumentBlock) []string
+}
+
 // RuneChunkerOptions mirrors the configurable chunking policy.
 type RuneChunkerOptions struct {
 	// Size is the target maximum chunk length in runes.
