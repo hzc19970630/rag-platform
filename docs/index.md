@@ -2,12 +2,12 @@
 
 面向企业内部知识库的多租户 RAG 平台：把数字文档、扫描页与结构化表格加工成可治理、可检索、可追溯的证据，并输出带引用的答案。
 
-当前版本：[v0.6.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.6.0)（包含高可用拓扑 B1、MCP 连接增强 B22-B、文件夹级 ACL B6-c、OCR 逐页复核 B7a、分块不可变修订 B24、视觉 OCR 与多模态解析、列式表格 `tablehouse`/工具调用、Valkey 8.1 与操作级并发 RLS）
+当前版本：[v0.14.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.14.0)（涵盖高可用拓扑 B1、Kubernetes/Helm 交付 B2、OIDC 组映射与 SCIM 2.0 B3-B1/B3-B2、文件夹级 ACL 与部门树主体 B6-c/B6-d、WPS 与纯离线 CPU OCR B42/B7a、金融/企业连接器 B7b、金融最小合规集 B8、W3C PROV-O 导出与快照 B18、远程 HTTP/SSE MCP 与联邦检索/写工具 B22-C/B43、分块不可变修订 B24、法律保留/访问复核 B32/B33、预算告警与模型降级链 B41 及列式表格 `tablehouse`）
 
 ## 核心能力
 
 - **证据驱动**：BM25 + 向量混合召回，RRF 融合，引用必须指向本次授权证据；证据不足时拒答。
-- **企业治理**：租户/知识库 RBAC、API Key、审计、配额、可选的 PostgreSQL RLS。
+- **企业治理**：租户/知识库/文件夹/部门树 RBAC（含 OIDC 组映射与 SCIM 2.0）、API Key（含 `allowedMcpTools` 白名单）、防篡改哈希链审计、KMS 信封加密、PII/DLP、模型出站白名单、法律保留/eDiscovery、访问复核、预算硬上限、配额与 PostgreSQL `ENABLE+FORCE` RLS（71 张租户表 + 4 张子表 = 75 张）。
 - **可运营入库**：异步流水线、状态机、幂等、重试、死信、reconcile、SSE 断线续传。
 - **可扩展知识层**：可选的 Wiki 投影与关系投影，按知识库独立启停。
 - **可交付发布**：扫描后的镜像、CycloneDX SBOM、cosign 签名、升级/回滚手册。
@@ -41,7 +41,8 @@ flowchart LR
 | 本机启动并完成首个问答 | [快速开始](quickstart.md) |
 | 启动失败或结果异常 | [故障排查](troubleshooting.md) |
 | 理解入库与检索链路 | [架构](architecture.md) |
-| 备份、升级、故障演练 | [运维](operations.md) |
+| Kubernetes / Helm 部署 | [Kubernetes 与 Helm](kubernetes.md) |
+| 运维与故障演练 | [运维](operations.md) |
 | 校验 Release、升级与回滚 | [发布与回滚](releases.md) |
 | 查看 HTTP 契约 | [API](api.md) |
 | 与 Dify/RAGFlow 等对比 | [竞品对比](comparison.md) |
@@ -49,11 +50,11 @@ flowchart LR
 
 ## 能力边界
 
-- 扫描件、PNG/JPEG/WEBP/BMP 单图、文档嵌图与混合 PDF 支持通过「组织管理 -> 模型服务」选择视觉模型（或部署 `OCR_VISION_MODEL` 兜底）按页转录并缓存；未配置时记录跳过，尚无内置离线本地 OCR 引擎与独立人工复核工作台。
-- 一个知识库同一时刻绑定一个生效的 Embedding 模型与维度；支持受管的在线迁移（建变体表 → 回填 → 切换 → 回滚）。
-- Rerank 默认关闭，需要基于评估集显式开启；内置表工具问答按 `table_qa_enabled=auto` 在有表资产的库中触发。
-- 外部连接器支持 `http_manifest`、`s3`（MinIO/Ceph/OSS/OBS）、`enterprise_dms`（通用 REST + 泛微/蓝凌 OA/Documentum 预设）与 `webdav`（RFC 4918 网盘），支持增量同步、连接测试、目标目录 ACL 继承与 B32 法律保留容错 tombstone；源端逐条 ACL 同步（`D4`）与部门主体（`B6-d`）待后续接入。
-- Compose 是当前唯一官方部署方式；高可用集群与 Kubernetes/Helm 尚未交付。
+- 扫描件、PNG/JPEG/WEBP/BMP 单图、WPS（`.wps/.et/.dps`）、文档嵌图与混合 PDF 支持通过「组织管理 -> 模型服务」选择视觉模型（或部署 `OCR_VISION_MODEL` 兜底）或纯内网离线轻量 CPU OCR（Tesseract 5 / 可选 RapidOCR，支持 `OCR_OFFLINE_MODE`）按页转录并缓存，并提供逐页对比、OCR 文本与 B24 分块修订工作台；未配置且关闭离线模式时显式跳过。真实金融/医疗扫描语料基线门槛（`B7a-3`）待实际语料补齐。
+- 一个知识库同一时刻绑定一个生效的 Embedding 模型与维度；支持受管的在线迁移（建变体表 → 回填 → 切换 → 回滚）；Chat/OCR 支持按知识库配置有序 Fallback 链与组织/知识库 Token 及估算费用预算护栏（`B41`）。
+- Rerank 默认关闭，需要基于评估集显式开启；内置表工具问答按 `table_qa_enabled=auto` 在有表资产的知识库中触发。
+- 外部连接器支持 `http_manifest`、`s3`（MinIO/Ceph/OSS/OBS）、`enterprise_dms`（通用 REST + 泛微/蓝凌 OA/Documentum 预设）与 `webdav`（RFC 4918 网盘），支持增量同步、连接测试、目标目录 ACL 继承（含 B6-c/B6-d 部门树与 IdP 组主体）及 B32 法律保留容错 tombstone；源端逐条 ACL 同步（`D4`）待按需接入。
+- 支持 Docker Compose（单机 + `B1` HA 拓扑）与官方 Kubernetes Helm v3 Chart（`B2`，含 `values-prod.yaml` HA 与 `values-airgap.yaml` 离线私有库配置）；国密 SM2/SM3/SM4 与信创基线（`B31`）及行业垂直包（`B23-V`）待客户触发。
 
 ## 参与
 

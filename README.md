@@ -23,14 +23,14 @@ cd rag-platform && cp .env.example .env && ./scripts/quickstart.sh
 
 - **证据链是一等公民**：引用注册与校验、越权引用拦截、权限负向用例、无证据拒答都在答案路径里。
 - **升级可回滚**：知识库级向量空间迁移（变体表 + 回填 + 切换/回滚），有可复现的 v0.1.0 → 当前版本升级演练脚本。
-- **治理可评审**：租户/知识库 RBAC、API Key、审计、配额，可选 PostgreSQL RLS（ENABLE + FORCE）。
+- **治理可评审**：租户/知识库/文件夹/部门树 RBAC（`B6-c`/`B6-d`）、OIDC 组映射与 SCIM 2.0（`B3-B1`/`B3-B2`）、API Key（含 `allowedMcpTools` 白名单）、KMS 信封加密、PII/DLP、模型出口白名单、防篡改哈希链审计与 W3C PROV-O 导出（`B8`/`B18`）、法律保留/eDiscovery（`B32`）、定期访问复核（`B33`）、配额与 PostgreSQL `ENABLE+FORCE` RLS（71 张租户表 + 4 张子表 = 75 张）。
 - **零配置但不锁死**：预置包是数据件；建库复制默认值，租户可克隆/编辑自己的包，内置包只读。
-- **可被集成**：提供 `stdio` MCP（11 个受权工具、3 类 Resources 与 2 个 YAML 管理 Prompts，支持单库默认、`topK`/`contextTokenLimit`、按 Key 限流与 `npx`/`uvx` 包装）以及 TypeScript / Python SDK。
+- **可被集成**：提供统一 `stdio` + 托管远程 Streamable HTTP / Legacy SSE MCP（21 个工具含跨库联邦检索 `search_federated` 与 7 个默认关闭的受控写工具、3 类 Resources 与 2 个 Prompts，支持 `allowedMcpTools` 白名单、按 Key 限流与 `npx`/`uvx` 包装）以及 TypeScript / Python SDK。
 
-**v0.6.0 新增**：B1 高可用拓扑与故障切换演练（PostgreSQL 物理流复制主备 + WAL 归档 + [promote-standby.sh](deploy/postgres/ha/promote-standby.sh) 升主与 ParadeDB BM25 `REINDEX`、Valkey 主从 + 3 节点 Sentinel 自动选主与本地 `MemoryLimiter` 降级、MinIO 4 节点分布式 `EC:2`、标准库 SSE/S3 主动探活代理 [cmd/edgeproxy](cmd/edgeproxy) 与多节点隔离演练 `make b1-acceptance`）。完整变更见 [CHANGELOG](CHANGELOG.md)。
+**v0.14.0 能力里程碑**：已完整落地 `B1` HA 拓扑与故障演练、`B2` 官方 Kubernetes Helm v3 Chart（`deploy/helm/rag-platform`，k3s 实测通过）、`B3-B1`/`B3-B2` OIDC 组映射与 SCIM 2.0、`B6-c`/`B6-d` 文件夹 ACL 与部门树主体、`B7b` 金融/企业连接器（S3/泛微蓝凌 Documentum OA/WebDAV）、`B8` 金融最小合规集、`B18` W3C PROV-O 导出与时间点快照、`B22-C` 远程 MCP 与联邦检索、`B32`/`B33` 法律保留与访问复核、`B41`–`B43` 预算与降级链/WPS 与纯内网离线 CPU OCR/MCP 白名单。完整变更见 [CHANGELOG](CHANGELOG.md)。
 
-> 当前版本 [v0.6.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.6.0)（含高可用拓扑 B1、MCP 连接增强 B22-B、文件夹级 ACL B6-c、逐页 OCR 复核 B7a 与分块不可变修订 B24）。
-> 生产使用前请阅读[能力边界](#能力边界)与[安全策略](SECURITY.md)：暂不支持独立离线 OCR 引擎、Kubernetes/Helm 与多外部连接器。
+> 当前版本 [v0.14.0](https://github.com/hzc19970630/rag-platform/releases/tag/v0.14.0)。
+> 生产或商业分发前请阅读[能力边界](#能力边界)、[安全策略](SECURITY.md)与[合规加固基线](docs/compliance-assessment.md)：真实语料 OCR 门禁（`B7a-3`）、国密信创（`B31`）、垂直行业包（`B23-V`）与 AGPL 组件商业法务结论（`A2`）待按需收口。
 
 [快速开始](docs/quickstart.md) · [在线文档](https://hzc19970630.github.io/rag-platform/) · [Release](https://github.com/hzc19970630/rag-platform/releases/latest) · [竞品对比](docs/comparison.md)
 
@@ -90,24 +90,23 @@ cp .env.example .env
 
 | 能力 | 状态 | 说明 |
 | --- | --- | --- |
-| 文档入库 | 可用 | PDF（数字与混合/扫描页）、DOCX（含文本框/表/Chart）、XLSX/CSV、PPTX（含 SmartArt/Chart/图片页）、Markdown、TXT、HTML、PNG/JPEG（10 种注册格式） |
-| 混合检索与自适应规划 | 可用 | `AdaptivePlanner` 协调 Evidence（BM25+向量）与 Wiki/Relation 三平面并发召回，RRF 融合，可配置 Rerank |
+| 文档入库 | 可用 | PDF（数字与混合/扫描页）、DOCX（含文本框/表/Chart）、XLSX/CSV、PPTX（含 SmartArt/Chart/图片页）、WPS（`.wps/.et/.dps`）、Markdown、TXT、HTML、PNG/JPEG/WEBP/BMP（15 种注册格式） |
+| 混合检索与自适应规划 | 可用 | `AdaptivePlanner` 协调 Evidence（BM25+向量）与 Wiki/Relation 三平面并发召回，支持最多 20 库跨库联邦检索（`search_federated`）、RRF 融合与可配置 Rerank |
 | 大表格列式存储与工具问答 | 可用 | `tablehouse`（S3 Parquet + DuckDB 隔离只读 SQL）、三档容量策略与问答内置只读工具调用（含表行精准引用） |
 | 检索质量闭环 | 可用 | 回答有帮助/没帮助、引用点击、评估报告导入（含工具评估矩阵）与回归告警，高风险变更保存前必须回放评估集 |
 | 零配置预置包 | 可用 | 内置通用企业包；建库选包复制默认值，租户可克隆/导入/编辑自己的包，内置包只读 |
-| 引用与拒答 | 可用 | 引用回查 Chunk（含历史不可变修订 `chunkRevision`）、文档版本与表格行区间；越权/未注册引用拒绝输出 |
-| 多租户与 RBAC | 可用 | Owner/Admin/Editor/Viewer、API Key、OIDC/LDAP、审计、租户配额与多副本分布式限流（Valkey） |
-| 文档生命周期 | 可用 | 断点续传分片/批量上传、版本历史、分块不可变编辑与历史修订（B24）、重新解析、回滚、软删除、保留期清理 |
-| 外部数据源 | 可用（单类型） | `http_manifest` 增量同步、tombstone、SSRF 防护、凭据加密 |
+| 引用与拒答 | 可用 | 引用回查 Chunk（含历史不可变修订 `chunkRevision`）、文档版本与表格行区间；越权/未注册引用拒绝输出，支持 W3C PROV-O 签章导出与时间点快照（`B18`） |
+| 多租户与企业治理 | 可用 | Owner/Admin/Editor/Viewer、部门树与目录子树 ACL（`B6-c`/`B6-d`）、OIDC 组映射与 SCIM 2.0（`B3-B1`/`B3-B2`）、LDAP、KMS 信封与 PII/DLP/出站白名单（`B8`）、法律保留/eDiscovery（`B32`）、定期访问复核（`B33`）与 Valkey 分布式限流 |
+| 文档生命周期 | 可用 | 断点续传分片/批量上传、版本历史、分块不可变编辑与历史修订（`B24`）、重新解析、回滚、软删除、法律保留与保留期清理 |
+| 外部数据源 | 可用 | 支持 `http_manifest`、`s3`（MinIO/Ceph/OSS/OBS）、`enterprise_dms`（通用 REST / 泛微 OA / 蓝凌 OA / Documentum 预设）与 `webdav`，支持连接测试、目标目录 ACL 继承与法律保留容错 tombstone（`B7b`） |
 | Wiki / 关系投影 | 可用（可选） | 按知识库开关、批次 epoch 与工作单元化容错；投影失败不阻断 Evidence RAG |
 | 异步问答 | 可用 | Worker 生成、SSE 续传、租约与终态收敛 |
-| 向量空间迁移 | 可用 | 按知识库切换 Embedding 模型/维度，重建→验证→切换→回滚，旧空间保留到 finalize |
+| 模型预算与向量迁移 | 可用 | 组织/知识库 Token 与估算费用预算告警/硬上限及 Chat/OCR 降级链（`B41`）；按知识库在线迁移 Embedding 模型/维度（重建→验证→切换→回滚） |
 | 浏览器 E2E | 可用 | Playwright 覆盖主链路、管理台、可访问性，以及 embedding 迁移入口、检索质量反馈、预置包 |
-| 可观测性 | 可用 | Prometheus 指标、OTLP 追踪、告警规则与 Grafana 面板 |
-| MCP / SDK | 可用 | `stdio` MCP（11 个受权工具、3 类 Resources、2 个 Prompts、按 Key 限流、`npx`/`uvx` 包装）与 TypeScript/Python SDK |
-| 视觉 OCR 与媒体 | 部分可用 | 支持在「组织管理 -> 模型服务」选择视觉模型（或由 `.env` `OCR_VISION_MODEL` 兜底）完成扫描/混合 PDF、PNG/JPEG/WEBP/BMP、Docx/PPTX 嵌图、内联图文与图版 Slide 转录并缓存，并提供逐页视觉 OCR 复核/单页重跑工作台（B7a）；无视觉模型时跳过，尚无独立离线 OCR 引擎 |
-| 更多连接器与文件夹权限 | 部分可用 | 当前仅 `http_manifest`（金融源与 S3 优先规划中）；文件夹树、标签与加性文件夹级 ACL（B6-c，按 `folders.path` 子树继承 `viewer/editor`）已可用，部门树主体（B6-d）待触发 |
-| Kubernetes/Helm | 未提供 | 当前交付方式为 Docker Compose（已提供 [ha.compose.yml](deploy/docker-compose/ha.compose.yml) 单区域高可用拓扑）；Helm Chart 与跨区多活归属后续 GA 交付 |
+| 可观测性 | 可用 | Prometheus 指标、OTLP 追踪、25 条告警规则与 Grafana 面板 |
+| MCP / SDK | 可用 | 统一 `stdio` + 远程 Streamable HTTP / Legacy SSE MCP（21 个工具含 7 个受控写工具、3 类 Resources、2 个 Prompts、`allowedMcpTools` 白名单、按 Key 限流、`npx`/`uvx` 包装）与 TypeScript/Python SDK |
+| 视觉 + 离线 OCR | 可用（待实语料门槛） | 支持组织级热切换视觉模型（`OCR_VISION_MODEL`）与纯内网离线轻量 CPU OCR（Tesseract 5 + 可选 RapidOCR，`OCR_OFFLINE_MODE`）及逐页复核/单页重跑工作台；`B7a-3` 真实行业扫描语料评测门槛待补齐 |
+| Kubernetes / Helm | 可用 | 官方 Helm v3 Chart（`deploy/helm/rag-platform`，含 `values-prod.yaml` HA 与 `values-airgap.yaml`，已在 k3s 验证部署/升级/回滚）；独立离线包 `H4` 与国密信创 `B31` 待客户触发 |
 
 ## 发布与校验
 
@@ -116,7 +115,7 @@ cp .env.example .env
 从 Release 下载并校验产物：
 
 ```bash
-VERSION=v0.6.0
+VERSION=v0.14.0
 gh release download "$VERSION"
 sha256sum -c SHA256SUMS
 
@@ -140,6 +139,8 @@ cosign verify-blob \
 | [测试](docs/testing.md) | Go/前端单测、Playwright E2E、CI 门禁 |
 | [架构说明](docs/architecture.md) | 组件、入库、检索、租户隔离与部署 |
 | [运维手册](docs/operations.md) | 迁移、备份、故障演练、指标与告警 |
+| [Kubernetes 与 Helm](docs/kubernetes.md) | Helm v3 生产部署、NetworkPolicy 与升级回滚 |
+| [合规与差距评估](docs/compliance-assessment.md) | 等保 2.0 三级 / ISO 27001 映射与安全自检基线 |
 | [发布手册](docs/releases.md) | 产物校验、升级、回滚 |
 | [API 文档](docs/api.md) | OpenAPI 契约与在线查看方式 |
 | [竞品对比](docs/comparison.md) | 与 Dify/RAGFlow 等项目的定位差异 |
@@ -176,12 +177,12 @@ go run ./cmd/openapi -check
 
 ## 能力边界
 
-- 扫描件、单图与混合扫描 PDF 依赖多模态视觉模型（在「组织管理 -> 模型服务」选择或由部署 `OCR_VISION_MODEL` 兜底）进行逐页/嵌图识别转录（默认不限制页数，全文件扫描；可通过 `OCR_MAX_PAGES` 按需设置单文档上限）；未配置视觉模型时跳过 OCR 页（不会假装覆盖完整），尚无内置离线 OCR 引擎与独立人工复核工作台。
+- 扫描件、PNG/JPEG/WEBP/BMP 单图、WPS（`.wps/.et/.dps`）与混合扫描 PDF 支持多模态视觉模型（组织管理页热配置或 `OCR_VISION_MODEL`）与纯内网离线轻量 CPU OCR（Tesseract 5 / 可选 RapidOCR，`OCR_OFFLINE_MODE`）逐页转录并支持 `OcrReviewDrawer` 逐页复核/单页重跑；真实行业扫描语料评测门槛（`B7a-3`）、DeepDoc 级复杂版面重建与音频解析暂未交付。
 - 一个知识库同一时刻只有一个生效的 Embedding 模型与维度；切换走“迁移作业 + 回填 + 切换/回滚”，`finalize` 后旧向量被清理，只能靠备份恢复。
 - Rerank 默认关闭，需要基于评估集显式开启；内置表问答工具默认按 `table_qa_enabled=auto` 在存在表资产的知识库中触发。
 - 关系投影使用 PostgreSQL 关系表，不提供独立图数据库或独立图查询可视化前端。
-- 外部连接器目前只有 `http_manifest`；文件夹已支持目录树与标签批量管理，但暂不支持文件夹/文档级独立 ACL。
-- Compose 是当前唯一官方部署方式（已提供单区域多节点高可用拓扑 [ha.compose.yml](deploy/docker-compose/ha.compose.yml) 与 `make b1-acceptance` 故障切换演练）；Kubernetes/Helm 与跨区域多活尚未交付。
+- 外部连接器支持 `http_manifest`、`s3`、`enterprise_dms` 与 `webdav`，并支持文件夹目录树、加性子树 ACL（`B6-c`）及部门/IdP 组主体（`B6-d`）；连接器源端逐文档 ACL 映射（`D4`）及 SaaS/IM 渠道待按需补齐。
+- 当前同时提供 Docker Compose（含单区域高可用拓扑 [ha.compose.yml](deploy/docker-compose/ha.compose.yml)）与官方 Kubernetes Helm v3 Chart（[deploy/helm/rag-platform](deploy/helm/rag-platform)）；跨区多活、预打包离线镜像分发包（`H4`）、国密信创基线（`B31`）与行业垂直预设包（`B23-V`）按签约需求交付。
 
 完整的能力与限制说明见[架构说明](docs/architecture.md)和[路线图](ROADMAP.md)。
 

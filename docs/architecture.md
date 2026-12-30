@@ -16,9 +16,9 @@ in [DESIGN.md](https://github.com/hzc19970630/rag-platform/blob/main/DESIGN.md).
 
 ## Non-goals
 
-- Arbitrary agent workflow canvas, sandboxed code execution marketplace, or local offline OCR engine in the current release.
+- Arbitrary agent workflow canvas, sandboxed code execution marketplace, or IM channel bots in the current release.
 - A plugin for every storage or model vendor.
-- Kubernetes/Helm delivery in the current release.
+- Multi-region active-active clustering, external graph databases (Neo4j), or OpenSearch/Milvus before capacity evidence (`M8`).
 - Treating Wiki or graph projections as required for basic evidence RAG.
 
 ## Components
@@ -176,7 +176,7 @@ Defense in depth:
    unscoped GORM paths.
 4. Retrieval re-checks that chunks belong to the current version and the caller's
    authorized evidence set.
-5. `TENANT_RLS_MODE=enforce` adds PostgreSQL row-level security (51 tenant tables + 4 child tables) with separate runtime
+5. `TENANT_RLS_MODE=enforce` adds PostgreSQL row-level security (71 tenant tables + 4 child tables = 75 protected tables) with separate runtime
    roles (`rag_app` / `rag_maintenance`) for defense in depth, bound via operation-level short transactions (`InstallOperationTxCallbacks`) and explicit `InTx` so parallel recall never pins pool connections across whole requests. Production startup rejects `shadow`/`off` when
    `APP_ENV=production`.
 
@@ -201,13 +201,13 @@ See [DESIGN.md](https://github.com/hzc19970630/rag-platform/blob/main/DESIGN.md)
 
 ## Deployment
 
-The supported deployment is Docker Compose:
+Supported deployments are Docker Compose and Kubernetes / Helm v3:
 
 - `deploy/docker-compose/docker-compose.yml`: local development stack.
-- `deploy/docker-compose/quickstart.compose.yml`: local-only overlay with
-  development identity and deterministic models.
-- `deploy/docker-compose/release.compose.yml`: pinned release images for api and
-  docreader; the web UI is a static bundle.
+- `deploy/docker-compose/quickstart.compose.yml`: local-only overlay with development identity and deterministic models.
+- `deploy/docker-compose/ha.compose.yml`: single-region high availability topology (`B1`) with streaming PostgreSQL primary/standby, Valkey Sentinel, 4-node MinIO `EC:2`, dual API/Worker replicas, and `cmd/edgeproxy`.
+- `deploy/docker-compose/release.compose.yml`: pinned release images for api and docreader; the web UI is a static bundle.
+- `deploy/helm/rag-platform`: official Kubernetes Helm v3 Chart (`B2`) with `values-prod.yaml` (HA + strict RLS + NetworkPolicy + PDB/HPA) and `values-airgap.yaml` (`OCR_OFFLINE_MODE=only`), verified on k3s (see [Kubernetes](kubernetes.md)).
 
 > **Web UI Design Guideline:** The frontend workbench UI (`web/`) follows Apple HIG spatial aesthetics alongside [`taste-skill`](https://github.com/Leonxlnx/taste-skill) and [`ui-ux-pro-max-skill`](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill) (minimal neutral surfaces, liquid-glass navigation chrome with reduced-transparency fallback, WCAG 2.1 AA contrast & keyboard navigation, CJK IME composition safety, and token parity across light/dark modes). Future UI style overhauls must **prioritize loading both skills first**; see [DESIGN.md §4.6](https://github.com/hzc19970630/rag-platform/blob/main/DESIGN.md).
 
@@ -217,11 +217,12 @@ Upgrade order is migrate → docreader → worker → api. See
 
 ## Capability boundaries
 
-- Vision OCR (configured in Organization Model Services or via deployment `OCR_VISION_MODEL` fallback) supports scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, embedded media images, and image-slide PPTX with page budgets and `ocr_cache`; no bundled offline local OCR engine or standalone review workbench yet.
-- One active embedding model/dimension per knowledge base at a time; switching uses a managed migration (build → verify → cutover → rollback).
+- Vision OCR (configured in Organization Model Services or via deployment `OCR_VISION_MODEL` fallback) alongside bundled air-gapped offline CPU OCR (`OCR_OFFLINE_MODE`, Tesseract 5 + optional RapidOCR ONNX, `B42`) supports scanned/mixed PDFs, PNG/JPEG/WEBP/BMP, `.wps`/`.et`/`.dps`, embedded media images, and image-slide PPTX with `ocr_cache` and a page-by-page OCR review / single-page retry drawer (`B7a`); DeepDoc-level layout reconstruction and the `B7a-3` real finance/healthcare corpus quality gate remain pending.
+- One active embedding model/dimension per knowledge base at a time; switching uses a managed migration (build → verify → cutover → rollback). Ordered per-KB Chat/OCR fallback chains and non-billing token/cost budgets are supported (`B41`).
 - Rerank is opt-in and off by default; built-in table tools auto-trigger when table assets exist.
-- Four built-in connectors (`http_manifest`, `s3`, `enterprise_dms` with Weaver OA / Landray OA / Documentum REST presets, and `webdav`) support incremental sync, optional `targetFolderId` (inheriting B6-c additive subtree folder ACLs), encrypted credentials, and B32 legal-hold-resilient tombstones; per-document source ACL sync (`D4`), deny semantics, and department/org principals (`B6-d`) remain out of scope.
-- Kafka, OpenSearch, Neo4j, and Kubernetes are not part of the current runtime.
+- Four built-in connectors (`http_manifest`, `s3`, `enterprise_dms` with Weaver OA / Landray OA / Documentum REST presets, and `webdav`) support incremental sync, optional `targetFolderId` (inheriting `B6-c` subtree folder ACLs and `B6-d` department/IdP-group principals), encrypted credentials (via KMS `v3` envelopes), and `B32` legal-hold-resilient tombstones; per-document source ACL sync (`D4`) and deny semantics remain out of scope.
+- `B8` financial minimum compliance (KMS, S3 SSE, tamper-evident audit hash chain, PII/DLP, model egress/IMDS allowlist), `B18` signed W3C PROV-O export & point-in-time snapshots, `B32` legal holds/eDiscovery, and `B33` access reviews are built in; `B31` domestic GM cryptography (`SM2/SM3/SM4`) / Xinchuang baseline and `B23-V` vertical packs remain customer-triggered.
+- Unified MCP (`stdio` + hosted remote Streamable HTTP & Legacy SSE, 21 tools incl. `search_federated` and 7 opt-in gated write tools, `allowedMcpTools` per-key allowlist) and TypeScript/Python SDKs are supported; Kafka, OpenSearch, and Neo4j are not part of the current runtime.
 
 These boundaries are intentional: the platform prefers a small, testable core over
 feature-count parity.

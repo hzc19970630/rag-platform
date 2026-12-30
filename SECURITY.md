@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.3.x | Yes |
-| < 0.3 | No |
+| 0.14.x | Yes |
+| < 0.14 | No |
 
 Security fixes are applied to the latest release line. Upgrade to the latest patch
 release before reporting an issue that may already be fixed.

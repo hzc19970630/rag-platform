@@ -28,56 +28,29 @@ Delivery sequencing is demand-led: self-verifiable product gaps come first;
 commercial packaging, licensing, pricing, and hosted operations start only after
 a paid POC or design partner is signed.
 
-## Now — retrieval depth, quality, and a zero-configuration baseline
+## Now — corpus benchmarks, vertical packs, and commercial readiness (`v0.14.0` baseline)
 
-- Retrieval depth: per-knowledge-base embedding routing with staged
-  re-embedding, verification, and rollback; storage and format capabilities
-  move behind adapter contracts without changing current behavior.
-- Retrieval-quality loop: a replayable evaluation path for retrieval
-  configuration changes, rerank on/off comparison, and online feedback
-  (ratings, citation clicks) in one regression view.
-- Preset-pack tooling: a common-enterprise baseline pack plus
-  `validate/import/export/diff` commands. Vertical packs are data, added when a
-  named customer needs one; no industry-specific engine branches.
-- Documentation correction: the public comparison and capability pages must
-  reflect delivered observability, browser E2E, MCP, and SDK work.
+Delivered core platform & governance capabilities (`B1` HA, `B2` Helm v3/Kubernetes, `B3-B1` OIDC claim mapping, `B3-B2` SCIM 2.0, `B6-c`/`B6-d` folder & department-tree ACLs, `B7b` S3/enterprise DMS/WebDAV connectors, `B8` financial compliance minimum with KMS/DLP/egress/hash-chain audit, `B18` signed W3C PROV-O export & point-in-time snapshots, `B22-C` hosted remote HTTP/SSE MCP & federated search/gated write tools, `B24` immutable chunk revisions, `B32` legal holds & eDiscovery, `B33` periodic access reviews, and `B41`–`B43` token/cost budgets, fallback chains, WPS + offline CPU OCR, and MCP tool allowlists) are now in `main`.
 
-The configuration substrate—one schema driving server validation, OpenAPI
-types, and web forms, plus test-connection, a configuration doctor, change
-preview, and the first-run wizard—is already delivered and is the base the
-preset packs build on.
+Remaining near-term focus:
 
-## Next — POC entry capabilities (customer-triggered)
+- **OCR quality gate (`B7a-3`)**: validate the delivered VLM + offline CPU OCR pipeline (`OCR_OFFLINE_MODE`, `OcrReviewDrawer`) against real finance and healthcare scanned document corpora.
+- **Public evaluation reproduction (`B17`)**: run the live CI credentialed evaluation workflow, verify external third-party reproduction, and publish finalized baselines.
+- **Documentation parity**: keep [comparison](docs/comparison.md), [architecture](docs/architecture.md), and capability overviews synced to `main` (`v0.14.0`).
 
-- Evidence pack for security review: department/folder/document ACL;
-  finance compliance minimum (KMS, tamper-evident audit with export, PII
-  masking, model-egress allowlist); answer-to-evidence export; finance
-  evaluation set including permission-negative and refusal cases.
-- First vertical pack (finance first, healthcare second) once a named customer
-  provides documents and acceptance criteria: document types and parsing
-  policy, terminology, permission template, masking rules, compliance
-  checklist, and an evaluation set.
-- Immutable chunk editing (`chunk_revisions` + citation revision pinning) before expanding offline OCR review workflows.
-- Entry capabilities: complete OCR quality benchmarks and optional local offline OCR / human review UI (building on the delivered `OCR_VISION_MODEL` page-level transcription and Office media pipeline); one real finance connector (ECM/document management, OA, mail archive, or a private-cloud disk) plus item-level connector ACL mapping before broadening to SharePoint/Confluence/Feishu/WeCom.
-- Identity: OIDC group/role claim mapping for the customer's IdP; SCIM only
-  when the customer requires automated provisioning and deprovisioning.
+## Next — customer-triggered vertical & regulatory packs
 
-## Later — GA and OEM delivery (signed customer required)
+- **First vertical packs (`B23-V`)**: **finance first, healthcare second** once a named customer provides domain documents and acceptance criteria—preset document types, parsing policies, terminology, permission templates, **healthcare PHI masking vocabularies**, compliance checklists, and vertical evaluation suites (`documentHitRate >= 0.85`).
+- **Domestic GM & Xinchuang adaptation (`B31`)**: `sm` crypto profile (`SM2`/`SM3`/`SM4` for audit chains, secret wrapping, and storage), `GM/T 0024` gateway deployment docs, domestic OS/CPU baseline build & smoke verification, openGauss/Kingbase RLS compatibility assessment, and MLPS/cipher gap report when required by financial/public-sector customers.
+- **Item-level connector ACL sync & ecosystem channels (`D4`, customer-triggered)**: extend the connector port to sync per-item/group ACLs from upstream sources and add SharePoint/Confluence/Feishu/WeCom/mail-archive connectors when customer scope requires them.
+- **Site-specific ingestion/auth options (`B25`, `B26`, `B38-P4a`/`B38-P4b`)**: break-glass local bootstrap admin (`cmd/adminctl`) only if a customer site has no IdP and refuses Keycloak; paired FAQ evidence entries; and explicit column/range RAG subsets or external read-only table queries (`TableDetailQuerier`) for Tier-B/C large tables.
 
-- OEM delivery: high availability, Helm/Kubernetes, an offline image bundle,
-  backup in an independent failure domain, and white-label/license/metering
-  boundaries—started when a signed customer's deployment form requires them.
-  Billing remains out of scope before design-partner validation.
-- Commercial redistribution review: resolve or license the remaining AGPL
-  dependencies (ParadeDB, MinIO; Redis was replaced with BSD-3-Clause Valkey 8.1)
-  before any commercial distribution or hosted service.
-- Remote MCP transport (HTTP/SSE) for partner backends, alongside the existing
-  stdio server and SDKs.
-- Healthcare pack: PHI handling, clinical-document OCR, and HIS/EMR integration
-  once a healthcare design partner is confirmed.
-- A second vertical connector and the full configuration-center governance
-  surface (inheritance, diff, rollback, write-only secrets) after customer
-  demand is demonstrated.
+## Later — commercialization, OEM packaging, and conditional scale
+
+- **Commercial redistribution review (`A2`)**: resolve or obtain commercial licenses / replacements for remaining `AGPL-3.0` infrastructure components (`ParadeDB`, `MinIO`; Redis was already replaced with BSD-3-Clause Valkey 8.1) before commercial OEM/SaaS distribution.
+- **Design-partner & pricing validation (`B11`)**: at least 3 signed design partners / paid POCs, written pricing/tiering decisions, and OEM/white-label feasibility before building commercial billing/metering.
+- **OEM / offline delivery completion (`H4`, `B8`)**: pre-packaged air-gapped tarball image bundles, independent-failure-domain offsite backups, external third-party penetration test reports, and full configuration-center versioning/rollback (`B15-b`) once multi-customer operations demand it.
+- **Conditional scale extensions (`M8`, `B19`, `B20`, `D1`, `D6`, `D7`)**: lightweight semantic conflict checks, MCP integration spike for external graph/NL-to-SQL engines, paginated/visibility-filtered SQL graph BFS (`D6`), push-based SSE (`D7`), or external vector/graph stores only when real production telemetry triggers them.
 
 ## Verticals
 
