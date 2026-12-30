@@ -61,7 +61,10 @@ _rag_json_field_awk() {
   _rag_jf_has_default="$3"
   _rag_jf_default="$4"
 
-  awk -v target_path="$_rag_jf_path" -v has_default="$_rag_jf_has_default" -v default_val="$_rag_jf_default" '
+  _RAG_AWK_PATH="$_rag_jf_path" \
+  _RAG_AWK_HAS_DEFAULT="$_rag_jf_has_default" \
+  _RAG_AWK_DEFAULT="$_rag_jf_default" \
+  awk '
     function skip_ws() {
       while (pos <= len) {
         c = substr(src, pos, 1)
@@ -153,7 +156,12 @@ _rag_json_field_awk() {
         }
       }
     }
-    BEGIN { src = ""; err = ""; found = 0; found_null = 0; found_val = "" }
+    BEGIN {
+      target_path = ENVIRON["_RAG_AWK_PATH"]
+      has_default = ENVIRON["_RAG_AWK_HAS_DEFAULT"]
+      default_val = ENVIRON["_RAG_AWK_DEFAULT"]
+      src = ""; err = ""; found = 0; found_null = 0; found_val = ""
+    }
     { src = src $0 "\n" }
     END {
       len = length(src)
@@ -257,20 +265,20 @@ PY
 
   if [ "$_rag_jf_engine" = "auto" ] || [ "$_rag_jf_engine" = "jq" ]; then
     if command -v jq >/dev/null 2>&1; then
-      _rag_jq_expr=""
-      _rag_rem="$_rag_jf_path"
-      while [ -n "$_rag_rem" ]; do
-        _rag_seg="${_rag_rem%%.*}"
-        case "$_rag_rem" in
-          *.*) _rag_rem="${_rag_rem#*.}" ;;
-          *) _rag_rem="" ;;
-        esac
-        case "$_rag_seg" in
-          ''|*[!0-9]*) _rag_jq_expr="${_rag_jq_expr}.\"${_rag_seg}\"" ;;
-          *) _rag_jq_expr="${_rag_jq_expr}[${_rag_seg}]" ;;
-        esac
-      done
-      _rag_jq_out="$(jq -r "if (${_rag_jq_expr} == null) then \"__RAG_NULL__\" else (${_rag_jq_expr} | tostring) end" "$_rag_jf_target" 2>/dev/null)" || _rag_jf_rc=$?
+      _rag_jq_out="$(jq -r --arg path "$_rag_jf_path" '
+        reduce ($path | split("."))[] as $seg (
+          .;
+          if . == null then null
+          elif (type == "array") and ($seg | test("^[0-9]+$")) then .[$seg | tonumber]
+          elif (type == "object") then .[$seg]
+          else null
+          end
+        )
+        | if . == null then "__RAG_NULL__"
+          elif (type == "object" or type == "array") then tojson
+          else tostring
+          end
+      ' "$_rag_jf_target" 2>/dev/null)" || _rag_jf_rc=$?
       if [ -n "$_rag_jf_tmp" ]; then rm -f "$_rag_jf_tmp"; fi
       if [ "$_rag_jf_rc" -ne 0 ]; then
         printf 'json_field: jq failed for path: %s\n' "$_rag_jf_path" >&2
@@ -340,15 +348,9 @@ http_request() {
 
   _rag_http_matched=0
   _rag_http_list="$(printf '%s' "$_rag_http_expected" | tr '|' ',')"
-  _rag_old_ifs="$IFS"
-  IFS=','
-  for _rag_exp in $_rag_http_list; do
-    if [ "$_rag_http_code" = "$_rag_exp" ]; then
-      _rag_http_matched=1
-      break
-    fi
-  done
-  IFS="$_rag_old_ifs"
+  case ",${_rag_http_list}," in
+    *,"${_rag_http_code}",*) _rag_http_matched=1 ;;
+  esac
 
   if [ "$_rag_http_matched" != "1" ]; then
     printf 'expected HTTP %s for %s %s, got %s:\n' "$_rag_http_expected" "$_rag_http_method" "$_rag_http_url" "$_rag_http_code" >&2
@@ -428,7 +430,15 @@ wait_doc_ready() {
   _rag_wd_sleep="${RAG_SLEEP_CMD:-sleep}"
 
   while :; do
-    http_request GET "${_rag_wd_prefix}/documents/${_rag_wd_doc_id}" 200 "$_rag_wd_tmp" "$@"
+    _rag_wd_code="$(http_request GET "${_rag_wd_prefix}/documents/${_rag_wd_doc_id}" "*" "$_rag_wd_tmp" "$@")"
+    if [ "$_rag_wd_code" != "200" ]; then
+      if [ -r "$_rag_wd_tmp" ]; then
+        head -c 2000 "$_rag_wd_tmp" >&2 || true
+        printf '\n' >&2
+      fi
+      rm -f "$_rag_wd_tmp"
+      fail "unexpected HTTP status ${_rag_wd_code} (expected 200) polling document ${_rag_wd_doc_id}"
+    fi
     _rag_wd_status="$(json_field "$_rag_wd_tmp" "document.status" "")"
     if [ -z "$_rag_wd_status" ]; then
       _rag_wd_status="$(json_field "$_rag_wd_tmp" "pipeline.status" "")"

@@ -24,6 +24,7 @@ from common import (
     PluginItem,
     http_json_request,
     paginate_items,
+    safe_path_segment,
     serve_plugin,
 )
 
@@ -177,13 +178,16 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
         items: List[PluginItem] = []
 
         for space_id in space_ids:
+            encoded_space = safe_path_segment(space_id, "spaceId")
             page_token = ""
+            seen_tokens = set()
             while True:
                 qs = urllib.parse.urlencode({"page_size": 50, **({"page_token": page_token} if page_token else {})})
                 resp = http_json_request(
                     "GET",
-                    f"{base_url}/open-apis/wiki/v2/spaces/{urllib.parse.quote(space_id)}/nodes?{qs}",
+                    f"{base_url}/open-apis/wiki/v2/spaces/{encoded_space}/nodes?{qs}",
                     headers=headers,
+                    allowed_origin=base_url,
                 )
                 data = resp.get("data") or {}
                 for node in data.get("items") or []:
@@ -192,10 +196,12 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
                     title = str(node.get("title") or obj_token).strip()
                     if not obj_token:
                         continue
+                    encoded_obj = safe_path_segment(obj_token, "obj_token")
                     perm_resp = http_json_request(
                         "GET",
-                        f"{base_url}/open-apis/drive/v1/permissions/{urllib.parse.quote(obj_token)}/members?type={urllib.parse.quote(obj_type)}",
+                        f"{base_url}/open-apis/drive/v1/permissions/{encoded_obj}/members?type={urllib.parse.quote(obj_type, safe='')}",
                         headers=headers,
+                        allowed_origin=base_url,
                     )
                     acl = self._map_feishu_members_to_acl((perm_resp.get("data") or {}).get("items") or [])
                     items.append(
@@ -205,13 +211,15 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
                             version=str(node.get("obj_edit_time") or node.get("node_create_time") or "1"),
                             updated_at=str(node.get("obj_edit_time") or ""),
                             content=b"",
-                            url=f"{base_url}/open-apis/docx/v1/documents/{urllib.parse.quote(obj_token)}/raw_content",
+                            url=f"{base_url}/open-apis/docx/v1/documents/{encoded_obj}/raw_content",
                             acl=acl,
                         )
                     )
-                if not data.get("has_more") or not data.get("page_token"):
+                next_token = str(data.get("page_token") or "").strip()
+                if not data.get("has_more") or not next_token or next_token in seen_tokens:
                     break
-                page_token = str(data["page_token"])
+                seen_tokens.add(next_token)
+                page_token = next_token
         return items, []
 
     def test_connection(
@@ -279,10 +287,12 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
             base_url = str(config.get("apiBaseUrl") or "https://open.feishu.cn").rstrip("/")
             token = self._get_live_token(config, credential)
             obj_token = item_id.rsplit(":", 1)[-1]
+            encoded_obj = safe_path_segment(obj_token, "feishu document token")
             resp = http_json_request(
                 "GET",
-                f"{base_url}/open-apis/docx/v1/documents/{urllib.parse.quote(obj_token)}/raw_content",
+                f"{base_url}/open-apis/docx/v1/documents/{encoded_obj}/raw_content",
                 headers={"Authorization": f"Bearer {token}"},
+                allowed_origin=base_url,
             )
             text = str((resp.get("data") or {}).get("content") or "")
             return text.encode("utf-8"), "text/markdown; charset=utf-8"

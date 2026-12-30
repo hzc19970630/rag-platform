@@ -137,8 +137,9 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
         for space_id in space_ids:
             info = http_json_request(
                 "POST",
-                f"{base_url}/cgi-bin/wedrive/space_info?access_token={urllib.parse.quote(token)}",
+                f"{base_url}/cgi-bin/wedrive/space_info?access_token={urllib.parse.quote(token, safe='')}",
                 body={"spaceid": space_id},
+                allowed_origin=base_url,
             )
             auth_list = ((info.get("space_info") or {}).get("auth_list") or {}).get("auth_info") or []
             space_acl = self._map_space_acl(auth_list)
@@ -147,7 +148,7 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
             while True:
                 listing = http_json_request(
                     "POST",
-                    f"{base_url}/cgi-bin/wedrive/file_list?access_token={urllib.parse.quote(token)}",
+                    f"{base_url}/cgi-bin/wedrive/file_list?access_token={urllib.parse.quote(token, safe='')}",
                     body={
                         "spaceid": space_id,
                         "fatherid": str(config.get("fatherId") or space_id),
@@ -155,6 +156,7 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
                         "start": start,
                         "limit": 100,
                     },
+                    allowed_origin=base_url,
                 )
                 file_list = (listing.get("file_list") or {}).get("item") or []
                 for f in file_list:
@@ -173,7 +175,10 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
                     )
                 if not listing.get("has_more"):
                     break
-                start = int(listing.get("next_start") or (start + len(file_list)))
+                next_start = int(listing.get("next_start") or (start + len(file_list)))
+                if next_start <= start:
+                    break
+                start = next_start
         return items, []
 
     def test_connection(
@@ -226,8 +231,9 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
             file_id = item_id.rsplit(":", 1)[-1]
             resp = http_json_request(
                 "POST",
-                f"{base_url}/cgi-bin/wedoc/document/get?access_token={urllib.parse.quote(token)}",
+                f"{base_url}/cgi-bin/wedoc/document/get?access_token={urllib.parse.quote(token, safe='')}",
                 body={"docid": file_id},
+                allowed_origin=base_url,
             )
             return str(resp.get("document") or "").encode("utf-8"), "application/json; charset=utf-8"
 

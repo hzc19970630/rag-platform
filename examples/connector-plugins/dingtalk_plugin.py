@@ -20,6 +20,7 @@ from common import (
     PluginItem,
     http_json_request,
     paginate_items,
+    safe_path_segment,
     serve_plugin,
 )
 
@@ -145,14 +146,17 @@ class DingTalkConnectorPlugin(BaseConnectorPlugin):
         items: List[PluginItem] = []
 
         for ws_id in ws_ids:
+            encoded_ws = safe_path_segment(ws_id, "workspaceId")
             members_resp = http_json_request(
                 "GET",
-                f"{base_url}/v2.0/wiki/workspaces/{urllib.parse.quote(ws_id)}/members?operatorId={urllib.parse.quote(operator_id)}",
+                f"{base_url}/v2.0/wiki/workspaces/{encoded_ws}/members?operatorId={urllib.parse.quote(operator_id, safe='')}",
                 headers=headers,
+                allowed_origin=base_url,
             )
             ws_acl = self._map_dingtalk_members(members_resp.get("members") or [])
 
             next_token = ""
+            seen_tokens = set()
             while True:
                 params = {"parentNodeId": ws_id, "operatorId": operator_id, "maxResults": 50}
                 if next_token:
@@ -161,6 +165,7 @@ class DingTalkConnectorPlugin(BaseConnectorPlugin):
                     "GET",
                     f"{base_url}/v2.0/wiki/nodes?{urllib.parse.urlencode(params)}",
                     headers=headers,
+                    allowed_origin=base_url,
                 )
                 for node in resp.get("nodes") or []:
                     node_id = str(node.get("nodeId") or "").strip()
@@ -178,8 +183,9 @@ class DingTalkConnectorPlugin(BaseConnectorPlugin):
                         )
                     )
                 next_token = str(resp.get("nextToken") or "").strip()
-                if not next_token:
+                if not next_token or next_token in seen_tokens:
                     break
+                seen_tokens.add(next_token)
         return items, []
 
     def test_connection(
@@ -233,10 +239,13 @@ class DingTalkConnectorPlugin(BaseConnectorPlugin):
             if len(parts) < 3:
                 raise KeyError(item_id)
             ws_id, node_id = parts[1], parts[2]
+            encoded_ws = safe_path_segment(ws_id, "workspaceId")
+            encoded_node = safe_path_segment(node_id, "nodeId")
             resp = http_json_request(
                 "GET",
-                f"{base_url}/v1.0/doc/workspaces/{urllib.parse.quote(ws_id)}/docs/{urllib.parse.quote(node_id)}?operatorId={urllib.parse.quote(str(config['operatorId']))}",
+                f"{base_url}/v1.0/doc/workspaces/{encoded_ws}/docs/{encoded_node}?operatorId={urllib.parse.quote(str(config['operatorId']), safe='')}",
                 headers={"x-acs-dingtalk-access-token": token},
+                allowed_origin=base_url,
             )
             return str(resp.get("content") or "").encode("utf-8"), "text/markdown; charset=utf-8"
 

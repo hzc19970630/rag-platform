@@ -25,6 +25,8 @@ from common import (  # noqa: E402
     BaseConnectorPlugin,
     PluginHTTPServer,
     decode_cursor,
+    encode_cursor,
+    safe_path_segment,
     sign_request,
     verify_signature,
 )
@@ -321,6 +323,80 @@ class TestConnectorPluginsV2(unittest.TestCase):
             self.assertEqual(data["schemaEndpoint"], "/v2/schema")
             self.assertNotIn(data["type"], seen_types)
             seen_types.add(data["type"])
+
+    def test_security_hardening_ssrf_cursor_traversal_and_non_ascii_hmac(self) -> None:
+        # 1. Non-ASCII signatures and malformed timestamps must return (False, ...) cleanly without TypeError.
+        ok_non_ascii, _ = verify_signature(
+            "secret-key", "1735571846", "POST", "/v2/test", b"{}", "sha256=非ASCII签名", now=1735571850
+        )
+        self.assertFalse(ok_non_ascii)
+        ok_signed_ts, _ = verify_signature(
+            "secret-key", "+1735571846", "POST", "/v2/test", b"{}", "sha256=deadbeef", now=1735571850
+        )
+        self.assertFalse(ok_signed_ts)
+
+        # 2. Tampered cursors (offset=null, offset=bool, negative, bad base64) and invalid pageSize return 400 (never 500).
+        with _RunningPlugin(FeishuConnectorPlugin()) as srv:
+            for bad_cursor in (
+                "not-valid-base64!!!",
+                encode_cursor({"offset": None}),
+                encode_cursor({"offset": True}),
+                encode_cursor({"offset": -5}),
+            ):
+                status, _, _ = srv.request(
+                    "POST",
+                    "/v2/manifest",
+                    {"connectorId": "c1", "config": {"useDemoData": True}, "cursor": bad_cursor},
+                )
+                self.assertEqual(status, 400, f"expected 400 for cursor={bad_cursor!r}")
+
+            status, _, _ = srv.request(
+                "POST",
+                "/v2/manifest",
+                {"connectorId": "c1", "config": {"useDemoData": True}, "pageSize": "bad"},
+            )
+            self.assertEqual(status, 400)
+
+        # 3. Path traversal identifiers are rejected before constructing upstream API paths.
+        for bad_id in ("../admin", "foo/bar", "a\\b", "id?x=1", "id#frag", ""):
+            with self.assertRaises(ValueError):
+                safe_path_segment(bad_id, "id")
+
+        # 4. SharePoint live mode blocks cursor nextLink SSRF and cross-origin / metadata download URLs.
+        sp = ConfluenceSharePointPlugin()
+        sp_cfg = {
+            "provider": "sharepoint",
+            "baseUrl": "https://graph.microsoft.com",
+            "siteId": "site_1",
+            "useDemoData": False,
+        }
+        cred = {"type": "bearer", "token": "secret-graph-token"}
+        evil_cursor = encode_cursor({"nextLink": "http://169.254.169.254/latest/meta-data/"})
+        with self.assertRaisesRegex(ValueError, "blocked metadata|does not match configured origin"):
+            sp.fetch_manifest_page("c1", sp_cfg, cred, cursor=evil_cursor, page_size=10, since="", max_items=10)
+
+        cross_origin_cursor = encode_cursor({"nextLink": "https://attacker.example/steal"})
+        with self.assertRaisesRegex(ValueError, "does not match configured origin"):
+            sp.fetch_manifest_page("c1", sp_cfg, cred, cursor=cross_origin_cursor, page_size=10, since="", max_items=10)
+
+        for bad_dl in (
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8082/api/v1/admin",
+            "https://attacker.example/payload.bin",
+            "http://contoso.sharepoint.com/insecure.bin",
+        ):
+            with self.assertRaises(ValueError):
+                sp.fetch_file("c1", sp_cfg, cred, {"id": "sharepoint:site_1:item_1", "url": bad_dl})
+
+        # 5. Live Feishu / Confluence path traversal item IDs are rejected with ValueError (400).
+        feishu = FeishuConnectorPlugin()
+        with self.assertRaises(ValueError):
+            feishu.fetch_file(
+                "c1",
+                {"apiBaseUrl": "https://open.feishu.cn", "useDemoData": False},
+                {"token": "t-live-token"},
+                {"id": "feishu:wiki:sp:../../admin"},
+            )
 
 
 if __name__ == "__main__":

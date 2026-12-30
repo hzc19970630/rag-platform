@@ -260,6 +260,33 @@ trap_rc=0
 assert_eq "7" "$trap_rc" "cleanup_trap preserves original exit code"
 assert_eq "second first" "$(tr '\n' ' ' <"$TRAP_LOG" | sed 's/[[:space:]]*$//')" "cleanup_trap runs handlers in LIFO order"
 
+printf '== testing json_field awk backslash default and wait_doc_ready HTTP error cleanup\n'
+BACKSLASH_DEF='C:\new\tab'
+awk_bs="$(RAG_JSON_ENGINE=awk json_field "$TMP_DIR/sample.json" "missing.path" "$BACKSLASH_DEF")"
+assert_eq "$BACKSLASH_DEF" "$awk_bs" "awk json_field preserves literal backslashes in default value"
+
+ERR_CURL="$TMP_DIR/err_curl.sh"
+cat >"$ERR_CURL" <<'SH'
+#!/usr/bin/env sh
+set -eu
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w|-X|-H|-d) shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{"error":"boom"}' >"$out"
+printf '500'
+SH
+chmod +x "$ERR_CURL"
+RAG_CURL_BIN="$ERR_CURL"
+wd_err_rc=0
+wd_err_out="$( (wait_doc_ready "doc-err" 5 1) 2>&1 )" || wd_err_rc=$?
+assert_eq "1" "$wd_err_rc" "wait_doc_ready fails on HTTP 500"
+assert_contains "unexpected HTTP status 500" "$wd_err_out" "wait_doc_ready reports non-200 status"
+
 printf '\nResults: %d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
 if [ "$TESTS_FAILED" -ne 0 ]; then
   exit 1

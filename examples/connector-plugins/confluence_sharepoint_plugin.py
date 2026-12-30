@@ -19,7 +19,6 @@ import base64
 import html
 import re
 import urllib.parse
-import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from common import (
@@ -29,12 +28,42 @@ from common import (
     PluginItem,
     decode_cursor,
     encode_cursor,
+    http_bytes_request,
     http_json_request,
+    is_loopback_host,
     paginate_items,
+    parse_strict_int,
+    safe_path_segment,
     serve_plugin,
+    url_origin,
+    validate_upstream_url,
 )
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SHAREPOINT_ALLOWED_DOWNLOAD_SUFFIXES = (
+    ".sharepoint.com",
+    ".sharepoint.cn",
+    ".sharepoint.de",
+    ".sharepoint.us",
+    ".svc.ms",
+    ".blob.core.windows.net",
+)
+
+
+def _escape_cql_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _is_allowed_sharepoint_download_url(download_url: str, base_url: str) -> bool:
+    parsed = validate_upstream_url(download_url, require_https=not is_loopback_host(urllib.parse.urlsplit(base_url).hostname or ""))
+    if (parsed.scheme.lower(), parsed.netloc.lower()) == url_origin(base_url):
+        return True
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return parsed.scheme.lower() == "https" and (
+        host == "graph.microsoft.com"
+        or any(host.endswith(suffix) for suffix in _SHAREPOINT_ALLOWED_DOWNLOAD_SUFFIXES)
+    )
 
 
 def _strip_html(raw: str) -> str:
@@ -206,18 +235,24 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
         since: str,
     ) -> ManifestPage:
         base_url = str(config["baseUrl"]).rstrip("/")
+        validate_upstream_url(base_url)
         headers = self._auth_headers(credential)
         start = 0
         if cursor:
-            start = int(decode_cursor(cursor).get("start", 0))
+            state = decode_cursor(cursor)
+            if "start" in state:
+                start = parse_strict_int(state["start"], 0, name="cursor start", minimum=0, allow_none=False)
 
         clauses = ["type = page"]
         spaces = [str(s).strip() for s in (config.get("spaceKeys") or []) if str(s).strip()]
         if spaces:
-            quoted = ", ".join(f'"{s}"' for s in spaces)
+            quoted = ", ".join(f'"{_escape_cql_string(s)}"' for s in spaces)
             clauses.append(f"space in ({quoted})")
         if since:
-            clauses.append(f'lastModified >= "{since[:10]}"')
+            since_date = since.strip()[:10]
+            if not _ISO_DATE_RE.match(since_date):
+                raise ValueError("since must begin with YYYY-MM-DD")
+            clauses.append(f'lastModified >= "{since_date}"')
         if config.get("cqlFilter"):
             clauses.append(f"({config['cqlFilter']})")
         cql = " AND ".join(clauses)
@@ -230,7 +265,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
                 "expand": "version,space,restrictions.read.restrictions.group,restrictions.read.restrictions.user",
             }
         )
-        resp = http_json_request("GET", f"{base_url}/wiki/rest/api/content/search?{qs}", headers=headers)
+        resp = http_json_request("GET", f"{base_url}/wiki/rest/api/content/search?{qs}", headers=headers, allowed_origin=base_url)
         results = resp.get("results") or []
         out_items: List[Dict[str, Any]] = []
         for entry in results:
@@ -250,7 +285,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             out_items.append(
                 {
                     "id": f"confluence:{space_key}:{cid}",
-                    "url": f"{base_url}/wiki/rest/api/content/{urllib.parse.quote(cid)}?expand=body.storage",
+                    "url": f"{base_url}/wiki/rest/api/content/{urllib.parse.quote(cid, safe='')}?expand=body.storage",
                     "path": f"/{space_key}/{title}.md",
                     "version": f"v{ver}",
                     "acl": acl.to_dict(),
@@ -270,30 +305,36 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
         page_size: int,
     ) -> ManifestPage:
         base_url = str(config.get("baseUrl") or "https://graph.microsoft.com").rstrip("/")
+        validate_upstream_url(base_url)
         site_id = str(config.get("siteId") or "").strip()
         if not site_id:
             raise ValueError("sharepoint provider requires config.siteId")
+        encoded_site = safe_path_segment(site_id, "siteId")
         headers = self._auth_headers(credential)
         drive_segment = (
-            f"drives/{urllib.parse.quote(str(config['driveId']))}"
+            f"drives/{safe_path_segment(str(config['driveId']), 'driveId')}"
             if config.get("driveId")
             else "drive"
         )
 
         if cursor:
             state = decode_cursor(cursor)
-            req_url = str(state.get("nextLink") or "")
-            if not req_url:
+            req_url = str(state.get("nextLink") or "").strip()
+            if req_url:
+                # Enforce exact origin match with configured baseUrl to prevent
+                # cursor-injected SSRF and Microsoft Graph Bearer token exfiltration.
+                validate_upstream_url(req_url, allowed_origin=base_url)
+            else:
                 delta_tok = str(state.get("deltaToken") or "")
-                req_url = f"{base_url}/v1.0/sites/{urllib.parse.quote(site_id)}/{drive_segment}/root/delta?token={urllib.parse.quote(delta_tok)}"
+                req_url = f"{base_url}/v1.0/sites/{encoded_site}/{drive_segment}/root/delta?token={urllib.parse.quote(delta_tok, safe='')}"
         else:
             delta_tok = str(config.get("deltaToken") or "").strip()
             params = {"$top": max(1, min(page_size, 200))}
             if delta_tok:
                 params["token"] = delta_tok
-            req_url = f"{base_url}/v1.0/sites/{urllib.parse.quote(site_id)}/{drive_segment}/root/delta?{urllib.parse.urlencode(params)}"
+            req_url = f"{base_url}/v1.0/sites/{encoded_site}/{drive_segment}/root/delta?{urllib.parse.urlencode(params)}"
 
-        resp = http_json_request("GET", req_url, headers=headers)
+        resp = http_json_request("GET", req_url, headers=headers, allowed_origin=base_url)
         out_items: List[Dict[str, Any]] = []
         deleted_ids: List[str] = []
         for entry in resp.get("value") or []:
@@ -430,27 +471,36 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             headers = self._auth_headers(credential)
             if provider == "confluence":
                 base_url = str(config["baseUrl"]).rstrip("/")
+                validate_upstream_url(base_url)
                 cid = item_id.rsplit(":", 1)[-1]
+                encoded_cid = safe_path_segment(cid, "confluence content id")
                 resp = http_json_request(
                     "GET",
-                    f"{base_url}/wiki/rest/api/content/{urllib.parse.quote(cid)}?expand=body.storage",
+                    f"{base_url}/wiki/rest/api/content/{encoded_cid}?expand=body.storage",
                     headers=headers,
+                    allowed_origin=base_url,
                 )
                 title = str(resp.get("title") or cid)
                 body_html = str(((resp.get("body") or {}).get("storage") or {}).get("value") or "")
                 md = f"# {title}\n\n{_strip_html(body_html)}\n"
                 return md.encode("utf-8"), "text/markdown; charset=utf-8"
+            base_url = str(config.get("baseUrl") or "https://graph.microsoft.com").rstrip("/")
+            validate_upstream_url(base_url)
             download_url = str(item.get("url") or "").strip()
-            parsed_dl = urllib.parse.urlsplit(download_url)
-            if parsed_dl.scheme not in ("http", "https") or not parsed_dl.netloc:
-                raise ValueError("sharepoint item download url must use http or https")
+            if not _is_allowed_sharepoint_download_url(download_url, base_url):
+                raise ValueError("sharepoint item download url host is not permitted")
+            # Only send Graph OAuth credentials to the configured baseUrl origin;
+            # pre-authenticated SharePoint CDN download URLs must not receive it.
+            dl_headers = headers if url_origin(download_url) == url_origin(base_url) else {}
             max_file_bytes = 100 * 1024 * 1024
-            req = urllib.request.Request(download_url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = resp.read(max_file_bytes + 1)
-                if len(data) > max_file_bytes:
-                    raise ValueError("sharepoint item exceeds 100 MiB download limit")
-                return data, resp.headers.get("Content-Type", "application/octet-stream")
+            return http_bytes_request(
+                "GET",
+                download_url,
+                headers=dl_headers,
+                timeout=30.0,
+                max_bytes=max_file_bytes,
+                require_https=not is_loopback_host(urllib.parse.urlsplit(base_url).hostname or ""),
+            )
 
         if provider == "sharepoint":
             items, _, _ = _demo_sharepoint_items()

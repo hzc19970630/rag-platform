@@ -319,6 +319,26 @@ class CorpusRealismGateTests(unittest.TestCase):
         self.assertIn("missing_citation_grounding_cases", violation_rules(report))
         self.assertFalse(report["gates"]["citationGrounding"])
 
+    def test_catches_nested_and_stringified_session_overrides_and_unknown_expected_docs(self) -> None:
+        evaluation = load_realistic_copy()
+        evaluation["cases"][0]["sessionOverride"] = {
+            "retrieval": {"vector_threshold": "0.96", "keyword_enabled": "false"}
+        }
+        evaluation["cases"][1]["sessionOverride"] = json.dumps({
+            "search": json.dumps({"keywordTopK": "0"})
+        })
+        evaluation["cases"][2].pop("alignedEvidence", None)
+        evaluation["cases"][2]["expectedDocuments"] = ["nonexistent_fixture_role"]
+
+        report = integrity.evaluate_integrity(evaluation)
+        self.assertFalse(report["passed"])
+        rules = violation_rules(report)
+        self.assertIn("threshold_rigging", rules)
+        self.assertIn("channel_disabling", rules)
+        self.assertIn("unknown_expected_document", rules)
+        self.assertIn(evaluation["cases"][0]["id"], report["stats"]["riggedCases"])
+        self.assertIn(evaluation["cases"][1]["id"], report["stats"]["riggedCases"])
+
 
 class LegacyCheckedInSetsAuditTests(unittest.TestCase):
     """Non-destructive verification that known rigging in legacy M3/M7 sets is flagged."""

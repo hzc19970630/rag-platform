@@ -24,6 +24,7 @@ import base64
 import dataclasses
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import time
@@ -151,15 +152,14 @@ def verify_signature(
     sig_str = (signature_header or "").strip()
     if not ts_str or not sig_str:
         return False, "missing plugin signature headers"
-    try:
-        ts_val = int(ts_str)
-    except ValueError:
+    if not ts_str.isdigit():
         return False, "invalid plugin signature timestamp"
+    ts_val = int(ts_str)
     current = time.time() if now is None else now
     if max_clock_skew_seconds > 0 and abs(current - ts_val) > max_clock_skew_seconds:
         return False, "plugin signature timestamp outside allowed replay window"
     expected = sign_request(secret, ts_str, method, path, body)
-    if not hmac.compare_digest(expected, sig_str):
+    if not hmac.compare_digest(expected.encode("utf-8"), sig_str.encode("utf-8")):
         return False, "invalid plugin HMAC signature"
     return True, ""
 
@@ -183,6 +183,44 @@ def decode_cursor(cursor: str) -> Dict[str, Any]:
     raise ValueError("invalid pagination cursor")
 
 
+def parse_strict_int(
+    value: Any,
+    default: int,
+    *,
+    name: str = "value",
+    minimum: Optional[int] = None,
+    allow_none: bool = True,
+) -> int:
+    if value is None or value == "":
+        if not allow_none:
+            raise ValueError(f"invalid integer for {name}")
+        result = default
+    elif isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"invalid integer for {name}")
+    else:
+        result = value
+    if minimum is not None and result < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return result
+
+
+def safe_path_segment(value: str, label: str = "identifier") -> str:
+    """Validate and URL-encode a single REST path segment without allowing `/` or `..`."""
+    cleaned = (value or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or "?" in cleaned
+        or "#" in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        raise ValueError(f"invalid {label}")
+    return urllib.parse.quote(cleaned, safe="")
+
+
 def paginate_items(
     items: List[PluginItem],
     deleted_ids: List[str],
@@ -193,13 +231,12 @@ def paginate_items(
     extra_cursor_fields: Optional[Dict[str, Any]] = None,
 ) -> ManifestPage:
     """Slice items deterministically with opaque base64 cursors and `since` filtering."""
-    clamped_size = max(1, min(int(page_size or 100), 500))
+    clamped_size = max(1, min(parse_strict_int(page_size, 100, name="pageSize", minimum=1), 500))
     offset = 0
     if cursor:
         state = decode_cursor(cursor)
-        offset = int(state.get("offset", 0))
-        if offset < 0:
-            raise ValueError("negative cursor offset")
+        if "offset" in state:
+            offset = parse_strict_int(state["offset"], 0, name="cursor offset", minimum=0, allow_none=False)
 
     since_norm = (since or "").strip()
     filtered = [
@@ -230,6 +267,122 @@ def paginate_items(
     )
 
 
+_METADATA_HOSTS = frozenset({
+    "169.254.169.254",
+    "169.254.170.2",
+    "metadata.google.internal",
+    "metadata.goog",
+    "fd00:ec2::254",
+})
+
+
+def _is_blocked_metadata_host(host: str) -> bool:
+    norm = (host or "").strip().lower().rstrip(".")
+    if not norm:
+        return True
+    if norm in _METADATA_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(norm)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+            return True
+    except ValueError:
+        pass
+    return False
+
+
+def is_loopback_host(host: str) -> bool:
+    norm = (host or "").strip().lower()
+    if norm == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
+
+
+def url_origin(url: str) -> Tuple[str, str]:
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme.lower(), parsed.netloc.lower()
+
+
+def validate_upstream_url(
+    url: str,
+    *,
+    allowed_origin: Optional[str] = None,
+    require_https: bool = False,
+) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"unsupported upstream URL: {url}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("upstream URL must not embed credentials")
+    if _is_blocked_metadata_host(parsed.hostname):
+        raise ValueError(f"blocked metadata/link-local host in upstream URL: {parsed.hostname}")
+    if require_https and scheme != "https" and not is_loopback_host(parsed.hostname):
+        raise ValueError(f"upstream URL must use https: {url}")
+    if allowed_origin:
+        expected = url_origin(allowed_origin)
+        actual = (scheme, parsed.netloc.lower())
+        if actual != expected:
+            raise ValueError(f"upstream URL origin {actual[0]}://{actual[1]} does not match configured origin")
+    return parsed
+
+
+class _SafeUpstreamRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, *, allowed_origin: Optional[str] = None, require_https: bool = False) -> None:
+        self._allowed_origin = allowed_origin
+        self._require_https = require_https
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        orig = urllib.parse.urlsplit(req.full_url)
+        dest = validate_upstream_url(
+            newurl,
+            allowed_origin=self._allowed_origin,
+            require_https=self._require_https,
+        )
+        if orig.scheme.lower() == "https" and dest.scheme.lower() != "https":
+            raise ValueError("refusing https->http redirect downgrade")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and (orig.scheme.lower(), orig.netloc.lower()) != (dest.scheme.lower(), dest.netloc.lower()):
+            # Never forward Authorization/Cookie credentials across origins.
+            for hdr in list(redirected.headers.keys()):
+                if hdr.lower() in ("authorization", "cookie", "x-acs-dingtalk-access-token"):
+                    redirected.remove_header(hdr)
+            for hdr in list(redirected.unredirected_hdrs.keys()):
+                if hdr.lower() in ("authorization", "cookie", "x-acs-dingtalk-access-token"):
+                    del redirected.unredirected_hdrs[hdr]
+        return redirected
+
+
+def http_bytes_request(
+    method: str,
+    url: str,
+    *,
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+    timeout: float = 20.0,
+    max_bytes: int = MAX_REQUEST_BYTES,
+    allowed_origin: Optional[str] = None,
+    require_https: bool = False,
+) -> Tuple[bytes, str]:
+    """Perform a bounded stdlib HTTP request with metadata/SSRF and redirect protections."""
+    validate_upstream_url(url, allowed_origin=allowed_origin, require_https=require_https)
+    req_headers = {"User-Agent": "rag-platform-plugin/2.0"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
+    opener = urllib.request.build_opener(
+        _SafeUpstreamRedirectHandler(allowed_origin=allowed_origin, require_https=require_https)
+    )
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"upstream response exceeded {max_bytes} byte limit")
+        return raw, resp.headers.get("Content-Type", "application/octet-stream")
+
+
 def http_json_request(
     method: str,
     url: str,
@@ -237,24 +390,28 @@ def http_json_request(
     headers: Optional[Dict[str, str]] = None,
     body: Optional[Dict[str, Any]] = None,
     timeout: float = 20.0,
+    allowed_origin: Optional[str] = None,
+    require_https: bool = False,
 ) -> Dict[str, Any]:
     """Perform a bounded stdlib HTTP JSON request for live enterprise API calls."""
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"unsupported upstream URL: {url}")
-    req_headers = {"Accept": "application/json", "User-Agent": "rag-platform-plugin/2.0"}
+    req_headers = {"Accept": "application/json"}
     if headers:
         req_headers.update(headers)
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(MAX_REQUEST_BYTES + 1)
-        if len(raw) > MAX_REQUEST_BYTES:
-            raise ValueError("upstream JSON response exceeded 2 MiB limit")
-        return json.loads(raw.decode("utf-8"))
+    raw, _ = http_bytes_request(
+        method,
+        url,
+        headers=req_headers,
+        body=data,
+        timeout=timeout,
+        max_bytes=MAX_REQUEST_BYTES,
+        allowed_origin=allowed_origin,
+        require_https=require_https,
+    )
+    return json.loads(raw.decode("utf-8"))
 
 
 class BaseConnectorPlugin(abc.ABC):
@@ -367,7 +524,7 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
     def _authorize(self, method: str, path: str, body: bytes) -> bool:
         if self.server.auth_header and self.server.auth_secret:
             provided = (self.headers.get(self.server.auth_header) or "").strip()
-            if not hmac.compare_digest(provided, self.server.auth_secret):
+            if not hmac.compare_digest(provided.encode("utf-8"), self.server.auth_secret.encode("utf-8")):
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid plugin auth header"})
                 return False
         if self.server.signing_secret:
@@ -442,9 +599,9 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
                     config,
                     credential,
                     cursor=str(req.get("cursor") or ""),
-                    page_size=int(req.get("pageSize") or 100),
+                    page_size=parse_strict_int(req.get("pageSize"), 100, name="pageSize", minimum=1),
                     since=str(req.get("since") or ""),
-                    max_items=int(req.get("maxItems") or 500),
+                    max_items=parse_strict_int(req.get("maxItems"), 500, name="maxItems", minimum=1),
                 )
                 self._send_json(HTTPStatus.OK, page.to_dict())
                 return

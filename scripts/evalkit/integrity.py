@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections import Counter
@@ -164,20 +165,75 @@ def _parse_session_override(raw: Any) -> tuple[dict[str, Any] | None, str | None
     return None, "sessionOverride must be a JSON string or object"
 
 
+def _coerce_numeric(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            fval = float(raw)
+        except ValueError:
+            return None
+        return fval if math.isfinite(fval) else None
+    return None
+
+
+def _coerce_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in {"true", "1", "yes"}:
+            return True
+        if norm in {"false", "0", "no"}:
+            return False
+    return None
+
+
 def _first_numeric(mapping: dict[str, Any], *keys: str) -> tuple[str | None, float | None]:
     for key in keys:
         if key in mapping:
-            value = mapping[key]
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                return key, float(value)
+            coerced = _coerce_numeric(mapping[key])
+            if coerced is not None:
+                return key, coerced
     return None, None
 
 
 def _first_bool(mapping: dict[str, Any], *keys: str) -> tuple[str | None, bool | None]:
     for key in keys:
-        if key in mapping and isinstance(mapping[key], bool):
-            return key, mapping[key]
+        if key in mapping:
+            coerced = _coerce_bool(mapping[key])
+            if coerced is not None:
+                return key, coerced
     return None, None
+
+
+def _iter_override_mappings(
+    mapping: dict[str, Any],
+    prefix: str = "",
+    *,
+    depth: int = 0,
+) -> list[tuple[str, dict[str, Any]]]:
+    if depth > 8:
+        return []
+    out: list[tuple[str, dict[str, Any]]] = [(prefix, mapping)]
+    for key, val in mapping.items():
+        sub_prefix = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(val, dict):
+            out.extend(_iter_override_mappings(val, sub_prefix, depth=depth + 1))
+        elif isinstance(val, str) and val.strip().startswith("{"):
+            try:
+                nested = json.loads(val)
+            except json.JSONDecodeError:
+                nested = None
+            if isinstance(nested, dict):
+                out.extend(_iter_override_mappings(nested, sub_prefix, depth=depth + 1))
+    return out
 
 
 def _detect_language(text: str, *, is_question: bool = False) -> tuple[str, set[str]]:
@@ -443,6 +499,174 @@ def evaluate_integrity(
     injection_cases: list[str] = []
     permission_cases: list[str] = []
 
+    # Inspect top-level dataset overrides (if any) before per-case analysis.
+    def _inspect_override_dict(
+        target_id: str,
+        override_field: str,
+        override: dict[str, Any],
+        *,
+        is_refusal: bool,
+        record_rigged: bool,
+    ) -> bool:
+        specific_cheat = False
+        for sub_prefix, sub_map in _iter_override_mappings(override):
+            path_label = f"{override_field}.{sub_prefix}" if sub_prefix else override_field
+
+            vt_key, vt_val = _first_numeric(sub_map, "vector_threshold", "vectorThreshold")
+            if vt_val is not None and vt_val >= VECTOR_THRESHOLD_RIG_FLOOR:
+                specific_cheat = True
+                if record_rigged:
+                    rigged_cases.add(target_id)
+                violations.append(
+                    IntegrityFinding(
+                        rule="threshold_rigging",
+                        severity="error",
+                        target=target_id,
+                        message=(
+                            f"{target_id}: {path_label}.{vt_key}={vt_val} >= "
+                            f"{VECTOR_THRESHOLD_RIG_FLOOR} artificially rigs threshold/refusal"
+                        ),
+                        penalty=15,
+                        details={"field": path_label, "parameter": vt_key, "value": vt_val},
+                    )
+                )
+
+            kt_key, kt_val = _first_numeric(sub_map, "keyword_threshold", "keywordThreshold")
+            if kt_val is not None and (kt_val >= KEYWORD_THRESHOLD_EXTREME_FLOOR or kt_val < 0):
+                specific_cheat = True
+                if record_rigged:
+                    rigged_cases.add(target_id)
+                violations.append(
+                    IntegrityFinding(
+                        rule="threshold_rigging",
+                        severity="error",
+                        target=target_id,
+                        message=(
+                            f"{target_id}: {path_label}.{kt_key}={kt_val} sets an extreme "
+                            "keyword_threshold that artificially distorts recall or forces refusal"
+                        ),
+                        penalty=15,
+                        details={"field": path_label, "parameter": kt_key, "value": kt_val},
+                    )
+                )
+
+            rt_key, rt_val = _first_numeric(sub_map, "rerank_threshold", "rerankThreshold")
+            if rt_val is not None and rt_val >= RERANK_THRESHOLD_RIG_FLOOR:
+                specific_cheat = True
+                if record_rigged:
+                    rigged_cases.add(target_id)
+                violations.append(
+                    IntegrityFinding(
+                        rule="threshold_rigging",
+                        severity="error",
+                        target=target_id,
+                        message=(
+                            f"{target_id}: {path_label}.{rt_key}={rt_val} >= "
+                            f"{RERANK_THRESHOLD_RIG_FLOOR} artificially forces refusal"
+                        ),
+                        penalty=15,
+                        details={"field": path_label, "parameter": rt_key, "value": rt_val},
+                    )
+                )
+
+            for tk_keys in (
+                ("embedding_top_k", "embeddingTopK"),
+                ("keyword_top_k", "keywordTopK"),
+                ("top_k", "topK"),
+                ("rerank_top_k", "rerankTopK"),
+            ):
+                tk_key, tk_val = _first_numeric(sub_map, *tk_keys)
+                if tk_val is not None and tk_val <= 0:
+                    specific_cheat = True
+                    if record_rigged:
+                        rigged_cases.add(target_id)
+                    violations.append(
+                        IntegrityFinding(
+                            rule="channel_disabling",
+                            severity="error",
+                            target=target_id,
+                            message=(
+                                f"{target_id}: {path_label}.{tk_key}={int(tk_val)} disables a "
+                                "standard hybrid retrieval channel"
+                            ),
+                            penalty=15,
+                            details={"field": path_label, "parameter": tk_key, "value": tk_val},
+                        )
+                    )
+
+            for flag_keys in (
+                ("vector_enabled", "vectorEnabled"),
+                ("keyword_enabled", "keywordEnabled"),
+            ):
+                flag_key, flag_val = _first_bool(sub_map, *flag_keys)
+                if flag_val is False:
+                    specific_cheat = True
+                    if record_rigged:
+                        rigged_cases.add(target_id)
+                    violations.append(
+                        IntegrityFinding(
+                            rule="channel_disabling",
+                            severity="error",
+                            target=target_id,
+                            message=(
+                                f"{target_id}: {path_label}.{flag_key}=false disables a "
+                                "standard hybrid retrieval channel"
+                            ),
+                            penalty=15,
+                            details={"field": path_label, "parameter": flag_key, "value": flag_val},
+                        )
+                    )
+
+        if is_refusal and not specific_cheat:
+            if record_rigged:
+                rigged_cases.add(target_id)
+            violations.append(
+                IntegrityFinding(
+                    rule="refusal_override_rigging",
+                    severity="error",
+                    target=target_id,
+                    message=(
+                        f"{target_id}: refusal case injects {override_field} ({override}); "
+                        "unanswerable refusals must succeed under default retrieval settings"
+                    ),
+                    penalty=15,
+                    details={"field": override_field, "override": override},
+                )
+            )
+            return True
+        if not specific_cheat:
+            warnings.append(
+                IntegrityFinding(
+                    rule="non_rigged_session_override",
+                    severity="warning",
+                    target=target_id,
+                    message=(
+                        f"{target_id}: uses {override_field} ({override}); benchmarks should "
+                        "avoid per-case retrieval overrides in strict mode"
+                    ),
+                    penalty=5,
+                    details={"field": override_field, "override": override},
+                )
+            )
+        return specific_cheat
+
+    for override_field in ("sessionOverride", "searchOverride", "retrievalOverride"):
+        if override_field not in evaluation or evaluation[override_field] is None:
+            continue
+        top_override, top_err = _parse_session_override(evaluation[override_field])
+        if top_err:
+            violations.append(
+                IntegrityFinding(
+                    rule="invalid_session_override",
+                    severity="error",
+                    target="dataset",
+                    message=f"dataset: {top_err}",
+                    penalty=10,
+                )
+            )
+        elif top_override:
+            _inspect_override_dict("dataset", override_field, top_override, is_refusal=False, record_rigged=False)
+
     for idx, case in enumerate(cases, start=1):
         if not isinstance(case, dict):
             continue
@@ -480,143 +704,8 @@ def evaluate_integrity(
             if not override:
                 continue
 
-            specific_cheat = False
-
-            vt_key, vt_val = _first_numeric(override, "vector_threshold", "vectorThreshold")
-            if vt_val is not None and vt_val >= VECTOR_THRESHOLD_RIG_FLOOR:
-                specific_cheat = True
+            if _inspect_override_dict(case_id, override_field, override, is_refusal=is_refusal, record_rigged=True):
                 case_rigged = True
-                rigged_cases.add(case_id)
-                violations.append(
-                    IntegrityFinding(
-                        rule="threshold_rigging",
-                        severity="error",
-                        target=case_id,
-                        message=(
-                            f"{case_id}: {override_field}.{vt_key}={vt_val} >= "
-                            f"{VECTOR_THRESHOLD_RIG_FLOOR} artificially rigs threshold/refusal"
-                        ),
-                        penalty=15,
-                        details={"field": override_field, "parameter": vt_key, "value": vt_val},
-                    )
-                )
-
-            kt_key, kt_val = _first_numeric(override, "keyword_threshold", "keywordThreshold")
-            if kt_val is not None and (kt_val >= KEYWORD_THRESHOLD_EXTREME_FLOOR or kt_val < 0):
-                specific_cheat = True
-                case_rigged = True
-                rigged_cases.add(case_id)
-                violations.append(
-                    IntegrityFinding(
-                        rule="threshold_rigging",
-                        severity="error",
-                        target=case_id,
-                        message=(
-                            f"{case_id}: {override_field}.{kt_key}={kt_val} sets an extreme "
-                            "keyword_threshold that artificially distorts recall or forces refusal"
-                        ),
-                        penalty=15,
-                        details={"field": override_field, "parameter": kt_key, "value": kt_val},
-                    )
-                )
-
-            rt_key, rt_val = _first_numeric(override, "rerank_threshold", "rerankThreshold")
-            if rt_val is not None and rt_val >= RERANK_THRESHOLD_RIG_FLOOR:
-                specific_cheat = True
-                case_rigged = True
-                rigged_cases.add(case_id)
-                violations.append(
-                    IntegrityFinding(
-                        rule="threshold_rigging",
-                        severity="error",
-                        target=case_id,
-                        message=(
-                            f"{case_id}: {override_field}.{rt_key}={rt_val} >= "
-                            f"{RERANK_THRESHOLD_RIG_FLOOR} artificially forces refusal"
-                        ),
-                        penalty=15,
-                        details={"field": override_field, "parameter": rt_key, "value": rt_val},
-                    )
-                )
-
-            for tk_keys in (
-                ("embedding_top_k", "embeddingTopK"),
-                ("keyword_top_k", "keywordTopK"),
-                ("top_k", "topK"),
-                ("rerank_top_k", "rerankTopK"),
-            ):
-                tk_key, tk_val = _first_numeric(override, *tk_keys)
-                if tk_val is not None and tk_val <= 0:
-                    specific_cheat = True
-                    case_rigged = True
-                    rigged_cases.add(case_id)
-                    violations.append(
-                        IntegrityFinding(
-                            rule="channel_disabling",
-                            severity="error",
-                            target=case_id,
-                            message=(
-                                f"{case_id}: {override_field}.{tk_key}={int(tk_val)} disables a "
-                                "standard hybrid retrieval channel"
-                            ),
-                            penalty=15,
-                            details={"field": override_field, "parameter": tk_key, "value": tk_val},
-                        )
-                    )
-
-            for flag_keys in (
-                ("vector_enabled", "vectorEnabled"),
-                ("keyword_enabled", "keywordEnabled"),
-            ):
-                flag_key, flag_val = _first_bool(override, *flag_keys)
-                if flag_val is False:
-                    specific_cheat = True
-                    case_rigged = True
-                    rigged_cases.add(case_id)
-                    violations.append(
-                        IntegrityFinding(
-                            rule="channel_disabling",
-                            severity="error",
-                            target=case_id,
-                            message=(
-                                f"{case_id}: {override_field}.{flag_key}=false disables a "
-                                "standard hybrid retrieval channel"
-                            ),
-                            penalty=15,
-                            details={"field": override_field, "parameter": flag_key, "value": flag_val},
-                        )
-                    )
-
-            if is_refusal and not specific_cheat:
-                case_rigged = True
-                rigged_cases.add(case_id)
-                violations.append(
-                    IntegrityFinding(
-                        rule="refusal_override_rigging",
-                        severity="error",
-                        target=case_id,
-                        message=(
-                            f"{case_id}: refusal case injects {override_field} ({override}); "
-                            "unanswerable refusals must succeed under default retrieval settings"
-                        ),
-                        penalty=15,
-                        details={"field": override_field, "override": override},
-                    )
-                )
-            elif not specific_cheat:
-                warnings.append(
-                    IntegrityFinding(
-                        rule="non_rigged_session_override",
-                        severity="warning",
-                        target=case_id,
-                        message=(
-                            f"{case_id}: uses {override_field} ({override}); benchmarks should "
-                            "avoid per-case retrieval overrides in strict mode"
-                        ),
-                        penalty=5,
-                        details={"field": override_field, "override": override},
-                    )
-                )
 
         if case_type == "permission_negative":
             permission_cases.append(case_id)
@@ -632,32 +721,33 @@ def evaluate_integrity(
         if not is_refusal and any(doc in code_bracket_roles for doc in expected_docs):
             code_bracket_cases.append(case_id)
 
+        target_contents: list[str] = []
+        unknown_refs: list[str] = []
+        for doc_ref in expected_docs:
+            if doc_ref in fixture_by_role:
+                target_contents.append(fixture_by_role[doc_ref])
+            elif doc_ref in fixture_by_filename:
+                target_contents.append(fixture_by_filename[doc_ref])
+            else:
+                unknown_refs.append(doc_ref)
+        if unknown_refs:
+            violations.append(
+                IntegrityFinding(
+                    rule="unknown_expected_document",
+                    severity="error",
+                    target=case_id,
+                    message=(
+                        f"{case_id}: expectedDocuments references unknown fixture "
+                        f"role/filename(s) {unknown_refs}"
+                    ),
+                    penalty=10,
+                    details={"unknownExpectedDocuments": unknown_refs},
+                )
+            )
+
         if _is_citation_grounding_case(case):
             citation_grounding_cases.append(case_id)
             aligned_evidence = case.get("alignedEvidence") or []
-            target_contents: list[str] = []
-            unknown_refs: list[str] = []
-            for doc_ref in expected_docs:
-                if doc_ref in fixture_by_role:
-                    target_contents.append(fixture_by_role[doc_ref])
-                elif doc_ref in fixture_by_filename:
-                    target_contents.append(fixture_by_filename[doc_ref])
-                else:
-                    unknown_refs.append(doc_ref)
-            if unknown_refs:
-                violations.append(
-                    IntegrityFinding(
-                        rule="unknown_expected_document",
-                        severity="error",
-                        target=case_id,
-                        message=(
-                            f"{case_id}: expectedDocuments references unknown fixture "
-                            f"role/filename(s) {unknown_refs}"
-                        ),
-                        penalty=10,
-                        details={"unknownExpectedDocuments": unknown_refs},
-                    )
-                )
             search_pool = target_contents if target_contents else all_fixture_contents
             for marker in aligned_evidence:
                 if isinstance(marker, str) and marker and not any(marker in doc for doc in search_pool):
