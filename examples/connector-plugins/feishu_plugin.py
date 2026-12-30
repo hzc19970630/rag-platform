@@ -22,6 +22,7 @@ from common import (
     BaseConnectorPlugin,
     ManifestPage,
     PluginItem,
+    TokenCache,
     http_json_request,
     paginate_items,
     safe_path_segment,
@@ -100,6 +101,9 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
     display_name = "Feishu Wiki & Drive (飞书知识库与云文档)"
     description = "Sync Feishu/Lark Wiki spaces, Cloud Drive documents, and collaborator/department ACLs."
 
+    def __init__(self) -> None:
+        self._token_cache = TokenCache()
+
     def config_schema(self) -> Dict[str, Any]:
         return {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -143,14 +147,25 @@ class FeishuConnectorPlugin(BaseConnectorPlugin):
         app_id = str(config.get("appId") or "").strip()
         if app_id and not token.startswith("t-"):
             base_url = str(config.get("apiBaseUrl") or "https://open.feishu.cn").rstrip("/")
-            resp = http_json_request(
-                "POST",
-                f"{base_url}/open-apis/auth/v3/tenant_access_token/internal",
-                body={"app_id": app_id, "app_secret": token},
-            )
-            if resp.get("code", 0) != 0 or not resp.get("tenant_access_token"):
-                raise ValueError(f"feishu auth failed: {resp.get('msg', 'unknown error')}")
-            return str(resp["tenant_access_token"])
+            cache_key = TokenCache.make_key("feishu", base_url, app_id, token)
+
+            def _fetch() -> Tuple[str, float]:
+                resp = http_json_request(
+                    "POST",
+                    f"{base_url}/open-apis/auth/v3/tenant_access_token/internal",
+                    body={"app_id": app_id, "app_secret": token},
+                    allowed_origin=base_url,
+                )
+                if resp.get("code", 0) != 0 or not resp.get("tenant_access_token"):
+                    raise ValueError(f"feishu auth failed: {resp.get('msg', 'unknown error')}")
+                raw_ttl = resp.get("expire") if resp.get("expire") is not None else resp.get("expires_in", 7200)
+                try:
+                    ttl = float(raw_ttl)
+                except (TypeError, ValueError):
+                    ttl = 7200.0
+                return str(resp["tenant_access_token"]), ttl
+
+            return self._token_cache.get_or_fetch(cache_key, _fetch)
         return token
 
     def _map_feishu_members_to_acl(self, members: List[Dict[str, Any]]) -> ACLData:

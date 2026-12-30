@@ -71,7 +71,6 @@ _ZIP_MAGIC = b"PK\x03\x04"
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 _PNG_END = b"IEND\xaeB`\x82"
 _JPEG_SIG = b"\xff\xd8\xff"
-_JPEG_END = b"\xff\xd9"
 _MAX_OLE_IMAGES = 64
 _MAX_SINGLE_EMBED_IMAGE = 8 * 1024 * 1024
 
@@ -114,6 +113,53 @@ def _check_ole_not_encrypted(ole):
         raise ValueError("encrypted_document")
 
 
+def _find_jpeg_end(blob, start, limit_end):
+    """Walk JPEG segment headers (skipping APP/EXIF payloads and entropy scan data)
+    to locate the true outer EOI (0xFF 0xD9) without stopping inside an EXIF thumbnail."""
+    pos = start + 2  # skip SOI (0xFF 0xD8)
+    while pos + 1 < limit_end:
+        if blob[pos] != 0xFF:
+            return -1
+        while pos < limit_end and blob[pos] == 0xFF:
+            pos += 1
+        if pos >= limit_end:
+            return -1
+        marker = blob[pos]
+        pos += 1
+        if marker == 0xD9:  # EOI
+            return pos
+        if marker == 0xD8 or marker == 0x00:  # unexpected nested SOI or stuffed byte
+            return -1
+        if marker == 0x01 or 0xD0 <= marker <= 0xD7:  # TEM / RST0..RST7 (no length)
+            continue
+        # Variable-length segment (APP0..APP15, DQT, DHT, SOFn, SOS, COM, etc.)
+        if pos + 2 > limit_end:
+            return -1
+        seg_len = (blob[pos] << 8) | blob[pos + 1]
+        if seg_len < 2 or pos + seg_len > limit_end:
+            return -1
+        pos += seg_len
+        if marker == 0xDA:  # Start of Scan (SOS): skip entropy-coded data
+            found_marker = False
+            while pos < limit_end:
+                ff = blob.find(b"\xff", pos, limit_end)
+                if ff < 0 or ff + 1 >= limit_end:
+                    return -1
+                nxt = blob[ff + 1]
+                if nxt == 0x00 or 0xD0 <= nxt <= 0xD7:
+                    pos = ff + 2
+                    continue
+                if nxt == 0xFF:
+                    pos = ff + 1
+                    continue
+                pos = ff
+                found_marker = True
+                break
+            if not found_marker:
+                return -1
+    return -1
+
+
 def _extract_embedded_images_from_bytes(blob, limit=_MAX_OLE_IMAGES):
     """Strict single-pass O(n) bounded scanner extracting PNG/JPEG images from OLE streams."""
     images = []
@@ -140,13 +186,13 @@ def _extract_embedded_images_from_bytes(blob, limit=_MAX_OLE_IMAGES):
                 images.append((IMAGE_PNG_MIME, blob[png_idx:end_pos]))
             pos = end_pos
         else:
-            # Find matching JPEG EOI bounded by _MAX_SINGLE_EMBED_IMAGE.
+            # Walk JPEG segments bounded by _MAX_SINGLE_EMBED_IMAGE so EXIF
+            # thumbnails' internal 0xFF 0xD9 markers do not truncate the image.
             search_end = min(total, jpg_idx + _MAX_SINGLE_EMBED_IMAGE)
-            end_idx = blob.find(_JPEG_END, jpg_idx + len(_JPEG_SIG), search_end)
-            if end_idx < 0:
+            end_pos = _find_jpeg_end(blob, jpg_idx, search_end)
+            if end_pos < 0:
                 pos = jpg_idx + len(_JPEG_SIG)
                 continue
-            end_pos = end_idx + len(_JPEG_END)
             if 64 <= end_pos - jpg_idx <= _MAX_SINGLE_EMBED_IMAGE:
                 images.append((IMAGE_JPEG_MIME, blob[jpg_idx:end_pos]))
             pos = end_pos

@@ -24,7 +24,7 @@ MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+(?:\s+\"[^\"]*\")?)\)")
 HTML_IMG_RE = re.compile(r"<img\b[^>]*?>", re.IGNORECASE)
 HTML_ATTR_SRC_RE = re.compile(r"""src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
 HTML_ATTR_ALT_RE = re.compile(r"""alt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
-FENCE_RE = re.compile(r"^\s*(```|~~~)")
+FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 
 def _extract_attr(pattern, raw_tag):
@@ -105,6 +105,11 @@ def _iter_lines(text):
         yield line
 
 
+def _is_closing_fence(line, fence_char, fence_len):
+    stripped = line.strip()
+    return len(stripped) >= fence_len and set(stripped) == {fence_char}
+
+
 def parse_markdown(source, ocr_sink=None):
     content = _source_bytes(source)
     blocks, heading, offset = [], [], 0
@@ -112,41 +117,104 @@ def parse_markdown(source, ocr_sink=None):
     image_counter = [0]
     external_skipped = 0
     in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_lines = []
+    fence_chars = 0
+    fence_truncated = False
+    fence_start_index = 0
+    fence_start_offset = 0
+    fence_heading_path = ""
     truncated = False
     max_blocks = _max_total_blocks()
     max_chars = _max_block_chars()
+
+    def flush_fence(end_offset):
+        nonlocal in_fence, fence_char, fence_len, fence_lines, fence_chars, fence_truncated, truncated
+        if not in_fence:
+            return True
+        in_fence = False
+        code_text = "\n".join(fence_lines)
+        was_cut = fence_truncated
+        fence_char = ""
+        fence_len = 0
+        fence_lines = []
+        fence_chars = 0
+        fence_truncated = False
+        if len(blocks) >= max_blocks:
+            truncated = True
+            return False
+        if len(code_text) > max_chars:
+            code_text = code_text[:max_chars]
+            was_cut = True
+        if was_cut:
+            truncated = True
+        blocks.append(block(
+            f"block-{fence_start_index}", "code", code_text, fence_heading_path, 0,
+            f"line:{fence_start_index + 1}", fence_start_offset, end_offset,
+        ))
+        return True
+
     for index, raw in enumerate(_iter_lines(_decode_text(content))):
         line = raw.rstrip("\r\n")
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
+        if in_fence:
+            if _is_closing_fence(line, fence_char, fence_len):
+                closing = line.strip()
+                if not fence_truncated:
+                    fence_lines.append(closing)
+                if not flush_fence(offset + len(line)):
+                    break
+                offset += len(raw)
+                continue
+            if not fence_truncated:
+                if fence_chars + len(line) + 1 <= max_chars:
+                    fence_lines.append(line)
+                    fence_chars += len(line) + 1
+                else:
+                    remaining = max(0, max_chars - fence_chars)
+                    if remaining > 0:
+                        fence_lines.append(line[:remaining])
+                        fence_chars += remaining
+                    fence_truncated = True
+            offset += len(raw)
+            continue
+
+        fence_match = FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            info = fence_match.group(2)
+            # Per CommonMark, backtick fence info strings cannot contain backticks.
+            if not (marker[0] == "`" and "`" in info):
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                opening = line.strip()
+                fence_lines = [opening[:max_chars]]
+                fence_chars = len(fence_lines[0])
+                fence_truncated = len(opening) > max_chars
+                fence_start_index = index
+                fence_start_offset = offset
+                fence_heading_path = " / ".join(heading)
+                offset += len(raw)
+                continue
+
+        heading_path = " / ".join(heading)
+        match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if match:
             if len(blocks) >= max_blocks:
                 truncated = True
                 break
-            text = line.strip()
-            if len(text) > max_chars:
-                text = text[:max_chars]
+            level = len(match.group(1))
+            title_text = match.group(2)
+            if len(title_text) > max_chars:
+                title_text = title_text[:max_chars]
                 truncated = True
-            blocks.append(block(f"block-{index}", "paragraph", text, " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
+            heading = heading[: level - 1] + [title_text]
+            blocks.append(block(f"block-{index}", "heading", title_text, " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
             offset += len(raw)
             continue
-        heading_path = " / ".join(heading)
-        if not in_fence:
-            match = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
-            if match:
-                if len(blocks) >= max_blocks:
-                    truncated = True
-                    break
-                level = len(match.group(1))
-                title_text = match.group(2)
-                if len(title_text) > max_chars:
-                    title_text = title_text[:max_chars]
-                    truncated = True
-                heading = heading[: level - 1] + [title_text]
-                blocks.append(block(f"block-{index}", "heading", title_text, " / ".join(heading), 0, f"line:{index + 1}", offset, offset + len(line)))
-                offset += len(raw)
-                continue
-            line, img_skipped = _process_markdown_images(line, heading_path, ocr_sink, ocr_budget, image_counter)
-            external_skipped += img_skipped
+        line, img_skipped = _process_markdown_images(line, heading_path, ocr_sink, ocr_budget, image_counter)
+        external_skipped += img_skipped
         stripped = line.strip()
         if stripped:
             if len(blocks) >= max_blocks:
@@ -157,6 +225,8 @@ def parse_markdown(source, ocr_sink=None):
                 truncated = True
             blocks.append(block(f"block-{index}", "paragraph", stripped, heading_path, 0, f"line:{index + 1}", offset, offset + len(line)))
         offset += len(raw)
+    if in_fence:
+        flush_fence(offset)
     if truncated:
         _STATS.truncated = True
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]

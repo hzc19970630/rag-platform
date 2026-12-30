@@ -34,7 +34,21 @@ _LANG_RE = re.compile(r"^[A-Za-z0-9_+]{1,64}$")
 _OCR_SEMAPHORE = threading.BoundedSemaphore(OFFLINE_OCR_CONCURRENCY)
 _RAPIDOCR_LOCK = threading.Lock()
 _RAPIDOCR_INFER_LOCK = threading.Lock()
+_RAPIDOCR_STALLED_LOCK = threading.Lock()
+_RAPIDOCR_STALLED = 0
 _RAPIDOCR_INSTANCE = None
+
+
+def _rapidocr_stalled_delta(delta):
+    global _RAPIDOCR_STALLED
+    with _RAPIDOCR_STALLED_LOCK:
+        _RAPIDOCR_STALLED = max(0, _RAPIDOCR_STALLED + delta)
+        return _RAPIDOCR_STALLED
+
+
+def _rapidocr_stalled_count():
+    with _RAPIDOCR_STALLED_LOCK:
+        return _RAPIDOCR_STALLED
 
 
 def _find_tesseract_bin():
@@ -212,12 +226,20 @@ def _run_rapidocr(png_bytes, timeout_sec=None):
 
     lock_guard = threading.Lock()
     lock_held = [True]
+    timed_out = [False]
 
     def _release_infer_lock():
+        decrement_stalled = False
         with lock_guard:
-            if lock_held[0]:
-                lock_held[0] = False
-                _RAPIDOCR_INFER_LOCK.release()
+            if timed_out[0]:
+                timed_out[0] = False
+                decrement_stalled = True
+            should_release = lock_held[0]
+            lock_held[0] = False
+        if decrement_stalled:
+            _rapidocr_stalled_delta(-1)
+        if should_release:
+            _RAPIDOCR_INFER_LOCK.release()
 
     remaining = deadline - time.monotonic()
     if remaining <= 0.05:
@@ -246,6 +268,13 @@ def _run_rapidocr(png_bytes, timeout_sec=None):
         _release_infer_lock()
         raise
     if not done.wait(timeout=remaining):
+        mark_stalled = False
+        with lock_guard:
+            if lock_held[0] and not timed_out[0]:
+                timed_out[0] = True
+                mark_stalled = True
+        if mark_stalled:
+            _rapidocr_stalled_delta(1)
         raise TimeoutError("ocr_timeout")
     if "error" in box:
         raise box["error"]
@@ -261,6 +290,8 @@ def resolve_engine(requested):
     if choice == "auto":
         if not installed:
             raise ValueError("offline_ocr_unavailable")
+        if installed[0] == "rapidocr" and _rapidocr_stalled_count() > 0 and "tesseract" in installed:
+            return "tesseract"
         return installed[0]
     if choice not in ("tesseract", "rapidocr"):
         raise ValueError("unsupported_offline_ocr_engine")

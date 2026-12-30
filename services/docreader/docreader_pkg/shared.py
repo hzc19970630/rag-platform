@@ -72,7 +72,9 @@ MIB = 1024 * 1024
 MAX_FILE_BYTES = _env_int("DOCREADER_MAX_FILE_MB", 150) * MIB
 MAX_ARCHIVE_ENTRIES = _env_int("DOCREADER_MAX_ARCHIVE_ENTRIES", 2048)
 MAX_PART_BYTES = _env_int("DOCREADER_MAX_PART_BYTES", 64 * MIB)
+MAX_STREAM_PART_BYTES = _env_int("DOCREADER_MAX_STREAM_PART_BYTES", 512 * MIB)
 MAX_ARCHIVE_BYTES = _env_int("DOCREADER_MAX_ARCHIVE_BYTES", 2048 * MIB)
+_STREAM_WORKSHEET_RE = re.compile(r"^xl/worksheets/[^/]+\.xml$", re.IGNORECASE)
 MAX_READ_BYTES = _env_int("DOCREADER_MAX_READ_BYTES", 2048 * MIB)
 MAX_COMPRESSION_RATIO = _env_int("DOCREADER_MAX_COMPRESSION_RATIO", 1000)
 MAX_XML_DEPTH = 64
@@ -638,6 +640,16 @@ class _SafeXMLStream:
         return data
 
 
+def _is_streamable_worksheet_part(name):
+    return bool(_STREAM_WORKSHEET_RE.match((name or "").lstrip("/")))
+
+
+def _part_byte_limit(name, *, streaming=False):
+    if streaming and _is_streamable_worksheet_part(name):
+        return max(MAX_PART_BYTES, MAX_STREAM_PART_BYTES)
+    return MAX_PART_BYTES
+
+
 class _OoxmlArchive:
     def __init__(self, source):
         try:
@@ -652,7 +664,8 @@ class _OoxmlArchive:
             raise ValueError("document_too_complex")
         declared = 0
         for info in infos:
-            if info.file_size > MAX_PART_BYTES:
+            part_cap = _part_byte_limit(info.filename, streaming=True)
+            if info.file_size > part_cap:
                 raise ValueError("document_too_complex")
             if info.file_size > 0 and info.file_size > max(info.compress_size, 1) * MAX_COMPRESSION_RATIO:
                 raise ValueError("document_too_complex")
@@ -688,7 +701,7 @@ class _OoxmlArchive:
         return _BoundedZipStream(
             raw,
             self,
-            part_limit=MAX_PART_BYTES,
+            part_limit=_part_byte_limit(name, streaming=True),
             archive_limit=min(MAX_ARCHIVE_BYTES, MAX_READ_BYTES),
             count_total=count,
         )
@@ -730,6 +743,20 @@ def _new_safe_expat_parser():
     parser.EntityDeclHandler = _forbid_xml_dtd
     parser.UnparsedEntityDeclHandler = _forbid_xml_dtd
     parser.ExternalEntityRefHandler = _forbid_xml_dtd
+    max_depth = MAX_XML_DEPTH
+    depth = [0]
+
+    def _on_start(_name, _attrs):
+        depth[0] += 1
+        if depth[0] > max_depth:
+            raise ValueError("document_too_complex")
+
+    def _on_end(_name):
+        if depth[0] > 0:
+            depth[0] -= 1
+
+    parser.StartElementHandler = _on_start
+    parser.EndElementHandler = _on_end
     return parser
 
 

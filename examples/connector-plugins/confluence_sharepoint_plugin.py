@@ -41,6 +41,9 @@ from common import (
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CQL_MAX_LENGTH = 512
+_CQL_ORDER_BY_RE = re.compile(r"\border\s+by\b", re.IGNORECASE)
+_CQL_UNQUOTED_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_.\-\s(),=!~<>+]*$")
 _SHAREPOINT_ALLOWED_DOWNLOAD_SUFFIXES = (
     ".sharepoint.com",
     ".sharepoint.cn",
@@ -53,6 +56,59 @@ _SHAREPOINT_ALLOWED_DOWNLOAD_SUFFIXES = (
 
 def _escape_cql_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _validate_cql_filter(raw: Any) -> str:
+    """Validate optional Confluence CQL predicate against breakout/injection attacks."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("cqlFilter must be a string")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > _CQL_MAX_LENGTH:
+        raise ValueError(f"cqlFilter exceeds {_CQL_MAX_LENGTH} character limit")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("cqlFilter must not contain control characters")
+
+    depth = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    unquoted_parts: List[str] = []
+    for ch in cleaned:
+        if in_quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+                unquoted_parts.append(" ")
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("invalid cqlFilter: unbalanced parentheses")
+        unquoted_parts.append(ch)
+    if in_quote is not None or escaped:
+        raise ValueError("invalid cqlFilter: unterminated string literal")
+    if depth != 0:
+        raise ValueError("invalid cqlFilter: unbalanced parentheses")
+
+    unquoted = "".join(unquoted_parts)
+    if ";" in unquoted or "--" in unquoted or "/*" in unquoted or "*/" in unquoted:
+        raise ValueError("invalid cqlFilter: disallowed delimiter or comment")
+    if not _CQL_UNQUOTED_ALLOWED_RE.match(unquoted):
+        raise ValueError("invalid cqlFilter: contains disallowed characters")
+    if _CQL_ORDER_BY_RE.search(unquoted):
+        raise ValueError("invalid cqlFilter: ORDER BY is not allowed")
+    return cleaned
 
 
 def _is_allowed_sharepoint_download_url(download_url: str, base_url: str) -> bool:
@@ -254,7 +310,9 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
                 raise ValueError("since must begin with YYYY-MM-DD")
             clauses.append(f'lastModified >= "{since_date}"')
         if config.get("cqlFilter"):
-            clauses.append(f"({config['cqlFilter']})")
+            safe_filter = _validate_cql_filter(config["cqlFilter"])
+            if safe_filter:
+                clauses.append(f"({safe_filter})")
         cql = " AND ".join(clauses)
 
         qs = urllib.parse.urlencode(

@@ -219,7 +219,7 @@ class TablehouseStatelessTests(unittest.TestCase):
             self.assertEqual([c["name"] for c in empty["columns"]], ["name", "qty"])
             self.assertEqual(exec_counts[-1], 1)
 
-            # 3. Truncated result triggers exact count(*) (2 queries total, still down from 3).
+            # 3. Truncated result detects truncation in 1 single pass (LIMIT limit+1, no second count(*)).
             trunc = worker._run_sql({
                 **self.target,
                 "sql": "SELECT name FROM t ORDER BY name ASC -- keep order",
@@ -229,9 +229,9 @@ class TablehouseStatelessTests(unittest.TestCase):
             self.assertEqual(trunc["rowCount"], 3)
             self.assertEqual(trunc["returnedRows"], 2)
             self.assertTrue(trunc["truncated"])
-            self.assertEqual(exec_counts[-1], 2)
+            self.assertEqual(exec_counts[-1], 1)
 
-            # 4. Preview mode returns schema + count with no rows.
+            # 4. Preview mode returns schema + bounded count with no rows in 1 single pass.
             prev = worker._run_sql({
                 **self.target,
                 "sql": "SELECT name FROM t -- preview",
@@ -243,7 +243,7 @@ class TablehouseStatelessTests(unittest.TestCase):
             self.assertEqual(prev["returnedRows"], 0)
             self.assertTrue(prev["truncated"])
             self.assertEqual([c["name"] for c in prev["columns"]], ["name"])
-            self.assertEqual(exec_counts[-1], 2)
+            self.assertEqual(exec_counts[-1], 1)
         finally:
             worker._sql_connection = orig_sql_conn
 
@@ -561,7 +561,7 @@ class TablehouseStatelessTests(unittest.TestCase):
             worker.SQL_MAX_CELL_CHARS = 100
             res_cell = worker._run_sql({
                 **self.target,
-                "sql": "SELECT name, lpad(payload, 500, 'Z') AS big FROM t ORDER BY name LIMIT 2",
+                "sql": "SELECT name, payload || payload AS big FROM t ORDER BY name LIMIT 2",
             })
             self.assertTrue(res_cell["truncated"])
             self.assertEqual(len(res_cell["rows"][0][1]), 100)
@@ -709,6 +709,138 @@ class TablehouseStatelessTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status, 413)
         finally:
             worker.MAX_SHEET_ROWS = prev_max
+
+    def test_sql_dos_bombed_joins_amplification_funcs_and_parser_timeout(self):
+        import duckdb as _duckdb
+
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["name", "qty"],
+            "column_types": ["string", "int"],
+            "row_start": 2,
+            "rows": [["alpha", "10"], ["beta", "20"]],
+            "parsed_rows": 2,
+            "sheet_done": True,
+        })
+
+        # 1. Cartesian / implicit comma / positional / excessive joins / self-join CTE bombs are blocked.
+        bombed_queries = [
+            "SELECT * FROM t AS a CROSS JOIN t AS b",
+            "SELECT * FROM t AS a, t AS b",
+            "SELECT * FROM t AS a POSITIONAL JOIN t AS b",
+            "SELECT * FROM t AS a JOIN t AS b ON a.name = b.name JOIN t AS c ON b.name = c.name",
+            (
+                "WITH c1 AS (SELECT * FROM t), "
+                "c2 AS (SELECT a.name FROM c1 AS a JOIN c1 AS b ON a.name = b.name), "
+                "c3 AS (SELECT a.name FROM c2 AS a JOIN c2 AS b ON a.name = b.name), "
+                "c4 AS (SELECT a.name FROM c3 AS a JOIN c3 AS b ON a.name = b.name) "
+                "SELECT * FROM c4"
+            ),
+            # Amplification and secret/metadata functions blocked.
+            "SELECT lpad(name, 1000000, 'X') FROM t",
+            "SELECT rpad(name, 1000000, 'X') FROM t",
+            "SELECT printf('%1000000s', name) FROM t",
+            "SELECT format('{:1000000}', name) FROM t",
+            "SELECT bitstring('101', 1000000) FROM t",
+            "SELECT string_agg(name, ',') FROM t",
+            "SELECT array_agg(name) FROM t",
+            "SELECT [name, qty] FROM t",
+            "SELECT list_value(1, 2) FROM t",
+            "SELECT unnest(name) FROM t",
+            "SELECT levenshtein(name, 'alpha') FROM t",
+            "SELECT damerau_levenshtein(name, 'alpha') FROM t",
+            "SELECT regexp_matches(name, 'a+') FROM t",
+            "SELECT which_secret('s3://bucket', 's3') FROM t",
+        ]
+        for sql in bombed_queries:
+            with self.assertRaises(worker.RequestError, msg=f"expected block for: {sql}") as ctx:
+                worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(ctx.exception.status, 400, sql)
+
+        # 2. _parse_sql_ast protects _PARSER_CONN with _TimedConnection timer and returns 504 on interrupt.
+        import threading as _threading
+
+        class _HungParserConn:
+            def __init__(self):
+                self.interrupted = _threading.Event()
+                self.closed = False
+
+            def execute(self, *args, **kwargs):
+                if self.interrupted.wait(timeout=2.0):
+                    raise _duckdb.InterruptException("Interrupted!")
+                raise AssertionError("timer did not fire")
+
+            def interrupt(self):
+                self.interrupted.set()
+
+            def close(self):
+                self.closed = True
+
+        fake_parser = _HungParserConn()
+        prev_parser_timeout = worker.SQL_PARSER_TIMEOUT_SECONDS
+        worker.SQL_PARSER_TIMEOUT_SECONDS = 0.1
+        worker._PARSER_CONN = fake_parser
+        try:
+            with self.assertRaises(worker.RequestError) as ctx:
+                worker._parse_sql_ast("SELECT 1")
+            self.assertEqual(ctx.exception.status, 504)
+            self.assertTrue(fake_parser.interrupted.is_set())
+            self.assertTrue(fake_parser.closed)
+            self.assertIsNone(worker._PARSER_CONN)
+        finally:
+            worker.SQL_PARSER_TIMEOUT_SECONDS = prev_parser_timeout
+            worker._PARSER_CONN = None
+
+    def test_sm4_sse_fallback_clear_version_oserror_and_dead_endpoint_removed(self):
+        worker = load_tablehouse(self.tmp.name)
+
+        # 1. Dead _endpoint_override function is removed.
+        self.assertFalse(hasattr(worker, "_endpoint_override"))
+
+        # 2. S3_SSE_MODE=sm4 without KMS key explicitly falls back to AES256 SSE-S3 (never unencrypted None).
+        with self.assertLogs("tablehouse", level="WARNING") as cm:
+            sm4_no_kms = worker._build_s3_kwargs({
+                "APP_ENV": "production",
+                "S3_ENDPOINT": "https://s3.example.com",
+                "S3_SSE_MODE": "sm4",
+            })
+        self.assertEqual(
+            sm4_no_kms.get("default_metadata"),
+            {"x-amz-server-side-encryption": "AES256"},
+        )
+        self.assertTrue(any("AES256" in line for line in cm.output))
+
+        # S3_SSE_MODE=sm4 WITH KMS key uses aws:kms + key ID.
+        sm4_kms = worker._build_s3_kwargs({
+            "APP_ENV": "production",
+            "S3_ENDPOINT": "https://s3.example.com",
+            "S3_SSE_MODE": "sm4",
+            "S3_SSE_KMS_KEY_ID": "kms-sm4-key-01",
+        })
+        self.assertEqual(
+            sm4_kms.get("default_metadata"),
+            {
+                "x-amz-server-side-encryption": "aws:kms",
+                "x-amz-server-side-encryption-aws-kms-key-id": "kms-sm4-key-01",
+            },
+        )
+
+        # 3. _clear_version handles S3 backends that raise OSError on missing prefix cleanly.
+        class _MissingPrefixFS:
+            def get_file_info(self, _selector):
+                raise OSError("AWS Error UNKNOWN (HTTP status 404): NoSuchKey")
+
+            def delete_dir(self, _selector):
+                raise OSError("AWS Error UNKNOWN (HTTP status 404): NoSuchKey")
+
+        prev_fs = worker.FILESYSTEM
+        try:
+            worker.FILESYSTEM = _MissingPrefixFS()
+            cleared = worker._clear_version(self.target)
+            self.assertEqual(cleared, {"status": "cleared", "removed": 0})
+        finally:
+            worker.FILESYSTEM = prev_fs
 
 
 if __name__ == "__main__":

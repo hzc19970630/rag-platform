@@ -10,6 +10,7 @@ Supports:
 
 from __future__ import annotations
 
+import json
 import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,10 +19,34 @@ from common import (
     BaseConnectorPlugin,
     ManifestPage,
     PluginItem,
+    TokenCache,
+    http_bytes_request,
     http_json_request,
+    is_loopback_host,
     paginate_items,
     serve_plugin,
+    url_origin,
+    validate_upstream_url,
 )
+
+_WECOM_ALLOWED_DOWNLOAD_SUFFIXES = (
+    ".weixin.qq.com",
+    ".wework.qq.com",
+    ".qpic.cn",
+    ".myqcloud.com",
+)
+_WEDOC_FILE_TYPES = frozenset({3, 4, 5})
+
+
+def _is_allowed_wecom_download_url(download_url: str, base_url: str) -> bool:
+    base_host = urllib.parse.urlsplit(base_url).hostname or ""
+    parsed = validate_upstream_url(download_url, require_https=not is_loopback_host(base_host))
+    if (parsed.scheme.lower(), parsed.netloc.lower()) == url_origin(base_url):
+        return True
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return parsed.scheme.lower() == "https" and any(
+        host.endswith(suffix) for suffix in _WECOM_ALLOWED_DOWNLOAD_SUFFIXES
+    )
 
 
 def _demo_wecom_items() -> Tuple[List[PluginItem], List[str]]:
@@ -79,6 +104,9 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
     display_name = "WeCom WeDrive & Docs (企业微信微盘与文档)"
     description = "Sync WeCom WeDrive spaces, smart docs, and department/user ACLs."
 
+    def __init__(self) -> None:
+        self._token_cache = TokenCache()
+
     def config_schema(self) -> Dict[str, Any]:
         return {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -110,11 +138,24 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
         base_url = str(config.get("apiBaseUrl") or "https://qyapi.weixin.qq.com").rstrip("/")
         corp_id = str(config.get("corpId") or "").strip()
         secret = str(credential.get("token") or "").strip()
-        qs = urllib.parse.urlencode({"corpid": corp_id, "corpsecret": secret})
-        resp = http_json_request("GET", f"{base_url}/cgi-bin/gettoken?{qs}")
-        if resp.get("errcode", 0) != 0 or not resp.get("access_token"):
-            raise ValueError(f"wecom gettoken failed: {resp.get('errmsg', 'unknown error')}")
-        return str(resp["access_token"])
+        cache_key = TokenCache.make_key("wecom", base_url, corp_id, secret)
+
+        def _fetch() -> Tuple[str, float]:
+            qs = urllib.parse.urlencode({"corpid": corp_id, "corpsecret": secret})
+            resp = http_json_request(
+                "GET",
+                f"{base_url}/cgi-bin/gettoken?{qs}",
+                allowed_origin=base_url,
+            )
+            if resp.get("errcode", 0) != 0 or not resp.get("access_token"):
+                raise ValueError(f"wecom gettoken failed: {resp.get('errmsg', 'unknown error')}")
+            try:
+                ttl = float(resp.get("expires_in", 7200))
+            except (TypeError, ValueError):
+                ttl = 7200.0
+            return str(resp["access_token"]), ttl
+
+        return self._token_cache.get_or_fetch(cache_key, _fetch)
 
     def _map_space_acl(self, auth_list: List[Dict[str, Any]]) -> ACLData:
         acl = ACLData()
@@ -162,11 +203,18 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
                 for f in file_list:
                     file_id = str(f.get("fileid") or "").strip()
                     name = str(f.get("file_name") or file_id).strip()
-                    if not file_id or int(f.get("file_type") or 0) == 1:  # skip folders
+                    file_type = int(f.get("file_type") or 0)
+                    if not file_id or file_type == 1:  # skip folders
                         continue
+                    is_wedoc = file_type in _WEDOC_FILE_TYPES or bool(str(f.get("docid") or "").strip())
+                    if is_wedoc:
+                        doc_id = str(f.get("docid") or file_id).strip()
+                        ext_id = f"wecom:wedoc:{space_id}:{doc_id}"
+                    else:
+                        ext_id = f"wecom:wedrive:{space_id}:{file_id}"
                     items.append(
                         PluginItem(
-                            id=f"wecom:wedrive:{space_id}:{file_id}",
+                            id=ext_id,
                             path=f"/{space_id}/{name}",
                             version=str(f.get("mtime") or "1"),
                             content=b"",
@@ -228,14 +276,56 @@ class WeComConnectorPlugin(BaseConnectorPlugin):
             assert credential is not None
             base_url = str(config.get("apiBaseUrl") or "https://qyapi.weixin.qq.com").rstrip("/")
             token = self._get_live_token(config, credential)
-            file_id = item_id.rsplit(":", 1)[-1]
+            parts = item_id.split(":")
+            if len(parts) < 4 or not parts[-1].strip():
+                raise ValueError("invalid wecom item id")
+            item_kind = parts[1].strip().lower()
+            target_id = parts[-1].strip()
+            if item_kind == "wedoc":
+                resp = http_json_request(
+                    "POST",
+                    f"{base_url}/cgi-bin/wedoc/document/get?access_token={urllib.parse.quote(token, safe='')}",
+                    body={"docid": target_id},
+                    allowed_origin=base_url,
+                )
+                if resp.get("errcode", 0) != 0:
+                    raise ValueError(f"wecom wedoc fetch failed: {resp.get('errmsg', 'unknown error')}")
+                doc_payload = resp.get("document")
+                if isinstance(doc_payload, (dict, list)):
+                    encoded = json.dumps(doc_payload, ensure_ascii=False).encode("utf-8")
+                else:
+                    encoded = str(doc_payload or "").encode("utf-8")
+                return encoded, "application/json; charset=utf-8"
+
+            if item_kind != "wedrive":
+                raise ValueError(f"unsupported wecom item kind: {item_kind}")
             resp = http_json_request(
                 "POST",
-                f"{base_url}/cgi-bin/wedoc/document/get?access_token={urllib.parse.quote(token, safe='')}",
-                body={"docid": file_id},
+                f"{base_url}/cgi-bin/wedrive/file_download?access_token={urllib.parse.quote(token, safe='')}",
+                body={"fileid": target_id},
                 allowed_origin=base_url,
             )
-            return str(resp.get("document") or "").encode("utf-8"), "application/json; charset=utf-8"
+            if resp.get("errcode", 0) != 0:
+                raise ValueError(f"wecom wedrive download failed: {resp.get('errmsg', 'unknown error')}")
+            download_url = str(resp.get("download_url") or "").strip()
+            if not download_url or not _is_allowed_wecom_download_url(download_url, base_url):
+                raise ValueError("wecom wedrive download_url host is not permitted")
+            dl_headers: Dict[str, str] = {}
+            cookie_name = str(resp.get("cookie_name") or "").strip()
+            cookie_value = str(resp.get("cookie_value") or "").strip()
+            if cookie_name and cookie_value:
+                if any(ch in cookie_name or ch in cookie_value for ch in ("\r", "\n")):
+                    raise ValueError("invalid wecom download cookie header")
+                dl_headers["Cookie"] = f"{cookie_name}={cookie_value}"
+            base_host = urllib.parse.urlsplit(base_url).hostname or ""
+            return http_bytes_request(
+                "GET",
+                download_url,
+                headers=dl_headers,
+                timeout=30.0,
+                max_bytes=100 * 1024 * 1024,
+                require_https=not is_loopback_host(base_host),
+            )
 
         items, _ = _demo_wecom_items()
         for candidate in items:

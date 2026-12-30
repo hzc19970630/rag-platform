@@ -18,6 +18,7 @@ from common import (
     BaseConnectorPlugin,
     ManifestPage,
     PluginItem,
+    TokenCache,
     http_json_request,
     paginate_items,
     safe_path_segment,
@@ -81,6 +82,9 @@ class DingTalkConnectorPlugin(BaseConnectorPlugin):
     display_name = "DingTalk Knowledge Workspaces & Docs (钉钉知识库与文档)"
     description = "Sync DingTalk knowledge workspaces, documents, and org/role ACLs."
 
+    def __init__(self) -> None:
+        self._token_cache = TokenCache()
+
     def config_schema(self) -> Dict[str, Any]:
         return {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -110,15 +114,30 @@ class DingTalkConnectorPlugin(BaseConnectorPlugin):
 
     def _get_live_token(self, config: Dict[str, Any], credential: Dict[str, Any]) -> str:
         base_url = str(config.get("apiBaseUrl") or "https://api.dingtalk.com").rstrip("/")
-        resp = http_json_request(
-            "POST",
-            f"{base_url}/v1.0/oauth2/accessToken",
-            body={"appKey": str(config["appKey"]), "appSecret": str(credential["token"])},
-        )
-        token = str(resp.get("accessToken") or "").strip()
-        if not token:
-            raise ValueError("dingtalk oauth2 accessToken missing in response")
-        return token
+        app_key = str(config["appKey"]).strip()
+        app_secret = str(credential["token"]).strip()
+        cache_key = TokenCache.make_key("dingtalk", base_url, app_key, app_secret)
+
+        def _fetch() -> Tuple[str, float]:
+            resp = http_json_request(
+                "POST",
+                f"{base_url}/v1.0/oauth2/accessToken",
+                body={"appKey": app_key, "appSecret": app_secret},
+                allowed_origin=base_url,
+            )
+            token = str(resp.get("accessToken") or "").strip()
+            if not token:
+                raise ValueError("dingtalk oauth2 accessToken missing in response")
+            raw_ttl = resp.get("expireIn")
+            if raw_ttl is None:
+                raw_ttl = resp.get("expires_in", resp.get("expire", 7200))
+            try:
+                ttl = float(raw_ttl)
+            except (TypeError, ValueError):
+                ttl = 7200.0
+            return token, ttl
+
+        return self._token_cache.get_or_fetch(cache_key, _fetch)
 
     def _map_dingtalk_members(self, members: List[Dict[str, Any]]) -> ACLData:
         acl = ACLData()

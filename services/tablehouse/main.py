@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -18,26 +19,14 @@ from fastapi.responses import JSONResponse
 from pyarrow.fs import FileSelector, LocalFileSystem, S3FileSystem
 from starlette.concurrency import run_in_threadpool
 
+_LOGGER = logging.getLogger("tablehouse")
+
 
 def _env_int(name, default):
     try:
         return int(os.getenv(name, str(default)))
     except ValueError:
         return default
-
-
-def _env_bool(name, default):
-    return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
-
-
-def _endpoint_override():
-    endpoint = os.getenv("S3_ENDPOINT", "minio:9000").strip()
-    if not endpoint:
-        endpoint = "minio:9000"
-    if "://" not in endpoint:
-        scheme = "https" if _env_bool("S3_USE_TLS", False) else "http"
-        endpoint = f"{scheme}://{endpoint}"
-    return endpoint
 
 
 BUCKET = os.getenv("S3_BUCKET", "rag-platform-local")
@@ -56,6 +45,11 @@ MAX_SHEET_ROWS = max(1, _env_int("TABLEHOUSE_MAX_SHEET_ROWS", 5000000))
 SQL_MAX_ROWS = max(1, _env_int("TABLEHOUSE_SQL_MAX_ROWS", 500))
 SQL_MAX_LENGTH = max(200, _env_int("TABLEHOUSE_SQL_MAX_LENGTH", 8000))
 SQL_TIMEOUT_SECONDS = max(1, _env_int("TABLEHOUSE_SQL_TIMEOUT_SECONDS", QUERY_TIMEOUT_SECONDS))
+SQL_PARSER_TIMEOUT_SECONDS = max(1, min(SQL_TIMEOUT_SECONDS, _env_int("TABLEHOUSE_SQL_PARSER_TIMEOUT_SECONDS", 2)))
+SQL_MAX_JOINS = max(0, _env_int("TABLEHOUSE_SQL_MAX_JOINS", 2))
+SQL_MAX_TABLE_REFS = max(1, _env_int("TABLEHOUSE_SQL_MAX_TABLE_REFS", 2))
+SQL_MAX_CTES = max(1, _env_int("TABLEHOUSE_SQL_MAX_CTES", 6))
+SQL_MAX_SET_OPS = max(0, _env_int("TABLEHOUSE_SQL_MAX_SET_OPS", 4))
 SQL_MAX_CELL_CHARS = max(64, _env_int("TABLEHOUSE_SQL_MAX_CELL_CHARS", 8192))
 SQL_MAX_RESPONSE_BYTES = max(1024, _env_int("TABLEHOUSE_SQL_MAX_RESPONSE_BYTES", 4 * 1024 * 1024))
 SQL_FETCH_BATCH_SIZE = 64
@@ -85,6 +79,24 @@ SQL_FORBIDDEN_FUNCS = frozenset({
     "repeat",
     "repeat_row",
     "bar",
+    "lpad",
+    "rpad",
+    "printf",
+    "format",
+    "bitstring",
+    "bitstring_agg",
+    "string_agg",
+    "group_concat",
+    "listagg",
+    "array_agg",
+    "list_value",
+    "unnest",
+    "levenshtein",
+    "damerau_levenshtein",
+    "regexp_matches",
+    "regexp_full_match",
+    "regexp_extract_all",
+    "which_secret",
     "list_resize",
     "array_resize",
     "current_setting",
@@ -111,27 +123,33 @@ SQL_FORBIDDEN_FUNCS = frozenset({
 _PARSER_LOCK = threading.Lock()
 _PARSER_CONN = None
 
-def _s3_default_metadata():
-    mode = os.getenv("S3_SSE_MODE", "none").strip().lower()
+
+def _s3_default_metadata(env=None):
+    source = os.environ if env is None else env
+    mode = (source.get("S3_SSE_MODE") or "none").strip().lower()
     if mode == "s3":
         return {"x-amz-server-side-encryption": "AES256"}
     if mode == "kms":
         meta = {"x-amz-server-side-encryption": "aws:kms"}
-        key_id = os.getenv("S3_SSE_KMS_KEY_ID", "").strip()
+        key_id = (source.get("S3_SSE_KMS_KEY_ID") or "").strip()
         if key_id:
             meta["x-amz-server-side-encryption-aws-kms-key-id"] = key_id
         return meta
     if mode == "sm4":
         # Application-level chunked SM4-GCM envelopes apply to Go-managed S3
         # objects; PyArrow/DuckDB Parquet range scans rely on bucket-level SM4
-        # SSE-KMS (when S3_SSE_KMS_KEY_ID is provided) or underlying disk encryption.
-        key_id = os.getenv("S3_SSE_KMS_KEY_ID", "").strip()
+        # SSE-KMS (when S3_SSE_KMS_KEY_ID is provided) or fall back explicitly
+        # to AES256 SSE-S3 so Parquet parts are never silently written unencrypted.
+        key_id = (source.get("S3_SSE_KMS_KEY_ID") or "").strip()
         if key_id:
             return {
                 "x-amz-server-side-encryption": "aws:kms",
                 "x-amz-server-side-encryption-aws-kms-key-id": key_id,
             }
-        return None
+        _LOGGER.warning(
+            "S3_SSE_MODE=sm4 set without S3_SSE_KMS_KEY_ID; falling back to AES256 SSE-S3 for Parquet objects"
+        )
+        return {"x-amz-server-side-encryption": "AES256"}
     return None
 
 
@@ -162,7 +180,7 @@ def _build_s3_kwargs(env=None):
     if access_key or secret_key:
         kwargs["access_key"] = access_key
         kwargs["secret_key"] = secret_key
-    sse_metadata = _s3_default_metadata()
+    sse_metadata = _s3_default_metadata(env=source)
     if sse_metadata:
         kwargs["default_metadata"] = sse_metadata
     return kwargs
@@ -178,13 +196,22 @@ MATERIALIZE_SLOTS = threading.BoundedSemaphore(MAX_MATERIALIZE_CONCURRENCY)
 app = FastAPI(title="tablehouse", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+_REPO_DEFAULT_AUTH_TOKENS = frozenset({
+    "change-me-tablehouse-local-only",
+    "ha-tablehouse-secret-change-me",
+})
+
+
 def _is_production():
     return (APP_ENV or "").strip().lower() in ("production", "prod")
 
 
 def _validate_startup_config():
-    if _is_production() and not AUTH_TOKEN:
-        raise SystemExit("TABLEHOUSE_AUTH_TOKEN is required when APP_ENV=production")
+    if _is_production():
+        if not AUTH_TOKEN:
+            raise SystemExit("TABLEHOUSE_AUTH_TOKEN is required when APP_ENV=production")
+        if AUTH_TOKEN.strip().lower() in _REPO_DEFAULT_AUTH_TOKENS:
+            raise SystemExit("TABLEHOUSE_AUTH_TOKEN must not use a repository default placeholder when APP_ENV=production")
 
 
 @app.middleware("http")
@@ -217,16 +244,19 @@ class _TimedConnection:
     """Serializes timeout interrupt against connection close so a firing timer
     cannot race or use-after-close a DuckDB connection."""
 
-    def __init__(self, connection, timeout_seconds):
+    def __init__(self, connection, timeout_seconds, *, close_on_exit=True):
         self.connection = connection
+        self._close_on_exit = close_on_exit
         self._lock = threading.Lock()
         self._closed = False
+        self.timed_out = False
         self._timer = threading.Timer(timeout_seconds, self._on_timeout)
         self._timer.daemon = True
 
     def _on_timeout(self):
         with self._lock:
             if not self._closed:
+                self.timed_out = True
                 try:
                     self.connection.interrupt()
                 except Exception:  # noqa: BLE001
@@ -240,7 +270,8 @@ class _TimedConnection:
         self._timer.cancel()
         with self._lock:
             self._closed = True
-            self.connection.close()
+            if self._close_on_exit:
+                self.connection.close()
         return False
 
 
@@ -609,19 +640,28 @@ def _get_parser_connection():
     return _PARSER_CONN
 
 
-def _parse_sql_ast(sql):
+def _reset_parser_connection():
     global _PARSER_CONN
+    if _PARSER_CONN is not None:
+        try:
+            _PARSER_CONN.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _PARSER_CONN = None
+
+
+def _parse_sql_ast(sql):
     with _PARSER_LOCK:
         try:
             conn = _get_parser_connection()
-            raw = conn.execute("SELECT json_serialize_sql(CAST(? AS VARCHAR))", [sql]).fetchone()[0]
+            timed = _TimedConnection(conn, SQL_PARSER_TIMEOUT_SECONDS, close_on_exit=False)
+            with timed as parser_conn:
+                raw = parser_conn.execute("SELECT json_serialize_sql(CAST(? AS VARCHAR))", [sql]).fetchone()[0]
+        except duckdb.InterruptException as error:
+            _reset_parser_connection()
+            raise RequestError(504, "sql parse timeout") from error
         except Exception as error:  # noqa: BLE001
-            if _PARSER_CONN is not None:
-                try:
-                    _PARSER_CONN.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                _PARSER_CONN = None
+            _reset_parser_connection()
             raise RequestError(400, f"invalid sql: {str(error)[:160]}") from error
     try:
         ast = json.loads(raw)
@@ -638,12 +678,14 @@ def _is_forbidden_function(name):
     return any(name.startswith(prefix) for prefix in SQL_FORBIDDEN_FUNC_PREFIXES)
 
 
-def _validate_ast_node(node, active_ctes, depth=0):
+def _validate_ast_node(node, active_ctes, depth=0, state=None):
+    if state is None:
+        state = {"joins": 0, "ctes": 0, "set_ops": 0, "table_refs": {}}
     if depth > 128:
         raise RequestError(400, "sql nesting is too deep")
     if isinstance(node, list):
         for item in node:
-            _validate_ast_node(item, active_ctes, depth + 1)
+            _validate_ast_node(item, active_ctes, depth + 1, state)
         return
     if not isinstance(node, dict):
         return
@@ -655,10 +697,13 @@ def _validate_ast_node(node, active_ctes, depth=0):
         for entry in cte_map["map"]:
             if not isinstance(entry, dict):
                 continue
+            state["ctes"] += 1
+            if state["ctes"] > SQL_MAX_CTES:
+                raise RequestError(400, f"at most {SQL_MAX_CTES} CTEs are allowed")
             cte_name = str(entry.get("key") or "").strip().lower()
             if cte_name == "__sheet":
                 raise RequestError(400, "disallowed table reference: __sheet")
-            _validate_ast_node(entry.get("value"), frozenset(local_ctes), depth + 1)
+            _validate_ast_node(entry.get("value"), frozenset(local_ctes), depth + 1, state)
             if cte_name:
                 local_ctes.add(cte_name)
         next_ctes = frozenset(local_ctes)
@@ -666,7 +711,23 @@ def _validate_ast_node(node, active_ctes, depth=0):
     node_type = node.get("type")
     if node_type == "RECURSIVE_CTE_NODE":
         raise RequestError(400, "recursive CTEs are not allowed")
-    if node_type == "BASE_TABLE":
+    if node_type == "CROSS_PRODUCT":
+        raise RequestError(400, "CROSS JOIN is not allowed")
+    if node_type == "JOIN":
+        ref_type = str(node.get("ref_type") or "").strip().upper()
+        join_type = str(node.get("join_type") or "").strip().upper()
+        if ref_type == "CROSS" or join_type == "CROSS":
+            raise RequestError(400, "CROSS JOIN is not allowed")
+        if ref_type == "POSITIONAL":
+            raise RequestError(400, "POSITIONAL JOIN is not allowed")
+        state["joins"] += 1
+        if state["joins"] > SQL_MAX_JOINS:
+            raise RequestError(400, f"at most {SQL_MAX_JOINS} JOINs are allowed")
+    elif node_type == "SET_OPERATION_NODE":
+        state["set_ops"] += 1
+        if state["set_ops"] > SQL_MAX_SET_OPS:
+            raise RequestError(400, f"at most {SQL_MAX_SET_OPS} set operations are allowed")
+    elif node_type == "BASE_TABLE":
         catalog = str(node.get("catalog_name") or "").strip().lower()
         schema = str(node.get("schema_name") or "").strip().lower()
         table = str(node.get("table_name") or "").strip().lower()
@@ -676,6 +737,10 @@ def _validate_ast_node(node, active_ctes, depth=0):
             raise RequestError(400, "disallowed table reference: __sheet")
         if table != "t" and table not in next_ctes:
             raise RequestError(400, f"disallowed table reference: {table}")
+        ref_count = state["table_refs"].get(table, 0) + 1
+        state["table_refs"][table] = ref_count
+        if ref_count > SQL_MAX_TABLE_REFS:
+            raise RequestError(400, f"table or CTE referenced too many times: {table}")
     elif node_type == "TABLE_FUNCTION":
         fn = node.get("function") if isinstance(node.get("function"), dict) else {}
         fn_name = str(fn.get("function_name") or "").strip().lower() or "table_function"
@@ -692,7 +757,7 @@ def _validate_ast_node(node, active_ctes, depth=0):
     for key, value in node.items():
         if key == "cte_map":
             continue
-        _validate_ast_node(value, next_ctes, depth + 1)
+        _validate_ast_node(value, next_ctes, depth + 1, state)
 
 
 def _validate_sql(raw):
@@ -777,30 +842,36 @@ def _run_sql(body):
     wrapped_sql = f"(\n{sql}\n) AS __q"
     try:
         with _TimedConnection(connection, SQL_TIMEOUT_SECONDS) as conn:
+            result = conn.execute(f"SELECT * FROM {wrapped_sql} LIMIT {limit + 1}", params)
+            columns = [{"name": item[0], "type": str(item[1] or "").upper()} for item in result.description or []]
+            rows = []
+            row_truncated = False
+            cell_truncated = False
+            seen_rows = 0
             if preview:
-                cursor = conn.execute(f"SELECT * FROM {wrapped_sql} LIMIT 0", params)
-                columns = [{"name": item[0], "type": str(item[1] or "").upper()} for item in cursor.description or []]
-                total = int(conn.execute(f"SELECT count(*) FROM {wrapped_sql}", params).fetchone()[0] or 0)
-                rows = []
-                truncated = total > limit
+                while seen_rows < limit + 1:
+                    remaining_to_fetch = (limit + 1) - seen_rows
+                    batch = result.fetchmany(min(SQL_FETCH_BATCH_SIZE, remaining_to_fetch))
+                    if not batch:
+                        break
+                    seen_rows += len(batch)
+                row_truncated = seen_rows > limit
             else:
-                result = conn.execute(f"SELECT * FROM {wrapped_sql} LIMIT {limit + 1}", params)
-                columns = [{"name": item[0], "type": str(item[1] or "").upper()} for item in result.description or []]
-                rows = []
-                row_truncated = False
-                cell_truncated = False
                 response_bytes = 0
                 max_cell_chars = max(1, SQL_MAX_CELL_CHARS)
                 max_response_bytes = max(1, SQL_MAX_RESPONSE_BYTES)
-                while len(rows) <= limit:
-                    remaining_to_fetch = (limit + 1) - len(rows)
+                while seen_rows < limit + 1:
+                    remaining_to_fetch = (limit + 1) - seen_rows
                     batch = result.fetchmany(min(SQL_FETCH_BATCH_SIZE, remaining_to_fetch))
                     if not batch:
                         break
                     for raw_row in batch:
+                        seen_rows += 1
+                        if row_truncated:
+                            continue
                         if len(rows) >= limit:
                             row_truncated = True
-                            break
+                            continue
                         converted = []
                         for value in raw_row:
                             cell, was_cut = _json_cell(value, max_cell_chars)
@@ -810,18 +881,13 @@ def _run_sql(body):
                         row_size = len(json.dumps(converted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
                         if rows and response_bytes + row_size > max_response_bytes:
                             row_truncated = True
-                            break
+                            continue
                         if not rows and row_size > max_response_bytes:
                             raise RequestError(413, "sql result exceeds maximum response size")
                         rows.append(converted)
                         response_bytes += row_size
-                    if row_truncated:
-                        break
-                if row_truncated:
-                    total = int(conn.execute(f"SELECT count(*) FROM {wrapped_sql}", params).fetchone()[0] or 0)
-                else:
-                    total = len(rows)
-                truncated = row_truncated or cell_truncated
+            total = seen_rows
+            truncated = row_truncated or cell_truncated
         return {
             "columns": columns, "rows": rows, "preview": preview,
             "rowCount": total, "returnedRows": len(rows), "truncated": truncated,
@@ -926,7 +992,7 @@ def _clear_version(body):
     # version prefix so repeated rebuilds do not accumulate objects.
     try:
         FILESYSTEM.delete_dir(selector)
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
         pass
     return {"status": "cleared", "removed": removed}
 

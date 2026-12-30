@@ -422,13 +422,106 @@ def _receive_spool_upload(request_iterator):
         raise
 
 
+def _effective_parse_timeout(context):
+    timeout = float(PARSE_TIMEOUT_SECONDS)
+    if context is not None and hasattr(context, "time_remaining"):
+        try:
+            rem = context.time_remaining()
+            if rem is not None and rem > 0:
+                timeout = min(timeout, float(rem))
+        except Exception:  # noqa: BLE001
+            pass
+    return max(0.05, timeout)
+
+
+def _run_with_parse_timeout(filename, fn, context, *, on_release_slot, on_cleanup, timeout_error="document parse timed out"):
+    """Execute a synchronous parse/render call in a daemon worker bounded by
+    PARSE_TIMEOUT_SECONDS. On timeout, releases the concurrency slot promptly
+    while deferring spool/memory cleanup until the background worker exits."""
+    done = threading.Event()
+    result = {}
+    close_lock = threading.Lock()
+    caller_done = False
+    worker_done = False
+    cleaned_up = False
+    stalled = False
+
+    def mark_done(is_caller, stalled_handoff=False):
+        nonlocal caller_done, worker_done, cleaned_up, stalled
+        should_cleanup = False
+        should_release_slot = False
+        stalled_logged = None
+        with close_lock:
+            if is_caller:
+                caller_done = True
+                if stalled_handoff and not worker_done and not stalled:
+                    stalled = True
+                    stalled_logged = _stalled_producers_delta(1)
+                    should_release_slot = True
+            else:
+                worker_done = True
+                if stalled:
+                    stalled = False
+                    _stalled_producers_delta(-1)
+            if caller_done and worker_done and not cleaned_up:
+                cleaned_up = True
+                should_cleanup = True
+        if stalled_logged is not None:
+            print(
+                '{"level":"WARN","msg":"parse_producer_stalled","filename":%s,"stalled_producers":%d}'
+                % (json.dumps(filename), stalled_logged),
+                flush=True,
+            )
+        if should_release_slot and on_release_slot is not None:
+            on_release_slot()
+        if should_cleanup and on_cleanup is not None:
+            on_cleanup()
+
+    def _run():
+        _stats_reset()
+        try:
+            result["value"] = fn()
+            result["stats"] = _stats_snapshot()
+        except ValueError as error:
+            result["error"] = (str(error), str(error))
+        except Exception as error:  # noqa: BLE001
+            result["error"] = ("parser_error", str(error)[:500])
+        finally:
+            done.set()
+            mark_done(is_caller=False)
+
+    worker = threading.Thread(target=_run, name="parse-sync", daemon=True)
+    try:
+        worker.start()
+    except Exception:
+        if on_cleanup is not None:
+            on_cleanup()
+        raise
+
+    deadline = time.monotonic() + _effective_parse_timeout(context)
+    try:
+        while not done.is_set():
+            if context is not None and hasattr(context, "is_active") and not context.is_active():
+                return None, None, ("cancelled", "client disconnected")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, None, ("parser_timeout", timeout_error)
+            done.wait(timeout=min(0.1, remaining))
+        worker.join(timeout=0.5)
+        if "error" in result:
+            return None, None, result["error"]
+        return result["value"], result["stats"], None
+    finally:
+        mark_done(is_caller=True, stalled_handoff=worker.is_alive())
+
+
 class Reader(docreader_pb2_grpc.DocumentReaderServicer):
     def ParseDocument(self, request, context):
-        _stats_reset()
         started = time.monotonic()
         if request.schema_version != "SourceObjectV1":
             return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, error_code="schema_incompatible", error_message="unsupported source schema")
-        if len(request.content) > MAX_FILE_BYTES:
+        content_len = len(request.content)
+        if content_len > MAX_FILE_BYTES:
             return docreader_pb2.ParseDocumentResponse(
                 schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
                 mime_type=request.mime_type, parser_version=PARSER_VERSION,
@@ -441,58 +534,89 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
                 mime_type=request.mime_type, parser_version=PARSER_VERSION,
                 error_code="parser_busy", error_message="too many concurrent parses",
             )
-        try:
-            content_hash = hashlib.sha256(request.content).hexdigest()
-            try:
-                blocks, title = parse_content(request.filename, request.mime_type, request.content)
-            except ValueError as error:
-                code = str(error)
-                return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, content_hash=content_hash, mime_type=request.mime_type, parser_version=PARSER_VERSION, error_code=code, error_message=code)
-            except Exception as error:
-                return docreader_pb2.ParseDocumentResponse(schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id, content_hash=content_hash, mime_type=request.mime_type, parser_version=PARSER_VERSION, error_code="parser_error", error_message=str(error)[:500])
-            stats = _stats_snapshot()
-            _log_parse(request.filename, started, blocks, stats)
+        reserved = content_len
+        if reserved and not _spool_reserve(reserved):
+            SPOOL_SEMAPHORE.release()
+            return docreader_pb2.ParseDocumentResponse(
+                schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
+                mime_type=request.mime_type, parser_version=PARSER_VERSION,
+                error_code="parser_busy", error_message="parse spool is full",
+            )
+
+        res_lock = threading.Lock()
+        slot_held = [True]
+        bytes_held = [reserved]
+
+        def _release_slot():
+            with res_lock:
+                should = slot_held[0]
+                slot_held[0] = False
+            if should:
+                SPOOL_SEMAPHORE.release()
+
+        def _cleanup():
+            _release_slot()
+            with res_lock:
+                to_release = bytes_held[0]
+                bytes_held[0] = 0
+            if to_release:
+                _spool_release(to_release)
+
+        content_hash = hashlib.sha256(request.content).hexdigest()
+        value, stats, error = _run_with_parse_timeout(
+            request.filename,
+            lambda: parse_content(request.filename, request.mime_type, request.content),
+            context,
+            on_release_slot=_release_slot,
+            on_cleanup=_cleanup,
+        )
+        if error is not None:
+            code, message = error
             return docreader_pb2.ParseDocumentResponse(
                 schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
                 content_hash=content_hash, mime_type=request.mime_type,
-                title=title or request.filename, language="und", parser_version=PARSER_VERSION, blocks=blocks,
-                truncated=stats["truncated"], total_rows=stats["total_rows"], indexed_rows=stats["indexed_rows"],
-                total_sheets=stats["total_sheets"], indexed_sheets=stats["indexed_sheets"],
-                sheets=stats["sheets"], storage_mode=stats["storage_mode"],
-                skipped_images=stats["skipped_images"], skipped_charts=stats["skipped_charts"],
-                skipped_notes=stats["skipped_notes"],
+                parser_version=PARSER_VERSION, error_code=code, error_message=message,
             )
-        finally:
-            SPOOL_SEMAPHORE.release()
+        blocks, title = value
+        _log_parse(request.filename, started, blocks, stats)
+        return docreader_pb2.ParseDocumentResponse(
+            schema_version=SCHEMA_VERSION, document_version_id=request.document_version_id,
+            content_hash=content_hash, mime_type=request.mime_type,
+            title=title or request.filename, language="und", parser_version=PARSER_VERSION, blocks=blocks,
+            truncated=stats["truncated"], total_rows=stats["total_rows"], indexed_rows=stats["indexed_rows"],
+            total_sheets=stats["total_sheets"], indexed_sheets=stats["indexed_sheets"],
+            sheets=stats["sheets"], storage_mode=stats["storage_mode"],
+            skipped_images=stats["skipped_images"], skipped_charts=stats["skipped_charts"],
+            skipped_notes=stats["skipped_notes"],
+        )
 
     def ParseDocumentStream(self, request_iterator, context):
-        _stats_reset()
         started = time.monotonic()
         state, error_response = _receive_spool_upload(request_iterator)
         if error_response is not None:
             return error_response
-        try:
-            meta = state.meta
-            try:
-                blocks, title = parse_content(meta[1], meta[2], state.spool_path)
-            except ValueError as error:
-                code = str(error)
-                return state.response(code, code)
-            except Exception as error:
-                return state.response("parser_error", str(error)[:500])
-            stats = _stats_snapshot()
-            _log_parse(meta[1], started, blocks, stats)
-            return docreader_pb2.ParseDocumentResponse(
-                schema_version=SCHEMA_VERSION, document_version_id=meta[0], content_hash=state.hasher.hexdigest(),
-                mime_type=meta[2], title=title or meta[1], language="und", parser_version=PARSER_VERSION, blocks=blocks,
-                truncated=stats["truncated"], total_rows=stats["total_rows"], indexed_rows=stats["indexed_rows"],
-                total_sheets=stats["total_sheets"], indexed_sheets=stats["indexed_sheets"],
-                sheets=stats["sheets"], storage_mode=stats["storage_mode"],
-                skipped_images=stats["skipped_images"], skipped_charts=stats["skipped_charts"],
-                skipped_notes=stats["skipped_notes"],
-            )
-        finally:
-            state.close()
+        meta = state.meta
+        value, stats, error = _run_with_parse_timeout(
+            meta[1],
+            lambda: parse_content(meta[1], meta[2], state.spool_path),
+            context,
+            on_release_slot=state.release_slot,
+            on_cleanup=state.close,
+        )
+        if error is not None:
+            code, message = error
+            return state.response(code, message)
+        blocks, title = value
+        _log_parse(meta[1], started, blocks, stats)
+        return docreader_pb2.ParseDocumentResponse(
+            schema_version=SCHEMA_VERSION, document_version_id=meta[0], content_hash=state.hasher.hexdigest(),
+            mime_type=meta[2], title=title or meta[1], language="und", parser_version=PARSER_VERSION, blocks=blocks,
+            truncated=stats["truncated"], total_rows=stats["total_rows"], indexed_rows=stats["indexed_rows"],
+            total_sheets=stats["total_sheets"], indexed_sheets=stats["indexed_sheets"],
+            sheets=stats["sheets"], storage_mode=stats["storage_mode"],
+            skipped_images=stats["skipped_images"], skipped_charts=stats["skipped_charts"],
+            skipped_notes=stats["skipped_notes"],
+        )
 
     def ParseDocumentBlocks(self, request_iterator, context):
         started = time.monotonic()
@@ -667,32 +791,34 @@ class Reader(docreader_pb2_grpc.DocumentReaderServicer):
             return docreader_pb2.RenderPageResponse(
                 error_code=error_response.error_code, error_message=error_response.error_message,
             )
-        try:
-            meta = state.meta
-            purpose = state.render_purpose or "preview"
-            if state.target_page < 1 or purpose not in ("preview", "ocr"):
-                return docreader_pb2.RenderPageResponse(
-                    error_code="request_invalid",
-                    error_message="target_page >= 1 and valid render_purpose are required",
-                )
-            _stats_reset()
-            try:
-                total_pages, pages = render_page_content(
-                    meta[1], meta[2], state.spool_path, state.target_page, purpose=purpose,
-                )
-            except ValueError as error:
-                code = str(error)
-                return docreader_pb2.RenderPageResponse(error_code=code, error_message=code)
-            except Exception as error:  # noqa: BLE001
-                return docreader_pb2.RenderPageResponse(error_code="parser_error", error_message=str(error)[:500])
-            messages = [_ocr_page_message(item) for item in pages]
-            return docreader_pb2.RenderPageResponse(
-                total_pages=total_pages,
-                page=messages[0] if messages else None,
-                pages=messages,
-            )
-        finally:
+        meta = state.meta
+        purpose = state.render_purpose or "preview"
+        if state.target_page < 1 or purpose not in ("preview", "ocr"):
             state.close()
+            return docreader_pb2.RenderPageResponse(
+                error_code="request_invalid",
+                error_message="target_page >= 1 and valid render_purpose are required",
+            )
+        value, _, error = _run_with_parse_timeout(
+            meta[1],
+            lambda: render_page_content(
+                meta[1], meta[2], state.spool_path, state.target_page, purpose=purpose,
+            ),
+            context,
+            on_release_slot=state.release_slot,
+            on_cleanup=state.close,
+            timeout_error="document render timed out",
+        )
+        if error is not None:
+            code, message = error
+            return docreader_pb2.RenderPageResponse(error_code=code, error_message=message)
+        total_pages, pages = value
+        messages = [_ocr_page_message(item) for item in pages]
+        return docreader_pb2.RenderPageResponse(
+            total_pages=total_pages,
+            page=messages[0] if messages else None,
+            pages=messages,
+        )
 
     def RecognizePage(self, request, context):
         try:

@@ -1,6 +1,7 @@
 import copy
 import os
 import posixpath
+import re
 
 from .shared import (
     MAX_BLOCK_CHARS,
@@ -174,11 +175,152 @@ def _docx_emit_images(archive, node, rels, ocr_sink, ocr_budget, heading):
     return emitted
 
 
+_DOCX_EN_HEADING_RE = re.compile(r"^heading[\s_-]*([1-6])$", re.IGNORECASE)
+_DOCX_ZH_HEADING_RE = re.compile(r"^标题\s*([1-6])$")
+
+
+def _docx_heading_level_from_name(name):
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return 0
+    m_en = _DOCX_EN_HEADING_RE.match(cleaned)
+    if m_en:
+        return int(m_en.group(1))
+    m_zh = _DOCX_ZH_HEADING_RE.match(cleaned)
+    if m_zh:
+        return int(m_zh.group(1))
+    lower = cleaned.lower()
+    if lower in ("heading", "title", "标题"):
+        return 1
+    if lower in ("subtitle", "副标题"):
+        return 2
+    if lower.startswith("heading"):
+        return 1
+    return 0
+
+
+def _docx_outline_level(ppr):
+    if ppr is None:
+        return None
+    outline = ppr.find(f"{{{NS_W}}}outlineLvl")
+    if outline is None:
+        return None
+    raw = outline.attrib.get(f"{{{NS_W}}}val") or outline.attrib.get("val")
+    if raw is None:
+        return None
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return None
+    if 0 <= val <= 5:
+        return val + 1
+    return 0
+
+
+def _docx_style_heading_levels(archive):
+    if not archive.has("word/styles.xml"):
+        return {}
+    try:
+        root = archive.read_xml("word/styles.xml")
+    except ValueError:
+        return {}
+    direct = {}
+    based_on = {}
+    for style in root.findall(f"{{{NS_W}}}style"):
+        style_type = (style.attrib.get(f"{{{NS_W}}}type") or style.attrib.get("type") or "").strip().lower()
+        if style_type and style_type != "paragraph":
+            continue
+        style_id = (style.attrib.get(f"{{{NS_W}}}styleId") or style.attrib.get("styleId") or "").strip()
+        if not style_id:
+            continue
+        key = style_id.lower()
+        lvl = _docx_outline_level(style.find(f"{{{NS_W}}}pPr"))
+        if lvl is None:
+            name_node = style.find(f"{{{NS_W}}}name")
+            name_val = (name_node.attrib.get(f"{{{NS_W}}}val") or name_node.attrib.get("val") or "") if name_node is not None else ""
+            name_lvl = _docx_heading_level_from_name(name_val) or _docx_heading_level_from_name(style_id)
+            if name_lvl:
+                lvl = name_lvl
+        if lvl is not None:
+            direct[key] = lvl
+        parent = style.find(f"{{{NS_W}}}basedOn")
+        if parent is not None:
+            pval = (parent.attrib.get(f"{{{NS_W}}}val") or parent.attrib.get("val") or "").strip().lower()
+            if pval:
+                based_on[key] = pval
+
+    resolved = {}
+    for key in set(direct) | set(based_on):
+        curr = key
+        for _ in range(10):
+            if curr in direct:
+                if direct[curr] > 0:
+                    resolved[key] = direct[curr]
+                break
+            curr = based_on.get(curr, "")
+            if not curr:
+                break
+    return resolved
+
+
+def _docx_paragraph_heading_level(node, style_levels):
+    ppr = node.find(f"{{{NS_W}}}pPr")
+    direct_outline = _docx_outline_level(ppr)
+    if direct_outline is not None:
+        return direct_outline
+    if ppr is not None:
+        style = ppr.find(f"{{{NS_W}}}pStyle")
+        if style is not None:
+            style_name = (style.attrib.get(f"{{{NS_W}}}val") or style.attrib.get("val") or "").strip()
+            if style_name:
+                by_name = _docx_heading_level_from_name(style_name)
+                if by_name:
+                    return by_name
+                by_style = style_levels.get(style_name.lower(), 0)
+                if by_style:
+                    return by_style
+    return 0
+
+
+def _docx_footnote_blocks(archive, heading, stem):
+    if not archive.has("word/footnotes.xml"):
+        return []
+    try:
+        root = archive.read_xml("word/footnotes.xml")
+    except ValueError:
+        return []
+    blocks = []
+    for note in root.findall(f"{{{NS_W}}}footnote"):
+        fn_id = (note.attrib.get(f"{{{NS_W}}}id") or note.attrib.get("id") or "").strip()
+        fn_type = (note.attrib.get(f"{{{NS_W}}}type") or note.attrib.get("type") or "").strip().lower()
+        if fn_id in ("-1", "0") or fn_type in ("separator", "continuationseparator", "continuationnotice"):
+            continue
+        paragraphs = []
+        for paragraph in note.findall(f"{{{NS_W}}}p"):
+            text = _collapse("".join(item.text or "" for item in paragraph.iter(f"{{{NS_W}}}t")))
+            if text:
+                paragraphs.append(text)
+        if not paragraphs:
+            fallback = _collapse("".join(item.text or "" for item in note.iter(f"{{{NS_W}}}t")))
+            if fallback:
+                paragraphs.append(fallback)
+        joined = "\n".join(paragraphs).strip()
+        if not joined:
+            continue
+        label_id = fn_id or str(len(blocks) + 1)
+        blocks.append(block(
+            f"footnote-{label_id}", "paragraph", joined[:MAX_BLOCK_CHARS],
+            heading or stem, 0, f"footnote:{label_id}",
+        ))
+    return blocks
+
+
 def parse_docx(source, filename="", row_sink=None, ocr_sink=None):
     stem = os.path.splitext(os.path.basename(filename))[0] or "document"
     ocr_budget = _new_ocr_budget()
     blocks = []
     title = ""
+    heading_stack = []
     last_heading = ""
     paragraph_index = 0
     table_index = 0
@@ -187,6 +329,7 @@ def parse_docx(source, filename="", row_sink=None, ocr_sink=None):
         root = archive.read_xml("word/document.xml")
         body = root.find(f"{{{NS_W}}}body")
         images, charts, notes = _docx_media_counts(archive, body)
+        style_levels = _docx_style_heading_levels(archive)
         word_rels = _relationships(archive, "word/document.xml", "word")
         chart_texts = []
         for name in sorted(archive.names):
@@ -204,16 +347,14 @@ def parse_docx(source, filename="", row_sink=None, ocr_sink=None):
                 stripped = _strip_textboxes(copy.deepcopy(node))
                 text = "".join(item.text or "" for item in stripped.iter(f"{{{NS_W}}}t")).strip()
                 if text:
-                    style = node.find(f"{{{NS_W}}}pPr/{{{NS_W}}}pStyle")
-                    style_name = ""
-                    if style is not None:
-                        style_name = style.attrib.get(f"{{{NS_W}}}val") or style.attrib.get("val") or ""
-                    kind = "heading" if style_name.lower().startswith("heading") else "paragraph"
+                    heading_level = _docx_paragraph_heading_level(node, style_levels)
+                    kind = "heading" if heading_level > 0 else "paragraph"
                     if kind == "heading":
-                        last_heading = text
+                        heading_stack = heading_stack[: heading_level - 1] + [text]
+                        last_heading = " / ".join(heading_stack)
                         if not title:
                             title = text
-                    blocks.append(block(f"block-{paragraph_index}", kind, text, "", 0, f"paragraph:{paragraph_index}"))
+                    blocks.append(block(f"block-{paragraph_index}", kind, text, last_heading, 0, f"paragraph:{paragraph_index}"))
                 if ocr_sink is not None:
                     _docx_emit_images(archive, node, word_rels, ocr_sink, ocr_budget, heading_before)
                 if len(blocks) >= MAX_TOTAL_BLOCKS:
@@ -251,6 +392,11 @@ def parse_docx(source, filename="", row_sink=None, ocr_sink=None):
             blocks.append(block(f"chart-{index + 1}", "paragraph", chart[:MAX_BLOCK_CHARS], last_heading or stem, 0, f"chart:{name}"))
         if len(blocks) < MAX_TOTAL_BLOCKS and body is not None:
             blocks.extend(_docx_textbox_blocks(body, last_heading, stem)[: MAX_TOTAL_BLOCKS - len(blocks)])
+        if len(blocks) < MAX_TOTAL_BLOCKS:
+            footnote_blocks = _docx_footnote_blocks(archive, last_heading, stem)
+            kept_footnotes = footnote_blocks[: MAX_TOTAL_BLOCKS - len(blocks)]
+            blocks.extend(kept_footnotes)
+            notes = max(notes - len(kept_footnotes), 0)
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
     remaining_images = images if ocr_sink is None else ocr_budget["skipped_images"]
     _stats_add_skipped(images=remaining_images, charts=max(charts, 0), notes=notes)
@@ -427,13 +573,32 @@ def _slide_record(archive, part):
 
 
 def _notes_text(root):
-    texts = []
+    paragraphs = []
     for shape in root.iter(f"{{{NS_PML}}}sp"):
         placeholder = shape.find(f"{{{NS_PML}}}nvSpPr/{{{NS_PML}}}nvPr/{{{NS_PML}}}ph")
         if placeholder is not None and placeholder.attrib.get("type") in ("sldNum", "hdr", "ftr", "dt"):
             continue
-        texts.extend(node.text or "" for node in shape.iter(f"{{{NS_DML}}}t"))
-    return "".join(texts).strip()
+        tx_body = shape.find(f"{{{NS_PML}}}txBody")
+        if tx_body is not None:
+            paragraphs.extend(_slide_paragraphs(tx_body)[:MAX_SHAPE_PARAGRAPHS])
+        else:
+            fallback = _collapse("".join(node.text or "" for node in shape.iter(f"{{{NS_DML}}}t")))
+            if fallback:
+                paragraphs.append(fallback)
+    return "\n".join(paragraphs).strip()
+
+
+def _pptx_slide_notes(archive, part):
+    for rel_type, target in _relationships(archive, part, posixpath.dirname(part)).values():
+        if not rel_type.endswith("/notesSlide") or not archive.has(target):
+            continue
+        try:
+            text = _notes_text(archive.read_xml(target))
+        except ValueError:
+            continue
+        if text:
+            return text
+    return ""
 
 
 def _pptx_media_counts(archive, parts):
@@ -561,6 +726,7 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
         blocks = []
         media_state = {"seen": set(), "extracted_charts": 0, "skipped_smartart": 0}
         ocr_budget = _new_ocr_budget()
+        extracted_notes = 0
         for page, part, (title, items) in records:
             if len(blocks) >= MAX_TOTAL_BLOCKS:
                 break
@@ -583,6 +749,14 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
                 blocks.append(block(f"slide-{page}-{len(blocks)}", kind, payload, heading_path, page, f"slide:{page}"))
             if len(blocks) < MAX_TOTAL_BLOCKS:
                 blocks.extend(_pptx_media_blocks(archive, part, page, heading_path, stem, media_state))
+            if len(blocks) < MAX_TOTAL_BLOCKS:
+                note_text = _pptx_slide_notes(archive, part)
+                if note_text:
+                    blocks.append(block(
+                        f"slide-{page}-notes", "paragraph", note_text[:MAX_BLOCK_CHARS],
+                        heading_path, page, f"slide:{page}:notes",
+                    ))
+                    extracted_notes += 1
             _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, ocr_budget, has_text=bool(items), heading_path=heading_path)
         charts = max(charts - media_state["extracted_charts"], 0) + media_state["skipped_smartart"]
         if len(parts) > len(records) or len(blocks) >= MAX_TOTAL_BLOCKS:
@@ -590,7 +764,7 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
     _STATS.ocr_pages = getattr(_STATS, "ocr_pages", 0) + ocr_budget["rendered"]
     _STATS.skipped_ocr_pages = getattr(_STATS, "skipped_ocr_pages", []) + ocr_budget["skipped"]
     remaining_images = images if ocr_sink is None else ocr_budget["skipped_images"]
-    _stats_add_skipped(images=remaining_images, charts=charts, notes=notes)
+    _stats_add_skipped(images=remaining_images, charts=charts, notes=max(notes - extracted_notes, 0))
     return blocks, deck_title
 
 

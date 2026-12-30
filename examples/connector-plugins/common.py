@@ -27,6 +27,9 @@ import hmac
 import ipaddress
 import json
 import os
+import re
+import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +43,102 @@ SIGNATURE_TIMESTAMP_HEADER = "X-Rag-Plugin-Timestamp"
 SIGNATURE_HEADER = "X-Rag-Plugin-Signature"
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_CLOCK_SKEW_SECONDS = 300
+_MAX_CHUNK_LINE_BYTES = 4096
+_MAX_CHUNK_TRAILERS = 64
+
+_SENSITIVE_QUERY_RE = re.compile(
+    r"([?&](?:access_token|corpsecret|app_secret|appsecret|client_secret|token|secret|password|apikey|api_key|key|sig|signature)=)([^&#\s\"']*)",
+    re.IGNORECASE,
+)
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/\s@]+)@", re.IGNORECASE)
+
+
+def sanitize_error_message(message: str) -> str:
+    """Strip sensitive query parameters and embedded credentials from error text."""
+    text = str(message or "")
+    text = _SENSITIVE_QUERY_RE.sub(r"\1REDACTED", text)
+    text = _URL_USERINFO_RE.sub(r"\1REDACTED@", text)
+    return text
+
+
+class TokenCache:
+    """Thread-safe bounded in-memory TTL cache for OAuth access tokens."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 256,
+        now_fn: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._inflight_locks: Dict[str, threading.Lock] = {}
+        self._entries: Dict[str, Tuple[str, float]] = {}
+        self._max_entries = max(1, max_entries)
+        self._now = now_fn or time.monotonic
+
+    @staticmethod
+    def make_key(*parts: str) -> str:
+        raw = "\x00".join(parts).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def get(self, key: str) -> Optional[str]:
+        now = self._now()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            token, expires_at = entry
+            if now >= expires_at:
+                self._entries.pop(key, None)
+                return None
+            return token
+
+    def set(self, key: str, token: str, ttl_seconds: float) -> None:
+        if not token or ttl_seconds <= 0:
+            return
+        skew = min(60.0, ttl_seconds * 0.1)
+        effective_ttl = ttl_seconds - skew
+        if effective_ttl <= 0:
+            return
+        now = self._now()
+        expires_at = now + effective_ttl
+        with self._lock:
+            # Prune expired entries first, then evict soonest-expiring if still full.
+            expired = [k for k, (_, exp) in self._entries.items() if now >= exp]
+            for k in expired:
+                self._entries.pop(k, None)
+                self._inflight_locks.pop(k, None)
+            while len(self._entries) >= self._max_entries and key not in self._entries:
+                oldest_key = min(self._entries.items(), key=lambda kv: kv[1][1])[0]
+                self._entries.pop(oldest_key, None)
+                self._inflight_locks.pop(oldest_key, None)
+            self._entries[key] = (token, expires_at)
+
+    def get_or_fetch(
+        self,
+        key: str,
+        fetcher: Callable[[], Tuple[str, float]],
+    ) -> str:
+        cached = self.get(key)
+        if cached is not None:
+            return cached
+        with self._lock:
+            key_lock = self._inflight_locks.get(key)
+            if key_lock is None:
+                key_lock = threading.Lock()
+                self._inflight_locks[key] = key_lock
+        with key_lock:
+            cached = self.get(key)
+            if cached is not None:
+                return cached
+            token, ttl_seconds = fetcher()
+            self.set(key, token, ttl_seconds)
+            return token
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._inflight_locks.clear()
 
 
 @dataclasses.dataclass
@@ -71,16 +170,17 @@ class PluginItem:
     id: str
     path: str
     version: str
-    content: bytes
+    content: bytes = b""
     content_type: str = "text/markdown; charset=utf-8"
     url: str = ""
     updated_at: str = ""
     deleted: bool = False
     acl: Optional[ACLData] = None
+    sha256: str = ""
 
-    @property
-    def sha256(self) -> str:
-        return hashlib.sha256(self.content).hexdigest()
+    def __post_init__(self) -> None:
+        if not self.sha256 and self.content and not self.deleted:
+            self.sha256 = hashlib.sha256(self.content).hexdigest()
 
     def to_manifest_dict(self) -> Dict[str, Any]:
         entry: Dict[str, Any] = {
@@ -88,8 +188,15 @@ class PluginItem:
             "url": self.url or f"/v2/fetch/{urllib.parse.quote(self.id, safe='')}",
             "path": self.path,
             "version": self.version,
-            "sha256": self.sha256 if not self.deleted else "",
         }
+        effective_sha256 = ""
+        if not self.deleted:
+            if self.sha256:
+                effective_sha256 = self.sha256.strip()
+            elif self.content:
+                effective_sha256 = hashlib.sha256(self.content).hexdigest()
+        if effective_sha256:
+            entry["sha256"] = effective_sha256
         if self.deleted:
             entry["deleted"] = True
         if self.acl is not None:
@@ -274,6 +381,41 @@ _METADATA_HOSTS = frozenset({
     "metadata.goog",
     "fd00:ec2::254",
 })
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def _embeds_metadata_ipv4(ip: Any) -> bool:
+    if not isinstance(ip, ipaddress.IPv6Address):
+        return False
+    raw = ip.packed
+    candidates = []
+    if ip in _NAT64_WELL_KNOWN:
+        candidates.append(raw[12:16])
+    elif ip in _NAT64_LOCAL_USE:
+        candidates.extend([raw[12:16], raw[9:13], raw[7:8] + raw[9:12], raw[6:8] + raw[9:11]])
+    for octets in candidates:
+        embedded = ipaddress.IPv4Address(octets)
+        if str(embedded) in _METADATA_HOSTS or embedded.is_link_local or embedded.is_multicast or embedded.is_unspecified:
+            return True
+    return False
+
+
+def _unwrap_ip(ip: Any) -> Any:
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return mapped if mapped is not None else ip
+
+
+def _allow_private_upstream(allow_private: Optional[bool]) -> bool:
+    if allow_private is not None:
+        return bool(allow_private)
+    return os.environ.get("CONNECTOR_PLUGIN_ALLOW_PRIVATE_UPSTREAM", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _is_blocked_metadata_host(host: str) -> bool:
@@ -283,7 +425,9 @@ def _is_blocked_metadata_host(host: str) -> bool:
     if norm in _METADATA_HOSTS:
         return True
     try:
-        ip = ipaddress.ip_address(norm)
+        ip = _unwrap_ip(ipaddress.ip_address(norm))
+        if str(ip) in _METADATA_HOSTS:
+            return True
         if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
             return True
     except ValueError:
@@ -291,12 +435,30 @@ def _is_blocked_metadata_host(host: str) -> bool:
     return False
 
 
+def _validate_resolved_ip(ip: Any, host: str, *, allow_private: bool) -> None:
+    unwrapped = _unwrap_ip(ip)
+    if (
+        str(unwrapped) in _METADATA_HOSTS
+        or unwrapped.is_link_local
+        or unwrapped.is_multicast
+        or unwrapped.is_unspecified
+        or unwrapped.is_reserved
+        or _embeds_metadata_ipv4(unwrapped)
+    ):
+        raise ValueError(f"blocked metadata/link-local host in upstream URL: {host}")
+    if allow_private:
+        return
+    in_cgnat = isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _CGNAT_NETWORK
+    if unwrapped.is_loopback or unwrapped.is_private or in_cgnat or not unwrapped.is_global:
+        raise ValueError(f"blocked private/loopback host in upstream URL: {host}")
+
+
 def is_loopback_host(host: str) -> bool:
-    norm = (host or "").strip().lower()
-    if norm == "localhost":
+    norm = (host or "").strip().lower().rstrip(".")
+    if norm == "localhost" or norm.endswith(".localhost"):
         return True
     try:
-        return ipaddress.ip_address(norm).is_loopback
+        return _unwrap_ip(ipaddress.ip_address(norm)).is_loopback
     except ValueError:
         return False
 
@@ -311,29 +473,71 @@ def validate_upstream_url(
     *,
     allowed_origin: Optional[str] = None,
     require_https: bool = False,
+    allow_private: Optional[bool] = None,
+    strict_dns: bool = False,
 ) -> urllib.parse.SplitResult:
-    parsed = urllib.parse.urlsplit((url or "").strip())
+    cleaned_url = (url or "").strip()
+    parsed = urllib.parse.urlsplit(cleaned_url)
     scheme = parsed.scheme.lower()
+    safe_label = f"{scheme}://{parsed.netloc}{parsed.path}" if parsed.netloc else sanitize_error_message(cleaned_url)
     if scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-        raise ValueError(f"unsupported upstream URL: {url}")
+        raise ValueError(f"unsupported upstream URL: {safe_label}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("upstream URL must not embed credentials")
-    if _is_blocked_metadata_host(parsed.hostname):
-        raise ValueError(f"blocked metadata/link-local host in upstream URL: {parsed.hostname}")
-    if require_https and scheme != "https" and not is_loopback_host(parsed.hostname):
-        raise ValueError(f"upstream URL must use https: {url}")
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if _is_blocked_metadata_host(host):
+        raise ValueError(f"blocked metadata/link-local host in upstream URL: {host}")
+    allow_priv = _allow_private_upstream(allow_private)
+    if require_https and scheme != "https" and not (allow_priv and is_loopback_host(host)):
+        raise ValueError(f"upstream URL must use https: {safe_label}")
     if allowed_origin:
         expected = url_origin(allowed_origin)
         actual = (scheme, parsed.netloc.lower())
         if actual != expected:
             raise ValueError(f"upstream URL origin {actual[0]}://{actual[1]} does not match configured origin")
+    if is_loopback_host(host) and not allow_priv:
+        raise ValueError(f"blocked private/loopback host in upstream URL: {host}")
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        _validate_resolved_ip(literal_ip, host, allow_private=allow_priv)
+        return parsed
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if strict_dns:
+            raise ValueError(f"failed to resolve upstream host: {host}") from exc
+        return parsed
+    if not infos and strict_dns:
+        raise ValueError(f"failed to resolve upstream host: {host}")
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        _validate_resolved_ip(resolved_ip, host, allow_private=allow_priv)
     return parsed
 
 
 class _SafeUpstreamRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, *, allowed_origin: Optional[str] = None, require_https: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        allowed_origin: Optional[str] = None,
+        require_https: bool = False,
+        allow_private: Optional[bool] = None,
+    ) -> None:
         self._allowed_origin = allowed_origin
         self._require_https = require_https
+        self._allow_private = allow_private
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
         orig = urllib.parse.urlsplit(req.full_url)
@@ -341,6 +545,8 @@ class _SafeUpstreamRedirectHandler(urllib.request.HTTPRedirectHandler):
             newurl,
             allowed_origin=self._allowed_origin,
             require_https=self._require_https,
+            allow_private=self._allow_private,
+            strict_dns=True,
         )
         if orig.scheme.lower() == "https" and dest.scheme.lower() != "https":
             raise ValueError("refusing https->http redirect downgrade")
@@ -366,15 +572,26 @@ def http_bytes_request(
     max_bytes: int = MAX_REQUEST_BYTES,
     allowed_origin: Optional[str] = None,
     require_https: bool = False,
+    allow_private: Optional[bool] = None,
 ) -> Tuple[bytes, str]:
     """Perform a bounded stdlib HTTP request with metadata/SSRF and redirect protections."""
-    validate_upstream_url(url, allowed_origin=allowed_origin, require_https=require_https)
+    validate_upstream_url(
+        url,
+        allowed_origin=allowed_origin,
+        require_https=require_https,
+        allow_private=allow_private,
+        strict_dns=True,
+    )
     req_headers = {"User-Agent": "rag-platform-plugin/2.0"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method.upper())
     opener = urllib.request.build_opener(
-        _SafeUpstreamRedirectHandler(allowed_origin=allowed_origin, require_https=require_https)
+        _SafeUpstreamRedirectHandler(
+            allowed_origin=allowed_origin,
+            require_https=require_https,
+            allow_private=allow_private,
+        )
     )
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read(max_bytes + 1)
@@ -392,6 +609,7 @@ def http_json_request(
     timeout: float = 20.0,
     allowed_origin: Optional[str] = None,
     require_https: bool = False,
+    allow_private: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Perform a bounded stdlib HTTP JSON request for live enterprise API calls."""
     req_headers = {"Accept": "application/json"}
@@ -410,6 +628,7 @@ def http_json_request(
         max_bytes=MAX_REQUEST_BYTES,
         allowed_origin=allowed_origin,
         require_https=require_https,
+        allow_private=allow_private,
     )
     return json.loads(raw.decode("utf-8"))
 
@@ -507,19 +726,87 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _read_exact(self, length: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < length:
+            chunk = self.rfile.read(length - len(buf))
+            if not chunk:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "incomplete request body"})
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_chunked_body(self) -> Optional[bytes]:
+        buf = bytearray()
+        while True:
+            size_line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+            if not size_line or len(size_line) > _MAX_CHUNK_LINE_BYTES or not size_line.endswith(b"\n"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed chunked request body"})
+                return None
+            size_token = size_line.split(b";", 1)[0].strip()
+            if not size_token or not all(ch in b"0123456789abcdefABCDEF" for ch in size_token):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid chunk size"})
+                return None
+            chunk_size = int(size_token, 16)
+            if chunk_size == 0:
+                for _ in range(_MAX_CHUNK_TRAILERS + 1):
+                    trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                    if not trailer or len(trailer) > _MAX_CHUNK_LINE_BYTES or not trailer.endswith(b"\n"):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed chunked trailer"})
+                        return None
+                    if trailer in (b"\r\n", b"\n"):
+                        return bytes(buf)
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "too many chunked trailers"})
+                return None
+            if len(buf) + chunk_size > MAX_REQUEST_BYTES:
+                self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body exceeds 2 MiB limit"})
+                return None
+            chunk = self._read_exact(chunk_size)
+            if chunk is None:
+                return None
+            buf.extend(chunk)
+            crlf = self.rfile.readline(4)
+            if crlf not in (b"\r\n", b"\n"):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing chunk terminator"})
+                return None
+
     def _read_bounded_body(self) -> Optional[bytes]:
-        raw_len = self.headers.get("Content-Length", "0").strip()
-        try:
-            content_length = int(raw_len)
-        except ValueError:
+        te_headers = self.headers.get_all("Transfer-Encoding") or []
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if te_headers:
+            if cl_headers:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "conflicting Content-Length and Transfer-Encoding headers"},
+                )
+                return None
+            codings = [
+                part.strip().lower()
+                for hdr in te_headers
+                for part in hdr.split(",")
+                if part.strip()
+            ]
+            if codings != ["chunked"]:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unsupported Transfer-Encoding"})
+                return None
+            return self._read_chunked_body()
+
+        if len(cl_headers) > 1:
+            unique = {h.strip() for h in cl_headers}
+            if len(unique) > 1:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "conflicting Content-Length headers"})
+                return None
+        raw_len = (cl_headers[0] if cl_headers else "0").strip()
+        if not raw_len or not raw_len.isdigit():
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
             return None
-        if content_length < 0 or content_length > MAX_REQUEST_BYTES:
+        content_length = int(raw_len)
+        if content_length > MAX_REQUEST_BYTES:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request body exceeds 2 MiB limit"})
             return None
         if content_length == 0:
             return b""
-        return self.rfile.read(content_length)
+        return self._read_exact(content_length)
 
     def _authorize(self, method: str, path: str, body: bytes) -> bool:
         if self.server.auth_header and self.server.auth_secret:
@@ -614,13 +901,15 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.OK, content, content_type)
                 return
         except KeyError as exc:
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"item not found: {exc}"})
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"item not found: {sanitize_error_message(str(exc))}"})
             return
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": sanitize_error_message(str(exc))})
             return
         except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"plugin error: {exc}"})
+            if os.environ.get("PLUGIN_VERBOSE") == "1":
+                self.log_message("plugin internal error: %s", sanitize_error_message(str(exc)))
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal plugin error"})
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown POST endpoint {path}"})

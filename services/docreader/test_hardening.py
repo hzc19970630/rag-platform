@@ -4,11 +4,13 @@
 import ast
 import io
 import os
+import struct
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
@@ -388,6 +390,398 @@ class DocreaderHardeningTests(unittest.TestCase):
                         bound = alias.asname or alias.name
                         if (base, bound) not in allowed_reexports:
                             self.assertIn(bound, used, f"unused import '{bound}' in {base}:{node.lineno}")
+
+    def test_markdown_fenced_code_blocks_preserved_as_single_coherent_block(self):
+        md = (
+            "# API Guide\n\n"
+            "Intro line.\n\n"
+            "```python\n"
+            "def greet(name):\n"
+            "    # inner comment not heading\n"
+            "    if name:\n"
+            "        return f'hi {name}'\n"
+            "\n"
+            "    return 'hi'\n"
+            "```\n\n"
+            "~~~markdown\n"
+            "```nested\n"
+            "  indented line\n"
+            "```\n"
+            "~~~\n\n"
+            "Closing paragraph.\n"
+        ).encode("utf-8")
+        blocks, title = docreader_main.parse_content("guide.md", "text/markdown", md)
+        self.assertEqual(title, "API Guide")
+        code_blocks = [b for b in blocks if b.kind == "code"]
+        self.assertEqual(len(code_blocks), 2)
+        self.assertIn("```python\ndef greet(name):\n    # inner comment not heading\n    if name:\n        return f'hi {name}'\n\n    return 'hi'\n```", code_blocks[0].text)
+        self.assertEqual(code_blocks[0].heading_path, "API Guide")
+        self.assertIn("~~~markdown\n```nested\n  indented line\n```\n~~~", code_blocks[1].text)
+        # Ensure inner `# inner comment not heading` did not become a heading block.
+        headings = [b.text for b in blocks if b.kind == "heading"]
+        self.assertEqual(headings, ["API Guide"])
+        paras = [b.text for b in blocks if b.kind == "paragraph"]
+        self.assertEqual(paras, ["Intro line.", "Closing paragraph."])
+
+    def test_docx_outline_levels_chinese_headings_footnotes_and_pptx_notes(self):
+        def _zip_bytes(parts):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for name, content in parts.items():
+                    zf.writestr(name, content)
+            return buf.getvalue()
+
+        # 1. DOCX with Chinese style ("标题 1"), outlineLvl=1, styles.xml custom heading style,
+        #    outlineLvl=9 (body text), and footnotes.xml (including separator to ignore).
+        doc_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body>"
+            '<w:p><w:pPr><w:pStyle w:val="标题 1"/></w:pPr><w:r><w:t>第一章 总则</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>1.1 适用范围</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:pStyle w:val="CustomH2"/></w:pPr><w:r><w:t>1.2 术语定义</w:t></w:r></w:p>'
+            '<w:p><w:pPr><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>普通正文段落。</w:t></w:r></w:p>'
+            "</w:body></w:document>"
+        )
+        styles_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:style w:type="paragraph" w:styleId="CustomH2">'
+            '<w:name w:val="heading 2"/>'
+            "</w:style>"
+            "</w:styles>"
+        )
+        footnotes_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:t>---</w:t></w:r></w:p></w:footnote>'
+            '<w:footnote w:id="1"><w:p><w:r><w:t>脚注一：参见国标 GB/T 22239。</w:t></w:r></w:p></w:footnote>'
+            "</w:footnotes>"
+        )
+        docx_bytes = _zip_bytes({
+            "word/document.xml": doc_xml,
+            "word/styles.xml": styles_xml,
+            "word/footnotes.xml": footnotes_xml,
+        })
+        shared._stats_reset()
+        blocks, title = docreader_main.parse_content("policy.docx", shared.WORD_MIME, docx_bytes)
+        stats = shared._stats_snapshot()
+        self.assertEqual(title, "第一章 总则")
+        headings = [(b.text, b.heading_path) for b in blocks if b.kind == "heading"]
+        self.assertEqual(
+            headings,
+            [
+                ("第一章 总则", "第一章 总则"),
+                ("1.1 适用范围", "第一章 总则 / 1.1 适用范围"),
+                ("1.2 术语定义", "第一章 总则 / 1.2 术语定义"),
+            ],
+        )
+        self.assertTrue(any(b.kind == "paragraph" and "普通正文段落" in b.text for b in blocks))
+        fn_blocks = [b for b in blocks if b.source_path == "footnote:1"]
+        self.assertEqual(len(fn_blocks), 1)
+        self.assertIn("GB/T 22239", fn_blocks[0].text)
+        self.assertEqual(stats["skipped_notes"], 0)
+
+        # 2. PPTX with speaker notes extracted cleanly and skipped_notes decremented to 0.
+        pres_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+            '<p:sldSz cx="12192000" cy="6858000"/></p:presentation>'
+        )
+        pres_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>'
+            "</Relationships>"
+        )
+        slide_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="1" name="Title 1"/><p:cNvSpPr/>'
+            '<p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+            "<p:txBody><a:p><a:r><a:t>Q4 Strategy</a:t></a:r></a:p></p:txBody></p:sp>"
+            "</p:spTree></p:cSld></p:sld>"
+        )
+        slide_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rIdNotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>'
+            "</Relationships>"
+        )
+        notes_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            "<p:cSld><p:spTree>"
+            '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>'
+            "<p:txBody><a:p><a:r><a:t>Speaker note line one.</a:t></a:r></a:p>"
+            "<a:p><a:r><a:t>Speaker note line two.</a:t></a:r></a:p></p:txBody></p:sp>"
+            '<p:sp><p:nvSpPr><p:cNvPr id="3" name="Slide Number"/><p:cNvSpPr/><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>'
+            "<p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>"
+            "</p:spTree></p:cSld></p:notes>"
+        )
+        pptx_bytes = _zip_bytes({
+            "ppt/presentation.xml": pres_xml,
+            "ppt/_rels/presentation.xml.rels": pres_rels,
+            "ppt/slides/slide1.xml": slide_xml,
+            "ppt/slides/_rels/slide1.xml.rels": slide_rels,
+            "ppt/notesSlides/notesSlide1.xml": notes_xml,
+        })
+        shared._stats_reset()
+        p_blocks, p_title = docreader_main.parse_content("deck.pptx", shared.SLIDE_MIME, pptx_bytes)
+        p_stats = shared._stats_snapshot()
+        self.assertEqual(p_title, "Q4 Strategy")
+        note_blocks = [b for b in p_blocks if b.source_path == "slide:1:notes"]
+        self.assertEqual(len(note_blocks), 1)
+        self.assertEqual(note_blocks[0].page_number, 1)
+        self.assertEqual(note_blocks[0].text, "Speaker note line one.\nSpeaker note line two.")
+        self.assertEqual(p_stats["skipped_notes"], 0)
+
+    def test_wps_ole_jpeg_carving_skips_exif_thumbnail_eoi(self):
+        # Build a valid outer 120x90 JPEG and a tiny 24x24 thumbnail JPEG,
+        # inject thumbnail inside an APP1 (EXIF) segment right after outer SOI.
+        outer_buf = io.BytesIO()
+        Image.new("RGB", (120, 90), (20, 110, 200)).save(outer_buf, format="JPEG", quality=85)
+        outer_jpg = outer_buf.getvalue()
+
+        thumb_buf = io.BytesIO()
+        Image.new("RGB", (24, 24), (200, 50, 50)).save(thumb_buf, format="JPEG", quality=70)
+        thumb_jpg = thumb_buf.getvalue()
+        self.assertIn(b"\xff\xd9", thumb_jpg)
+
+        app1_payload = b"Exif\x00\x00" + thumb_jpg
+        app1_segment = b"\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload
+        exif_jpg = outer_jpg[:2] + app1_segment + outer_jpg[2:]
+
+        # Embed inside noisy OLE stream bytes.
+        blob = b"\x00" * 48 + exif_jpg + b"\xab\xcd" * 32
+        extracted = wps_parsers._extract_embedded_images_from_bytes(blob)
+        self.assertEqual(len(extracted), 1)
+        mime, carved = extracted[0]
+        self.assertEqual(mime, shared.IMAGE_JPEG_MIME)
+        self.assertEqual(carved, exif_jpg)
+        with Image.open(io.BytesIO(carved)) as decoded:
+            self.assertEqual(decoded.size, (120, 90))
+
+    def test_safe_xml_stream_depth_limit_and_large_worksheet_streaming_cap(self):
+        def _zip_bytes(parts):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for name, content in parts.items():
+                    zf.writestr(name, content)
+            return buf.getvalue()
+
+        # 1. _SafeXMLStream enforces MAX_XML_DEPTH during streaming reads.
+        depth = shared.MAX_XML_DEPTH + 5
+        deep_xml = ("<a>" * depth + "x" + "</a>" * depth).encode("utf-8")
+        deep_zip = _zip_bytes({"xl/worksheets/sheet1.xml": deep_xml})
+        with shared._OoxmlArchive(deep_zip) as archive:
+            with self.assertRaises(ValueError) as ctx:
+                with archive.open_xml_stream("xl/worksheets/sheet1.xml") as stream:
+                    while stream.read(256):
+                        pass
+            self.assertEqual(str(ctx.exception), "document_too_complex")
+
+        # 2. Streaming worksheet XML bypasses MAX_PART_BYTES up to MAX_STREAM_PART_BYTES,
+        #    while non-worksheet parts and buffered archive.read() still enforce MAX_PART_BYTES.
+        rows_xml = [
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>val</t></is></c></row>'
+        ]
+        for idx in range(2, 220):
+            rows_xml.append(
+                f'<row r="{idx}"><c r="A{idx}"><v>{idx}</v></c><c r="B{idx}" t="inlineStr"><is><t>payload-{idx:04d}</t></is></c></row>'
+            )
+        big_sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'<dimension ref="A1:B219"/><sheetData>{"".join(rows_xml)}</sheetData></worksheet>'
+        ).encode("utf-8")
+        self.assertGreater(len(big_sheet_xml), 12000)
+
+        workbook_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="BigSheet" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        )
+        rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            "</Relationships>"
+        )
+        xlsx_bytes = _zip_bytes({
+            "xl/workbook.xml": workbook_xml,
+            "xl/_rels/workbook.xml.rels": rels_xml,
+            "xl/worksheets/sheet1.xml": big_sheet_xml,
+        })
+        big_docx_bytes = _zip_bytes({"word/document.xml": b"<root>" + (b"x" * 12000) + b"</root>"})
+
+        prev_part = shared.MAX_PART_BYTES
+        prev_stream_part = shared.MAX_STREAM_PART_BYTES
+        try:
+            shared.MAX_PART_BYTES = 4096
+            shared.MAX_STREAM_PART_BYTES = 65536
+            shared._stats_reset()
+            batches = []
+            blocks, _ = docreader_main.parse_content("big.xlsx", shared.SHEET_MIME, xlsx_bytes, row_sink=batches.append)
+            self.assertGreater(len(blocks), 0)
+            self.assertEqual(sum(len(b["rows"]) for b in batches), 218)
+
+            # Buffered archive.read() on worksheet MUST still enforce MAX_PART_BYTES.
+            with shared._OoxmlArchive(xlsx_bytes) as archive:
+                with self.assertRaises(ValueError) as read_ctx:
+                    archive.read("xl/worksheets/sheet1.xml")
+                self.assertEqual(str(read_ctx.exception), "document_too_complex")
+
+            # Non-worksheet part exceeding MAX_PART_BYTES MUST still be rejected.
+            with self.assertRaises(ValueError) as docx_ctx:
+                shared._OoxmlArchive(big_docx_bytes)
+            self.assertEqual(str(docx_ctx.exception), "document_too_complex")
+        finally:
+            shared.MAX_PART_BYTES = prev_part
+            shared.MAX_STREAM_PART_BYTES = prev_stream_part
+
+    def test_sync_rpcs_enforce_parse_timeout_and_spool_reservation(self):
+        unblock = threading.Event()
+        orig_parse = docreader_main.parse_content
+        orig_render = docreader_main.render_page_content
+        orig_timeout = docreader_main.PARSE_TIMEOUT_SECONDS
+        orig_spool_max = shared.SPOOL_MAX_BYTES
+
+        def hung_parse(*_args, **_kwargs):
+            unblock.wait(timeout=3.0)
+            return [], ""
+
+        def hung_render(*_args, **_kwargs):
+            unblock.wait(timeout=3.0)
+            return 1, []
+
+        reader = docreader_main.Reader()
+        try:
+            # 1. Unary ParseDocument enforces spool reservation when spool is full.
+            shared.SPOOL_MAX_BYTES = 8
+            resp_full = reader.ParseDocument(
+                shared.docreader_pb2.ParseDocumentRequest(
+                    schema_version="SourceObjectV1",
+                    document_version_id="v-full",
+                    filename="full.txt",
+                    mime_type="text/plain",
+                    content=b"0123456789abcdef",
+                ),
+                None,
+            )
+            self.assertEqual(resp_full.error_code, "parser_busy")
+            shared.SPOOL_MAX_BYTES = orig_spool_max
+
+            # 2. ParseDocument, ParseDocumentStream, and RenderPage all enforce PARSE_TIMEOUT_SECONDS.
+            docreader_main.PARSE_TIMEOUT_SECONDS = 0.15
+            docreader_main.parse_content = hung_parse
+            docreader_main.render_page_content = hung_render
+
+            r1 = reader.ParseDocument(
+                shared.docreader_pb2.ParseDocumentRequest(
+                    schema_version="SourceObjectV1",
+                    document_version_id="v-u",
+                    filename="hung-unary.txt",
+                    mime_type="text/plain",
+                    content=b"hello",
+                ),
+                None,
+            )
+            self.assertEqual(r1.error_code, "parser_timeout")
+
+            r2 = reader.ParseDocumentStream(
+                iter([shared.docreader_pb2.ParseDocumentChunk(
+                    schema_version="SourceObjectV1",
+                    document_version_id="v-s",
+                    filename="hung-stream.txt",
+                    mime_type="text/plain",
+                    content=b"hello",
+                )]),
+                None,
+            )
+            self.assertEqual(r2.error_code, "parser_timeout")
+
+            r3 = reader.RenderPage(
+                iter([shared.docreader_pb2.ParseDocumentChunk(
+                    schema_version="SourceObjectV1",
+                    document_version_id="v-r",
+                    filename="hung.pdf",
+                    mime_type="application/pdf",
+                    content=b"%PDF-1.4\n",
+                    target_page=1,
+                    render_purpose="preview",
+                )]),
+                None,
+            )
+            self.assertEqual(r3.error_code, "parser_timeout")
+
+            # After timeouts, healthy ParseDocument must NOT be starved of SPOOL_SEMAPHORE!
+            docreader_main.parse_content = orig_parse
+            docreader_main.PARSE_TIMEOUT_SECONDS = 5.0
+            r_ok = reader.ParseDocument(
+                shared.docreader_pb2.ParseDocumentRequest(
+                    schema_version="SourceObjectV1",
+                    document_version_id="v-ok",
+                    filename="ok.txt",
+                    mime_type="text/plain",
+                    content=b"still responsive",
+                ),
+                None,
+            )
+            self.assertEqual(r_ok.error_code, "")
+            self.assertEqual([b.text for b in r_ok.blocks], ["still responsive"])
+        finally:
+            unblock.set()
+            deadline = time.monotonic() + 2.0
+            while docreader_main._stalled_producers_count() > 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            docreader_main.parse_content = orig_parse
+            docreader_main.render_page_content = orig_render
+            docreader_main.PARSE_TIMEOUT_SECONDS = orig_timeout
+            shared.SPOOL_MAX_BYTES = orig_spool_max
+        self.assertEqual(docreader_main._stalled_producers_count(), 0)
+
+    def test_offline_ocr_auto_falls_back_to_tesseract_when_rapidocr_stalled(self):
+        release_slow = threading.Event()
+        orig_installed = offline_ocr._rapidocr_installed
+        orig_get = offline_ocr._get_rapidocr
+        orig_tess = offline_ocr._run_tesseract
+
+        def stuck_rapidocr(_payload):
+            release_slow.wait(timeout=2.0)
+            return [], None
+
+        try:
+            offline_ocr._rapidocr_installed = lambda: True
+            offline_ocr._get_rapidocr = lambda: stuck_rapidocr
+            offline_ocr._run_tesseract = lambda _png, _lang, _timeout: "TESSERACT FALLBACK OK"
+
+            with self.assertRaises(TimeoutError):
+                offline_ocr._run_rapidocr(b"slow", timeout_sec=0.12)
+            self.assertGreaterEqual(offline_ocr._rapidocr_stalled_count(), 1)
+
+            # While RapidOCR worker is stalled, engine="auto" falls back cleanly to Tesseract.
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (255, 255, 255)).save(buf, format="PNG")
+            text, used_engine, _ = offline_ocr.recognize_page_offline(
+                buf.getvalue(), engine="auto", languages="eng", timeout_sec=2.0,
+            )
+            self.assertEqual(used_engine, "tesseract")
+            self.assertEqual(text, "TESSERACT FALLBACK OK")
+        finally:
+            release_slow.set()
+            deadline = time.monotonic() + 2.0
+            while offline_ocr._rapidocr_stalled_count() > 0 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            offline_ocr._rapidocr_installed = orig_installed
+            offline_ocr._get_rapidocr = orig_get
+            offline_ocr._run_tesseract = orig_tess
+        self.assertEqual(offline_ocr._rapidocr_stalled_count(), 0)
 
 
 if __name__ == "__main__":
