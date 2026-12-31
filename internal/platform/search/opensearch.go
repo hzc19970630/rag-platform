@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
@@ -145,120 +144,14 @@ func defaultOpenSearchHTTPClient(timeout time.Duration) *http.Client {
 		}
 	}
 	tr.Proxy = nil
-	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid opensearch dial target %q", apperror.ErrEgressDenied, address)
-		}
-		if parsedIP, parseErr := netip.ParseAddr(host); parseErr == nil {
-			if parsedIP.Zone() != "" {
-				return nil, fmt.Errorf("%w: opensearch target must not contain an IPv6 zone identifier", apperror.ErrEgressDenied)
-			}
-			cleanIP := parsedIP.WithZone("").Unmap()
-			if isOpenSearchMetadataIP(cleanIP) {
-				return nil, fmt.Errorf("%w: opensearch target resolves to cloud metadata address", apperror.ErrEgressDenied)
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(cleanIP.String(), port))
-		}
-		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			return nil, fmt.Errorf("resolve opensearch host %q: %w", host, err)
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("resolve opensearch host %q: no addresses", host)
-		}
-		cleaned := make([]netip.Addr, 0, len(ips))
-		for _, ip := range ips {
-			if ip.Zone() != "" {
-				return nil, fmt.Errorf("%w: opensearch host %q resolves to an IPv6 address with zone identifier", apperror.ErrEgressDenied, host)
-			}
-			cleanIP := ip.WithZone("").Unmap()
-			if isOpenSearchMetadataIP(cleanIP) {
-				return nil, fmt.Errorf("%w: opensearch host %q resolves to cloud metadata address", apperror.ErrEgressDenied, host)
-			}
-			cleaned = append(cleaned, cleanIP)
-		}
-		var lastErr error
-		for _, ip := range cleaned {
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
+	tr.DialContext = egress.NewSafeDialContext(egress.DialOptions{
+		AllowPrivate: true,
+		Dialer:       dialer,
+	})
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: tr,
 	}
-}
-
-var (
-	openSearchMetadataPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("100.100.100.200/32"),
-		netip.MustParsePrefix("fd00:ec2::254/128"),
-	}
-	openSearchNAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
-	openSearchNAT64LocalUse  = netip.MustParsePrefix("64:ff9b:1::/48")
-	openSearchSixToFour      = netip.MustParsePrefix("2002::/16")
-	openSearchTeredo         = netip.MustParsePrefix("2001:0000::/32")
-)
-
-func isOpenSearchMetadataIP(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.Zone() != "" {
-		return true
-	}
-	addr = addr.WithZone("").Unmap()
-	for _, prefix := range openSearchMetadataPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	if addr.Is6() {
-		raw := addr.As16()
-		if openSearchNAT64WellKnown.Contains(addr) {
-			embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
-			for _, prefix := range openSearchMetadataPrefixes {
-				if prefix.Contains(embedded) {
-					return true
-				}
-			}
-		}
-		if openSearchNAT64LocalUse.Contains(addr) {
-			for _, octets := range [][4]byte{
-				{raw[12], raw[13], raw[14], raw[15]},
-				{raw[9], raw[10], raw[11], raw[12]},
-				{raw[7], raw[9], raw[10], raw[11]},
-				{raw[6], raw[7], raw[9], raw[10]},
-			} {
-				embedded := netip.AddrFrom4(octets)
-				for _, prefix := range openSearchMetadataPrefixes {
-					if prefix.Contains(embedded) {
-						return true
-					}
-				}
-			}
-		}
-		if openSearchSixToFour.Contains(addr) {
-			embedded := netip.AddrFrom4([4]byte{raw[2], raw[3], raw[4], raw[5]})
-			for _, prefix := range openSearchMetadataPrefixes {
-				if prefix.Contains(embedded) {
-					return true
-				}
-			}
-		}
-		if openSearchTeredo.Contains(addr) {
-			embedded := netip.AddrFrom4([4]byte{^raw[12], ^raw[13], ^raw[14], ^raw[15]})
-			for _, prefix := range openSearchMetadataPrefixes {
-				if prefix.Contains(embedded) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 func NewOpenSearchSearcher(opts OpenSearchOptions) (*OpenSearchSearcher, error) {

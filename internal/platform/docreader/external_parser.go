@@ -13,7 +13,6 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"path/filepath"
 	"sort"
@@ -203,71 +202,14 @@ func NewExternalParserClient(opts ExternalParserOptions) (*ExternalParserClient,
 	}, nil
 }
 
-var externalMetadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("100.100.100.200/32"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-}
-
-var externalNAT64Prefix = netip.MustParsePrefix("64:ff9b::/96")
-
-func isExternalMetadataIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return false
-	}
-	addr = addr.WithZone("").Unmap()
-	for _, prefix := range externalMetadataPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	if externalNAT64Prefix.Contains(addr) {
-		raw := addr.As16()
-		embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
-		for _, prefix := range externalMetadataPrefixes {
-			if prefix.Contains(embedded) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func newSafeExternalHTTPClient(timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		Proxy: nil,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("%w: malformed dial target %q", apperror.ErrEgressDenied, addr)
-			}
-			addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, fmt.Errorf("resolve external parser host %q: %w", host, err)
-			}
-			if len(addrs) == 0 {
-				return nil, fmt.Errorf("external parser host %q resolved to no addresses", host)
-			}
-			// Validate every resolved IP before dialing any candidate so a
-			// dual-record DNS response mixing a valid IP and metadata IP fails closed.
-			for _, candidate := range addrs {
-				if isExternalMetadataIP(candidate.IP) {
-					return nil, fmt.Errorf("%w: cloud metadata endpoint %s is blocked", apperror.ErrEgressDenied, candidate.IP.String())
-				}
-			}
-			var lastErr error
-			for _, candidate := range addrs {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			return nil, lastErr
-		},
+		DialContext: egress.NewSafeDialContext(egress.DialOptions{
+			AllowPrivate: true,
+			Dialer:       dialer,
+		}),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: timeout,
 		MaxIdleConns:          16,

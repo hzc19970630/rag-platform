@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -698,12 +699,39 @@ func TestExternalParserEdgeCasesUnicodeHTMLDoclingDepthAndNAT64(t *testing.T) {
 		t.Fatalf("expected both Orig caption and fallback leaf block, got %+v", parsed.Blocks)
 	}
 
-	// 3. NAT64-wrapped cloud metadata IP is blocked by isExternalMetadataIP.
-	if !isExternalMetadataIP(net.ParseIP("64:ff9b::169.254.169.254")) {
+	// 3. External parser's safe HTTP client blocks NAT64 (well-known & local-use 64:ff9b:1::/48),
+	//    6to4 (2002::/16), Teredo (2001:0000::/32), link-local (fe80::/10), and IPv6 zone IDs.
+	if !egress.IsCloudMetadataIP(netip.MustParseAddr("64:ff9b::169.254.169.254")) {
 		t.Fatal("expected NAT64-wrapped 169.254.169.254 to be blocked as metadata IP")
 	}
-	if isExternalMetadataIP(net.ParseIP("93.184.216.34")) {
+	if egress.IsCloudMetadataIP(netip.MustParseAddr("93.184.216.34")) {
 		t.Fatal("public IP must not be classified as metadata IP")
+	}
+	prevDefaultGuard := egress.DefaultGuard()
+	egress.SetDefaultGuard(nil)
+	t.Cleanup(func() { egress.SetDefaultGuard(prevDefaultGuard) })
+	for _, endpoint := range []string{
+		"http://169.254.169.254",
+		"http://[fe80::1]",
+		"http://[64:ff9b::169.254.169.254]",
+		"http://[64:ff9b:1::169.254.169.254]",
+		"http://[2002:a9fe:a9fe::1]",
+		"http://[2001:0000:4136:e378:8000:63bf:5601:5601]",
+		"http://[2001:db8::1%25eth0]",
+		"http://[fd00:ec2::254%25eth0]",
+	} {
+		extMeta, err := NewExternalParserClient(ExternalParserOptions{
+			Provider:        ProviderGenericLayout,
+			Endpoint:        endpoint,
+			FallbackToLocal: false,
+			Guard:           resilience.New(resilience.Config{MaxAttempts: 1, FailureThreshold: 5}),
+		})
+		if err != nil {
+			t.Fatalf("NewExternalParserClient(%s): %v", endpoint, err)
+		}
+		if _, err := extMeta.Parse(context.Background(), ports.SourceObject{Filename: "doc.pdf", MimeType: "application/pdf"}, []byte("%PDF")); !errors.Is(err, apperror.ErrEgressDenied) {
+			t.Fatalf("external_parser Parse(%s) = %v, want ErrEgressDenied", endpoint, err)
+		}
 	}
 
 	// 4. Nil content reader returns clean error without panicking; canceled parent ctx does not fall back.

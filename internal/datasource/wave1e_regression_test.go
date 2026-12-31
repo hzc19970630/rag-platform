@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +16,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/minio/minio-go/v7"
 	"gorm.io/gorm"
@@ -401,16 +402,16 @@ func TestNAT64BlockedAndCancelledRateLimiterDoesNotAdvanceNext(t *testing.T) {
 		"64:ff9b:1::1",
 		"64:ff9b:1:abcd::1234",
 	} {
-		if !blockedIP(net.ParseIP(raw)) {
-			t.Fatalf("expected NAT64 address %s to be blocked by blockedIP", raw)
+		if !egress.IsPrivateOrLocalIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("expected NAT64 address %s to be blocked by egress.IsPrivateOrLocalIP", raw)
 		}
 	}
 	for _, raw := range []string{
 		"64:ff9b::169.254.169.254",
 		"64:ff9b::100.100.100.200",
 	} {
-		if !isConnectorMetadataIP(net.ParseIP(raw)) {
-			t.Fatalf("expected NAT64-embedded metadata IP %s to be blocked by isConnectorMetadataIP", raw)
+		if !egress.IsCloudMetadataIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("expected NAT64-embedded metadata IP %s to be blocked by egress.IsCloudMetadataIP", raw)
 		}
 	}
 

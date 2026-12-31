@@ -7,10 +7,10 @@
   "max_file_lines": {
     "internal/modelregistry/budgets.go": 2678,
     "contracts/httpapi/types.go": 2477,
-    "internal/platform/docreader/external_parser.go": 2190,
+    "internal/platform/docreader/external_parser.go": 2132,
     "internal/conversation/answer.go": 1440,
     "internal/platform/tenantdb/inject.go": 1413,
-    "internal/platform/search/opensearch.go": 1413,
+    "internal/platform/search/opensearch.go": 1306,
     "internal/datasource/acl_mapping.go": 1391,
     "internal/identity/mfa_service.go": 1362,
     "internal/datasource/worker.go": 1261,

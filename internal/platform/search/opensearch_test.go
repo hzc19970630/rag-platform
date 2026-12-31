@@ -1050,12 +1050,16 @@ func TestOpenSearchKnowledgeACLVersionFilterAndDefaultEgressGuard(t *testing.T) 
 	}
 
 	// 3. Even with egress.DefaultGuard() == nil, fallback HTTPClient blocks cloud metadata IPs
-	//    including IPv6 zone-ID bypass attempts.
+	//    including IPv6 link-local, transition-prefix encodings, and IPv6 zone-ID bypass attempts.
 	egress.SetDefaultGuard(nil)
 	for _, endpoint := range []string{
 		"http://169.254.169.254",
+		"http://[fe80::1]",
 		"http://[fd00:ec2::254%25eth0]",
 		"http://[::ffff:169.254.169.254%25eth0]",
+		"http://[64:ff9b:1::169.254.169.254]",
+		"http://[2002:a9fe:a9fe::1]",
+		"http://[2001:0000:4136:e378:8000:63bf:5601:5601]",
 	} {
 		metaSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
 			Endpoints: []string{endpoint},
@@ -1073,11 +1077,13 @@ func TestOpenSearchKnowledgeACLVersionFilterAndDefaultEgressGuard(t *testing.T) 
 	}
 }
 
-func TestIsOpenSearchMetadataIPRejectsIPv6ZoneID(t *testing.T) {
+func TestOpenSearchValidateIPRejectsMetadataAndIPv6ZoneID(t *testing.T) {
+	opts := egress.IPCheckOptions{AllowPrivate: true}
 	blocked := []string{
 		"169.254.169.254",
 		"100.100.100.200",
 		"fd00:ec2::254",
+		"fe80::1",
 		"::ffff:169.254.169.254",
 		"fd00:ec2::254%eth0",
 		"::ffff:169.254.169.254%eth0",
@@ -1087,8 +1093,8 @@ func TestIsOpenSearchMetadataIPRejectsIPv6ZoneID(t *testing.T) {
 	}
 	for _, raw := range blocked {
 		addr := netip.MustParseAddr(raw)
-		if !isOpenSearchMetadataIP(addr) {
-			t.Fatalf("isOpenSearchMetadataIP(%q) = false, want true", raw)
+		if err := egress.ValidateIP(addr, opts); !errors.Is(err, apperror.ErrEgressDenied) {
+			t.Fatalf("egress.ValidateIP(%q, AllowPrivate=true) = %v, want ErrEgressDenied", raw, err)
 		}
 	}
 	allowed := []string{
@@ -1099,8 +1105,8 @@ func TestIsOpenSearchMetadataIPRejectsIPv6ZoneID(t *testing.T) {
 	}
 	for _, raw := range allowed {
 		addr := netip.MustParseAddr(raw)
-		if isOpenSearchMetadataIP(addr) {
-			t.Fatalf("isOpenSearchMetadataIP(%q) = true, want false", raw)
+		if err := egress.ValidateIP(addr, opts); err != nil {
+			t.Fatalf("egress.ValidateIP(%q, AllowPrivate=true) = %v, want nil", raw, err)
 		}
 	}
 }

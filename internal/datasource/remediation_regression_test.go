@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 )
 
@@ -648,7 +649,7 @@ func TestFetchSecurityNoEnvProxyMetadataAndReservedIPBlocks(t *testing.T) {
 		t.Fatal("Fetcher transport must set Proxy: nil and never honor HTTP_PROXY/HTTPS_PROXY")
 	}
 
-	// Metadata / link-local ranges must ALWAYS be caught by isConnectorMetadataIP.
+	// Metadata / link-local ranges must ALWAYS be caught by egress.IsCloudMetadataIP.
 	for _, raw := range []string{
 		"169.254.169.254",
 		"169.254.170.2",
@@ -658,17 +659,17 @@ func TestFetchSecurityNoEnvProxyMetadataAndReservedIPBlocks(t *testing.T) {
 		"fe80::1",
 		"::ffff:169.254.170.2",
 	} {
-		if !isConnectorMetadataIP(net.ParseIP(raw)) {
-			t.Fatalf("expected %s to be blocked by isConnectorMetadataIP", raw)
+		if !egress.IsCloudMetadataIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("expected %s to be blocked by egress.IsCloudMetadataIP", raw)
 		}
 	}
 	for _, raw := range []string{"8.8.8.8", "127.0.0.1", "10.0.0.1"} {
-		if isConnectorMetadataIP(net.ParseIP(raw)) {
-			t.Fatalf("did not expect %s to match isConnectorMetadataIP", raw)
+		if egress.IsCloudMetadataIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("did not expect %s to match egress.IsCloudMetadataIP", raw)
 		}
 	}
 
-	// blockedIP must cover loopback, CGNAT, 0.0.0.0/8, 240.0.0.0/4, full 169.254.0.0/16, fe80::/10, and IPv4-mapped IPv6.
+	// egress.IsPrivateOrLocalIP must cover loopback, CGNAT, 0.0.0.0/8, 240.0.0.0/4, full 169.254.0.0/16, fe80::/10, and IPv4-mapped IPv6.
 	for _, raw := range []string{
 		"127.0.0.1", "::1", "::ffff:127.0.0.1",
 		"169.254.170.2", "fe80::1",
@@ -676,13 +677,13 @@ func TestFetchSecurityNoEnvProxyMetadataAndReservedIPBlocks(t *testing.T) {
 		"0.0.0.0", "0.1.2.3",
 		"240.0.0.1", "255.255.255.255",
 	} {
-		if !blockedIP(net.ParseIP(raw)) {
-			t.Fatalf("expected %s to be blocked by blockedIP", raw)
+		if !egress.IsPrivateOrLocalIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("expected %s to be blocked by egress.IsPrivateOrLocalIP", raw)
 		}
 	}
 	for _, raw := range []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"} {
-		if blockedIP(net.ParseIP(raw)) {
-			t.Fatalf("expected public IP %s to be allowed by blockedIP", raw)
+		if egress.IsPrivateOrLocalIP(netip.MustParseAddr(raw)) {
+			t.Fatalf("expected public IP %s to be allowed by egress.IsPrivateOrLocalIP", raw)
 		}
 	}
 }

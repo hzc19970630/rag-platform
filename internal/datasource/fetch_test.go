@@ -6,11 +6,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 )
 
 func testFetcher(allowPrivate bool) *Fetcher {
@@ -308,12 +311,12 @@ func TestRateLimiterSpacesRequestsPerConnector(t *testing.T) {
 func TestBlockedIP(t *testing.T) {
 	blocked := []string{"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "::1", "0.0.0.0"}
 	for _, raw := range blocked {
-		if !blockedIP(net.ParseIP(raw)) {
+		if !egress.IsPrivateOrLocalIP(netip.MustParseAddr(raw)) {
 			t.Fatalf("expected %s to be blocked", raw)
 		}
 	}
 	for _, raw := range []string{"8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"} {
-		if blockedIP(net.ParseIP(raw)) {
+		if egress.IsPrivateOrLocalIP(netip.MustParseAddr(raw)) {
 			t.Fatalf("expected %s to be allowed", raw)
 		}
 	}
@@ -398,19 +401,20 @@ func TestSSRFGuardFailsClosedIfAnyDNSRecordIsBlocked(t *testing.T) {
 	//    metadata IP — regardless of whether it is first or second in the answer.
 	for _, tc := range []struct {
 		name string
-		ips  []net.IPAddr
+		ips  []netip.Addr
 	}{
-		{"metadata_first", []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}, {IP: net.ParseIP("127.0.0.1")}}},
-		{"metadata_second", []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("169.254.169.254")}}},
+		{"metadata_first", []netip.Addr{netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("127.0.0.1")}},
+		{"metadata_second", []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("169.254.169.254")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			guard := &ssrfGuard{
-				allowPrivate: true,
-				lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
+			dialFn := egress.NewSafeDialContext(egress.DialOptions{
+				AllowPrivate: true,
+				Dialer:       dialer,
+				LookupIP: func(context.Context, string) ([]netip.Addr, error) {
 					return tc.ips, nil
 				},
-			}
-			conn, dialErr := guard.dialContext(dialer)(ctx, "tcp", net.JoinHostPort("dual-record.example", port))
+			})
+			conn, dialErr := dialFn(ctx, "tcp", net.JoinHostPort("dual-record.example", port))
 			if conn != nil {
 				_ = conn.Close()
 				t.Fatalf("%s unexpectedly dialed past a blocked metadata record", tc.name)
@@ -424,19 +428,20 @@ func TestSSRFGuardFailsClosedIfAnyDNSRecordIsBlocked(t *testing.T) {
 	// 2. allowPrivate=false MUST fail closed if ANY DNS record is private/reserved.
 	for _, tc := range []struct {
 		name string
-		ips  []net.IPAddr
+		ips  []netip.Addr
 	}{
-		{"private_first", []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}, {IP: net.ParseIP("93.184.216.34")}}},
-		{"private_second", []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("10.0.0.1")}}},
+		{"private_first", []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("93.184.216.34")}},
+		{"private_second", []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.0.0.1")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			guard := &ssrfGuard{
-				allowPrivate: false,
-				lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
+			dialFn := egress.NewSafeDialContext(egress.DialOptions{
+				AllowPrivate: false,
+				Dialer:       dialer,
+				LookupIP: func(context.Context, string) ([]netip.Addr, error) {
 					return tc.ips, nil
 				},
-			}
-			conn, dialErr := guard.dialContext(dialer)(ctx, "tcp", net.JoinHostPort("mixed-private.example", port))
+			})
+			conn, dialErr := dialFn(ctx, "tcp", net.JoinHostPort("mixed-private.example", port))
 			if conn != nil {
 				_ = conn.Close()
 				t.Fatalf("%s unexpectedly dialed past a private record", tc.name)

@@ -150,11 +150,13 @@ func NewFetcher(options FetchOptions) *Fetcher {
 	if defaultRate <= 0 {
 		defaultRate = 2
 	}
-	guard := &ssrfGuard{allowPrivate: options.AllowPrivateNetworks}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           guard.dialContext(dialer),
+		Proxy: nil,
+		DialContext: egress.NewSafeDialContext(egress.DialOptions{
+			AllowPrivate: options.AllowPrivateNetworks,
+			Dialer:       dialer,
+		}),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: timeout,
 		MaxIdleConns:          20,
@@ -540,7 +542,7 @@ func (r *rateLimiter) wait(ctx context.Context) error {
 // requirements, and tenant narrowing rules are always enforced; when
 // allowPrivate is true (dev/test FetchOptions.AllowPrivateNetworks or internal
 // operator plugin sidecars) and no allowlist or HTTPS rule is active, bare
-// private/loopback IP rejections are deferred to ssrfGuard so local test
+// private/loopback IP rejections are deferred to the safe dialer so local test
 // servers and internal sidecars keep working.
 func checkEgressURL(ctx context.Context, rawURL string, allowPrivate bool) error {
 	eg := egress.DefaultGuard()
@@ -557,13 +559,16 @@ func checkEgressURL(ctx context.Context, rawURL string, allowPrivate bool) error
 		}
 		if !policy.HasAllowlist() && !policy.RequireHTTPS() && policy.DenyPrivateIPs() {
 			if parsed, parseErr := url.Parse(strings.TrimSpace(rawURL)); parseErr == nil {
-				host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+				rawHost := parsed.Hostname()
+				if !strings.Contains(rawHost, ":") {
+					rawHost = strings.TrimSuffix(rawHost, ".")
+				}
+				host := strings.ToLower(rawHost)
 				if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 					return nil
 				}
 				if addr, ipErr := netip.ParseAddr(host); ipErr == nil && addr.Zone() == "" {
-					ipSlice := addr.AsSlice()
-					if blockedIP(ipSlice) && !isConnectorMetadataIP(ipSlice) {
+					if egress.IsPrivateOrLocalIP(addr) && !egress.IsCloudMetadataIP(addr) {
 						return nil
 					}
 				}
@@ -574,167 +579,6 @@ func checkEgressURL(ctx context.Context, rawURL string, allowPrivate bool) error
 		return fmt.Errorf("%w: %w", errSecurityRejected, err)
 	}
 	return nil
-}
-
-// ssrfGuard validates the address that will actually be dialed. Resolving name
-// to addresses and then dialing one of those addresses prevents a DNS-rebinding
-// host from passing validation with a public IP and then connecting to a
-// private one.
-type ssrfGuard struct {
-	allowPrivate bool
-	lookupIP     func(ctx context.Context, host string) ([]net.IPAddr, error)
-}
-
-var connectorMetadataPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("100.100.100.200/32"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-}
-
-var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
-var nat64LocalUsePrefix = netip.MustParsePrefix("64:ff9b:1::/48")
-var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
-var teredoPrefix = netip.MustParsePrefix("2001:0000::/32")
-
-var extraBlockedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	nat64WellKnownPrefix,
-	nat64LocalUsePrefix,
-	sixToFourPrefix,
-	teredoPrefix,
-}
-
-func isConnectorMetadataIP(ip net.IP) bool {
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return false
-	}
-	addr = addr.Unmap()
-	for _, prefix := range connectorMetadataPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	if addr.Is6() {
-		raw := addr.As16()
-		if nat64WellKnownPrefix.Contains(addr) {
-			embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
-			for _, prefix := range connectorMetadataPrefixes {
-				if prefix.Contains(embedded) {
-					return true
-				}
-			}
-		}
-		// RFC 8215 local-use NAT64 prefix (64:ff9b:1::/48) can embed IPv4 at RFC 6052 offsets.
-		if nat64LocalUsePrefix.Contains(addr) {
-			candidates := [][4]byte{
-				{raw[12], raw[13], raw[14], raw[15]},
-				{raw[9], raw[10], raw[11], raw[12]},
-				{raw[7], raw[9], raw[10], raw[11]},
-				{raw[6], raw[7], raw[9], raw[10]},
-			}
-			for _, octets := range candidates {
-				embedded := netip.AddrFrom4(octets)
-				for _, prefix := range connectorMetadataPrefixes {
-					if prefix.Contains(embedded) {
-						return true
-					}
-				}
-			}
-		}
-		// RFC 3056 6to4 (2002::/16) embeds the IPv4 address in bytes 2..5.
-		if sixToFourPrefix.Contains(addr) {
-			embedded := netip.AddrFrom4([4]byte{raw[2], raw[3], raw[4], raw[5]})
-			for _, prefix := range connectorMetadataPrefixes {
-				if prefix.Contains(embedded) {
-					return true
-				}
-			}
-		}
-		// RFC 4380 Teredo (2001:0000::/32) embeds the obfuscated IPv4 address in
-		// bytes 12..15 (XOR 0xff).
-		if teredoPrefix.Contains(addr) {
-			embedded := netip.AddrFrom4([4]byte{^raw[12], ^raw[13], ^raw[14], ^raw[15]})
-			for _, prefix := range connectorMetadataPrefixes {
-				if prefix.Contains(embedded) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func (g *ssrfGuard) dialContext(dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, fmt.Errorf("%w: remote address is invalid", errSecurityRejected)
-		}
-		lookup := g.lookupIP
-		if lookup == nil {
-			lookup = net.DefaultResolver.LookupIPAddr
-		}
-		addresses, err := lookup(ctx, host)
-		if err != nil {
-			return nil, fmt.Errorf("resolve remote host: %w", err)
-		}
-		if len(addresses) == 0 {
-			return nil, fmt.Errorf("resolve remote host: no addresses")
-		}
-		// Fail closed if ANY resolved A/AAAA record points to a cloud metadata
-		// or disallowed private/reserved address before dialing any candidate
-		// (matches egress.Guard, external_parser.go, and Python common.py).
-		for _, candidate := range addresses {
-			if isConnectorMetadataIP(candidate.IP) {
-				return nil, fmt.Errorf("%w: remote host resolves to a blocked cloud metadata address", errSecurityRejected)
-			}
-			if !g.allowPrivate && blockedIP(candidate.IP) {
-				return nil, fmt.Errorf("%w: remote host resolves to a private or reserved address", errSecurityRejected)
-			}
-		}
-		var lastErr error
-		for _, candidate := range addresses {
-			connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
-			if err == nil {
-				return connection, nil
-			}
-			lastErr = err
-		}
-		if lastErr == nil {
-			lastErr = fmt.Errorf("remote host is unreachable")
-		}
-		return nil, lastErr
-	}
-}
-
-func blockedIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return true
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
-		return true
-	}
-	for _, prefix := range extraBlockedPrefixes {
-		if prefix.Contains(addr) {
-			return true
-		}
-	}
-	return false
 }
 
 func resolveItemURL(manifestURL *url.URL, raw string) (string, error) {

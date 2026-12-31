@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -727,16 +727,16 @@ func TestEgressTenantEmptyAllowedHostsCannotBypassParentAndIPv6TransitionSSRF(t 
 	}
 
 	// 3. RFC 2544 benchmarking (198.18.0.0/15), 6to4 (2002::/16), and Teredo (2001:0000::/32)
-	//    are blocked by blockedIP, and 6to4/Teredo-wrapped cloud metadata is blocked by
-	//    isConnectorMetadataIP and checkEgressURL even with allowPrivate=true.
+	//    are blocked by egress.IsPrivateOrLocalIP, and 6to4/Teredo-wrapped cloud metadata is
+	//    blocked by egress.IsCloudMetadataIP and checkEgressURL even with allowPrivate=true.
 	for _, rawIP := range []string{
 		"198.18.0.1",
 		"198.19.255.254",
 		"2002:0a00:0001::1",
 		"2001:0000:4136:e378:8000:63bf:3fff:fdd2",
 	} {
-		if !blockedIP(net.ParseIP(rawIP)) {
-			t.Errorf("blockedIP(%q) = false, want true", rawIP)
+		if !egress.IsPrivateOrLocalIP(netip.MustParseAddr(rawIP)) {
+			t.Errorf("egress.IsPrivateOrLocalIP(%q) = false, want true", rawIP)
 		}
 	}
 	for _, metaIP := range []string{
@@ -745,8 +745,8 @@ func TestEgressTenantEmptyAllowedHostsCannotBypassParentAndIPv6TransitionSSRF(t 
 		"2001:0000:4136:e378:8000:63bf:5601:5601", // Teredo -> ~169.254.169.254
 		"2001:0000:4136:e378:8000:63bf:9b9b:9b37", // Teredo -> ~100.100.100.200
 	} {
-		if !isConnectorMetadataIP(net.ParseIP(metaIP)) {
-			t.Errorf("isConnectorMetadataIP(%q) = false, want true", metaIP)
+		if !egress.IsCloudMetadataIP(netip.MustParseAddr(metaIP)) {
+			t.Errorf("egress.IsCloudMetadataIP(%q) = false, want true", metaIP)
 		}
 		target := "http://[" + metaIP + "]/latest/meta-data/"
 		if err := checkEgressURL(context.Background(), target, true); !errors.Is(err, apperror.ErrEgressDenied) {

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -201,16 +202,16 @@ func TestSSRFBlocksCGNATZeroReservedAndFullLinkLocal(t *testing.T) {
 	}
 
 	// Direct helper checks confirm IPv6 zone IDs cannot bypass prefix matching.
-	for _, rawAddr := range []string{"fd00:ec2::254%eth0", "::ffff:169.254.169.254%lo"} {
+	for _, rawAddr := range []string{"fd00:ec2::254%eth0", "::ffff:169.254.169.254%lo", "fe80::1", "fe80::1%eth0"} {
 		addr := netip.MustParseAddr(rawAddr)
-		if !isCloudMetadata(addr) {
-			t.Errorf("isCloudMetadata(%q) = false, want true", rawAddr)
+		if !IsCloudMetadataIP(addr) {
+			t.Errorf("IsCloudMetadataIP(%q) = false, want true", rawAddr)
 		}
 	}
 	for _, rawAddr := range []string{"fe80::1%eth0", "::ffff:100.64.0.1%lo", "::ffff:0.1.2.3%eth0"} {
 		addr := netip.MustParseAddr(rawAddr)
-		if !isPrivateOrLocalIP(addr) {
-			t.Errorf("isPrivateOrLocalIP(%q) = false, want true", rawAddr)
+		if !IsPrivateOrLocalIP(addr) {
+			t.Errorf("IsPrivateOrLocalIP(%q) = false, want true", rawAddr)
 		}
 	}
 
@@ -584,14 +585,17 @@ func TestSSRFBlocksLocalUseNAT64CloudMetadata(t *testing.T) {
 	for _, blocked := range []string{
 		"http://[64:ff9b:1::169.254.169.254]/latest/meta-data/",
 		"http://[64:ff9b:1::100.100.100.200]/latest/meta-data/",
-		"http://[64:ff9b:1:a9fe:a9fe::]/latest/meta-data/", // RFC 6052 /48 encoding of 169.254.169.254
+		"http://[64:ff9b:1:a9fe:a9:fe00::]/latest/meta-data/", // RFC 6052 /48 encoding of 169.254.169.254
+		"http://[64:ff9b:1:6464:64:c800::]/latest/meta-data/", // RFC 6052 /48 encoding of 100.100.100.200 (/32 check)
+		"http://[fd00:ec2::254%25.]/latest/meta-data/",        // trailing-dot zone-ID must not bypass URL IP check
+		"http://[fe80::1%25.]/latest/meta-data/",
 	} {
 		if d := metaPolicy.ValidateURL(blocked); d.Allowed {
 			t.Errorf("expected local-use NAT64 metadata URL %q to be blocked even with DenyPrivateIPs=false", blocked)
 		}
 	}
 	// Non-metadata address under 64:ff9b:1::/48 is not classified as cloud metadata (still blocked under DenyPrivateIPs=true).
-	if isCloudMetadata(netip.MustParseAddr("64:ff9b:1::10.0.0.1")) {
+	if IsCloudMetadataIP(netip.MustParseAddr("64:ff9b:1::10.0.0.1")) {
 		t.Fatal("64:ff9b:1::10.0.0.1 should not be classified as cloud metadata")
 	}
 }
@@ -746,5 +750,348 @@ func TestPolicyHasAllowlistWalksParentChain(t *testing.T) {
 	}
 	if bothEmpty.HasAllowlist() {
 		t.Fatal("policy with neither child nor parent allowlist must report HasAllowlist()=false")
+	}
+}
+
+func TestCanonicalIPClassifiersAndValidateIP(t *testing.T) {
+	// Zero/invalid address semantics: IsCloudMetadataIP returns false, IsPrivateOrLocalIP fails closed true.
+	if IsCloudMetadataIP(netip.Addr{}) {
+		t.Fatal("IsCloudMetadataIP(invalid) = true, want false")
+	}
+	if !IsPrivateOrLocalIP(netip.Addr{}) {
+		t.Fatal("IsPrivateOrLocalIP(invalid) = false, want true (fail closed)")
+	}
+
+	// Cloud metadata / IPv6 link-local classification across direct, mapped, zoned, and transition encodings.
+	metadataAddrs := []string{
+		"169.254.169.254",
+		"169.254.0.1",
+		"fe80::1",
+		"fe80::1%eth0",
+		"febf:ffff::1",
+		"100.100.100.200",
+		"fd00:ec2::254",
+		"fd00:ec2::254%eth0",
+		"::ffff:169.254.169.254",
+		"::ffff:100.100.100.200%lo",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b::100.100.100.200",
+		"64:ff9b:1::169.254.169.254",              // RFC 8215 /96
+		"64:ff9b:1:a9fe:a9:fe00::",                // RFC 6052 /48 -> 169.254.169.254
+		"64:ff9b:1:6464:64:c800::",                // RFC 6052 /48 -> 100.100.100.200 (/32 check)
+		"2002:a9fe:a9fe::1",                       // 6to4 -> 169.254.169.254
+		"2002:6464:64c8::1",                       // 6to4 -> 100.100.100.200
+		"2001:0000:4136:e378:8000:63bf:5601:5601", // Teredo -> ~169.254.169.254
+		"2001:0000:4136:e378:8000:63bf:9b9b:9b37", // Teredo -> ~100.100.100.200
+	}
+	// Construct exact RFC 6052 /64 and /56 local-use NAT64 embeddings of both 169.254.169.254 and 100.100.100.200 (/32).
+	nat64Local64 := netip.AddrFrom16([16]byte{0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, 0, 0, 0, 169, 254, 169, 254, 0, 0, 0})
+	nat64Local56 := netip.AddrFrom16([16]byte{0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, 0, 169, 0, 254, 169, 254, 0, 0, 0, 0})
+	nat64Local64Meta32 := netip.AddrFrom16([16]byte{0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, 0, 0, 0, 100, 100, 100, 200, 0, 0, 0})
+	nat64Local56Meta32 := netip.AddrFrom16([16]byte{0x00, 0x64, 0xff, 0x9b, 0x00, 0x01, 0, 100, 0, 100, 100, 200, 0, 0, 0, 0})
+	for _, addr := range []netip.Addr{nat64Local64, nat64Local56, nat64Local64Meta32, nat64Local56Meta32} {
+		if !IsCloudMetadataIP(addr) {
+			t.Errorf("IsCloudMetadataIP(%s) = false, want true", addr)
+		}
+	}
+	for _, raw := range metadataAddrs {
+		addr := netip.MustParseAddr(raw)
+		if !IsCloudMetadataIP(addr) {
+			t.Errorf("IsCloudMetadataIP(%q) = false, want true", raw)
+		}
+	}
+	for _, raw := range []string{"127.0.0.1", "10.0.0.1", "::1", "93.184.216.34", "2001:4860:4860::8888", "64:ff9b:1::10.0.0.1"} {
+		if IsCloudMetadataIP(netip.MustParseAddr(raw)) {
+			t.Errorf("IsCloudMetadataIP(%q) = true, want false", raw)
+		}
+	}
+
+	// IsPrivateOrLocalIP covers private, loopback, link-local, multicast, unspecified, CGNAT, benchmarking, reserved, and transition prefixes.
+	for _, raw := range []string{
+		"10.0.0.1", "172.16.0.1", "192.168.1.1", "fc00::1",
+		"127.0.0.1", "::1", "::ffff:127.0.0.1",
+		"169.254.1.1", "fe80::1", "224.0.0.1", "ff01::1", "ff02::1", "ff05::1",
+		"0.0.0.0", "::", "0.1.2.3",
+		"100.64.0.1", "100.127.255.254",
+		"198.18.0.1", "198.19.255.254",
+		"240.0.0.1", "255.255.255.255",
+		"64:ff9b::93.184.216.34", "64:ff9b:1::1", "2002:5db8:d822::1", "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+	} {
+		if !IsPrivateOrLocalIP(netip.MustParseAddr(raw)) {
+			t.Errorf("IsPrivateOrLocalIP(%q) = false, want true", raw)
+		}
+	}
+	for _, raw := range []string{"8.8.8.8", "93.184.216.34", "2001:4860:4860::8888", "2606:4700:4700::1111"} {
+		if IsPrivateOrLocalIP(netip.MustParseAddr(raw)) {
+			t.Errorf("IsPrivateOrLocalIP(%q) = true, want false", raw)
+		}
+	}
+
+	// ValidateIP: invalid addr, zone ID, metadata, and private/reserved handling.
+	for _, allowPrivate := range []bool{false, true} {
+		opts := IPCheckOptions{AllowPrivate: allowPrivate}
+		if err := ValidateIP(netip.Addr{}, opts); !errors.Is(err, apperror.ErrEgressDenied) || !strings.Contains(err.Error(), "invalid target IP") {
+			t.Errorf("ValidateIP(invalid, allowPrivate=%v) = %v, want invalid ErrEgressDenied", allowPrivate, err)
+		}
+		for _, zoned := range []string{"2001:db8::1%eth0", "::1%lo", "fe80::1%eth0", "fd00:ec2::254%eth0", "::ffff:127.0.0.1%lo"} {
+			if err := ValidateIP(netip.MustParseAddr(zoned), opts); !errors.Is(err, apperror.ErrEgressDenied) || !strings.Contains(err.Error(), "zone identifier") {
+				t.Errorf("ValidateIP(%q, allowPrivate=%v) = %v, want zone ErrEgressDenied", zoned, allowPrivate, err)
+			}
+		}
+		for _, meta := range []string{
+			"169.254.169.254", "fe80::1", "100.100.100.200", "fd00:ec2::254",
+			"64:ff9b::169.254.169.254", "64:ff9b:1::169.254.169.254",
+			"2002:a9fe:a9fe::1", "2001:0000:4136:e378:8000:63bf:5601:5601",
+		} {
+			if err := ValidateIP(netip.MustParseAddr(meta), opts); !errors.Is(err, apperror.ErrEgressDenied) || !strings.Contains(err.Error(), "cloud metadata") {
+				t.Errorf("ValidateIP(%q, allowPrivate=%v) = %v, want metadata ErrEgressDenied", meta, allowPrivate, err)
+			}
+		}
+		for _, pub := range []string{"93.184.216.34", "2606:4700:4700::1111"} {
+			if err := ValidateIP(netip.MustParseAddr(pub), opts); err != nil {
+				t.Errorf("ValidateIP(%q, allowPrivate=%v) = %v, want nil", pub, allowPrivate, err)
+			}
+		}
+	}
+	for _, priv := range []string{"127.0.0.1", "10.0.0.1", "::1", "100.64.0.1", "198.18.0.1", "64:ff9b::10.0.0.1"} {
+		addr := netip.MustParseAddr(priv)
+		if err := ValidateIP(addr, IPCheckOptions{AllowPrivate: false}); !errors.Is(err, apperror.ErrEgressDenied) || !strings.Contains(err.Error(), "private or reserved") {
+			t.Errorf("ValidateIP(%q, AllowPrivate=false) = %v, want private/reserved ErrEgressDenied", priv, err)
+		}
+		if err := ValidateIP(addr, IPCheckOptions{AllowPrivate: true}); err != nil {
+			t.Errorf("ValidateIP(%q, AllowPrivate=true) = %v, want nil", priv, err)
+		}
+	}
+
+	// fe80::/10 is blocked by Policy.ValidateURL even with DenyPrivateIPs=false.
+	metaPolicy, err := NewPolicy(Config{Mode: ModeEnforce, DenyPrivateIPs: false})
+	if err != nil {
+		t.Fatalf("NewPolicy meta: %v", err)
+	}
+	if d := metaPolicy.ValidateURL("http://[fe80::1]/latest"); d.Allowed {
+		t.Fatalf("expected http://[fe80::1]/latest to be blocked even with DenyPrivateIPs=false, got %+v", d)
+	}
+}
+
+func TestNewSafeDialContextLiteralFailClosedAndDualStackFailover(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listen addr: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Malformed target fails closed with ErrEgressDenied.
+	defaultDial := NewSafeDialContext(DialOptions{AllowPrivate: true})
+	if _, err := defaultDial(ctx, "tcp", "missing-port"); !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("malformed target err = %v, want ErrEgressDenied", err)
+	}
+
+	// 2. Literal IP with AllowPrivate=true dials 127.0.0.1 (using default Dialer) and blocks metadata/zone.
+	conn, err := defaultDial(ctx, "tcp", net.JoinHostPort("127.0.0.1", port))
+	if err != nil {
+		t.Fatalf("literal loopback with AllowPrivate=true failed: %v", err)
+	}
+	_ = conn.Close()
+
+	for _, blocked := range []string{
+		net.JoinHostPort("169.254.169.254", port),
+		net.JoinHostPort("fe80::1", port),
+		net.JoinHostPort("2001:db8::1%eth0", port),
+		net.JoinHostPort("::1%lo", port),
+	} {
+		if c, err := defaultDial(ctx, "tcp", blocked); !errors.Is(err, apperror.ErrEgressDenied) {
+			if c != nil {
+				_ = c.Close()
+			}
+			t.Fatalf("literal blocked target %q = %v, want ErrEgressDenied", blocked, err)
+		}
+	}
+
+	// 3. Literal IP with AllowPrivate=false rejects loopback.
+	strictDial := NewSafeDialContext(DialOptions{AllowPrivate: false})
+	if c, err := strictDial(ctx, "tcp", net.JoinHostPort("127.0.0.1", port)); !errors.Is(err, apperror.ErrEgressDenied) {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("literal loopback with AllowPrivate=false = %v, want ErrEgressDenied", err)
+	}
+
+	// 4. Dual-record DNS answers fail closed if ANY record is invalid, zoned, metadata, or disallowed private.
+	badSets := []struct {
+		name         string
+		allowPrivate bool
+		ips          []netip.Addr
+	}{
+		{"metadata_first", true, []netip.Addr{netip.MustParseAddr("169.254.169.254"), netip.MustParseAddr("127.0.0.1")}},
+		{"metadata_second", true, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("169.254.169.254")}},
+		{"fe80_second", true, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("fe80::1")}},
+		{"zoned_second", true, []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("2001:db8::1%eth0")}},
+		{"invalid_second", true, []netip.Addr{netip.MustParseAddr("127.0.0.1"), {}}},
+		{"private_second_strict", false, []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.0.0.1")}},
+	}
+	for _, tc := range badSets {
+		t.Run(tc.name, func(t *testing.T) {
+			dialFn := NewSafeDialContext(DialOptions{
+				AllowPrivate: tc.allowPrivate,
+				Dialer:       &net.Dialer{Timeout: time.Second},
+				LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+					return tc.ips, nil
+				},
+			})
+			c, err := dialFn(ctx, "tcp", net.JoinHostPort("dual.example", port))
+			if c != nil {
+				_ = c.Close()
+				t.Fatalf("%s dialed past blocked DNS record", tc.name)
+			}
+			if !errors.Is(err, apperror.ErrEgressDenied) {
+				t.Fatalf("%s err = %v, want ErrEgressDenied", tc.name, err)
+			}
+		})
+	}
+
+	// 5. Lookup failure and empty DNS response return clean errors.
+	errDial := NewSafeDialContext(DialOptions{
+		LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return nil, errors.New("dns down")
+		},
+	})
+	if _, err := errDial(ctx, "tcp", net.JoinHostPort("fail.example", port)); err == nil || !strings.Contains(err.Error(), "dns down") {
+		t.Fatalf("lookup error = %v, want wrapped dns down", err)
+	}
+	emptyDial := NewSafeDialContext(DialOptions{
+		LookupIP: func(context.Context, string) ([]netip.Addr, error) { return nil, nil },
+	})
+	if _, err := emptyDial(ctx, "tcp", net.JoinHostPort("empty.example", port)); err == nil || !strings.Contains(err.Error(), "no addresses") {
+		t.Fatalf("empty lookup error = %v, want no addresses", err)
+	}
+
+	// 6. Dual-stack failover from ::1 (refused on tcp4 listener) to 127.0.0.1 succeeds.
+	failoverDial := NewSafeDialContext(DialOptions{
+		AllowPrivate: true,
+		Dialer:       &net.Dialer{Timeout: time.Second},
+		LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("::1"), netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	})
+	conn, err = failoverDial(ctx, "tcp", net.JoinHostPort("dualstack.example", port))
+	if err != nil {
+		t.Fatalf("dual-stack failover failed: %v", err)
+	}
+	_ = conn.Close()
+
+	// 7. Canceled context short-circuits failover loop cleanly.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := failoverDial(canceledCtx, "tcp", net.JoinHostPort("dualstack.example", port)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context err = %v, want context.Canceled", err)
+	}
+}
+
+func TestGuardHTTPClientDialContextZoneRejectionEnforceAndAudit(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listen addr: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Enforce mode: direct-IP and DNS-resolved zoned IPv6 addresses are rejected BEFORE normalizeIP,
+	//    firing g.hook with Allowed=false even when the underlying IP is allowlisted.
+	enforcePolicy, err := NewPolicy(Config{
+		Mode:           ModeEnforce,
+		Allowlist:      []string{"127.0.0.1", "zoned.example"},
+		DenyPrivateIPs: false,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy enforce: %v", err)
+	}
+	var enforceHooks []Decision
+	enforceGuard := NewGuard(enforcePolicy, nil, func(_ context.Context, _ string, d Decision) {
+		enforceHooks = append(enforceHooks, d)
+	})
+	enforceGuard.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("::ffff:127.0.0.1%lo")}, nil
+	}
+	enforceClient := enforceGuard.HTTPClient(2 * time.Second)
+	enforceTr := enforceClient.Transport.(*guardedRoundTripper).base.(*http.Transport)
+
+	if c, err := enforceTr.DialContext(ctx, "tcp", net.JoinHostPort("::ffff:127.0.0.1%lo", port)); !errors.Is(err, apperror.ErrEgressDenied) {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("enforce direct zoned IP dial = %v, want ErrEgressDenied", err)
+	}
+	if c, err := enforceTr.DialContext(ctx, "tcp", net.JoinHostPort("zoned.example", port)); !errors.Is(err, apperror.ErrEgressDenied) {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("enforce DNS zoned IP dial = %v, want ErrEgressDenied", err)
+	}
+	if len(enforceHooks) != 2 || enforceHooks[0].Allowed || enforceHooks[1].Allowed {
+		t.Fatalf("expected 2 denied hook calls in enforce mode, got %+v", enforceHooks)
+	}
+
+	// 2. Audit mode: direct-IP and DNS-resolved zoned IPv6 addresses fire g.hook with Audited=true
+	//    and still allow the connection after stripping zone.
+	auditPolicy, err := NewPolicy(Config{
+		Mode:           ModeAudit,
+		DenyPrivateIPs: false,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy audit: %v", err)
+	}
+	var auditHooks []Decision
+	auditGuard := NewGuard(auditPolicy, nil, func(_ context.Context, _ string, d Decision) {
+		auditHooks = append(auditHooks, d)
+	})
+	auditGuard.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("::ffff:127.0.0.1%lo")}, nil
+	}
+	auditClient := auditGuard.HTTPClient(2 * time.Second)
+	auditTr := auditClient.Transport.(*guardedRoundTripper).permissive.(*http.Transport)
+
+	c1, err := auditTr.DialContext(ctx, "tcp", net.JoinHostPort("::ffff:127.0.0.1%lo", port))
+	if err != nil {
+		t.Fatalf("audit direct zoned IP dial failed: %v", err)
+	}
+	_ = c1.Close()
+
+	c2, err := auditTr.DialContext(ctx, "tcp", net.JoinHostPort("zoned.example", port))
+	if err != nil {
+		t.Fatalf("audit DNS zoned IP dial failed: %v", err)
+	}
+	_ = c2.Close()
+
+	if len(auditHooks) != 2 || !auditHooks[0].Audited || !auditHooks[0].Allowed || !auditHooks[1].Audited || !auditHooks[1].Allowed {
+		t.Fatalf("expected 2 audited-allowed hook calls in audit mode, got %+v", auditHooks)
 	}
 }

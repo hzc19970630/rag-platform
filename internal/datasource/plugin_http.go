@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
@@ -121,11 +122,13 @@ func newPluginHTTPClient(timeout time.Duration, requireTLS bool) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultPluginTimeout
 	}
-	guard := &ssrfGuard{allowPrivate: true}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           guard.dialContext(dialer),
+		Proxy: nil,
+		DialContext: egress.NewSafeDialContext(egress.DialOptions{
+			AllowPrivate: true,
+			Dialer:       dialer,
+		}),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: timeout,
 		MaxIdleConns:          10,
@@ -341,7 +344,10 @@ func (c *HTTPPluginConnector) doPluginHTTP(ctx context.Context, fetcher *Fetcher
 
 		response, doErr := client.Do(request)
 		if doErr != nil {
-			if errors.Is(doErr, errSecurityRejected) || errors.Is(doErr, apperror.ErrEgressDenied) {
+			if errors.Is(doErr, apperror.ErrEgressDenied) {
+				return doErr
+			}
+			if errors.Is(doErr, errSecurityRejected) {
 				return fmt.Errorf("%w: %w", apperror.ErrEgressDenied, doErr)
 			}
 			if callCtx.Err() != nil {

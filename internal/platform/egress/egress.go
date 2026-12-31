@@ -36,6 +36,7 @@ const (
 // allowlist.
 var cloudMetadataPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),     // Link-local & AWS/GCP/Azure/ECS IMDS
+	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
 	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
 	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
 }
@@ -397,7 +398,14 @@ func matchesCloudMetadataPrefix(addr netip.Addr) bool {
 	return false
 }
 
-func isCloudMetadata(addr netip.Addr) bool {
+// IsCloudMetadataIP reports whether addr targets a cloud metadata or link-local
+// address directly, via IPv4-mapped IPv6, or embedded in NAT64 (RFC 6052/8215),
+// 6to4 (RFC 3056), or Teredo (RFC 4380). Any IPv6 zone identifier is stripped
+// before prefix matching. Returns false for an invalid (zero) addr.
+func IsCloudMetadataIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
 	addr = normalizeIP(addr)
 	if matchesCloudMetadataPrefix(addr) {
 		return true
@@ -445,12 +453,19 @@ func isCloudMetadata(addr netip.Addr) bool {
 	return false
 }
 
-func isPrivateOrLocalIP(addr netip.Addr) bool {
+// IsPrivateOrLocalIP reports whether addr is invalid (fail-closed) or belongs
+// to a private, loopback, link-local, multicast, unspecified, CGNAT,
+// benchmarking, reserved, or IPv6-transition prefix.
+func IsPrivateOrLocalIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
 	addr = normalizeIP(addr)
 	if addr.IsPrivate() ||
 		addr.IsLoopback() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
 		addr.IsMulticast() ||
 		addr.IsUnspecified() {
 		return true
@@ -461,6 +476,96 @@ func isPrivateOrLocalIP(addr netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// IPCheckOptions configures standalone IP validation performed by ValidateIP.
+type IPCheckOptions struct {
+	AllowPrivate bool
+}
+
+// ValidateIP checks a single target IP address for validity, disallowed IPv6
+// zone identifiers, cloud metadata / link-local ranges, and (when
+// !opts.AllowPrivate) private or reserved ranges.
+func ValidateIP(addr netip.Addr, opts IPCheckOptions) error {
+	if !addr.IsValid() {
+		return fmt.Errorf("%w: invalid target IP address", apperror.ErrEgressDenied)
+	}
+	if addr.Zone() != "" {
+		return fmt.Errorf("%w: IPv6 zone identifier is not permitted", apperror.ErrEgressDenied)
+	}
+	clean := normalizeIP(addr)
+	if IsCloudMetadataIP(clean) {
+		return fmt.Errorf("%w: target resolves to a blocked cloud metadata address", apperror.ErrEgressDenied)
+	}
+	if !opts.AllowPrivate && IsPrivateOrLocalIP(clean) {
+		return fmt.Errorf("%w: target resolves to a private or reserved address", apperror.ErrEgressDenied)
+	}
+	return nil
+}
+
+// DialOptions configures NewSafeDialContext for standalone SSRF- and
+// DNS-rebinding-safe outbound dialing.
+type DialOptions struct {
+	AllowPrivate bool
+	Dialer       *net.Dialer
+	LookupIP     func(ctx context.Context, host string) ([]netip.Addr, error)
+}
+
+// NewSafeDialContext returns a DialContext function that validates literal IPs
+// and all DNS-resolved A/AAAA records via ValidateIP before dialing any
+// candidate (fail-closed), preventing DNS rebinding and mixed-record bypasses
+// while preserving dual-stack failover across validated addresses.
+func NewSafeDialContext(opts DialOptions) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := opts.Dialer
+	if dialer == nil {
+		dialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	}
+	lookup := opts.LookupIP
+	if lookup == nil {
+		lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	checkOpts := IPCheckOptions{AllowPrivate: opts.AllowPrivate}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: malformed dial target %q", apperror.ErrEgressDenied, addr)
+		}
+		if parsedIP, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if err := ValidateIP(parsedIP, checkOpts); err != nil {
+				return nil, err
+			}
+			clean := normalizeIP(parsedIP)
+			return dialer.DialContext(ctx, network, net.JoinHostPort(clean.String(), port))
+		}
+		ips, err := lookup(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve outbound host %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("outbound host %q resolved to no addresses", host)
+		}
+		validated := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			if err := ValidateIP(ip, checkOpts); err != nil {
+				return nil, err
+			}
+			validated = append(validated, normalizeIP(ip))
+		}
+		var lastErr error
+		for _, ip := range validated {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
 }
 
 // ValidateURL checks whether rawURL is permitted by this policy (and any
@@ -477,7 +582,11 @@ func (p *Policy) ValidateURL(rawURL string) Decision {
 	if scheme != "http" && scheme != "https" {
 		return p.decide(false, parsed.Hostname(), fmt.Sprintf("unsupported scheme %q", scheme))
 	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	rawHost := parsed.Hostname()
+	if !strings.Contains(rawHost, ":") {
+		rawHost = strings.TrimSuffix(rawHost, ".")
+	}
+	host := strings.ToLower(rawHost)
 	port := parsed.Port()
 	if port == "" {
 		if scheme == "https" {
@@ -502,15 +611,17 @@ func (p *Policy) ValidateURL(rawURL string) Decision {
 	if addr, err := netip.ParseAddr(host); err == nil {
 		hasZone := addr.Zone() != ""
 		addr = normalizeIP(addr)
-		if isCloudMetadata(addr) && !p.rules.matchesIP(addr, port) {
+		if IsCloudMetadataIP(addr) && !p.rules.matchesIP(addr, port) {
 			return p.decide(false, host, "cloud metadata endpoint is blocked by egress policy")
 		}
-		if p.denyPrivateIPs && isPrivateOrLocalIP(addr) {
+		if p.denyPrivateIPs && IsPrivateOrLocalIP(addr) {
 			return p.decide(false, host, "private or loopback IP is blocked by egress policy")
 		}
 		if hasZone {
 			return p.decide(false, host, "IPv6 zone identifier is not permitted in outbound model URL")
 		}
+	} else if strings.Contains(host, "%") {
+		return p.decide(false, host, "IPv6 zone identifier is not permitted in outbound model URL")
 	}
 	if !p.rules.empty() && !p.rules.matchesHostPort(host, port) {
 		return p.decide(false, host, fmt.Sprintf("host %q is not in model egress allowlist", host))
@@ -525,7 +636,9 @@ func (p *Policy) validateResolvedIP(host, port string, addr netip.Addr) Decision
 	if p == nil || p.mode == ModeOff {
 		return Decision{Allowed: true, Mode: ModeOff, Host: host}
 	}
-	addr = normalizeIP(addr)
+	if !addr.IsValid() {
+		return p.decide(false, host, "resolved IP is invalid")
+	}
 	var parentAudited Decision
 	if p.parent != nil && p.parent.mode != ModeOff {
 		d := p.parent.validateResolvedIP(host, port, addr)
@@ -536,11 +649,16 @@ func (p *Policy) validateResolvedIP(host, port string, addr netip.Addr) Decision
 			parentAudited = d
 		}
 	}
-	if isCloudMetadata(addr) && !p.rules.matchesIP(addr, port) {
+	hasZone := addr.Zone() != ""
+	addr = normalizeIP(addr)
+	if IsCloudMetadataIP(addr) && !p.rules.matchesIP(addr, port) {
 		return p.decide(false, host, fmt.Sprintf("resolved IP %s is a blocked cloud metadata endpoint", addr))
 	}
-	if p.denyPrivateIPs && isPrivateOrLocalIP(addr) {
+	if p.denyPrivateIPs && IsPrivateOrLocalIP(addr) {
 		return p.decide(false, host, fmt.Sprintf("resolved IP %s is private or loopback", addr))
+	}
+	if hasZone {
+		return p.decide(false, host, "IPv6 zone identifier is not permitted")
 	}
 	if !p.rules.empty() && !p.rules.matchesHostPort(host, port) && !p.rules.matchesIP(addr, port) {
 		return p.decide(false, host, fmt.Sprintf("host %q (%s) is not in model egress allowlist", host, addr))
@@ -700,14 +818,24 @@ func policyAllowsCloudMetadata(p *Policy) bool {
 	return false
 }
 
-// HTTPClient returns an *http.Client that enforces the Guard on request URLs,
-// resolved IPs (anti-DNS-rebinding), and HTTP redirects.
-func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
-	if g == nil {
-		return &http.Client{Timeout: timeout}
+func (g *Guard) checkDialIP(ctx context.Context, policy *Policy, target, host, port string, ip netip.Addr) (netip.Addr, error) {
+	d := policy.validateResolvedIP(host, port, ip)
+	if !d.Allowed || d.Audited {
+		if g.hook != nil {
+			g.hook(ctx, target, d)
+		}
+		if !d.Allowed {
+			return netip.Addr{}, BlockedError(d)
+		}
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if !ip.IsValid() {
+		return netip.Addr{}, fmt.Errorf("%w: resolved IP is invalid", apperror.ErrEgressDenied)
+	}
+	return normalizeIP(ip), nil
+}
+
+func (g *Guard) dialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		policy, err := g.EffectivePolicy(ctx)
 		if err != nil {
 			return nil, err
@@ -719,16 +847,11 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		if err != nil {
 			return nil, fmt.Errorf("%w: malformed dial target %q", apperror.ErrEgressDenied, addr)
 		}
+		target := "tcp://" + addr
 		if parsedIP, parseErr := netip.ParseAddr(host); parseErr == nil {
-			cleanIP := normalizeIP(parsedIP)
-			d := policy.validateResolvedIP(host, port, cleanIP)
-			if !d.Allowed || d.Audited {
-				if g.hook != nil {
-					g.hook(ctx, "tcp://"+addr, d)
-				}
-				if !d.Allowed {
-					return nil, BlockedError(d)
-				}
+			cleanIP, checkErr := g.checkDialIP(ctx, policy, target, host, port, parsedIP)
+			if checkErr != nil {
+				return nil, checkErr
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(cleanIP.String(), port))
 		}
@@ -749,15 +872,9 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		// across all validated IPs to support IPv6 -> IPv4 dual-stack failover.
 		validated := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
-			cleanIP := normalizeIP(ip)
-			d := policy.validateResolvedIP(host, port, cleanIP)
-			if !d.Allowed || d.Audited {
-				if g.hook != nil {
-					g.hook(ctx, "tcp://"+addr, d)
-				}
-				if !d.Allowed {
-					return nil, BlockedError(d)
-				}
+			cleanIP, checkErr := g.checkDialIP(ctx, policy, target, host, port, ip)
+			if checkErr != nil {
+				return nil, checkErr
 			}
 			validated = append(validated, cleanIP)
 		}
@@ -774,6 +891,16 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		}
 		return nil, lastErr
 	}
+}
+
+// HTTPClient returns an *http.Client that enforces the Guard on request URLs,
+// resolved IPs (anti-DNS-rebinding), and HTTP redirects.
+func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
+	if g == nil {
+		return &http.Client{Timeout: timeout}
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	dialContext := g.dialContext(dialer)
 
 	newTransport := func() *http.Transport {
 		var tr *http.Transport
