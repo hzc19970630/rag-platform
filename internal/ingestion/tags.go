@@ -94,10 +94,32 @@ func (s *Service) DeleteTag(ctx context.Context, principal authz.Principal, tagI
 	if _, err := s.authorizedKnowledgeBase(ctx, principal, tag.KnowledgeBaseID, "write"); err != nil {
 		return err
 	}
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-		Where("id = ? AND knowledge_base_id = ?", tag.ID, tag.KnowledgeBaseID).
-		Delete(&models.Tag{}).Error; err != nil {
-		return fmt.Errorf("delete tag: %w", err)
+	var affectedDocIDs []string
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if tx.Migrator().HasTable(&models.DocumentTag{}) {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentTag{}).
+				Where("knowledge_base_id = ? AND tag_id = ?", tag.KnowledgeBaseID, tag.ID).
+				Distinct("document_id").
+				Pluck("document_id", &affectedDocIDs).Error; err != nil {
+				return fmt.Errorf("load tagged documents: %w", err)
+			}
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND tag_id = ?", tag.KnowledgeBaseID, tag.ID).
+				Delete(&models.DocumentTag{}).Error; err != nil {
+				return fmt.Errorf("delete document tag bindings: %w", err)
+			}
+		}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("id = ? AND knowledge_base_id = ?", tag.ID, tag.KnowledgeBaseID).
+			Delete(&models.Tag{}).Error; err != nil {
+			return fmt.Errorf("delete tag: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, docID := range affectedDocIDs {
+		s.syncDocumentIndex(ctx, principal.TenantID, docID)
 	}
 	return s.recordWorkspaceAudit(ctx, principal, "delete", "tag", tag.ID, tag.Name)
 }

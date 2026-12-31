@@ -170,21 +170,37 @@ func (s *AuditChainSigner) DigestBytes(data []byte) []byte {
 }
 
 func (s *AuditChainSigner) Algorithm() string {
-	if s != nil && len(s.hmacKey) > 0 {
+	if s == nil {
+		return cryptoagile.DigestAlgorithm(cryptoagile.ProfileStandard)
+	}
+	s.mu.RLock()
+	hasKey := len(s.hmacKey) > 0
+	s.mu.RUnlock()
+	if hasKey {
 		return cryptoagile.HMACAlgorithm(s.Profile())
 	}
 	return cryptoagile.DigestAlgorithm(s.Profile())
 }
 
 func (s *AuditChainSigner) KeyID() string {
-	if s != nil && len(s.hmacKey) > 0 {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.hmacKey) > 0 {
 		return s.hmacKID
 	}
 	return ""
 }
 
 func (s *AuditChainSigner) HMACConfigured() bool {
-	return s != nil && len(s.hmacKey) > 0
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.hmacKey) > 0
 }
 
 // AllowUnkeyedLegacy reports whether this signer permits verifying historical
@@ -617,19 +633,37 @@ func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) (retErr error) {
 		var lastSeq int64
 		var lastHash string
 		query := "SELECT last_seq, last_hash FROM audit_chain_heads WHERE tenant_id = ?"
+		usedSavepoint := false
 		if isPG {
 			query = "SELECT last_seq, last_hash FROM audit_chain_heads WHERE tenant_id = $1"
+			if _, spErr := pool.ExecContext(ctx, "SAVEPOINT audit_chain_head_probe"); spErr == nil {
+				usedSavepoint = true
+			}
 		}
 		err := pool.QueryRowContext(ctx, query, tenantID).Scan(&lastSeq, &lastHash)
 		if err != nil {
 			if isMissingAuditChainTable(err) {
+				if usedSavepoint {
+					_, _ = pool.ExecContext(ctx, "ROLLBACK TO SAVEPOINT audit_chain_head_probe")
+					_, _ = pool.ExecContext(ctx, "RELEASE SAVEPOINT audit_chain_head_probe")
+				}
 				return nil
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
+				if usedSavepoint {
+					_, _ = pool.ExecContext(ctx, "ROLLBACK TO SAVEPOINT audit_chain_head_probe")
+					_, _ = pool.ExecContext(ctx, "RELEASE SAVEPOINT audit_chain_head_probe")
+				}
 				return fmt.Errorf("load audit chain head: %w", err)
+			}
+			if usedSavepoint {
+				_, _ = pool.ExecContext(ctx, "RELEASE SAVEPOINT audit_chain_head_probe")
 			}
 			heads[tenantID] = &headState{lastSeq: 0, lastHash: GenesisAuditHash, exists: false}
 		} else {
+			if usedSavepoint {
+				_, _ = pool.ExecContext(ctx, "RELEASE SAVEPOINT audit_chain_head_probe")
+			}
 			if strings.TrimSpace(lastHash) == "" {
 				lastHash = GenesisAuditHash
 			}

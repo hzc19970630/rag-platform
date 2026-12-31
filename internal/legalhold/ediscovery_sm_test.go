@@ -52,7 +52,7 @@ func TestEDiscoverySMProfileManifestAndDownloadToken(t *testing.T) {
 		t.Fatalf("expected tampered SM download token to be rejected")
 	}
 
-	b, err := newZipBundleBuilder(time.Now().UTC())
+	b, err := newZipBundleBuilder(time.Now().UTC(), DefaultMaxExportBundleBytes)
 	if err != nil {
 		t.Fatalf("newZipBundleBuilder: %v", err)
 	}

@@ -58,6 +58,15 @@ run_helm template rag-bundled "${CHART_DIR}" \
   --set web.enabled=true > "${tmp_dir}/bundled.yaml"
 run_kubeconform < "${tmp_dir}/bundled.yaml"
 
+run_helm template rag-inline-secret "${CHART_DIR}" \
+  --set app.env=development \
+  --set app.tenantRlsMode=enforce \
+  --set bundledDependencies.enabled=false \
+  --set app.redis.addr=valkey:6379 \
+  --set app.s3.endpoint=minio:9000 \
+  --set secrets.create=true > "${tmp_dir}/inline-secret.yaml"
+run_kubeconform < "${tmp_dir}/inline-secret.yaml"
+
 echo "== 3. negative fail-fast guards (production must fail without existingSecret or enforce RLS)"
 if run_helm template rag-bad-secret "${CHART_DIR}" >/dev/null 2>&1; then
   echo "ERROR: production render without secrets.existingSecret must fail" >&2
@@ -82,12 +91,13 @@ py_tmp_dir="${tmp_dir}"
 if command -v cygpath >/dev/null 2>&1; then
   py_tmp_dir="$(cygpath -m "${tmp_dir}")"
 fi
-"${PYTHON_BIN}" - "${py_tmp_dir}/prod.yaml" "${py_tmp_dir}/airgap.yaml" "${py_tmp_dir}/bundled.yaml" <<'PY'
+"${PYTHON_BIN}" - "${py_tmp_dir}/prod.yaml" "${py_tmp_dir}/airgap.yaml" "${py_tmp_dir}/bundled.yaml" "${py_tmp_dir}/inline-secret.yaml" <<'PY'
 import re, sys
 
 prod_raw = open(sys.argv[1], encoding="utf-8").read()
 airgap_raw = open(sys.argv[2], encoding="utf-8").read()
 bundled_raw = open(sys.argv[3], encoding="utf-8").read()
+inline_secret_raw = open(sys.argv[4], encoding="utf-8").read()
 
 docs = [d.strip() for d in re.split(r"(?m)^---\s*$", prod_raw) if d.strip()]
 
@@ -188,6 +198,13 @@ assert 'OCR_OFFLINE_MODE: "only"' in airgap_raw
 assert "valkey/valkey:8.1-alpine@sha256:" in bundled_raw
 assert "wait-db-migrate" in bundled_raw
 assert 'MCP_REMOTE_STATELESS: "true"' in bundled_raw, "default values.yaml must set app.mcp.remoteStateless=true"
+
+# 8) Non-bundled secrets.create=true uses post-install,pre-upgrade migrate hook so Secret exists first
+inline_docs = [d.strip() for d in re.split(r"(?m)^---\s*$", inline_secret_raw) if d.strip()]
+inline_migrate = [d for d in inline_docs if re.search(r"(?m)^kind:\s*Job\s*$", d) and "-migrate" in d]
+assert inline_migrate and '"post-install,pre-upgrade"' in inline_migrate[0], (
+    f"non-bundled secrets.create=true migrate Job must use post-install,pre-upgrade\n{inline_migrate}"
+)
 print("All Helm security & contract invariants verified")
 PY
 

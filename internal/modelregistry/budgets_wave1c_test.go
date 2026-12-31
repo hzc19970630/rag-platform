@@ -319,3 +319,146 @@ func TestReserveBudgetSkipsEmptyRequestIDToPreventUnreleasableLeak(t *testing.T)
 		t.Fatalf("expected 0 entries in budgetReservations for empty requestIDs, got %d", resCount)
 	}
 }
+
+type memAtomicSharedBudgetStore struct {
+	*memSharedBudgetStore
+}
+
+func (m *memAtomicSharedBudgetStore) TryReserve(_ context.Context, req AtomicReserveRequest) (AtomicReserveResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := req.TenantID + "|" + req.KnowledgeBaseID
+	var activeTok int64
+	var activeCost float64
+	for reqID, item := range m.reservations[key] {
+		if !item.expiresAt.After(req.Now) {
+			delete(m.reservations[key], reqID)
+			continue
+		}
+		if reqID == req.RequestID {
+			continue
+		}
+		activeTok += item.tokens
+		activeCost += item.costUSD
+	}
+	activeCost = roundUSD(activeCost)
+	if (req.MaxPendingTokens >= 0 && activeTok >= req.MaxPendingTokens) ||
+		(req.MaxPendingCostUSD >= 0 && activeCost >= roundUSD(req.MaxPendingCostUSD)) {
+		return AtomicReserveResult{Admitted: false, PendingTokens: activeTok, PendingCost: activeCost}, nil
+	}
+	if req.RequestID != "" && (req.ReserveTokens > 0 || req.ReserveCostUSD > 0) {
+		if m.reservations[key] == nil {
+			m.reservations[key] = make(map[string]budgetReservation)
+		}
+		m.reservations[key][req.RequestID] = budgetReservation{
+			requestID: req.RequestID,
+			operation: req.Operation,
+			tokens:    req.ReserveTokens,
+			costUSD:   roundUSD(req.ReserveCostUSD),
+			expiresAt: req.Now.Add(req.TTL),
+		}
+		return AtomicReserveResult{
+			Admitted:      true,
+			PendingTokens: activeTok + req.ReserveTokens,
+			PendingCost:   roundUSD(activeCost + req.ReserveCostUSD),
+		}, nil
+	}
+	return AtomicReserveResult{Admitted: true, PendingTokens: activeTok, PendingCost: activeCost}, nil
+}
+
+func TestAtomicBudgetStoreBlocksOvershootAndRollsBackTenantOnKBDenial(t *testing.T) {
+	db := openB41TestDB(t)
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	shared := &memAtomicSharedBudgetStore{memSharedBudgetStore: newMemSharedBudgetStore()}
+
+	newReplica := func() *Registry {
+		r, err := New(db, Options{
+			Models:   []Model{{Name: "deploy-chat", Provider: "local", Capabilities: []model.Capability{model.CapabilityChat}}},
+			Defaults: map[model.Capability]string{model.CapabilityChat: "deploy-chat"},
+			Now:      func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("new replica: %v", err)
+		}
+		r.SetBudgetStore(shared)
+		return r
+	}
+	replicaA := newReplica()
+	replicaB := newReplica()
+
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-a")
+	enabled := true
+	// Tenant limit 1000 (plenty of room), KB limit 200 (reservation = 50 -> 150 used + 50 reserved = 200).
+	if _, err := replicaA.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin-a"}, BudgetPolicyInput{
+		DailyTokenLimit: 1000,
+		Enabled:         &enabled,
+	}); err != nil {
+		t.Fatalf("upsert tenant policy: %v", err)
+	}
+	if _, err := replicaA.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin-a"}, BudgetPolicyInput{
+		KnowledgeBaseID: "kb-a1",
+		DailyTokenLimit: 200,
+		Enabled:         &enabled,
+	}); err != nil {
+		t.Fatalf("upsert kb policy: %v", err)
+	}
+	if err := db.Create(&models.ModelUsageEvent{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1", Operation: "chat", Model: "deploy-chat",
+		PromptTokens: 100, CompletionTokens: 50, TotalTokens: 150, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+
+	// First request admitted on replicaA (occupies tenant + kb reservation).
+	if _, err := replicaA.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-1", "u1"); err != nil {
+		t.Fatalf("req-1 CheckBudget: %v", err)
+	}
+	// Second concurrent request on replicaB must be denied by KB cap AND roll back its tenant reservation!
+	if _, err := replicaB.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-2", "u2"); !errors.Is(err, apperror.ErrQuotaExceeded) {
+		t.Fatalf("req-2 expected ErrQuotaExceeded, got %v", err)
+	}
+	tenantPending, _, _ := shared.PendingUsage(ctx, "tenant-a", "", now)
+	if tenantPending != 250 { // only req-1's 1000/4 = 250, NOT req-2's leaked reservation!
+		t.Fatalf("KB denial leaked tenant reservation: tenantPending=%d, want 250", tenantPending)
+	}
+}
+
+func TestAtomicCostBudgetHandlesIEEE754RoundingFailClosed(t *testing.T) {
+	db := openB41TestDB(t)
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	shared := &memAtomicSharedBudgetStore{memSharedBudgetStore: newMemSharedBudgetStore()}
+
+	reg, err := New(db, Options{
+		Models:   []Model{{Name: "deploy-chat", Provider: "local", Capabilities: []model.Capability{model.CapabilityChat}}},
+		Defaults: map[model.Capability]string{model.CapabilityChat: "deploy-chat"},
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	reg.SetBudgetStore(shared)
+
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-a")
+	enabled := true
+	// Classic IEEE-754 boundary: limit = 0.10, used = 0.01, pending = 0.09.
+	// In float64, 0.01 + 0.09 == 0.09999999999999999 < 0.10; atomic budget MUST still block!
+	if _, err := reg.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin-a"}, BudgetPolicyInput{
+		KnowledgeBaseID:   "kb-a1",
+		DailyCostLimitUSD: 0.10,
+		Enabled:           &enabled,
+	}); err != nil {
+		t.Fatalf("upsert cost policy: %v", err)
+	}
+	if err := db.Create(&models.ModelUsageEvent{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1", Operation: "chat", Model: "deploy-chat",
+		PromptTokens: 10, CompletionTokens: 10, TotalTokens: 20, EstimatedCostUSD: 0.01, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed usage: %v", err)
+	}
+	if err := shared.Reserve(ctx, "tenant-a", "kb-a1", "req-existing", "chat", 0, 0.09, 2*time.Minute, now); err != nil {
+		t.Fatalf("seed reservation: %v", err)
+	}
+	if _, err := reg.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-new", "u1"); !errors.Is(err, apperror.ErrQuotaExceeded) {
+		t.Fatalf("0.01 + 0.09 against 0.10 cost limit MUST return ErrQuotaExceeded, got %v", err)
+	}
+}

@@ -915,9 +915,14 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
             spool_ok = bool(SPOOL_READY)
             stalled = _stalled_producers_count()
             is_readyz = self.path == "/readyz"
-            ready_ok = spool_ok and stalled < MAX_STALLED_PRODUCERS
-            status_code = 200 if (not is_readyz or ready_ok) else 503
-            status_text = "ok" if status_code == 200 else "not_ready"
+            if is_readyz:
+                ready_ok = spool_ok and stalled < SPOOL_CONCURRENCY and stalled < MAX_STALLED_PRODUCERS
+                status_code = 200 if ready_ok else 503
+                status_text = "ok" if ready_ok else "not_ready"
+            else:
+                live_ok = stalled < MAX_STALLED_PRODUCERS
+                status_code = 200 if live_ok else 503
+                status_text = "ok" if live_ok else "unhealthy"
             payload_obj = {
                 "status": status_text,
                 "mode": "m2-grpc",

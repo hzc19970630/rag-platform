@@ -1,5 +1,10 @@
 {{- if .Values.hooks.migrate.enabled }}
-{{- $hookEvents := ternary "pre-upgrade" "pre-install,pre-upgrade" .Values.bundledDependencies.enabled -}}
+{{- $hookEvents := "pre-install,pre-upgrade" -}}
+{{- if .Values.bundledDependencies.enabled -}}
+  {{- $hookEvents = "pre-upgrade" -}}
+{{- else if and .Values.secrets.create (not .Values.secrets.existingSecret) -}}
+  {{- $hookEvents = "post-install,pre-upgrade" -}}
+{{- end -}}
 apiVersion: batch/v1
 kind: Job
 metadata:

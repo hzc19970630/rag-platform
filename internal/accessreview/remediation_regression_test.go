@@ -412,3 +412,103 @@ func TestSelfApprovalBlockedForAPIKeyAndSCIMToken(t *testing.T) {
 		t.Fatalf("admin confirming owner scim_token failed: %v", err)
 	}
 }
+
+func TestSelfApprovalBlockedForDepartmentAndGroupFolderACL(t *testing.T) {
+	f := newTestFixture(t)
+	ctx := context.Background()
+	if err := f.db.AutoMigrate(&models.Department{}, &models.DepartmentMember{}, &models.SCIMGroup{}, &models.SCIMGroupMember{}); err != nil {
+		t.Fatalf("migrate dept/scim tables: %v", err)
+	}
+	parentDept := models.Department{
+		ID: "dept-root", TenantID: "tenant-a", Name: "Engineering", Path: "/dept-root/", Depth: 1, Source: "manual",
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}
+	childDept := models.Department{
+		ID: "dept-child", TenantID: "tenant-a", ParentID: &parentDept.ID, Name: "Backend", Path: "/dept-root/dept-child/", Depth: 2, Source: "manual",
+		CreatedAt: f.now, UpdatedAt: f.now,
+	}
+	if err := f.db.Create(&parentDept).Error; err != nil {
+		t.Fatalf("seed parent dept: %v", err)
+	}
+	if err := f.db.Create(&childDept).Error; err != nil {
+		t.Fatalf("seed child dept: %v", err)
+	}
+	// admin-a is a member of childDept (therefore effectively in parentDept too!) and scim group grp-eng.
+	if err := f.db.Create(&models.DepartmentMember{
+		TenantID: "tenant-a", DepartmentID: "dept-child", UserID: "admin-a", Source: "manual", CreatedAt: f.now,
+	}).Error; err != nil {
+		t.Fatalf("seed dept member: %v", err)
+	}
+	if err := f.db.Create(&models.SCIMGroup{
+		ID: "grp-eng", TenantID: "tenant-a", DisplayName: "eng-scim", CreatedAt: f.now, UpdatedAt: f.now,
+	}).Error; err != nil {
+		t.Fatalf("seed scim group: %v", err)
+	}
+	if err := f.db.Create(&models.SCIMGroupMember{
+		TenantID: "tenant-a", GroupID: "grp-eng", UserID: "admin-a", CreatedAt: f.now,
+	}).Error; err != nil {
+		t.Fatalf("seed scim group member: %v", err)
+	}
+	if err := f.db.Create(&models.FolderACLEntry{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a", FolderID: "fld-a",
+		PrincipalType: models.FolderACLPrincipalDepartment, PrincipalID: "dept-root",
+		Role: "editor", CreatedAt: f.now, UpdatedAt: f.now,
+	}).Error; err != nil {
+		t.Fatalf("seed dept folder acl: %v", err)
+	}
+	if err := f.db.Create(&models.FolderACLEntry{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a", FolderID: "fld-a",
+		PrincipalType: models.FolderACLPrincipalGroup, PrincipalID: "grp-eng",
+		Role: "viewer", CreatedAt: f.now, UpdatedAt: f.now,
+	}).Error; err != nil {
+		t.Fatalf("seed group folder acl: %v", err)
+	}
+
+	owner := principal("tenant-a", "owner-a", "session")
+	admin := principal("tenant-a", "admin-a", "session")
+	campaign, err := f.service.CreateCampaign(ctx, owner, CreateCampaignInput{
+		Name: "Dept/Group Folder ACL SoD", ScopeType: ScopeTenant, Cycle: CycleQuarterly,
+		DueAt: f.now.Add(7 * 24 * time.Hour), StaleDays: 90,
+	})
+	if err != nil {
+		t.Fatalf("CreateCampaign: %v", err)
+	}
+	_, items, err := f.service.GetCampaign(ctx, owner, campaign.ID)
+	if err != nil {
+		t.Fatalf("GetCampaign: %v", err)
+	}
+	var deptItem, grpItem ReviewItemView
+	for _, it := range items {
+		if it.SubjectType == SubjectFolderACL && it.SubjectID == "department:dept-root" {
+			deptItem = it
+		}
+		if it.SubjectType == SubjectFolderACL && it.SubjectID == "group:grp-eng" {
+			grpItem = it
+		}
+	}
+	if deptItem.ID == "" || grpItem.ID == "" {
+		t.Fatalf("missing dept/group folder ACL items: dept=%+v grp=%+v", deptItem, grpItem)
+	}
+	// admin-a belongs to dept-child (ancestor dept-root) and grp-eng -> self-confirm MUST be forbidden!
+	if _, err := f.service.DecideItem(ctx, admin, campaign.ID, deptItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "self-approve inherited dept",
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("admin self-confirming ancestor department folder ACL = %v, want ErrForbidden", err)
+	}
+	if _, err := f.service.DecideItem(ctx, admin, campaign.ID, grpItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "self-approve group",
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("admin self-confirming SCIM group folder ACL = %v, want ErrForbidden", err)
+	}
+	// Independent reviewer (owner-a, not in dept or group) CAN confirm both!
+	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, deptItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "independent dept review",
+	}); err != nil {
+		t.Fatalf("owner confirming dept folder ACL failed: %v", err)
+	}
+	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, grpItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "independent group review",
+	}); err != nil {
+		t.Fatalf("owner confirming group folder ACL failed: %v", err)
+	}
+}

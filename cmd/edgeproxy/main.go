@@ -53,6 +53,7 @@ type upstream struct {
 	target              *url.URL
 	rawURL              string
 	proxy               *httputil.ReverseProxy
+	transport           *http.Transport
 	healthy             atomic.Bool
 	consecutiveFailures atomic.Int32
 }
@@ -206,6 +207,9 @@ func newBalancerWithOptions(opts balancerOptions) (*balancer, error) {
 				if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
 					return
 				}
+				if u.transport != nil {
+					u.transport.CloseIdleConnections()
+				}
 				u.recordFailure(b.logger, b.unhealthyThreshold, err.Error())
 				if marker, ok := r.Context().Value(dialErrorKey{}).(*transportErr); ok && marker != nil && marker.err != nil {
 					if tracker, hasTracker := r.Context().Value(bodyReadKey{}).(*readTrackingBody); !hasTracker || tracker == nil || !tracker.consumed.Load() {
@@ -226,6 +230,7 @@ func newBalancerWithOptions(opts balancerOptions) (*balancer, error) {
 			},
 		}
 		u.proxy = rp
+		u.transport = transport
 		u.healthy.Store(true)
 		b.upstreams = append(b.upstreams, u)
 	}
@@ -250,6 +255,11 @@ func (u *upstream) setHealthy(logger *slog.Logger, rawURL string, next bool, rea
 		u.consecutiveFailures.Store(0)
 	}
 	prev := u.healthy.Swap(next)
+	if !next && prev && u.transport != nil {
+		// Evict cached keep-alive sockets immediately on unhealthy transition
+		// so subsequent requests never stall on a dead upstream connection.
+		u.transport.CloseIdleConnections()
+	}
 	if prev == next || logger == nil {
 		return
 	}

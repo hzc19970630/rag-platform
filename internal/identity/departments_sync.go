@@ -92,6 +92,100 @@ func (s *Service) ListIdentityGroups(ctx context.Context, principal authz.Princi
 	return out, nil
 }
 
+// cleanupDetachedSCIMDepartmentsTx removes SCIM-managed department memberships
+// from any department that previously matched a SCIM group's displayName or
+// externalId before a rename/update and no longer matches the updated group
+// (while preserving members that still belong via another matching SCIM group
+// and never touching manual/OIDC/LDAP memberships).
+func cleanupDetachedSCIMDepartmentsTx(tx *gorm.DB, tenantID string, previous, current models.SCIMGroup) (bool, error) {
+	if previous.DisplayName == current.DisplayName && previous.ExternalID == current.ExternalID {
+		return false, nil
+	}
+	if !tx.Migrator().HasTable(&models.Department{}) || !tx.Migrator().HasTable(&models.DepartmentMember{}) {
+		return false, nil
+	}
+	var boundDepts []models.Department
+	if err := tx.Where("tenant_id = ? AND external_group_key <> ''", tenantID).Find(&boundDepts).Error; err != nil {
+		return false, fmt.Errorf("load bound departments for scim rename cleanup: %w", err)
+	}
+	if len(boundDepts) == 0 {
+		return false, nil
+	}
+	prevKeys := make(map[string]struct{}, 3)
+	for _, k := range scimGroupKeyCandidates(previous) {
+		prevKeys[k] = struct{}{}
+	}
+	curKeys := make(map[string]struct{}, 3)
+	for _, k := range scimGroupKeyCandidates(current) {
+		curKeys[k] = struct{}{}
+	}
+	var detached []models.Department
+	for _, dept := range boundDepts {
+		key := normalizeGroupKey(dept.ExternalGroupKey)
+		if _, wasMatched := prevKeys[key]; !wasMatched {
+			continue
+		}
+		if _, stillMatched := curKeys[key]; stillMatched {
+			continue
+		}
+		detached = append(detached, dept)
+	}
+	if len(detached) == 0 {
+		return false, nil
+	}
+	var otherGroups []models.SCIMGroup
+	if tx.Migrator().HasTable(&models.SCIMGroup{}) {
+		if err := tx.Where("tenant_id = ? AND id <> ?", tenantID, current.ID).Find(&otherGroups).Error; err != nil {
+			return false, fmt.Errorf("load sibling scim groups for rename cleanup: %w", err)
+		}
+	}
+	changed := false
+	for _, dept := range detached {
+		deptKey := normalizeGroupKey(dept.ExternalGroupKey)
+		var matchingGroupIDs []string
+		for _, g := range otherGroups {
+			for _, cand := range scimGroupKeyCandidates(g) {
+				if cand == deptKey {
+					matchingGroupIDs = append(matchingGroupIDs, g.ID)
+					break
+				}
+			}
+		}
+		if len(matchingGroupIDs) == 0 {
+			res := tx.Where("tenant_id = ? AND department_id = ? AND source = ?", tenantID, dept.ID, models.DepartmentSourceSCIM).
+				Delete(&models.DepartmentMember{})
+			if res.Error != nil {
+				return false, fmt.Errorf("clear detached scim department members: %w", res.Error)
+			}
+			if res.RowsAffected > 0 {
+				changed = true
+			}
+			continue
+		}
+		var keepUsers []string
+		if tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
+			if err := tx.Model(&models.SCIMGroupMember{}).
+				Where("tenant_id = ? AND group_id IN ?", tenantID, matchingGroupIDs).
+				Distinct("user_id").
+				Pluck("user_id", &keepUsers).Error; err != nil {
+				return false, fmt.Errorf("load retained scim group members: %w", err)
+			}
+		}
+		q := tx.Where("tenant_id = ? AND department_id = ? AND source = ?", tenantID, dept.ID, models.DepartmentSourceSCIM)
+		if len(keepUsers) > 0 {
+			q = q.Where("user_id NOT IN ?", keepUsers)
+		}
+		res := q.Delete(&models.DepartmentMember{})
+		if res.Error != nil {
+			return false, fmt.Errorf("prune detached scim department members: %w", res.Error)
+		}
+		if res.RowsAffected > 0 {
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
 // syncSCIMGroupToDepartmentsTx reconciles SCIM group members into any tenant
 // department whose external_group_key matches the group (preserving manual
 // assignments) and reports whether authorization caches must be bumped.

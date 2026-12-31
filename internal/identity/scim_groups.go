@@ -252,6 +252,7 @@ func (s *Service) applySCIMGroupMutation(
 		if err := validateSCIMMemberIDsTx(tx, principal.TenantID, nextMemberIDs); err != nil {
 			return err
 		}
+		previous := current
 		current.DisplayName = nextDisplayName
 		current.ExternalID = nextExternalID
 		current.UpdatedAt = now
@@ -301,11 +302,15 @@ func (s *Service) applySCIMGroupMutation(
 		if err != nil {
 			return err
 		}
+		renamedDetachedChanged, err := cleanupDetachedSCIMDepartmentsTx(tx, principal.TenantID, previous, current)
+		if err != nil {
+			return err
+		}
 		deptChanged, err := syncSCIMGroupToDepartmentsTx(tx, principal.TenantID, current, nextMemberIDs, false, now)
 		if err != nil {
 			return err
 		}
-		authzChanged = changed || deptChanged
+		authzChanged = changed || renamedDetachedChanged || deptChanged
 		updated = current
 		loaded, err := loadSCIMMembersForGroupsTx(tx, principal.TenantID, []string{current.ID})
 		if err != nil {

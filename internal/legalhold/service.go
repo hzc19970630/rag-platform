@@ -26,12 +26,14 @@ type Service struct {
 	objects             ObjectStore
 	publisher           ExportPublisher
 	signingKey          []byte
+	verifyKeys          [][]byte
 	signingKeyErr       error
 	downloadTTL         time.Duration
 	exportTTL           time.Duration
 	defaultRetDays      int
 	maxExportDocs       int
 	maxExportAudits     int
+	maxExportBundleSize int64
 	now                 func() time.Time
 	hasLegalHoldsTable  atomic.Bool
 	hasRetentionTable   atomic.Bool
@@ -73,6 +75,9 @@ var (
 	// ErrDownloadSigningKeyRequired is returned when RequireExplicitDownloadSigningKey
 	// is enabled and no explicit DownloadSigningKey was supplied.
 	ErrDownloadSigningKeyRequired = errors.New("legalhold: explicit download signing key is required")
+	// ErrExportBundleTooLarge is returned when an eDiscovery export archive exceeds
+	// the configured MaxExportBundleBytes disk safety budget.
+	ErrExportBundleTooLarge = errors.New("legalhold: ediscovery export bundle exceeds maximum size limit")
 )
 
 func (s *Service) hasTable(db *gorm.DB, cached *atomic.Bool, model any) bool {
@@ -143,6 +148,10 @@ func NewService(db *gorm.DB, authorization *authz.Service, objects ObjectStore, 
 	if maxDocs <= 0 {
 		maxDocs = MaxExportDocuments
 	}
+	maxBundleBytes := opts.MaxExportBundleBytes
+	if maxBundleBytes <= 0 {
+		maxBundleBytes = DefaultMaxExportBundleBytes
+	}
 	signingKey := strings.TrimSpace(opts.DownloadSigningKey)
 	var signingKeyBytes []byte
 	var signingKeyErr error
@@ -160,18 +169,36 @@ func NewService(db *gorm.DB, authorization *authz.Service, objects ObjectStore, 
 	} else {
 		signingKeyBytes = []byte(signingKey)
 	}
+	var verifyKeys [][]byte
+	seenKeys := make(map[string]struct{}, len(opts.DownloadVerifyKeys)+1)
+	if len(signingKeyBytes) > 0 {
+		seenKeys[string(signingKeyBytes)] = struct{}{}
+	}
+	for _, rawKey := range opts.DownloadVerifyKeys {
+		k := strings.TrimSpace(rawKey)
+		if k == "" {
+			continue
+		}
+		if _, dup := seenKeys[k]; dup {
+			continue
+		}
+		seenKeys[k] = struct{}{}
+		verifyKeys = append(verifyKeys, []byte(k))
+	}
 	return &Service{
-		db:             db,
-		authz:          authorization,
-		objects:        objects,
-		publisher:      publisher,
-		signingKey:     signingKeyBytes,
-		signingKeyErr:  signingKeyErr,
-		downloadTTL:    downloadTTL,
-		exportTTL:      exportTTL,
-		defaultRetDays: defaultRetDays,
-		maxExportDocs:  maxDocs,
-		now:            time.Now,
+		db:                  db,
+		authz:               authorization,
+		objects:             objects,
+		publisher:           publisher,
+		signingKey:          signingKeyBytes,
+		verifyKeys:          verifyKeys,
+		signingKeyErr:       signingKeyErr,
+		downloadTTL:         downloadTTL,
+		exportTTL:           exportTTL,
+		defaultRetDays:      defaultRetDays,
+		maxExportDocs:       maxDocs,
+		maxExportBundleSize: maxBundleBytes,
+		now:                 time.Now,
 	}
 }
 

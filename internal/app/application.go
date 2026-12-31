@@ -640,6 +640,7 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	downloadSigningKey := activeSigningSecret(cfg.Auth)
 	legalHoldService, err := legalhold.NewServiceChecked(database, infra.authorization, infra.objects, infra.publisher, legalhold.Options{
 		DownloadSigningKey:                downloadSigningKey,
+		DownloadVerifyKeys:                allSigningSecrets(cfg.Auth),
 		RequireExplicitDownloadSigningKey: cfg.AppEnv == "production",
 		DownloadTTL:                       time.Duration(cfg.Limits.EDiscoveryDownloadTTLSeconds) * time.Second,
 		ExportTTL:                         time.Duration(cfg.Limits.EDiscoveryExportTTLHours) * time.Hour,

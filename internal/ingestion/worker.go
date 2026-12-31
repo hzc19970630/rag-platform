@@ -227,6 +227,9 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 		return w.finishInbox(ctx, task.IdempotencyKey, inboxSucceeded, nil)
 	}
 	if err := w.markStageProcessing(ctx, task); err != nil {
+		if errors.Is(err, pipeline.ErrLeaseLost) {
+			return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+		}
 		return err
 	}
 	processCtx := leaseCtx
@@ -273,14 +276,14 @@ func (w *PipelineWorker) Process(ctx context.Context, task Task) error {
 	if processErr != nil {
 		terminal := apperror.IsTerminal(processErr)
 		code, message := splitPipelineError(processErr)
-		if err := w.failStage(ctx, task, code, message); err != nil {
+		if err := w.failStageAndInbox(ctx, task, code, message, processErr, !terminal); err != nil {
+			if errors.Is(err, pipeline.ErrLeaseLost) {
+				return fmt.Errorf("inbox lease lost for %s: %w", task.IdempotencyKey, context.Canceled)
+			}
 			return err
 		}
 		if terminal {
-			return w.finishInbox(ctx, task.IdempotencyKey, inboxFailed, processErr)
-		}
-		if err := w.runtime().RetainFailedInbox(ctx, task.IdempotencyKey, processErr.Error()); err != nil {
-			return err
+			return nil
 		}
 		retainOnReturn = true
 		return processErr

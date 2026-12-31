@@ -216,6 +216,7 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 				}); err != nil {
 					return UploadResult{}, err
 				}
+				s.syncDocumentIndex(ctx, principal.TenantID, duplicate.DocumentID)
 			}
 			return s.loadResult(ctx, principal.TenantID, duplicate.DocumentID, duplicate.ID, pipeline.ID)
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {

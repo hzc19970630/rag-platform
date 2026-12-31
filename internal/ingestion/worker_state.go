@@ -42,7 +42,7 @@ func (w *PipelineWorker) claimInbox(ctx context.Context, task Task) (bool, error
 }
 
 func (w *PipelineWorker) markStageProcessing(ctx context.Context, task Task) error {
-	return w.runtime().Start(ctx, workerStage{task: task})
+	return w.runtime().StartFenced(ctx, task.IdempotencyKey, workerStage{task: task})
 }
 
 func (w *PipelineWorker) completeStage(ctx context.Context, task Task) error {
@@ -51,6 +51,10 @@ func (w *PipelineWorker) completeStage(ctx context.Context, task Task) error {
 
 func (w *PipelineWorker) failStage(ctx context.Context, task Task, code, message string) error {
 	return w.runtime().Fail(ctx, workerStage{task: task}, code, message)
+}
+
+func (w *PipelineWorker) failStageAndInbox(ctx context.Context, task Task, code, message string, processErr error, retain bool) error {
+	return w.runtime().FailAndFinish(ctx, task.IdempotencyKey, workerStage{task: task}, code, message, processErr, retain)
 }
 
 // workerStage adapts one ingestion stage to the shared pipeline runtime. It

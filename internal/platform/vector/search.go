@@ -2,10 +2,12 @@ package vector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
@@ -124,6 +126,72 @@ const vectorEFSearchStatement = "SET LOCAL hnsw.ef_search = %d"
 // inject an arbitrary SET value.
 const vectorIterativeScanStatement = "SET LOCAL hnsw.iterative_scan = relaxed_order"
 
+var warnIterativeScanUnsupportedOnce sync.Once
+
+func isUnrecognizedConfigParam(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqlState interface{ SQLState() string }
+	if errors.As(err, &sqlState) && sqlState.SQLState() == "42704" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "unrecognized configuration parameter")
+}
+
+func setIterativeScan(tx *gorm.DB) error {
+	isPG := tx.Dialector != nil && tx.Dialector.Name() == "postgres"
+	if !isPG {
+		if err := tx.Exec(vectorIterativeScanStatement).Error; err != nil {
+			return fmt.Errorf("set hnsw.iterative_scan: %w", err)
+		}
+		return nil
+	}
+	// pgvector 0.7.x supports halfvec HNSW indexes (minPgvectorVersion=0.7.0)
+	// while hnsw.iterative_scan arrived in 0.8.0. Use a SAVEPOINT so an
+	// unrecognized GUC on 0.7.x degrades gracefully without aborting the tx.
+	if err := tx.Exec("SAVEPOINT vector_iterative_scan").Error; err != nil {
+		if execErr := tx.Exec(vectorIterativeScanStatement).Error; execErr != nil {
+			return fmt.Errorf("set hnsw.iterative_scan: %w", execErr)
+		}
+		return nil
+	}
+	if err := tx.Exec(vectorIterativeScanStatement).Error; err != nil {
+		if isUnrecognizedConfigParam(err) {
+			_ = tx.Exec("ROLLBACK TO SAVEPOINT vector_iterative_scan").Error
+			_ = tx.Exec("RELEASE SAVEPOINT vector_iterative_scan").Error
+			warnIterativeScanUnsupportedOnce.Do(func() {
+				slog.Warn("vector_iterative_scan_unsupported", "error", err, "hint", "upgrade pgvector to >= 0.8.0 for hnsw.iterative_scan")
+			})
+			return nil
+		}
+		_ = tx.Exec("ROLLBACK TO SAVEPOINT vector_iterative_scan").Error
+		return fmt.Errorf("set hnsw.iterative_scan: %w", err)
+	}
+	_ = tx.Exec("RELEASE SAVEPOINT vector_iterative_scan").Error
+	return nil
+}
+
+func dedupeVectorStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // vectorScanLimit bounds the SQL LIMIT used for one recall query. Overfetch is
 // only useful up to the point where the filtered result can fill TopK; the cap
 // keeps a misconfigured oversample from turning into an accidental full scan.
@@ -143,9 +211,11 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	if dimension <= 0 {
 		return nil, fmt.Errorf("query embedding is empty")
 	}
-	if request.TopK <= 0 || len(request.KnowledgeBaseIDs) == 0 {
+	kbIDs := dedupeVectorStrings(request.KnowledgeBaseIDs)
+	if request.TopK <= 0 || len(kbIDs) == 0 {
 		return nil, nil
 	}
+	tagIDs := dedupeVectorStrings(request.TagIDs)
 	efSearch := request.EFSearch
 	if efSearch < 0 {
 		return nil, fmt.Errorf("vector ef_search must not be negative")
@@ -154,7 +224,7 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	if oversample <= 0 {
 		oversample = 1
 	}
-	folderClause, folderArgs, denyAll := search.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	folderClause, folderArgs, denyAll := search.FolderSQLFilter("d", kbIDs, request.Scope)
 	if denyAll {
 		return nil, nil
 	}
@@ -162,22 +232,22 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	// dimension is a validated positive integer, so inlining it as a type
 	// modifier is safe; it cannot carry user input.
 	literal := vecutil.Literal(embedding)
-	hasSelectiveFilter := folderClause != "" || len(request.TagIDs) > 0
+	hasSelectiveFilter := folderClause != "" || len(tagIDs) > 0
 
 	buildFilteredQuery := func(scanLimit int) (string, []any) {
 		q := fmt.Sprintf(vectorFilteredRecallTemplate, dimension, dimension, dimension, dimension, dimension)
 		a := []any{
 			literal,
-			request.TenantID, request.KnowledgeBaseIDs, request.EmbeddingModel,
+			request.TenantID, kbIDs, request.EmbeddingModel,
 			status.EvidenceReady, status.EvidenceReady,
 		}
 		if folderClause != "" {
 			q = strings.Replace(q, "ORDER BY e.embedding::halfvec", "\n  AND "+folderClause+"\nORDER BY e.embedding::halfvec", 1)
 			a = append(a, folderArgs...)
 		}
-		if len(request.TagIDs) > 0 {
+		if len(tagIDs) > 0 {
 			q = strings.Replace(q, "ORDER BY e.embedding::halfvec", vectorTagFilter+"ORDER BY e.embedding::halfvec", 1)
-			a = append(a, request.TenantID, request.TagIDs, len(request.TagIDs))
+			a = append(a, request.TenantID, tagIDs, len(tagIDs))
 		}
 		a = append(a, literal, scanLimit)
 		return q, a
@@ -195,39 +265,41 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 		query = fmt.Sprintf(vectorRecallTemplate, dimension, dimension, dimension, dimension, dimension)
 		args = []any{
 			literal,
-			request.TenantID, request.KnowledgeBaseIDs, request.EmbeddingModel,
+			request.TenantID, kbIDs, request.EmbeddingModel,
 			literal, limit,
 			status.EvidenceReady, status.EvidenceReady,
 			request.TopK,
 		}
 	}
 
-	runScan := func(tx *gorm.DB, q string, a []any, iterative bool) ([]ports.Hit, int, error) {
+	runScan := func(tx *gorm.DB, q string, a []any, iterative bool) ([]ports.Hit, int, int, error) {
 		if efSearch > 0 {
 			// efSearch is a validated non-negative int, so inlining is safe.
 			if err := tx.Exec(fmt.Sprintf(vectorEFSearchStatement, efSearch)).Error; err != nil {
-				return nil, 0, fmt.Errorf("set hnsw.ef_search: %w", err)
+				return nil, 0, 0, fmt.Errorf("set hnsw.ef_search: %w", err)
 			}
 		}
 		if iterative {
-			if err := tx.Exec(vectorIterativeScanStatement).Error; err != nil {
-				return nil, 0, fmt.Errorf("set hnsw.iterative_scan: %w", err)
+			if err := setIterativeScan(tx); err != nil {
+				return nil, 0, 0, err
 			}
 		}
 		rows, err := tx.Raw(q, a...).Rows()
 		if err != nil {
-			return nil, 0, fmt.Errorf("vector recall: %w", err)
+			return nil, 0, 0, fmt.Errorf("vector recall: %w", err)
 		}
 		defer rows.Close()
 
 		var out []ports.Hit
 		annRows := 0
+		rawRows := 0
 		rank := 0
 		for rows.Next() {
+			rawRows++
 			var hit ports.Hit
 			var scannedAnnRows int
 			if err := rows.Scan(&hit.ChunkID, &hit.ChunkRevision, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath, &hit.Score, &scannedAnnRows); err != nil {
-				return nil, 0, fmt.Errorf("scan vector hit: %w", err)
+				return nil, 0, 0, fmt.Errorf("scan vector hit: %w", err)
 			}
 			if scannedAnnRows > annRows {
 				annRows = scannedAnnRows
@@ -245,16 +317,17 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 			}
 		}
 		if err := rows.Err(); err != nil {
-			return nil, 0, err
+			return nil, 0, 0, err
 		}
-		return out, annRows, nil
+		return out, annRows, rawRows, nil
 	}
 
 	var hits []ports.Hit
 	var annRows int
+	var rawRows int
 	err := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
 		var scanErr error
-		hits, annRows, scanErr = runScan(tx, query, args, useIterativeScan)
+		hits, annRows, rawRows, scanErr = runScan(tx, query, args, useIterativeScan)
 		return scanErr
 	})
 	if err != nil {
@@ -262,18 +335,28 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	}
 
 	// If an unfiltered CTE scan saturated its ANN LIMIT yet still underfilled
-	// TopK (e.g., due to superseded or soft-deleted chunks dropped after the
-	// CTE), run one joined iterative scan in a separate transaction so a
-	// fallback error can never poison the primary scan transaction.
-	if !hasSelectiveFilter && useIterativeScan && len(hits) < request.TopK && limit < maxVectorLimit && (annRows >= limit || len(hits) == 0) {
+	// TopK (or returned zero outer rows because all CTE candidates were
+	// superseded/soft-deleted), run one joined iterative scan in a separate
+	// transaction so a fallback error cannot poison the primary transaction.
+	// When rawRows > 0 && annRows < limit, the ANN scan already exhausted the
+	// index and any shortfall came solely from score thresholding, so skip.
+	if !hasSelectiveFilter && useIterativeScan && len(hits) < request.TopK && (annRows >= limit || rawRows == 0) {
 		fallbackQuery, fallbackArgs := buildFilteredQuery(limit)
 		var fallbackHits []ports.Hit
 		fbErr := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
 			var scanErr error
-			fallbackHits, _, scanErr = runScan(tx, fallbackQuery, fallbackArgs, true)
+			fallbackHits, _, _, scanErr = runScan(tx, fallbackQuery, fallbackArgs, true)
 			return scanErr
 		})
-		if fbErr == nil && len(fallbackHits) > len(hits) {
+		if fbErr != nil {
+			slog.Warn("vector_recall_fallback_failed",
+				"tenant_id", request.TenantID,
+				"knowledge_base_count", len(kbIDs),
+				"requested", request.TopK,
+				"primary_hits", len(hits),
+				"error", fbErr,
+			)
+		} else if len(fallbackHits) > len(hits) {
 			hits = fallbackHits
 		}
 	}

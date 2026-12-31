@@ -76,8 +76,8 @@ func (s *Service) buildAndStoreExportBundle(
 	}
 
 	// Stream files directly into a temp-file ZIP archive while hashing each byte
-	// once so peak memory stays bounded even for large corpora.
-	bundle, err := newZipBundleBuilder(now)
+	// once so peak memory and /tmp disk usage stay bounded even for large corpora.
+	bundle, err := newZipBundleBuilder(now, s.maxExportBundleBytes())
 	if err != nil {
 		return exportBundleOutput{}, err
 	}
@@ -309,17 +309,35 @@ func (s *Service) signDownloadToken(claims downloadTokenClaims) (string, error) 
 }
 
 func (s *Service) verifyDownloadToken(raw string) (downloadTokenClaims, error) {
-	if s == nil || len(s.signingKey) == 0 {
+	if s == nil || (len(s.signingKey) == 0 && len(s.verifyKeys) == 0) {
 		return downloadTokenClaims{}, apperror.ErrForbidden
 	}
 	parts := strings.Split(strings.TrimSpace(raw), ".")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return downloadTokenClaims{}, apperror.ErrForbidden
 	}
-	mac := cryptoagile.NewHMAC(cryptoagile.DefaultProfile(), s.signingKey)
-	_, _ = mac.Write([]byte(parts[0]))
-	expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	if !hmac.Equal([]byte(parts[1]), []byte(expectedSig)) {
+	profile := cryptoagile.DefaultProfile()
+	matched := false
+	verifyWith := func(key []byte) bool {
+		if len(key) == 0 {
+			return false
+		}
+		mac := cryptoagile.NewHMAC(profile, key)
+		_, _ = mac.Write([]byte(parts[0]))
+		expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+		return hmac.Equal([]byte(parts[1]), []byte(expectedSig))
+	}
+	if verifyWith(s.signingKey) {
+		matched = true
+	} else {
+		for _, key := range s.verifyKeys {
+			if verifyWith(key) {
+				matched = true
+				break
+			}
+		}
+	}
+	if !matched {
 		return downloadTokenClaims{}, apperror.ErrForbidden
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
@@ -331,6 +349,13 @@ func (s *Service) verifyDownloadToken(raw string) (downloadTokenClaims, error) {
 		return downloadTokenClaims{}, apperror.ErrForbidden
 	}
 	return claims, nil
+}
+
+func (s *Service) maxExportBundleBytes() int64 {
+	if s != nil && s.maxExportBundleSize > 0 {
+		return s.maxExportBundleSize
+	}
+	return DefaultMaxExportBundleBytes
 }
 
 type streamObjectPutter interface {
@@ -354,32 +379,38 @@ func (s *Service) storeExportBundle(ctx context.Context, objectKey, tempPath str
 }
 
 type countingWriter struct {
-	w io.Writer
-	n int64
+	w     io.Writer
+	n     int64
+	limit int64
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
+	if c.limit > 0 && c.n+int64(len(p)) > c.limit {
+		return 0, fmt.Errorf("%w: compressed archive exceeds %d bytes", ErrExportBundleTooLarge, c.limit)
+	}
 	n, err := c.w.Write(p)
 	c.n += int64(n)
 	return n, err
 }
 
 type zipBundleBuilder struct {
-	profile      cryptoagile.Profile
-	file         *os.File
-	path         string
-	bundleHasher hash.Hash
-	counter      *countingWriter
-	zw           *zip.Writer
-	modTime      time.Time
-	entries      []manifestEntry
-	seen         map[string]struct{}
-	closed       bool
-	bundleDigest string
-	bundleSize   int64
+	profile           cryptoagile.Profile
+	file              *os.File
+	path              string
+	bundleHasher      hash.Hash
+	counter           *countingWriter
+	zw                *zip.Writer
+	modTime           time.Time
+	entries           []manifestEntry
+	seen              map[string]struct{}
+	closed            bool
+	bundleDigest      string
+	bundleSize        int64
+	maxBytes          int64
+	uncompressedBytes int64
 }
 
-func newZipBundleBuilder(modified time.Time) (*zipBundleBuilder, error) {
+func newZipBundleBuilder(modified time.Time, maxBytes int64) (*zipBundleBuilder, error) {
 	tmpFile, err := os.CreateTemp("", "ediscovery-*.zip")
 	if err != nil {
 		return nil, fmt.Errorf("create temp ediscovery zip: %w", err)
@@ -392,7 +423,7 @@ func newZipBundleBuilder(modified time.Time) (*zipBundleBuilder, error) {
 	}
 	profile := cryptoagile.DefaultProfile()
 	bundleHasher := cryptoagile.NewHash(profile)
-	counter := &countingWriter{w: io.MultiWriter(tmpFile, bundleHasher)}
+	counter := &countingWriter{w: io.MultiWriter(tmpFile, bundleHasher), limit: maxBytes}
 	b := &zipBundleBuilder{
 		profile:      profile,
 		file:         tmpFile,
@@ -402,6 +433,7 @@ func newZipBundleBuilder(modified time.Time) (*zipBundleBuilder, error) {
 		modTime:      modified.UTC(),
 		entries:      make([]manifestEntry, 0, 16),
 		seen:         map[string]struct{}{},
+		maxBytes:     maxBytes,
 	}
 	b.zw = zip.NewWriter(counter)
 	return b, nil
@@ -437,6 +469,9 @@ func (b *zipBundleBuilder) recordEntry(actual string, sizeBytes int64, digest st
 }
 
 func (b *zipBundleBuilder) writeBytes(name string, data []byte) (string, error) {
+	if b.maxBytes > 0 && b.uncompressedBytes+int64(len(data)) > b.maxBytes {
+		return "", fmt.Errorf("%w: uncompressed payload exceeds %d bytes", ErrExportBundleTooLarge, b.maxBytes)
+	}
 	actual := b.uniquePath(name)
 	writer, err := b.zw.CreateHeader(&zip.FileHeader{
 		Name:     actual,
@@ -449,6 +484,7 @@ func (b *zipBundleBuilder) writeBytes(name string, data []byte) (string, error) 
 	if _, err := writer.Write(data); err != nil {
 		return "", err
 	}
+	b.uncompressedBytes += int64(len(data))
 	digest := cryptoagile.DigestHex(b.profile, data)
 	b.recordEntry(actual, int64(len(data)), digest)
 	return digest, nil
@@ -465,10 +501,23 @@ func (b *zipBundleBuilder) writeStream(name string, src io.Reader) (string, erro
 		return "", err
 	}
 	hasher := cryptoagile.NewHash(b.profile)
-	written, err := io.Copy(io.MultiWriter(writer, hasher), src)
+	reader := src
+	var remaining int64
+	if b.maxBytes > 0 {
+		remaining = b.maxBytes - b.uncompressedBytes
+		if remaining < 0 {
+			return "", fmt.Errorf("%w: uncompressed payload exceeds %d bytes", ErrExportBundleTooLarge, b.maxBytes)
+		}
+		reader = io.LimitReader(src, remaining+1)
+	}
+	written, err := io.Copy(io.MultiWriter(writer, hasher), reader)
 	if err != nil {
 		return "", err
 	}
+	if b.maxBytes > 0 && written > remaining {
+		return "", fmt.Errorf("%w: uncompressed payload exceeds %d bytes", ErrExportBundleTooLarge, b.maxBytes)
+	}
+	b.uncompressedBytes += written
 	digest := hex.EncodeToString(hasher.Sum(nil))
 	b.recordEntry(actual, written, digest)
 	return digest, nil

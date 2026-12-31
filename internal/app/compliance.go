@@ -75,6 +75,32 @@ func activeSigningSecret(auth config.AuthConfig) string {
 	return auth.APIKeyPepper
 }
 
+// allSigningSecrets returns every configured signing secret (active + retired
+// verification keys) so eDiscovery download tokens remain valid across
+// JWT_SIGNING_KEYS rotations until their short DownloadTTL expires.
+func allSigningSecrets(auth config.AuthConfig) []string {
+	seen := make(map[string]struct{}, len(auth.SigningKeys)+1)
+	out := make([]string, 0, len(auth.SigningKeys)+1)
+	add := func(secret string) {
+		s := strings.TrimSpace(secret)
+		if s == "" {
+			return
+		}
+		if _, dup := seen[s]; dup {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	for _, entry := range auth.SigningKeys {
+		if _, secret, ok := strings.Cut(entry, ":"); ok {
+			add(secret)
+		}
+	}
+	add(auth.APIKeyPepper)
+	return out
+}
+
 // NewLegalHoldGuard bridges *legalhold.Service to ingestion.LegalHoldGuard
 // so callers (such as cmd/worker) can enforce legal holds without coupling
 // ingestion directly to internal/legalhold.

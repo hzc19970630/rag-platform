@@ -19,11 +19,14 @@ import (
 // Service owns B33 access review campaigns, hygiene findings, immediate
 // revocations, and tenant-scoped permission exports.
 type Service struct {
-	db                *gorm.DB
-	authz             *authz.Service
-	now               func() time.Time
-	hasFolderACLTable atomic.Bool
-	hasSCIMTokenTable atomic.Bool
+	db                      *gorm.DB
+	authz                   *authz.Service
+	now                     func() time.Time
+	hasFolderACLTable       atomic.Bool
+	hasSCIMTokenTable       atomic.Bool
+	hasDeptTable            atomic.Bool
+	hasDeptMemberTable      atomic.Bool
+	hasSCIMGroupMemberTable atomic.Bool
 }
 
 const sqlInBatchSize = 500
@@ -555,6 +558,69 @@ func (s *Service) isSelfAccessItemTx(tx *gorm.DB, tenantID string, item models.A
 		return false, nil
 	}
 	switch item.SubjectType {
+	case SubjectFolderACL:
+		pType, pID := parseFolderACLSubject(item.SubjectID)
+		pID = strings.TrimSpace(pID)
+		if pID == "" {
+			return false, nil
+		}
+		switch pType {
+		case models.FolderACLPrincipalDepartment:
+			if !s.hasTable(tx, &s.hasDeptMemberTable, &models.DepartmentMember{}) {
+				return false, nil
+			}
+			var memberships []models.DepartmentMember
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Select("department_id").
+				Where("user_id = ?", subjectID).
+				Find(&memberships).Error; err != nil {
+				return false, fmt.Errorf("load reviewer department memberships: %w", err)
+			}
+			if len(memberships) == 0 {
+				return false, nil
+			}
+			directIDs := make([]string, 0, len(memberships))
+			for _, m := range memberships {
+				if m.DepartmentID == pID {
+					return true, nil
+				}
+				if m.DepartmentID != "" {
+					directIDs = append(directIDs, m.DepartmentID)
+				}
+			}
+			if len(directIDs) == 0 || !s.hasTable(tx, &s.hasDeptTable, &models.Department{}) {
+				return false, nil
+			}
+			var depts []models.Department
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Select("id", "path").
+				Where("id IN ?", directIDs).
+				Find(&depts).Error; err != nil {
+				return false, fmt.Errorf("load reviewer departments: %w", err)
+			}
+			for _, dept := range depts {
+				for _, seg := range strings.Split(dept.Path, "/") {
+					if seg == pID {
+						return true, nil
+					}
+				}
+			}
+			return false, nil
+		case models.FolderACLPrincipalGroup:
+			if !s.hasTable(tx, &s.hasSCIMGroupMemberTable, &models.SCIMGroupMember{}) {
+				return false, nil
+			}
+			var count int64
+			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.SCIMGroupMember{}).
+				Where("group_id = ? AND user_id = ?", pID, subjectID).
+				Limit(1).
+				Count(&count).Error; err != nil {
+				return false, fmt.Errorf("check reviewer scim group membership: %w", err)
+			}
+			return count > 0, nil
+		default:
+			return false, nil
+		}
 	case SubjectAPIKey:
 		var row models.APIKey
 		if err := tenantdb.MustScoped(tx, tenantID).Select("created_by").Where("id = ?", item.SubjectID).First(&row).Error; err != nil {

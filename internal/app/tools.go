@@ -164,6 +164,7 @@ func tableAgentResult(answer *ingestion.TableAskResult, knowledgeBaseID string) 
 	if answer.Value != nil {
 		lines = append(lines, fmt.Sprintf("value=%v", *answer.Value))
 	}
+	isGrouped := len(answer.GroupBy) > 0
 	evidence := make([]agenttools.Evidence, 0, minInt(len(answer.Rows), 20))
 	for index, row := range answer.Rows {
 		line := rowLine(row)
@@ -171,12 +172,21 @@ func tableAgentResult(answer *ingestion.TableAskResult, knowledgeBaseID string) 
 		if index >= 20 {
 			continue
 		}
-		evidence = append(evidence, agenttools.Evidence{
+		ev := agenttools.Evidence{
 			Text: line, DocumentID: answer.DocumentID, KnowledgeBaseID: knowledgeBaseID,
 			TableAssetID: answer.AssetID, Sheet: answer.Sheet,
-			RowStart: row.RowNumber, RowEnd: row.RowNumber,
-			SourcePath: fmt.Sprintf("sheet:%s!row:%d", answer.Sheet, row.RowNumber),
-		})
+		}
+		if isGrouped {
+			// Grouped aggregate rows carry display rank, not a physical spreadsheet row number.
+			ev.SourcePath = fmt.Sprintf("sheet:%s!group:%d", answer.Sheet, index+1)
+		} else if row.RowNumber > 0 {
+			ev.RowStart = row.RowNumber
+			ev.RowEnd = row.RowNumber
+			ev.SourcePath = fmt.Sprintf("sheet:%s!row:%d", answer.Sheet, row.RowNumber)
+		} else {
+			ev.SourcePath = "sheet:" + answer.Sheet
+		}
+		evidence = append(evidence, ev)
 	}
 	if len(evidence) == 0 && answer.Value != nil {
 		evidence = append(evidence, agenttools.Evidence{

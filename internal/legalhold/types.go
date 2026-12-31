@@ -25,9 +25,10 @@ const (
 	ExportStatusFailed    = "FAILED"
 	ExportStatusExpired   = "EXPIRED"
 
-	DefaultDownloadTTL = 5 * time.Minute
-	DefaultExportTTL   = 24 * time.Hour
-	MaxExportDocuments = 1000
+	DefaultDownloadTTL          = 5 * time.Minute
+	DefaultExportTTL            = 24 * time.Hour
+	MaxExportDocuments          = 1000
+	DefaultMaxExportBundleBytes = 512 << 20 // 512 MiB cap per eDiscovery archive
 )
 
 // ObjectStore is the narrow storage port needed by eDiscovery export assembly
@@ -46,11 +47,13 @@ type ExportPublisher interface {
 
 type Options struct {
 	DownloadSigningKey                string
+	DownloadVerifyKeys                []string
 	RequireExplicitDownloadSigningKey bool
 	DownloadTTL                       time.Duration
 	ExportTTL                         time.Duration
 	DefaultRetDays                    int
 	MaxExportDocs                     int
+	MaxExportBundleBytes              int64
 }
 
 type CreateHoldInput struct {

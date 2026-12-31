@@ -338,7 +338,7 @@ func TestEDiscoveryTempFileStreamingCASAndExpireContinuesOnError(t *testing.T) {
 	}
 
 	// Verify zipBundleBuilder creates a real temp file on disk and cleanup removes it.
-	zb, err := newZipBundleBuilder(f.now)
+	zb, err := newZipBundleBuilder(f.now, DefaultMaxExportBundleBytes)
 	if err != nil {
 		t.Fatalf("newZipBundleBuilder: %v", err)
 	}
@@ -646,7 +646,7 @@ func TestRequireExplicitDownloadSigningKeyAndTempZipPermissions(t *testing.T) {
 	}
 
 	// 3. Temp ZIP file created by newZipBundleBuilder enforces 0600 permissions and cleans up.
-	zb, err := newZipBundleBuilder(f.now)
+	zb, err := newZipBundleBuilder(f.now, DefaultMaxExportBundleBytes)
 	if err != nil {
 		t.Fatalf("newZipBundleBuilder: %v", err)
 	}
@@ -714,5 +714,61 @@ func TestGuardedObjectStorePutReaderForwardsFallsBackAndEnforcesLegalHold(t *tes
 	}
 	if got, err := f.objects.Get(ctx, fbKey); err != nil || !bytes.Equal(got, fbBody) {
 		t.Fatalf("fallback stored bytes = (%q, %v), want %q", string(got), err, string(fbBody))
+	}
+}
+
+func TestDownloadTokenSurvivesKeyRotationAndExportBundleSizeCapEnforced(t *testing.T) {
+	f := newHoldFixture(t)
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	// 1. Issue a download token signed with oldKey, then verify via rotated service
+	//    carrying newKey as active DownloadSigningKey and oldKey in DownloadVerifyKeys.
+	oldSvc := NewService(f.db, f.authz, f.objects, f.pub, Options{
+		DownloadSigningKey: "old-signing-key-0123456789abcdef",
+	})
+	oldSvc.now = func() time.Time { return f.now }
+	exp, err := oldSvc.CreateExport(ctx, ownerA, CreateExportInput{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("CreateExport: %v", err)
+	}
+	if err := oldSvc.ProcessExport(ctx, "tenant-a", exp.ID); err != nil {
+		t.Fatalf("ProcessExport: %v", err)
+	}
+	link, err := oldSvc.IssueDownloadLink(ctx, ownerA, exp.ID)
+	if err != nil {
+		t.Fatalf("IssueDownloadLink: %v", err)
+	}
+
+	rotatedSvc := NewService(f.db, f.authz, f.objects, f.pub, Options{
+		DownloadSigningKey: "new-signing-key-fedcba9876543210",
+		DownloadVerifyKeys: []string{"old-signing-key-0123456789abcdef"},
+	})
+	rotatedSvc.now = func() time.Time { return f.now }
+	_, token, ok := strings.Cut(link.DownloadURL, "token=")
+	if !ok || token == "" {
+		t.Fatalf("DownloadURL missing token: %q", link.DownloadURL)
+	}
+	dl, err := rotatedSvc.OpenExportDownload(ctx, ownerA, exp.ID, token)
+	if err != nil {
+		t.Fatalf("OpenExportDownload with rotated key failed: %v", err)
+	}
+	_ = dl.Body.Close()
+
+	// 2. zipBundleBuilder fails fast with ErrExportBundleTooLarge when cumulative
+	//    uncompressed or streamed payload exceeds MaxExportBundleBytes.
+	capped, err := newZipBundleBuilder(f.now, 64)
+	if err != nil {
+		t.Fatalf("newZipBundleBuilder: %v", err)
+	}
+	defer capped.cleanup()
+	if _, err := capped.writeBytes("a.txt", bytes.Repeat([]byte("a"), 40)); err != nil {
+		t.Fatalf("writeBytes within cap failed: %v", err)
+	}
+	if _, err := capped.writeBytes("b.txt", bytes.Repeat([]byte("b"), 40)); !errors.Is(err, ErrExportBundleTooLarge) {
+		t.Fatalf("writeBytes over cap = %v, want ErrExportBundleTooLarge", err)
+	}
+	if _, err := capped.writeStream("c.bin", bytes.NewReader(bytes.Repeat([]byte("c"), 40))); !errors.Is(err, ErrExportBundleTooLarge) {
+		t.Fatalf("writeStream over cap = %v, want ErrExportBundleTooLarge", err)
 	}
 }

@@ -379,4 +379,27 @@ func TestRuntimeSplitBrainFencingPreventsStaleOwnerCommit(t *testing.T) {
 	if row.Status != InboxProcessing || row.LeaseOwner != "worker-b" || row.LastError != "" {
 		t.Fatalf("stale workerA mutated worker-b inbox row: %+v", row)
 	}
+
+	// Stale workerA StartFenced and FailAndFinish must return ErrLeaseLost and
+	// never invoke stage.Start/stage.Fail or mutate worker-b's inbox row.
+	fencedStage := &fakeStage{}
+	if err := workerA.StartFenced(context.Background(), "run:parse", fencedStage); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale StartFenced = %v, want ErrLeaseLost", err)
+	}
+	if fencedStage.started != 0 {
+		t.Fatalf("stale StartFenced invoked stage.Start despite lost lease: started=%d", fencedStage.started)
+	}
+	if err := workerA.FailAndFinish(context.Background(), "run:parse", fencedStage, "parser_error", "stale boom", errors.New("stale boom"), true); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale FailAndFinish(retain=true) = %v, want ErrLeaseLost", err)
+	}
+	if fencedStage.failed != 0 {
+		t.Fatalf("stale FailAndFinish invoked stage.Fail despite lost lease: failed=%d", fencedStage.failed)
+	}
+	if err := workerA.FailAndFinish(context.Background(), "run:parse", fencedStage, "parser_error", "stale terminal", errors.New("stale terminal"), false); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale FailAndFinish(retain=false) = %v, want ErrLeaseLost", err)
+	}
+	row = loadInbox(t, db, "run:parse")
+	if row.Status != InboxProcessing || row.LeaseOwner != "worker-b" || row.LastError != "" {
+		t.Fatalf("stale StartFenced/FailAndFinish mutated worker-b inbox row: %+v", row)
+	}
 }

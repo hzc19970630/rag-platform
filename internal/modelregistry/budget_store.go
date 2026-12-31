@@ -4,11 +4,44 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+// AtomicReserveRequest describes an atomic check-and-reserve operation for one
+// budget scope (tenant or knowledge base) against a shared reservation store.
+// MaxPendingTokens / MaxPendingCostUSD < 0 indicate no cap on that dimension.
+type AtomicReserveRequest struct {
+	TenantID          string
+	KnowledgeBaseID   string
+	RequestID         string
+	Operation         string
+	ReserveTokens     int64
+	ReserveCostUSD    float64
+	MaxPendingTokens  int64
+	MaxPendingCostUSD float64
+	TTL               time.Duration
+	Now               time.Time
+}
+
+// AtomicReserveResult reports whether an atomic reservation was admitted along
+// with the live pending totals observed inside the store.
+type AtomicReserveResult struct {
+	Admitted      bool
+	PendingTokens int64
+	PendingCost   float64
+}
+
+// AtomicBudgetReservationStore extends BudgetReservationStore with a single-RTT
+// atomic check-and-reserve operation (backed by Redis Lua) so multi-replica
+// deployments cannot overshoot hard budget caps via HGETALL -> HSET races.
+type AtomicBudgetReservationStore interface {
+	BudgetReservationStore
+	TryReserve(ctx context.Context, req AtomicReserveRequest) (AtomicReserveResult, error)
+}
 
 // BudgetReservationStore backs cross-replica in-flight budget reservations and
 // per-tenant RPM counters (for example via Redis). When nil on Registry, local
@@ -46,6 +79,7 @@ type redisBudgetReservationPayload struct {
 	Operation   string  `json:"op,omitempty"`
 	Tokens      int64   `json:"tokens"`
 	CostUSD     float64 `json:"costUsd"`
+	CostMicros  int64   `json:"costMicros,omitempty"`
 	ExpiresAtMS int64   `json:"expiresAtMs"`
 }
 
@@ -70,6 +104,61 @@ if cur < want then
 	redis.call("PEXPIRE", KEYS[1], want)
 end
 return 1
+`)
+
+var redisTryReserveBudgetScript = redis.NewScript(`
+local key = KEYS[1]
+local reqID = ARGV[1]
+local payload = ARGV[2]
+local keyTTLMS = tonumber(ARGV[3])
+local nowMS = tonumber(ARGV[4])
+local reserveTokens = tonumber(ARGV[5])
+local reserveCostMicros = tonumber(ARGV[6])
+local maxPendingTokens = tonumber(ARGV[7])
+local maxPendingCostMicros = tonumber(ARGV[8])
+
+local raw = redis.call("HGETALL", key)
+local activeTokens = 0
+local activeCostMicros = 0
+local expired = {}
+for i = 1, #raw, 2 do
+	local field = raw[i]
+	local val = raw[i + 1]
+	local ok, decoded = pcall(cjson.decode, val)
+	if (not ok) or (type(decoded) ~= "table") or ((tonumber(decoded["expiresAtMs"]) or 0) <= nowMS) then
+		table.insert(expired, field)
+	elseif field ~= reqID then
+		activeTokens = activeTokens + (tonumber(decoded["tokens"]) or 0)
+		local cm = tonumber(decoded["costMicros"])
+		if cm == nil then
+			cm = math.floor(((tonumber(decoded["costUsd"]) or 0) * 1000000) + 0.5)
+		end
+		activeCostMicros = activeCostMicros + cm
+	end
+end
+if #expired > 0 then
+	for i = 1, #expired, 1000 do
+		local last = i + 999
+		if last > #expired then
+			last = #expired
+		end
+		redis.call("HDEL", key, unpack(expired, i, last))
+	end
+end
+
+if (maxPendingTokens >= 0 and activeTokens >= maxPendingTokens) or (maxPendingCostMicros >= 0 and activeCostMicros >= maxPendingCostMicros) then
+	return {0, activeTokens, activeCostMicros}
+end
+
+if reqID ~= "" and (reserveTokens > 0 or reserveCostMicros > 0) then
+	redis.call("HSET", key, reqID, payload)
+	local cur = redis.call("PTTL", key)
+	if cur < keyTTLMS then
+		redis.call("PEXPIRE", key, keyTTLMS)
+	end
+	return {1, activeTokens + reserveTokens, activeCostMicros + reserveCostMicros}
+end
+return {1, activeTokens, activeCostMicros}
 `)
 
 var redisConsumeRPMScript = redis.NewScript(`
@@ -118,6 +207,69 @@ func (s *RedisBudgetStore) PendingUsage(ctx context.Context, tenantID, kbID stri
 	return tokens, roundUSD(cost), nil
 }
 
+func usdToMicros(usd float64) int64 {
+	if usd <= 0 {
+		return 0
+	}
+	return int64(math.Round(usd * 1_000_000))
+}
+
+func (s *RedisBudgetStore) TryReserve(ctx context.Context, req AtomicReserveRequest) (AtomicReserveResult, error) {
+	if s == nil || s.client == nil {
+		return AtomicReserveResult{Admitted: true}, nil
+	}
+	ttl := req.TTL
+	if ttl <= 0 {
+		ttl = 2 * time.Minute
+	}
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	reqID := strings.TrimSpace(req.RequestID)
+	costMicros := usdToMicros(roundUSD(req.ReserveCostUSD))
+	payload, err := json.Marshal(redisBudgetReservationPayload{
+		Operation:   strings.TrimSpace(req.Operation),
+		Tokens:      req.ReserveTokens,
+		CostUSD:     roundUSD(req.ReserveCostUSD),
+		CostMicros:  costMicros,
+		ExpiresAtMS: now.UTC().Add(ttl).UnixMilli(),
+	})
+	if err != nil {
+		return AtomicReserveResult{}, fmt.Errorf("marshal atomic budget reservation: %w", err)
+	}
+	maxTok := req.MaxPendingTokens
+	maxCostMicros := int64(-1)
+	if req.MaxPendingCostUSD >= 0 {
+		maxCostMicros = usdToMicros(roundUSD(req.MaxPendingCostUSD))
+	}
+	keyTTLMS := (ttl + 30*time.Second).Milliseconds()
+	vals, err := redisTryReserveBudgetScript.Run(
+		ctx,
+		s.client,
+		[]string{s.reservationKey(req.TenantID, req.KnowledgeBaseID)},
+		reqID,
+		string(payload),
+		keyTTLMS,
+		now.UTC().UnixMilli(),
+		req.ReserveTokens,
+		costMicros,
+		maxTok,
+		maxCostMicros,
+	).Int64Slice()
+	if err != nil {
+		return AtomicReserveResult{}, fmt.Errorf("redis atomic try-reserve budget: %w", err)
+	}
+	if len(vals) < 3 {
+		return AtomicReserveResult{}, fmt.Errorf("redis atomic try-reserve budget: unexpected reply length %d", len(vals))
+	}
+	return AtomicReserveResult{
+		Admitted:      vals[0] == 1,
+		PendingTokens: vals[1],
+		PendingCost:   roundUSD(float64(vals[2]) / 1_000_000.0),
+	}, nil
+}
+
 func (s *RedisBudgetStore) Reserve(ctx context.Context, tenantID, kbID, requestID, operation string, tokens int64, costUSD float64, ttl time.Duration, now time.Time) error {
 	if s == nil || s.client == nil {
 		return nil
@@ -129,10 +281,12 @@ func (s *RedisBudgetStore) Reserve(ctx context.Context, tenantID, kbID, requestI
 	if ttl <= 0 {
 		ttl = 2 * time.Minute
 	}
+	rounded := roundUSD(costUSD)
 	payload, err := json.Marshal(redisBudgetReservationPayload{
 		Operation:   strings.TrimSpace(operation),
 		Tokens:      tokens,
-		CostUSD:     roundUSD(costUSD),
+		CostUSD:     rounded,
+		CostMicros:  usdToMicros(rounded),
 		ExpiresAtMS: now.UTC().Add(ttl).UnixMilli(),
 	})
 	if err != nil {

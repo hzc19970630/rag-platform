@@ -867,4 +867,24 @@ func TestPostgresFTSSearcherSQLiteCJKAndWildcardEscaping(t *testing.T) {
 	if !reflect.DeepEqual(matchedIDs, []string{"c-literal"}) {
 		t.Fatalf("wildcard escaping failed: matched %v, want [c-literal] only", matchedIDs)
 	}
+
+	// Mixed query combining a standalone 2-char CJK word ("预算") with a >=3-rune
+	// CJK word ("不存在架构") must recall chunks matching "预算" via bounded fallback
+	// while keeping the primary pg_trgm query free of 2-char LIKE patterns.
+	mixedHits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "预算 不存在架构", TopK: 5,
+	})
+	if err != nil {
+		t.Fatalf("mixed standalone 2-char + 3-char CJK query failed: %v", err)
+	}
+	if len(mixedHits) != 1 || mixedHits[0].ChunkID != "c-partial" || mixedHits[0].Score <= 0 {
+		t.Fatalf("mixed query = %+v, want [c-partial] via standalone 2-char fallback", mixedHits)
+	}
+	// Verify standaloneShortCJKTerms ignores substrings of >=3-rune terms.
+	if got := standaloneShortCJKTerms([]string{"数据库", "数据", "据库"}); len(got) != 0 {
+		t.Fatalf("substrings of >=3-rune terms must not trigger fallback, got %v", got)
+	}
+	if got := standaloneShortCJKTerms([]string{"预算", "知识库架构", "知识库"}); !reflect.DeepEqual(got, []string{"预算"}) {
+		t.Fatalf("standaloneShortCJKTerms = %v, want [预算]", got)
+	}
 }

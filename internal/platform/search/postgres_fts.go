@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -99,68 +100,90 @@ func (s *PostgresFTSSearcher) SearchKeyword(ctx context.Context, request ports.R
 		return nil, nil
 	}
 
+	cjkTerms = boundFTSCJKTerms(cjkTerms, maxPostgresFTSCJKTerms)
 	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatch("c.content", latinTerms, cjkTerms)
 
-	var extraFilters strings.Builder
-	args := make([]any, 0, len(scoreArgs)+len(matchArgs)+len(folderArgs)+8)
-	args = append(args, scoreArgs...)
-	args = append(args, request.TenantID, kbIDs, status.EvidenceReady, status.EvidenceReady)
-	args = append(args, matchArgs...)
+	runChunkQuery := func(whereExpr string, whereArgs []any) ([]ports.Hit, error) {
+		var extraFilters strings.Builder
+		args := make([]any, 0, len(scoreArgs)+len(whereArgs)+len(folderArgs)+8)
+		args = append(args, scoreArgs...)
+		args = append(args, request.TenantID, kbIDs, status.EvidenceReady, status.EvidenceReady)
+		args = append(args, whereArgs...)
 
-	if folderClause != "" {
-		extraFilters.WriteString("\n  AND ")
-		extraFilters.WriteString(folderClause)
-		args = append(args, folderArgs...)
-	}
-	tagIDs := uniqueNonEmptyStrings(request.TagIDs)
-	if len(tagIDs) > 0 {
-		extraFilters.WriteString(postgresFTSTagFilter)
-		args = append(args, request.TenantID, tagIDs, len(tagIDs))
-	}
-	args = append(args, request.TopK)
-
-	query := fmt.Sprintf(postgresFTSChunkQueryTemplate, scoreExpr, matchExpr, extraFilters.String())
-
-	var hits []ports.Hit
-	err := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
-		rows, err := tx.Raw(query, args...).Rows()
-		if err != nil {
-			return fmt.Errorf("postgres_fts recall: %w", err)
+		if folderClause != "" {
+			extraFilters.WriteString("\n  AND ")
+			extraFilters.WriteString(folderClause)
+			args = append(args, folderArgs...)
 		}
-		defer rows.Close()
-
-		rank := 0
-		for rows.Next() {
-			var hit ports.Hit
-			if err := rows.Scan(
-				&hit.ChunkID,
-				&hit.ChunkRevision,
-				&hit.DocumentID,
-				&hit.DocumentVersionID,
-				&hit.KnowledgeBaseID,
-				&hit.ParentID,
-				&hit.Ordinal,
-				&hit.Content,
-				&hit.ContentHash,
-				&hit.HeadingPath,
-				&hit.PageNumber,
-				&hit.SourcePath,
-				&hit.Score,
-			); err != nil {
-				return fmt.Errorf("scan postgres_fts hit: %w", err)
-			}
-			if request.Threshold > 0 && hit.Score < request.Threshold {
-				continue
-			}
-			rank++
-			hit.Rank = rank
-			hit.Channel = ports.ChannelKeyword
-			hits = append(hits, hit)
+		tagIDs := uniqueNonEmptyStrings(request.TagIDs)
+		if len(tagIDs) > 0 {
+			extraFilters.WriteString(postgresFTSTagFilter)
+			args = append(args, request.TenantID, tagIDs, len(tagIDs))
 		}
-		return rows.Err()
-	})
+		args = append(args, request.TopK)
+
+		query := fmt.Sprintf(postgresFTSChunkQueryTemplate, scoreExpr, whereExpr, extraFilters.String())
+
+		var out []ports.Hit
+		err := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
+			rows, err := tx.Raw(query, args...).Rows()
+			if err != nil {
+				return fmt.Errorf("postgres_fts recall: %w", err)
+			}
+			defer rows.Close()
+
+			rank := 0
+			for rows.Next() {
+				var hit ports.Hit
+				if err := rows.Scan(
+					&hit.ChunkID,
+					&hit.ChunkRevision,
+					&hit.DocumentID,
+					&hit.DocumentVersionID,
+					&hit.KnowledgeBaseID,
+					&hit.ParentID,
+					&hit.Ordinal,
+					&hit.Content,
+					&hit.ContentHash,
+					&hit.HeadingPath,
+					&hit.PageNumber,
+					&hit.SourcePath,
+					&hit.Score,
+				); err != nil {
+					return fmt.Errorf("scan postgres_fts hit: %w", err)
+				}
+				if request.Threshold > 0 && hit.Score < request.Threshold {
+					continue
+				}
+				rank++
+				hit.Rank = rank
+				hit.Channel = ports.ChannelKeyword
+				out = append(out, hit)
+			}
+			return rows.Err()
+		})
+		return out, err
+	}
+
+	hits, err := runChunkQuery(matchExpr, matchArgs)
 	if err != nil {
 		return nil, err
+	}
+	// Primary query omits 2-char CJK LIKE terms from WHERE whenever any >=3-rune
+	// CJK term is present so PostgreSQL stays on the pg_trgm GIN index. When the
+	// primary recall underfills TopK and independent 2-char CJK words (not
+	// substrings of any >=3-rune term, e.g. "预算" in "预算 知识库架构") were
+	// dropped, run one bounded fallback scoped to the same tenant/KB/ACL/tags
+	// and merge by exact full-query score.
+	if len(hits) < request.TopK {
+		if shortFallback := standaloneShortCJKTerms(cjkTerms); len(shortFallback) > 0 {
+			_, _, fbMatchExpr, fbMatchArgs := buildFTSScoreAndMatch("c.content", nil, shortFallback)
+			fbHits, fbErr := runChunkQuery(fbMatchExpr, fbMatchArgs)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			hits = mergeChunkHits(hits, fbHits, request.TopK)
+		}
 	}
 	return hits, nil
 }
@@ -179,34 +202,50 @@ func (s *PostgresFTSSearcher) SearchKnowledgeKeyword(ctx context.Context, tenant
 		return nil, fmt.Errorf("knowledge postgres_fts recall: database is not configured")
 	}
 
+	cjkTerms = boundFTSCJKTerms(cjkTerms, maxPostgresFTSCJKTerms)
 	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatch("k.content", latinTerms, cjkTerms)
 
-	args := make([]any, 0, len(scoreArgs)+len(matchArgs)+5)
-	args = append(args, scoreArgs...)
-	args = append(args, tenantID, kbID, status.Published)
-	args = append(args, matchArgs...)
-	args = append(args, limit)
+	runKnowledgeQuery := func(whereExpr string, whereArgs []any) ([]KnowledgeKeywordHit, error) {
+		args := make([]any, 0, len(scoreArgs)+len(whereArgs)+5)
+		args = append(args, scoreArgs...)
+		args = append(args, tenantID, kbID, status.Published)
+		args = append(args, whereArgs...)
+		args = append(args, limit)
 
-	sqlQuery := fmt.Sprintf(postgresFTSKnowledgeQueryTemplate, scoreExpr, matchExpr)
+		sqlQuery := fmt.Sprintf(postgresFTSKnowledgeQueryTemplate, scoreExpr, whereExpr)
 
-	var hits []KnowledgeKeywordHit
-	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
-		rows, err := tx.Raw(sqlQuery, args...).Rows()
-		if err != nil {
-			return fmt.Errorf("knowledge postgres_fts recall: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var hit KnowledgeKeywordHit
-			if err := rows.Scan(&hit.PageID, &hit.VersionID, &hit.KnowledgeBaseID, &hit.Title, &hit.Content, &hit.Score); err != nil {
-				return fmt.Errorf("scan knowledge postgres_fts hit: %w", err)
+		var out []KnowledgeKeywordHit
+		err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			rows, err := tx.Raw(sqlQuery, args...).Rows()
+			if err != nil {
+				return fmt.Errorf("knowledge postgres_fts recall: %w", err)
 			}
-			hits = append(hits, hit)
-		}
-		return rows.Err()
-	})
+			defer rows.Close()
+			for rows.Next() {
+				var hit KnowledgeKeywordHit
+				if err := rows.Scan(&hit.PageID, &hit.VersionID, &hit.KnowledgeBaseID, &hit.Title, &hit.Content, &hit.Score); err != nil {
+					return fmt.Errorf("scan knowledge postgres_fts hit: %w", err)
+				}
+				out = append(out, hit)
+			}
+			return rows.Err()
+		})
+		return out, err
+	}
+
+	hits, err := runKnowledgeQuery(matchExpr, matchArgs)
 	if err != nil {
 		return nil, err
+	}
+	if len(hits) < limit {
+		if shortFallback := standaloneShortCJKTerms(cjkTerms); len(shortFallback) > 0 {
+			_, _, fbMatchExpr, fbMatchArgs := buildFTSScoreAndMatch("k.content", nil, shortFallback)
+			fbHits, fbErr := runKnowledgeQuery(fbMatchExpr, fbMatchArgs)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			hits = mergeKnowledgeHits(hits, fbHits, limit)
+		}
 	}
 	return hits, nil
 }
@@ -499,4 +538,96 @@ func uniqueNonEmptyStrings(values []string) []string {
 		out = append(out, trimmed)
 	}
 	return out
+}
+
+// standaloneShortCJKTerms returns <3-rune CJK terms that were omitted from the
+// primary pg_trgm WHERE clause because at least one >=3-rune CJK term was also
+// present, excluding short terms that are already substrings of a >=3-rune term.
+func standaloneShortCJKTerms(cjkTerms []string) []string {
+	var indexable, short []string
+	for _, term := range cjkTerms {
+		if utf8.RuneCountInString(term) >= 3 {
+			indexable = append(indexable, term)
+		} else {
+			short = append(short, term)
+		}
+	}
+	if len(indexable) == 0 || len(short) == 0 {
+		return nil
+	}
+	var standalone []string
+	for _, s := range short {
+		covered := false
+		for _, longTerm := range indexable {
+			if strings.Contains(longTerm, s) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			standalone = append(standalone, s)
+		}
+	}
+	return standalone
+}
+
+func mergeChunkHits(primary, fallback []ports.Hit, limit int) []ports.Hit {
+	if len(fallback) == 0 {
+		return primary
+	}
+	seen := make(map[string]struct{}, len(primary)+len(fallback))
+	merged := make([]ports.Hit, 0, len(primary)+len(fallback))
+	for _, h := range primary {
+		seen[h.ChunkID] = struct{}{}
+		merged = append(merged, h)
+	}
+	for _, h := range fallback {
+		if _, dup := seen[h.ChunkID]; dup {
+			continue
+		}
+		seen[h.ChunkID] = struct{}{}
+		merged = append(merged, h)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Score != merged[j].Score {
+			return merged[i].Score > merged[j].Score
+		}
+		return merged[i].ChunkID < merged[j].ChunkID
+	})
+	if limit > 0 && len(merged) > limit {
+		merged = merged[:limit]
+	}
+	for i := range merged {
+		merged[i].Rank = i + 1
+	}
+	return merged
+}
+
+func mergeKnowledgeHits(primary, fallback []KnowledgeKeywordHit, limit int) []KnowledgeKeywordHit {
+	if len(fallback) == 0 {
+		return primary
+	}
+	seen := make(map[string]struct{}, len(primary)+len(fallback))
+	merged := make([]KnowledgeKeywordHit, 0, len(primary)+len(fallback))
+	for _, h := range primary {
+		seen[h.PageID] = struct{}{}
+		merged = append(merged, h)
+	}
+	for _, h := range fallback {
+		if _, dup := seen[h.PageID]; dup {
+			continue
+		}
+		seen[h.PageID] = struct{}{}
+		merged = append(merged, h)
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Score != merged[j].Score {
+			return merged[i].Score > merged[j].Score
+		}
+		return merged[i].PageID < merged[j].PageID
+	})
+	if limit > 0 && len(merged) > limit {
+		merged = merged[:limit]
+	}
+	return merged
 }

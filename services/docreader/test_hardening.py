@@ -1391,6 +1391,42 @@ class DocreaderHardeningTests(unittest.TestCase):
             for _ in held_spool:
                 shared.SPOOL_SEMAPHORE.release()
 
+    def test_healthz_and_readyz_reflect_stalled_producers(self):
+        import json as _json
+        import urllib.error
+        import urllib.request
+
+        server = docreader_main.http.server.ThreadingHTTPServer(("127.0.0.1", 0), docreader_main.HealthHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        prev_stalled = docreader_main._STALLED_PRODUCERS
+        try:
+            port = server.server_address[1]
+            # Saturating SPOOL_CONCURRENCY makes /readyz return 503 while /healthz stays 200.
+            with docreader_main._STALLED_LOCK:
+                docreader_main._STALLED_PRODUCERS = docreader_main.SPOOL_CONCURRENCY
+            with self.assertRaises(urllib.error.HTTPError) as ready_err:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/readyz", timeout=3)
+            self.assertEqual(ready_err.exception.code, 503)
+            self.assertEqual(_json.loads(ready_err.exception.read().decode("utf-8"))["status"], "not_ready")
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+
+            # Reaching MAX_STALLED_PRODUCERS makes /healthz return 503 unhealthy so K8s restarts the pod.
+            with docreader_main._STALLED_LOCK:
+                docreader_main._STALLED_PRODUCERS = docreader_main.MAX_STALLED_PRODUCERS
+            with self.assertRaises(urllib.error.HTTPError) as live_err:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3)
+            self.assertEqual(live_err.exception.code, 503)
+            self.assertEqual(_json.loads(live_err.exception.read().decode("utf-8"))["status"], "unhealthy")
+        finally:
+            with docreader_main._STALLED_LOCK:
+                docreader_main._STALLED_PRODUCERS = prev_stalled
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

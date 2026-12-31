@@ -164,3 +164,34 @@ func TestVectorFilteredRecallTemplateHasNoCTEBarrier(t *testing.T) {
 		t.Fatalf("placeholder count %d does not match %d bound vars: %s", maxPlaceholder, len(tx.Statement.Vars), statement)
 	}
 }
+
+type fakeSQLStateErr struct {
+	state string
+	msg   string
+}
+
+func (e fakeSQLStateErr) Error() string    { return e.msg }
+func (e fakeSQLStateErr) SQLState() string { return e.state }
+
+func TestDedupeVectorStringsAndIterativeScanCompatDetection(t *testing.T) {
+	got := dedupeVectorStrings([]string{" tag-a ", "", "tag-b", "tag-a", "   ", "tag-c"})
+	want := []string{"tag-a", "tag-b", "tag-c"}
+	if len(got) != len(want) {
+		t.Fatalf("dedupeVectorStrings len = %d, want %d (%v)", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("dedupeVectorStrings[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	if !isUnrecognizedConfigParam(fakeSQLStateErr{state: "42704", msg: `ERROR: unrecognized configuration parameter "hnsw.iterative_scan"`}) {
+		t.Fatalf("expected SQLSTATE 42704 to be recognized as unsupported iterative_scan")
+	}
+	if !isUnrecognizedConfigParam(fmt.Errorf(`unrecognized configuration parameter "hnsw.iterative_scan"`)) {
+		t.Fatalf("expected unrecognized configuration parameter message to match")
+	}
+	if isUnrecognizedConfigParam(fmt.Errorf(`near "SET": syntax error`)) {
+		t.Fatalf("SQLite syntax error must NOT be treated as unrecognized configuration parameter")
+	}
+}

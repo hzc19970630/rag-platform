@@ -286,3 +286,60 @@ func TestDepartmentSubtreeMoveAndAPIKeyGuard(t *testing.T) {
 		t.Fatalf("descendant leaf not rewritten by set-based UPDATE: want path=%q depth=4, got path=%q depth=%d", wantLeafPath, gotLeaf.Path, gotLeaf.Depth)
 	}
 }
+
+func TestSCIMGroupRenameDetachesStaleDepartmentMembers(t *testing.T) {
+	svc, db, _ := setupDepartmentFixture(t)
+	ctx := context.Background()
+	ownerA := authz.Principal{TenantID: "tenant-a", SubjectID: "owner-a", CredentialType: "session"}
+	scimP := SCIMPrincipal{TenantID: "tenant-a", TokenID: "tok-1", ActorID: "scim:tok-1"}
+
+	// Create two departments bound to distinct external_group_keys.
+	oldDept, err := svc.CreateDepartment(ctx, ownerA, DepartmentCreateInput{Name: "Old Team", ExternalGroupKey: "team-old"})
+	if err != nil {
+		t.Fatalf("create oldDept: %v", err)
+	}
+	newDept, err := svc.CreateDepartment(ctx, ownerA, DepartmentCreateInput{Name: "New Team", ExternalGroupKey: "team-new"})
+	if err != nil {
+		t.Fatalf("create newDept: %v", err)
+	}
+	// Seed a manual member on oldDept to confirm manual assignments are never wiped.
+	if _, err := svc.AddDepartmentMembers(ctx, ownerA, oldDept.ID, []string{"owner-a"}); err != nil {
+		t.Fatalf("add manual member: %v", err)
+	}
+	// Provision SCIM group matching oldDept with u-mem-a.
+	grp, err := svc.CreateSCIMGroup(ctx, scimP, SCIMGroupInput{
+		DisplayName: "team-old",
+		MemberIDs:   []string{"u-mem-a"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSCIMGroup: %v", err)
+	}
+	var cnt int64
+	db.Model(&models.DepartmentMember{}).Where("department_id = ? AND user_id = ? AND source = ?", oldDept.ID, "u-mem-a", models.DepartmentSourceSCIM).Count(&cnt)
+	if cnt != 1 {
+		t.Fatalf("expected u-mem-a synced into oldDept, got %d", cnt)
+	}
+
+	// Rename SCIM group from team-old -> team-new.
+	if _, err := svc.ReplaceSCIMGroup(ctx, scimP, grp.ID, SCIMGroupInput{
+		DisplayName: "team-new",
+		MemberIDs:   []string{"u-mem-a"},
+	}); err != nil {
+		t.Fatalf("ReplaceSCIMGroup rename: %v", err)
+	}
+
+	// u-mem-a must be detached from oldDept (scim), attached to newDept (scim),
+	// and owner-a's manual membership on oldDept must remain intact!
+	db.Model(&models.DepartmentMember{}).Where("department_id = ? AND user_id = ?", oldDept.ID, "u-mem-a").Count(&cnt)
+	if cnt != 0 {
+		t.Fatalf("expected stale SCIM member removed from oldDept after group rename, got %d", cnt)
+	}
+	db.Model(&models.DepartmentMember{}).Where("department_id = ? AND user_id = ? AND source = ?", newDept.ID, "u-mem-a", models.DepartmentSourceSCIM).Count(&cnt)
+	if cnt != 1 {
+		t.Fatalf("expected u-mem-a synced into newDept after group rename, got %d", cnt)
+	}
+	db.Model(&models.DepartmentMember{}).Where("department_id = ? AND user_id = ? AND source = ?", oldDept.ID, "owner-a", models.DepartmentSourceManual).Count(&cnt)
+	if cnt != 1 {
+		t.Fatalf("manual member on oldDept must survive SCIM group rename, got %d", cnt)
+	}
+}

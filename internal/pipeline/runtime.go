@@ -15,6 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ErrLeaseRetained tells the queue handler that a failed attempt deliberately
@@ -168,9 +169,44 @@ func retainFailedInbox(ctx context.Context, db *gorm.DB, key, owner, message str
 	return run(db.WithContext(ctx))
 }
 
+func (r *Runtime) verifyLeaseTx(tx *gorm.DB, ctx context.Context, key, owner string) error {
+	if owner == "" || key == "" {
+		return nil
+	}
+	query := tx.Model(&models.TaskInbox{})
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+		query = tenantdb.MustScoped(tx, tenantID).Model(&models.TaskInbox{})
+	}
+	query = query.Where("idempotency_key = ? AND status = ? AND lease_owner = ?", key, InboxProcessing, owner)
+	if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+		query = query.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var row models.TaskInbox
+	if err := query.Select("idempotency_key").Take(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrLeaseLost
+		}
+		return err
+	}
+	return nil
+}
+
 func (r *Runtime) Start(ctx context.Context, stage Stage) error {
 	now := time.Now()
 	return r.inTx(ctx, func(tx *gorm.DB) error {
+		return stage.Start(tx, now)
+	})
+}
+
+// StartFenced transitions the stage to processing while verifying inside the
+// same transaction that this runtime still owns the inbox lease for key.
+func (r *Runtime) StartFenced(ctx context.Context, key string, stage Stage) error {
+	now := time.Now()
+	owner := r.owner.Peek()
+	return r.inTx(ctx, func(tx *gorm.DB) error {
+		if err := r.verifyLeaseTx(tx, ctx, key, owner); err != nil {
+			return err
+		}
 		return stage.Start(tx, now)
 	})
 }
@@ -230,6 +266,54 @@ func (r *Runtime) Fail(ctx context.Context, stage Stage, code, message string) e
 	now := time.Now()
 	return r.inTx(ctx, func(tx *gorm.DB) error {
 		return stage.Fail(tx, code, message, now)
+	})
+}
+
+// FailAndFinish atomically records a stage failure and settles or retains the
+// task_inbox row in a single transaction fenced by lease_owner. If another
+// worker took ownership of the lease, the transaction rolls back with
+// ErrLeaseLost so the stale attempt cannot clobber the active worker's rows.
+func (r *Runtime) FailAndFinish(ctx context.Context, key string, stage Stage, code, message string, processErr error, retain bool) error {
+	now := time.Now()
+	owner := r.owner.Peek()
+	return r.inTx(ctx, func(tx *gorm.DB) error {
+		if err := r.verifyLeaseTx(tx, ctx, key, owner); err != nil {
+			return err
+		}
+		if err := stage.Fail(tx, code, message, now); err != nil {
+			return err
+		}
+		var inboxQuery *gorm.DB
+		if tenantID, ok := tenantdb.TenantFrom(ctx); ok && tenantID != "" {
+			inboxQuery = tenantdb.MustScoped(tx, tenantID).Model(&models.TaskInbox{})
+		} else {
+			inboxQuery = tx.Model(&models.TaskInbox{})
+		}
+		var values map[string]any
+		if retain {
+			inboxQuery = inboxQuery.Where("idempotency_key = ? AND status = ?", key, InboxProcessing)
+			errMsg := message
+			if processErr != nil {
+				errMsg = processErr.Error()
+			}
+			values = map[string]any{
+				"status": InboxFailed, "last_error": errMsg, "updated_at": now,
+			}
+		} else {
+			inboxQuery = inboxQuery.Where("idempotency_key = ?", key)
+			values = inboxFinishValues(InboxFailed, processErr, now)
+		}
+		if owner != "" {
+			inboxQuery = inboxQuery.Where("lease_owner = ?", owner)
+		}
+		res := inboxQuery.Updates(values)
+		if res.Error != nil {
+			return res.Error
+		}
+		if owner != "" && res.RowsAffected == 0 {
+			return ErrLeaseLost
+		}
+		return nil
 	})
 }
 
