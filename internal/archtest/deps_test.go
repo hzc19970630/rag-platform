@@ -1,6 +1,12 @@
 package archtest
 
-import "testing"
+import (
+	"bytes"
+	"encoding/json"
+	"os/exec"
+	"reflect"
+	"testing"
+)
 
 const module = "example.com/mod"
 
@@ -18,15 +24,33 @@ func TestCheckRejectsIllegalEdges(t *testing.T) {
 			rule:    RuleDomainConfig,
 		},
 		{
+			name:    "domain imports config subpackage",
+			pkg:     module + "/internal/conversation",
+			imports: []string{module + "/internal/config/sub"},
+			rule:    RuleDomainConfig,
+		},
+		{
 			name:    "domain imports composition root",
 			pkg:     module + "/internal/retrieval",
 			imports: []string{module + "/internal/app"},
 			rule:    RuleDomainComposition,
 		},
 		{
+			name:    "domain imports cmd package",
+			pkg:     module + "/internal/retrieval",
+			imports: []string{module + "/cmd/api"},
+			rule:    RuleDomainComposition,
+		},
+		{
 			name:    "domain imports provider adapter",
 			pkg:     module + "/internal/ingestion",
 			imports: []string{module + "/internal/platform/queue"},
+			rule:    RuleDomainAdapter,
+		},
+		{
+			name:    "domain imports provider adapter subpackage",
+			pkg:     module + "/internal/conversation",
+			imports: []string{module + "/internal/platform/search/es"},
 			rule:    RuleDomainAdapter,
 		},
 		{
@@ -57,6 +81,12 @@ func TestCheckRejectsIllegalEdges(t *testing.T) {
 			name:    "platform adapter imports transport",
 			pkg:     module + "/internal/platform/search",
 			imports: []string{module + "/internal/httpapi"},
+			rule:    RuleAdapterComposition,
+		},
+		{
+			name:    "platform adapter imports cmd package",
+			pkg:     module + "/internal/platform/search",
+			imports: []string{module + "/cmd/worker"},
 			rule:    RuleAdapterComposition,
 		},
 		{
@@ -137,6 +167,48 @@ func TestCheckRejectsIllegalEdges(t *testing.T) {
 			imports: []string{module + "/internal/authz"},
 			rule:    RuleContractsNoDomain,
 		},
+		{
+			name:    "new contracts subpackage imports internal package",
+			pkg:     module + "/contracts/events",
+			imports: []string{module + "/internal/status"},
+			rule:    RuleContractIsolation,
+		},
+		{
+			name:    "transport mcpserver imports persistence models",
+			pkg:     module + "/internal/transport/mcpserver",
+			imports: []string{module + "/internal/platform/persistence/models"},
+			rule:    RuleTransportModels,
+		},
+		{
+			name:    "transport mcpserver imports internal/app",
+			pkg:     module + "/internal/transport/mcpserver",
+			imports: []string{module + "/internal/app"},
+			rule:    RuleTransportApp,
+		},
+		{
+			name:    "domain imports search adapter",
+			pkg:     module + "/internal/conversation",
+			imports: []string{module + "/internal/platform/search"},
+			rule:    RuleDomainAdapter,
+		},
+		{
+			name:    "domain imports rerank adapter",
+			pkg:     module + "/internal/conversation",
+			imports: []string{module + "/internal/platform/rerank"},
+			rule:    RuleDomainAdapter,
+		},
+		{
+			name:    "domain imports tablehouse adapter",
+			pkg:     module + "/internal/tableqa",
+			imports: []string{module + "/internal/platform/tablehouse"},
+			rule:    RuleDomainAdapter,
+		},
+		{
+			name:    "config imports domain package",
+			pkg:     module + "/internal/config",
+			imports: []string{module + "/internal/ingestion"},
+			rule:    RuleConfigNoDomain,
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -151,9 +223,70 @@ func TestCheckRejectsIllegalEdges(t *testing.T) {
 	}
 }
 
+func TestLegacyDependencyAllowlistLocked(t *testing.T) {
+	want := []struct {
+		pkg  string
+		imp  string
+		rule string
+	}{
+		{"contracts/tasks", "internal/contracts/evidence", RuleContractIsolation},
+		{"internal/transport/views", "internal/platform/persistence/models", RuleTransportModels},
+		{"internal/retrieval", "internal/platform/search", RuleDomainAdapter},
+		{"internal/knowledgeprojection", "internal/platform/search", RuleDomainAdapter},
+		{"internal/knowledgebase", "internal/config", RuleDomainConfig},
+		{"internal/config", "internal/retrieval", RuleConfigNoDomain},
+	}
+	got := make([]struct {
+		pkg  string
+		imp  string
+		rule string
+	}, 0, len(LegacyDependencyAllowlist))
+	for _, entry := range LegacyDependencyAllowlist {
+		got = append(got, struct {
+			pkg  string
+			imp  string
+			rule string
+		}{entry.Package, entry.Import, entry.Rule})
+		violations := CheckStrict(module, []Package{{
+			ImportPath: module + "/" + entry.Package,
+			Imports:    []string{module + "/" + entry.Import},
+		}})
+		if len(violations) != 1 || violations[0].Rule != entry.Rule {
+			t.Fatalf("legacy allowlist entry %+v does not match strict rule: got %#v", entry, violations)
+		}
+		if len(Check(module, []Package{{
+			ImportPath: module + "/" + entry.Package,
+			Imports:    []string{module + "/" + entry.Import},
+		}})) != 0 {
+			t.Fatalf("Check must allow frozen legacy entry %+v", entry)
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LegacyDependencyAllowlist drifted:\ngot:  %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestFindStaleLegacyDependencies(t *testing.T) {
+	var allPresent []Package
+	for _, entry := range LegacyDependencyAllowlist {
+		allPresent = append(allPresent, Package{
+			ImportPath: module + "/" + entry.Package,
+			Imports:    []string{module + "/" + entry.Import},
+		})
+	}
+	if stale := FindStaleLegacyDependencies(module, allPresent); len(stale) != 0 {
+		t.Fatalf("expected 0 stale entries when all present, got %#v", stale)
+	}
+	partial := allPresent[1:]
+	stale := FindStaleLegacyDependencies(module, partial)
+	if len(stale) != 1 || stale[0].Package != LegacyDependencyAllowlist[0].Package {
+		t.Fatalf("expected first legacy entry to be stale, got %#v", stale)
+	}
+}
+
 func TestCheckAllowsPortAndSharedEdges(t *testing.T) {
 	packages := []Package{
-		{ImportPath: module + "/internal/knowledgebase", Imports: []string{module + "/internal/config"}},
+		{ImportPath: module + "/internal/config", Imports: []string{module + "/internal/configschema"}},
 		{ImportPath: module + "/internal/retrieval", Imports: []string{module + "/internal/contracts/metrics", module + "/internal/platform/persistence/models"}},
 		{ImportPath: module + "/internal/platform/llm", Imports: []string{module + "/internal/contracts/model"}},
 		{ImportPath: module + "/internal/platform/evidenceindex", Imports: []string{module + "/internal/contracts/ports"}},
@@ -175,18 +308,51 @@ func TestCheckAllowsPortAndSharedEdges(t *testing.T) {
 			module + "/internal/transport/views",
 			module + "/internal/knowledgebase",
 		}},
-		{ImportPath: module + "/internal/transport/views", Imports: []string{
-			module + "/contracts/httpapi",
-			module + "/internal/knowledgebase",
-			module + "/internal/platform/persistence/models",
-		}},
 		{ImportPath: module + "/cmd/api", Imports: []string{
 			module + "/internal/app",
 			module + "/internal/httpapi",
 			module + "/internal/platform/persistence/models",
 		}},
 	}
-	if violations := Check(module, packages); len(violations) != 0 {
-		t.Fatalf("unexpected violations: %#v", violations)
+	if violations := CheckStrict(module, packages); len(violations) != 0 {
+		t.Fatalf("unexpected strict violations: %#v", violations)
+	}
+}
+
+func TestRepositoryDependencies(t *testing.T) {
+	modCmd := exec.Command("go", "list", "-m", "-json")
+	modCmd.Dir = "../.."
+	modOut, err := modCmd.Output()
+	if err != nil {
+		t.Fatalf("go list -m -json: %v", err)
+	}
+	var mod struct {
+		Path string `json:"Path"`
+		Dir  string `json:"Dir"`
+	}
+	if err := json.Unmarshal(modOut, &mod); err != nil {
+		t.Fatalf("decode module json: %v", err)
+	}
+	listCmd := exec.Command("go", "list", "-json", "./...")
+	listCmd.Dir = mod.Dir
+	listOut, err := listCmd.Output()
+	if err != nil {
+		t.Fatalf("go list ./...: %v", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(listOut))
+	var packages []Package
+	for dec.More() {
+		var pkg Package
+		if err := dec.Decode(&pkg); err != nil {
+			t.Fatalf("decode package: %v", err)
+		}
+		packages = append(packages, pkg)
+	}
+	for _, v := range Check(mod.Path, packages) {
+		t.Errorf("%s imports %s: %s", v.Package, v.Import, v.Rule)
+	}
+	for _, stale := range FindStaleLegacyDependencies(mod.Path, packages) {
+		t.Errorf("stale legacy dependency allowlist entry %s -> %s (%s): remove it and tighten TestLegacyDependencyAllowlistLocked",
+			stale.Package, stale.Import, stale.Rule)
 	}
 }

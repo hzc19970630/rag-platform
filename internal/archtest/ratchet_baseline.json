@@ -1,0 +1,26 @@
+{
+  "prod_has_table_calls": 81,
+  "long_prod_functions_over_120": 118,
+  "gorm_importing_packages": 42,
+  "models_importing_packages": 37,
+  "transport_views_models_files": 8,
+  "max_file_lines": {
+    "internal/modelregistry/budgets.go": 2678,
+    "contracts/httpapi/types.go": 2477,
+    "internal/platform/docreader/external_parser.go": 2190,
+    "internal/conversation/answer.go": 1440,
+    "internal/platform/tenantdb/inject.go": 1413,
+    "internal/platform/search/opensearch.go": 1413,
+    "internal/datasource/acl_mapping.go": 1391,
+    "internal/identity/mfa_service.go": 1362,
+    "internal/datasource/worker.go": 1261,
+    "internal/retrieval/service.go": 1221,
+    "internal/embeddingmigration/service.go": 1212,
+    "services/tablehouse/main.py": 2507,
+    "sdk/typescript/src/client.ts": 1250,
+    "web/src/components/MarkdownAnswer.tsx": 905,
+    "web/src/features/documents/KbDocumentsTab.tsx": 827,
+    "web/src/features/admin/LegalHoldsTab.tsx": 645,
+    "web/src/features/admin/ComplianceHardeningTab.tsx": 550
+  }
+}
