@@ -24,6 +24,7 @@ import (
 
 const (
 	defaultMigrationDir       = "migrations/postgres"
+	defaultSearchBackend      = "paradedb"
 	defaultMigrateLockTimeout = 60 * time.Second
 	defaultPingAttemptTimeout = 5 * time.Second
 )
@@ -31,6 +32,31 @@ const (
 // migrationAdvisoryLockKey is an arbitrary stable key ("rag_mig") shared by
 // every migrator process. PostgreSQL scopes advisory locks to the database.
 const migrationAdvisoryLockKey int64 = 0x7261675F6D6967
+
+// legacyMigrationChecksums records historical SHA-256 checksums for migrations
+// whose schema result stayed identical while being hardened for online
+// execution (such as adding CONCURRENTLY to index builds). Databases that
+// already applied the original release remain compatible on upgrade and -check.
+var legacyMigrationChecksums = map[string][]string{
+	"0062_projection_and_query_indexes": {
+		"52c872f989849b5d91a82c2ad2d8f4d5113df769ea82d50e9e25e7a9e41cacfe",
+	},
+	"0063_postgres_fts_indexes": {
+		"4ef1ae70c8be0be38fa2ef398f0abef3203a0a1cf7718b5c556b13f9a78d68b7",
+	},
+}
+
+func checksumMatches(version, stored, current string) bool {
+	if stored == current {
+		return true
+	}
+	for _, legacy := range legacyMigrationChecksums[version] {
+		if stored == legacy {
+			return true
+		}
+	}
+	return false
+}
 
 func main() {
 	checkOnly := flag.Bool("check", false, "verify applied migrations match the SQL files without applying anything")
@@ -118,6 +144,7 @@ func rollbackMigration(ctx context.Context, database *sql.DB, directory, version
 		return fmt.Errorf("read down migration %s: %w", version, err)
 	}
 	sqlText := string(sqlBytes)
+	backend := searchBackend()
 	if requiresNonTransactional(sqlText) {
 		conn, err := database.Conn(ctx)
 		if err != nil {
@@ -129,7 +156,7 @@ func rollbackMigration(ctx context.Context, database *sql.DB, directory, version
 			_, _ = conn.ExecContext(resetCtx, "RESET ALL")
 			_ = conn.Close()
 		}()
-		statements := splitSQLStatements(sqlText)
+		statements, _ := filterStatementsForSearchBackend(sqlText, backend, version, logger)
 		for idx, stmt := range statements {
 			if _, err := conn.ExecContext(ctx, stmt); err != nil {
 				return fmt.Errorf("execute non-transactional rollback %s (statement %d): %w", version, idx+1, err)
@@ -141,13 +168,23 @@ func rollbackMigration(ctx context.Context, database *sql.DB, directory, version
 		logger.Info("migration_rolled_back", "version", version, "transactional", false)
 		return nil
 	}
+	statements, skipped := filterStatementsForSearchBackend(sqlText, backend, version, logger)
 	transaction, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin rollback %s: %w", version, err)
 	}
-	if _, err := transaction.ExecContext(ctx, sqlText); err != nil {
-		_ = transaction.Rollback()
-		return fmt.Errorf("execute rollback %s: %w", version, err)
+	if skipped == 0 {
+		if _, err := transaction.ExecContext(ctx, sqlText); err != nil {
+			_ = transaction.Rollback()
+			return fmt.Errorf("execute rollback %s: %w", version, err)
+		}
+	} else {
+		for idx, stmt := range statements {
+			if _, err := transaction.ExecContext(ctx, stmt); err != nil {
+				_ = transaction.Rollback()
+				return fmt.Errorf("execute rollback %s (statement %d): %w", version, idx+1, err)
+			}
+		}
 	}
 	if _, err := transaction.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = $1", version); err != nil {
 		_ = transaction.Rollback()
@@ -272,7 +309,7 @@ func checkMigrations(ctx context.Context, database *sql.DB, directory string, lo
 		if !exists {
 			return fmt.Errorf("migration %s is not applied", file.version)
 		}
-		if stored != "" && stored != file.checksum {
+		if stored != "" && !checksumMatches(file.version, stored, file.checksum) {
 			return fmt.Errorf("migration %s checksum mismatch: applied %s, file %s", file.version, stored, file.checksum)
 		}
 		logger.Info("migration_skipped", "version", file.version)
@@ -335,7 +372,7 @@ func runMigrations(ctx context.Context, database *sql.DB, directory string, logg
 	for _, file := range files {
 		stored, exists := applied[file.version]
 		if !exists {
-			if err := applyMigration(ctx, database, file); err != nil {
+			if err := applyMigrationWithLogger(ctx, database, file, logger); err != nil {
 				return err
 			}
 			logger.Info("migration_applied", "version", file.version)
@@ -350,7 +387,7 @@ func runMigrations(ctx context.Context, database *sql.DB, directory string, logg
 			logger.Info("migration_checksum_recorded", "version", file.version)
 			continue
 		}
-		if stored != file.checksum {
+		if !checksumMatches(file.version, stored, file.checksum) {
 			return fmt.Errorf("migration %s checksum mismatch: applied %s, file %s", file.version, stored, file.checksum)
 		}
 		logger.Info("migration_skipped", "version", file.version)
@@ -359,21 +396,36 @@ func runMigrations(ctx context.Context, database *sql.DB, directory string, logg
 }
 
 func applyMigration(ctx context.Context, database *sql.DB, file migrationFile) error {
+	return applyMigrationWithLogger(ctx, database, file, nil)
+}
+
+func applyMigrationWithLogger(ctx context.Context, database *sql.DB, file migrationFile, logger *slog.Logger) error {
 	sqlBytes, err := os.ReadFile(file.path)
 	if err != nil {
 		return fmt.Errorf("read migration %s: %w", file.version, err)
 	}
 	sqlText := string(sqlBytes)
+	backend := searchBackend()
 	if requiresNonTransactional(sqlText) {
-		return applyNonTransactionalMigration(ctx, database, file, sqlText)
+		return applyNonTransactionalMigration(ctx, database, file, sqlText, backend, logger)
 	}
+	statements, skipped := filterStatementsForSearchBackend(sqlText, backend, file.version, logger)
 	transaction, err := database.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration %s: %w", file.version, err)
 	}
-	if _, err := transaction.ExecContext(ctx, sqlText); err != nil {
-		_ = transaction.Rollback()
-		return fmt.Errorf("execute migration %s: %w", file.version, err)
+	if skipped == 0 {
+		if _, err := transaction.ExecContext(ctx, sqlText); err != nil {
+			_ = transaction.Rollback()
+			return fmt.Errorf("execute migration %s: %w", file.version, err)
+		}
+	} else {
+		for idx, stmt := range statements {
+			if _, err := transaction.ExecContext(ctx, stmt); err != nil {
+				_ = transaction.Rollback()
+				return fmt.Errorf("execute migration %s (statement %d): %w", file.version, idx+1, err)
+			}
+		}
 	}
 	if _, err := transaction.ExecContext(ctx, "INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)", file.version, file.checksum); err != nil {
 		_ = transaction.Rollback()
@@ -385,7 +437,7 @@ func applyMigration(ctx context.Context, database *sql.DB, file migrationFile) e
 	return nil
 }
 
-func applyNonTransactionalMigration(ctx context.Context, database *sql.DB, file migrationFile, sqlText string) error {
+func applyNonTransactionalMigration(ctx context.Context, database *sql.DB, file migrationFile, sqlText, backend string, logger *slog.Logger) error {
 	conn, err := database.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection for non-transactional migration %s: %w", file.version, err)
@@ -396,10 +448,19 @@ func applyNonTransactionalMigration(ctx context.Context, database *sql.DB, file 
 		_, _ = conn.ExecContext(resetCtx, "RESET ALL")
 		_ = conn.Close()
 	}()
-	statements := splitSQLStatements(sqlText)
+	statements, _ := filterStatementsForSearchBackend(sqlText, backend, file.version, logger)
 	for idx, stmt := range statements {
+		isCreateConc, schemaName, indexName := extractConcurrentCreateIndexTarget(stmt)
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			if isCreateConc {
+				cleanupInvalidConcurrentIndex(ctx, conn, schemaName, indexName, logger)
+			}
 			return fmt.Errorf("execute non-transactional migration %s (statement %d): %w", file.version, idx+1, err)
+		}
+		if isCreateConc {
+			if err := verifyConcurrentIndexValid(ctx, conn, schemaName, indexName, logger); err != nil {
+				return fmt.Errorf("non-transactional migration %s (statement %d): %w", file.version, idx+1, err)
+			}
 		}
 	}
 	if _, err := conn.ExecContext(
@@ -410,6 +471,271 @@ func applyNonTransactionalMigration(ctx context.Context, database *sql.DB, file 
 		return fmt.Errorf("record migration %s: %w", file.version, err)
 	}
 	return nil
+}
+
+func searchBackend() string {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("SEARCH_BACKEND")))
+	if raw == "" {
+		return defaultSearchBackend
+	}
+	return raw
+}
+
+func filterStatementsForSearchBackend(sqlText, backend, version string, logger *slog.Logger) ([]string, int) {
+	statements := splitSQLStatements(sqlText)
+	if backend == defaultSearchBackend {
+		return statements, 0
+	}
+	kept := make([]string, 0, len(statements))
+	skipped := 0
+	for idx, stmt := range statements {
+		if requiresPGSearch(stmt) {
+			skipped++
+			if logger != nil {
+				logger.Info("migration_statement_skipped_search_backend",
+					"version", version,
+					"search_backend", backend,
+					"statement_index", idx+1,
+				)
+			}
+			continue
+		}
+		kept = append(kept, stmt)
+	}
+	return kept, skipped
+}
+
+type sqlToken struct {
+	kind   byte // 'i' = identifier/keyword, '.' = dot, 'o' = other
+	raw    string
+	quoted bool
+}
+
+// lexTopLevelSQL extracts SQL identifiers/keywords and dots while skipping
+// comments, single-quoted strings, and dollar-quoted bodies.
+func lexTopLevelSQL(sqlText string) []sqlToken {
+	tokens := make([]sqlToken, 0, 16)
+	for i := 0; i < len(sqlText); {
+		ch := sqlText[i]
+		switch {
+		case ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n':
+			i++
+		case ch == '-' && i+1 < len(sqlText) && sqlText[i+1] == '-':
+			i += 2
+			for i < len(sqlText) && sqlText[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < len(sqlText) && sqlText[i+1] == '*':
+			i = skipBlockComment(sqlText, i)
+		case ch == '\'':
+			tokens = append(tokens, sqlToken{kind: 'o'})
+			i = skipSingleQuoted(sqlText, i)
+		case ch == '"':
+			end := skipDoubleQuoted(sqlText, i)
+			inner := ""
+			if end > i+1 && sqlText[end-1] == '"' {
+				inner = strings.ReplaceAll(sqlText[i+1:end-1], `""`, `"`)
+			} else if end > i+1 {
+				inner = sqlText[i+1 : end]
+			}
+			tokens = append(tokens, sqlToken{kind: 'i', raw: inner, quoted: true})
+			i = end
+		case ch == '$':
+			if tag, ok := dollarQuoteTag(sqlText, i); ok {
+				tokens = append(tokens, sqlToken{kind: 'o'})
+				i = skipDollarQuoted(sqlText, i, tag)
+			} else {
+				tokens = append(tokens, sqlToken{kind: 'o'})
+				i++
+			}
+		case ch == '.':
+			tokens = append(tokens, sqlToken{kind: '.', raw: "."})
+			i++
+		case isSQLIdentStart(ch):
+			start := i
+			i++
+			for i < len(sqlText) && isSQLIdentPart(sqlText[i]) {
+				i++
+			}
+			if i < len(sqlText) && sqlText[i] == '\'' && i-start == 1 && (sqlText[start] == 'E' || sqlText[start] == 'e') {
+				tokens = append(tokens, sqlToken{kind: 'o'})
+				i = skipSingleQuoted(sqlText, i)
+				continue
+			}
+			tokens = append(tokens, sqlToken{kind: 'i', raw: sqlText[start:i]})
+		default:
+			tokens = append(tokens, sqlToken{kind: 'o'})
+			i++
+		}
+	}
+	return tokens
+}
+
+// requiresPGSearch reports whether a single SQL statement depends on the
+// ParadeDB pg_search extension (CREATE/DROP/ALTER EXTENSION pg_search,
+// USING bm25 indexes, or paradedb.<object> DDL/calls). Comments and string
+// literals are ignored so prose mentioning BM25/ParadeDB never triggers skips.
+func requiresPGSearch(stmt string) bool {
+	tokens := lexTopLevelSQL(stmt)
+	sawExtension := false
+	for i, tok := range tokens {
+		if tok.kind != 'i' {
+			continue
+		}
+		upper := strings.ToUpper(tok.raw)
+		if !tok.quoted && upper == "EXTENSION" {
+			sawExtension = true
+			continue
+		}
+		if sawExtension && upper == "PG_SEARCH" {
+			return true
+		}
+		if !tok.quoted && upper == "USING" && i+1 < len(tokens) && tokens[i+1].kind == 'i' && strings.EqualFold(tokens[i+1].raw, "bm25") {
+			return true
+		}
+		if upper == "PARADEDB" && i+1 < len(tokens) && tokens[i+1].kind == '.' {
+			return true
+		}
+	}
+	return false
+}
+
+// extractConcurrentCreateIndexTarget parses CREATE [UNIQUE] INDEX CONCURRENTLY
+// [IF NOT EXISTS] [schema.]index_name statements and returns the PostgreSQL
+// identifier-folded schema and index names (empty indexName for anonymous indexes).
+func extractConcurrentCreateIndexTarget(stmt string) (isCreateConcurrent bool, schemaName, indexName string) {
+	tokens := lexTopLevelSQL(stmt)
+	pos := 0
+	matchKeyword := func(kw string) bool {
+		if pos < len(tokens) && tokens[pos].kind == 'i' && !tokens[pos].quoted && strings.EqualFold(tokens[pos].raw, kw) {
+			pos++
+			return true
+		}
+		return false
+	}
+	if !matchKeyword("CREATE") {
+		return false, "", ""
+	}
+	_ = matchKeyword("UNIQUE")
+	if !matchKeyword("INDEX") || !matchKeyword("CONCURRENTLY") {
+		return false, "", ""
+	}
+	if matchKeyword("IF") {
+		if !matchKeyword("NOT") || !matchKeyword("EXISTS") {
+			return true, "", ""
+		}
+	}
+	if pos >= len(tokens) || tokens[pos].kind != 'i' {
+		return true, "", ""
+	}
+	if !tokens[pos].quoted && strings.EqualFold(tokens[pos].raw, "ON") {
+		return true, "", ""
+	}
+	foldIdent := func(tok sqlToken) string {
+		if tok.quoted {
+			return tok.raw
+		}
+		return strings.ToLower(tok.raw)
+	}
+	first := foldIdent(tokens[pos])
+	pos++
+	if pos+1 < len(tokens) && tokens[pos].kind == '.' && tokens[pos+1].kind == 'i' {
+		return true, first, foldIdent(tokens[pos+1])
+	}
+	return true, "", first
+}
+
+func quoteSQLIdent(ident string) string {
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+func formatQualifiedIndex(schemaName, indexName string) string {
+	if schemaName != "" {
+		return quoteSQLIdent(schemaName) + "." + quoteSQLIdent(indexName)
+	}
+	return quoteSQLIdent(indexName)
+}
+
+func verifyConcurrentIndexValid(ctx context.Context, conn *sql.Conn, schemaName, indexName string, logger *slog.Logger) error {
+	if indexName == "" {
+		var invSchema, invName string
+		err := conn.QueryRowContext(ctx, `
+SELECT n.nspname, c.relname
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = current_schema()
+  AND NOT i.indisvalid
+ORDER BY c.relname
+LIMIT 1`).Scan(&invSchema, &invName)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("check invalid concurrent indexes in current_schema(): %w", err)
+		}
+		qualified := formatQualifiedIndex(invSchema, invName)
+		dropStmt := "DROP INDEX CONCURRENTLY IF EXISTS " + qualified
+		if _, dropErr := conn.ExecContext(ctx, dropStmt); dropErr != nil {
+			return fmt.Errorf("concurrent index %s is invalid (indisvalid=false) and cleanup %q failed: %w", qualified, dropStmt, dropErr)
+		}
+		if logger != nil {
+			logger.Warn("migration_dropped_invalid_concurrent_index", "index", qualified)
+		}
+		return fmt.Errorf("concurrent index %s is invalid (indisvalid=false); dropped invalid index", qualified)
+	}
+
+	var valid bool
+	err := conn.QueryRowContext(ctx, `
+SELECT i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = COALESCE(NULLIF($1, ''), current_schema())
+  AND c.relname = $2`, schemaName, indexName).Scan(&valid)
+	qualified := formatQualifiedIndex(schemaName, indexName)
+	if err != nil {
+		return fmt.Errorf("verify concurrent index %s validity: %w", qualified, err)
+	}
+	if !valid {
+		dropStmt := "DROP INDEX CONCURRENTLY IF EXISTS " + qualified
+		if _, dropErr := conn.ExecContext(ctx, dropStmt); dropErr != nil {
+			return fmt.Errorf("concurrent index %s is invalid (indisvalid=false) and cleanup %q failed: %w", qualified, dropStmt, dropErr)
+		}
+		if logger != nil {
+			logger.Warn("migration_dropped_invalid_concurrent_index", "index", qualified)
+		}
+		return fmt.Errorf("concurrent index %s is invalid (indisvalid=false); dropped invalid index", qualified)
+	}
+	return nil
+}
+
+func cleanupInvalidConcurrentIndex(ctx context.Context, conn *sql.Conn, schemaName, indexName string, logger *slog.Logger) {
+	if indexName == "" {
+		return
+	}
+	cleanCtx := ctx
+	var cancel context.CancelFunc
+	if cleanCtx.Err() != nil {
+		cleanCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	var valid bool
+	err := conn.QueryRowContext(cleanCtx, `
+SELECT i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = COALESCE(NULLIF($1, ''), current_schema())
+  AND c.relname = $2`, schemaName, indexName).Scan(&valid)
+	if err != nil || valid {
+		return
+	}
+	qualified := formatQualifiedIndex(schemaName, indexName)
+	dropStmt := "DROP INDEX CONCURRENTLY IF EXISTS " + qualified
+	if _, dropErr := conn.ExecContext(cleanCtx, dropStmt); dropErr == nil && logger != nil {
+		logger.Warn("migration_dropped_invalid_concurrent_index", "index", qualified)
+	}
 }
 
 // requiresNonTransactional reports whether sqlText must execute outside a

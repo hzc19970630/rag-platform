@@ -28,16 +28,24 @@ if [ -s "$conf_file" ] && grep -q '^sentinel monitor ' "$conf_file" 2>/dev/null;
   exec valkey-sentinel "$conf_file"
 fi
 
+ping_master() {
+  if [ -n "${REDIS_PASSWORD:-}" ]; then
+    REDISCLI_AUTH="$REDIS_PASSWORD" valkey-cli -h "$master_host" -p "$master_port" ping 2>/dev/null | grep -q PONG
+  else
+    valkey-cli -h "$master_host" -p "$master_port" ping 2>/dev/null | grep -q PONG
+  fi
+}
+
 i=0
 while [ "$i" -lt 60 ]; do
-  if valkey-cli -h "$master_host" -p "$master_port" ping 2>/dev/null | grep -q PONG; then
+  if ping_master; then
     break
   fi
   i=$((i + 1))
   sleep 1
 done
 
-if ! valkey-cli -h "$master_host" -p "$master_port" ping 2>/dev/null | grep -q PONG; then
+if ! ping_master; then
   echo "Timed out waiting for ${master_host}:${master_port}" >&2
   exit 1
 fi
@@ -62,6 +70,7 @@ if [ -n "${REDIS_PASSWORD:-}" ]; then
 fi
 if [ -n "${REDIS_SENTINEL_PASSWORD:-}" ]; then
   echo "requirepass ${REDIS_SENTINEL_PASSWORD}" >> "$tmp_conf"
+  echo "sentinel sentinel-pass ${REDIS_SENTINEL_PASSWORD}" >> "$tmp_conf"
 fi
 
 mv "$tmp_conf" "$conf_file"

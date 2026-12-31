@@ -74,7 +74,15 @@ fi
 echo "Fail-fast negative checks passed"
 
 echo "== 4. security & contract invariants on rendered manifests"
-python3 - "${tmp_dir}/prod.yaml" "${tmp_dir}/airgap.yaml" "${tmp_dir}/bundled.yaml" <<'PY'
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1 || ! "${PYTHON_BIN}" -c 'import sys' >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+py_tmp_dir="${tmp_dir}"
+if command -v cygpath >/dev/null 2>&1; then
+  py_tmp_dir="$(cygpath -m "${tmp_dir}")"
+fi
+"${PYTHON_BIN}" - "${py_tmp_dir}/prod.yaml" "${py_tmp_dir}/airgap.yaml" "${py_tmp_dir}/bundled.yaml" <<'PY'
 import re, sys
 
 prod_raw = open(sys.argv[1], encoding="utf-8").read()
@@ -89,50 +97,77 @@ def find_doc(kind, name_suffix):
             return d
     raise AssertionError(f"missing {kind} ending with {name_suffix}")
 
-# 1) docreader Deployment: zero secretKeyRef, readOnlyRootFilesystem, non-root, drop ALL
+# 1) docreader Deployment: zero secretKeyRef, readOnlyRootFilesystem, non-root, drop ALL, preStop, headless Service
 docreader_dep = find_doc("Deployment", "-docreader")
 assert "secretKeyRef" not in docreader_dep, "docreader must NOT mount any Secret env vars"
 assert "readOnlyRootFilesystem: true" in docreader_dep
 assert "runAsNonRoot: true" in docreader_dep
 assert "- ALL" in docreader_dep
 assert "mountPath: /spool" in docreader_dep
+assert "preStop:" in docreader_dep, "docreader must configure lifecycle.preStop"
+assert "podAntiAffinity:" in docreader_dep, "prod docreader must configure podAntiAffinity"
 
-# 2) docreader NetworkPolicy: strict zero egress; api/worker/tablehouse block IMDS; worker allows health port
+docreader_headless = find_doc("Service", "-docreader-headless")
+assert "clusterIP: None" in docreader_headless, f"docreader-headless must be a headless Service\n{docreader_headless}"
+
+# 2) docreader NetworkPolicy: strict zero egress; api/worker/tablehouse block IPv4/IPv6 IMDS + ECS; worker allows health port
 docreader_np = find_doc("NetworkPolicy", "-docreader")
 assert re.search(r"(?m)^\s*egress:\s*\[\]\s*$", docreader_np), f"docreader NetworkPolicy must enforce egress: []\n{docreader_np}"
 for comp in ("-api", "-worker", "-tablehouse"):
     np_doc = find_doc("NetworkPolicy", comp)
-    assert "169.254.169.254/32" in np_doc, f"{comp} NetworkPolicy must exclude cloud IMDS 169.254.169.254/32\n{np_doc}"
+    for blocked_cidr in ("169.254.169.254/32", "169.254.170.2/32", "100.100.100.200/32", "fd00:ec2::254/128"):
+        assert blocked_cidr in np_doc, f"{comp} NetworkPolicy must exclude metadata CIDR {blocked_cidr}\n{np_doc}"
 worker_np = find_doc("NetworkPolicy", "-worker")
 assert re.search(r"(?m)^\s*port:\s*8081\s*$", worker_np), f"worker NetworkPolicy must allow worker health port 8081\n{worker_np}"
 
-# 2b) ConfigMap wires Pillar B search backend, Pillar C external parser, and rotation/tuning settings
+# 2b) ConfigMap wires Pillar B search backend, Pillar C external parser, headless docreader gRPC, and tuning settings
 cm = find_doc("ConfigMap", "-config")
-for key in ("SEARCH_BACKEND:", "EXTERNAL_PARSER_PROVIDER:", "AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY:", "KMS_VAULT_ALLOWED_KEYS:", "CHUNK_SIZE:", "UPLOAD_PART_SIZE_MB:", "LDAP_USER_FILTER:"):
+for key in (
+    "SEARCH_BACKEND:",
+    "EXTERNAL_PARSER_PROVIDER:",
+    "AUDIT_CHAIN_ALLOW_UNKEYED_LEGACY:",
+    "KMS_VAULT_ALLOWED_KEYS:",
+    "CHUNK_SIZE:",
+    "UPLOAD_PART_SIZE_MB:",
+    "LDAP_USER_FILTER:",
+    "EMBEDDING_BATCH_SIZE:",
+    "CHAT_TIMEOUT_SECONDS:",
+    "CHAT_MAX_TOKENS:",
+    "MIGRATE_LOCK_TIMEOUT_SECONDS:",
+):
     assert key in cm, f"ConfigMap missing {key}"
+assert "dns:///rag-prod-rag-platform-docreader-headless:50051" in cm, f"ConfigMap must use headless dns:/// docreader target\n{cm}"
+assert 'MCP_REMOTE_STATELESS: "true"' in cm, "ConfigMap must default MCP_REMOTE_STATELESS=true for multi-replica HA"
 
-# 3) tablehouse Deployment: least-privilege S3 secrets only
+# 3) tablehouse Deployment: least-privilege S3 secrets only, preStop, /readyz readinessProbe, podAntiAffinity
 tablehouse_dep = find_doc("Deployment", "-tablehouse")
 assert "S3_ACCESS_KEY" in tablehouse_dep and "S3_SECRET_KEY" in tablehouse_dep
 assert "DATABASE_URL" not in tablehouse_dep and "JWT_SIGNING_KEY" not in tablehouse_dep
+assert "preStop:" in tablehouse_dep, "tablehouse must configure lifecycle.preStop"
+assert "path: /readyz" in tablehouse_dep, "tablehouse readinessProbe must check /readyz"
+assert "podAntiAffinity:" in tablehouse_dep, "prod tablehouse must configure podAntiAffinity"
 
-# 4) api & worker Downward API POD_IP + METRICS_ADDR + WORKER_HEALTH_ADDR + preStop
+# 4) api & worker Downward API POD_IP + METRICS_ADDR + WORKER_HEALTH_ADDR + preStop + podAntiAffinity
 api_dep = find_doc("Deployment", "-api")
 assert "fieldPath: status.podIP" in api_dep
 assert '$(POD_IP):9091' in api_dep
 assert "path: /readyz" in api_dep and "path: /healthz" in api_dep
 assert "preStop:" in api_dep
+assert "podAntiAffinity:" in api_dep, "prod api must configure podAntiAffinity"
 
 worker_dep = find_doc("Deployment", "-worker")
 assert "fieldPath: status.podIP" in worker_dep
 assert '$(POD_IP):8081' in worker_dep
 assert '$(POD_IP):9091' in worker_dep
 assert "path: /readyz" in worker_dep and "path: /healthz" in worker_dep
+assert "podAntiAffinity:" in worker_dep, "prod worker must configure podAntiAffinity"
 
-# 5) migrate hook, PDBs, HPAs, Ingress SSE annotations, monitoring CRDs
+# 5) migrate hook passes SEARCH_BACKEND & MIGRATE_LOCK_TIMEOUT_SECONDS, PDBs, HPAs, Ingress SSE annotations, monitoring CRDs
 migrate_job = find_doc("Job", "-migrate")
 assert '"pre-install,pre-upgrade"' in migrate_job
 assert '"-10"' in migrate_job
+assert "name: SEARCH_BACKEND" in migrate_job, "migrate Job must pass SEARCH_BACKEND"
+assert "name: MIGRATE_LOCK_TIMEOUT_SECONDS" in migrate_job, "migrate Job must pass MIGRATE_LOCK_TIMEOUT_SECONDS"
 
 for comp in ("-api", "-worker", "-docreader", "-tablehouse"):
     find_doc("PodDisruptionBudget", comp)
@@ -149,9 +184,10 @@ find_doc("PrometheusRule", "rag-prod-rag-platform")
 assert "registry.intranet.local/rag-platform/api:" in airgap_raw
 assert 'OCR_OFFLINE_MODE: "only"' in airgap_raw
 
-# 7) Bundled profile uses digest-pinned valkey (never redis) and init-migrate-seed
+# 7) Bundled profile uses digest-pinned valkey (never redis), init-migrate-seed, and default MCP_REMOTE_STATELESS=true
 assert "valkey/valkey:8.1-alpine@sha256:" in bundled_raw
 assert "wait-db-migrate" in bundled_raw
+assert 'MCP_REMOTE_STATELESS: "true"' in bundled_raw, "default values.yaml must set app.mcp.remoteStateless=true"
 print("All Helm security & contract invariants verified")
 PY
 

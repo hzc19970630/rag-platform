@@ -33,7 +33,15 @@ old_api_image="rag-upgrade-drill/api:v0.1.0"
 new_api_image="rag-upgrade-drill/api:head"
 old_docreader_image="rag-upgrade-drill/docreader:v0.1.0"
 new_docreader_image="rag-upgrade-drill/docreader:head"
+new_tablehouse_image="rag-upgrade-drill/tablehouse:head"
 build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+head_version="head"
+# Set initial defaults so release.compose.yml interpolation succeeds even during
+# early cleanup or pre-build compose down calls.
+export RAG_VERSION="v0.1.0"
+export RAG_API_IMAGE="$old_api_image"
+export RAG_DOCREADER_IMAGE="$old_docreader_image"
+export RAG_TABLEHOUSE_IMAGE="$new_tablehouse_image"
 tmp_dir="$(mktemp -d)"
 override="$head_tree/deploy/docker-compose/upgrade-drill.compose.yml"
 env_file="$head_tree/.env"
@@ -202,7 +210,7 @@ trap on_exit EXIT
 finalize_report() {
   [[ "$report_written" == "1" ]] && return 0
   report_written=1
-  "$python_bin" - "$tmp_dir/report.jsonl" "$report" "${1:-passed}" "$project" "$old_api_image" "$new_api_image" "$old_docreader_image" "$new_docreader_image" <<'PY'
+  "$python_bin" - "$tmp_dir/report.jsonl" "$report" "${1:-passed}" "$project" "$old_api_image" "$new_api_image" "$old_docreader_image" "$new_docreader_image" "$new_tablehouse_image" "$head_version" <<'PY'
 import datetime, json, sys
 source, target, status = sys.argv[1], sys.argv[2], sys.argv[3]
 lines = []
@@ -218,11 +226,11 @@ document = {
     "generatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
     "status": status,
     "fromVersion": "v0.1.0",
-    "toVersion": "HEAD",
+    "toVersion": sys.argv[10],
     "project": sys.argv[4],
     "images": {
         "old": {"api": sys.argv[5], "docreader": sys.argv[7]},
-        "new": {"api": sys.argv[6], "docreader": sys.argv[8]},
+        "new": {"api": sys.argv[6], "docreader": sys.argv[8], "tablehouse": sys.argv[9]},
     },
     "info": info,
     "stages": stages,
@@ -257,23 +265,44 @@ git -c core.autocrlf=false worktree add --detach "$head_tree" HEAD >/dev/null \
   || fail "cannot create HEAD worktree"
 head_commit="$(git -C "$head_tree" rev-parse --short HEAD)"
 old_commit="$(git -C "$old_tree" rev-parse --short HEAD)"
+chart_version="$(sed -nE 's/^version:[[:space:]]*([^[:space:]#]+).*/\1/p' "$head_tree/deploy/helm/rag-platform/Chart.yaml" 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+if [[ -n "$chart_version" ]]; then
+  head_version="${chart_version}-head@${head_commit}"
+else
+  head_version="head@${head_commit}"
+fi
 record info oldCommit "$old_commit"
 record info newCommit "$head_commit"
+record info headVersion "$head_version"
 
 crlf_files=""
-for migration in "$head_tree"/migrations/postgres/003[1-6]_*.sql; do
-  if file "$migration" | grep -q 'CRLF'; then crlf_files="$crlf_files $migration"; fi
-done
-[[ -z "$crlf_files" ]] || fail "CRLF migration files would fail migrate -check: $crlf_files"
-down_missing=""
 shopt -s nullglob
-for version in 0028 0029 0030 0031 0032 0033 0034 0035 0036; do
-  matches=("$head_tree"/migrations/postgres/"$version"*.down.sql)
-  [[ ${#matches[@]} -gt 0 ]] || down_missing="$down_missing $version"
+for migration in "$head_tree"/migrations/postgres/*.sql; do
+  if "$python_bin" -c 'import sys; sys.exit(0 if b"\r\n" in open(sys.argv[1], "rb").read() else 1)' "$migration"; then
+    crlf_files="$crlf_files $migration"
+  fi
+done
+[[ -z "$crlf_files" ]] || fail "CRLF migration files would fail migrate -check:$crlf_files"
+
+down_missing=""
+latest_migration_num="0000"
+for migration in "$head_tree"/migrations/postgres/[0-9][0-9][0-9][0-9]_*.sql; do
+  [[ "$migration" == *.down.sql ]] && continue
+  base_name="$(basename "$migration")"
+  num="${base_name%%_*}"
+  if [[ "$num" > "$latest_migration_num" ]]; then
+    latest_migration_num="$num"
+  fi
+  if [[ $((10#$num)) -ge 28 ]]; then
+    down_file="${migration%.sql}.down.sql"
+    [[ -f "$down_file" ]] || down_missing="$down_missing $num"
+  fi
 done
 shopt -u nullglob
+[[ $((10#$latest_migration_num)) -ge 66 ]] || fail "expected HEAD migrations to include at least 0066, found latest=$latest_migration_num"
 [[ -z "$down_missing" ]] || fail "down migration missing:$down_missing"
-record info downMigrations "0028-0036 present; drill does not run down (expand-only rollback)"
+record info latestMigration "$latest_migration_num"
+record info downMigrations "0028-${latest_migration_num} present; drill does not run down (expand-only rollback)"
 
 cp "$head_tree/.env.example" "$env_file"
 cat >>"$env_file" <<EOF
@@ -307,20 +336,22 @@ compose down -v --remove-orphans >/dev/null 2>&1 || true
 stage_done
 
 step "build images (old and new)"
-export RAG_API_IMAGE="$old_api_image" RAG_DOCREADER_IMAGE="$old_docreader_image"
+export RAG_VERSION="v0.1.0" RAG_API_IMAGE="$old_api_image" RAG_DOCREADER_IMAGE="$old_docreader_image" RAG_TABLEHOUSE_IMAGE="$new_tablehouse_image"
 old_api_digest="$(build_image "$old_tree" "$old_api_image" Dockerfile v0.1.0)"
 old_docreader_digest="$(build_image "$old_tree" "$old_docreader_image" services/docreader/Dockerfile v0.1.0)"
-export RAG_API_IMAGE="$new_api_image" RAG_DOCREADER_IMAGE="$new_docreader_image"
-new_api_digest="$(build_image "$head_tree" "$new_api_image" Dockerfile "0.2.0-head@$head_commit")"
-new_docreader_digest="$(build_image "$head_tree" "$new_docreader_image" services/docreader/Dockerfile "0.2.0-head@$head_commit")"
+export RAG_VERSION="$head_version" RAG_API_IMAGE="$new_api_image" RAG_DOCREADER_IMAGE="$new_docreader_image" RAG_TABLEHOUSE_IMAGE="$new_tablehouse_image"
+new_api_digest="$(build_image "$head_tree" "$new_api_image" Dockerfile "$head_version")"
+new_docreader_digest="$(build_image "$head_tree" "$new_docreader_image" services/docreader/Dockerfile "$head_version")"
+new_tablehouse_digest="$(build_image "$head_tree" "$new_tablehouse_image" services/tablehouse/Dockerfile "$head_version")"
 record info oldApiDigest "$old_api_digest"
 record info oldDocreaderDigest "$old_docreader_digest"
 record info newApiDigest "$new_api_digest"
 record info newDocreaderDigest "$new_docreader_digest"
+record info newTablehouseDigest "$new_tablehouse_digest"
 stage_done
 
 step "start the v0.1.0 stack"
-export RAG_API_IMAGE="$old_api_image" RAG_DOCREADER_IMAGE="$old_docreader_image"
+export RAG_VERSION="v0.1.0" RAG_API_IMAGE="$old_api_image" RAG_DOCREADER_IMAGE="$old_docreader_image" RAG_TABLEHOUSE_IMAGE="$new_tablehouse_image"
 compose up -d --wait postgres redis minio || fail "old infrastructure did not start"
 compose run --rm --no-deps --entrypoint migrate migrate || fail "old migrate failed"
 compose run --rm --no-deps --entrypoint seed seed || fail "old seed failed"
@@ -357,9 +388,11 @@ stage_done
 
 step "upgrade to HEAD: migrate, backfill twice, restart"
 compose stop api worker docreader >/dev/null || fail "cannot stop old services"
-export RAG_API_IMAGE="$new_api_image" RAG_DOCREADER_IMAGE="$new_docreader_image"
+export RAG_VERSION="$head_version" RAG_API_IMAGE="$new_api_image" RAG_DOCREADER_IMAGE="$new_docreader_image" RAG_TABLEHOUSE_IMAGE="$new_tablehouse_image"
 compose run --rm --no-deps --entrypoint migrate migrate || fail "new migrate failed"
 compose run --rm --no-deps --entrypoint migrate migrate -check || fail "new migrate -check failed"
+applied_latest="$(psql_scalar "SELECT max(substring(version from '^[0-9]+')) FROM schema_migrations;")"
+assert_ok "applied_latest_migration" "$applied_latest" "$latest_migration_num"
 backfill_first="$(compose run --rm --no-deps --entrypoint embedctl api backfill-embeddings 2>&1)" \
   || { printf '%s\n' "$backfill_first" >&2; fail "first backfill failed"; }
 first_inserted="$(printf '%s' "$backfill_first" | grep -oE '("inserted":[0-9]+|inserted=[0-9]+)' | tail -1 | sed -E 's/.*[=:]//')"
@@ -371,14 +404,17 @@ assert_ok "backfill_first_inserted" "$first_inserted" "$embedded_before"
 assert_ok "backfill_second_inserted" "$second_inserted" "0"
 record info backfillInserted "$first_inserted"
 record info backfillRerunInserted "$second_inserted"
-compose up -d --wait --no-deps docreader || fail "new docreader did not start"
+compose up -d --wait --no-deps docreader tablehouse || fail "new docreader/tablehouse did not start"
+tablehouse_health="$(compose exec -T tablehouse python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8088/readyz', timeout=5).read().decode())")" \
+  || fail "tablehouse /readyz check failed"
+assert_contains "tablehouse_healthy" "$tablehouse_health" "ok"
 compose up -d --wait --no-deps api worker || fail "new api/worker did not start"
 wait_api
 ready_seconds="$(curl -sS -o "$tmp_dir/readyz.json" -w '%{time_total}' "$base_url/readyz")"
 record info readyzSeconds "$ready_seconds"
 assert_contains "readyz_after_upgrade" "$(cat "$tmp_dir/readyz.json")" '"status":"ok"'
 new_version="$(image_version "$new_api_image")"
-assert_contains "new_build_version" "$new_version" "0.2.0-head"
+assert_contains "new_build_version" "$new_version" "$head_version"
 stage_done
 
 step "assert upgrade results"
@@ -411,8 +447,8 @@ request GET /api/v1/ops/quality 200 "$tmp_dir/quality.json" "${dev[@]}"
 stage_done
 
 step "rollback: switch back to v0.1.0 images only"
-compose stop api worker docreader >/dev/null || fail "cannot stop new services"
-export RAG_API_IMAGE="$old_api_image" RAG_DOCREADER_IMAGE="$old_docreader_image"
+compose stop api worker docreader tablehouse >/dev/null || fail "cannot stop new services"
+export RAG_VERSION="v0.1.0" RAG_API_IMAGE="$old_api_image" RAG_DOCREADER_IMAGE="$old_docreader_image" RAG_TABLEHOUSE_IMAGE="$new_tablehouse_image"
 compose up -d --wait --no-deps docreader || fail "old docreader did not restart"
 compose up -d --wait --no-deps api worker || fail "old api/worker did not restart"
 wait_api

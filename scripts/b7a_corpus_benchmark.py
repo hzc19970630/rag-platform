@@ -28,6 +28,7 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import http.server
+import io
 import json
 import math
 import os
@@ -43,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 
 SCHEMA_VERSION = "B7aCorpusBenchmarkReportV1"
 TERMINAL_STATUSES = frozenset({"EVIDENCE_READY", "FAILED", "CANCELLED"})
@@ -441,44 +443,256 @@ def _simulate_dry_run_output(profile: str, doc: Dict[str, Any]) -> Dict[str, Any
     raise ValueError(f"unsupported profile: {profile}")
 
 
-def _build_minimal_pdf_bytes(text_lines: Sequence[str], page_count: int = 1) -> bytes:
-    """Create a minimal valid multi-page PDF containing ASCII-escaped text lines."""
+# Compact 5x7 monochrome bitmap font (row-major 5-bit masks) for zero-dependency
+# rasterized scanned-PDF generation when Pillow/TrueType fonts are unavailable.
+_BITMAP_FONT_5X7: Dict[str, Tuple[int, ...]] = {
+    " ": (0, 0, 0, 0, 0, 0, 0),
+    "!": (4, 4, 4, 4, 4, 0, 4),
+    '"': (10, 10, 0, 0, 0, 0, 0),
+    "#": (10, 31, 10, 10, 31, 10, 0),
+    "$": (4, 15, 20, 14, 5, 30, 4),
+    "%": (25, 26, 4, 4, 11, 19, 0),
+    "&": (12, 18, 20, 8, 21, 18, 13),
+    "'": (4, 4, 0, 0, 0, 0, 0),
+    "(": (2, 4, 8, 8, 8, 4, 2),
+    ")": (8, 4, 2, 2, 2, 4, 8),
+    "*": (0, 4, 21, 14, 21, 4, 0),
+    "+": (0, 4, 4, 31, 4, 4, 0),
+    ",": (0, 0, 0, 0, 4, 4, 8),
+    "-": (0, 0, 0, 31, 0, 0, 0),
+    ".": (0, 0, 0, 0, 0, 12, 12),
+    "/": (1, 2, 2, 4, 8, 8, 16),
+    "0": (14, 17, 19, 21, 25, 17, 14),
+    "1": (4, 12, 4, 4, 4, 4, 14),
+    "2": (14, 17, 1, 6, 8, 16, 31),
+    "3": (30, 1, 1, 14, 1, 1, 30),
+    "4": (2, 6, 10, 18, 31, 2, 2),
+    "5": (31, 16, 30, 1, 1, 17, 14),
+    "6": (14, 16, 30, 17, 17, 17, 14),
+    "7": (31, 1, 2, 4, 8, 8, 8),
+    "8": (14, 17, 17, 14, 17, 17, 14),
+    "9": (14, 17, 17, 15, 1, 1, 14),
+    ":": (0, 12, 12, 0, 12, 12, 0),
+    ";": (0, 4, 4, 0, 4, 4, 8),
+    "<": (2, 4, 8, 16, 8, 4, 2),
+    "=": (0, 0, 31, 0, 31, 0, 0),
+    ">": (8, 4, 2, 1, 2, 4, 8),
+    "?": (14, 17, 1, 2, 4, 0, 4),
+    "@": (14, 17, 23, 21, 23, 16, 14),
+    "A": (14, 17, 17, 31, 17, 17, 17),
+    "B": (30, 17, 17, 30, 17, 17, 30),
+    "C": (14, 17, 16, 16, 16, 17, 14),
+    "D": (28, 18, 17, 17, 17, 18, 28),
+    "E": (31, 16, 16, 30, 16, 16, 31),
+    "F": (31, 16, 16, 30, 16, 16, 16),
+    "G": (14, 17, 16, 23, 17, 17, 14),
+    "H": (17, 17, 17, 31, 17, 17, 17),
+    "I": (14, 4, 4, 4, 4, 4, 14),
+    "J": (7, 2, 2, 2, 18, 18, 12),
+    "K": (17, 18, 20, 24, 20, 18, 17),
+    "L": (16, 16, 16, 16, 16, 16, 31),
+    "M": (17, 27, 21, 21, 17, 17, 17),
+    "N": (17, 25, 21, 19, 17, 17, 17),
+    "O": (14, 17, 17, 17, 17, 17, 14),
+    "P": (30, 17, 17, 30, 16, 16, 16),
+    "Q": (14, 17, 17, 17, 21, 18, 13),
+    "R": (30, 17, 17, 30, 20, 18, 17),
+    "S": (15, 16, 16, 14, 1, 1, 30),
+    "T": (31, 4, 4, 4, 4, 4, 4),
+    "U": (17, 17, 17, 17, 17, 17, 14),
+    "V": (17, 17, 17, 17, 17, 10, 4),
+    "W": (17, 17, 17, 21, 21, 27, 17),
+    "X": (17, 17, 10, 4, 10, 17, 17),
+    "Y": (17, 17, 10, 4, 4, 4, 4),
+    "Z": (31, 1, 2, 4, 8, 16, 31),
+    "[": (14, 8, 8, 8, 8, 8, 14),
+    "\\": (16, 8, 8, 4, 2, 2, 1),
+    "]": (14, 2, 2, 2, 2, 2, 14),
+    "_": (0, 0, 0, 0, 0, 0, 31),
+    "|": (4, 4, 4, 4, 4, 4, 4),
+}
+
+_FONT_CANDIDATES: Tuple[str, ...] = (
+    # CJK-capable fonts first (Linux, macOS, Windows)
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+    "C:/Windows/Fonts/simsun.ttc",
+    # Latin fallback scalable fonts
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+)
+
+
+def _render_page_jpeg_pillow(
+    lines: Sequence[str],
+    width: int = 1240,
+    height: int = 1754,
+) -> Optional[Tuple[bytes, int, int]]:
+    """Render a page as a rasterized RGB JPEG via Pillow when available."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return None
+
+    font = None
+    for font_path in _FONT_CANDIDATES:
+        if os.path.isfile(font_path):
+            try:
+                font = ImageFont.truetype(font_path, 28)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+    if font is None:
+        return None
+
+    image = Image.new("RGB", (width, height), color=(255, 255, 255))
+    draw = ImageDraw.Draw(image)
+    y = 72
+    line_step = 44
+    for raw_line in lines:
+        if y + line_step > height - 60:
+            break
+        draw.text((64, y), raw_line, fill=(16, 16, 16), font=font)
+        y += line_step
+
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", quality=85)
+    return buf.getvalue(), width, height
+
+
+def _glyph_rows(ch: str) -> Tuple[int, ...]:
+    if ch in _BITMAP_FONT_5X7:
+        return _BITMAP_FONT_5X7[ch]
+    upper = ch.upper()
+    if upper in _BITMAP_FONT_5X7:
+        return _BITMAP_FONT_5X7[upper]
+    # Deterministic non-blank 5x7 glyph block for non-ASCII characters when no
+    # TrueType CJK font is available so pages stay visually rasterized.
+    cp = ord(ch)
+    return (
+        0b11111,
+        0b10001 | (((cp >> 0) & 0b111) << 1),
+        0b10001 | (((cp >> 3) & 0b111) << 1),
+        0b10101 | (((cp >> 6) & 0b111) << 1),
+        0b10001 | (((cp >> 9) & 0b111) << 1),
+        0b10001 | (((cp >> 12) & 0b111) << 1),
+        0b11111,
+    )
+
+
+def _render_page_gray_bitmap(
+    lines: Sequence[str],
+    width: int = 680,
+    height: int = 960,
+    scale: int = 2,
+) -> Tuple[bytes, int, int]:
+    """Pure-Python stdlib grayscale rasterizer producing zlib-compressed pixels."""
+    pixels = bytearray([255]) * (width * height)
+    margin_x = 32
+    margin_y = 40
+    glyph_w = 5 * scale
+    glyph_h = 7 * scale
+    step_x = glyph_w + (2 * scale)
+    step_y = glyph_h + (5 * scale)
+    max_cols = max(1, (width - (2 * margin_x)) // step_x)
+
+    y = margin_y
+    for raw_line in lines:
+        wrapped = [raw_line[i : i + max_cols] for i in range(0, max(1, len(raw_line)), max_cols)]
+        for seg in wrapped:
+            if y + glyph_h >= height - margin_y:
+                break
+            x = margin_x
+            for ch in seg:
+                rows = _glyph_rows(ch)
+                for ry, mask in enumerate(rows):
+                    if mask == 0:
+                        continue
+                    py_base = y + (ry * scale)
+                    for rx in range(5):
+                        if mask & (1 << (4 - rx)):
+                            px_base = x + (rx * scale)
+                            for dy in range(scale):
+                                row_off = (py_base + dy) * width + px_base
+                                for dx in range(scale):
+                                    pixels[row_off + dx] = 0
+                x += step_x
+            y += step_y
+        if y + glyph_h >= height - margin_y:
+            break
+
+    return zlib.compress(bytes(pixels), level=6), width, height
+
+
+def _build_minimal_pdf_bytes(
+    text_lines: Sequence[str],
+    page_count: int = 1,
+    *,
+    force_bitmap: bool = False,
+) -> bytes:
+    """Create a valid multi-page scanned (image-only) PDF with zero text layer.
+
+    Each page embeds a full-page rasterized Image XObject (JPEG /DCTDecode via
+    Pillow when a system TrueType font is available, or a pure-Python zlib
+    /FlateDecode grayscale bitmap fallback) with NO PDF text operators so
+    `--mode live` genuinely exercises the scanned-page OCR pipeline.
+    """
     pages = max(1, int(page_count))
-    per_page = max(1, math.ceil(len(text_lines) / float(pages)))
+    per_page = max(1, math.ceil(max(1, len(text_lines)) / float(pages)))
     objs: List[bytes] = []
-    # Object 1 = Catalog, Object 2 = Pages, Object 3 = Helvetica font.
-    # For each page i (0..pages-1): Page obj = 4 + 2*i, Content obj = 5 + 2*i.
-    page_refs = " ".join(f"{4 + 2 * i} 0 R" for i in range(pages))
+    # Object 1 = Catalog, Object 2 = Pages.
+    # For each page i (0..pages-1):
+    #   Page obj    = 3 + 3*i
+    #   Content obj = 4 + 3*i
+    #   Image obj   = 5 + 3*i
+    page_refs = " ".join(f"{3 + 3 * i} 0 R" for i in range(pages))
     objs.append(b"<< /Type /Catalog /Pages 2 0 R >>")
     objs.append(f"<< /Type /Pages /Kids [{page_refs}] /Count {pages} >>".encode("ascii"))
-    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
 
     for i in range(pages):
-        chunk = text_lines[i * per_page : (i + 1) * per_page]
-        ops = [b"BT /F1 11 Tf"]
-        y = 760
-        for raw_line in chunk:
-            safe = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in raw_line)
-            safe = safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-            ops.append(f"1 0 0 1 48 {y} Tm ({safe}) Tj".encode("ascii"))
-            y -= 18
-            if y < 60:
-                break
-        ops.append(b"ET")
-        stream = b"\n".join(ops)
+        chunk = list(text_lines[i * per_page : (i + 1) * per_page])
+        rendered_jpeg = None if force_bitmap else _render_page_jpeg_pillow(chunk)
+        if rendered_jpeg is not None:
+            img_bytes, img_w, img_h = rendered_jpeg
+            color_space = "/DeviceRGB"
+            img_filter = "/DCTDecode"
+        else:
+            img_bytes, img_w, img_h = _render_page_gray_bitmap(chunk)
+            color_space = "/DeviceGray"
+            img_filter = "/FlateDecode"
+
+        content_stream = b"q\n595 0 0 842 0 0 cm\n/Im0 Do\nQ\n"
+        content_num = 4 + 3 * i
+        image_num = 5 + 3 * i
         page_obj = (
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {5 + 2 * i} 0 R >>"
+            f"/Resources << /XObject << /Im0 {image_num} 0 R >> >> "
+            f"/Contents {content_num} 0 R >>"
         ).encode("ascii")
         content_obj = (
-            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii")
-            + stream
+            f"<< /Length {len(content_stream)} >>\nstream\n".encode("ascii")
+            + content_stream
+            + b"endstream"
+        )
+        image_obj = (
+            f"<< /Type /XObject /Subtype /Image /Width {img_w} /Height {img_h} "
+            f"/ColorSpace {color_space} /BitsPerComponent 8 /Filter {img_filter} "
+            f"/Length {len(img_bytes)} >>\nstream\n".encode("ascii")
+            + img_bytes
             + b"\nendstream"
         )
         objs.append(page_obj)
         objs.append(content_obj)
+        objs.append(image_obj)
 
-    out = bytearray(b"%PDF-1.4\n")
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = [0]
     for idx, body in enumerate(objs, start=1):
         offsets.append(len(out))
@@ -1113,6 +1327,37 @@ class _BenchmarkSelfTests(unittest.TestCase):
             self.assertTrue(md_path.exists())
             reloaded = json.loads(json_path.read_text(encoding="utf-8"))
             validate_report(reloaded)
+
+    def test_synthetic_fallback_pdf_is_rasterized_scanned_image_pdf(self):
+        lines = [
+            "FIN-2026-0891 Audit Report 128,450.60",
+            "2026年度合并资产负债表审计报告",
+            "| Item | 2026 | 2025 |",
+            "| Cash | 128450.60 | 112300.00 |",
+        ]
+        # Verify both default (Pillow JPEG if installed, else bitmap) and forced pure-stdlib bitmap paths.
+        for force_bitmap in (False, True):
+            pdf = _build_minimal_pdf_bytes(lines, page_count=2, force_bitmap=force_bitmap)
+            self.assertTrue(pdf.startswith(b"%PDF-1.4\n"))
+            self.assertIn(b"xref\n", pdf)
+            self.assertTrue(pdf.endswith(b"%%EOF\n"))
+            self.assertEqual(pdf.count(b"/Subtype /Image"), 2)
+            self.assertEqual(pdf.count(b"/Im0 Do"), 2)
+            # Must NEVER contain digital PDF text layer operators or base-14 fonts.
+            self.assertNotIn(b"/Subtype /Type1", pdf)
+            self.assertNotIn(b"/BaseFont /Helvetica", pdf)
+            self.assertNotIn(b" Tj", pdf)
+            if force_bitmap:
+                self.assertIn(b"/Filter /FlateDecode", pdf)
+            else:
+                self.assertTrue(b"/Filter /DCTDecode" in pdf or b"/Filter /FlateDecode" in pdf)
+
+        # Verify pure-Python bitmap rasterizer actually draws dark ink on white background.
+        compressed, w, h = _render_page_gray_bitmap(lines[:2])
+        raw_pixels = zlib.decompress(compressed)
+        self.assertEqual(len(raw_pixels), w * h)
+        self.assertIn(0, raw_pixels)
+        self.assertIn(255, raw_pixels)
 
     def test_live_mode_against_mock_rag_platform_server(self):
         fixtures = _builtin_corpus_fixtures()[:2]

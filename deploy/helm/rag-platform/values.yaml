@@ -70,6 +70,7 @@ app:
   databaseMaxOpenConns: 20
   databaseMaxIdleConns: 10
   databaseConnMaxLifetimeSeconds: 1800
+  migrateLockTimeoutSeconds: 60
   taskTimeoutSeconds: 600
   parseTimeoutSeconds: 600
   documentRetentionDays: 30
@@ -129,6 +130,8 @@ app:
     source: remote
     model: ""
     baseUrl: ""
+    timeoutSeconds: 60
+    maxTokens: 1024
     ocrVisionModel: ""
     # "off" | "fallback" | "only" (quoted to avoid YAML 1.1 boolean coercion of off)
     ocrOfflineMode: "off"
@@ -146,6 +149,8 @@ app:
     model: ""
     baseUrl: ""
     dimension: 1024
+    # Batch size per embedding API call (set <=20 for gateways with lower caps).
+    batchSize: 32
 
   rerank:
     # none | lexical | remote
@@ -196,7 +201,7 @@ app:
 
   mcp:
     remoteEnabled: true
-    remoteStateless: false
+    remoteStateless: true
     remoteSessionTimeoutSeconds: 1800
     remoteMaxSessions: 256
     remoteMaxSessionsPerTenant: 32
@@ -446,6 +451,7 @@ docreader:
   replicaCount: 2
   grpcPort: 50051
   healthPort: 8080
+  preStopSleepSeconds: 5
   terminationGracePeriodSeconds: 45
   probes:
     startup:
@@ -489,6 +495,7 @@ docreader:
 tablehouse:
   replicaCount: 2
   port: 8088
+  preStopSleepSeconds: 5
   terminationGracePeriodSeconds: 30
   probes:
     startup:

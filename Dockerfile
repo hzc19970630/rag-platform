@@ -48,6 +48,7 @@ RUN apk add --no-cache \
     'ssl_client>=1.37.0-r24'
 WORKDIR /app
 RUN adduser -D -u 10001 app
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/api /usr/local/bin/api
 COPY --from=build /out/worker /usr/local/bin/worker
 COPY --from=build /out/migrate /usr/local/bin/migrate

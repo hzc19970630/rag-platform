@@ -23,6 +23,7 @@
           "enum": ["memory", "redis"]
         },
         "uploadPartSizeMb": { "type": "integer", "minimum": 5 },
+        "migrateLockTimeoutSeconds": { "type": "integer", "minimum": 1 },
         "tenantMaxDocuments": { "type": "integer", "minimum": 0 },
         "tenantMaxStorageMb": { "type": "integer", "minimum": 0 },
         "chunking": {
@@ -86,6 +87,8 @@
           "type": "object",
           "properties": {
             "source": { "type": "string", "enum": ["local", "remote"] },
+            "timeoutSeconds": { "type": "integer", "minimum": 1 },
+            "maxTokens": { "type": "integer", "minimum": 1 },
             "ocrOfflineMode": { "type": "string", "enum": ["off", "fallback", "only"] },
             "ocrOfflineEngine": { "type": "string", "enum": ["auto", "tesseract", "rapidocr"] }
           }
@@ -94,7 +97,8 @@
           "type": "object",
           "properties": {
             "source": { "type": "string", "enum": ["local", "remote"] },
-            "dimension": { "type": "integer", "minimum": 1 }
+            "dimension": { "type": "integer", "minimum": 1 },
+            "batchSize": { "type": "integer", "minimum": 1 }
           }
         },
         "rerank": {
@@ -244,13 +248,15 @@
     "docreader": {
       "type": "object",
       "properties": {
-        "replicaCount": { "type": "integer", "minimum": 1 }
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0 }
       }
     },
     "tablehouse": {
       "type": "object",
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "preStopSleepSeconds": { "type": "integer", "minimum": 0 },
         "extraEnvFrom": {
           "type": "array",
           "items": { "type": "object" }

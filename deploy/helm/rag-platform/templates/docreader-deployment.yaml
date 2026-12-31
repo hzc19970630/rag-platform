@@ -98,6 +98,12 @@ spec:
               value: {{ .Values.app.docreader.maxTableBlocks | quote }}
             - name: DOCREADER_MAX_SHEET_BLOCKS
               value: {{ .Values.app.docreader.maxSheetBlocks | quote }}
+          {{- if gt (int .Values.docreader.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", {{ printf "sleep %d" (int .Values.docreader.preStopSleepSeconds) | quote }}]
+          {{- end }}
           startupProbe:
             httpGet:
               path: /healthz
@@ -173,4 +179,22 @@ spec:
     - name: health
       port: {{ .Values.docreader.healthPort }}
       targetPort: health
+      protocol: TCP
+---
+# Headless Service exposing individual docreader pod A/AAAA records so gRPC
+# clients using dns:/// + round_robin distribute RPCs across all HPA replicas.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-docreader-headless
+  labels:
+    {{- include "rag-platform.componentLabels" (dict "root" . "component" "docreader") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "docreader") | nindent 6 }}
+  ports:
+    - name: grpc
+      port: {{ .Values.docreader.grpcPort }}
+      targetPort: grpc
       protocol: TCP

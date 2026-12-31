@@ -165,7 +165,7 @@ Validate safety invariants at template render time (fail-fast before cluster app
 Resolved internal service endpoints.
 */}}
 {{- define "rag-platform.docreaderAddr" -}}
-{{- printf "%s-docreader:%d" (include "rag-platform.fullname" .) (int .Values.docreader.grpcPort) -}}
+{{- printf "dns:///%s-docreader-headless:%d" (include "rag-platform.fullname" .) (int .Values.docreader.grpcPort) -}}
 {{- end -}}
 
 {{- define "rag-platform.tablehouseUrl" -}}

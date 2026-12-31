@@ -141,7 +141,7 @@ wait_s3_lb_exact_count() {
   local want="$1" timeout_secs="${2:-20}"
   local i got
   for i in $(seq 1 "$timeout_secs"); do
-    got="$("${compose[@]}" exec -T docreader python3 -c 'import json,urllib.request; print(json.loads(urllib.request.urlopen("http://s3-lb:9000/__edgeproxy/readyz", timeout=3).read()).get("healthy_upstreams", -1))' 2>/dev/null || echo -1)"
+    got="$("${compose[@]}" exec -T tablehouse python3 -c 'import json,urllib.request; print(json.loads(urllib.request.urlopen("http://s3-lb:9000/__edgeproxy/readyz", timeout=3).read()).get("healthy_upstreams", -1))' 2>/dev/null || echo -1)"
     if [[ "$got" == "$want" ]]; then
       return 0
     fi
@@ -200,7 +200,7 @@ ask_and_assert_complete() {
 }
 
 exec_net_py() {
-  "${compose[@]}" exec -T docreader python3 - "$@"
+  "${compose[@]}" exec -T tablehouse python3 - "$@"
 }
 
 step "phase 0: boot isolated HA topology ($COMPOSE_PROJECT_NAME)"

@@ -20,6 +20,7 @@ source_user="${POSTGRES_USER:-rag_platform}"
 source_db="${POSTGRES_DB:-rag_platform}"
 target_password="restore-only-$RANDOM"
 container="rag-m4-restore-$RANDOM-$$"
+paradedb_image="${PARADEDB_IMAGE:-paradedb/paradedb:v0.22.6-pg17@sha256:58bf87d2a6f1e72f56590b0f0ae1467e82c3f99ca203dde646672c8ac13148b2}"
 tmp_dir="$(mktemp -d)"
 
 cleanup() {
@@ -55,7 +56,7 @@ step "restore: fresh ParadeDB target"
 docker run -d --name "$container" \
   -e POSTGRES_PASSWORD="$target_password" \
   -e POSTGRES_DB=rag_restore \
-  paradedb/paradedb:v0.22.6-pg17 >/dev/null
+  "$paradedb_image" >/dev/null
 ready=""
 init_done=0
 init_logs=""
@@ -87,10 +88,16 @@ docker exec "$container" pg_isready -U postgres -d rag_restore >/dev/null 2>&1 |
   fail "restore target stopped during startup"
 }
 docker cp "$tmp_dir/rag_platform.dump" "$container:/tmp/rag_platform.dump" >/dev/null
-# The ParadeDB image bootstraps the paradedb schema plus pg_search/vector into
-# every database, so skip those TOC entries instead of failing on "already
-# exists". All application objects live in public and are restored normally.
-docker exec "$container" sh -c "pg_restore -l /tmp/rag_platform.dump > /tmp/toc.txt && grep -v -E 'SCHEMA - paradedb|EXTENSION - pg_search|COMMENT - EXTENSION pg_search|EXTENSION - vector|COMMENT - EXTENSION vector' /tmp/toc.txt > /tmp/toc.filtered"
+# Ensure standard pg_trgm contrib extension exists before restoring 0064 trigram
+# indexes, then filter pre-installed extension/schema entries from the TOC so
+# pg_restore does not fail on "already exists". All application objects in
+# public are restored normally.
+target_psql "CREATE EXTENSION IF NOT EXISTS pg_trgm;" >/dev/null
+docker exec "$container" sh -c "pg_restore -l /tmp/rag_platform.dump > /tmp/toc.txt && grep -v -E 'SCHEMA - paradedb|EXTENSION - pg_search|COMMENT - EXTENSION pg_search|EXTENSION - vector|COMMENT - EXTENSION vector|EXTENSION - pg_trgm|COMMENT - EXTENSION pg_trgm' /tmp/toc.txt > /tmp/toc.filtered"
+# NOTE: pg_dump/pg_restore run with --no-owner --no-privileges for portability
+# across throwaway restore targets. On a real production restore under
+# TENANT_RLS_MODE=enforce, re-run ./scripts/m13_setup_rls_roles.sh (or re-apply
+# rag_app/rag_maintenance grants and ALTER DEFAULT PRIVILEGES) before serving traffic.
 docker exec -e PGPASSWORD="$target_password" "$container" \
   pg_restore -U postgres -d rag_restore -L /tmp/toc.filtered --no-owner --no-privileges --exit-on-error /tmp/rag_platform.dump >/dev/null
 
@@ -137,3 +144,4 @@ printf '%s\n' "$target_indexes"
 step "restore drill complete"
 printf 'M4 backup drill passed: dump=%s bytes, tables=%s, target=%s (removed)\n' \
   "$dump_bytes" "$(wc -w <<<"$tables" | tr -d ' ')" "$container"
+printf 'NOTE: logical restore uses --no-owner --no-privileges; in production enforce-RLS restores, re-apply rag_app/rag_maintenance roles and grants via ./scripts/m13_setup_rls_roles.sh.\n'

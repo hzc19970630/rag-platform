@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Check or synchronize release version numbers across OpenAPI, SDKs, and MCP packages.
+"""Check or synchronize release version numbers across OpenAPI, SDKs, MCP packages, and Helm chart.
 
 Usage:
     python scripts/sync_version.py --check
-    python scripts/sync_version.py --check --expected 0.10.0
-    python scripts/sync_version.py --set 0.11.0
-    python scripts/sync_version.py --set 0.11.0 --dry-run
+    python scripts/sync_version.py --check --expected 0.17.0
+    python scripts/sync_version.py --set 0.18.0
+    python scripts/sync_version.py --set 0.18.0 --dry-run
 """
 
 from __future__ import annotations
@@ -31,6 +31,11 @@ class VersionTarget:
     kind: str  # "json", "toml", "regex"
     pattern: str = ""
     replacement: str = ""
+    field: str = ""
+
+    @property
+    def display_key(self) -> str:
+        return f"{self.rel_path}#{self.field}" if self.field else self.rel_path
 
 
 TARGETS: tuple[VersionTarget, ...] = (
@@ -71,6 +76,22 @@ TARGETS: tuple[VersionTarget, ...] = (
         kind="regex",
         pattern=r'(^PACKAGE_VERSION\s*=\s*")([^"]+)(")',
         replacement=r"\g<1>{version}\g<3>",
+    ),
+    VersionTarget(
+        name="helm-chart-version",
+        rel_path="deploy/helm/rag-platform/Chart.yaml",
+        kind="regex",
+        field="version",
+        pattern=r"(^version:[ \t]*)([^\s#]+)([ \t]*\r?$)",
+        replacement=r"\g<1>{version}\g<3>",
+    ),
+    VersionTarget(
+        name="helm-chart-app-version",
+        rel_path="deploy/helm/rag-platform/Chart.yaml",
+        kind="regex",
+        field="appVersion",
+        pattern=r'(^appVersion:[ \t]*")v?([^"]+)(")',
+        replacement=r"\g<1>v{version}\g<3>",
     ),
 )
 
@@ -125,7 +146,7 @@ def write_version(root: Path, target: VersionTarget, new_version: str, *, dry_ru
 
 
 def collect_versions(root: Path) -> dict[str, str]:
-    return {target.rel_path: read_version(root, target) for target in TARGETS}
+    return {target.display_key: read_version(root, target) for target in TARGETS}
 
 
 def validate_semver(version: str) -> str:
@@ -161,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         changes: dict[str, dict[str, str]] = {}
         for target in TARGETS:
             old, new = write_version(root, target, new_version, dry_run=args.dry_run)
-            changes[target.rel_path] = {"before": old, "after": new}
+            changes[target.display_key] = {"before": old, "after": new}
         if args.json:
             print(json.dumps({"version": new_version, "dry_run": args.dry_run, "files": changes}, indent=2))
         else:

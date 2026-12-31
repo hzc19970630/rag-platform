@@ -29,6 +29,7 @@ data:
   DATABASE_MAX_OPEN_CONNS: {{ .Values.app.databaseMaxOpenConns | quote }}
   DATABASE_MAX_IDLE_CONNS: {{ .Values.app.databaseMaxIdleConns | quote }}
   DATABASE_CONN_MAX_LIFETIME_SECONDS: {{ .Values.app.databaseConnMaxLifetimeSeconds | quote }}
+  MIGRATE_LOCK_TIMEOUT_SECONDS: {{ .Values.app.migrateLockTimeoutSeconds | quote }}
   DOCREADER_GRPC_ADDR: {{ include "rag-platform.docreaderAddr" . | quote }}
   DOCREADER_TASK_TIMEOUT_SECONDS: {{ .Values.app.taskTimeoutSeconds | quote }}
   DOCREADER_PARSE_TIMEOUT_SECONDS: {{ .Values.app.parseTimeoutSeconds | quote }}
@@ -76,6 +77,8 @@ data:
   CHAT_SOURCE: {{ .Values.app.chat.source | quote }}
   LLM_CHAT_MODEL: {{ .Values.app.chat.model | quote }}
   CHAT_BASE_URL: {{ .Values.app.chat.baseUrl | quote }}
+  CHAT_TIMEOUT_SECONDS: {{ .Values.app.chat.timeoutSeconds | quote }}
+  CHAT_MAX_TOKENS: {{ .Values.app.chat.maxTokens | quote }}
   OCR_VISION_MODEL: {{ .Values.app.chat.ocrVisionModel | quote }}
   OCR_OFFLINE_MODE: {{ .Values.app.chat.ocrOfflineMode | quote }}
   OCR_OFFLINE_ENGINE: {{ .Values.app.chat.ocrOfflineEngine | quote }}
@@ -86,6 +89,7 @@ data:
   LLM_EMBEDDING_MODEL: {{ .Values.app.embedding.model | quote }}
   EMBEDDING_BASE_URL: {{ .Values.app.embedding.baseUrl | quote }}
   EMBEDDING_DIMENSION: {{ .Values.app.embedding.dimension | quote }}
+  EMBEDDING_BATCH_SIZE: {{ .Values.app.embedding.batchSize | quote }}
   RERANK_SOURCE: {{ .Values.app.rerank.source | quote }}
   LLM_RERANK_MODEL: {{ .Values.app.rerank.model | quote }}
   RERANK_BASE_URL: {{ .Values.app.rerank.baseUrl | quote }}

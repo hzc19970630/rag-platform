@@ -6,10 +6,13 @@
 #
 # Usage:
 #   RTO_TARGET_SECONDS=900 RPO_TARGET_SECONDS=300 ./scripts/m13_backup_drill.sh
+#   RTO_TARGET_SECONDS=900 RPO_TARGET_SECONDS=300 BACKUP_INTERVAL_SECONDS=300 ./scripts/m13_backup_drill.sh
 #   RTO_TARGET_SECONDS=900 RPO_TARGET_SECONDS=300 ./scripts/m13_backup_drill.sh --dry-run
 #
-# This drill covers the logical dump path. Production WAL/PITR and object
-# storage versioning are deployment configuration; see docs/operations.md §3.
+# This drill measures logical dump+restore duration (RTO). Logical dump RPO is
+# governed by the scheduled backup interval (BACKUP_INTERVAL_SECONDS) or
+# continuous WAL/PITR archiving (tested by scripts/m13_pitr_drill.sh), NOT by
+# restore duration. See docs/operations.md §3.
 set -euo pipefail
 
 if [[ -f .env ]]; then
@@ -38,12 +41,21 @@ positive_int() {
 
 rto_target="${RTO_TARGET_SECONDS:-}"
 rpo_target="${RPO_TARGET_SECONDS:-}"
+scheduled_rpo="${BACKUP_INTERVAL_SECONDS:-}"
 positive_int "$rto_target" || fail "RTO_TARGET_SECONDS must be a positive integer (owner-provided target)"
 positive_int "$rpo_target" || fail "RPO_TARGET_SECONDS must be a positive integer (owner-provided target)"
+if [[ -n "$scheduled_rpo" ]]; then
+  positive_int "$scheduled_rpo" || fail "BACKUP_INTERVAL_SECONDS must be a positive integer when set"
+fi
 
 printf 'RTO target: %ss\nRPO target: %ss\n' "$rto_target" "$rpo_target"
+if [[ -n "$scheduled_rpo" ]]; then
+  printf 'Scheduled logical backup interval (RPO): %ss\n' "$scheduled_rpo"
+else
+  printf 'Scheduled logical backup interval (RPO): not provided (pass BACKUP_INTERVAL_SECONDS or measure WAL RPO via scripts/m13_pitr_drill.sh)\n'
+fi
 if [[ "$dry_run" == "1" ]]; then
-  printf 'dry run: would execute ./scripts/m4_backup_restore.sh and compare the measured wall time\n'
+  printf 'dry run: would execute ./scripts/m4_backup_restore.sh and compare restore_duration_seconds against RTO_TARGET_SECONDS\n'
   exit 0
 fi
 
@@ -56,34 +68,55 @@ start_epoch="$(date +%s)"
 ./scripts/m4_backup_restore.sh
 
 finished_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-elapsed=$(( $(date +%s) - start_epoch ))
+restore_duration_seconds=$(( $(date +%s) - start_epoch ))
 
-# A logical dump is taken at the start of the drill, so the elapsed restore
-# window is a conservative upper bound on the data-loss window (RPO).
-rto_observed="$elapsed"
-rpo_observed="$elapsed"
+# Logical dump/restore wall time measures recovery time (RTO), NOT data-loss
+# window (RPO). RPO is bounded by the deployment's backup schedule interval
+# (BACKUP_INTERVAL_SECONDS) or WAL archiving lag (scripts/m13_pitr_drill.sh).
+rto_observed="$restore_duration_seconds"
 rto_ok=false
-rpo_ok=false
 [[ "$rto_observed" -le "$rto_target" ]] && rto_ok=true
-[[ "$rpo_observed" -le "$rpo_target" ]] && rpo_ok=true
+
+scheduled_rpo_json="null"
+rpo_ok_json="null"
+rpo_ok="unmeasured"
+if [[ -n "$scheduled_rpo" ]]; then
+  scheduled_rpo_json="$scheduled_rpo"
+  if [[ "$scheduled_rpo" -le "$rpo_target" ]]; then
+    rpo_ok="true"
+    rpo_ok_json="true"
+  else
+    rpo_ok="false"
+    rpo_ok_json="false"
+  fi
+fi
 
 cat > "$report" <<JSON
 {
-  "schemaVersion": "M13BackupDrillReportV1",
+  "schemaVersion": "M13BackupDrillReportV2",
   "startedAt": "$started_at",
   "finishedAt": "$finished_at",
   "rtoTargetSeconds": $rto_target,
   "rpoTargetSeconds": $rpo_target,
+  "restoreDurationSeconds": $restore_duration_seconds,
   "rtoObservedSeconds": $rto_observed,
-  "rpoObservedSeconds": $rpo_observed,
+  "scheduledRpoSeconds": $scheduled_rpo_json,
   "rtoPassed": $rto_ok,
-  "rpoPassed": $rpo_ok,
+  "rpoPassed": $rpo_ok_json,
+  "rpoNote": "Logical pg_dump/pg_restore duration measures restore RTO only; RPO depends on BACKUP_INTERVAL_SECONDS (scheduled dump cadence) or continuous WAL/PITR archiving (see scripts/m13_pitr_drill.sh).",
   "scope": "logical pg_dump/pg_restore drill; production WAL/PITR and object-storage versioning are deployment inputs"
 }
 JSON
 printf 'report: %s\n' "$report"
 
-[[ "$rto_ok" == "true" ]] || fail "observed RTO ${rto_observed}s exceeds target ${rto_target}s"
-[[ "$rpo_ok" == "true" ]] || fail "observed RPO ${rpo_observed}s exceeds target ${rpo_target}s"
-printf 'M13 backup drill passed: RTO=%ss <= %ss, RPO=%ss <= %ss\n' \
-  "$rto_observed" "$rto_target" "$rpo_observed" "$rpo_target"
+[[ "$rto_ok" == "true" ]] || fail "measured restore_duration_seconds ${restore_duration_seconds}s exceeds RTO target ${rto_target}s"
+if [[ "$rpo_ok" == "false" ]]; then
+  fail "scheduled logical backup interval ${scheduled_rpo}s exceeds RPO target ${rpo_target}s (reduce BACKUP_INTERVAL_SECONDS or enable WAL/PITR)"
+fi
+if [[ "$rpo_ok" == "true" ]]; then
+  printf 'M13 backup drill passed: restore_duration_seconds=%ss <= RTO %ss, scheduled_rpo=%ss <= RPO %ss\n' \
+    "$restore_duration_seconds" "$rto_target" "$scheduled_rpo" "$rpo_target"
+else
+  printf 'M13 backup drill passed: restore_duration_seconds=%ss <= RTO %ss (RPO not measured by one-shot logical dump; pass BACKUP_INTERVAL_SECONDS or run scripts/m13_pitr_drill.sh)\n' \
+    "$restore_duration_seconds" "$rto_target"
+fi

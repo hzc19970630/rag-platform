@@ -114,8 +114,11 @@ services:
       # Streaming parse spool. tmpfs counts toward the 2GiB memory limit; the
       # docreader enforces the same budget plus a 2-parse concurrency gate.
       - /spool:rw,noexec,nosuid,size=${DOCREADER_SPOOL_MB:-384}m,uid=10001,gid=10001,mode=0700
+    # Strict zero-egress parser isolation: docreader attaches ONLY to the
+    # dedicated parser_internal network so a compromised parser cannot reach
+    # postgres, redis/valkey, minio, or the external internet.
     networks:
-      - backend
+      - parser_internal
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz')"]
       interval: 5s
@@ -217,6 +220,7 @@ services:
       retries: 20
     networks:
       - backend
+      - parser_internal
       - frontend
 
   migrate:
@@ -293,6 +297,7 @@ services:
         condition: service_healthy
     networks:
       - backend
+      - parser_internal
       # The worker calls the embedding provider over the public internet when
       # EMBEDDING_SOURCE=remote, and `backend` is internal-only (no egress or
       # external DNS), so it needs this network too.
@@ -347,6 +352,10 @@ volumes:
 
 networks:
   backend:
+    internal: true
+  # Dedicated internal-only network between api/worker and docreader so
+  # untrusted document parsing has zero L3 path to postgres/redis/minio.
+  parser_internal:
     internal: true
   frontend:
   # Non-internal network used only so the published host ports for postgres,

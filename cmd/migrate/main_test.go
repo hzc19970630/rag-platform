@@ -16,18 +16,20 @@ import (
 )
 
 type fakeMigrateDBState struct {
-	mu            sync.Mutex
-	tableExists   bool
-	hasChecksum   bool
-	applied       [][2]string
-	blockLock     bool
-	allowTx       bool
-	beginCalls    int
-	commitCalls   int
-	rollbackCalls int
-	failOnSubstr  string
-	executedSQL   []string
-	queriedSQL    []string
+	mu                    sync.Mutex
+	tableExists           bool
+	hasChecksum           bool
+	applied               [][2]string
+	blockLock             bool
+	allowTx               bool
+	beginCalls            int
+	commitCalls           int
+	rollbackCalls         int
+	failOnSubstr          string
+	invalidIndexes        map[string]bool
+	anonymousInvalidIndex [2]string
+	executedSQL           []string
+	queriedSQL            []string
 }
 
 type fakeMigrateConnector struct {
@@ -98,12 +100,17 @@ func (c *fakeMigrateConn) ExecContext(ctx context.Context, query string, _ []dri
 	return driver.RowsAffected(1), nil
 }
 
-func (c *fakeMigrateConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *fakeMigrateConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.state.mu.Lock()
 	c.state.queriedSQL = append(c.state.queriedSQL, query)
 	tableExists := c.state.tableExists
 	hasChecksum := c.state.hasChecksum
 	applied := append([][2]string(nil), c.state.applied...)
+	invalidIndexes := make(map[string]bool, len(c.state.invalidIndexes))
+	for k, v := range c.state.invalidIndexes {
+		invalidIndexes[k] = v
+	}
+	anonInvalid := c.state.anonymousInvalidIndex
 	c.state.mu.Unlock()
 
 	switch {
@@ -119,6 +126,18 @@ func (c *fakeMigrateConn) QueryContext(_ context.Context, query string, _ []driv
 			out = append(out, []driver.Value{pair[0], pair[1]})
 		}
 		return &fakeRows{cols: []string{"version", "checksum"}, rows: out}, nil
+	case strings.Contains(query, "FROM pg_index") && strings.Contains(query, "SELECT i.indisvalid"):
+		idxName := ""
+		if len(args) >= 2 {
+			idxName, _ = args[1].Value.(string)
+		}
+		valid := !invalidIndexes[idxName]
+		return &fakeRows{cols: []string{"indisvalid"}, rows: [][]driver.Value{{valid}}}, nil
+	case strings.Contains(query, "FROM pg_index") && strings.Contains(query, "NOT i.indisvalid"):
+		if anonInvalid[1] != "" {
+			return &fakeRows{cols: []string{"nspname", "relname"}, rows: [][]driver.Value{{anonInvalid[0], anonInvalid[1]}}}, nil
+		}
+		return &fakeRows{cols: []string{"nspname", "relname"}, rows: nil}, nil
 	default:
 		return nil, errors.New("unexpected query: " + query)
 	}
@@ -610,5 +629,372 @@ func TestRunMigrationsChecksumBackfillSkipDriftAndHelpers(t *testing.T) {
 	parts := splitSQLStatements(`SELECT "a""b", $1; SELECT $$unterminated`)
 	if len(parts) != 2 {
 		t.Fatalf("expected 2 statements, got %#v", parts)
+	}
+}
+
+func TestRequiresPGSearchAndSearchBackendFiltering(t *testing.T) {
+	cases := []struct {
+		name string
+		stmt string
+		want bool
+	}{
+		{"create extension pg_search", "CREATE EXTENSION IF NOT EXISTS pg_search", true},
+		{"create extension quoted pg_search", `CREATE EXTENSION IF NOT EXISTS "pg_search"`, true},
+		{"drop extension pg_search", "DROP EXTENSION IF EXISTS pg_search", true},
+		{"create index using bm25", "CREATE INDEX IF NOT EXISTS chunks_bm25_idx ON chunks USING bm25 (id, content) WITH (key_field = 'id')", true},
+		{"paradedb schema call", "CALL paradedb.create_bm25(index_name => 'idx', table_name => 'chunks')", true},
+		{"create extension vector", "CREATE EXTENSION IF NOT EXISTS vector", false},
+		{"create gin fts index", "CREATE INDEX CONCURRENTLY IF NOT EXISTS chunks_fts_idx ON chunks USING gin (to_tsvector('simple', content))", false},
+		{"comment mentioning bm25 and paradedb", "-- ParadeDB pg_search BM25\nCREATE TABLE probe (id BIGINT PRIMARY KEY)", false},
+		{"comment on table mentioning bm25", "COMMENT ON TABLE table_assets IS 'raw rows stay in chunks for BM25/structured retrieval.'", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := requiresPGSearch(tc.stmt); got != tc.want {
+				t.Fatalf("requiresPGSearch(%q) = %v, want %v", tc.stmt, got, tc.want)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	migSQL := strings.Join([]string{
+		"CREATE EXTENSION IF NOT EXISTS vector;",
+		"CREATE EXTENSION IF NOT EXISTS pg_search;",
+		"-- PostgreSQL + ParadeDB BM25 probe",
+		"CREATE TABLE IF NOT EXISTS probe (id BIGINT PRIMARY KEY, content TEXT);",
+		"CREATE INDEX IF NOT EXISTS probe_bm25_idx ON probe USING bm25 (id, content) WITH (key_field = 'id');",
+		"CALL paradedb.create_bm25('probe_idx', 'probe');",
+		"COMMENT ON TABLE probe IS 'keeps BM25 metadata note';",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "0001_bootstrap.sql"), []byte(migSQL), 0o644); err != nil {
+		t.Fatalf("write 0001: %v", err)
+	}
+	onlyPGSearch := "CREATE EXTENSION IF NOT EXISTS pg_search;\n"
+	if err := os.WriteFile(filepath.Join(dir, "0002_only_pg_search.sql"), []byte(onlyPGSearch), 0o644); err != nil {
+		t.Fatalf("write 0002: %v", err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// With SEARCH_BACKEND=postgres_fts, pg_search / bm25 / paradedb.* statements are skipped.
+	t.Setenv("SEARCH_BACKEND", "postgres_fts")
+	ftsState := &fakeMigrateDBState{tableExists: true, hasChecksum: true, allowTx: true}
+	ftsDB := sql.OpenDB(&fakeMigrateConnector{state: ftsState})
+	defer ftsDB.Close()
+	if err := runMigrations(context.Background(), ftsDB, dir, logger, false); err != nil {
+		t.Fatalf("runMigrations(postgres_fts) failed: %v", err)
+	}
+	joinedFTS := strings.Join(ftsState.executedSQL, "\n")
+	for _, forbidden := range []string{"CREATE EXTENSION IF NOT EXISTS pg_search", "USING bm25", "paradedb.create_bm25"} {
+		if strings.Contains(joinedFTS, forbidden) {
+			t.Fatalf("SEARCH_BACKEND=postgres_fts must skip %q, executed:\n%s", forbidden, joinedFTS)
+		}
+	}
+	for _, required := range []string{"CREATE EXTENSION IF NOT EXISTS vector", "CREATE TABLE IF NOT EXISTS probe", "COMMENT ON TABLE probe"} {
+		if !strings.Contains(joinedFTS, required) {
+			t.Fatalf("SEARCH_BACKEND=postgres_fts must preserve %q, executed:\n%s", required, joinedFTS)
+		}
+	}
+
+	// With SEARCH_BACKEND=paradedb, all statements execute unchanged.
+	t.Setenv("SEARCH_BACKEND", "paradedb")
+	pdbState := &fakeMigrateDBState{tableExists: true, hasChecksum: true, allowTx: true}
+	pdbDB := sql.OpenDB(&fakeMigrateConnector{state: pdbState})
+	defer pdbDB.Close()
+	if err := runMigrations(context.Background(), pdbDB, dir, logger, false); err != nil {
+		t.Fatalf("runMigrations(paradedb) failed: %v", err)
+	}
+	joinedPDB := strings.Join(pdbState.executedSQL, "\n")
+	for _, expected := range []string{"CREATE EXTENSION IF NOT EXISTS pg_search", "USING bm25", "paradedb.create_bm25"} {
+		if !strings.Contains(joinedPDB, expected) {
+			t.Fatalf("SEARCH_BACKEND=paradedb must execute %q, executed:\n%s", expected, joinedPDB)
+		}
+	}
+}
+
+func TestConcurrentIndexIndisvalidCheckAndInvalidCleanup(t *testing.T) {
+	t.Setenv("SEARCH_BACKEND", "paradedb")
+	parseCases := []struct {
+		stmt       string
+		wantCreate bool
+		wantSchema string
+		wantIndex  string
+	}{
+		{"CREATE INDEX CONCURRENTLY IF NOT EXISTS Outbox_Idx ON outbox_events (aggregate_id)", true, "", "outbox_idx"},
+		{`CREATE UNIQUE INDEX CONCURRENTLY "My;Idx" ON docs (id)`, true, "", "My;Idx"},
+		{"CREATE INDEX CONCURRENTLY public.MyIdx ON docs (id)", true, "public", "myidx"},
+		{"CREATE INDEX CONCURRENTLY ON docs (id)", true, "", ""},
+		{"DROP INDEX CONCURRENTLY IF EXISTS outbox_idx", false, "", ""},
+		{"CREATE INDEX IF NOT EXISTS regular_idx ON docs (id)", false, "", ""},
+	}
+	for _, tc := range parseCases {
+		gotCreate, gotSchema, gotIdx := extractConcurrentCreateIndexTarget(tc.stmt)
+		if gotCreate != tc.wantCreate || gotSchema != tc.wantSchema || gotIdx != tc.wantIndex {
+			t.Fatalf("extractConcurrentCreateIndexTarget(%q) = (%v, %q, %q), want (%v, %q, %q)",
+				tc.stmt, gotCreate, gotSchema, gotIdx, tc.wantCreate, tc.wantSchema, tc.wantIndex)
+		}
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Case 1: CREATE INDEX CONCURRENTLY IF NOT EXISTS succeeds (e.g. retry on leftover INVALID index),
+	// pg_index reports indisvalid=false -> must DROP INDEX CONCURRENTLY, return error, and NOT record schema_migrations.
+	dir := t.TempDir()
+	sqlText := "CREATE INDEX CONCURRENTLY IF NOT EXISTS outbox_events_aggregate_id_idx ON outbox_events (aggregate_id);\n"
+	if err := os.WriteFile(filepath.Join(dir, "0066_conc.sql"), []byte(sqlText), 0o644); err != nil {
+		t.Fatalf("write sql: %v", err)
+	}
+	invState := &fakeMigrateDBState{
+		tableExists:    true,
+		hasChecksum:    true,
+		allowTx:        false,
+		invalidIndexes: map[string]bool{"outbox_events_aggregate_id_idx": true},
+	}
+	invDB := sql.OpenDB(&fakeMigrateConnector{state: invState})
+	defer invDB.Close()
+
+	err := runMigrations(context.Background(), invDB, dir, logger, false)
+	if err == nil || !strings.Contains(err.Error(), "indisvalid=false") {
+		t.Fatalf("expected indisvalid=false error, got %v", err)
+	}
+	droppedInvalid := false
+	for _, q := range invState.executedSQL {
+		if strings.Contains(q, `DROP INDEX CONCURRENTLY IF EXISTS "outbox_events_aggregate_id_idx"`) {
+			droppedInvalid = true
+		}
+		if strings.Contains(q, "INSERT INTO schema_migrations") {
+			t.Fatalf("invalid concurrent index must never be recorded in schema_migrations: %v", invState.executedSQL)
+		}
+	}
+	if !droppedInvalid {
+		t.Fatalf("expected DROP INDEX CONCURRENTLY cleanup for invalid index, executed: %v", invState.executedSQL)
+	}
+
+	// Case 2: CREATE INDEX CONCURRENTLY fails during build and leaves an invalid index behind -> cleaned up on error path.
+	failState := &fakeMigrateDBState{
+		tableExists:    true,
+		hasChecksum:    true,
+		allowTx:        false,
+		failOnSubstr:   "outbox_events_aggregate_id_idx",
+		invalidIndexes: map[string]bool{"outbox_events_aggregate_id_idx": true},
+	}
+	failDB := sql.OpenDB(&fakeMigrateConnector{state: failState})
+	defer failDB.Close()
+	if err := runMigrations(context.Background(), failDB, dir, logger, false); err == nil {
+		t.Fatal("expected error from failing CREATE INDEX CONCURRENTLY")
+	}
+	foundCleanup := false
+	for _, q := range failState.executedSQL {
+		if strings.Contains(q, `DROP INDEX CONCURRENTLY IF EXISTS "outbox_events_aggregate_id_idx"`) {
+			foundCleanup = true
+		}
+	}
+	if !foundCleanup {
+		t.Fatalf("expected invalid index cleanup after failed CREATE INDEX CONCURRENTLY, got: %v", failState.executedSQL)
+	}
+
+	// Case 3: Anonymous CREATE INDEX CONCURRENTLY ON table(col) detects invalid index in current_schema().
+	anonDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(anonDir, "0067_anon.sql"), []byte("CREATE INDEX CONCURRENTLY ON docs (id);\n"), 0o644); err != nil {
+		t.Fatalf("write anon sql: %v", err)
+	}
+	anonState := &fakeMigrateDBState{
+		tableExists:           true,
+		hasChecksum:           true,
+		allowTx:               false,
+		anonymousInvalidIndex: [2]string{"public", "docs_id_idx"},
+	}
+	anonDB := sql.OpenDB(&fakeMigrateConnector{state: anonState})
+	defer anonDB.Close()
+	if err := runMigrations(context.Background(), anonDB, anonDir, logger, false); err == nil || !strings.Contains(err.Error(), "indisvalid=false") {
+		t.Fatalf("expected anonymous invalid index error, got %v", err)
+	}
+	foundAnonDrop := false
+	for _, q := range anonState.executedSQL {
+		if strings.Contains(q, `DROP INDEX CONCURRENTLY IF EXISTS "public"."docs_id_idx"`) {
+			foundAnonDrop = true
+		}
+	}
+	if !foundAnonDrop {
+		t.Fatalf("expected anonymous invalid index drop, got: %v", anonState.executedSQL)
+	}
+}
+
+func TestRepositoryMigrations0062_0063_0066AndPostgresFTSCompatibility(t *testing.T) {
+	migrationsDir := filepath.Join("..", "..", "migrations", "postgres")
+	for _, name := range []string{
+		"0062_projection_and_query_indexes.sql",
+		"0063_postgres_fts_indexes.sql",
+		"0066_harden_audit_immutability_and_outbox_indexes.sql",
+		"0066_harden_audit_immutability_and_outbox_indexes.down.sql",
+	} {
+		raw, err := os.ReadFile(filepath.Join(migrationsDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if strings.Contains(string(raw), "\r\n") {
+			t.Fatalf("%s must use LF line endings", name)
+		}
+		if !requiresNonTransactional(string(raw)) {
+			t.Fatalf("%s must trigger non-transactional execution", name)
+		}
+		stmts := splitSQLStatements(string(raw))
+		if len(stmts) == 0 {
+			t.Fatalf("%s split into 0 statements", name)
+		}
+	}
+
+	// Verify 0066 splits cleanly without corrupting $$ PL/pgSQL trigger functions and executes cleanly.
+	raw0066, err := os.ReadFile(filepath.Join(migrationsDir, "0066_harden_audit_immutability_and_outbox_indexes.sql"))
+	if err != nil {
+		t.Fatalf("read 0066: %v", err)
+	}
+	stmts0066 := splitSQLStatements(string(raw0066))
+	if len(stmts0066) != 14 {
+		t.Fatalf("expected 14 statements in 0066, got %d:\n%#v", len(stmts0066), stmts0066)
+	}
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "0066_harden_audit_immutability_and_outbox_indexes.sql"), raw0066, 0o644); err != nil {
+		t.Fatalf("write temp 0066: %v", err)
+	}
+	raw0066Down, err := os.ReadFile(filepath.Join(migrationsDir, "0066_harden_audit_immutability_and_outbox_indexes.down.sql"))
+	if err != nil {
+		t.Fatalf("read 0066 down: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "0066_harden_audit_immutability_and_outbox_indexes.down.sql"), raw0066Down, 0o644); err != nil {
+		t.Fatalf("write temp 0066 down: %v", err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t.Setenv("SEARCH_BACKEND", "postgres_fts")
+	state := &fakeMigrateDBState{tableExists: true, hasChecksum: true, allowTx: false}
+	db := sql.OpenDB(&fakeMigrateConnector{state: state})
+	defer db.Close()
+	if err := runMigrations(context.Background(), db, tmpDir, logger, false); err != nil {
+		t.Fatalf("apply 0066 failed: %v", err)
+	}
+	if state.beginCalls != 0 {
+		t.Fatalf("0066 must execute non-transactionally, got beginCalls=%d", state.beginCalls)
+	}
+	// Verify both CONCURRENTLY indexes in 0066 had pg_index indisvalid checks.
+	indisvalidChecks := 0
+	for _, q := range state.queriedSQL {
+		if strings.Contains(q, "SELECT i.indisvalid") {
+			indisvalidChecks++
+		}
+	}
+	if indisvalidChecks != 2 {
+		t.Fatalf("expected 2 indisvalid checks for 0066 concurrent indexes, got %d", indisvalidChecks)
+	}
+
+	state.applied = [][2]string{{"0066_harden_audit_immutability_and_outbox_indexes", "ok"}}
+	if err := rollbackMigration(context.Background(), db, tmpDir, "0066_harden_audit_immutability_and_outbox_indexes", logger); err != nil {
+		t.Fatalf("rollback 0066 failed: %v", err)
+	}
+
+	// Verify ALL real repository migrations execute with ZERO pg_search/bm25 DDL when SEARCH_BACKEND=postgres_fts.
+	allState := &fakeMigrateDBState{tableExists: true, hasChecksum: true, allowTx: true}
+	allDB := sql.OpenDB(&fakeMigrateConnector{state: allState})
+	defer allDB.Close()
+	if err := runMigrations(context.Background(), allDB, migrationsDir, logger, false); err != nil {
+		t.Fatalf("full repository migration under SEARCH_BACKEND=postgres_fts failed: %v", err)
+	}
+	for _, q := range allState.executedSQL {
+		if requiresPGSearch(q) {
+			t.Fatalf("full repository migration under postgres_fts executed pg_search DDL: %s", q)
+		}
+	}
+}
+
+func TestLegacyMigrationChecksumsFor0062And0063(t *testing.T) {
+	migrationsDir := filepath.Join("..", "..", "migrations", "postgres")
+	tmpDir := t.TempDir()
+	for _, name := range []string{
+		"0062_projection_and_query_indexes.sql",
+		"0063_postgres_fts_indexes.sql",
+	} {
+		raw, err := os.ReadFile(filepath.Join(migrationsDir, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, name), raw, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	files, err := readMigrationFiles(tmpDir)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("readMigrationFiles = (%d, %v), want 2", len(files), err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	legacy0062 := legacyMigrationChecksums["0062_projection_and_query_indexes"][0]
+	legacy0063 := legacyMigrationChecksums["0063_postgres_fts_indexes"][0]
+	if legacy0062 == files[0].checksum || legacy0063 == files[1].checksum {
+		t.Fatal("legacy checksums must differ from CONCURRENTLY-hardened current checksums")
+	}
+
+	// 1. Existing origin/main databases storing pre-CONCURRENTLY checksums pass BOTH -check and apply.
+	for _, checkOnly := range []bool{true, false} {
+		state := &fakeMigrateDBState{
+			tableExists: true,
+			hasChecksum: true,
+			allowTx:     false,
+			applied: [][2]string{
+				{"0062_projection_and_query_indexes", legacy0062},
+				{"0063_postgres_fts_indexes", legacy0063},
+			},
+		}
+		db := sql.OpenDB(&fakeMigrateConnector{state: state})
+		if err := runMigrations(context.Background(), db, tmpDir, logger, checkOnly); err != nil {
+			db.Close()
+			t.Fatalf("legacy checksums checkOnly=%v failed: %v", checkOnly, err)
+		}
+		db.Close()
+	}
+
+	// 2. Fresh databases storing current CONCURRENTLY checksums pass BOTH -check and apply.
+	for _, checkOnly := range []bool{true, false} {
+		state := &fakeMigrateDBState{
+			tableExists: true,
+			hasChecksum: true,
+			allowTx:     false,
+			applied: [][2]string{
+				{"0062_projection_and_query_indexes", files[0].checksum},
+				{"0063_postgres_fts_indexes", files[1].checksum},
+			},
+		}
+		db := sql.OpenDB(&fakeMigrateConnector{state: state})
+		if err := runMigrations(context.Background(), db, tmpDir, logger, checkOnly); err != nil {
+			db.Close()
+			t.Fatalf("current checksums checkOnly=%v failed: %v", checkOnly, err)
+		}
+		db.Close()
+	}
+
+	// 3. Tampered or cross-version swapped checksums MUST still fail in BOTH -check and apply.
+	badAppliedSets := [][][2]string{
+		{
+			{"0062_projection_and_query_indexes", "deadbeef"},
+			{"0063_postgres_fts_indexes", files[1].checksum},
+		},
+		{
+			{"0062_projection_and_query_indexes", legacy0063}, // wrong migration's legacy hash
+			{"0063_postgres_fts_indexes", legacy0062},
+		},
+	}
+	for _, badApplied := range badAppliedSets {
+		for _, checkOnly := range []bool{true, false} {
+			state := &fakeMigrateDBState{
+				tableExists: true,
+				hasChecksum: true,
+				allowTx:     false,
+				applied:     badApplied,
+			}
+			db := sql.OpenDB(&fakeMigrateConnector{state: state})
+			err := runMigrations(context.Background(), db, tmpDir, logger, checkOnly)
+			db.Close()
+			if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("tampered checksums (%v) checkOnly=%v = %v, want checksum mismatch", badApplied, checkOnly, err)
+			}
+		}
 	}
 }

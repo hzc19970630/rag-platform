@@ -97,6 +97,10 @@ jobs:
         run: |
           docker compose --env-file .env.example -f deploy/docker-compose/docker-compose.yml config --quiet
           docker compose --env-file .env.example -f deploy/docker-compose/ha.compose.yml config --quiet
+      - name: Version sync check
+        run: python3 scripts/sync_version.py --check
+      - name: Realistic eval set integrity gate
+        run: python3 -m scripts.evalkit.integrity --strict tests/eval/realistic/eval_set.json
       - name: Helm chart lint and schema validation
         run: ./scripts/helm_lint.sh
 
@@ -239,7 +243,9 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Validate evaluation sets
-        run: make eval-validate
+        run: |
+          make eval-validate
+          python3 -m scripts.evalkit.integrity --strict tests/eval/realistic/eval_set.json
       - name: Prepare evaluation environment
         if: steps.credentials.outputs.enabled == 'true'
         run: |
@@ -257,10 +263,11 @@ jobs:
       - name: Start dependencies
         if: steps.credentials.outputs.enabled == 'true'
         run: docker compose --env-file .env $COMPOSE_FILES up -d --build --wait postgres redis minio docreader
-      - name: Migrate and seed
+      - name: Migrate, roles and seed
         if: steps.credentials.outputs.enabled == 'true'
         run: |
           docker compose --env-file .env $COMPOSE_FILES run --rm --no-deps --build migrate
+          ./scripts/m13_setup_rls_roles.sh
           docker compose --env-file .env $COMPOSE_FILES run --rm --no-deps --build seed
       - name: Build vector index
         if: steps.credentials.outputs.enabled == 'true'
@@ -339,8 +346,20 @@ jobs:
           exit-code: '1'
       - name: Image pin check
         run: ./scripts/check_image_pins.sh
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build api image
-        run: docker build --build-arg GOPROXY="$GO_PROXY" -t rag-platform-api:ci .
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          push: false
+          tags: rag-platform-api:ci
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+          cache-from: type=gha,scope=ci-api
+          cache-to: type=gha,mode=max,scope=ci-api
       - name: Trivy api image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -361,7 +380,15 @@ jobs:
           name: sbom-api
           path: sbom-api.cdx.json
       - name: Build docreader image
-        run: docker build -f services/docreader/Dockerfile -t rag-platform-docreader:ci .
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/docreader/Dockerfile
+          load: true
+          push: false
+          tags: rag-platform-docreader:ci
+          cache-from: type=gha,scope=ci-docreader
+          cache-to: type=gha,mode=max,scope=ci-docreader
       - name: Trivy docreader image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -371,7 +398,15 @@ jobs:
           ignore-unfixed: true
           exit-code: '1'
       - name: Build tablehouse image
-        run: docker build -f services/tablehouse/Dockerfile -t rag-platform-tablehouse:ci .
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/tablehouse/Dockerfile
+          load: true
+          push: false
+          tags: rag-platform-tablehouse:ci
+          cache-from: type=gha,scope=ci-tablehouse
+          cache-to: type=gha,mode=max,scope=ci-tablehouse
       - name: Trivy tablehouse image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
@@ -380,8 +415,36 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
+      - name: Build mcp image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.mcp
+          load: true
+          push: false
+          tags: rag-platform-mcp:ci
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+          cache-from: type=gha,scope=ci-mcp
+          cache-to: type=gha,mode=max,scope=ci-mcp
+      - name: Trivy mcp image scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: rag-platform-mcp:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
       - name: Build web image
-        run: docker build -f web/Dockerfile.prod -t rag-platform-web:ci web
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: web
+          file: web/Dockerfile.prod
+          load: true
+          push: false
+          tags: rag-platform-web:ci
+          cache-from: type=gha,scope=ci-web
+          cache-to: type=gha,mode=max,scope=ci-web
       - name: Trivy web image scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

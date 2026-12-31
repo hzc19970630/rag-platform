@@ -45,6 +45,10 @@ spec:
               value: {{ .Values.app.logLevel | quote }}
             - name: TENANT_RLS_MODE
               value: {{ .Values.app.tenantRlsMode | quote }}
+            - name: SEARCH_BACKEND
+              value: {{ .Values.app.search.backend | quote }}
+            - name: MIGRATE_LOCK_TIMEOUT_SECONDS
+              value: {{ .Values.app.migrateLockTimeoutSeconds | quote }}
             {{- include "rag-platform.adminJobSecretEnv" . | nindent 12 }}
           {{- with .Values.hooks.migrate.extraVolumeMounts }}
           volumeMounts:

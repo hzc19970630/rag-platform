@@ -12,11 +12,12 @@
 #   failover (ParadeDB pg_search BM25 indexes require REINDEX after promotion).
 #
 # Network isolation:
-#   `backend` is declared `internal: true` (zero external internet egress).
-#   `docreader`, `tablehouse`, `s3-lb`, Postgres, Valkey, MinIO, migrate, and
-#   seed attach ONLY to `backend`. `api-*`, `worker-*`, and `api-lb` attach to
-#   both `backend` (internal service traffic) and `frontend` (outbound LLM/IdP
-#   egress and published host ports).
+#   `backend` and `parser_internal` are declared `internal: true` (zero
+#   external internet egress). `docreader` attaches ONLY to `parser_internal`
+#   (zero L3 reachability to Postgres, Valkey, or MinIO). `tablehouse`, `s3-lb`,
+#   Postgres, Valkey, MinIO, migrate, and seed attach ONLY to `backend`.
+#   `api-*` and `worker-*` attach to `backend`, `parser_internal`, and `frontend`;
+#   `api-lb` attaches to `backend` and `frontend`.
 #
 # Usage:
 #   COMPOSE_PROJECT_NAME=rag-b1-ha docker compose --env-file .env.example \
@@ -101,7 +102,7 @@ x-sentinel-common: &sentinel-common
     valkey-replica:
       condition: service_healthy
   healthcheck:
-    test: ["CMD-SHELL", "valkey-cli -p 26379 ping | grep -q PONG"]
+    test: ["CMD-SHELL", "if [ -n \"$${REDIS_SENTINEL_PASSWORD:-}\" ]; then REDISCLI_AUTH=\"$$REDIS_SENTINEL_PASSWORD\" valkey-cli -p 26379 ping; else valkey-cli -p 26379 ping; fi | grep -q PONG"]
     interval: 3s
     timeout: 2s
     retries: 15
@@ -167,7 +168,10 @@ services:
       start_period: 10s
     networks:
       - backend
-    restart: unless-stopped
+    # Split-brain fencing: never auto-restart pg-primary after a crash/host
+    # reboot once pg-standby may have been promoted via promote-standby.sh.
+    # Rejoin an old primary explicitly with pg_rewind or a fresh pg_basebackup.
+    restart: "no"
 
   pg-standby:
     image: paradedb/paradedb:v0.22.6-pg17@sha256:58bf87d2a6f1e72f56590b0f0ae1467e82c3f99ca203dde646672c8ac13148b2
@@ -213,18 +217,20 @@ services:
   valkey-primary:
     image: valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1
     hostname: valkey-primary
+    environment:
+      REDIS_PASSWORD: ${HA_REDIS_PASSWORD:-}
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - valkey-server
-      - --appendonly
-      - "yes"
-      - --replica-announce-ip
-      - valkey-primary
-      - --replica-announce-port
-      - "6379"
+      - |
+        set -- valkey-server --appendonly yes --replica-announce-ip valkey-primary --replica-announce-port 6379
+        if [ -n "$${REDIS_PASSWORD:-}" ]; then
+          set -- "$$@" --requirepass "$$REDIS_PASSWORD" --masterauth "$$REDIS_PASSWORD"
+        fi
+        exec "$$@"
     volumes:
       - valkey-primary-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      test: ["CMD-SHELL", "if [ -n \"$${REDIS_PASSWORD:-}\" ]; then REDISCLI_AUTH=\"$$REDIS_PASSWORD\" valkey-cli ping; else valkey-cli ping; fi | grep -q PONG"]
       interval: 3s
       timeout: 2s
       retries: 15
@@ -235,24 +241,23 @@ services:
   valkey-replica:
     image: valkey/valkey:8.1-alpine@sha256:082126f460d612af52b7266ca1b20e870a2f03487c680fabd1d6c053f6d2d6b1
     hostname: valkey-replica
+    environment:
+      REDIS_PASSWORD: ${HA_REDIS_PASSWORD:-}
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - valkey-server
-      - --appendonly
-      - "yes"
-      - --replicaof
-      - valkey-primary
-      - "6379"
-      - --replica-announce-ip
-      - valkey-replica
-      - --replica-announce-port
-      - "6379"
+      - |
+        set -- valkey-server --appendonly yes --replicaof valkey-primary 6379 --replica-announce-ip valkey-replica --replica-announce-port 6379
+        if [ -n "$${REDIS_PASSWORD:-}" ]; then
+          set -- "$$@" --requirepass "$$REDIS_PASSWORD" --masterauth "$$REDIS_PASSWORD"
+        fi
+        exec "$$@"
     volumes:
       - valkey-replica-data:/data
     depends_on:
       valkey-primary:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      test: ["CMD-SHELL", "if [ -n \"$${REDIS_PASSWORD:-}\" ]; then REDISCLI_AUTH=\"$$REDIS_PASSWORD\" valkey-cli ping; else valkey-cli ping; fi | grep -q PONG"]
       interval: 3s
       timeout: 2s
       retries: 15
@@ -272,6 +277,8 @@ services:
       SENTINEL_MASTER_NAME: ${HA_REDIS_SENTINEL_MASTER:-rag-primary}
       SENTINEL_QUORUM: "2"
       SENTINEL_ANNOUNCE_HOST: valkey-sentinel-1
+      REDIS_PASSWORD: ${HA_REDIS_PASSWORD:-}
+      REDIS_SENTINEL_PASSWORD: ${HA_REDIS_SENTINEL_PASSWORD:-}
 
   valkey-sentinel-2:
     <<: *sentinel-common
@@ -285,6 +292,8 @@ services:
       SENTINEL_MASTER_NAME: ${HA_REDIS_SENTINEL_MASTER:-rag-primary}
       SENTINEL_QUORUM: "2"
       SENTINEL_ANNOUNCE_HOST: valkey-sentinel-2
+      REDIS_PASSWORD: ${HA_REDIS_PASSWORD:-}
+      REDIS_SENTINEL_PASSWORD: ${HA_REDIS_SENTINEL_PASSWORD:-}
 
   valkey-sentinel-3:
     <<: *sentinel-common
@@ -298,6 +307,8 @@ services:
       SENTINEL_MASTER_NAME: ${HA_REDIS_SENTINEL_MASTER:-rag-primary}
       SENTINEL_QUORUM: "2"
       SENTINEL_ANNOUNCE_HOST: valkey-sentinel-3
+      REDIS_PASSWORD: ${HA_REDIS_PASSWORD:-}
+      REDIS_SENTINEL_PASSWORD: ${HA_REDIS_SENTINEL_PASSWORD:-}
 
   minio-1:
     <<: *minio-common
@@ -380,9 +391,10 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
-    # Strict zero-egress sandbox: docreader attaches ONLY to the internal backend network.
+    # Strict zero-egress parser sandbox: docreader attaches ONLY to parser_internal
+    # so a parser compromise cannot reach Postgres, Valkey, MinIO, or the internet.
     networks:
-      - backend
+      - parser_internal
     restart: unless-stopped
 
   tablehouse:
@@ -475,6 +487,7 @@ services:
       start_period: 10s
     networks:
       - backend
+      - parser_internal
       - frontend
     restart: unless-stopped
 
@@ -497,6 +510,7 @@ services:
       start_period: 10s
     networks:
       - backend
+      - parser_internal
       - frontend
     restart: unless-stopped
 
@@ -513,6 +527,7 @@ services:
       <<: *runtime-depends
     networks:
       - backend
+      - parser_internal
       - frontend
     restart: unless-stopped
 
@@ -529,6 +544,7 @@ services:
       <<: *runtime-depends
     networks:
       - backend
+      - parser_internal
       - frontend
     restart: unless-stopped
 
@@ -581,5 +597,9 @@ volumes:
 
 networks:
   backend:
+    internal: true
+  # Dedicated internal-only network between api/worker and docreader so
+  # untrusted document parsing has zero L3 path to Postgres, Valkey, or MinIO.
+  parser_internal:
     internal: true
   frontend:

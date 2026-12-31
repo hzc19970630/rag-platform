@@ -52,6 +52,10 @@ spec:
               value: {{ .Values.app.configProfile | quote }}
             - name: TENANT_RLS_MODE
               value: {{ .Values.app.tenantRlsMode | quote }}
+            - name: SEARCH_BACKEND
+              value: {{ .Values.app.search.backend | quote }}
+            - name: MIGRATE_LOCK_TIMEOUT_SECONDS
+              value: {{ .Values.app.migrateLockTimeoutSeconds | quote }}
             {{- include "rag-platform.adminJobSecretEnv" . | nindent 12 }}
           resources:
             {{- toYaml .Values.hooks.migrate.resources | nindent 12 }}

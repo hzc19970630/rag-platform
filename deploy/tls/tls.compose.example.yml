@@ -14,7 +14,8 @@
 #        WEB_PUBLIC_URL=https://rag.example.com
 #        HTTP_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
 #      (narrow HTTP_TRUSTED_PROXIES to your actual Docker bridge subnet in prod)
-#   4. Pin the nginx image with `@sha256:...` before merging into production.
+#   4. The nginx-unprivileged image below is pinned by multi-arch @sha256 digest;
+#      update the digest explicitly when upgrading nginx.
 #
 # Usage:
 #   docker compose --env-file .env \
@@ -22,7 +23,7 @@
 #     -f deploy/tls/tls.compose.example.yml up -d --no-deps api worker proxy
 services:
   proxy:
-    image: nginx:1.27-alpine
+    image: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
     restart: unless-stopped
     ports:
       - "${TLS_BIND_ADDR:-0.0.0.0}:${HTTPS_PORT:-8443}:8443"

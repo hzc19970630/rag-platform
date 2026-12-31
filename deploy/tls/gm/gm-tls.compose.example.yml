@@ -24,14 +24,16 @@
 #        ./scripts/verify_gm_tls.sh https://127.0.0.1:8443
 services:
   gm-proxy:
-    image: ${GM_TENGINE_IMAGE:-ghcr.io/alibaba/tengine:latest}
+    # Pinned multi-arch Tengine 3.2.0 + Tongsuo GM/T 0024 image; override via
+    # GM_TENGINE_IMAGE (pin by @sha256:<digest> in production).
+    image: ${GM_TENGINE_IMAGE:-ghcr.io/alibaba/tengine:3.2.0@sha256:8b0cd268ed04205ea6da4e98a7779acf0a386a323f2c47eb99c7938fb980f325}
     restart: unless-stopped
     ports:
       - "${TLS_BIND_ADDR:-0.0.0.0}:${HTTPS_PORT:-8443}:8443"
     volumes:
       - ./tengine-gm.conf:/etc/tengine/tengine.conf:ro
       - ./certs:/etc/tengine/certs:ro
-      - ../../web/dist:/srv/rag-web:ro
+      - ../../../web/dist:/srv/rag-web:ro
     command: ["/usr/sbin/tengine", "-c", "/etc/tengine/tengine.conf", "-g", "daemon off;"]
     depends_on:
       api:
