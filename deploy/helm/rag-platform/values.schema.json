@@ -230,6 +230,7 @@
       "type": "object",
       "properties": {
         "replicaCount": { "type": "integer", "minimum": 1 },
+        "tmpSizeLimit": { "type": "string" },
         "extraVolumes": {
           "type": "array",
           "items": { "type": "object" }

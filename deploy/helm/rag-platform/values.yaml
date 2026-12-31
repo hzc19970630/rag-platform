@@ -392,6 +392,7 @@ api:
 
 worker:
   replicaCount: 2
+  tmpSizeLimit: 2Gi
   health:
     enabled: true
     port: 8081

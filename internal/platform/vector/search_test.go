@@ -114,3 +114,53 @@ func TestTagFilterUsesAllMatchSubquery(t *testing.T) {
 		t.Fatalf("tag filter must end with newline before ORDER BY so postgres does not see '?ORDER', got %q", vectorTagFilter)
 	}
 }
+
+func TestVectorFilteredRecallTemplateHasNoCTEBarrier(t *testing.T) {
+	if strings.Contains(vectorFilteredRecallTemplate, "WITH ann AS") {
+		t.Fatalf("filtered vector recall must not introduce a CTE LIMIT barrier before ACL/tag filters")
+	}
+	for _, fragment := range []string{
+		"SELECT * FROM (",
+		"FROM chunk_embeddings e",
+		"JOIN chunks c ON c.id = e.chunk_id AND c.tenant_id = e.tenant_id",
+		"JOIN document_versions dv ON dv.id = c.document_version_id AND dv.tenant_id = e.tenant_id",
+		"JOIN documents d ON d.id = dv.document_id AND d.tenant_id = e.tenant_id",
+		"ORDER BY e.embedding::halfvec(%d) <=> ?::halfvec(%d) ASC",
+		") AS sub\nORDER BY sub.score DESC",
+	} {
+		if !strings.Contains(vectorFilteredRecallTemplate, fragment) {
+			t.Fatalf("filtered vector recall query is missing %q", fragment)
+		}
+	}
+	db, err := gorm.Open(postgres.New(postgres.Config{DSN: "host=127.0.0.1 user=x dbname=x sslmode=disable"}),
+		&gorm.Config{DryRun: true, DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatalf("open dry-run database: %v", err)
+	}
+	rendered := fmt.Sprintf(vectorFilteredRecallTemplate, 3, 3, 3, 3, 3)
+	rendered = strings.Replace(rendered, "ORDER BY e.embedding::halfvec", "\n  AND (d.folder_id IN (?))\nORDER BY e.embedding::halfvec", 1)
+	rendered = strings.Replace(rendered, "ORDER BY e.embedding::halfvec", vectorTagFilter+"ORDER BY e.embedding::halfvec", 1)
+	tx := db.Raw(rendered,
+		"lit", "tenant-1", []string{"kb-1", "kb-2"}, "model-a",
+		"EVIDENCE_READY", "EVIDENCE_READY",
+		[]string{"folder-1", "folder-2"},
+		"tenant-1", []string{"tag-1", "tag-2"}, 2,
+		"lit", 20)
+	statement := tx.Statement.SQL.String()
+	if strings.Contains(statement, "IN $") {
+		t.Fatalf("slice parameters were not expanded: %s", statement)
+	}
+	maxPlaceholder := 0
+	for _, match := range regexp.MustCompile(`\$(\d+)`).FindAllStringSubmatch(statement, -1) {
+		value, err := strconv.Atoi(match[1])
+		if err != nil {
+			t.Fatalf("parse placeholder %q: %v", match[0], err)
+		}
+		if value > maxPlaceholder {
+			maxPlaceholder = value
+		}
+	}
+	if maxPlaceholder != len(tx.Statement.Vars) {
+		t.Fatalf("placeholder count %d does not match %d bound vars: %s", maxPlaceholder, len(tx.Statement.Vars), statement)
+	}
+}
