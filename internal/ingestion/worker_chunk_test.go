@@ -69,6 +69,36 @@ func TestPlanBlockChunksUsesBlockChunkerAndPreservesCodeFormatting(t *testing.T)
 			t.Fatalf("chunk %d lost multiline heading breadcrumb:\n%s", i, item.content)
 		}
 	}
+
+	// Coalesced wrapped Markdown prose lines (joined with "\n\n" by
+	// coalesceShortParagraphBlocks) must normalize cleanly to single spaces
+	// instead of leaving mid-sentence blank lines, while OCR blocks still keep
+	// multiline formatting.
+	wrappedProse := DocumentBlock{
+		Kind:        "paragraph",
+		HeadingPath: "Retrieval Handbook / Hybrid recall",
+		SourcePath:  "line:5",
+		Text:        "The evidence index answers questions with hybrid recall: BM25 keyword scoring runs in\n\nparallel with vector cosine similarity.",
+	}
+	wrappedPlanned := planBlockChunks(wrappedProse, models.TableAsset{}, IndexModeStandard, chunker, map[string]bool{}, &coverage)
+	if len(wrappedPlanned) != 1 {
+		t.Fatalf("expected 1 wrapped prose chunk, got %d: %+v", len(wrappedPlanned), wrappedPlanned)
+	}
+	wantWrapped := "The evidence index answers questions with hybrid recall: BM25 keyword scoring runs in parallel with vector cosine similarity."
+	if wrappedPlanned[0].content != wantWrapped {
+		t.Fatalf("wrapped prose chunk = %q, want %q", wrappedPlanned[0].content, wantWrapped)
+	}
+
+	ocrBlock := DocumentBlock{
+		Kind:        "paragraph",
+		HeadingPath: "Scanned",
+		SourcePath:  "ocr:page:1",
+		Text:        "# Heading\n\n| ColA | ColB |\n| 1 | 2 |",
+	}
+	ocrPlanned := planBlockChunks(ocrBlock, models.TableAsset{}, IndexModeStandard, chunker, map[string]bool{}, &coverage)
+	if len(ocrPlanned) != 1 || !strings.Contains(ocrPlanned[0].content, "\n| 1 | 2 |") {
+		t.Fatalf("OCR multiline layout was not preserved: %+v", ocrPlanned)
+	}
 }
 
 func TestDefaultChunkingUsesTokenAwareStrategy(t *testing.T) {

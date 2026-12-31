@@ -231,16 +231,24 @@ func planBlockChunks(block DocumentBlock, asset models.TableAsset, indexMode str
 	return planFullTableChunks(block, asset, info, indexMode, chunker, emittedSummary, coverage)
 }
 
-// cleanBlockChunkContent preserves fenced code block formatting and multiline
-// breadcrumbs emitted by a BlockChunker while normalizing plain single-line
-// prose chunks cleanly.
+// cleanBlockChunkContent preserves fenced code block formatting, OCR multiline
+// layout, and multiline heading breadcrumbs emitted by a BlockChunker while
+// normalizing plain prose paragraphs (including coalesced wrapped Markdown
+// lines) cleanly onto single spaces.
 func cleanBlockChunkContent(block DocumentBlock, content string) string {
 	normalized := normalizeNewlines(content)
 	if block.Kind == "code" || containsCodeFence(normalized) {
 		return trimOuterBlankLines(normalized)
 	}
-	if strings.Contains(normalized, "\n") || strings.HasPrefix(block.SourcePath, "ocr:") {
+	if strings.HasPrefix(block.SourcePath, "ocr:") {
 		return cleanMultilineText(normalized)
+	}
+	if first, rest, hasNL := strings.Cut(normalized, "\n"); hasNL && strings.HasPrefix(first, "## ") {
+		body := cleanText(rest)
+		if body == "" {
+			return cleanText(first)
+		}
+		return cleanText(first) + "\n" + body
 	}
 	return cleanNormalizedBlockText(block, normalized)
 }
