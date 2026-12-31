@@ -11,7 +11,7 @@ LABEL org.opencontainers.image.title="rag-platform-tablehouse" \
 
 RUN useradd --create-home --uid 10002 tablehouse
 WORKDIR /app
-COPY services/tablehouse/main.py services/tablehouse/requirements.txt ./
+COPY services/tablehouse/main.py services/tablehouse/sql_ast.py services/tablehouse/requirements.txt ./
 ARG PIP_INDEX_URL=https://pypi.org/simple
 RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --timeout 60 --retries 3 -r requirements.txt
 USER tablehouse

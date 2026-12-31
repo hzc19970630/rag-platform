@@ -1735,5 +1735,91 @@ class TablehouseStatelessTests(unittest.TestCase):
             self.assertEqual(kw_optout["secret_key"], "explicit-secret", wi_var)
 
 
+class SqlAstModuleTests(unittest.TestCase):
+    def test_sql_ast_has_no_runtime_framework_or_storage_coupling(self):
+        import ast as py_ast
+
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sql_ast.py")
+        with open(path, "r", encoding="utf-8") as fh:
+            tree = py_ast.parse(fh.read(), filename=path)
+
+        imported = set()
+        for node in py_ast.walk(tree):
+            if isinstance(node, py_ast.Import):
+                for alias in node.names:
+                    imported.add(alias.name.split(".")[0])
+            elif isinstance(node, py_ast.ImportFrom) and node.module:
+                imported.add(node.module.split(".")[0])
+
+        for forbidden in ("fastapi", "starlette", "duckdb", "pyarrow", "uvicorn"):
+            self.assertNotIn(forbidden, imported)
+
+    def test_sql_ast_standalone_validation_limits_and_main_reexports(self):
+        import json as _json
+        import sys as _sys
+        import duckdb as _duckdb
+
+        tablehouse_dir = os.path.dirname(os.path.abspath(__file__))
+        if tablehouse_dir not in _sys.path:
+            _sys.path.insert(0, tablehouse_dir)
+        import sql_ast
+
+        self.assertEqual(sql_ast.validate_sql_text("  SELECT 1  "), "SELECT 1")
+        with self.assertRaises(sql_ast.SQLValidationError) as empty_ctx:
+            sql_ast.validate_sql_text("   ")
+        self.assertEqual(empty_ctx.exception.status, 400)
+
+        with self.assertRaises(sql_ast.SQLValidationError) as len_ctx:
+            sql_ast.validate_sql_text("SELECT 1", max_length=3)
+        self.assertEqual(len_ctx.exception.status, 400)
+
+        sql_ast.validate_select_leading_keyword("-- comment\nSELECT 1")
+        with self.assertRaises(sql_ast.SQLValidationError):
+            sql_ast.validate_select_leading_keyword("PRAGMA version")
+
+        conn = _duckdb.connect()
+        try:
+            def parse_ast(sql):
+                return _json.loads(
+                    conn.execute("SELECT json_serialize_sql(CAST(? AS VARCHAR))", [sql]).fetchone()[0]
+                )
+
+            ok_ast = parse_ast("SELECT dept, ROW_NUMBER() OVER (ORDER BY dept) AS rn FROM t")
+            sql_ast.validate_sql_ast(ok_ast, base_columns={"dept"})
+
+            # Custom SQLSandboxLimits override works purely without mutating module globals.
+            two_win_ast = parse_ast(
+                "SELECT ROW_NUMBER() OVER (ORDER BY dept) AS r1, RANK() OVER (ORDER BY dept) AS r2 FROM t"
+            )
+            sql_ast.validate_sql_ast(two_win_ast, base_columns={"dept"})
+            with self.assertRaises(sql_ast.SQLValidationError) as win_ctx:
+                sql_ast.validate_sql_ast(
+                    two_win_ast,
+                    base_columns={"dept"},
+                    limits=sql_ast.SQLSandboxLimits(max_window_exprs=1),
+                )
+            self.assertEqual(win_ctx.exception.status, 400)
+
+            bad_ast = parse_ast("SELECT STRING_AGG(dept, ',') OVER () FROM t")
+            with self.assertRaises(sql_ast.SQLValidationError) as agg_ctx:
+                sql_ast.validate_sql_ast(bad_ast, base_columns={"dept"})
+            self.assertEqual(agg_ctx.exception.status, 400)
+        finally:
+            conn.close()
+
+        # Verify main.py re-exports remain backward-compatible and translate errors to RequestError.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = load_tablehouse(tmpdir)
+            self.assertIs(worker.SQL_ALLOWED_FUNCS, sql_ast.SQL_ALLOWED_FUNCS)
+            self.assertIs(worker.SQL_ALLOWED_WINDOW_FUNCS, sql_ast.SQL_ALLOWED_WINDOW_FUNCS)
+            self.assertEqual(worker.SQL_MAX_WINDOW_EXPRS, sql_ast.SQL_MAX_WINDOW_EXPRS)
+            self.assertEqual(worker.SQL_MAX_LENGTH, sql_ast.SQL_MAX_LENGTH)
+            self.assertIs(worker.LEADING_COMMENTS, sql_ast.LEADING_COMMENTS)
+            self.assertIs(worker.SELECT_STATEMENT, sql_ast.SELECT_STATEMENT)
+            with self.assertRaises(worker.RequestError) as req_ctx:
+                worker._validate_sql_ast({"statements": []})
+            self.assertEqual(req_ctx.exception.status, 400)
+
+
 if __name__ == "__main__":
     unittest.main()
