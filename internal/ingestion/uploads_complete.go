@@ -20,6 +20,11 @@ import (
 	"gorm.io/gorm"
 )
 
+// uploadCompletingLeaseRefresh controls how often CompleteUploadSession extends
+// its completing lease while hashing large objects so multi-minute S3 downloads
+// never appear stale to concurrent retries.
+var uploadCompletingLeaseRefresh = uploadCompletingStaleAfter / 3
+
 // CompleteUploadSession turns a fully uploaded multipart object into a
 // document version through the same registration path as a regular upload.
 // It is idempotent: a repeated call replays the stored result, and a retry
@@ -64,6 +69,12 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 	}
 	session.Status = uploadStatusCompleting
 	session.UpdatedAt = leaseAt
+	var leaseMu sync.Mutex
+	currentLease := func() time.Time {
+		leaseMu.Lock()
+		defer leaseMu.Unlock()
+		return leaseAt
+	}
 	registered := false
 	defer func() {
 		if !registered {
@@ -73,7 +84,7 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 			// our lease timestamp so a losing attempt never resets a newer lease.
 			resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_ = s.resetUploadSession(resetCtx, principal.TenantID, session.ID, leaseAt)
+			_ = s.resetUploadSession(resetCtx, principal.TenantID, session.ID, currentLease())
 		}
 	}()
 
@@ -107,10 +118,11 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 			return UploadResult{}, apperror.Invalidf("uploaded size does not match the session")
 		}
 	}
-	hash, err := s.hashObject(ctx, session.ObjectKey)
+	hash, err := s.hashObjectRefreshingLease(ctx, session.ObjectKey, principal.TenantID, session.ID, &leaseMu, &leaseAt)
 	if err != nil {
 		return UploadResult{}, err
 	}
+	session.UpdatedAt = currentLease()
 	var knowledgeBase models.KnowledgeBase
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 		Where("id = ?", session.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
@@ -153,7 +165,7 @@ func (s *Service) CompleteUploadSession(ctx context.Context, principal authz.Pri
 		ActorID:         principal.SubjectID,
 		RegisterStart: func(tx *gorm.DB) error {
 			updated := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.UploadSession{}).
-				Where("upload_sessions.id = ? AND upload_sessions.status = ? AND upload_sessions.updated_at = ?", session.ID, uploadStatusCompleting, leaseAt).
+				Where("upload_sessions.id = ? AND upload_sessions.status = ? AND upload_sessions.updated_at = ?", session.ID, uploadStatusCompleting, currentLease()).
 				Updates(map[string]any{
 					"status": uploadStatusCompleted, "multipart_upload_id": "", "completed_at": completedAt,
 					"result_document_id": session.DocumentID, "result_version_id": session.VersionID,
@@ -259,6 +271,82 @@ func (s *Service) resetUploadSession(ctx context.Context, tenantID, sessionID st
 		Where("upload_sessions.id = ? AND upload_sessions.status = ? AND upload_sessions.updated_at = ?",
 			sessionID, uploadStatusCompleting, leaseAt).
 		Updates(map[string]any{"status": uploadStatusUploading, "updated_at": time.Now().UTC().Truncate(time.Microsecond)}).Error
+}
+
+func (s *Service) refreshUploadCompletingLease(ctx context.Context, tenantID, sessionID string, expectedLease time.Time) (time.Time, error) {
+	nextLease := time.Now().UTC().Truncate(time.Microsecond)
+	if !nextLease.After(expectedLease) {
+		nextLease = expectedLease.Add(time.Microsecond)
+	}
+	result := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.UploadSession{}).
+		Where("upload_sessions.id = ? AND upload_sessions.status = ? AND upload_sessions.updated_at = ?",
+			sessionID, uploadStatusCompleting, expectedLease).
+		Updates(map[string]any{"updated_at": nextLease})
+	if result.Error != nil {
+		return expectedLease, fmt.Errorf("refresh upload completing lease: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return expectedLease, fmt.Errorf("%w: upload session completing lease lost", apperror.ErrConflict)
+	}
+	return nextLease, nil
+}
+
+func (s *Service) hashObjectRefreshingLease(ctx context.Context, key, tenantID, sessionID string, leaseMu *sync.Mutex, leaseAt *time.Time) (string, error) {
+	interval := uploadCompletingLeaseRefresh
+	if interval <= 0 {
+		return s.hashObject(ctx, key)
+	}
+	hashCtx, cancelHash := context.WithCancel(ctx)
+	defer cancelHash()
+	stopRefresh := make(chan struct{})
+	refreshDone := make(chan struct{})
+	var leaseLostErr error
+	var leaseErrMu sync.Mutex
+
+	go func() {
+		defer close(refreshDone)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopRefresh:
+				return
+			case <-hashCtx.Done():
+				return
+			case <-ticker.C:
+				leaseMu.Lock()
+				cur := *leaseAt
+				refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(hashCtx), 5*time.Second)
+				next, err := s.refreshUploadCompletingLease(refreshCtx, tenantID, sessionID, cur)
+				cancel()
+				if err == nil {
+					*leaseAt = next
+				}
+				leaseMu.Unlock()
+				if errors.Is(err, apperror.ErrConflict) {
+					leaseErrMu.Lock()
+					leaseLostErr = err
+					leaseErrMu.Unlock()
+					cancelHash()
+					return
+				}
+			}
+		}
+	}()
+
+	hash, err := s.hashObject(hashCtx, key)
+	close(stopRefresh)
+	<-refreshDone
+	if err != nil {
+		leaseErrMu.Lock()
+		lostErr := leaseLostErr
+		leaseErrMu.Unlock()
+		if lostErr != nil {
+			return "", lostErr
+		}
+		return "", err
+	}
+	return hash, nil
 }
 
 func (s *Service) hashObject(ctx context.Context, key string) (string, error) {

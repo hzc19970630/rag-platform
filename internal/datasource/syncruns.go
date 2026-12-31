@@ -2,15 +2,17 @@ package datasource
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
-	"strings"
-	"time"
 )
 
 // SyncRunManager owns one slice of the datasource use cases and shares the
@@ -101,6 +103,21 @@ func (s *SyncRunManager) RetryRun(ctx context.Context, principal authz.Principal
 	cursor := source.Cursor
 	if strings.TrimSpace(cursor) == "" {
 		cursor = "{}"
+	} else {
+		var state cursorState
+		if err := json.Unmarshal([]byte(cursor), &state); err == nil {
+			// When retrying a PARTIAL run or any run whose cursor already
+			// reached Phase=="done" or Position>=ItemsTotal, reset Phase and
+			// Position to re-attempt failed items instead of executing 0
+			// iterations (while preserving StartCursor so delta/paginated runs
+			// re-fetch the same slice).
+			if source.Status == StatusPartial || state.Phase == cursorPhaseDone || (source.ItemsTotal > 0 && state.Position >= source.ItemsTotal) {
+				state.Position = 0
+				state.Phase = ""
+				state.NextCursor = ""
+				cursor = encodeCursor(state)
+			}
+		}
 	}
 	run, err := s.createRun(ctx, connector, ModeResume, source.ID, cursor, principal.SubjectID)
 	if err != nil {

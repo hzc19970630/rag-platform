@@ -97,6 +97,15 @@ func New(cfg Config) *Guard {
 // Do runs one provider operation under the tenant bulkhead, the breaker and
 // the retry policy. Retryable errors are wrapped with Retryable by the adapter.
 func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
+	return g.DoWithTimeout(ctx, 0, fn)
+}
+
+// DoWithTimeout runs one provider operation with a per-attempt timeout created
+// inside the guard. When attemptTimeout > 0 and an attempt times out while the
+// parent ctx is still alive, the timeout is treated as a retryable transient
+// failure and counted against the circuit breaker using the request's
+// generation token.
+func (g *Guard) DoWithTimeout(ctx context.Context, attemptTimeout time.Duration, fn func(context.Context) error) error {
 	// Acquire the per-tenant bulkhead BEFORE claiming a half-open probe slot so
 	// one tenant queued on its own bulkhead never pins the global breaker probe.
 	release, err := g.acquire(ctx)
@@ -105,24 +114,36 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 	}
 	defer release()
 
-	allowed, isProbe := g.breaker.AllowProbe()
+	allowed, isProbe, gen := g.breaker.AllowProbeWithToken()
 	if !allowed {
 		return ErrCircuitOpen
 	}
 	settled := false
 	defer func() {
 		if isProbe && !settled {
-			g.breaker.Release()
+			g.breaker.ReleaseWithToken(gen)
 		}
 	}()
 
 	var last error
 	for attempt := 1; attempt <= g.cfg.MaxAttempts; attempt++ {
-		last = fn(ctx)
+		callCtx := ctx
+		var cancel context.CancelFunc
+		if attemptTimeout > 0 {
+			callCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
+		}
+		last = fn(callCtx)
+		attemptTimedOut := cancel != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		if cancel != nil {
+			cancel()
+		}
 		if last == nil {
 			settled = true
-			g.breaker.Success()
+			g.breaker.SuccessWithToken(gen)
 			return nil
+		}
+		if attemptTimedOut && countsAsBreakerFailure(last) && !IsRetryable(last) {
+			last = Retryable(last)
 		}
 		if !IsRetryable(last) || attempt == g.cfg.MaxAttempts || ctx.Err() != nil {
 			break
@@ -148,7 +169,7 @@ func (g *Guard) Do(ctx context.Context, fn func(context.Context) error) error {
 		return last
 	}
 	settled = true
-	g.breaker.Failure()
+	g.breaker.FailureWithToken(gen)
 	return last
 }
 

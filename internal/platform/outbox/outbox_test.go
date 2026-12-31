@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -243,4 +244,259 @@ func TestPublishBatchPersistsPublishedMarksOnShutdownCancelAndMarkError(t *testi
 			t.Fatalf("already-published event attempts mutated to %d, want 5", event.Attempts)
 		}
 	})
+}
+
+func TestRetryBackoffJitterAndAtomicFailureAttempts(t *testing.T) {
+	// 1. retryBackoff adds randomized jitter in [base, 1.5*base] and caps shift at 6.
+	seen := make(map[time.Duration]bool)
+	for i := 0; i < 64; i++ {
+		d := retryBackoff(2) // base = 4s -> [4s, 6s]
+		if d < 4*time.Second || d > 6*time.Second {
+			t.Fatalf("retryBackoff(2) = %v, want [4s, 6s]", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected jittered backoff values to vary, got %v", seen)
+	}
+	capped := retryBackoff(99) // base = 64s -> [64s, 96s]
+	if capped < 64*time.Second || capped > 96*time.Second {
+		t.Fatalf("retryBackoff(99) = %v, want [64s, 96s]", capped)
+	}
+
+	// 2. Failure update uses atomic SQL attempts + 1 rather than stale event.Attempts + 1.
+	var dbRef *gorm.DB
+	publisher, db := testPublisher(t, 2, func(_ context.Context, _ testTask) error {
+		// Simulate concurrent attempt bump while Publish was in flight.
+		if err := dbRef.Model(&models.OutboxEvent{}).Where("idempotency_key = ?", "event-0").
+			Update("attempts", 2).Error; err != nil {
+			t.Fatalf("concurrent update: %v", err)
+		}
+		return errors.New("temporary redis error")
+	})
+	dbRef = db
+	seedEvents(t, db, `{"n":1}`)
+
+	if _, err := publisher.publishBatch(context.Background()); err == nil {
+		t.Fatal("expected publish error")
+	}
+	var event models.OutboxEvent
+	if err := db.First(&event, "idempotency_key = ?", "event-0").Error; err != nil {
+		t.Fatalf("load event: %v", err)
+	}
+	if event.Attempts != 3 {
+		t.Fatalf("expected atomic attempts = 3 (2 + 1), got %d", event.Attempts)
+	}
+}
+
+func TestRunDrainsFullBatchesImmediatelyAndPurgePublished(t *testing.T) {
+	// 1. Run loops immediately on full batches without waiting Interval between batches.
+	var publishedCount int
+	doneAll := make(chan struct{})
+	publisher, db := testPublisher(t, 2, func(_ context.Context, _ testTask) error {
+		publishedCount++
+		if publishedCount == 8 {
+			close(doneAll)
+		}
+		return nil
+	})
+	publisher.options.Interval = 80 * time.Millisecond
+	seedEvents(t, db, `{"n":1}`, `{"n":2}`, `{"n":3}`, `{"n":4}`, `{"n":5}`, `{"n":6}`, `{"n":7}`, `{"n":8}`)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	started := time.Now()
+	go func() {
+		publisher.Run(ctx)
+		close(runDone)
+	}()
+	select {
+	case <-doneAll:
+		elapsed := time.Since(started)
+		// 4 batches of 2 with 80ms interval would take >= 320ms without immediate draining.
+		if elapsed > 280*time.Millisecond {
+			t.Fatalf("Run took %v to drain 4 full batches; expected immediate loop after first tick", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Run to drain 8 events (got %d)", publishedCount)
+	}
+	cancel()
+	<-runDone
+
+	// 2. PurgePublished deletes only published rows older than olderThan, honoring limit.
+	now := time.Now().UTC()
+	oldTime := now.Add(-48 * time.Hour)
+	recentTime := now.Add(-5 * time.Minute)
+	if err := db.Model(&models.OutboxEvent{}).Where("idempotency_key IN ?", []string{"event-0", "event-1", "event-2"}).
+		Update("published_at", &oldTime).Error; err != nil {
+		t.Fatalf("backdate published_at: %v", err)
+	}
+	if err := db.Model(&models.OutboxEvent{}).Where("idempotency_key IN ?", []string{"event-3", "event-4"}).
+		Update("published_at", &recentTime).Error; err != nil {
+		t.Fatalf("set recent published_at: %v", err)
+	}
+	// Seed one old unpublished event that MUST NOT be purged.
+	if err := db.Create(&models.OutboxEvent{
+		TenantID: "tenant-1", AggregateType: "doc", AggregateID: "unpub", EventType: "document.parse",
+		IdempotencyKey: "event-unpub", Payload: `{"n":99}`, CreatedAt: oldTime,
+	}).Error; err != nil {
+		t.Fatalf("seed unpublished: %v", err)
+	}
+
+	purged1, err := publisher.PurgePublished(context.Background(), 24*time.Hour, 2)
+	if err != nil || purged1 != 2 {
+		t.Fatalf("PurgePublished(limit=2) = (%d, %v), want (2, nil)", purged1, err)
+	}
+	purged2, err := publisher.PurgePublished(context.Background(), 24*time.Hour, 10)
+	if err != nil || purged2 != 1 {
+		t.Fatalf("PurgePublished(rest) = (%d, %v), want (1, nil)", purged2, err)
+	}
+	var remainingUnpub int64
+	db.Model(&models.OutboxEvent{}).Where("idempotency_key = ?", "event-unpub").Count(&remainingUnpub)
+	if remainingUnpub != 1 {
+		t.Fatalf("unpublished event must never be purged")
+	}
+	var remainingRecent int64
+	db.Model(&models.OutboxEvent{}).Where("idempotency_key IN ?", []string{"event-3", "event-4"}).Count(&remainingRecent)
+	if remainingRecent != 2 {
+		t.Fatalf("recently published events must remain, got %d", remainingRecent)
+	}
+}
+
+type fakeMetricsRecorder struct {
+	incs []struct {
+		name   string
+		labels map[string]string
+	}
+}
+
+func (f *fakeMetricsRecorder) Inc(name string, labels map[string]string) {
+	cp := make(map[string]string, len(labels))
+	for k, v := range labels {
+		cp[k] = v
+	}
+	f.incs = append(f.incs, struct {
+		name   string
+		labels map[string]string
+	}{name: name, labels: cp})
+}
+
+func (f *fakeMetricsRecorder) Observe(string, time.Duration, map[string]string) {}
+
+func (f *fakeMetricsRecorder) count(name, key, value string) int {
+	total := 0
+	for _, entry := range f.incs {
+		if entry.name == name && entry.labels[key] == value {
+			total++
+		}
+	}
+	return total
+}
+
+func TestPublisherRecordsParkedMetricsOnInjectedRecorder(t *testing.T) {
+	var _ metrics.Recorder = (*fakeMetricsRecorder)(nil)
+	rec := &fakeMetricsRecorder{}
+	publisher, db := testPublisher(t, 4, func(_ context.Context, _ testTask) error {
+		return errors.New("queue down")
+	})
+	publisher.WithMetrics(rec)
+	publisher.options.MaxAttempts = 2
+
+	seedEvents(t, db, `{bad-json`, `{"n":1}`)
+
+	// First batch: malformed event parks immediately; valid event fails attempt 1 of 2 (not parked yet).
+	if _, err := publisher.publishBatch(context.Background()); err == nil || !strings.Contains(err.Error(), "queue down") {
+		t.Fatalf("expected queue down error when no event published, got %v", err)
+	}
+	if got := rec.count("outbox_events_parked_total", "reason", "malformed"); got != 1 {
+		t.Fatalf("malformed parked count = %d, want 1", got)
+	}
+	if got := rec.count("outbox_events_parked_total", "reason", "max_attempts"); got != 0 {
+		t.Fatalf("max_attempts parked count after attempt 1 = %d, want 0", got)
+	}
+
+	// Make valid event immediately eligible for attempt 2 of 2 -> parks with reason=max_attempts.
+	past := time.Now().Add(-time.Second)
+	if err := db.Model(&models.OutboxEvent{}).Where("idempotency_key = ?", "event-1").Update("next_attempt_at", &past).Error; err != nil {
+		t.Fatalf("rewind next_attempt_at: %v", err)
+	}
+	if _, err := publisher.publishBatch(context.Background()); err == nil {
+		t.Fatal("expected publish error on attempt 2")
+	}
+	if got := rec.count("outbox_events_parked_total", "reason", "max_attempts"); got != 1 {
+		t.Fatalf("max_attempts parked count = %d, want 1", got)
+	}
+}
+
+func TestORFilterParenthesizationInPurgeAndClaim(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("test db handle: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&models.OutboxEvent{}); err != nil {
+		t.Fatalf("migrate outbox: %v", err)
+	}
+
+	now := time.Now().UTC()
+	oldTime := now.Add(-48 * time.Hour)
+	recentTime := now.Add(-5 * time.Minute)
+	rows := []models.OutboxEvent{
+		{TenantID: "t1", AggregateType: "a", AggregateID: "1", EventType: "type.a", IdempotencyKey: "a-old-pub", Payload: `{"n":1}`, PublishedAt: &oldTime},
+		{TenantID: "t1", AggregateType: "a", AggregateID: "2", EventType: "type.a", IdempotencyKey: "a-recent-pub", Payload: `{"n":2}`, PublishedAt: &recentTime},
+		{TenantID: "t1", AggregateType: "a", AggregateID: "3", EventType: "type.a", IdempotencyKey: "a-unpub", Payload: `{"n":3}`},
+		{TenantID: "t1", AggregateType: "b", AggregateID: "4", EventType: "type.b", IdempotencyKey: "b-old-pub", Payload: `{"n":4}`, PublishedAt: &oldTime},
+		{TenantID: "t1", AggregateType: "c", AggregateID: "5", EventType: "type.c", IdempotencyKey: "c-old-pub", Payload: `{"n":5}`, PublishedAt: &oldTime},
+	}
+	for _, row := range rows {
+		if err := db.Create(&row).Error; err != nil {
+			t.Fatalf("seed %s: %v", row.IdempotencyKey, err)
+		}
+	}
+
+	var claimedKeys []string
+	publisher := New(Options{
+		DB:          db,
+		MaxAttempts: 3,
+		BatchSize:   10,
+		Label:       "or-filter test",
+		Filter:      "event_type = ? OR event_type = ?",
+		FilterArgs:  []any{"type.a", "type.b"},
+		Decode:      DecodeJSON[testTask](),
+		Publish: func(_ context.Context, ev models.OutboxEvent, _ any) error {
+			claimedKeys = append(claimedKeys, ev.IdempotencyKey)
+			return nil
+		},
+	})
+
+	// 1. PurgePublished with OR filter MUST ONLY purge old published rows matching type.a OR type.b,
+	//    NEVER unpublished or recent type.a rows, and NEVER type.c rows!
+	purged, err := publisher.PurgePublished(context.Background(), 24*time.Hour, 100)
+	if err != nil {
+		t.Fatalf("PurgePublished: %v", err)
+	}
+	if purged != 2 {
+		t.Fatalf("PurgePublished purged %d rows, want 2 (a-old-pub, b-old-pub)", purged)
+	}
+	var remaining []string
+	if err := db.Model(&models.OutboxEvent{}).Order("idempotency_key ASC").Pluck("idempotency_key", &remaining).Error; err != nil {
+		t.Fatalf("pluck remaining: %v", err)
+	}
+	wantRemaining := []string{"a-recent-pub", "a-unpub", "c-old-pub"}
+	if strings.Join(remaining, ",") != strings.Join(wantRemaining, ",") {
+		t.Fatalf("remaining after OR-filter PurgePublished = %v, want %v", remaining, wantRemaining)
+	}
+
+	// 2. claimBatch/publishBatch with OR filter MUST ONLY claim a-unpub (NOT a-recent-pub!).
+	count, err := publisher.publishBatch(context.Background())
+	if err != nil {
+		t.Fatalf("publishBatch: %v", err)
+	}
+	if count != 1 || len(claimedKeys) != 1 || claimedKeys[0] != "a-unpub" {
+		t.Fatalf("OR-filter publishBatch claimed %v (count=%d), want [a-unpub]", claimedKeys, count)
+	}
 }

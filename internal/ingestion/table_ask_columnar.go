@@ -61,6 +61,16 @@ func quoteSQL(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// numericSQL strips common currency symbols, thousands separators, percent
+// signs, and whitespace (and normalizes accounting parentheses like "($1,234.50)"
+// to "-1234.50") before TRY_CAST(... AS DOUBLE) so formatted numeric cells
+// aggregate and sort accurately in DuckDB.
+func numericSQL(quotedColumn string) string {
+	cleaned := `REGEXP_REPLACE(CAST(` + quotedColumn + ` AS VARCHAR), '[$,，¥￥€£%元 \t\r\n]+', '', 'g')`
+	signed := `REGEXP_REPLACE(` + cleaned + `, '^\(([0-9]+(?:\.[0-9]+)?)\)$', '-\1')`
+	return "TRY_CAST(" + signed + " AS DOUBLE)"
+}
+
 func (s *Service) columnarTable(asset models.TableAsset) bool {
 	return s != nil && s.tables != nil && strings.TrimSpace(asset.StorageURI) != ""
 }
@@ -122,7 +132,7 @@ func columnarWhere(header []string, filters []TableFilter) (string, []any, error
 			kind, number, normalized := parseRangeFilterValue(value)
 			switch kind {
 			case rangeFilterNumber:
-				clauses = append(clauses, "TRY_CAST("+column+" AS DOUBLE) "+operator+" ?")
+				clauses = append(clauses, numericSQL(column)+" "+operator+" ?")
 				params = append(params, number)
 			case rangeFilterDate:
 				clauses = append(clauses, "TRY_CAST(CAST("+column+" AS VARCHAR) AS DATE) "+operator+" CAST(? AS DATE)")
@@ -141,9 +151,16 @@ func columnarWhere(header []string, filters []TableFilter) (string, []any, error
 }
 
 func columnarKeywordClause(header []string, question string) (string, []any, string, []any) {
+	return columnarKeywordClauseWithLimit(header, question, 8)
+}
+
+func columnarKeywordClauseWithLimit(header []string, question string, maxTokens int) (string, []any, string, []any) {
+	if maxTokens <= 0 {
+		return "", nil, "", nil
+	}
 	tokens := tableqa.Tokens(question)
-	if len(tokens) > 8 {
-		tokens = tokens[:8]
+	if len(tokens) > maxTokens {
+		tokens = tokens[:maxTokens]
 	}
 	if len(tokens) == 0 {
 		return "", nil, "", nil
@@ -278,7 +295,16 @@ func (s *Service) lookupColumnar(ctx context.Context, principal authz.Principal,
 	if err != nil {
 		return TableAskResult{}, err
 	}
-	whereKeyword, keywordParams, scoreOrder, scoreParams := columnarKeywordClause(header, input.Question)
+	// Each keyword token contributes 2 SQL parameters (WHERE LIKE + ORDER BY score),
+	// so cap tokens against remaining parameter budget to never exceed maxTableSQLParams.
+	maxKeywordTokens := (maxTableSQLParams - len(filterParams)) / 2
+	if maxKeywordTokens > 8 {
+		maxKeywordTokens = 8
+	}
+	if maxKeywordTokens < 0 {
+		maxKeywordTokens = 0
+	}
+	whereKeyword, keywordParams, scoreOrder, scoreParams := columnarKeywordClauseWithLimit(header, input.Question, maxKeywordTokens)
 	params := append(append([]any{}, filterParams...), keywordParams...)
 	where := combineWhere(whereFilters, whereKeyword)
 	limit := normalizeLimit(input.Limit, 20, 200)
@@ -559,13 +585,13 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 		case tableqa.OpCount:
 			aggExpr = "COUNT(*)"
 		case tableqa.OpSum:
-			aggExpr = "SUM(TRY_CAST(" + column + " AS DOUBLE))"
+			aggExpr = "SUM(" + numericSQL(column) + ")"
 		case tableqa.OpAvg:
-			aggExpr = "AVG(TRY_CAST(" + column + " AS DOUBLE))"
+			aggExpr = "AVG(" + numericSQL(column) + ")"
 		case tableqa.OpMin:
-			aggExpr = "MIN(TRY_CAST(" + column + " AS DOUBLE))"
+			aggExpr = "MIN(" + numericSQL(column) + ")"
 		case tableqa.OpMax:
-			aggExpr = "MAX(TRY_CAST(" + column + " AS DOUBLE))"
+			aggExpr = "MAX(" + numericSQL(column) + ")"
 		default:
 			return compiledColumnarPlan{}, fmt.Errorf("groupBy is not supported for operation %q", plan.Operation)
 		}
@@ -622,16 +648,16 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 		sql = "SELECT COUNT(*) AS value FROM t" + where
 		limit = 1
 	case tableqa.OpSum:
-		sql = "SELECT SUM(TRY_CAST(" + column + " AS DOUBLE)) AS value FROM t" + where
+		sql = "SELECT SUM(" + numericSQL(column) + ") AS value FROM t" + where
 		limit = 1
 	case tableqa.OpAvg:
-		sql = "SELECT AVG(TRY_CAST(" + column + " AS DOUBLE)) AS value FROM t" + where
+		sql = "SELECT AVG(" + numericSQL(column) + ") AS value FROM t" + where
 		limit = 1
 	case tableqa.OpMin:
-		sql = "SELECT MIN(TRY_CAST(" + column + " AS DOUBLE)) AS value FROM t" + where
+		sql = "SELECT MIN(" + numericSQL(column) + ") AS value FROM t" + where
 		limit = 1
 	case tableqa.OpMax:
-		sql = "SELECT MAX(TRY_CAST(" + column + " AS DOUBLE)) AS value FROM t" + where
+		sql = "SELECT MAX(" + numericSQL(column) + ") AS value FROM t" + where
 		limit = 1
 	case tableqa.OpTop:
 		order := "DESC"
@@ -646,7 +672,7 @@ func compileColumnarPlan(header []string, plan TableAskSQLPlan) (compiledColumna
 			}
 			orderColumn = quoteSQL(resolvedOrder)
 		}
-		sql = "SELECT * FROM t" + where + " ORDER BY TRY_CAST(" + orderColumn + " AS DOUBLE) " + order + " NULLS LAST LIMIT ? OFFSET ?"
+		sql = "SELECT * FROM t" + where + " ORDER BY " + numericSQL(orderColumn) + " " + order + " NULLS LAST LIMIT ? OFFSET ?"
 		params = append(append([]any{}, filterParams...), limit, plan.Offset)
 	default:
 		return compiledColumnarPlan{}, fmt.Errorf("unsupported operation %q", plan.Operation)

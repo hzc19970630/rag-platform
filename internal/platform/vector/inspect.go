@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"syscall"
 
 	"gorm.io/gorm"
 )
@@ -155,12 +154,4 @@ func checkChunksIndexes(ctx context.Context, session inspectSession) (CheckRepor
 		report.DiskFreeScope = "embedctl-container-root"
 	}
 	return report, nil
-}
-
-func diskFreeBytes(path string) (uint64, error) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(path, &stat); err != nil {
-		return 0, err
-	}
-	return uint64(stat.Bavail) * uint64(stat.Bsize), nil
 }

@@ -243,7 +243,7 @@ func (r *Registry) ResolveChatChain(ctx context.Context, tenantID, knowledgeBase
 	if len(candidates) == 0 {
 		return ChatRoutePlan{}, fmt.Errorf("model registry: no healthy %s provider is available", model.CapabilityChat)
 	}
-	if err := r.consumeQuota(tenantID, model.CapabilityChat); err != nil {
+	if err := r.consumeQuota(ctx, tenantID, model.CapabilityChat); err != nil {
 		return ChatRoutePlan{}, err
 	}
 

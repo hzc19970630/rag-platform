@@ -190,20 +190,29 @@ func TestValidateRejectsZeroIndexAndSupportsMultiCitationLists(t *testing.T) {
 	}
 }
 
-func TestConflictSuspectedAvoidsRRFFalsePositivesAndHandlesLogits(t *testing.T) {
+func TestConflictSuspectedHandlesRRFScaleAndLogits(t *testing.T) {
 	scoredCand := func(chunkID, docID, content string, score float64) retrieval.Candidate {
 		c := candidate(chunkID, docID, content)
 		c.Score = score
 		return c
 	}
 
-	// Typical RRF scores (~0.016) from a single-doc answer must NOT false-positive.
-	rrfRes := Validate("主结论 [1]。", evidence(
+	// Competing RRF-scale docs (nearly tied top-1 and top-2) MUST flag conflict in default RRF mode.
+	rrfClose := Validate("主结论 [1]。", evidence(
 		scoredCand("c1", "d1", "primary doc", 0.01639),
-		scoredCand("c2", "d2", "secondary low-confidence doc", 0.01612),
+		scoredCand("c2", "d2", "competing policy doc", 0.01612),
 	))
-	if !rrfRes.Valid || rrfRes.ConflictSuspected {
-		t.Fatalf("RRF-scale scores must not trigger conflict false-positive: %+v", rrfRes)
+	if !rrfClose.Valid || !rrfClose.ConflictSuspected {
+		t.Fatalf("competing RRF-scale docs must flag conflict: %+v", rrfClose)
+	}
+
+	// Dominant dual-channel RRF doc vs weak single-channel secondary doc must NOT false-positive.
+	rrfDominant := Validate("主结论 [1]。", evidence(
+		scoredCand("c1", "d1", "primary doc matched both channels", 0.03279),
+		scoredCand("c2", "d2", "weak secondary doc", 0.01612),
+	))
+	if !rrfDominant.Valid || rrfDominant.ConflictSuspected {
+		t.Fatalf("weak secondary RRF doc must not trigger conflict false-positive: %+v", rrfDominant)
 	}
 
 	// Negative rerank logits: close competing uncited doc flags conflict, distant doc does not.
@@ -220,6 +229,42 @@ func TestConflictSuspectedAvoidsRRFFalsePositivesAndHandlesLogits(t *testing.T) 
 	))
 	if !logitFar.Valid || logitFar.ConflictSuspected {
 		t.Fatalf("distant negative rerank logits must not flag conflict: %+v", logitFar)
+	}
+}
+
+func TestValidateRejectsFourDigitFabricationsAndExpandsRanges(t *testing.T) {
+	ev := evidence(
+		candidate("c1", "d1", "fact 1"),
+		candidate("c2", "d2", "fact 2"),
+		candidate("c3", "d3", "fact 3"),
+	)
+
+	// 4+ digit fabrications like [1000] and huge overflow numbers must be caught and rejected.
+	for _, ans := range []string{
+		"Fact [1] and fabricated [1000].",
+		"Huge overflow [99999999999999999999999].",
+		"Only four-digit [1234].",
+	} {
+		v := Validate(ans, ev)
+		if v.Valid || v.Reason != CodeCitationRejected || len(v.InvalidIndexes) == 0 {
+			t.Fatalf("expected %q to be rejected with invalid indexes, got %+v", ans, v)
+		}
+	}
+
+	// Range syntax [1-3] and [1–3] expands to [1, 2, 3] and validates cleanly.
+	for _, ans := range []string{"Combined [1-3].", "Combined [1–3].", "Combined [1, 2-3]."} {
+		v := Validate(ans, ev)
+		if !v.Valid || len(v.CitedIndexes) != 3 || v.CitedIndexes[0] != 1 || v.CitedIndexes[1] != 2 || v.CitedIndexes[2] != 3 {
+			t.Fatalf("range %q should validate with [1 2 3], got %+v", ans, v)
+		}
+	}
+
+	// Out-of-bounds range [1-5] and zero-start range [0-2] must be rejected.
+	for _, ans := range []string{"Range [1-5].", "Range [0-2].", "Huge range [1-1000000]."} {
+		v := Validate(ans, ev)
+		if v.Valid || v.Reason != CodeCitationRejected || len(v.InvalidIndexes) == 0 {
+			t.Fatalf("invalid range %q must be rejected, got %+v", ans, v)
+		}
 	}
 }
 

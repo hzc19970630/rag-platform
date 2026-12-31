@@ -2,8 +2,12 @@ package ingestion
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -215,8 +219,14 @@ type UploadInput struct {
 	Filename        string
 	MimeType        string
 	Content         []byte
+	// ContentReader provides an optional streaming source so callers (such as
+	// multipart HTTP handlers) can avoid buffering large uploads in RAM.
+	ContentReader io.Reader
 	// StoredObject switches the write path to "object already stored".
 	StoredObject *StoredObject
+	// streamedFile is populated internally by UploadFromReader after spooling
+	// ContentReader to a temporary file to compute exact size and SHA-256 hash.
+	streamedFile *streamedUploadFile
 	// VersionID lets a resumable session keep the id embedded in its object key.
 	VersionID string
 	// PipelineID lets a resumable session persist its result ids before insert.
@@ -383,24 +393,137 @@ func lockTenantQuota(tx *gorm.DB, tenantID string) error {
 }
 
 func (s *Service) Upload(ctx context.Context, principal authz.Principal, input UploadInput) (UploadResult, error) {
+	if len(input.Content) == 0 && input.ContentReader != nil {
+		return s.UploadFromReader(ctx, principal, input, input.ContentReader)
+	}
 	if err := s.validateUpload(input); err != nil {
 		return UploadResult{}, err
 	}
 	if strings.TrimSpace(input.IdempotencyKey) == "" {
 		input.IdempotencyKey = "upload:" + principal.TenantID + ":" + input.KnowledgeBaseID + ":" + contentHash(input.Content)
 	}
-	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, input.KnowledgeBaseID, "read")
+	knowledgeBase, input, err := s.authorizeUploadTarget(ctx, principal, input)
 	if err != nil {
 		return UploadResult{}, err
+	}
+	return s.storeVersion(ctx, principal, knowledgeBase, input, false, false)
+}
+
+// UploadDocumentFromReader is an alias for UploadFromReader that streams an
+// upload from an io.Reader through a temporary disk spool instead of buffering
+// the entire payload in memory.
+func (s *Service) UploadDocumentFromReader(ctx context.Context, principal authz.Principal, input UploadInput, reader io.Reader) (UploadResult, error) {
+	return s.UploadFromReader(ctx, principal, input, reader)
+}
+
+// createUploadSpool allocates a temporary disk spool when UploadFromReader
+// receives a non-seekable io.Reader. Overridable in tests to verify seekable
+// uploads create zero temporary files.
+var createUploadSpool = func() (*os.File, error) {
+	return os.CreateTemp("", "rag-upload-*")
+}
+
+// UploadFromReader validates upload metadata and authorization up front, then
+// hashes and counts reader before storing the object so large uploads never
+// require a full in-RAM io.ReadAll. Seekable readers (such as multipart.File
+// or boundedUploadReadSeeker) are hashed and rewound in-place without creating
+// a duplicate temporary file; non-seekable readers fall back to a temp spool.
+func (s *Service) UploadFromReader(ctx context.Context, principal authz.Principal, input UploadInput, reader io.Reader) (UploadResult, error) {
+	if reader == nil {
+		return UploadResult{}, apperror.Invalidf("file is required")
+	}
+	if err := s.validateUploadMetadata(input); err != nil {
+		return UploadResult{}, err
+	}
+	knowledgeBase, input, err := s.authorizeUploadTarget(ctx, principal, input)
+	if err != nil {
+		return UploadResult{}, err
+	}
+
+	hasher := sha256.New()
+	var (
+		spool   io.ReadSeeker
+		written int64
+	)
+	if rs, ok := reader.(io.ReadSeeker); ok {
+		if startPos, seekErr := rs.Seek(0, io.SeekCurrent); seekErr == nil && startPos == 0 {
+			var src io.Reader = rs
+			if s.maxBytes > 0 {
+				src = io.LimitReader(rs, s.maxBytes+1)
+			}
+			written, err = io.Copy(hasher, src)
+			if err != nil {
+				return UploadResult{}, fmt.Errorf("read upload stream: %w", err)
+			}
+			if written == 0 {
+				return UploadResult{}, apperror.Invalidf("file is required")
+			}
+			if s.maxBytes > 0 && written > s.maxBytes {
+				return UploadResult{}, fmt.Errorf("%w: file exceeds maximum size", apperror.ErrPayloadTooLarge)
+			}
+			if _, err := rs.Seek(0, io.SeekStart); err != nil {
+				return UploadResult{}, fmt.Errorf("rewind upload stream: %w", err)
+			}
+			spool = rs
+		}
+	}
+	if spool == nil {
+		tmp, err := createUploadSpool()
+		if err != nil {
+			return UploadResult{}, fmt.Errorf("create upload spool: %w", err)
+		}
+		tmpPath := tmp.Name()
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}()
+
+		var src io.Reader = reader
+		if s.maxBytes > 0 {
+			src = io.LimitReader(reader, s.maxBytes+1)
+		}
+		written, err = io.Copy(io.MultiWriter(tmp, hasher), src)
+		if err != nil {
+			return UploadResult{}, fmt.Errorf("read upload stream: %w", err)
+		}
+		if written == 0 {
+			return UploadResult{}, apperror.Invalidf("file is required")
+		}
+		if s.maxBytes > 0 && written > s.maxBytes {
+			return UploadResult{}, fmt.Errorf("%w: file exceeds maximum size", apperror.ErrPayloadTooLarge)
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return UploadResult{}, fmt.Errorf("rewind upload spool: %w", err)
+		}
+		spool = tmp
+	}
+	hash := hex.EncodeToString(hasher.Sum(nil))
+	if strings.TrimSpace(input.IdempotencyKey) == "" {
+		input.IdempotencyKey = "upload:" + principal.TenantID + ":" + input.KnowledgeBaseID + ":" + hash
+	}
+	input.Content = nil
+	input.ContentReader = nil
+	input.streamedFile = &streamedUploadFile{
+		file:        spool,
+		sizeBytes:   written,
+		contentHash: hash,
+	}
+	return s.storeVersion(ctx, principal, knowledgeBase, input, false, false)
+}
+
+func (s *Service) authorizeUploadTarget(ctx context.Context, principal authz.Principal, input UploadInput) (models.KnowledgeBase, UploadInput, error) {
+	knowledgeBase, err := s.authorizedKnowledgeBase(ctx, principal, input.KnowledgeBaseID, "read")
+	if err != nil {
+		return models.KnowledgeBase{}, input, err
 	}
 	folderID := strings.TrimSpace(input.FolderID)
 	documentID := strings.TrimSpace(input.DocumentID)
 	if folderID != "" {
 		if _, err := s.loadFolder(ctx, principal.TenantID, input.KnowledgeBaseID, folderID); err != nil {
-			return UploadResult{}, err
+			return models.KnowledgeBase{}, input, err
 		}
 		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, folderID, "write"); err != nil {
-			return UploadResult{}, err
+			return models.KnowledgeBase{}, input, err
 		}
 	}
 	if documentID != "" {
@@ -408,27 +531,27 @@ func (s *Service) Upload(ctx context.Context, principal authz.Principal, input U
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 			Where("knowledge_base_id = ? AND id = ?", input.KnowledgeBaseID, documentID).First(&existing).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return UploadResult{}, apperror.ErrNotFound
+				return models.KnowledgeBase{}, input, apperror.ErrNotFound
 			}
-			return UploadResult{}, fmt.Errorf("load document: %w", err)
+			return models.KnowledgeBase{}, input, fmt.Errorf("load document: %w", err)
 		}
 		if _, err := s.authorizedDocument(ctx, principal, existing, "write"); err != nil {
-			return UploadResult{}, err
+			return models.KnowledgeBase{}, input, err
 		}
 	} else if folderID == "" {
 		if _, err := s.authorizedFolder(ctx, principal, input.KnowledgeBaseID, "", "write"); err != nil {
-			return UploadResult{}, err
+			return models.KnowledgeBase{}, input, err
 		}
 	}
 	if len(input.TagIDs) > 0 || len(input.TagNames) > 0 {
 		tagIDs, tagNames, err := s.validateRequestedTags(ctx, principal.TenantID, input.KnowledgeBaseID, input.TagIDs, input.TagNames)
 		if err != nil {
-			return UploadResult{}, err
+			return models.KnowledgeBase{}, input, err
 		}
 		input.TagIDs = tagIDs
 		input.TagNames = tagNames
 	}
-	return s.storeVersion(ctx, principal, knowledgeBase, input, false, false)
+	return knowledgeBase, input, nil
 }
 
 func (s *Service) IngestExternal(ctx context.Context, input ExternalUploadInput) (UploadResult, error) {
@@ -461,13 +584,7 @@ func (s *Service) IngestExternal(ctx context.Context, input ExternalUploadInput)
 	return s.storeVersion(ctx, principal, knowledgeBase, upload, true, true)
 }
 
-func (s *Service) validateUpload(input UploadInput) error {
-	if len(input.Content) == 0 {
-		return apperror.Invalidf("file is required")
-	}
-	if s.maxBytes > 0 && int64(len(input.Content)) > s.maxBytes {
-		return apperror.Invalidf("file exceeds maximum size")
-	}
+func (s *Service) validateUploadMetadata(input UploadInput) error {
 	if strings.TrimSpace(input.Filename) == "" {
 		return apperror.Invalidf("filename is required")
 	}
@@ -475,6 +592,16 @@ func (s *Service) validateUpload(input UploadInput) error {
 		return apperror.Invalidf("unsupported mime type")
 	}
 	return nil
+}
+
+func (s *Service) validateUpload(input UploadInput) error {
+	if len(input.Content) == 0 {
+		return apperror.Invalidf("file is required")
+	}
+	if s.maxBytes > 0 && int64(len(input.Content)) > s.maxBytes {
+		return fmt.Errorf("%w: file exceeds maximum size", apperror.ErrPayloadTooLarge)
+	}
+	return s.validateUploadMetadata(input)
 }
 
 func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID string) (DocumentView, error) {

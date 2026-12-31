@@ -153,8 +153,18 @@ func formatFAQPairText(pair FAQPair, answerOverride string) string {
 }
 
 func maxFAQPairRunes(chunker Chunker) int {
-	if rc, ok := chunker.(RuneChunker); ok && rc.size > 0 {
-		limit := rc.size * 2
+	if chunker == nil {
+		return defaultMaxFAQPairRunes
+	}
+	if sc, ok := chunker.(SizedChunker); ok && sc.ChunkSize() > 0 {
+		limit := sc.ChunkSize() * 2
+		if limit < 600 {
+			limit = 600
+		}
+		return limit
+	}
+	if tc, ok := chunker.(TokenBudgetChunker); ok && tc.TargetTokens() > 0 {
+		limit := tc.TargetTokens() * 4
 		if limit < 600 {
 			limit = 600
 		}

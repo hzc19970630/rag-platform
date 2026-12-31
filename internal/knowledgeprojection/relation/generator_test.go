@@ -170,7 +170,7 @@ func TestExtractMergesModelAndDeterministicResults(t *testing.T) {
 }
 
 func TestExtractBatchesAndHandlesFailures(t *testing.T) {
-	chatter := &fakeChatter{text: "not json"}
+	chatter := &fakeChatter{text: `{"entities":[],"relations":[]}`}
 	extractor := newTestExtractor(t, chatter)
 	var chunks []evidence.Chunk
 	for index := 0; index < maxRelationChunksPerCall+1; index++ {
@@ -192,6 +192,59 @@ func TestExtractBatchesAndHandlesFailures(t *testing.T) {
 	chatter.err = errors.New("model down")
 	if _, _, err := extractor.Extract(context.Background(), "tenant-a", "kb-a", 1, []evidence.Package{relationPackage("pkg-2", "doc-2", relationChunk("c", "text", 0))}); err == nil {
 		t.Fatal("model failure must propagate")
+	}
+}
+
+func TestExtractReturnsRetryableErrorOnInvalidNonEmptyJSONAndDoesNotPoisonCache(t *testing.T) {
+	chatter := &fakeChatter{name: "remote-llm", text: "Sorry, I cannot parse this document right now."}
+	extractor := newTestExtractor(t, chatter)
+	cache := &fakeCache{}
+	extractor.SetCache(cache)
+	pkg := relationPackage("pkg-bad-json", "doc-1", relationChunk("c1", "Acme partners with Globex", 0))
+
+	if _, _, err := extractor.Extract(context.Background(), "tenant-a", "kb-a", 1, []evidence.Package{pkg}); err == nil {
+		t.Fatal("non-empty malformed JSON must return a retryable error instead of silently dropping")
+	}
+	if cache.puts != 0 || len(cache.data) != 0 {
+		t.Fatalf("malformed JSON must never poison projection_generation_cache, got puts=%d entries=%d", cache.puts, len(cache.data))
+	}
+
+	// Empty LLM response and local-extractive stub still succeed cleanly.
+	chatter.text = "   "
+	if _, _, err := extractor.Extract(context.Background(), "tenant-a", "kb-a", 1, []evidence.Package{pkg}); err != nil {
+		t.Fatalf("empty LLM output should succeed cleanly, got %v", err)
+	}
+	localExtractor := newTestExtractor(t, &fakeChatter{name: "local-extractive", text: "extractive prose [1]"})
+	if _, _, err := localExtractor.Extract(context.Background(), "tenant-a", "kb-a", 1, []evidence.Package{pkg}); err != nil {
+		t.Fatalf("local-extractive stub should succeed cleanly, got %v", err)
+	}
+}
+
+func TestChunksMentioningRequiresBothSubjectAndObjectInSameChunk(t *testing.T) {
+	chunks := []evidence.Chunk{
+		relationChunk("c-only-alice", "Alice leads platform engineering.", 0),
+		relationChunk("c-only-bob", "Bob owns security compliance.", 1),
+		relationChunk("c-both", "Alice collaborates directly with Bob on audits.", 2),
+	}
+	if got := chunksMentioning(chunks, "Alice", "Bob"); !reflect.DeepEqual(got, []string{"c-both"}) {
+		t.Fatalf("chunksMentioning(Alice, Bob) = %v, want [c-both] only (never OR-matched unrelated chunks)", got)
+	}
+	if got := chunksMentioning(chunks[:2], "Alice", "Bob"); len(got) != 0 {
+		t.Fatalf("unrelated chunks must produce empty provenance, got %v", got)
+	}
+	if got := chunksMentioning(chunks, "Alice", ""); len(got) != 0 {
+		t.Fatalf("empty object key must not fabricate provenance, got %v", got)
+	}
+	// End-to-end: model omits source_chunk_ids for a hallucinated cross-chunk relation -> dropped by MergeExtraction!
+	modelOut := `{"entities":[{"name":"Alice"},{"name":"Bob"}],"relations":[{"subject_key":"Alice","predicate":"manages","object_key":"Bob"}]}`
+	extractor := newTestExtractor(t, &fakeChatter{text: modelOut})
+	pkg := relationPackage("pkg-split", "doc-1", chunks[0], chunks[1])
+	merged, _, err := extractor.Extract(context.Background(), "tenant-a", "kb-a", 1, []evidence.Package{pkg})
+	if err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	if len(merged.Relations) != 0 {
+		t.Fatalf("cross-chunk relation without co-occurrence must be dropped, got %+v", merged.Relations)
 	}
 }
 

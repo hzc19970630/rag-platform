@@ -452,7 +452,7 @@ func TestDeploymentModelPricingAndMapEvictionBounds(t *testing.T) {
 
 	for i := 0; i < 25; i++ {
 		now = now.Add(time.Second)
-		if err := reg.consumeQuota(fmt.Sprintf("tenant-%02d", i), model.CapabilityChat); err != nil {
+		if err := reg.consumeQuota(ctx, fmt.Sprintf("tenant-%02d", i), model.CapabilityChat); err != nil {
 			t.Fatalf("consumeQuota %d: %v", i, err)
 		}
 		prov := models.ModelProvider{ID: fmt.Sprintf("mp-%02d", i), UpdatedAt: now}

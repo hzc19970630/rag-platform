@@ -9,6 +9,8 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/gorm"
 )
 
 const (
@@ -170,7 +172,9 @@ func (s *Service) enforceCapabilitiesWithStatus(ctx context.Context, scope authz
 		strategies[singleID] = single
 	} else if s.db != nil {
 		var rows []models.KnowledgeBase
-		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id IN ?", scope.TenantID, targetIDs).Find(&rows).Error; err != nil {
+		if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, scope.TenantID).Where("id IN ?", targetIDs).Find(&rows).Error
+		}); err != nil {
 			return nil, fmt.Errorf("load indexing strategies: %w", err)
 		}
 		for _, row := range rows {

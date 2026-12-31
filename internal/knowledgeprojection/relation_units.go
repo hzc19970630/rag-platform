@@ -52,7 +52,12 @@ func (s *Service) processRelationUnit(ctx context.Context, task Task) error {
 		return s.finishInbox(ctx, task.UnitID, inboxSucceeded, nil)
 	}
 	var unit models.ProjectionUnit
-	if err := s.db.WithContext(ctx).First(&unit, "id = ?", task.UnitID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.SetContext(tx, run.TenantID); err != nil {
+			return err
+		}
+		return tx.First(&unit, "id = ?", task.UnitID).Error
+	}); err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return s.finishInbox(ctx, task.UnitID, inboxSucceeded, nil)
 		}
@@ -223,9 +228,14 @@ func (s *Service) cancelUnitForSourceChange(ctx context.Context, task Task, run 
 		return err
 	}
 	now := time.Now()
-	if err := s.db.WithContext(ctx).Model(&models.ProjectionUnit{}).Where("id = ?", task.UnitID).Updates(map[string]any{
-		"status": StageFailed, "error_code": "source_changed", "error_message": "evidence changed during relation projection", "updated_at": now,
-	}).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.SetContext(tx, run.TenantID); err != nil {
+			return err
+		}
+		return tx.Model(&models.ProjectionUnit{}).Where("id = ?", task.UnitID).Updates(map[string]any{
+			"status": StageFailed, "error_code": "source_changed", "error_message": "evidence changed during relation projection", "updated_at": now,
+		}).Error
+	}); err != nil {
 		return err
 	}
 	return s.finishInbox(ctx, task.UnitID, inboxSucceeded, nil)
@@ -275,10 +285,12 @@ func (s *Service) finalizeRelation(ctx context.Context, run *models.ProjectionRu
 			return err
 		}
 	}
-	return s.db.WithContext(ctx).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
-		"status": RelationReady, "source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
-		"completed_at": &now, "error_code": "", "error_message": "", "updated_at": now,
-	}).Error
+	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"status": RelationReady, "source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
+			"completed_at": &now, "error_code": "", "error_message": "", "updated_at": now,
+		}).Error
+	})
 }
 
 // mergeUnits rebuilds the extraction package from the durable unit payloads.
@@ -286,8 +298,13 @@ func (s *Service) finalizeRelation(ctx context.Context, run *models.ProjectionRu
 // whole-knowledge-base path did.
 func (s *Service) mergeUnits(ctx context.Context, run *models.ProjectionRun) (RelationProjectionPackage, error) {
 	var units []models.ProjectionUnit
-	if err := s.db.WithContext(ctx).Where("projection_run_id = ?", run.ID).
-		Order("package_id, batch_index").Find(&units).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.SetContext(tx, run.TenantID); err != nil {
+			return err
+		}
+		return tx.Where("projection_run_id = ?", run.ID).
+			Order("package_id, batch_index").Find(&units).Error
+	}); err != nil {
 		return RelationProjectionPackage{}, err
 	}
 	if len(units) == 0 {

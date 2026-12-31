@@ -4,6 +4,8 @@ import (
 	"context"
 	"math"
 	"strings"
+
+	"github.com/hzc19970630/rag-platform/internal/platform/cjk"
 )
 
 // NoopReranker preserves the fused order. It is the default so that enabling
@@ -88,18 +90,62 @@ func discountedRerankScore(anchor, scoreFactor float64) float64 {
 	return anchor - delta
 }
 
-var rerankTermPattern = strings.NewReplacer(",", " ", ".", " ", "。", " ", "！", " ", "？", " ", "!", " ", "?", " ", ":", " ", ";", " ", "(", " ", ")", " ", "[", " ", "]", " ", "\n", " ", "\t", " ")
+var rerankTermPattern = strings.NewReplacer(
+	",", " ", ".", " ", "。", " ", "，", " ", "、", " ",
+	"！", " ", "？", " ", "!", " ", "?", " ",
+	":", " ", "：", " ", ";", " ", "；", " ",
+	"(", " ", ")", " ", "（", " ", "）", " ",
+	"[", " ", "]", " ", "【", " ", "】", " ",
+	"“", " ", "”", " ", "《", " ", "》", " ",
+	"\n", " ", "\t", " ",
+)
 
 func rerankTerms(query string) []string {
 	normalized := rerankTermPattern.Replace(strings.ToLower(query))
 	seen := map[string]bool{}
 	var terms []string
+	add := func(term string) {
+		if len([]rune(term)) < 2 || seen[term] {
+			return
+		}
+		seen[term] = true
+		terms = append(terms, term)
+	}
 	for _, token := range strings.Fields(normalized) {
-		if len([]rune(token)) < 2 || seen[token] {
+		if !cjk.Contains(token) {
+			add(token)
 			continue
 		}
-		seen[token] = true
-		terms = append(terms, token)
+		for _, segment := range splitRerankScriptRuns(token) {
+			if !cjk.Contains(segment) {
+				add(segment)
+				continue
+			}
+			for _, bigram := range cjk.Bigrams(segment) {
+				add(bigram)
+			}
+		}
 	}
 	return terms
+}
+
+func splitRerankScriptRuns(value string) []string {
+	var runs []string
+	var buf strings.Builder
+	inCJK := false
+	hasRun := false
+	for _, r := range value {
+		rIsCJK := cjk.Contains(string(r))
+		if hasRun && rIsCJK != inCJK {
+			runs = append(runs, buf.String())
+			buf.Reset()
+		}
+		inCJK = rIsCJK
+		hasRun = true
+		buf.WriteRune(r)
+	}
+	if buf.Len() > 0 {
+		runs = append(runs, buf.String())
+	}
+	return runs
 }

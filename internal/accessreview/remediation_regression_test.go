@@ -329,3 +329,86 @@ func TestSelfApprovalBlockedAndNonAdminRevocationGuards(t *testing.T) {
 		t.Fatalf("kb admin revoking kb-a folder acl failed: %v", err)
 	}
 }
+
+func TestSelfApprovalBlockedForAPIKeyAndSCIMToken(t *testing.T) {
+	f := newTestFixture(t)
+	ctx := context.Background()
+	owner := principal("tenant-a", "owner-a", "session")
+	admin := principal("tenant-a", "admin-a", "session")
+
+	campaign, err := f.service.CreateCampaign(ctx, owner, CreateCampaignInput{
+		Name:      "Token SoD Check",
+		ScopeType: ScopeTenant,
+		Cycle:     CycleQuarterly,
+		DueAt:     f.now.Add(7 * 24 * time.Hour),
+		StaleDays: 90,
+	})
+	if err != nil {
+		t.Fatalf("CreateCampaign: %v", err)
+	}
+	_, items, err := f.service.GetCampaign(ctx, owner, campaign.ID)
+	if err != nil {
+		t.Fatalf("GetCampaign: %v", err)
+	}
+	var apiKeyItem, scimTokenItem ReviewItemView
+	for _, item := range items {
+		if item.SubjectType == SubjectAPIKey && item.SubjectID == "key-scoped" {
+			apiKeyItem = item
+		}
+		if item.SubjectType == SubjectSCIMToken && item.SubjectID == "scim-a" {
+			scimTokenItem = item
+		}
+	}
+	if apiKeyItem.ID == "" || scimTokenItem.ID == "" {
+		t.Fatalf("missing key/token items: api=%+v scim=%+v", apiKeyItem, scimTokenItem)
+	}
+
+	future := f.now.Add(48 * time.Hour)
+	// owner-a created both key-scoped and scim-a and MUST NOT self-confirm or self-exception either.
+	for _, target := range []struct {
+		name string
+		item ReviewItemView
+	}{
+		{"api_key", apiKeyItem},
+		{"scim_token", scimTokenItem},
+	} {
+		if _, err := f.service.DecideItem(ctx, owner, campaign.ID, target.item.ID, DecideItemInput{
+			Decision: "confirm", Reason: "self-approve",
+		}); !errors.Is(err, apperror.ErrForbidden) {
+			t.Fatalf("owner self-confirming %s = %v, want ErrForbidden", target.name, err)
+		}
+		if _, err := f.service.DecideItem(ctx, owner, campaign.ID, target.item.ID, DecideItemInput{
+			Decision: "exception", Reason: "self-exception", ExceptionExpiresAt: &future,
+		}); !errors.Is(err, apperror.ErrForbidden) {
+			t.Fatalf("owner self-exception on %s = %v, want ErrForbidden", target.name, err)
+		}
+	}
+
+	// Even if legacy SnapshotJSON lacks createdBy, live DB lookup still blocks self-approval.
+	if err := f.db.Model(&models.AccessReviewItem{}).Where("id IN ?", []string{apiKeyItem.ID, scimTokenItem.ID}).
+		Update("snapshot_json", "{}").Error; err != nil {
+		t.Fatalf("strip snapshot_json: %v", err)
+	}
+	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, apiKeyItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "legacy snapshot self-approve",
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("owner self-confirming api_key with empty snapshot = %v, want ErrForbidden", err)
+	}
+	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, scimTokenItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "legacy snapshot self-approve",
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("owner self-confirming scim_token with empty snapshot = %v, want ErrForbidden", err)
+	}
+
+	// A different reviewer (admin-a) CAN confirm owner-a's API key and SCIM token.
+	if _, err := f.service.DecideItem(ctx, admin, campaign.ID, apiKeyItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "independent review",
+	}); err != nil {
+		t.Fatalf("admin confirming owner api_key failed: %v", err)
+	}
+	if _, err := f.service.DecideItem(ctx, admin, campaign.ID, scimTokenItem.ID, DecideItemInput{
+		Decision: "confirm", Reason: "independent review",
+	}); err != nil {
+		t.Fatalf("admin confirming owner scim_token failed: %v", err)
+	}
+}

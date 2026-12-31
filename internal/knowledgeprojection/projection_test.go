@@ -506,7 +506,7 @@ func TestRelationExtractionCachePreservesMergeResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load prompt templates: %v", err)
 	}
-	chatter := &countingChatter{name: "cache-test"}
+	chatter := &countingRelationChatter{}
 	extractor, err := NewExtractor(chatter, registry)
 	if err != nil {
 		t.Fatalf("new extractor: %v", err)

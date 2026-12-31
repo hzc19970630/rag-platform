@@ -2,6 +2,7 @@ package accessreview
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -361,8 +362,14 @@ func (s *Service) DecideItem(ctx context.Context, principal authz.Principal, cam
 		if item.Decision == DecisionRevoked && decision != DecisionRevoked {
 			return fmt.Errorf("%w: revoked item cannot be reverted", apperror.ErrConflict)
 		}
-		if (decision == DecisionConfirmed || decision == DecisionException) && isSelfAccessItem(item, principal.SubjectID) {
-			return fmt.Errorf("%w: reviewers cannot self-approve their own access", apperror.ErrForbidden)
+		if decision == DecisionConfirmed || decision == DecisionException {
+			selfOwned, selfErr := s.isSelfAccessItemTx(tx, principal.TenantID, item, principal.SubjectID)
+			if selfErr != nil {
+				return selfErr
+			}
+			if selfOwned {
+				return fmt.Errorf("%w: reviewers cannot self-approve their own access", apperror.ErrForbidden)
+			}
 		}
 		if decision == DecisionRevoked && item.Decision != DecisionRevoked {
 			if err := s.executeRevocationTx(ctx, tx, principal, item, now); err != nil {
@@ -521,8 +528,56 @@ func isSelfAccessItem(item models.AccessReviewItem, subjectID string) bool {
 	case SubjectFolderACL:
 		pType, pID := parseFolderACLSubject(item.SubjectID)
 		return pType == models.FolderACLPrincipalUser && pID == subjectID
+	case SubjectAPIKey, SubjectSCIMToken:
+		if item.SubjectID == subjectID {
+			return true
+		}
+		if strings.TrimSpace(item.SnapshotJSON) != "" {
+			var snap ItemSnapshot
+			if err := json.Unmarshal([]byte(item.SnapshotJSON), &snap); err == nil {
+				if strings.TrimSpace(snap.CreatedBy) == subjectID {
+					return true
+				}
+			}
+		}
+		return false
 	default:
 		return false
+	}
+}
+
+func (s *Service) isSelfAccessItemTx(tx *gorm.DB, tenantID string, item models.AccessReviewItem, subjectID string) (bool, error) {
+	if isSelfAccessItem(item, subjectID) {
+		return true, nil
+	}
+	subjectID = strings.TrimSpace(subjectID)
+	if subjectID == "" {
+		return false, nil
+	}
+	switch item.SubjectType {
+	case SubjectAPIKey:
+		var row models.APIKey
+		if err := tenantdb.MustScoped(tx, tenantID).Select("created_by").Where("id = ?", item.SubjectID).First(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("load api key owner: %w", err)
+		}
+		return strings.TrimSpace(row.CreatedBy) == subjectID, nil
+	case SubjectSCIMToken:
+		if !s.hasTable(tx, &s.hasSCIMTokenTable, &models.SCIMToken{}) {
+			return false, nil
+		}
+		var row models.SCIMToken
+		if err := tenantdb.MustScoped(tx, tenantID).Select("created_by").Where("id = ?", item.SubjectID).First(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("load scim token owner: %w", err)
+		}
+		return strings.TrimSpace(row.CreatedBy) == subjectID, nil
+	default:
+		return false, nil
 	}
 }
 

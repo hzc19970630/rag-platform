@@ -126,3 +126,53 @@ func TestBreakerAllowProbeDistinguishesClosedFromHalfOpenProbe(t *testing.T) {
 		t.Fatalf("second half-open AllowProbe while probing = (%v, %v), want (false, false)", allowed, isProbe)
 	}
 }
+
+func TestBreakerGenerationTokenIgnoresStalePreOpenVerdicts(t *testing.T) {
+	breaker, clock := newTestBreaker(1, time.Minute)
+
+	// Stale request A enters while breaker is closed.
+	allowedA, genA := breaker.AllowWithToken()
+	if !allowedA {
+		t.Fatal("request A must be allowed while closed")
+	}
+
+	// Another closed request fails and trips the breaker open.
+	allowedTrip, genTrip := breaker.AllowWithToken()
+	if !allowedTrip {
+		t.Fatal("trip request must be allowed while closed")
+	}
+	breaker.FailureWithToken(genTrip)
+	if allowed, _ := breaker.AllowWithToken(); allowed {
+		t.Fatal("breaker must be open after hitting threshold")
+	}
+
+	// Cooldown elapses; probe B claims the exclusive half-open slot.
+	clock.Advance(time.Minute)
+	allowedB, isProbeB, genB := breaker.AllowProbeWithToken()
+	if !allowedB || !isProbeB || genB == genA {
+		t.Fatalf("probe B = (%v, %v, %d), want (true, true, != %d)", allowedB, isProbeB, genB, genA)
+	}
+
+	// Stale pre-open request A finishing with success, failure, or release MUST
+	// NOT prematurely close, reopen, or unlock probe B's half-open slot.
+	breaker.SuccessWithToken(genA)
+	if allowed, _ := breaker.AllowWithToken(); allowed {
+		t.Fatal("stale SuccessWithToken must not close half-open breaker")
+	}
+	breaker.ReleaseWithToken(genA)
+	if allowed, _ := breaker.AllowWithToken(); allowed {
+		t.Fatal("stale ReleaseWithToken must not unlock active half-open probe")
+	}
+	breaker.FailureWithToken(genA)
+	// Probe B must still be able to close the breaker with its own token.
+	breaker.SuccessWithToken(genB)
+	if allowed, isProbe, _ := breaker.AllowProbeWithToken(); !allowed || isProbe {
+		t.Fatalf("breaker must be closed after probe B succeeds, got (%v, %v)", allowed, isProbe)
+	}
+
+	// Stale failure from probe B's old generation must not count in the new closed epoch.
+	breaker.FailureWithToken(genB)
+	if allowed, _ := breaker.AllowWithToken(); !allowed {
+		t.Fatal("stale FailureWithToken after close must be ignored")
+	}
+}

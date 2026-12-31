@@ -111,6 +111,9 @@ type ChatRequest struct {
 	// choose (normally auto when Tools is non-empty).
 	ToolChoice string
 	MaxTokens  int
+	// Temperature optionally overrides the adapter's default sampling
+	// temperature for this call. Nil keeps the adapter default.
+	Temperature *float64
 	// Model overrides the adapter's configured model for this call. It is set
 	// from the knowledge-base binding; empty keeps the deployment default.
 	Model string

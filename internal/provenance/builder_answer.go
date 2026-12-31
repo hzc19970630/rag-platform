@@ -32,7 +32,7 @@ func (s *Service) buildAnswerProvenance(ctx context.Context, principal authz.Pri
 	}
 	restrictedDocs := s.resolveRestrictedDocs(ctx, principal, isAdmin, answer, bundle)
 
-	artifacts, err := s.loadPipelineArtifacts(ctx, scoped, bundle.verIDSet, bundle.docIDSet)
+	artifacts, err := s.loadPipelineArtifacts(ctx, tenantID, scoped, bundle.verIDSet, bundle.docIDSet)
 	if err != nil {
 		return AnswerProvenance{}, err
 	}

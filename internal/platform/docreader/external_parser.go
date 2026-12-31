@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
@@ -608,7 +609,7 @@ func parseMinerUResponse(raw []byte, source ports.SourceObject, content []byte) 
 			tableText, meta := formatTableContent(item.TableBody, item.Text)
 			caption := joinFlexibleStrings(item.TableCaption)
 			footnote := joinFlexibleStrings(item.TableFootnote)
-			text = joinNonEmpty("\n", caption, tableText, footnote)
+			text = joinNonEmpty("\n\n", caption, tableText, footnote)
 			tableMeta = meta
 		case kindRaw == "equation" || kindRaw == "interline_equation" || kindRaw == "formula":
 			kind = "formula"
@@ -907,7 +908,7 @@ func parseDoclingResponse(raw []byte, source ports.SourceObject, content []byte)
 				}
 			}
 			tableText, meta := renderDoclingTable(tbl)
-			text := joinNonEmpty("\n", strings.Join(captionParts, "\n"), tableText)
+			text := joinNonEmpty("\n\n", strings.Join(captionParts, "\n"), tableText)
 			if text == "" {
 				return
 			}
@@ -1660,8 +1661,12 @@ func stripHTMLTags(s string) string {
 }
 
 func cleanTableCell(s string) string {
-	fields := strings.Fields(strings.ReplaceAll(s, "|", "\\|"))
+	fields := strings.Fields(s)
 	return strings.Join(fields, " ")
+}
+
+func escapeMarkdownTableCell(s string) string {
+	return strings.ReplaceAll(s, "|", "\\|")
 }
 
 func renderMarkdownTable(rows [][]string) (string, *ports.TableMeta) {
@@ -1679,7 +1684,9 @@ func renderMarkdownTable(rows [][]string) (string, *ports.TableMeta) {
 	}
 	padRow := func(r []string) []string {
 		out := make([]string, colCount)
-		copy(out, r)
+		for i := 0; i < len(r) && i < colCount; i++ {
+			out[i] = escapeMarkdownTableCell(r[i])
+		}
 		return out
 	}
 	var b strings.Builder
@@ -1699,31 +1706,199 @@ func renderMarkdownTable(rows [][]string) (string, *ports.TableMeta) {
 	return b.String(), tableMetaFromRows(rows)
 }
 
+type parsedMarkdownRow struct {
+	cells        []string
+	hasOuterPipe bool
+	pipeCount    int
+	isSep        bool
+}
+
+// parseMarkdownTableLine splits a single Markdown table line on unescaped '|'
+// characters while honoring '\|' escapes (so literal pipes inside cells never
+// shift columns). At most one leading and one trailing unescaped '|' are
+// trimmed as outer table borders.
+func parseMarkdownTableLine(raw string) (parsedMarkdownRow, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return parsedMarkdownRow{}, false
+	}
+	var pipes []int
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != '|' {
+			continue
+		}
+		bs := 0
+		for j := i - 1; j >= 0 && trimmed[j] == '\\'; j-- {
+			bs++
+		}
+		if bs%2 == 0 {
+			pipes = append(pipes, i)
+		}
+	}
+	if len(pipes) == 0 {
+		return parsedMarkdownRow{}, false
+	}
+	hasLeading := pipes[0] == 0
+	hasTrailing := len(pipes) > 1 && pipes[len(pipes)-1] == len(trimmed)-1
+	start := 0
+	end := len(trimmed)
+	splitStart := 0
+	splitEnd := len(pipes)
+	if hasLeading {
+		start = 1
+		splitStart = 1
+	}
+	if hasTrailing {
+		end = len(trimmed) - 1
+		splitEnd--
+	}
+	if splitEnd < splitStart {
+		return parsedMarkdownRow{}, false
+	}
+	innerPipes := pipes[splitStart:splitEnd]
+	cells := make([]string, 0, len(innerPipes)+1)
+	segStart := start
+	for _, p := range innerPipes {
+		cells = append(cells, unescapeMarkdownTableCell(trimmed[segStart:p]))
+		segStart = p + 1
+	}
+	cells = append(cells, unescapeMarkdownTableCell(trimmed[segStart:end]))
+
+	isSep := isMarkdownSeparatorCells(cells)
+	return parsedMarkdownRow{
+		cells:        cells,
+		hasOuterPipe: hasLeading && hasTrailing,
+		pipeCount:    len(pipes),
+		isSep:        isSep,
+	}, true
+}
+
+func unescapeMarkdownTableCell(segment string) string {
+	trimmed := strings.TrimSpace(segment)
+	if !strings.Contains(trimmed, `\|`) {
+		return trimmed
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] == '\\' && i+1 < len(trimmed) && trimmed[i+1] == '|' {
+			b.WriteByte('|')
+			i++
+			continue
+		}
+		b.WriteByte(trimmed[i])
+	}
+	return b.String()
+}
+
+func isMarkdownSeparatorCells(cells []string) bool {
+	if len(cells) == 0 {
+		return false
+	}
+	hasDash := false
+	for _, cell := range cells {
+		if cell == "" {
+			continue
+		}
+		if strings.Trim(cell, "-:") != "" {
+			return false
+		}
+		if !strings.Contains(cell, "-") {
+			return false
+		}
+		hasDash = true
+	}
+	return hasDash
+}
+
 func parseMarkdownTableRows(md string) [][]string {
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
-	var rows [][]string
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || !strings.Contains(trimmed, "|") {
-			continue
+	parsed := make([]parsedMarkdownRow, len(lines))
+	valid := make([]bool, len(lines))
+	for i, line := range lines {
+		if row, ok := parseMarkdownTableLine(line); ok {
+			parsed[i] = row
+			valid[i] = true
 		}
-		trimmed = strings.Trim(trimmed, "|")
-		parts := strings.Split(trimmed, "|")
-		isSep := true
-		row := make([]string, 0, len(parts))
-		for _, p := range parts {
-			cell := strings.TrimSpace(p)
-			if cell != "" && strings.Trim(cell, "-:") != "" {
-				isSep = false
-			}
-			row = append(row, cell)
-		}
-		if isSep {
-			continue
-		}
-		rows = append(rows, row)
 	}
-	return rows
+
+	// Prefer anchoring on the first valid Markdown separator row (e.g.
+	// "| --- | --- |") so any preceding caption lines (even captions containing
+	// '|') are skipped and any trailing footnote lines after the table stops
+	// are excluded.
+	for sepIdx := 1; sepIdx < len(lines); sepIdx++ {
+		if !valid[sepIdx] || !parsed[sepIdx].isSep {
+			continue
+		}
+		headerIdx := sepIdx - 1
+		if !valid[headerIdx] || parsed[headerIdx].isSep {
+			continue
+		}
+		header := parsed[headerIdx]
+		rows := [][]string{header.cells}
+		for j := sepIdx + 1; j < len(lines); j++ {
+			if !valid[j] {
+				break
+			}
+			if header.hasOuterPipe && !parsed[j].hasOuterPipe {
+				break
+			}
+			if parsed[j].isSep {
+				continue
+			}
+			rows = append(rows, parsed[j].cells)
+		}
+		return rows
+	}
+
+	// Fallback for separator-less Markdown tables: collect the first contiguous
+	// run of outer-pipe-framed rows ("| a | b |"), skipping non-table caption
+	// or footnote lines that merely contain a '|'.
+	var framedRows [][]string
+	inFramed := false
+	for i := range lines {
+		if valid[i] && parsed[i].hasOuterPipe && !parsed[i].isSep {
+			framedRows = append(framedRows, parsed[i].cells)
+			inFramed = true
+			continue
+		}
+		if inFramed {
+			break
+		}
+	}
+	if len(framedRows) > 0 {
+		return framedRows
+	}
+
+	// Last-resort fallback for unframed pipe tables without a separator row:
+	// require at least 2 contiguous lines with the same column count (>1) so a
+	// single caption/prose line containing '|' is never mistaken for a table.
+	var best [][]string
+	var cur [][]string
+	curCols := 0
+	flush := func() {
+		if len(cur) >= 2 && len(best) == 0 {
+			best = append([][]string(nil), cur...)
+		}
+		cur = cur[:0]
+		curCols = 0
+	}
+	for i := range lines {
+		if valid[i] && !parsed[i].isSep && len(parsed[i].cells) >= 2 {
+			if curCols == 0 || len(parsed[i].cells) == curCols {
+				curCols = len(parsed[i].cells)
+				cur = append(cur, parsed[i].cells)
+				continue
+			}
+		}
+		flush()
+		if valid[i] && !parsed[i].isSep && len(parsed[i].cells) >= 2 {
+			curCols = len(parsed[i].cells)
+			cur = append(cur, parsed[i].cells)
+		}
+	}
+	flush()
+	return best
 }
 
 func tableMetaFromRows(rows [][]string) *ports.TableMeta {
@@ -1902,7 +2077,15 @@ func truncateText(value string, limit int) string {
 	if limit <= 0 || len(value) <= limit {
 		return value
 	}
-	return value[:limit]
+	cut := 0
+	for cut < len(value) {
+		_, size := utf8.DecodeRuneInString(value[cut:])
+		if size <= 0 || cut+size > limit {
+			break
+		}
+		cut += size
+	}
+	return value[:cut]
 }
 
 // enrichExternalTableSheets assigns stable sheet names and SheetMeta entries to

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -506,14 +507,6 @@ func (w *PipelineWorker) enforceEmbeddingBudget(versionID string, rows []chunkRo
 }
 
 func (w *PipelineWorker) replaceAndIndexVersionChunks(ctx context.Context, version models.DocumentVersion, rows []chunkRow, assets []models.TableAsset, indexMode string, coverage chunkCoverage) error {
-	// A reprocessed version reuses its id, so the old index entries must be
-	// removed before the new chunks are written. PostgreSQL is a no-op; an
-	// external index adapter performs the delete.
-	if w.indexWriter != nil {
-		if err := w.indexWriter.DeleteVersion(ctx, version.ID); err != nil {
-			return fmt.Errorf("delete previous index: %w", err)
-		}
-	}
 	if err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if _, writable, err := lockVersionForWrite(tx, version.TenantID, version.ID); err != nil {
 			return err
@@ -554,9 +547,32 @@ func (w *PipelineWorker) replaceAndIndexVersionChunks(ctx context.Context, versi
 	if w.indexWriter == nil {
 		return fmt.Errorf("keyword_index_error: evidence index writer is not configured")
 	}
-	// The rows are committed before the derived index is notified, so a failed
-	// external write is retried against the same version id.
+	// Run external index delete + re-index strictly AFTER PostgreSQL commits so
+	// a rolled-back or superseded transaction never deletes live entries from
+	// the derived index. A failed external write is retried idempotently.
+	if err := w.indexWriter.DeleteVersion(ctx, version.ID); err != nil {
+		slog.Warn("external_index_delete_failed",
+			"tenant_id", version.TenantID,
+			"document_id", version.DocumentID,
+			"document_version_id", version.ID,
+			"error", err,
+		)
+		if w.metrics != nil {
+			w.metrics.Inc("ingestion_external_index_errors_total", metrics.Labels("stage", StageChunk, "op", "delete_version"))
+		}
+		return fmt.Errorf("delete previous index: %w", err)
+	}
 	if err := w.indexWriter.IndexChunks(ctx, version.ID, chunkDocuments(rows)); err != nil {
+		slog.Warn("external_index_chunks_failed",
+			"tenant_id", version.TenantID,
+			"document_id", version.DocumentID,
+			"document_version_id", version.ID,
+			"chunks", len(rows),
+			"error", err,
+		)
+		if w.metrics != nil {
+			w.metrics.Inc("ingestion_external_index_errors_total", metrics.Labels("stage", StageChunk, "op", "index_chunks"))
+		}
 		return fmt.Errorf("keyword_index_error: %w", err)
 	}
 	return nil

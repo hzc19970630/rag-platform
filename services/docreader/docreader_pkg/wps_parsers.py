@@ -73,6 +73,9 @@ _PNG_END = b"IEND\xaeB`\x82"
 _JPEG_SIG = b"\xff\xd8\xff"
 _MAX_OLE_IMAGES = 64
 _MAX_SINGLE_EMBED_IMAGE = 8 * 1024 * 1024
+_MAX_RTF_DEPTH = 256
+_MAX_RTF_BYTES = MAX_PART_BYTES
+_MAX_OLE_ET_BYTES = MAX_PART_BYTES
 
 _WPS_HTML_SNIFF_RE = re.compile(rb"^\s*(?:<!doctype\s+html|<html|<table|mime-version:)", re.IGNORECASE)
 _UTF16_RUN_RE = re.compile(rb"(?:[\x20-\x7e\x09\x0a\x0d]\x00|[\x00-\xff][\x4e-\x9f\x30-\x30\xff-\xff]){4,}")
@@ -269,7 +272,24 @@ _RTF_SKIP_DESTS = {
 }
 
 
+def _source_size_bytes(source):
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return len(source)
+    if isinstance(source, (str, os.PathLike)):
+        return os.path.getsize(source)
+    if hasattr(source, "seek") and hasattr(source, "tell"):
+        pos = source.tell()
+        try:
+            source.seek(0, io.SEEK_END)
+            return source.tell()
+        finally:
+            source.seek(pos)
+    return -1
+
+
 def _parse_rtf_document(raw_bytes, filename, row_sink=None):
+    if len(raw_bytes) > _MAX_RTF_BYTES:
+        raise ValueError("document_too_complex")
     text = raw_bytes.decode("latin-1", errors="ignore")
     n = len(text)
     i = 0
@@ -277,6 +297,7 @@ def _parse_rtf_document(raw_bytes, filename, row_sink=None):
     skip_group = False
     uc_skip = 1
     out_chars = []
+    max_out_chars = MAX_TOTAL_BLOCKS * 256
     hex_buf = bytearray()
 
     def flush_hex():
@@ -289,10 +310,12 @@ def _parse_rtf_document(raw_bytes, filename, row_sink=None):
         out_chars.append(decoded)
         hex_buf.clear()
 
-    while i < n:
+    while i < n and len(out_chars) < max_out_chars:
         ch = text[i]
         if ch == "{":
             flush_hex()
+            if len(stack) >= _MAX_RTF_DEPTH:
+                raise ValueError("document_too_complex")
             stack.append((skip_group, uc_skip))
             i += 1
             continue
@@ -694,13 +717,26 @@ def _format_xlrd_cell(cell, datemode):
 def _parse_ole_et(source, filename, row_sink=None, ocr_sink=None):
     if not XLRD_AVAILABLE or xlrd is None:
         raise ValueError("unsupported_wps_binary")
-    raw = _source_bytes(source)
+    src_size = _source_size_bytes(source)
+    if src_size > _MAX_OLE_ET_BYTES:
+        raise ValueError("document_too_complex")
+    is_path = isinstance(source, (str, os.PathLike))
+    raw = None if is_path else _source_bytes(source)
+    if raw is not None and len(raw) > _MAX_OLE_ET_BYTES:
+        raise ValueError("document_too_complex")
+    ole_target = source if is_path else raw
     if OLEFILE_AVAILABLE and olefile is not None:
-        with _open_ole(raw) as ole:
+        with _open_ole(ole_target) as ole:
             _check_ole_not_encrypted(ole)
+            for wb_stream in ("Workbook", "Book"):
+                if ole.exists(wb_stream) and ole.get_size(wb_stream) > _MAX_OLE_ET_BYTES:
+                    raise ValueError("document_too_complex")
             _emit_ole_embedded_images(ole, "et", ocr_sink, ("Pictures", "Workbook", "Book"))
     try:
-        wb = xlrd.open_workbook(file_contents=raw, on_demand=False)
+        if is_path:
+            wb = xlrd.open_workbook(filename=os.fspath(source), on_demand=True)
+        else:
+            wb = xlrd.open_workbook(file_contents=raw, on_demand=True)
     except xlrd.biffh.XLRDError as error:
         if "encrypted" in str(error).lower():
             raise ValueError("encrypted_document") from error
@@ -710,81 +746,87 @@ def _parse_ole_et(source, filename, row_sink=None, ocr_sink=None):
     title = os.path.splitext(os.path.basename(filename))[0]
     row_budget = [MAX_TABLE_ROWS]
     total_sheets = wb.nsheets
-    for sheet_idx in range(min(total_sheets, MAX_XLSX_SHEETS)):
-        sheet = wb.sheet_by_index(sheet_idx)
-        sheet_name = sheet.name or f"Sheet{sheet_idx + 1}"
-        ncols = min(sheet.ncols, MAX_XLSX_COLUMNS)
-        nrows = sheet.nrows
-        if nrows == 0 or ncols == 0:
-            continue
-        header_row_idx = -1
-        header_values = []
-        for r in range(min(nrows, 20)):
-            vals = [_format_xlrd_cell(sheet.cell(r, c), wb.datemode) for c in range(ncols)]
-            if any(vals):
-                header_row_idx = r
-                header_values = vals
-                break
-        if header_row_idx < 0:
-            continue
-        headers = _normalize_table_headers(header_values)
-        data_row_count = max(0, nrows - header_row_idx - 1)
-        metadata_only = data_row_count >= STORAGE_METADATA_MIN_ROWS
-        sampled_only = (not metadata_only) and data_row_count > STORAGE_FULL_MAX_ROWS
+    try:
+        for sheet_idx in range(min(total_sheets, MAX_XLSX_SHEETS)):
+            sheet = wb.sheet_by_index(sheet_idx)
+            try:
+                sheet_name = sheet.name or f"Sheet{sheet_idx + 1}"
+                ncols = min(sheet.ncols, MAX_XLSX_COLUMNS)
+                nrows = sheet.nrows
+                if nrows == 0 or ncols == 0:
+                    continue
+                header_row_idx = -1
+                header_values = []
+                for r in range(min(nrows, 20)):
+                    vals = [_format_xlrd_cell(sheet.cell(r, c), wb.datemode) for c in range(ncols)]
+                    if any(vals):
+                        header_row_idx = r
+                        header_values = vals
+                        break
+                if header_row_idx < 0:
+                    continue
+                headers = _normalize_table_headers(header_values)
+                data_row_count = max(0, nrows - header_row_idx - 1)
+                metadata_only = data_row_count >= STORAGE_METADATA_MIN_ROWS
+                sampled_only = (not metadata_only) and data_row_count > STORAGE_FULL_MAX_ROWS
 
-        sink = SheetRowSink(row_sink, sheet_name, row_budget) if (row_sink and not metadata_only) else None
-        if sink is not None:
-            sink.set_header(headers)
+                sink = SheetRowSink(row_sink, sheet_name, row_budget) if (row_sink and not metadata_only) else None
+                if sink is not None:
+                    sink.set_header(headers)
 
-        indexed_rows = []
-        sample_rows = []
-        truncated = False
-        parsed_count = 0
-        for r in range(header_row_idx + 1, nrows):
-            row_vals = [_format_xlrd_cell(sheet.cell(r, c), wb.datemode) for c in range(ncols)]
-            if not any(row_vals):
-                continue
-            parsed_count += 1
-            if len(sample_rows) < TABLE_SAMPLE_ROWS:
-                sample_rows.append(" | ".join(row_vals))
-            if sink is not None:
-                if not sink.add(r + 1, row_vals):
-                    truncated = True
-                    break
-            if not metadata_only and not sampled_only:
-                if len(indexed_rows) < MAX_XLSX_ROWS:
-                    indexed_rows.append(row_vals)
+                indexed_rows = []
+                sample_rows = []
+                truncated = False
+                parsed_count = 0
+                for r in range(header_row_idx + 1, nrows):
+                    row_vals = [_format_xlrd_cell(sheet.cell(r, c), wb.datemode) for c in range(ncols)]
+                    if not any(row_vals):
+                        continue
+                    parsed_count += 1
+                    if len(sample_rows) < TABLE_SAMPLE_ROWS:
+                        sample_rows.append(" | ".join(row_vals))
+                    if sink is not None:
+                        if not sink.add(r + 1, row_vals):
+                            truncated = True
+                            break
+                    if not metadata_only and not sampled_only:
+                        if len(indexed_rows) < MAX_XLSX_ROWS:
+                            indexed_rows.append(row_vals)
+                        else:
+                            truncated = True
+                    elif sampled_only and len(indexed_rows) < TABLE_SAMPLE_ROWS:
+                        indexed_rows.append(row_vals)
+                if sink is not None:
+                    sink.finish(truncated)
+
+                if indexed_rows:
+                    sheet_blocks = _emit_table_blocks(
+                        f"et-{sheet_idx}", sheet_name, sheet_name, headers, indexed_rows,
+                        header_row_idx + 2, max(1, MAX_TOTAL_BLOCKS - len(blocks)),
+                    )
+                    blocks.extend(sheet_blocks)
                 else:
-                    truncated = True
-            elif sampled_only and len(indexed_rows) < TABLE_SAMPLE_ROWS:
-                indexed_rows.append(row_vals)
-        if sink is not None:
-            sink.finish(truncated)
+                    blocks.append(block(
+                        f"et-{sheet_idx}-header", "table", " | ".join(headers),
+                        sheet_name, 0, f"sheet:{sheet_name}!A1",
+                    ))
 
-        if indexed_rows:
-            sheet_blocks = _emit_table_blocks(
-                f"et-{sheet_idx}", sheet_name, sheet_name, headers, indexed_rows,
-                header_row_idx + 2, max(1, MAX_TOTAL_BLOCKS - len(blocks)),
-            )
-            blocks.extend(sheet_blocks)
-        else:
-            blocks.append(block(
-                f"et-{sheet_idx}-header", "table", " | ".join(headers),
-                sheet_name, 0, f"sheet:{sheet_name}!A1",
-            ))
-
-        parse_status = "metadata" if metadata_only else ("sampled" if sampled_only else ("truncated" if truncated else "parsed"))
-        meta = docreader_pb2.SheetMeta(
-            name=sheet_name, header=headers, declared_rows=nrows, total_rows=nrows,
-            parsed_rows=sink.parsed if sink is not None else len(indexed_rows),
-            column_count=len(headers), header_row=header_row_idx + 1,
-            parse_status=parse_status, truncated=truncated or sampled_only,
-            sample_rows=sample_rows, source_path=f"sheet:{sheet_name}!A1",
-            stats_source="scanned",
-        )
-        _stats_add_sheet(meta)
-        if len(blocks) >= MAX_TOTAL_BLOCKS:
-            break
+                parse_status = "metadata" if metadata_only else ("sampled" if sampled_only else ("truncated" if truncated else "parsed"))
+                meta = docreader_pb2.SheetMeta(
+                    name=sheet_name, header=headers, declared_rows=nrows, total_rows=nrows,
+                    parsed_rows=sink.parsed if sink is not None else len(indexed_rows),
+                    column_count=len(headers), header_row=header_row_idx + 1,
+                    parse_status=parse_status, truncated=truncated or sampled_only,
+                    sample_rows=sample_rows, source_path=f"sheet:{sheet_name}!A1",
+                    stats_source="scanned",
+                )
+                _stats_add_sheet(meta)
+                if len(blocks) >= MAX_TOTAL_BLOCKS:
+                    break
+            finally:
+                wb.unload_sheet(sheet_idx)
+    finally:
+        wb.release_resources()
     return blocks, title
 
 

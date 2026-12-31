@@ -661,3 +661,88 @@ func TestReconcileClosesUnitsOfTerminalRuns(t *testing.T) {
 		t.Fatalf("finished unit status = %s, want %s", done.Status, StageSucceeded)
 	}
 }
+
+func TestReconcileRecoversStuckProcessingUnitsInActiveRun(t *testing.T) {
+	db := openRelationUnitTestDB(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	staleAt := now.Add(-30 * time.Minute)
+	activeLease := now.Add(5 * time.Minute)
+	expiredLease := now.Add(-10 * time.Minute)
+
+	runs := []models.ProjectionRun{
+		{
+			ID: "prj-stuck", TenantID: "t1", KnowledgeBaseID: "kb1", EvidencePackageID: "pkg-1",
+			ProjectionType: ProjectionTypeRelation, Status: RelationExtracting, ACLVersion: 1,
+			CreatedAt: staleAt, UpdatedAt: staleAt,
+		},
+		{
+			ID: "prj-leased", TenantID: "t1", KnowledgeBaseID: "kb1", EvidencePackageID: "pkg-2",
+			ProjectionType: ProjectionTypeRelation, Status: RelationExtracting, ACLVersion: 1,
+			CreatedAt: staleAt, UpdatedAt: staleAt,
+		},
+	}
+	if err := db.Create(&runs).Error; err != nil {
+		t.Fatalf("create runs: %v", err)
+	}
+	units := []models.ProjectionUnit{
+		{
+			ID: "unit-orphaned", ProjectionRunID: "prj-stuck", PackageID: "pkg-1", BatchIndex: 0,
+			ChunkIDs: `["c1"]`, Status: StageProcessing, CreatedAt: staleAt, UpdatedAt: staleAt,
+		},
+		{
+			ID: "unit-active-lease", ProjectionRunID: "prj-leased", PackageID: "pkg-2", BatchIndex: 0,
+			ChunkIDs: `["c2"]`, Status: StageProcessing, CreatedAt: staleAt, UpdatedAt: staleAt,
+		},
+	}
+	if err := db.Create(&units).Error; err != nil {
+		t.Fatalf("create units: %v", err)
+	}
+	inboxes := []models.TaskInbox{
+		{IdempotencyKey: "unit-orphaned", TaskType: "projection.relation.unit", Status: inboxProcessing, LeaseOwner: "dead-worker", LeaseUntil: &expiredLease},
+		{IdempotencyKey: "unit-active-lease", TaskType: "projection.relation.unit", Status: inboxProcessing, LeaseOwner: "live-worker", LeaseUntil: &activeLease},
+	}
+	if err := db.Create(&inboxes).Error; err != nil {
+		t.Fatalf("create inboxes: %v", err)
+	}
+
+	service := &Service{db: db, unitTimeout: 5 * time.Minute}
+	recovered, err := service.reconcileUnits(ctx)
+	if err != nil {
+		t.Fatalf("reconcileUnits: %v", err)
+	}
+	if recovered != 1 {
+		t.Fatalf("recovered = %d, want 1", recovered)
+	}
+
+	var orphaned models.ProjectionUnit
+	if err := db.First(&orphaned, "id = ?", "unit-orphaned").Error; err != nil {
+		t.Fatalf("reload orphaned unit: %v", err)
+	}
+	if orphaned.Status != StageFailed || orphaned.ErrorCode != "unit_lease_expired" {
+		t.Fatalf("orphaned unit = %+v, want FAILED / unit_lease_expired", orphaned)
+	}
+	var stuckRun models.ProjectionRun
+	if err := db.First(&stuckRun, "id = ?", "prj-stuck").Error; err != nil {
+		t.Fatalf("reload stuck run: %v", err)
+	}
+	if stuckRun.Status != RelationFailed || stuckRun.UnitFailed != 1 {
+		t.Fatalf("stuck run = status:%s unit_failed:%d, want %s / 1", stuckRun.Status, stuckRun.UnitFailed, RelationFailed)
+	}
+	var orphanedInbox models.TaskInbox
+	if err := db.First(&orphanedInbox, "idempotency_key = ?", "unit-orphaned").Error; err != nil {
+		t.Fatalf("reload orphaned inbox: %v", err)
+	}
+	if orphanedInbox.Status != inboxFailed {
+		t.Fatalf("orphaned inbox status = %s, want %s", orphanedInbox.Status, inboxFailed)
+	}
+
+	// Unit with an active unexpired lease MUST stay PROCESSING.
+	var leasedUnit models.ProjectionUnit
+	if err := db.First(&leasedUnit, "id = ?", "unit-active-lease").Error; err != nil {
+		t.Fatalf("reload leased unit: %v", err)
+	}
+	if leasedUnit.Status != StageProcessing {
+		t.Fatalf("unit with active inbox lease must stay PROCESSING, got %s", leasedUnit.Status)
+	}
+}

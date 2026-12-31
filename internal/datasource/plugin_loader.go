@@ -286,7 +286,6 @@ func buildHTTPPluginConnector(m PluginManifest, lookupEnv func(string) (string, 
 		allowedCred:    allowedCred,
 		timeout:        timeout,
 		client:         newPluginHTTPClient(timeout, m.RequireTLS),
-		guard:          newPluginResilienceGuard(),
 	}, nil
 }
 

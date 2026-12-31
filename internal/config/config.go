@@ -111,6 +111,10 @@ type Config struct {
 	Search           SearchConfig
 	ExternalParser   ExternalParserConfig
 	WebPublicURL     string
+	// PublicBaseURL is the externally reachable API base URL (from PUBLIC_BASE_URL
+	// or API_PUBLIC_URL) used to build canonical resource Location URLs such as
+	// SCIM meta.location instead of trusting raw Host headers.
+	PublicBaseURL string
 	// TrustedProxies lists the IPs or CIDRs of reverse proxies whose forwarded
 	// client-IP headers may be trusted. Empty trusts no proxy: the audit IP is
 	// the TCP peer, so a caller cannot choose it with X-Forwarded-For.
@@ -164,6 +168,12 @@ func Load() Config {
 func LoadFrom(lookup Lookup) Config {
 	appEnv := strings.ToLower(strings.TrimSpace(value(lookup, "APP_ENV", "development")))
 	profile := strings.ToLower(strings.TrimSpace(value(lookup, "CONFIG_PROFILE", "dev")))
+	publicBaseURL := strings.TrimSpace(value(lookup, "PUBLIC_BASE_URL", ""))
+	if publicBaseURL == "" {
+		if raw, ok := lookup("API_PUBLIC_URL"); ok && strings.TrimSpace(raw) != "" {
+			publicBaseURL = strings.TrimSpace(raw)
+		}
+	}
 	apiPublicURL := value(lookup, "API_PUBLIC_URL", "http://localhost:8082")
 	signingKeys := splitValue(lookup, "JWT_SIGNING_KEYS", nil)
 	signingKeysExplicit := len(signingKeys) > 0
@@ -188,6 +198,7 @@ func LoadFrom(lookup Lookup) Config {
 		AppEnv:               appEnv,
 		Profile:              profile,
 		WebPublicURL:         value(lookup, "WEB_PUBLIC_URL", "http://localhost:5173"),
+		PublicBaseURL:        strings.TrimRight(publicBaseURL, "/"),
 		TrustedProxies:       listValue(lookup, "HTTP_TRUSTED_PROXIES", nil),
 		Auth: AuthConfig{
 			SessionTTLSeconds:   int(reader.positive("AUTH_SESSION_TTL_SECONDS", 43200)),
@@ -813,6 +824,11 @@ func (c Config) validateSharedRuntimePolicies(includeAuth bool) error {
 	}
 	if err := c.Compliance.ValidateExternalEgress(c.Search, c.ExternalParser); err != nil {
 		return err
+	}
+	if includeAuth {
+		if err := c.Compliance.ValidateOIDCEgress(c.Auth.OIDC); err != nil {
+			return err
+		}
 	}
 	return c.Connector.ValidateWithKMS(c.AppEnv, c.Compliance.KMSProvider)
 }

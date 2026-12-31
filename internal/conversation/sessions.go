@@ -47,6 +47,20 @@ func (s *Service) ListConversations(ctx context.Context, principal authz.Princip
 	return rows, nil
 }
 
+// DeleteConversation deletes a caller-owned conversation and its persisted
+// messages. Used by stateless/ephemeral OpenAI facade calls and pre-flight
+// failure cleanup so orphan sessions are not accumulated.
+func (s *Service) DeleteConversation(ctx context.Context, principal authz.Principal, conversationID string) error {
+	if strings.TrimSpace(conversationID) == "" || s.sessions == nil {
+		return nil
+	}
+	deleter, ok := s.sessions.(SessionDeleter)
+	if !ok {
+		return nil
+	}
+	return deleter.Delete(ctx, principal.TenantID, principal.SubjectID, conversationID)
+}
+
 func (s *Service) ListMessages(ctx context.Context, principal authz.Principal, conversationID string) ([]MessageView, error) {
 	conversation, err := s.loadConversation(ctx, principal, conversationID)
 	if err != nil {

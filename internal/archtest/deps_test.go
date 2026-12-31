@@ -126,6 +126,12 @@ func TestCheckRejectsIllegalEdges(t *testing.T) {
 			rule:    RuleContractsNoDomain,
 		},
 		{
+			name:    "contracts/ports imports authz domain",
+			pkg:     module + "/internal/contracts/ports",
+			imports: []string{module + "/internal/authz"},
+			rule:    RuleContractsNoDomain,
+		},
+		{
 			name:    "contracts/mcptools imports authz domain",
 			pkg:     module + "/internal/contracts/mcptools",
 			imports: []string{module + "/internal/authz"},
@@ -156,7 +162,7 @@ func TestCheckAllowsPortAndSharedEdges(t *testing.T) {
 		{ImportPath: module + "/internal/platform/search", Imports: []string{module + "/internal/contracts/ports"}},
 		{ImportPath: module + "/internal/platform/docreader", Imports: []string{module + "/internal/contracts/ports"}},
 		{ImportPath: module + "/internal/contracts/ports", Imports: []string{
-			module + "/internal/authz",
+			module + "/internal/contracts/authzscope",
 			module + "/internal/contracts/evidence",
 			module + "/internal/status",
 		}},

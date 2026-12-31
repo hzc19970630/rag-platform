@@ -156,7 +156,9 @@ func (s *Service) loadRun(ctx context.Context, tenantID, id string) (*models.Pro
 
 func (s *Service) loadKnowledgeBase(ctx context.Context, tenantID, knowledgeBaseID string) (models.KnowledgeBase, error) {
 	var knowledgeBase models.KnowledgeBase
-	err := s.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", tenantID, knowledgeBaseID).First(&knowledgeBase).Error
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Where("id = ?", knowledgeBaseID).First(&knowledgeBase).Error
+	})
 	return knowledgeBase, err
 }
 

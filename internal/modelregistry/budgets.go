@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -303,7 +304,7 @@ func (r *Registry) UpsertBudgetPolicy(ctx context.Context, tenantID string, acto
 		return BudgetPolicy{}, err
 	}
 	if !saved.Enabled {
-		r.clearBudgetReservations(tenantID, kbID)
+		r.clearBudgetReservations(ctx, tenantID, kbID)
 	}
 	return budgetPolicyView(saved, kbName), nil
 }
@@ -345,17 +346,48 @@ func (r *Registry) DeleteBudgetPolicy(ctx context.Context, tenantID string, acto
 		}).Error
 	})
 	if err == nil {
-		r.clearBudgetReservations(tenantID, kbID)
+		r.clearBudgetReservations(ctx, tenantID, kbID)
 	}
 	return err
 }
 
 // CheckBudget evaluates applicable tenant-wide and knowledge-base budget
-// policies against current UTC daily and monthly usage. Hard caps return
-// ErrQuotaExceeded (HTTP 429) and write a denial audit; warning thresholds
-// increment model_budget_warnings_total and emit a deduplicated audit notice
-// without blocking the call.
+// policies against current UTC daily and monthly usage and reserves an
+// in-flight allowance for requestID until RecordUsage or
+// ReleaseBudgetReservation is called. Hard caps return ErrQuotaExceeded (HTTP
+// 429) and write a denial audit; warning thresholds increment
+// model_budget_warnings_total and emit a deduplicated audit notice without
+// blocking the call.
 func (r *Registry) CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (BudgetCheckResult, error) {
+	return r.checkBudget(ctx, tenantID, knowledgeBaseID, operation, requestID, actorID, true)
+}
+
+// CheckBudgetReadOnly evaluates applicable tenant-wide and knowledge-base
+// budget policies (including currently active in-flight reservations) WITHOUT
+// acquiring a new reservation. Async API handlers use this before enqueueing
+// work so reservations live exclusively on the worker that executes the LLM
+// call and never leak phantom reservations on API replicas.
+func (r *Registry) CheckBudgetReadOnly(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (BudgetCheckResult, error) {
+	return r.checkBudget(ctx, tenantID, knowledgeBaseID, operation, requestID, actorID, false)
+}
+
+// ReleaseBudgetReservation releases any active in-flight budget reservation
+// held by requestID for (tenantID, knowledgeBaseID). It is idempotent and only
+// removes the exact matching requestID, never affecting other concurrent calls.
+func (r *Registry) ReleaseBudgetReservation(ctx context.Context, tenantID, knowledgeBaseID, requestID string) {
+	tenantID = strings.TrimSpace(tenantID)
+	reqID := strings.TrimSpace(requestID)
+	if tenantID == "" || reqID == "" {
+		return
+	}
+	kbID := strings.TrimSpace(knowledgeBaseID)
+	lock := r.budgetLock(tenantID)
+	lock.Lock()
+	r.releaseBudgetReservation(ctx, tenantID, kbID, reqID, r.now().UTC())
+	lock.Unlock()
+}
+
+func (r *Registry) checkBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string, reserve bool) (BudgetCheckResult, error) {
 	if r.db == nil || strings.TrimSpace(tenantID) == "" {
 		return BudgetCheckResult{Status: BudgetStatusOK}, nil
 	}
@@ -371,8 +403,8 @@ func (r *Registry) CheckBudget(ctx context.Context, tenantID, knowledgeBaseID, o
 	lock := r.budgetLock(tenantID)
 	lock.Lock()
 	alerts, blockedAlert, tenantRes, kbRes, err := r.evaluateScopedBudgets(ctx, tenantID, kbID, now, false)
-	if err == nil && blockedAlert == nil && (tenantRes.active() || kbRes.active()) {
-		r.reserveBudget(tenantID, kbID, operation, requestID, now, tenantRes, kbRes)
+	if reserve && err == nil && blockedAlert == nil && (tenantRes.active() || kbRes.active()) {
+		r.reserveBudget(ctx, tenantID, kbID, operation, requestID, now, tenantRes, kbRes)
 	}
 	lock.Unlock()
 
@@ -536,10 +568,10 @@ func (r *Registry) evaluateScopedBudgets(ctx context.Context, tenantID, kbID str
 		var pendingTenantCost, pendingKBCost float64
 		if !warningsOnly && (tenantRes.active() || kbRes.active()) {
 			if tenantRes.active() {
-				pendingTenantTokens, pendingTenantCost = r.pendingBudgetUsage(tenantID, "", now)
+				pendingTenantTokens, pendingTenantCost = r.pendingBudgetUsage(ctx, tenantID, "", now)
 			}
 			if kbRes.active() && kbID != "" {
-				pendingKBTokens, pendingKBCost = r.pendingBudgetUsage(tenantID, kbID, now)
+				pendingKBTokens, pendingKBCost = r.pendingBudgetUsage(ctx, tenantID, kbID, now)
 			}
 		}
 		for _, policy := range activePolicies {
@@ -663,7 +695,7 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		return tx.Create(&row).Error
 	})
 	if insertErr == nil {
-		r.releaseBudgetReservation(tenantID, row.KnowledgeBaseID, operation, row.RequestID, r.now().UTC())
+		r.releaseBudgetReservation(ctx, tenantID, row.KnowledgeBaseID, row.RequestID, r.now().UTC())
 	}
 	lock.Unlock()
 	if insertErr != nil {
@@ -1105,7 +1137,14 @@ func budgetReservationKey(tenantID, kbID string) string {
 	return tenantID + "\x00" + kbID
 }
 
-func (r *Registry) pendingBudgetUsage(tenantID, kbID string, now time.Time) (int64, float64) {
+func (r *Registry) pendingBudgetUsage(ctx context.Context, tenantID, kbID string, now time.Time) (int64, float64) {
+	if store := r.activeBudgetStore(); store != nil {
+		tokens, cost, err := store.PendingUsage(ctx, tenantID, kbID, now)
+		if err == nil {
+			return tokens, cost
+		}
+		slog.Warn("budget_reservation_store_pending_fallback", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
+	}
 	key := budgetReservationKey(tenantID, kbID)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1132,14 +1171,35 @@ func (r *Registry) pendingBudgetUsage(tenantID, kbID string, now time.Time) (int
 	return tokens, roundUSD(cost)
 }
 
-func (r *Registry) reserveBudget(tenantID, kbID, operation, requestID string, now time.Time, tenantRes, kbRes scopeReservationAmount) {
+func (r *Registry) reserveBudget(ctx context.Context, tenantID, kbID, operation, requestID string, now time.Time, tenantRes, kbRes scopeReservationAmount) {
 	ttl := budgetReservationTTL
 	if ttl <= 0 {
 		ttl = 2 * time.Minute
 	}
-	expiresAt := now.Add(ttl)
 	reqID := strings.TrimSpace(requestID)
+	if reqID == "" {
+		return
+	}
 	op := strings.TrimSpace(operation)
+	if store := r.activeBudgetStore(); store != nil {
+		storeOK := true
+		if tenantRes.active() {
+			if err := store.Reserve(ctx, tenantID, "", reqID, op, tenantRes.tokens, tenantRes.costUSD, ttl, now); err != nil {
+				slog.Warn("budget_reservation_store_reserve_fallback", "tenant_id", tenantID, "scope", "tenant", "error", err)
+				storeOK = false
+			}
+		}
+		if kbRes.active() && kbID != "" {
+			if err := store.Reserve(ctx, tenantID, kbID, reqID, op, kbRes.tokens, kbRes.costUSD, ttl, now); err != nil {
+				slog.Warn("budget_reservation_store_reserve_fallback", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
+				storeOK = false
+			}
+		}
+		if storeOK {
+			return
+		}
+	}
+	expiresAt := now.Add(ttl)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.budgetReservations == nil {
@@ -1160,31 +1220,49 @@ func (r *Registry) reserveBudget(tenantID, kbID, operation, requestID string, no
 			}
 		}
 	}
-	if tenantRes.active() {
-		key := budgetReservationKey(tenantID, "")
-		r.budgetReservations[key] = append(r.budgetReservations[key], budgetReservation{
+	upsertScope := func(scopeKB string, amt scopeReservationAmount) {
+		key := budgetReservationKey(tenantID, scopeKB)
+		next := budgetReservation{
 			requestID: reqID,
 			operation: op,
-			tokens:    tenantRes.tokens,
-			costUSD:   tenantRes.costUSD,
+			tokens:    amt.tokens,
+			costUSD:   amt.costUSD,
 			expiresAt: expiresAt,
-		})
+		}
+		if reqID != "" {
+			list := r.budgetReservations[key]
+			for i := range list {
+				if list[i].requestID == reqID {
+					list[i] = next
+					return
+				}
+			}
+		}
+		r.budgetReservations[key] = append(r.budgetReservations[key], next)
+	}
+	if tenantRes.active() {
+		upsertScope("", tenantRes)
 	}
 	if kbRes.active() && kbID != "" {
-		key := budgetReservationKey(tenantID, kbID)
-		r.budgetReservations[key] = append(r.budgetReservations[key], budgetReservation{
-			requestID: reqID,
-			operation: op,
-			tokens:    kbRes.tokens,
-			costUSD:   kbRes.costUSD,
-			expiresAt: expiresAt,
-		})
+		upsertScope(kbID, kbRes)
 	}
 }
 
-func (r *Registry) releaseBudgetReservation(tenantID, kbID, operation, requestID string, now time.Time) {
+func (r *Registry) releaseBudgetReservation(ctx context.Context, tenantID, kbID, requestID string, now time.Time) {
 	reqID := strings.TrimSpace(requestID)
-	op := strings.TrimSpace(operation)
+	if reqID == "" {
+		return
+	}
+	if store := r.activeBudgetStore(); store != nil {
+		if err := store.Release(ctx, tenantID, "", reqID); err != nil {
+			slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "scope", "tenant", "error", err)
+		}
+		if kbID != "" {
+			if err := store.Release(ctx, tenantID, kbID, reqID); err != nil {
+				slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
+			}
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	releaseOne := func(scopeKB string) {
@@ -1203,25 +1281,20 @@ func (r *Registry) releaseBudgetReservation(tenantID, kbID, operation, requestID
 			delete(r.budgetReservations, key)
 			return
 		}
+		// Strictly match the caller's exact requestID. Never fall back to
+		// operation-name or index-0 eviction: in multi-round tool calls,
+		// round 1 already released requestID, so round 2 must cleanly no-op
+		// instead of evicting another concurrent user's reservation.
 		removeIdx := -1
-		if reqID != "" {
-			for i, entry := range active {
-				if entry.requestID == reqID {
-					removeIdx = i
-					break
-				}
-			}
-		}
-		if removeIdx < 0 && op != "" {
-			for i, entry := range active {
-				if entry.operation == op {
-					removeIdx = i
-					break
-				}
+		for i, entry := range active {
+			if entry.requestID == reqID {
+				removeIdx = i
+				break
 			}
 		}
 		if removeIdx < 0 {
-			removeIdx = 0
+			r.budgetReservations[key] = active
+			return
 		}
 		active = append(active[:removeIdx], active[removeIdx+1:]...)
 		if len(active) == 0 {
@@ -1236,7 +1309,12 @@ func (r *Registry) releaseBudgetReservation(tenantID, kbID, operation, requestID
 	}
 }
 
-func (r *Registry) clearBudgetReservations(tenantID, kbID string) {
+func (r *Registry) clearBudgetReservations(ctx context.Context, tenantID, kbID string) {
+	if store := r.activeBudgetStore(); store != nil {
+		if err := store.Clear(ctx, tenantID, kbID); err != nil {
+			slog.Warn("budget_reservation_store_clear_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
+		}
+	}
 	key := budgetReservationKey(tenantID, kbID)
 	r.mu.Lock()
 	delete(r.budgetReservations, key)

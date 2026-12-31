@@ -270,3 +270,65 @@ func TestCollisionFreeMetricKeyAndSafeRounding(t *testing.T) {
 		t.Fatalf("expected saturated MaxInt64 counter, got %d", got)
 	}
 }
+
+func TestRegistryCardinalityCapBoundsMemoryAndExposesOverflow(t *testing.T) {
+	reg := NewWithMaxSeries(5)
+	for i := 0; i < 5; i++ {
+		reg.Inc("req_total", Labels("route", string(rune('a'+i))))
+	}
+	if reg.DroppedSeries() != 0 {
+		t.Fatalf("expected 0 dropped series at cap, got %d", reg.DroppedSeries())
+	}
+
+	// Existing series continues updating without incrementing dropped count.
+	reg.Inc("req_total", Labels("route", "a"))
+	if reg.DroppedSeries() != 0 {
+		t.Fatalf("existing series must not count as dropped, got %d", reg.DroppedSeries())
+	}
+
+	// High-cardinality labels on a known metric fold into {_overflow="true"}.
+	for i := 0; i < 50; i++ {
+		reg.Inc("req_total", Labels("route", "extra-"+string(rune('0'+i%10))+"-"+strings.Repeat("x", i%7+1)+string(rune('a'+i%26))))
+	}
+	if reg.DroppedSeries() != 50 {
+		t.Fatalf("expected 50 dropped series for label explosion, got %d", reg.DroppedSeries())
+	}
+
+	// High-cardinality brand-new metric names are dropped completely with zero map growth.
+	for i := 0; i < 50; i++ {
+		reg.Inc("unbounded_metric_"+strings.Repeat("z", i+1), nil)
+	}
+	if reg.DroppedSeries() != 100 {
+		t.Fatalf("expected 100 dropped series total, got %d", reg.DroppedSeries())
+	}
+
+	reg.mu.Lock()
+	seriesCount := len(reg.series)
+	reg.mu.Unlock()
+	if seriesCount > 6 {
+		t.Fatalf("registry series map grew beyond cap + 1 overflow bucket: len=%d", seriesCount)
+	}
+
+	snapCounters := reg.Snapshot()["counters"].(map[string]int64)
+	if snapCounters[`req_total{_overflow=true}`] != 50 {
+		t.Fatalf("expected req_total overflow bucket = 50, got %#v", snapCounters)
+	}
+	if snapCounters[overflowDroppedMetric] != 100 {
+		t.Fatalf("expected %s = 100, got %#v", overflowDroppedMetric, snapCounters)
+	}
+
+	var buf bytes.Buffer
+	if err := reg.WritePrometheus(&buf); err != nil {
+		t.Fatalf("WritePrometheus: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`req_total{_overflow="true"} 50`,
+		"# TYPE observability_series_dropped_total counter",
+		"observability_series_dropped_total 100",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("prometheus output missing %q:\n%s", want, out)
+		}
+	}
+}

@@ -189,11 +189,13 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 		}
 		updates["credential_ref"] = credentialRef
 	}
+	effectiveInterval := connector.SyncIntervalSeconds
 	if input.SyncIntervalSeconds != nil {
 		interval := *input.SyncIntervalSeconds
 		if interval < 0 || interval > 30*24*60*60 {
 			return ConnectorView{}, apperror.Invalidf("sync interval must be between 0 and 30 days")
 		}
+		effectiveInterval = interval
 		updates["sync_interval_seconds"] = interval
 		if interval == 0 {
 			updates["next_sync_at"] = nil
@@ -206,6 +208,9 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 		updates["enabled"] = *input.Enabled
 		if !*input.Enabled {
 			updates["next_sync_at"] = nil
+		} else if effectiveInterval > 0 && connector.NextSyncAt == nil && input.SyncIntervalSeconds == nil {
+			next := time.Now().Add(time.Duration(effectiveInterval) * time.Second)
+			updates["next_sync_at"] = &next
 		}
 	}
 	var aclChanged bool
@@ -487,7 +492,8 @@ func (s *ConnectorManager) Test(ctx context.Context, principal authz.Principal, 
 	if err := port.ValidateCredential(credential); err != nil {
 		return TestResult{}, err
 	}
-	result, err := port.TestConnection(ctx, s.fetcher, connector.ID, config, credential)
+	testCtx := tenantdb.WithTenant(ctx, connector.TenantID)
+	result, err := port.TestConnection(testCtx, s.fetcher, connector.ID, config, credential)
 	if err != nil {
 		return TestResult{}, err
 	}

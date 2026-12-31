@@ -153,7 +153,7 @@ func (s *PostgresAnswerJobStore) Load(ctx context.Context, jobID string) (models
 }
 
 func (s *PostgresAnswerJobStore) Update(ctx context.Context, jobID, tenantID string, values map[string]any) error {
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
+	if err := tenantdb.MustScoped(tenantdb.FromContext(ctx, s.db), tenantID).Model(&models.AnswerJob{}).
 		Where("id = ?", jobID).Updates(values).Error; err != nil {
 		return fmt.Errorf("update answer job %s: %w", jobID, err)
 	}
@@ -164,7 +164,7 @@ func (s *PostgresAnswerJobStore) UpdateIfOwned(ctx context.Context, jobID, tenan
 	if leaseOwner == "" {
 		return false, nil
 	}
-	res := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.AnswerJob{}).
+	res := tenantdb.MustScoped(tenantdb.FromContext(ctx, s.db), tenantID).Model(&models.AnswerJob{}).
 		Where("id = ? AND status = ? AND lease_owner = ?", jobID, AnswerJobRunning, leaseOwner).
 		Updates(values)
 	if res.Error != nil {

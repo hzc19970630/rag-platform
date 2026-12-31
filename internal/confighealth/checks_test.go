@@ -176,6 +176,34 @@ func TestStoredDriftCheck(t *testing.T) {
 	}
 }
 
+func TestStoredDriftCheckFailsClosedOnDBError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 1. Query error on knowledge_bases table must return StatusError, never StatusOK.
+	db := newCheckDB(t)
+	if err := db.Create(&models.Tenant{ID: "tenant-err", Name: "Err", RetrievalConfig: "{}", ChunkingConfig: "{}"}).Error; err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	if err := db.Exec("DROP TABLE knowledge_bases").Error; err != nil {
+		t.Fatalf("drop knowledge_bases: %v", err)
+	}
+	service := NewService(Options{DB: db})
+	if check := service.storedDriftCheck(ctx, "tenant-err", now); check.Status != StatusError || check.Detail == "" {
+		t.Fatalf("expected StatusError on knowledge_bases DB failure, got %+v", check)
+	}
+
+	// 2. Query error on tenants table must also return StatusError.
+	db2 := newCheckDB(t)
+	if err := db2.Exec("DROP TABLE tenants").Error; err != nil {
+		t.Fatalf("drop tenants: %v", err)
+	}
+	service2 := NewService(Options{DB: db2})
+	if check := service2.storedDriftCheck(ctx, "tenant-err", now); check.Status != StatusError || check.Detail == "" {
+		t.Fatalf("expected StatusError on tenants DB failure, got %+v", check)
+	}
+}
+
 func TestValidateStoredAndModelNames(t *testing.T) {
 	if problems := validateStored("empty", "retrieval", "  "); len(problems) != 0 {
 		t.Fatalf("empty value problems = %v", problems)

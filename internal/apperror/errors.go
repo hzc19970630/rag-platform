@@ -37,6 +37,9 @@ var (
 	// replacement already cancelled. Callers acknowledge the task instead of
 	// retrying; the version must never be written back to a live status.
 	ErrVersionSuperseded = errors.New("version_superseded")
+	// ErrPayloadTooLarge reports a request body or uploaded file that exceeds
+	// the configured size ceiling (HTTP 413 Payload Too Large).
+	ErrPayloadTooLarge = errors.New("payload_too_large")
 )
 
 // ValidationError marks caller-supplied input that violates a documented

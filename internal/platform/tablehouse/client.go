@@ -35,6 +35,19 @@ func (c *Client) WithAuthToken(token string) *Client {
 	return c
 }
 
+// CloseIdleConnections releases idle HTTP connections held by the tablehouse client.
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+// Close implements io.Closer by releasing idle HTTP connections.
+func (c *Client) Close() error {
+	c.CloseIdleConnections()
+	return nil
+}
+
 // New builds a client. queryTimeout bounds /query; materialization and prefix
 // clearing get a separate, longer deadline because a 100k-row Parquet flush and
 // a recursive delete can far exceed a query budget.

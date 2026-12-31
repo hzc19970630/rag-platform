@@ -352,7 +352,12 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
         next_link = (resp.get("_links") or {}).get("next")
         has_more = bool(next_link) and len(results) > 0
         next_cursor = encode_cursor({"start": start + len(results)}) if has_more else ""
-        return ManifestPage(items=out_items, has_more=has_more, next_cursor=next_cursor)
+        return ManifestPage(
+            items=out_items,
+            has_more=has_more,
+            next_cursor=next_cursor,
+            sync_mode="incremental" if since else "",
+        )
 
     def _fetch_sharepoint_live_page(
         self,
@@ -375,9 +380,12 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             else "drive"
         )
 
+        is_incremental = False
         if cursor:
             state = decode_cursor(cursor)
             req_url = str(state.get("nextLink") or "").strip()
+            if state.get("syncMode") == "incremental" or bool(state.get("deltaToken")):
+                is_incremental = True
             if req_url:
                 # Enforce exact origin match with configured baseUrl to prevent
                 # cursor-injected SSRF and Microsoft Graph Bearer token exfiltration.
@@ -390,6 +398,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             params = {"$top": max(1, min(page_size, 200))}
             if delta_tok:
                 params["token"] = delta_tok
+                is_incremental = True
             req_url = f"{base_url}/v1.0/sites/{encoded_site}/{drive_segment}/root/delta?{urllib.parse.urlencode(params)}"
 
         resp = http_json_request("GET", req_url, headers=headers, allowed_origin=base_url)
@@ -422,11 +431,15 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
         next_link = str(resp.get("@odata.nextLink") or "").strip()
         delta_link = str(resp.get("@odata.deltaLink") or "").strip()
         if next_link:
+            next_state: Dict[str, Any] = {"nextLink": next_link}
+            if is_incremental:
+                next_state["syncMode"] = "incremental"
             return ManifestPage(
                 items=out_items,
                 deleted_external_ids=deleted_ids,
                 has_more=True,
-                next_cursor=encode_cursor({"nextLink": next_link}),
+                next_cursor=encode_cursor(next_state),
+                sync_mode="incremental" if is_incremental else "",
             )
         next_delta = ""
         if delta_link:
@@ -437,6 +450,7 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             deleted_external_ids=deleted_ids,
             has_more=False,
             next_cursor=encode_cursor({"deltaToken": next_delta}) if next_delta else "",
+            sync_mode="incremental" if (is_incremental or bool(next_delta)) else "",
         )
 
     def test_connection(
@@ -489,17 +503,24 @@ class ConfluenceSharePointPlugin(BaseConnectorPlugin):
             site_filter = str(config.get("siteId") or "").strip()
             if site_filter:
                 items = [it for it in items if f":{site_filter}:" in it.id]
+            cursor_state = decode_cursor(cursor) if cursor else {}
+            is_delta = bool(cursor_state.get("deltaToken")) or bool(str(config.get("deltaToken") or "").strip()) or bool((since or "").strip())
+            extra_fields: Dict[str, Any] = {"provider": "sharepoint"}
+            if is_delta:
+                extra_fields["syncMode"] = "incremental"
             page = paginate_items(
                 items,
                 deleted,
                 cursor=cursor,
                 page_size=page_size,
                 since=since,
-                extra_cursor_fields={"provider": "sharepoint"},
+                extra_cursor_fields=extra_fields,
+                sync_mode="incremental" if (is_delta or cursor_state.get("syncMode") == "incremental") else "",
             )
             # Emit Microsoft Graph-style deltaToken on the final page for next incremental sync.
             if not page.has_more and not page.next_cursor:
                 page.next_cursor = encode_cursor({"deltaToken": delta_token, "provider": "sharepoint"})
+                page.sync_mode = "incremental"
             return page
 
         items, deleted = _demo_confluence_items()

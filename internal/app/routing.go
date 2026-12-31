@@ -92,6 +92,22 @@ func (c *adapterCache[T]) len() int {
 	return len(c.entries)
 }
 
+func (c *adapterCache[T]) closeAll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	items := make([]T, 0, len(c.entries))
+	for key, entry := range c.entries {
+		items = append(items, entry.value)
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+	for _, item := range items {
+		closeEvictedAdapter(item)
+	}
+}
+
 func (c *adapterCache[T]) evictOldestHalfLocked() []T {
 	type keyAge struct {
 		key      string
@@ -159,6 +175,17 @@ func newRoutingChatter(fallback model.Chatter, routes providerRoutes, timeout ti
 }
 
 func (c *routingChatter) Name() string { return c.fallback.Name() }
+
+// Close releases idle HTTP connections on every cached tenant adapter and the
+// deployment fallback adapter.
+func (c *routingChatter) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.cache.closeAll()
+	closeEvictedAdapter(c.fallback)
+	return nil
+}
 
 // SupportsToolCalls resolves the capability of the model this request names.
 // A deployment alias falls back to the deployment adapter; an unknown tenant
@@ -300,6 +327,17 @@ func newRoutingReranker(fallback retrieval.Reranker, routes providerRoutes, time
 }
 
 func (r *routingReranker) Name() string { return r.fallback.Name() }
+
+// Close releases idle HTTP connections on every cached tenant adapter and the
+// deployment fallback adapter.
+func (r *routingReranker) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.cache.closeAll()
+	closeEvictedAdapter(r.fallback)
+	return nil
+}
 
 func (r *routingReranker) Rerank(ctx context.Context, query string, candidates []retrieval.Candidate) ([]retrieval.Candidate, error) {
 	return r.fallback.Rerank(ctx, query, candidates)

@@ -236,6 +236,8 @@ type finishInput struct {
 	verifyLease      func(context.Context) (bool, error)
 	withOwnedLeaseTx func(context.Context, func(context.Context) error) (bool, error)
 	emitEventInCtx   func(context.Context, string, map[string]any) error
+	completeJobInTx  func(context.Context, string, string) error
+	onCompletedInTx  func()
 }
 
 func truncateRunes(value string, limit int) string {

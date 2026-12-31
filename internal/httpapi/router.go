@@ -281,6 +281,7 @@ var routeDeadlines = map[string]time.Duration{
 	"POST /api/v1" + documentUploadPath:                uploadDeadline,
 	"POST /api/v1/uploads/:id/complete":                transferDeadline,
 	"GET /api/v1/documents/:id/preview":                transferDeadline,
+	"POST /api/v1/documents/:id/pages/:page/ocr-retry": transferDeadline,
 	"GET /api/v1/audit":                                transferDeadline,
 	"POST /api/v1/audit/verify":                        transferDeadline,
 	"GET /api/v1/audit/export":                         transferDeadline,
@@ -289,6 +290,7 @@ var routeDeadlines = map[string]time.Duration{
 	"GET /api/v1/ediscovery/exports/:id/download":      exportDeadline,
 	"GET /api/v1/access-reviews/export":                exportDeadline,
 	"GET /api/v1/provenance/answers/:messageId/export": exportDeadline,
+	"GET /api/v1/provenance/snapshots":                 transferDeadline,
 }
 
 // routeDeadline returns the budget for one method+route. A zero budget with ok

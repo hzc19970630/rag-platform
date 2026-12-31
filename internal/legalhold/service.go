@@ -25,6 +25,7 @@ type Service struct {
 	objects             ObjectStore
 	publisher           ExportPublisher
 	signingKey          []byte
+	signingKeyErr       error
 	downloadTTL         time.Duration
 	exportTTL           time.Duration
 	defaultRetDays      int
@@ -50,7 +51,12 @@ func (s *Service) maxExportAuditEvents() int {
 	return defaultMaxExportAuditEvents
 }
 
-var errSameApproverDenied = errors.New("dual-control release requires a different approver")
+var (
+	errSameApproverDenied = errors.New("dual-control release requires a different approver")
+	// ErrDownloadSigningKeyRequired is returned when RequireExplicitDownloadSigningKey
+	// is enabled and no explicit DownloadSigningKey was supplied.
+	ErrDownloadSigningKeyRequired = errors.New("legalhold: explicit download signing key is required")
+)
 
 func (s *Service) hasTable(db *gorm.DB, cached *atomic.Bool, model any) bool {
 	if s == nil || db == nil {
@@ -82,6 +88,27 @@ func forEachBatch(ids []string, size int, fn func(batch []string) error) error {
 	return nil
 }
 
+// ValidateOptions checks static configuration invariants for legalhold.Service.
+func ValidateOptions(opts Options) error {
+	if opts.RequireExplicitDownloadSigningKey && strings.TrimSpace(opts.DownloadSigningKey) == "" {
+		return ErrDownloadSigningKeyRequired
+	}
+	return nil
+}
+
+// NewServiceChecked validates opts before constructing Service, failing closed
+// when RequireExplicitDownloadSigningKey is set without a signing key.
+func NewServiceChecked(db *gorm.DB, authorization *authz.Service, objects ObjectStore, publisher ExportPublisher, opts Options) (*Service, error) {
+	if err := ValidateOptions(opts); err != nil {
+		return nil, err
+	}
+	svc := NewService(db, authorization, objects, publisher, opts)
+	if svc.signingKeyErr != nil {
+		return nil, svc.signingKeyErr
+	}
+	return svc, nil
+}
+
 func NewService(db *gorm.DB, authorization *authz.Service, objects ObjectStore, publisher ExportPublisher, opts Options) *Service {
 	downloadTTL := opts.DownloadTTL
 	if downloadTTL <= 0 {
@@ -100,23 +127,45 @@ func NewService(db *gorm.DB, authorization *authz.Service, objects ObjectStore, 
 		maxDocs = MaxExportDocuments
 	}
 	signingKey := strings.TrimSpace(opts.DownloadSigningKey)
+	var signingKeyBytes []byte
+	var signingKeyErr error
 	if signingKey == "" {
-		buf := make([]byte, 32)
-		_, _ = rand.Read(buf)
-		signingKey = hex.EncodeToString(buf)
+		if opts.RequireExplicitDownloadSigningKey {
+			signingKeyErr = ErrDownloadSigningKeyRequired
+		} else {
+			buf := make([]byte, 32)
+			if _, err := rand.Read(buf); err != nil {
+				signingKeyErr = fmt.Errorf("generate download signing key: %w", err)
+			} else {
+				signingKeyBytes = []byte(hex.EncodeToString(buf))
+			}
+		}
+	} else {
+		signingKeyBytes = []byte(signingKey)
 	}
 	return &Service{
 		db:             db,
 		authz:          authorization,
 		objects:        objects,
 		publisher:      publisher,
-		signingKey:     []byte(signingKey),
+		signingKey:     signingKeyBytes,
+		signingKeyErr:  signingKeyErr,
 		downloadTTL:    downloadTTL,
 		exportTTL:      exportTTL,
 		defaultRetDays: defaultRetDays,
 		maxExportDocs:  maxDocs,
 		now:            time.Now,
 	}
+}
+
+// SigningKeyError reports any configuration error preventing download token
+// signing (for example missing DownloadSigningKey when RequireExplicitDownloadSigningKey
+// is enabled).
+func (s *Service) SigningKeyError() error {
+	if s == nil {
+		return ErrDownloadSigningKeyRequired
+	}
+	return s.signingKeyErr
 }
 
 func (s *Service) currentTime() time.Time {

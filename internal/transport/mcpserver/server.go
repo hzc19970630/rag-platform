@@ -172,6 +172,19 @@ type toolCtxKey struct{}
 type clientCtxKey struct{}
 type outcomeCtxKey struct{}
 type requestHeaderCtxKey struct{}
+type callIdentityCtxKey struct{}
+
+func withCachedIdentity(ctx context.Context, info IdentityInfo) context.Context {
+	return context.WithValue(ctx, callIdentityCtxKey{}, info)
+}
+
+func cachedIdentityFromContext(ctx context.Context) (IdentityInfo, bool) {
+	if ctx == nil {
+		return IdentityInfo{}, false
+	}
+	info, ok := ctx.Value(callIdentityCtxKey{}).(IdentityInfo)
+	return info, ok
+}
 
 // RequestHeadersFromContext returns the per-request HTTP headers forwarded by
 // the MCP transport (Streamable HTTP or SSE) for the active JSON-RPC call.
@@ -328,6 +341,7 @@ func registerPolicyAndTelemetryMiddleware(server *mcp.Server, backend Backend, h
 							recordCallError(callCtx, err)
 							return toolErrorResult(err.Error()), nil
 						}
+						callCtx = withCachedIdentity(callCtx, identity)
 						if mcptools.IsWriteTool(toolName) {
 							if !identity.Available || !mcptools.AllowsWriteTool(identity.AllowedMCPTools, identity.Capabilities, identity.CredentialType, identity.WriteToolsEnabled, toolName) {
 								if hooks.OnDenied != nil {
@@ -392,6 +406,7 @@ func registerPolicyAndTelemetryMiddleware(server *mcp.Server, backend Backend, h
 						recordCallError(callCtx, err)
 						return nil, err
 					}
+					callCtx = withCachedIdentity(callCtx, identity)
 					if identity.Available && len(identity.AllowedMCPTools) > 0 {
 						requiredTool := requiredToolForResourceURI(rawURI)
 						if requiredTool == "" || !mcptools.AllowsTool(identity.AllowedMCPTools, requiredTool) {
@@ -557,9 +572,13 @@ func resolveKnowledgeBaseID(ctx context.Context, backend Backend, explicit strin
 		}
 		return clean, nil
 	}
-	identity, err := backend.LoadIdentity(ctx)
-	if err != nil {
-		return "", err
+	identity, ok := cachedIdentityFromContext(ctx)
+	if !ok {
+		var err error
+		identity, err = backend.LoadIdentity(ctx)
+		if err != nil {
+			return "", err
+		}
 	}
 	if identity.DefaultKBID != "" {
 		clean, ok := CleanPathSegment(identity.DefaultKBID)

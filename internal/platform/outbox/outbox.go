@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"time"
 
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -39,6 +41,9 @@ type Options struct {
 	// commits, so a slow Redis call never holds a database row lock.
 	Publish  func(context.Context, models.OutboxEvent, any) error
 	Interval time.Duration
+	// Metrics records outbox lifecycle counters (such as parked events) on the
+	// process metrics registry. When nil, metrics are omitted.
+	Metrics metrics.Recorder
 }
 
 type Publisher struct {
@@ -67,7 +72,25 @@ func New(options Options) *Publisher {
 	return &Publisher{options: options}
 }
 
-// Run publishes one batch per tick until the context is cancelled.
+// WithMetrics attaches a process metrics recorder to this publisher and
+// returns it for fluent wiring in command entrypoints.
+func (p *Publisher) WithMetrics(recorder metrics.Recorder) *Publisher {
+	if p != nil {
+		p.options.Metrics = recorder
+	}
+	return p
+}
+
+func (p *Publisher) recordParked(reason string) {
+	if p != nil && p.options.Metrics != nil {
+		p.options.Metrics.Inc("outbox_events_parked_total", metrics.Labels("reason", reason))
+	}
+}
+
+// Run drains eligible batches on each tick until the context is cancelled.
+// Whenever a batch processes at least BatchSize events, it loops immediately
+// without waiting for the next Interval tick so throughput is not capped at
+// BatchSize/Interval during bursts.
 func (p *Publisher) Run(ctx context.Context) {
 	ticker := time.NewTicker(p.options.Interval)
 	defer ticker.Stop()
@@ -76,18 +99,58 @@ func (p *Publisher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := p.publishBatch(ctx); err != nil {
-				now := time.Now()
-				if err.Error() != p.lastError || now.Sub(p.lastLogAt) >= time.Minute {
-					slog.Warn("outbox_publish_failed", "label", p.options.Label, "error", err)
-					p.lastLogAt = now
-					p.lastError = err.Error()
+			for ctx.Err() == nil {
+				n, err := p.publishBatch(ctx)
+				if err != nil {
+					now := time.Now()
+					if err.Error() != p.lastError || now.Sub(p.lastLogAt) >= time.Minute {
+						slog.Warn("outbox_publish_failed", "label", p.options.Label, "error", err)
+						p.lastLogAt = now
+						p.lastError = err.Error()
+					}
+					break
 				}
-			} else {
 				p.lastError = ""
+				if n < p.options.BatchSize {
+					break
+				}
 			}
 		}
 	}
+}
+
+// PurgePublished deletes up to limit already-published outbox_events whose
+// published_at is older than olderThan so the outbox table does not grow
+// without bound.
+func (p *Publisher) PurgePublished(ctx context.Context, olderThan time.Duration, limit int) (int64, error) {
+	if p == nil || p.options.DB == nil || olderThan < 0 {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	cutoff := time.Now().UTC().Add(-olderThan)
+	args := append([]any{}, p.options.FilterArgs...)
+	args = append(args, cutoff)
+	var ids []uint64
+	if err := tenantdb.Unscoped(p.options.DB.WithContext(ctx), "outbox retention: select published events across tenants").
+		Model(&models.OutboxEvent{}).
+		Where("("+p.options.Filter+") AND published_at IS NOT NULL AND published_at < ?", args...).
+		Order("published_at ASC, id ASC").
+		Limit(limit).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, fmt.Errorf("%s: select published events to purge: %w", p.options.Label, err)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	res := tenantdb.Unscoped(p.options.DB.WithContext(ctx), "outbox retention: purge published events across tenants").
+		Where("id IN ? AND published_at IS NOT NULL", ids).
+		Delete(&models.OutboxEvent{})
+	if res.Error != nil {
+		return 0, fmt.Errorf("%s: purge published events: %w", p.options.Label, res.Error)
+	}
+	return res.RowsAffected, nil
 }
 
 // PublishPending drains everything currently eligible and returns the first
@@ -113,7 +176,7 @@ func (p *Publisher) claimBatch(ctx context.Context) ([]models.OutboxEvent, error
 	err := base.Transaction(func(tx *gorm.DB) error {
 		args := append([]any{}, p.options.FilterArgs...)
 		args = append(args, p.options.MaxAttempts, now)
-		query := tx.Where(p.options.Filter+` AND published_at IS NULL AND attempts < ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`, args...)
+		query := tx.Where("("+p.options.Filter+") AND published_at IS NULL AND attempts < ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?)", args...)
 		if tx.Dialector.Name() != "sqlite" {
 			query = query.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
 		}
@@ -188,6 +251,7 @@ func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
 				_ = flushPublished()
 				return len(publishedIDs), fmt.Errorf("%s: park malformed event %d: %w", p.options.Label, event.ID, markErr)
 			}
+			p.recordParked("malformed")
 			continue
 		}
 		if publishErr := p.options.Publish(ctx, event, task); publishErr != nil {
@@ -195,19 +259,22 @@ func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
 				firstPublishErr = publishErr
 			}
 			attempts := event.Attempts + 1
-			backoff := time.Duration(1<<min(attempts, 6)) * time.Second
+			backoff := retryBackoff(attempts)
 			next := time.Now().Add(backoff)
 			markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			markDB := tenantdb.Unscoped(p.options.DB.WithContext(markCtx), "outbox publisher: drain events across tenants")
 			markErr := markDB.Model(&models.OutboxEvent{}).
 				Where("id = ? AND published_at IS NULL", event.ID).
 				Updates(map[string]any{
-					"attempts": attempts, "next_attempt_at": &next, "last_error": publishErr.Error(),
+					"attempts": gorm.Expr("attempts + 1"), "next_attempt_at": &next, "last_error": publishErr.Error(),
 				}).Error
 			cancel()
 			if markErr != nil {
 				_ = flushPublished()
 				return len(publishedIDs), fmt.Errorf("%s: record failure for event %d: %w", p.options.Label, event.ID, markErr)
+			}
+			if attempts >= p.options.MaxAttempts {
+				p.recordParked("max_attempts")
 			}
 			continue
 		}
@@ -220,6 +287,25 @@ func (p *Publisher) publishBatch(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("%s: publish batch failed: %w", p.options.Label, firstPublishErr)
 	}
 	return len(publishedIDs), nil
+}
+
+// retryBackoff computes bounded exponential backoff (1<<min(attempts,6) seconds)
+// plus randomized jitter in [0, base/2] so failing outbox rows do not retry in
+// lockstep.
+func retryBackoff(attempts int) time.Duration {
+	shift := attempts
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 6 {
+		shift = 6
+	}
+	base := time.Duration(1<<shift) * time.Second
+	jitterRange := int64(base / 2)
+	if jitterRange <= 0 {
+		return base
+	}
+	return base + time.Duration(rand.Int64N(jitterRange+1))
 }
 
 // DecodeJSON adapts a typed decoder to Options.Decode.

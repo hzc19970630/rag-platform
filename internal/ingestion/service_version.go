@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -24,6 +25,72 @@ import (
 )
 
 var filenamePattern = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+const (
+	objectCleanupTimeout   = 15 * time.Second
+	minMultipartStreamSize = 5 << 20 // S3 minimum non-final multipart part size (5 MiB)
+)
+
+type streamedUploadFile struct {
+	file        io.ReadSeeker
+	sizeBytes   int64
+	contentHash string
+}
+
+func (s *Service) putStreamedObject(ctx context.Context, objectKey string, sf *streamedUploadFile, mimeType string) error {
+	if _, err := sf.file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek upload spool: %w", err)
+	}
+	if readerStore, ok := s.objects.(ReaderObjectStore); ok {
+		return readerStore.PutReader(ctx, objectKey, sf.file, sf.sizeBytes, mimeType)
+	}
+	if s.uploads.Multipart != nil && sf.sizeBytes >= minMultipartStreamSize {
+		partSize := s.uploads.PartSize
+		if partSize < minMultipartStreamSize {
+			partSize = defaultUploadPartSize
+		}
+		uploadID, err := s.uploads.Multipart.NewMultipart(ctx, objectKey, mimeType)
+		if err != nil {
+			return fmt.Errorf("start streamed multipart upload: %w", err)
+		}
+		completed := false
+		defer func() {
+			if !completed {
+				abortCtx, cancel := context.WithTimeout(context.Background(), objectCleanupTimeout)
+				defer cancel()
+				_ = s.uploads.Multipart.AbortMultipart(abortCtx, objectKey, uploadID)
+			}
+		}()
+		var (
+			parts     []MultipartPart
+			remaining = sf.sizeBytes
+			partNum   = 1
+		)
+		for remaining > 0 {
+			chunkLen := partSize
+			if remaining < chunkLen {
+				chunkLen = remaining
+			}
+			part, err := s.uploads.Multipart.PutPart(ctx, objectKey, uploadID, partNum, io.LimitReader(sf.file, chunkLen), chunkLen)
+			if err != nil {
+				return fmt.Errorf("upload streamed part %d: %w", partNum, err)
+			}
+			parts = append(parts, part)
+			remaining -= chunkLen
+			partNum++
+		}
+		if _, err := s.uploads.Multipart.CompleteMultipart(ctx, objectKey, uploadID, parts); err != nil {
+			return fmt.Errorf("complete streamed multipart upload: %w", err)
+		}
+		completed = true
+		return nil
+	}
+	data, err := io.ReadAll(sf.file)
+	if err != nil {
+		return fmt.Errorf("read upload spool: %w", err)
+	}
+	return s.objects.Put(ctx, objectKey, data, mimeType)
+}
 
 // storeVersion is the single write path for user uploads and connector syncs.
 // Keeping one implementation is what guarantees a connector cannot skip
@@ -54,15 +121,26 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return UploadResult{}, fmt.Errorf("check upload idempotency: %w", err)
 	}
-	sizeBytes := int64(len(input.Content))
-	hash := contentHash(input.Content)
-	if input.StoredObject != nil {
+	var sizeBytes int64
+	var hash string
+	switch {
+	case input.StoredObject != nil:
 		sizeBytes = input.StoredObject.SizeBytes
 		hash = input.StoredObject.ContentHash
-	} else if err := s.checkQuota(ctx, s.db, principal.TenantID, sizeBytes); err != nil {
-		// A resumable upload already holds a quota reservation; its settlement
-		// check runs inside the registration transaction instead.
-		return UploadResult{}, err
+	case input.streamedFile != nil:
+		sizeBytes = input.streamedFile.sizeBytes
+		hash = input.streamedFile.contentHash
+		if err := s.checkQuota(ctx, s.db, principal.TenantID, sizeBytes); err != nil {
+			return UploadResult{}, err
+		}
+	default:
+		sizeBytes = int64(len(input.Content))
+		hash = contentHash(input.Content)
+		if err := s.checkQuota(ctx, s.db, principal.TenantID, sizeBytes); err != nil {
+			// A resumable upload already holds a quota reservation; its settlement
+			// check runs inside the registration transaction instead.
+			return UploadResult{}, err
+		}
 	}
 
 	documentID := input.DocumentID
@@ -102,7 +180,15 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 			document.Status = StatusStored
 		}
 		var duplicate models.DocumentVersion
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("document_id = ? AND content_hash = ?", documentID, hash).First(&duplicate).Error; err == nil {
+		dupQuery := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+			Where("document_id = ? AND content_hash = ?", documentID, hash)
+		if document.LatestVersionID != "" {
+			dupQuery = dupQuery.Where("id = ?", document.LatestVersionID)
+		}
+		if !restoreDeleted {
+			dupQuery = dupQuery.Where("status <> ?", StatusCancelled)
+		}
+		if err := dupQuery.First(&duplicate).Error; err == nil {
 			var pipeline models.PipelineRun
 			if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("document_version_id = ?", duplicate.ID).Order("created_at DESC").First(&pipeline).Error; err != nil {
 				return UploadResult{}, fmt.Errorf("load duplicate pipeline: %w", err)
@@ -157,9 +243,15 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 	}
 	stageKey := pipelineID + ":" + StageParse
 	objectKey := ""
-	if input.StoredObject != nil {
+	switch {
+	case input.StoredObject != nil:
 		objectKey = input.StoredObject.Key
-	} else {
+	case input.streamedFile != nil:
+		objectKey = objectKeyFor(principal.TenantID, input.KnowledgeBaseID, documentID, versionID, input.Filename)
+		if err := s.putStreamedObject(ctx, objectKey, input.streamedFile, mimeType); err != nil {
+			return UploadResult{}, err
+		}
+	default:
 		objectKey = objectKeyFor(principal.TenantID, input.KnowledgeBaseID, documentID, versionID, input.Filename)
 		if err := s.objects.Put(ctx, objectKey, input.Content, mimeType); err != nil {
 			return UploadResult{}, err
@@ -168,7 +260,9 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 	cleanupObject := input.StoredObject == nil
 	defer func() {
 		if cleanupObject {
-			_ = s.objects.Delete(context.Background(), objectKey)
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), objectCleanupTimeout)
+			defer cancel()
+			_ = s.objects.Delete(cleanupCtx, objectKey)
 		}
 	}()
 

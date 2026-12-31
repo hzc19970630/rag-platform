@@ -311,33 +311,62 @@ class TablehouseStatelessTests(unittest.TestCase):
             payload = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
             return status, _json.loads(payload.decode("utf-8")), resp_headers
 
-        # 1. Shared-secret bearer auth protects non-(GET /healthz) routes when configured.
+        # 1. Shared-secret bearer auth exempts GET /healthz and GET /readyz (k8s probes)
+        #    while protecting all other routes when configured.
         worker.AUTH_TOKEN = "super-secret-token"
         try:
             st_h, _, _ = asyncio.run(asgi_request("GET", "/healthz"))
             self.assertEqual(st_h, 200)
 
-            # POST /healthz must NOT bypass bearer auth.
-            st_post_h, _, hdrs_post_h = asyncio.run(asgi_request("POST", "/healthz"))
-            self.assertEqual(st_post_h, 401)
-            self.assertEqual(hdrs_post_h.get("www-authenticate"), "Bearer")
+            # Unauthenticated GET /readyz MUST return 200 even when TABLEHOUSE_AUTH_TOKEN is set.
+            st_r, ready_body, _ = asyncio.run(asgi_request("GET", "/readyz"))
+            self.assertEqual(st_r, 200)
+            self.assertEqual(ready_body["status"], "ok")
+            self.assertNotIn("bucket", ready_body)
 
-            st_noauth, _, hdrs_noauth = asyncio.run(asgi_request("GET", "/readyz"))
+            # POST /healthz and POST /readyz must NOT bypass bearer auth.
+            for probe_path in ("/healthz", "/readyz"):
+                st_post_p, _, hdrs_post_p = asyncio.run(asgi_request("POST", probe_path))
+                self.assertEqual(st_post_p, 401, probe_path)
+                self.assertEqual(hdrs_post_p.get("www-authenticate"), "Bearer")
+
+            # Protected endpoints require valid Bearer auth.
+            protected_body = _json.dumps(self.target).encode("utf-8")
+            st_noauth, _, hdrs_noauth = asyncio.run(asgi_request("POST", "/query", body=protected_body))
             self.assertEqual(st_noauth, 401)
             self.assertEqual(hdrs_noauth.get("www-authenticate"), "Bearer")
 
-            st_wrong, _, _ = asyncio.run(asgi_request("GET", "/readyz", headers={"Authorization": "Bearer wrong"}))
+            st_wrong, _, _ = asyncio.run(
+                asgi_request("POST", "/query", body=protected_body, headers={"Authorization": "Bearer wrong"})
+            )
             self.assertEqual(st_wrong, 401)
 
             # Non-ASCII Bearer token must return 401 (never 500 TypeError from hmac.compare_digest(str, str)).
             st_nonascii, _, hdrs_nonascii = asyncio.run(
-                asgi_request("GET", "/readyz", headers={"Authorization": "Bearer 令牌-non-ascii"})
+                asgi_request("POST", "/query", body=protected_body, headers={"Authorization": "Bearer 令牌-non-ascii"})
             )
             self.assertEqual(st_nonascii, 401)
             self.assertEqual(hdrs_nonascii.get("www-authenticate"), "Bearer")
 
-            st_ok, _, _ = asyncio.run(asgi_request("GET", "/readyz", headers={"Authorization": "Bearer super-secret-token"}))
+            st_ok, _, _ = asyncio.run(
+                asgi_request("GET", "/readyz", headers={"Authorization": "Bearer super-secret-token"})
+            )
             self.assertEqual(st_ok, 200)
+
+            # /readyz 503 must return a generic safe error code without leaking raw exception text.
+            class _BrokenFS:
+                def get_file_info(self, _path):
+                    raise RuntimeError("s3://internal-secret-host:9000/access-key-leak")
+
+            prev_fs = worker.FILESYSTEM
+            try:
+                worker.FILESYSTEM = _BrokenFS()
+                st_503, body_503, _ = asyncio.run(asgi_request("GET", "/readyz"))
+                self.assertEqual(st_503, 503)
+                self.assertEqual(body_503, {"status": "unavailable", "error": "service_not_ready"})
+                self.assertNotIn("internal-secret-host", _json.dumps(body_503))
+            finally:
+                worker.FILESYSTEM = prev_fs
 
             # 2. Body size caps on /materialize/rows, /materialize/finish, /materialize/version/clear return 413.
             prev_cap = worker.MAX_MATERIALIZE_BODY_BYTES
@@ -436,17 +465,24 @@ class TablehouseStatelessTests(unittest.TestCase):
             st_health, _, _ = self._asgi_request(worker, "GET", "/healthz")
             self.assertEqual(st_health, 200)
 
-            for method, path in (("GET", "/readyz"), ("POST", "/query"), ("POST", "/sql")):
+            st_ready, _, _ = self._asgi_request(worker, "GET", "/readyz")
+            self.assertEqual(st_ready, 200)
+
+            for method, path in (("POST", "/readyz"), ("POST", "/query"), ("POST", "/sql")):
                 st, payload, _ = self._asgi_request(
                     worker, method, path, body=_json.dumps(self.target).encode("utf-8"),
                 )
                 self.assertEqual(st, 503, f"{method} {path} must fail closed in production without token")
                 self.assertIn("not configured", payload["error"])
 
-            # With token set in production, startup passes and auth is enforced normally.
+            # With token set in production, startup passes, GET /readyz stays probeable, and data endpoints require auth.
             worker.AUTH_TOKEN = "prod-secret"
             worker._validate_startup_config()
-            st_unauth, _, _ = self._asgi_request(worker, "GET", "/readyz")
+            st_ready_unauth, _, _ = self._asgi_request(worker, "GET", "/readyz")
+            self.assertEqual(st_ready_unauth, 200)
+            st_unauth, _, _ = self._asgi_request(
+                worker, "POST", "/query", body=_json.dumps(self.target).encode("utf-8"),
+            )
             self.assertEqual(st_unauth, 401)
             st_auth, _, _ = self._asgi_request(
                 worker, "GET", "/readyz", headers={"Authorization": "Bearer prod-secret"},
@@ -927,6 +963,146 @@ class TablehouseStatelessTests(unittest.TestCase):
             with self.assertRaises(worker.RequestError, msg=f"expected block: {bad_sql}") as ctx:
                 worker._run_sql({**self.target, "sql": bad_sql})
             self.assertEqual(ctx.exception.status, 400, bad_sql)
+
+    def test_sql_allowlist_join_dos_materialize_slots_cleanup_and_readyz(self):
+        import json as _json
+
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["dept", "amount"],
+            "column_types": ["string", "float"],
+            "row_start": 2,
+            "rows": [
+                ["Sales", "$1,234.56"],
+                ["Eng", "¥500"],
+                ["Ops", "12.5%"],
+            ],
+            "parsed_rows": 3,
+            "sheet_done": True,
+        })
+
+        # 1. Strict allowlist blocks list/json_group_array/list_string_agg/array_agg/string_agg/group_concat/glob/read_*.
+        disallowed_funcs = [
+            "SELECT list(dept) FROM t",
+            "SELECT list_string_agg(dept) FROM t",
+            "SELECT json_group_array(dept) FROM t",
+            "SELECT json_group_object(dept, amount) FROM t",
+            "SELECT array_agg(dept) FROM t",
+            "SELECT string_agg(dept, ',') FROM t",
+            "SELECT group_concat(dept) FROM t",
+            "SELECT glob('*') FROM t",
+            "SELECT read_csv('/etc/passwd') FROM t",
+        ]
+        for sql in disallowed_funcs:
+            with self.assertRaises(worker.RequestError, msg=f"allowlist must block: {sql}") as ctx:
+                worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(ctx.exception.status, 400, sql)
+
+        # 2. Tautological, cartesian, non-equi, natural, and chained CTE N^4 joins are blocked.
+        disallowed_joins = [
+            "SELECT a.dept FROM t AS a JOIN t AS b ON 1 = 1",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON TRUE",
+            "SELECT a.dept FROM t AS a LEFT JOIN t AS b ON 1 = 1",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON a.dept = a.dept",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON a.dept = a.amount",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON a.dept <> b.dept",
+            "SELECT a.dept FROM t AS a JOIN t AS b ON a.dept = b.dept OR 1 = 1",
+            "SELECT a.dept FROM t AS a NATURAL JOIN t AS b",
+            (
+                "WITH c1 AS (SELECT a.dept FROM t AS a JOIN t AS b ON a.dept = b.dept) "
+                "SELECT x.dept FROM c1 AS x JOIN c1 AS y ON x.dept = y.dept"
+            ),
+        ]
+        for sql in disallowed_joins:
+            with self.assertRaises(worker.RequestError, msg=f"join sandbox must block: {sql}") as ctx:
+                worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(ctx.exception.status, 400, sql)
+
+        # When SQL_MAX_JOINS=0, even an equi-join is blocked.
+        prev_max_joins = worker.SQL_MAX_JOINS
+        try:
+            worker.SQL_MAX_JOINS = 0
+            with self.assertRaises(worker.RequestError) as zero_join_ctx:
+                worker._run_sql({
+                    **self.target,
+                    "sql": "SELECT a.dept FROM t AS a JOIN t AS b ON a.dept = b.dept",
+                })
+            self.assertEqual(zero_join_ctx.exception.status, 400)
+        finally:
+            worker.SQL_MAX_JOINS = prev_max_joins
+
+        # 3. REGEXP_REPLACE currency/comma/percent cleaning works in both /sql and /query.
+        clean_res = worker._run_sql({
+            **self.target,
+            "sql": (
+                "SELECT SUM(TRY_CAST(REGEXP_REPLACE(REGEXP_REPLACE(CAST(\"amount\" AS VARCHAR), "
+                "'[$,，¥￥€£%元 \\t\\r\\n]+', '', 'g'), '^\\(([0-9]+(?:\\.[0-9]+)?)\\)$', '-\\1') AS DOUBLE)) FROM t"
+            ),
+        })
+        self.assertAlmostEqual(clean_res["rows"][0][0], 1747.06, places=2)
+
+        q_res = worker._query({
+            **self.target,
+            "filters": [{"column": "amount", "op": "gte", "value": "100"}],
+            "order_by": "amount",
+            "desc": True,
+            "limit": 10,
+        })
+        self.assertEqual(q_res["matchedRows"], 2)
+        self.assertEqual([r["cells"]["dept"] for r in q_res["rows"]], ["Sales", "Eng"])
+
+        # 4. /readyz checks both S3/FS and DuckDB readiness.
+        st_ready, ready_body, _ = self._asgi_request(worker, "GET", "/readyz")
+        self.assertEqual(st_ready, 200)
+        self.assertEqual(ready_body["status"], "ok")
+        self.assertEqual(ready_body["duckdb"], "ok")
+
+        # 5. /materialize/finish and /materialize/version/clear acquire MATERIALIZE_SLOTS (429 when busy).
+        held = []
+        while worker.MATERIALIZE_SLOTS.acquire(blocking=False):
+            held.append(True)
+        try:
+            body_bytes = _json.dumps(self.target).encode("utf-8")
+            for endpoint in ("/materialize/finish", "/materialize/version/clear"):
+                st_429, body_429, _ = self._asgi_request(
+                    worker, "POST", endpoint, body=body_bytes, headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(st_429, 429, endpoint)
+                self.assertEqual(body_429["error"], "tablehouse busy")
+        finally:
+            for _ in held:
+                worker.MATERIALIZE_SLOTS.release()
+
+        # 6. MAX_SHEET_ROWS overflow cleans up ALL previously uploaded parts (no S3 orphans).
+        overflow_target = {**self.target, "sheet": "OverflowSheet"}
+        prefix = worker._prefix(overflow_target)
+        sheet_path = worker._sheet_prefix(prefix, overflow_target["sheet"])
+        prev_max_rows = worker.MAX_SHEET_ROWS
+        try:
+            worker.MAX_SHEET_ROWS = 3
+            worker._materialize_batch({
+                **overflow_target,
+                "header": ["k"],
+                "row_start": 2,
+                "rows": [["r1"], ["r2"]],
+                "parsed_rows": 2,
+                "sheet_done": False,
+            })
+            self.assertEqual(len(worker._list_parts(sheet_path)), 1)
+            with self.assertRaises(worker.RequestError) as ov_ctx:
+                worker._materialize_batch({
+                    **overflow_target,
+                    "header": ["k"],
+                    "row_start": 4,
+                    "rows": [["r3"], ["r4"]],
+                    "parsed_rows": 4,
+                    "sheet_done": True,
+                })
+            self.assertEqual(ov_ctx.exception.status, 413)
+            self.assertEqual(worker._list_parts(sheet_path), [])
+        finally:
+            worker.MAX_SHEET_ROWS = prev_max_rows
 
 
 if __name__ == "__main__":

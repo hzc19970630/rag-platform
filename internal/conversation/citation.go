@@ -1,16 +1,22 @@
 package conversation
 
 import (
+	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 )
 
-// citationPattern matches single citation ids like [1] as well as
-// comma-separated multi-citation lists like [1, 2] or [1,2].
-var citationPattern = regexp.MustCompile(`\[(\d{1,3}(?:\s*[,，]\s*\d{1,3})*)\]`)
+// citationPattern matches single citation ids like [1] or [1000], range syntax
+// like [1-3] or [1–3], and comma-separated multi-citation lists like [1, 2] or
+// [1, 3-5]. Matching arbitrary digit lengths ensures 4+ digit fabrications such
+// as [1000] are caught and rejected instead of silently ignored.
+var citationPattern = regexp.MustCompile(`\[(\d+(?:\s*[-–—]\s*\d+)?(?:\s*[,，]\s*\d+(?:\s*[-–—]\s*\d+)?)*)\]`)
+
+const maxCitationRangeExpansion = 100
 
 // injectionPatterns detect instruction-like text inside retrieved documents.
 // Document content is untrusted data: these patterns only raise a flag, they
@@ -72,27 +78,66 @@ func ExtractIndexes(answer string) []int {
 	prose := stripInlineCodeSpans(stripFencedCodeBlocks(answer))
 	seen := map[int]bool{}
 	var indexes []int
+	addIndex := func(index int) {
+		if seen[index] {
+			return
+		}
+		seen[index] = true
+		indexes = append(indexes, index)
+	}
 	for _, match := range citationPattern.FindAllStringSubmatch(prose, -1) {
-		for _, part := range splitCitationList(match[1]) {
-			index := 0
-			for _, digit := range part {
-				index = index*10 + int(digit-'0')
-			}
-			if seen[index] {
+		for _, item := range splitCitationItems(match[1]) {
+			if startStr, endStr, isRange := splitCitationRange(item); isRange {
+				start := parseCitationIndex(startStr)
+				end := parseCitationIndex(endStr)
+				if end < start || end-start > maxCitationRangeExpansion {
+					// Record both bounds without huge allocations so out-of-range
+					// or malformed ranges are still caught and rejected.
+					addIndex(start)
+					addIndex(end)
+					continue
+				}
+				for idx := start; idx <= end; idx++ {
+					addIndex(idx)
+				}
 				continue
 			}
-			seen[index] = true
-			indexes = append(indexes, index)
+			addIndex(parseCitationIndex(item))
 		}
 	}
 	return indexes
 }
 
-func splitCitationList(raw string) []string {
+func splitCitationItems(raw string) []string {
 	parts := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == '，' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		return r == ',' || r == '，'
 	})
-	return parts
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func splitCitationRange(item string) (string, string, bool) {
+	for _, sep := range []string{"-", "–", "—"} {
+		if left, right, ok := strings.Cut(item, sep); ok {
+			return strings.TrimSpace(left), strings.TrimSpace(right), true
+		}
+	}
+	return "", "", false
+}
+
+func parseCitationIndex(raw string) int {
+	val, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		// Overflow (e.g., 999999999999999999999) maps to math.MaxInt so
+		// Validate strictly rejects it as out of bounds.
+		return math.MaxInt
+	}
+	return val
 }
 
 // stripFencedCodeBlocks removes CommonMark fenced code blocks (``` or ~~~)
@@ -307,6 +352,7 @@ const (
 	conflictScoreRatioThreshold = 0.90
 	conflictMinUncitedScore     = 0.50
 	conflictLogitMargin         = 0.15
+	conflictRRFScaleCeiling     = 0.10
 )
 
 func conflictSuspected(citedDocs, evidenceDocs []string, evidence retrieval.EvidenceSet) bool {
@@ -350,6 +396,20 @@ func conflictSuspected(citedDocs, evidenceDocs []string, evidence retrieval.Evid
 	}
 	if !hasScored {
 		return true
+	}
+	topScore := citedMax
+	if !hasCited || uncitedMax > topScore {
+		topScore = uncitedMax
+	}
+	// When reranking is disabled, candidates carry raw RRF scores (typically
+	// 0.01..0.05, well below 0.10). Compare relative to top-1 / cited score so
+	// conflict detection works in default RRF mode instead of being suppressed
+	// by the [0,1]-scale conflictMinUncitedScore floor.
+	if !hasReranked && topScore > 0 && topScore < conflictRRFScaleCeiling {
+		if !hasCited || citedMax <= 0 {
+			return uncitedMax/topScore >= conflictScoreRatioThreshold
+		}
+		return uncitedMax >= citedMax*conflictScoreRatioThreshold
 	}
 	if !hasCited {
 		return uncitedMax >= conflictMinUncitedScore

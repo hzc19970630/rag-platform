@@ -164,11 +164,13 @@ func (s *Service) collectRelation(ctx context.Context, run *models.ProjectionRun
 		return nil, apperror.Terminalf("no_evidence", "no current EvidencePackage is available for projection")
 	}
 	sourceHash := s.relationSourceHash(packages, knowledgeBase.ACLVersion)
-	err = s.db.WithContext(ctx).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
-		"source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
-		"model": s.relation.Model(), "prompt_version": s.relation.PromptVersion(),
-		"error_code": "", "error_message": "", "updated_at": time.Now(),
-	}).Error
+	err = tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
+			"model": s.relation.Model(), "prompt_version": s.relation.PromptVersion(),
+			"error_code": "", "error_message": "", "updated_at": time.Now(),
+		}).Error
+	})
 	if err != nil {
 		return nil, err
 	}

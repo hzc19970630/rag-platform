@@ -36,6 +36,66 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
       description: The requested resource was not found
+    OpenAIBadRequest:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Invalid OpenAI-compatible request
+    OpenAIConflict:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Resource state conflict
+    OpenAIForbidden:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: The caller may not access this resource
+    OpenAIGatewayTimeout:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Request timed out waiting for a downstream dependency
+    OpenAIInternalError:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Unexpected server error
+    OpenAINotFound:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: The requested resource was not found
+    OpenAIPayloadTooLarge:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Request body exceeds size limit
+    OpenAITooManyRequests:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Rate limit or quota exceeded
+    OpenAIUnauthorized:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Authentication required or invalid
+    OpenAIUnprocessableEntity:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/OpenAIErrorResponse'
+      description: Request was blocked by policy or could not be processed
     PayloadTooLarge:
       content:
         application/json:
@@ -54,6 +114,12 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
       description: Authentication required or invalid
+    UnprocessableEntity:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+      description: Request was blocked by policy or could not be processed
   schemas:
     ACLMappingConfig:
       properties:
@@ -4220,6 +4286,27 @@ components:
         - content
         - role
       type: object
+    OpenAIErrorDetail:
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        param:
+          type: string
+        type:
+          type: string
+      required:
+        - message
+        - type
+      type: object
+    OpenAIErrorResponse:
+      properties:
+        error:
+          $ref: '#/components/schemas/OpenAIErrorDetail'
+      required:
+        - error
+      type: object
     OpenAIModel:
       properties:
         created:
@@ -4259,6 +4346,8 @@ components:
           type: boolean
         knowledge_base_id:
           type: string
+        persist_session:
+          type: boolean
         session_id:
           type: string
         session_override:
@@ -4283,6 +4372,32 @@ components:
       type: object
     OpsMetrics:
       additionalProperties: true
+      type: object
+    OpsSnapshot:
+      properties:
+        deadLetters:
+          additionalProperties:
+            format: int64
+            type: integer
+          type: object
+        modelErrors24h:
+          format: int64
+          type: integer
+        outboxBacklog:
+          format: int64
+          type: integer
+        outboxParked:
+          format: int64
+          type: integer
+        parseFailureRate:
+          type: number
+        stages:
+          additionalProperties:
+            additionalProperties:
+              format: int64
+              type: integer
+            type: object
+          type: object
       type: object
     OutboxEvent:
       properties:
@@ -7124,7 +7239,7 @@ info:
     contracts/httpapi; every Gin business route must have a matching entry there
     (see openapi_test.go).
   title: RAG Platform API
-  version: 0.10.0
+  version: 0.17.0
 openapi: 3.0.3
 paths:
   /api/v1/access-reviews:
@@ -12660,6 +12775,10 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         "403":
           $ref: '#/components/responses/Forbidden'
+        "422":
+          $ref: '#/components/responses/UnprocessableEntity'
+        "429":
+          $ref: '#/components/responses/TooManyRequests'
         "500":
           $ref: '#/components/responses/InternalError'
       summary: POST /api/v1/sessions/{id}/messages
@@ -13402,23 +13521,25 @@ paths:
                 $ref: '#/components/schemas/OpenAIChatCompletionResponse'
           description: Success
         "400":
-          $ref: '#/components/responses/BadRequest'
+          $ref: '#/components/responses/OpenAIBadRequest'
         "401":
-          $ref: '#/components/responses/Unauthorized'
+          $ref: '#/components/responses/OpenAIUnauthorized'
         "403":
-          $ref: '#/components/responses/Forbidden'
+          $ref: '#/components/responses/OpenAIForbidden'
         "404":
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/OpenAINotFound'
         "409":
-          $ref: '#/components/responses/Conflict'
+          $ref: '#/components/responses/OpenAIConflict'
         "413":
-          $ref: '#/components/responses/PayloadTooLarge'
+          $ref: '#/components/responses/OpenAIPayloadTooLarge'
+        "422":
+          $ref: '#/components/responses/OpenAIUnprocessableEntity'
         "429":
-          $ref: '#/components/responses/TooManyRequests'
+          $ref: '#/components/responses/OpenAITooManyRequests'
         "500":
-          $ref: '#/components/responses/InternalError'
+          $ref: '#/components/responses/OpenAIInternalError'
         "504":
-          $ref: '#/components/responses/GatewayTimeout'
+          $ref: '#/components/responses/OpenAIGatewayTimeout'
       summary: POST /v1/chat/completions
       tags:
         - openai
@@ -13433,13 +13554,13 @@ paths:
                 $ref: '#/components/schemas/OpenAIModelList'
           description: Success
         "401":
-          $ref: '#/components/responses/Unauthorized'
+          $ref: '#/components/responses/OpenAIUnauthorized'
         "403":
-          $ref: '#/components/responses/Forbidden'
+          $ref: '#/components/responses/OpenAIForbidden'
         "429":
-          $ref: '#/components/responses/TooManyRequests'
+          $ref: '#/components/responses/OpenAITooManyRequests'
         "500":
-          $ref: '#/components/responses/InternalError'
+          $ref: '#/components/responses/OpenAIInternalError'
       summary: GET /v1/models
       tags:
         - openai

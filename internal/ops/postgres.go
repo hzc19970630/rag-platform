@@ -36,6 +36,7 @@ func (s *PostgresStore) Snapshot(ctx context.Context, tenantID string, since tim
 		Total  int64
 	}
 	var backlog int64
+	var parked int64
 
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		if err := tx.
@@ -63,6 +64,11 @@ func (s *PostgresStore) Snapshot(ctx context.Context, tenantID string, since tim
 		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.OutboxEvent{}).
 			Where("published_at IS NULL AND attempts < ?", outboxMaxAttempts).
 			Count(&backlog).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.OutboxEvent{}).
+			Where("published_at IS NULL AND attempts >= ?", outboxMaxAttempts).
+			Count(&parked).Error; err != nil {
 			return err
 		}
 		return nil
@@ -97,6 +103,7 @@ func (s *PostgresStore) Snapshot(ctx context.Context, tenantID string, since tim
 		ModelErrors24h:   modelErrors,
 		DeadLetters:      deadLetters,
 		OutboxBacklog:    backlog,
+		OutboxParked:     parked,
 	}, nil
 }
 
@@ -114,6 +121,11 @@ func (s *PostgresStore) PlatformSnapshot(ctx context.Context, now time.Time, out
 		Where("published_at IS NULL AND attempts < ?", outboxMaxAttempts).
 		Count(&snapshot.OutboxBacklog).Error; err != nil {
 		return PlatformSnapshot{}, fmt.Errorf("count outbox backlog: %w", err)
+	}
+	if err := unscoped().Model(&models.OutboxEvent{}).
+		Where("published_at IS NULL AND attempts >= ?", outboxMaxAttempts).
+		Count(&snapshot.OutboxParked).Error; err != nil {
+		return PlatformSnapshot{}, fmt.Errorf("count parked outbox events: %w", err)
 	}
 	if err := unscoped().Model(&models.TaskInbox{}).
 		Where("status = ? AND lease_until IS NOT NULL AND lease_until < ?", status.Processing, now).

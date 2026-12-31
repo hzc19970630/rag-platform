@@ -762,3 +762,80 @@ func TestRemoteMCPUnknownSessionFailsClosedReusesAuthAndTracksAsyncTailGauge(t *
 		t.Fatalf("activeAnswerTails leaked after waitAsyncAnswer: got %d, want %d", got, baseline)
 	}
 }
+
+func TestAttachMCPRequestMetaZeroTTLDeterministicAndLegacySSECap(t *testing.T) {
+	prevCap := mcpRequestMetaMaxEntries
+	mcpRequestMetaMaxEntries = 3
+	mcpRequestMetaMu.Lock()
+	clear(mcpRequestMetaStore)
+	mcpRequestMetaLastSweep = time.Time{}
+	mcpRequestMetaMu.Unlock()
+	t.Cleanup(func() {
+		mcpRequestMetaMaxEntries = prevCap
+		mcpRequestMetaMu.Lock()
+		clear(mcpRequestMetaStore)
+		mcpRequestMetaLastSweep = time.Time{}
+		mcpRequestMetaMu.Unlock()
+	})
+
+	baseReq := httptest.NewRequest(http.MethodPost, "/api/v1/mcp", nil)
+	makeAuth := func(reqID string) mcpRemoteAuth {
+		return mcpRemoteAuth{
+			Principal: authz.Principal{TenantID: "tenant-a", SubjectID: "owner-a", RequestID: reqID},
+			RequestID: reqID,
+			TraceID:   "trace-" + reqID,
+		}
+	}
+
+	// 1. ttl == 0 (Streamable HTTP & SSE GET): no expiry set, deterministic cleanup via releaseMeta.
+	reqZero, releaseZero := attachMCPRequestMeta(baseReq, makeAuth("req-stream"), 0)
+	zeroNonce := reqZero.Header.Get(mcpInternalMetaHeader)
+	metaZero, ok := loadMCPRequestMeta(zeroNonce)
+	if !ok || !metaZero.ExpiresAt.IsZero() || metaZero.RequestID != "req-stream" {
+		t.Fatalf("zero-TTL metadata = (%+v, %v), want active with zero ExpiresAt", metaZero, ok)
+	}
+
+	// 2. Positive TTL entries (legacy SSE POST) expire after TTL and stay strictly
+	//    bounded by mcpRequestMetaMaxEntries, evicting expired/oldest TTL entries
+	//    first while preserving the active zero-TTL request!
+	reqExpired, _ := attachMCPRequestMeta(baseReq, makeAuth("req-expired"), 5*time.Millisecond)
+	expiredNonce := reqExpired.Header.Get(mcpInternalMetaHeader)
+	time.Sleep(15 * time.Millisecond)
+	if _, ok := loadMCPRequestMeta(expiredNonce); ok {
+		t.Fatal("expired SSE POST metadata must not be returned after TTL")
+	}
+
+	reqTTL1, _ := attachMCPRequestMeta(baseReq, makeAuth("req-ttl-1"), 20*time.Second)
+	ttl1Nonce := reqTTL1.Header.Get(mcpInternalMetaHeader)
+	reqTTL2, _ := attachMCPRequestMeta(baseReq, makeAuth("req-ttl-2"), 40*time.Second)
+	ttl2Nonce := reqTTL2.Header.Get(mcpInternalMetaHeader)
+	// Store is now at cap=3 (zeroNonce, ttl1Nonce, ttl2Nonce). Inserting a 4th
+	// entry must evict oldest TTL entry (ttl1Nonce), NOT zeroNonce!
+	reqTTL3, _ := attachMCPRequestMeta(baseReq, makeAuth("req-ttl-3"), 60*time.Second)
+	ttl3Nonce := reqTTL3.Header.Get(mcpInternalMetaHeader)
+
+	mcpRequestMetaMu.RLock()
+	storeLen := len(mcpRequestMetaStore)
+	mcpRequestMetaMu.RUnlock()
+	if storeLen != 3 {
+		t.Fatalf("store length = %d, want capped at 3", storeLen)
+	}
+	if _, ok := loadMCPRequestMeta(ttl1Nonce); ok {
+		t.Fatal("expected oldest TTL entry (req-ttl-1) to be evicted when cap exceeded")
+	}
+	if _, ok := loadMCPRequestMeta(zeroNonce); !ok {
+		t.Fatal("active zero-TTL entry must not be evicted by legacy SSE POST flood")
+	}
+	if _, ok := loadMCPRequestMeta(ttl2Nonce); !ok {
+		t.Fatal("newer TTL entry req-ttl-2 should still be present")
+	}
+	if _, ok := loadMCPRequestMeta(ttl3Nonce); !ok {
+		t.Fatal("newest TTL entry req-ttl-3 should be present")
+	}
+
+	// Deterministic cleanup via releaseZero removes the zero-TTL entry cleanly.
+	releaseZero()
+	if _, ok := loadMCPRequestMeta(zeroNonce); ok {
+		t.Fatal("releaseMeta() did not remove zero-TTL entry")
+	}
+}

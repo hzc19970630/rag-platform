@@ -475,8 +475,17 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		}
 	}
 	text := sanitizeOCRText(response.Text)
-	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, usedModel, usedPromptVersion, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil && opts.OverwriteCache {
-		return OCRTranscript{}, fmt.Errorf("store retried ocr cache: %w", storeErr)
+	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, usedModel, usedPromptVersion, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil {
+		if opts.OverwriteCache {
+			return OCRTranscript{}, fmt.Errorf("store retried ocr cache: %w", storeErr)
+		}
+		slog.Warn("ocr_cache_store_failed",
+			"tenant_id", tenantID,
+			"knowledge_base_id", page.KnowledgeBaseID,
+			"page", page.PageNumber,
+			"model", usedModel,
+			"error", storeErr,
+		)
 	}
 	return OCRTranscript{Text: text, Model: usedModel}, nil
 }

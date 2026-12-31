@@ -5,11 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"time"
 
 	docreaderv1 "github.com/hzc19970630/rag-platform/contracts/proto/docreader/v1"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
+)
+
+const (
+	docreaderServiceConfig    = `{"loadBalancingConfig":[{"round_robin":{}}]}`
+	docreaderKeepaliveTime    = 30 * time.Second
+	docreaderKeepaliveTimeout = 10 * time.Second
 )
 
 type Client struct {
@@ -17,9 +26,38 @@ type Client struct {
 	reader     docreaderv1.DocumentReaderClient
 }
 
+// normalizeTarget prefixes bare host:port addresses with "dns:///" so gRPC's
+// DNS resolver resolves all endpoints of a Kubernetes headless Service and
+// distributes streaming RPCs across pods with round_robin load balancing.
+// Addresses that already carry a scheme (dns:, passthrough:, unix:, ipv4:,
+// ipv6:, xds:, or scheme://...) are preserved unchanged.
+func normalizeTarget(address string) string {
+	trimmed := strings.TrimSpace(address)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		return trimmed
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"dns:", "passthrough:", "unix:", "unix-abstract:", "ipv4:", "ipv6:", "xds:"} {
+		if strings.HasPrefix(lower, prefix) {
+			return trimmed
+		}
+	}
+	return "dns:///" + trimmed
+}
+
 func New(address string) (*Client, error) {
-	connection, err := grpc.NewClient(address,
+	target := normalizeTarget(address)
+	connection, err := grpc.NewClient(target,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultServiceConfig(docreaderServiceConfig),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                docreaderKeepaliveTime,
+			Timeout:             docreaderKeepaliveTimeout,
+			PermitWithoutStream: true,
+		}),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(128<<20),
 			grpc.MaxCallSendMsgSize(8<<20),

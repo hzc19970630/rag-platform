@@ -163,6 +163,39 @@ func TestWriteVariantsValidatesDimensionAndSurfacesStoreErrors(t *testing.T) {
 	}
 }
 
+func TestWriteVariantsBatchesMultiRowInsertAndDeduplicates(t *testing.T) {
+	db := openIndexDB(t)
+	var capturedSQL []string
+	if err := db.Callback().Raw().Before("gorm:raw").Register("test:capture_variant_sql", func(tx *gorm.DB) {
+		if tx.Statement != nil && strings.Contains(tx.Statement.SQL.String(), "INSERT INTO chunk_embeddings") {
+			capturedSQL = append(capturedSQL, tx.Statement.SQL.String())
+		}
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+
+	writer := New(db)
+	records := []VariantRecord{
+		{ChunkID: "c1", TenantID: "t1", KnowledgeBaseID: "kb1", Dimension: 2, Vector: []float32{1, 0}},
+		{ChunkID: "c2", TenantID: "t1", KnowledgeBaseID: "kb1", Dimension: 2, Vector: []float32{0, 1}},
+		{ChunkID: "c1", TenantID: "t1", KnowledgeBaseID: "kb1", Dimension: 2, Vector: []float32{0.5, 0.5}}, // duplicate ChunkID
+		{ChunkID: "c3", TenantID: "t1", KnowledgeBaseID: "kb1", Dimension: 2, Vector: []float32{1, 1}},
+	}
+	// On SQLite ::halfvec fails after SQL construction, which still lets us
+	// inspect the exact multi-row INSERT statement built for the batch.
+	_ = writer.WriteVariants(context.Background(), "embed-v2", records)
+	if len(capturedSQL) != 1 {
+		t.Fatalf("expected 1 batched multi-row INSERT for 3 unique chunks, got %d statements", len(capturedSQL))
+	}
+	sql := capturedSQL[0]
+	if got := strings.Count(sql, "?::halfvec"); got != 3 {
+		t.Fatalf("expected 3 deduplicated value tuples in single INSERT, got %d:\n%s", got, sql)
+	}
+	if !strings.Contains(sql, "ON CONFLICT (chunk_id, model) DO UPDATE SET") {
+		t.Fatalf("expected ON CONFLICT upsert clause in batched INSERT:\n%s", sql)
+	}
+}
+
 func createVersion(t *testing.T, db *gorm.DB, id, status string) models.DocumentVersion {
 	t.Helper()
 	now := time.Now()

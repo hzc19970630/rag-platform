@@ -8,7 +8,10 @@ import (
 	"testing"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/identity"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -161,5 +164,119 @@ func TestAdminctlBootstrapResetAndStatus(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "No auth_source=local administrators") {
 		t.Fatalf("unexpected empty status output: %q", out.String())
+	}
+}
+
+func TestAdminctlSealsAuditRowsWithConfiguredHMACAndSM3Signer(t *testing.T) {
+	t.Cleanup(func() {
+		cryptoagile.SetDefaultProfile(cryptoagile.ProfileStandard)
+		persistence.ConfigureAuditChainSigner("", "")
+	})
+
+	// Invalid profile or verify-keys configuration must fail closed.
+	if err := configureAuditCrypto(config.ComplianceConfig{CryptoProfile: "invalid-profile"}); err == nil {
+		t.Fatal("expected invalid CryptoProfile to fail")
+	}
+	if err := configureAuditCrypto(config.ComplianceConfig{
+		CryptoProfile:       "standard",
+		AuditHMACVerifyKeys: "broken-no-equals",
+	}); err == nil {
+		t.Fatal("expected invalid AuditHMACVerifyKeys to fail")
+	}
+
+	// 1. Standard profile with HMAC-SHA256: bootstrap + reset-password must seal
+	//    every audit row with hmac-sha256 (never unkeyed sha256) and pass VerifyEntry.
+	if err := configureAuditCrypto(config.ComplianceConfig{
+		CryptoProfile: "standard",
+		AuditHMACKey:  "prod-hmac-secret-key-2026",
+		AuditHMACKID:  "hmac-prod-v1",
+	}); err != nil {
+		t.Fatalf("configureAuditCrypto(standard hmac): %v", err)
+	}
+	db := openAdminctlTestDB(t)
+	defer closeDB(db)
+	if err := db.AutoMigrate(&models.AuditChainHead{}); err != nil {
+		t.Fatalf("automigrate audit_chain_heads: %v", err)
+	}
+	persistence.InstallAuditChainCallbacks(db)
+
+	var out, errOut bytes.Buffer
+	ctx := context.Background()
+	if err := run(ctx, db, 12, []string{
+		"bootstrap", "--tenant-id", "t-hmac", "--tenant-name", "HMAC Org",
+		"--email", "owner@hmac.test", "--password-stdin",
+	}, strings.NewReader("StrongInit#2026!\n"), &out, &errOut); err != nil {
+		t.Fatalf("bootstrap under hmac: %v (%s)", err, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if err := run(ctx, db, 12, []string{
+		"reset-password", "--email", "owner@hmac.test", "--generate-password",
+	}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("reset-password under hmac: %v (%s)", err, errOut.String())
+	}
+
+	var hmacRows []models.AuditLog
+	if err := db.Where("tenant_id = ?", "t-hmac").Order("chain_seq ASC").Find(&hmacRows).Error; err != nil {
+		t.Fatalf("load hmac audit rows: %v", err)
+	}
+	if len(hmacRows) != 2 {
+		t.Fatalf("expected 2 audit rows, got %d", len(hmacRows))
+	}
+	signer := persistence.DefaultAuditChainSigner()
+	for i, row := range hmacRows {
+		if row.HashAlg != persistence.AuditHashAlgHMACSHA256 || row.HashKID != "hmac-prod-v1" || row.ChainSeq != int64(i+1) {
+			t.Fatalf("row %d sealed with wrong alg/kid/seq: alg=%q kid=%q seq=%d", i, row.HashAlg, row.HashKID, row.ChainSeq)
+		}
+		if ok, reason := signer.VerifyEntry(row); !ok {
+			t.Fatalf("row %d failed strict VerifyEntry: %s", i, reason)
+		}
+	}
+	if hmacRows[1].PrevHash != hmacRows[0].EntryHash {
+		t.Fatalf("chain link broken: row1.PrevHash=%q != row0.EntryHash=%q", hmacRows[1].PrevHash, hmacRows[0].EntryHash)
+	}
+
+	// 2. SM profile with HMAC-SM3 + SM2 signer: audit rows must seal with hmac-sm3.
+	_, privHex, _, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair: %v", err)
+	}
+	if err := configureAuditCrypto(config.ComplianceConfig{
+		CryptoProfile:       "sm",
+		AuditHMACKey:        "prod-sm3-hmac-secret-2026",
+		AuditHMACKID:        "hmac-sm3-v1",
+		CryptoSM2KeyID:      "sm2-v1",
+		CryptoSM2PrivateKey: privHex,
+	}); err != nil {
+		t.Fatalf("configureAuditCrypto(sm): %v", err)
+	}
+	smSigner := persistence.DefaultAuditChainSigner()
+	if !smSigner.SM2SigningEnabled() || cryptoagile.DefaultProfile() != cryptoagile.ProfileSM {
+		t.Fatalf("expected ProfileSM + SM2SigningEnabled, got profile=%q sm2=%v", cryptoagile.DefaultProfile(), smSigner.SM2SigningEnabled())
+	}
+
+	smDB := openAdminctlTestDB(t)
+	defer closeDB(smDB)
+	if err := smDB.AutoMigrate(&models.AuditChainHead{}); err != nil {
+		t.Fatalf("automigrate sm audit_chain_heads: %v", err)
+	}
+	persistence.InstallAuditChainCallbacks(smDB)
+	out.Reset()
+	errOut.Reset()
+	if err := run(ctx, smDB, 12, []string{
+		"bootstrap", "--tenant-id", "t-sm", "--tenant-name", "SM Org",
+		"--email", "owner@sm.test", "--generate-password",
+	}, strings.NewReader(""), &out, &errOut); err != nil {
+		t.Fatalf("bootstrap under sm: %v (%s)", err, errOut.String())
+	}
+	var smRows []models.AuditLog
+	if err := smDB.Where("tenant_id = ?", "t-sm").Order("chain_seq ASC").Find(&smRows).Error; err != nil {
+		t.Fatalf("load sm audit rows: %v", err)
+	}
+	if len(smRows) != 1 || smRows[0].HashAlg != persistence.AuditHashAlgHMACSM3 || smRows[0].HashKID != "hmac-sm3-v1" {
+		t.Fatalf("unexpected sm audit rows: %+v", smRows)
+	}
+	if ok, reason := smSigner.VerifyEntry(smRows[0]); !ok {
+		t.Fatalf("sm audit row failed strict VerifyEntry: %s", reason)
 	}
 }

@@ -415,4 +415,17 @@ func TestAdapterCacheEvictionClosesIdleConnectionsAndOllamaHealthURLTrimsTrailin
 	if gotPath != "/api/tags" {
 		t.Fatalf("ollama health probe path = %q, want /api/tags", gotPath)
 	}
+
+	// adapterCache.closeAll() closes every cached entry and empties the cache.
+	allCache := newAdapterCache[*closeIdleSpy](4)
+	a1, a2 := &closeIdleSpy{}, &closeIdleSpy{}
+	allCache.put("a1", a1)
+	allCache.put("a2", a2)
+	allCache.closeAll()
+	if allCache.len() != 0 || a1.closedIdle != 1 || a2.closedIdle != 1 {
+		t.Fatalf("closeAll failed: len=%d a1=%d a2=%d", allCache.len(), a1.closedIdle, a2.closedIdle)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatalf("routingChatter.Close: %v", err)
+	}
 }

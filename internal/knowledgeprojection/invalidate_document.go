@@ -31,21 +31,28 @@ func (s *Service) InvalidateDocument(ctx context.Context, tenantID, knowledgeBas
 	if message == "" {
 		message = "document_deleted"
 	}
-	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+	var stalePageIDs []string
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		if _, err := projectionintent.RecordTx(tx, projectionintent.Input{
 			TenantID: tenantID, KnowledgeBaseID: knowledgeBaseID, Kind: projectionintent.KindDelete,
 			DocumentID: documentID, DocumentVersionID: documentVersionID,
 		}); err != nil {
 			return err
 		}
-		if err := staleDocumentWikiAndIndex(tx, tenantID, knowledgeBaseID, documentID, documentVersionID, now); err != nil {
+		var err error
+		stalePageIDs, err = staleDocumentWikiAndIndex(tx, tenantID, knowledgeBaseID, documentID, documentVersionID, now)
+		if err != nil {
 			return err
 		}
-		return tx.Model(&models.ProjectionRun{}).
-			Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?", tenantID, knowledgeBaseID,
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.ProjectionRun{}).
+			Where("knowledge_base_id = ? AND status IN ?", knowledgeBaseID,
 				append(activeStatusesFor(ProjectionTypeWiki), activeStatusesFor(ProjectionTypeRelation)...)).
 			Updates(map[string]any{"status": ProjectionCancelled, "error_code": "invalidated", "error_message": message, "updated_at": now}).Error
-	})
+	}); err != nil {
+		return err
+	}
+	s.deleteKnowledgeIndex(ctx, tenantID, stalePageIDs)
+	return nil
 }
 
 // MarkDocumentStale marks wiki pages, knowledge index records, and graph
@@ -64,12 +71,19 @@ func (s *Service) MarkDocumentStale(ctx context.Context, tenantID, knowledgeBase
 	if err := s.InvalidateProjectionState(ctx, tenantID, knowledgeBaseID); err != nil {
 		return fmt.Errorf("invalidate projection state: %w", err)
 	}
-	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
-		return staleDocumentWikiAndIndex(tx, tenantID, knowledgeBaseID, documentID, documentVersionID, now)
-	})
+	var stalePageIDs []string
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var err error
+		stalePageIDs, err = staleDocumentWikiAndIndex(tx, tenantID, knowledgeBaseID, documentID, documentVersionID, now)
+		return err
+	}); err != nil {
+		return err
+	}
+	s.deleteKnowledgeIndex(ctx, tenantID, stalePageIDs)
+	return nil
 }
 
-func staleDocumentWikiAndIndex(tx *gorm.DB, tenantID, knowledgeBaseID, documentID, documentVersionID string, now time.Time) error {
+func staleDocumentWikiAndIndex(tx *gorm.DB, tenantID, knowledgeBaseID, documentID, documentVersionID string, now time.Time) ([]string, error) {
 	pageSelect := `SELECT DISTINCT v.wiki_page_id
 		FROM wiki_page_sources s JOIN wiki_page_versions v ON v.id = s.wiki_page_version_id
 		WHERE s.tenant_id = ? AND s.knowledge_base_id = ? AND s.document_id = ?`
@@ -78,15 +92,22 @@ func staleDocumentWikiAndIndex(tx *gorm.DB, tenantID, knowledgeBaseID, documentI
 		pageSelect += " AND s.document_version_id = ?"
 		args = append(args, documentVersionID)
 	}
-	updateArgs := append([]any{PageStale, now, tenantID, knowledgeBaseID}, args...)
-	if err := tx.Exec(`UPDATE wiki_pages SET status = ?, updated_at = ?
-		WHERE tenant_id = ? AND knowledge_base_id = ? AND id IN (`+pageSelect+`)`, updateArgs...).Error; err != nil {
-		return fmt.Errorf("stale document wiki pages: %w", err)
+	var pageIDs []string
+	if err := tx.Raw(pageSelect, args...).Scan(&pageIDs).Error; err != nil {
+		return nil, fmt.Errorf("find stale document wiki pages: %w", err)
 	}
-	deleteArgs := append([]any{tenantID, knowledgeBaseID}, args...)
-	if err := tx.Exec(`DELETE FROM knowledge_index_records
-		WHERE tenant_id = ? AND knowledge_base_id = ? AND wiki_page_id IN (`+pageSelect+`)`, deleteArgs...).Error; err != nil {
-		return fmt.Errorf("drop document knowledge index: %w", err)
+	if len(pageIDs) == 0 {
+		return nil, nil
 	}
-	return nil
+	if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).
+		Where("knowledge_base_id = ? AND id IN ?", knowledgeBaseID, pageIDs).
+		Updates(map[string]any{"status": PageStale, "updated_at": now}).Error; err != nil {
+		return nil, fmt.Errorf("stale document wiki pages: %w", err)
+	}
+	if err := tenantdb.MustScoped(tx, tenantID).
+		Where("knowledge_base_id = ? AND wiki_page_id IN ?", knowledgeBaseID, pageIDs).
+		Delete(&models.KnowledgeIndexRecord{}).Error; err != nil {
+		return nil, fmt.Errorf("drop document knowledge index: %w", err)
+	}
+	return pageIDs, nil
 }

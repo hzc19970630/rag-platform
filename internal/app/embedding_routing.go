@@ -136,4 +136,15 @@ func (r *embeddingRouter) adapter(space modelregistry.EmbeddingSpace) (*ingestio
 	return r.cache.put(key, adapter), nil
 }
 
+// Close releases idle HTTP connections held by cached tenant embedding
+// adapters and the deployment fallback embedder.
+func (r *embeddingRouter) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.cache.closeAll()
+	closeEvictedAdapter(r.fallback)
+	return nil
+}
+
 var _ embedding.Resolver = (*embeddingRouter)(nil)

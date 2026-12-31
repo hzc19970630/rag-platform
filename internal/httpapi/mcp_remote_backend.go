@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	contract "github.com/hzc19970630/rag-platform/contracts/httpapi"
@@ -70,17 +71,53 @@ func (b *inProcessMCPBackend) liveContext(ctx context.Context) (context.Context,
 	return tenantdb.WithTenant(ctx, principal.TenantID), principal, nil
 }
 
+// mcpCallCache memoizes the resolved principal, IdentityInfo, and base
+// AuthorizationScope for the duration of a single MCP call so middleware
+// policy checks, default KB resolution, and tool execution share one
+// BuildScope round-trip instead of repeating 2-3x per tools/call.
+type mcpCallCache struct {
+	mu           sync.Mutex
+	principal    authz.Principal
+	identitySet  bool
+	identity     mcpserver.IdentityInfo
+	baseScopeSet bool
+	baseScope    authz.AuthorizationScope
+}
+
+func mcpCallCacheFromContext(ctx context.Context) *mcpCallCache {
+	if ctx == nil {
+		return nil
+	}
+	cache, _ := ctx.Value(mcpCallCacheCtxKey{}).(*mcpCallCache)
+	return cache
+}
+
 func verifiedRequestPrincipal(ctx context.Context) (authz.Principal, bool) {
 	if headers := mcpserver.RequestHeadersFromContext(ctx); headers != nil {
 		if nonce := strings.TrimSpace(headers.Get(mcpInternalMetaHeader)); nonce != "" {
-			if raw, ok := mcpRequestMetaStore.Load(nonce); ok {
-				if meta, ok := raw.(mcpRequestMeta); ok && meta.Principal.TenantID != "" {
-					return meta.Principal, true
-				}
+			if meta, ok := loadMCPRequestMeta(nonce); ok && meta.Principal.TenantID != "" {
+				return meta.Principal, true
 			}
 		}
 	}
 	return authz.Principal{}, false
+}
+
+func (b *inProcessMCPBackend) traceID(ctx context.Context) string {
+	if headers := mcpserver.RequestHeadersFromContext(ctx); headers != nil {
+		if nonce := strings.TrimSpace(headers.Get(mcpInternalMetaHeader)); nonce != "" {
+			if meta, ok := loadMCPRequestMeta(nonce); ok && meta.TraceID != "" {
+				return meta.TraceID
+			}
+		}
+		if traceID := sanitizeHeaderValue(headers.Get("X-Trace-ID"), 128); traceID != "" {
+			return traceID
+		}
+	}
+	if authInfo, ok := ctx.Value(mcpRemoteAuthCtxKey{}).(mcpRemoteAuth); ok && authInfo.TraceID != "" {
+		return authInfo.TraceID
+	}
+	return observability.TraceID(ctx)
 }
 
 // withFreshRequestMetadata refreshes per-request RequestID, IPAddress, and
@@ -105,22 +142,20 @@ func (b *inProcessMCPBackend) withFreshRequestMetadata(ctx context.Context, prin
 	}
 	if headers := mcpserver.RequestHeadersFromContext(ctx); headers != nil {
 		if nonce := strings.TrimSpace(headers.Get(mcpInternalMetaHeader)); nonce != "" {
-			if raw, ok := mcpRequestMetaStore.Load(nonce); ok {
-				if meta, ok := raw.(mcpRequestMeta); ok {
-					if meta.RequestID != "" {
-						reqPrincipal.RequestID = meta.RequestID
-					}
-					if meta.IPAddress != "" {
-						reqPrincipal.IPAddress = meta.IPAddress
-					}
-					if meta.UserAgent != "" {
-						reqPrincipal.UserAgent = meta.UserAgent
-					}
-					principal.RequestID = reqPrincipal.RequestID
-					principal.IPAddress = reqPrincipal.IPAddress
-					principal.UserAgent = reqPrincipal.UserAgent
-					return principal
+			if meta, ok := loadMCPRequestMeta(nonce); ok {
+				if meta.RequestID != "" {
+					reqPrincipal.RequestID = meta.RequestID
 				}
+				if meta.IPAddress != "" {
+					reqPrincipal.IPAddress = meta.IPAddress
+				}
+				if meta.UserAgent != "" {
+					reqPrincipal.UserAgent = meta.UserAgent
+				}
+				principal.RequestID = reqPrincipal.RequestID
+				principal.IPAddress = reqPrincipal.IPAddress
+				principal.UserAgent = reqPrincipal.UserAgent
+				return principal
 			}
 		}
 		if reqID := sanitizeHeaderValue(headers.Get("X-Request-ID"), 128); reqID != "" {
@@ -154,7 +189,9 @@ func (b *inProcessMCPBackend) hooks() mcpserver.Hooks {
 			if err != nil {
 				return ctx, err
 			}
-			return context.WithValue(nextCtx, mcpCallPrincipalCtxKey{}, principal), nil
+			cache := &mcpCallCache{principal: principal}
+			nextCtx = context.WithValue(nextCtx, mcpCallPrincipalCtxKey{}, principal)
+			return context.WithValue(nextCtx, mcpCallCacheCtxKey{}, cache), nil
 		},
 		OnDenied: func(ctx context.Context, toolName string) {
 			if b.deps.Authorization == nil {
@@ -205,6 +242,15 @@ func (b *inProcessMCPBackend) LoadIdentity(ctx context.Context) (mcpserver.Ident
 	if b.deps.Authorization == nil {
 		return mcpserver.IdentityInfo{}, serviceUnavailableMCPError("authorization")
 	}
+	if cache := mcpCallCacheFromContext(ctx); cache != nil {
+		cache.mu.Lock()
+		if cache.identitySet {
+			cached := cache.identity
+			cache.mu.Unlock()
+			return cached, nil
+		}
+		cache.mu.Unlock()
+	}
 	ctx, principal, err := b.liveContext(ctx)
 	if err != nil {
 		return mcpserver.IdentityInfo{}, err
@@ -213,7 +259,7 @@ func (b *inProcessMCPBackend) LoadIdentity(ctx context.Context) (mcpserver.Ident
 	if err != nil {
 		return mcpserver.IdentityInfo{}, mapDomainError(err)
 	}
-	return mcpserver.IdentityInfo{
+	info := mcpserver.IdentityInfo{
 		Available:           true,
 		CredentialType:      principal.CredentialType,
 		Capabilities:        append([]string(nil), scope.Capabilities...),
@@ -221,7 +267,54 @@ func (b *inProcessMCPBackend) LoadIdentity(ctx context.Context) (mcpserver.Ident
 		ScopeKBIDs:          append([]string(nil), scope.KnowledgeBaseIDs...),
 		WriteToolsEnabled:   b.cfg.MCP.WriteToolsEnabled,
 		WriteMaxUploadBytes: b.cfg.MCP.WriteMaxUploadBytes,
-	}, nil
+	}
+	if cache := mcpCallCacheFromContext(ctx); cache != nil {
+		cache.mu.Lock()
+		cache.baseScope = scope
+		cache.baseScopeSet = true
+		cache.identity = info
+		cache.identitySet = true
+		cache.mu.Unlock()
+	}
+	return info, nil
+}
+
+func (b *inProcessMCPBackend) scopeForQueryTarget(ctx context.Context, principal authz.Principal, target authz.QueryTarget) (authz.AuthorizationScope, error) {
+	if cache := mcpCallCacheFromContext(ctx); cache != nil {
+		cache.mu.Lock()
+		hasBase := cache.baseScopeSet
+		base := cache.baseScope
+		cache.mu.Unlock()
+		if hasBase {
+			if err := validateQueryTargetInScope(base, target); err != nil {
+				return authz.AuthorizationScope{}, err
+			}
+			return base, nil
+		}
+	}
+	return b.deps.Authorization.BuildScope(ctx, principal, target)
+}
+
+func validateQueryTargetInScope(scope authz.AuthorizationScope, target authz.QueryTarget) error {
+	allowed := make(map[string]struct{}, len(scope.KnowledgeBaseIDs))
+	for _, id := range scope.KnowledgeBaseIDs {
+		allowed[id] = struct{}{}
+	}
+	if target.KnowledgeBaseID != "" {
+		if _, ok := allowed[target.KnowledgeBaseID]; !ok {
+			return apperror.ErrForbidden
+		}
+	}
+	for _, requestedKB := range target.KnowledgeBaseIDs {
+		trimmed := strings.TrimSpace(requestedKB)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := allowed[trimmed]; !ok {
+			return apperror.ErrForbidden
+		}
+	}
+	return nil
 }
 
 func (b *inProcessMCPBackend) ListKnowledgeBases(ctx context.Context) (any, []mcpserver.KnowledgeBaseSummary, error) {
@@ -386,7 +479,7 @@ func (b *inProcessMCPBackend) Search(ctx context.Context, req mcpserver.SearchPa
 	if err != nil {
 		return nil, err
 	}
-	scope, err := b.deps.Authorization.BuildScope(ctx, principal, authz.QueryTarget{
+	scope, err := b.scopeForQueryTarget(ctx, principal, authz.QueryTarget{
 		KnowledgeBaseID:  req.KnowledgeBaseID,
 		KnowledgeBaseIDs: req.KnowledgeBaseIDs,
 	})
@@ -641,6 +734,7 @@ func (b *inProcessMCPBackend) UploadDocument(ctx context.Context, req mcpserver.
 		Content:         req.Content,
 		IdempotencyKey:  req.IdempotencyKey,
 		RequestID:       principal.RequestID,
+		TraceID:         b.traceID(ctx),
 		ActorID:         principal.SubjectID,
 	})
 	if err != nil {

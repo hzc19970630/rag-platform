@@ -149,6 +149,7 @@ func (h *HTTPKMSManager) doJSON(ctx context.Context, method, path string, reqBod
 		if err != nil {
 			return err
 		}
+		defer clear(encoded)
 		bodyReader = bytes.NewReader(encoded)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, h.endpoint+path, bodyReader)
@@ -170,6 +171,7 @@ func (h *HTTPKMSManager) doJSON(ctx context.Context, method, path string, reqBod
 	if err != nil {
 		return err
 	}
+	defer clear(raw)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &kmsStatusError{
 			provider:   "http kms",

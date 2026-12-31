@@ -32,7 +32,7 @@ var (
 	schemaTable     = regexp.MustCompile(`(?i)(哪些|哪几个|几个|多少)(个)?(列|字段|表头)|列名|字段名|表头|表结构|字段类型|数据结构|schema|\bcolumns?\b|\bfields?\b`)
 	meaningTable    = regexp.MustCompile(`(?i)是什么|什么意思|介绍|说明一下|解释|含义|作用|用途|干什么用|用来做什么|what is|what's|explain|describe|meaning of`)
 	countTable      = regexp.MustCompile(`(?i)多少行|几行|行数|多少条|条数|记录数|条记录|数量是多少|数量有多少|多少个|计数|\bcount\b|\bnumber of (rows|records)\b`)
-	sumTable        = regexp.MustCompile(`(?i)总和|合计|求和|总计|总金额|总额|加总|总量|\bsum\b|\btotal\b`)
+	sumTable        = regexp.MustCompile(`(?i)总和|合计|求和|总计|总金额|总额|加总|总量|总(?:销售|营收|收入|成本|利润|费用|支出|产值|收益)额?|总销量|总数量|\bsum\b|\btotal\b`)
 	avgTable        = regexp.MustCompile(`(?i)平均|均值|\baverage\b|\bavg\b|\bmean\b`)
 	maxTable        = regexp.MustCompile(`(?i)最高|最大|最多|峰值|\bmax(imum)?\b|\bhighest\b|\blargest\b`)
 	minTable        = regexp.MustCompile(`(?i)最低|最小|最少|\bmin(imum)?\b|\blowest\b|\bsmallest\b`)
@@ -76,9 +76,6 @@ func Classify(question string) Classification {
 	if schemaTable.MatchString(text) {
 		return withExtraRules(Classification{Route: RouteExplain, Confidence: 0.95, MatchedRules: []string{"explain.schema"}}, text, "explain.schema")
 	}
-	if meaningTable.MatchString(text) {
-		return withExtraRules(Classification{Route: RouteExplain, Confidence: 0.85, MatchedRules: []string{"explain.meaning"}}, text, "explain.meaning")
-	}
 	if match := topTable.FindStringSubmatch(text); len(match) > 0 {
 		return topClassification(text, match)
 	}
@@ -91,6 +88,9 @@ func Classify(question string) Classification {
 			confidence = 0.82
 		}
 		return withExtraRules(Classification{Route: RouteAggregate, Operation: op, Confidence: confidence, MatchedRules: []string{rule}}, text, rule)
+	}
+	if meaningTable.MatchString(text) {
+		return withExtraRules(Classification{Route: RouteExplain, Confidence: 0.85, MatchedRules: []string{"explain.meaning"}}, text, "explain.meaning")
 	}
 	if lookupTable.MatchString(text) {
 		if strongTableCue.MatchString(text) {

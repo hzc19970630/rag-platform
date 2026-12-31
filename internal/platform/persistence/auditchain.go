@@ -439,13 +439,17 @@ func InstallAuditChainCallbacks(db *gorm.DB) {
 		return
 	}
 	callback := func(tx *gorm.DB) {
-		if tx == nil || tx.Error != nil || tx.DryRun || tx.Statement == nil || tx.Statement.Schema == nil {
+		if tx == nil || tx.Error != nil || tx.DryRun || tx.Statement == nil {
 			return
 		}
-		if tx.Statement.Schema.Table != "audit_logs" {
+		if !isAuditLogsTable(tx.Statement) {
 			return
 		}
-		rows := extractAuditLogPointers(tx.Statement.ReflectValue)
+		rows, err := extractAuditLogPointers(tx.Statement.ReflectValue)
+		if err != nil {
+			_ = tx.AddError(err)
+			return
+		}
 		if len(rows) == 0 {
 			return
 		}
@@ -462,41 +466,84 @@ func InstallAuditChainCallbacks(db *gorm.DB) {
 	}
 }
 
-func extractAuditLogPointers(v reflect.Value) []*models.AuditLog {
-	if !v.IsValid() {
-		return nil
+func isAuditLogsTable(stmt *gorm.Statement) bool {
+	if stmt == nil {
+		return false
 	}
-	for v.Kind() == reflect.Ptr {
+	if stmt.Schema != nil && strings.EqualFold(stmt.Schema.Table, "audit_logs") {
+		return true
+	}
+	if normalizeAuditTableName(stmt.Table) == "audit_logs" {
+		return true
+	}
+	if stmt.TableExpr != nil && normalizeAuditTableName(stmt.TableExpr.SQL) == "audit_logs" {
+		return true
+	}
+	return false
+}
+
+func normalizeAuditTableName(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	name := strings.Trim(fields[0], "\"`")
+	if idx := strings.LastIndex(name, "."); idx >= 0 {
+		name = strings.Trim(name[idx+1:], "\"`")
+	}
+	return strings.ToLower(name)
+}
+
+func extractAuditLogPointers(v reflect.Value) ([]*models.AuditLog, error) {
+	if !v.IsValid() {
+		return nil, fmt.Errorf("audit chain: unsupported audit_logs insert payload; use *models.AuditLog")
+	}
+	for v.Kind() == reflect.Ptr || v.Kind() == reflect.Interface {
 		if v.IsNil() {
-			return nil
+			return nil, fmt.Errorf("audit chain: nil audit_logs insert payload is not permitted")
 		}
 		v = v.Elem()
 	}
+	auditLogType := reflect.TypeOf(models.AuditLog{})
 	switch v.Kind() {
 	case reflect.Struct:
-		if v.Type() == reflect.TypeOf(models.AuditLog{}) && v.CanAddr() {
-			return []*models.AuditLog{v.Addr().Interface().(*models.AuditLog)}
+		if v.Type() == auditLogType && v.CanAddr() {
+			return []*models.AuditLog{v.Addr().Interface().(*models.AuditLog)}, nil
 		}
+		return nil, fmt.Errorf("audit chain: audit_logs insert requires addressable *models.AuditLog, got %s", v.Type())
 	case reflect.Slice, reflect.Array:
+		elemType := v.Type().Elem()
+		for elemType.Kind() == reflect.Ptr {
+			elemType = elemType.Elem()
+		}
+		if elemType != auditLogType {
+			return nil, fmt.Errorf("audit chain: unsupported audit_logs batch insert type %s; use []*models.AuditLog or []models.AuditLog", v.Type())
+		}
+		if v.Len() == 0 {
+			return nil, nil
+		}
 		out := make([]*models.AuditLog, 0, v.Len())
 		for i := 0; i < v.Len(); i++ {
 			elem := v.Index(i)
-			for elem.Kind() == reflect.Ptr {
+			for elem.Kind() == reflect.Ptr || elem.Kind() == reflect.Interface {
 				if elem.IsNil() {
-					break
+					return nil, fmt.Errorf("audit chain: nil element at index %d in audit_logs batch insert", i)
 				}
 				elem = elem.Elem()
 			}
-			if elem.Kind() == reflect.Struct && elem.Type() == reflect.TypeOf(models.AuditLog{}) && elem.CanAddr() {
+			if elem.Kind() == reflect.Struct && elem.Type() == auditLogType && elem.CanAddr() {
 				out = append(out, elem.Addr().Interface().(*models.AuditLog))
+				continue
 			}
+			return nil, fmt.Errorf("audit chain: audit_logs batch element %d requires addressable models.AuditLog, got %s", i, elem.Type())
 		}
-		return out
+		return out, nil
+	default:
+		return nil, fmt.Errorf("audit chain: unsupported %s insert into audit_logs; use *models.AuditLog to preserve hash chaining", v.Kind())
 	}
-	return nil
 }
 
-func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) error {
+func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) (retErr error) {
 	ctx := tx.Statement.Context
 	if ctx == nil {
 		ctx = context.Background()
@@ -539,15 +586,27 @@ func sealAuditLogs(tx *gorm.DB, rows []*models.AuditLog) error {
 	heads := make(map[string]*headState, len(tenantIDs))
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
+	var (
+		prevLockTimeout     string
+		havePrevLockTimeout bool
+	)
 	if isPG {
-		if _, err := pool.ExecContext(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
+		if err := pool.QueryRowContext(ctx, "SELECT current_setting('lock_timeout', true)").Scan(&prevLockTimeout); err == nil && strings.TrimSpace(prevLockTimeout) != "" {
+			havePrevLockTimeout = true
+		}
+		if _, err := pool.ExecContext(ctx, "SELECT set_config('lock_timeout', $1, true)", "5s"); err != nil {
 			return fmt.Errorf("audit chain lock timeout: %w", err)
 		}
+		defer func() {
+			if retErr == nil && havePrevLockTimeout {
+				_, _ = pool.ExecContext(ctx, "SELECT set_config('lock_timeout', $1, true)", prevLockTimeout)
+			}
+		}()
 	}
 
 	for _, tenantID := range tenantIDs {
 		if isPG {
-			if _, err := pool.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "audit_chain:"+tenantID); err != nil {
+			if _, err := pool.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", "audit_chain:"+tenantID); err != nil {
 				var state interface{ SQLState() string }
 				if errors.As(err, &state) && state.SQLState() == "55P03" {
 					return fmt.Errorf("audit chain lock timeout: %w", apperror.ErrConflict)

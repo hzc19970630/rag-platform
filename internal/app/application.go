@@ -236,6 +236,8 @@ type infraDeps struct {
 	indexWriter              evidenceIndexStore
 	keywordSearcher          retrieval.KeywordSearcher
 	knowledgeKeywordSearcher knowledgeprojection.KnowledgeKeywordSearcher
+	knowledgeIndexWriter     knowledgeprojection.KnowledgeIndexWriter
+	openSearch               *search.OpenSearchSearcher
 	indexManager             *vector.Manager
 	quotaResolver            *tenantquota.Resolver
 	limiter                  ratelimit.Limiter
@@ -366,6 +368,7 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	if err != nil {
 		return nil, err
 	}
+	kmsOpts.RequireTLS = cfg.AppEnv == "production"
 	kmsManager, err := secrets.NewKeyManager(kmsOpts)
 	if err != nil {
 		return nil, fmt.Errorf("initialize kms key manager: %w", err)
@@ -478,6 +481,12 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	if err != nil {
 		return nil, err
 	}
+	if searchDeps.openSearch != nil {
+		stack.add(searchDeps.openSearch.Close)
+		if err := ensureOpenSearchIndexes(startupCtx, searchDeps); err != nil {
+			return nil, err
+		}
+	}
 
 	var tables *tablehouse.Client
 	if strings.TrimSpace(cfg.TablehouseURL) != "" {
@@ -488,6 +497,7 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		if cfg.TablehouseAuthToken != "" {
 			tables.WithAuthToken(cfg.TablehouseAuthToken)
 		}
+		stack.add(tables.Close)
 	}
 	registry, err := prompts.Load(cfg.PromptTemplateDir)
 	if err != nil {
@@ -505,6 +515,19 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 	if err != nil {
 		return nil, err
 	}
+	if pubsubClient != nil {
+		modelCatalog.SetBudgetStore(modelregistry.NewRedisBudgetStore(pubsubClient, ""))
+	}
+	routedChatter := newRoutingChatter(chatter, modelCatalog, time.Duration(cfg.Chat.TimeoutSec)*time.Second)
+	stack.add(routedChatter.Close)
+	routedReranker := newRoutingReranker(reranker, modelCatalog, time.Duration(cfg.Rerank.TimeoutSec)*time.Second)
+	if closer, ok := routedReranker.(io.Closer); ok {
+		stack.add(closer.Close)
+	} else {
+		stack.add(func() error { closeEvictedAdapter(routedReranker); return nil })
+	}
+	embeddingResolver := newEmbeddingRouter(embedder, modelCatalog, cfg)
+	stack.add(embeddingResolver.Close)
 	var limiter ratelimit.Limiter = ratelimit.New(cfg.Limits.RateLimitPerMinute)
 	if role == RoleAPI && strings.EqualFold(cfg.Limits.RateLimitBackend, "redis") && cfg.RedisTargetConfigured() {
 		redisLimiter, err := ratelimit.NewRedisFromOptions(startupCtx, rateLimitRedisOptions(cfg), cfg.Limits.RateLimitPerMinute, slog.Default())
@@ -522,8 +545,8 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		embedder:                 embedder,
 		chatter:                  chatter,
 		reranker:                 reranker,
-		routedChatter:            newRoutingChatter(chatter, modelCatalog, time.Duration(cfg.Chat.TimeoutSec)*time.Second),
-		routedReranker:           newRoutingReranker(reranker, modelCatalog, time.Duration(cfg.Rerank.TimeoutSec)*time.Second),
+		routedChatter:            routedChatter,
+		routedReranker:           routedReranker,
 		presetResolver:           presetResolver,
 		identity:                 identityService,
 		objects:                  objects,
@@ -533,10 +556,12 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		credentialCipher:         credentialCipher,
 		prompts:                  registry,
 		modelCatalog:             modelCatalog,
-		embeddingResolver:        newEmbeddingRouter(embedder, modelCatalog, cfg),
+		embeddingResolver:        embeddingResolver,
 		indexWriter:              searchDeps.index,
 		keywordSearcher:          searchDeps.keyword,
 		knowledgeKeywordSearcher: searchDeps.knowledge,
+		knowledgeIndexWriter:     searchDeps.knowledgeWriter,
+		openSearch:               searchDeps.openSearch,
 		indexManager:             vector.NewManager(database),
 		quotaResolver: tenantquota.NewResolver(database, tenantquota.Limits{
 			MaxDocuments:       int64(cfg.Limits.TenantMaxDocuments),
@@ -591,12 +616,16 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	}
 	accessReviewService := accessreview.NewService(database, infra.authorization)
 	downloadSigningKey := activeSigningSecret(cfg.Auth)
-	legalHoldService := legalhold.NewService(database, infra.authorization, infra.objects, infra.publisher, legalhold.Options{
-		DownloadSigningKey: downloadSigningKey,
-		DownloadTTL:        time.Duration(cfg.Limits.EDiscoveryDownloadTTLSeconds) * time.Second,
-		ExportTTL:          time.Duration(cfg.Limits.EDiscoveryExportTTLHours) * time.Hour,
-		DefaultRetDays:     cfg.Limits.DocumentRetentionDays,
+	legalHoldService, err := legalhold.NewServiceChecked(database, infra.authorization, infra.objects, infra.publisher, legalhold.Options{
+		DownloadSigningKey:                downloadSigningKey,
+		RequireExplicitDownloadSigningKey: cfg.AppEnv == "production",
+		DownloadTTL:                       time.Duration(cfg.Limits.EDiscoveryDownloadTTLSeconds) * time.Second,
+		ExportTTL:                         time.Duration(cfg.Limits.EDiscoveryExportTTLHours) * time.Hour,
+		DefaultRetDays:                    cfg.Limits.DocumentRetentionDays,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("initialize legal hold: %w", err)
+	}
 	guardedObjects := legalhold.NewGuardedObjectStore(infra.objects, legalHoldService)
 
 	ingestionService := ingestion.NewServiceWithOptions(ingestion.ServiceOptions{
@@ -678,12 +707,15 @@ func buildApplication(cfg config.Config, recorder metrics.Recorder, database, ma
 	if infra.knowledgeKeywordSearcher != nil {
 		projectionService.SetKeywordSearcher(infra.knowledgeKeywordSearcher)
 	}
+	if infra.knowledgeIndexWriter != nil {
+		projectionService.SetKnowledgeIndexWriter(infra.knowledgeIndexWriter)
+	}
 	knowledgeBaseService.SetProjectionLifecycle(projectionService)
 	ingestionService.SetProjectionInvalidator(projectionService)
 
 	var queryRewriter retrieval.Rewriter
 	if cfg.Chat.QueryRewriteEnabled {
-		queryRewriter = conversation.NewQueryRewriter(infra.chatter, infra.prompts, time.Duration(cfg.Chat.QueryRewriteTimeoutSec)*time.Second, recorder)
+		queryRewriter = conversation.NewQueryRewriter(infra.routedChatter, infra.prompts, time.Duration(cfg.Chat.QueryRewriteTimeoutSec)*time.Second, recorder)
 	}
 	retrievalService := retrieval.NewService(retrieval.Options{
 		DB: database, Keyword: infra.keywordSearcher, Vector: vector.NewSearcherWithMetrics(database, recorder),
@@ -830,11 +862,15 @@ func mergeIndexReports(chunks vectorindex.CheckReport, variant vectorindex.Embed
 }
 
 func openProjectionService(cfg config.Config, recorder metrics.Recorder, database *gorm.DB, infra *infraDeps) (*knowledgeprojection.Service, error) {
-	wikiGenerator, err := knowledgeprojection.NewGenerator(infra.chatter, infra.prompts)
+	chatter := infra.routedChatter
+	if chatter == nil {
+		chatter = infra.chatter
+	}
+	wikiGenerator, err := knowledgeprojection.NewGenerator(chatter, infra.prompts)
 	if err != nil {
 		return nil, err
 	}
-	relationExtractor, err := knowledgeprojection.NewExtractor(infra.chatter, infra.prompts)
+	relationExtractor, err := knowledgeprojection.NewExtractor(chatter, infra.prompts)
 	if err != nil {
 		return nil, err
 	}

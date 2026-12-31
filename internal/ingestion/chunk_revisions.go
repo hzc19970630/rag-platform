@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/projectionintent"
@@ -550,12 +552,25 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 		return chunkView(updatedChunk, target.document.ID), nil
 	}
 
+	var postCommitErr error
 	if len(vector) > 0 && !hasTxWriter && s.index != nil {
 		if err := s.index.WriteEmbeddings(ctx, "", modelName, []EmbeddingRecord{{ChunkID: updatedChunk.ID, Vector: vector}}); err != nil {
-			return ChunkView{}, fmt.Errorf("write edited chunk embedding: %w", err)
+			slog.Warn("chunk_revision_post_commit_embedding_failed",
+				"tenant_id", principal.TenantID,
+				"knowledge_base_id", target.document.KnowledgeBaseID,
+				"document_id", target.document.ID,
+				"document_version_id", updatedChunk.DocumentVersionID,
+				"chunk_id", updatedChunk.ID,
+				"revision", updatedChunk.CurrentRevision,
+				"error", err,
+			)
+			if s.metrics != nil {
+				s.metrics.Inc("ingestion_external_index_errors_total", metrics.Labels("stage", "chunk_revision", "op", "write_embeddings"))
+			}
+			postCommitErr = fmt.Errorf("write edited chunk embedding: %w", err)
 		}
 	}
-	if s.index != nil {
+	if postCommitErr == nil && s.index != nil {
 		if err := s.index.IndexChunks(ctx, updatedChunk.DocumentVersionID, []ChunkDocument{{
 			ID:          updatedChunk.ID,
 			ParentID:    updatedChunk.ParentID,
@@ -569,13 +584,40 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 			EndOffset:   updatedChunk.EndOffset,
 			Status:      updatedChunk.Status,
 		}}); err != nil {
-			return ChunkView{}, fmt.Errorf("index edited chunk: %w", err)
+			slog.Warn("chunk_revision_post_commit_index_failed",
+				"tenant_id", principal.TenantID,
+				"knowledge_base_id", target.document.KnowledgeBaseID,
+				"document_id", target.document.ID,
+				"document_version_id", updatedChunk.DocumentVersionID,
+				"chunk_id", updatedChunk.ID,
+				"revision", updatedChunk.CurrentRevision,
+				"error", err,
+			)
+			if s.metrics != nil {
+				s.metrics.Inc("ingestion_external_index_errors_total", metrics.Labels("stage", "chunk_revision", "op", "index_chunks"))
+			}
+			postCommitErr = fmt.Errorf("index edited chunk: %w", err)
 		}
 	}
+	// Always mark projections stale once PostgreSQL committed the chunk edit,
+	// even if external index sync failed, so derived views do not silently stay fresh.
 	if s.projection != nil {
 		if err := s.projection.MarkDocumentStale(ctx, principal.TenantID, target.document.KnowledgeBaseID, target.document.ID, target.version.ID, auditReason); err != nil {
-			return ChunkView{}, fmt.Errorf("mark edited document projections stale: %w", err)
+			slog.Warn("chunk_revision_mark_stale_failed",
+				"tenant_id", principal.TenantID,
+				"knowledge_base_id", target.document.KnowledgeBaseID,
+				"document_id", target.document.ID,
+				"document_version_id", target.version.ID,
+				"chunk_id", updatedChunk.ID,
+				"error", err,
+			)
+			if postCommitErr == nil {
+				return ChunkView{}, fmt.Errorf("mark edited document projections stale: %w", err)
+			}
 		}
+	}
+	if postCommitErr != nil {
+		return ChunkView{}, postCommitErr
 	}
 	return chunkView(updatedChunk, target.document.ID), nil
 }

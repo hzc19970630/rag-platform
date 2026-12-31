@@ -334,3 +334,127 @@ func TestFuseRankedListsCombinesAndBreaksTiesDeterministically(t *testing.T) {
 		t.Fatalf("duplicate key in one list must not double-count: %+v", dupSingle)
 	}
 }
+
+type slowChannel struct {
+	name  string
+	delay time.Duration
+	hits  []Hit
+}
+
+func (c slowChannel) Name() string { return c.name }
+
+func (c slowChannel) Recall(ctx context.Context, _ RecallRequest, _ Params) ([]Hit, error) {
+	select {
+	case <-time.After(c.delay):
+		return c.hits, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestPlanExecutorPerChannelSoftTimeoutDegradesSecondaryChannel(t *testing.T) {
+	executor := NewPlanExecutor([]RecallChannel{
+		&fakeChannel{name: ChannelKeyword, hits: []Hit{{ChunkID: "kw-1", Score: 1}}},
+		&fakeChannel{name: ChannelVector, hits: []Hit{{ChunkID: "vec-1", Score: 1}}},
+		slowChannel{name: ChannelWiki, delay: 500 * time.Millisecond, hits: []Hit{{ChunkID: "wiki-1", Score: 1}}},
+	}, nil)
+	executor.SetChannelTimeout(ChannelWiki, 25*time.Millisecond)
+
+	start := time.Now()
+	candidates, err := executor.Execute(context.Background(), QueryPlan{
+		Channels: []string{ChannelKeyword, ChannelVector, ChannelWiki},
+	}, Params{RRFK: 60}, RecallRequest{TenantID: "t1", Query: "q"})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("slow secondary channel soft timeout must degrade gracefully, got err: %v", err)
+	}
+	if elapsed >= 300*time.Millisecond {
+		t.Fatalf("Execute waited too long (%v) for timed-out wiki channel", elapsed)
+	}
+	if len(candidates) != 2 {
+		t.Fatalf("expected 2 evidence candidates after wiki degraded, got %+v", candidates)
+	}
+}
+
+type parallelProbeEmbedder struct {
+	name    string
+	dim     int
+	current *atomic.Int32
+	peak    *atomic.Int32
+}
+
+func (e parallelProbeEmbedder) Name() string   { return e.name }
+func (e parallelProbeEmbedder) Dimension() int { return e.dim }
+func (e parallelProbeEmbedder) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	active := e.current.Add(1)
+	defer e.current.Add(-1)
+	for {
+		observed := e.peak.Load()
+		if active <= observed || e.peak.CompareAndSwap(observed, active) {
+			break
+		}
+	}
+	time.Sleep(25 * time.Millisecond)
+	return [][]float32{make([]float32, e.dim)}, nil
+}
+
+type parallelProbeResolver struct {
+	spaces map[string]struct {
+		binding  EmbeddingBinding
+		embedder Embedder
+	}
+}
+
+func (r parallelProbeResolver) ResolveEmbedding(_ context.Context, _, kbID string) (EmbeddingBinding, Embedder, error) {
+	s, ok := r.spaces[kbID]
+	if !ok {
+		return EmbeddingBinding{}, nil, errors.New("unknown kb")
+	}
+	return s.binding, s.embedder, nil
+}
+
+type staticVectorSearcher struct{}
+
+func (staticVectorSearcher) SearchVector(_ context.Context, req RecallRequest, _ []float32) ([]Hit, error) {
+	return []Hit{{ChunkID: "chunk-" + req.EmbeddingModel, Score: 0.9}}, nil
+}
+
+func TestVectorChannelParallelizesMultipleEmbeddingSpaces(t *testing.T) {
+	run := func(ctx context.Context) (int32, []Hit) {
+		var current, peak atomic.Int32
+		embA := parallelProbeEmbedder{name: "emb-a", dim: 4, current: &current, peak: &peak}
+		embB := parallelProbeEmbedder{name: "emb-b", dim: 8, current: &current, peak: &peak}
+		ch := VectorChannel{
+			Searcher: staticVectorSearcher{},
+			Resolver: parallelProbeResolver{
+				spaces: map[string]struct {
+					binding  EmbeddingBinding
+					embedder Embedder
+				}{
+					"kb-a": {binding: EmbeddingBinding{Model: "emb-a", Dimension: 4}, embedder: embA},
+					"kb-b": {binding: EmbeddingBinding{Model: "emb-b", Dimension: 8}, embedder: embB},
+				},
+			},
+		}
+		hits, err := ch.Recall(ctx, RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-a", "kb-b"}, Query: "test",
+		}, Params{EmbeddingTopK: 4})
+		if err != nil {
+			t.Fatalf("VectorChannel.Recall: %v", err)
+		}
+		return peak.Load(), hits
+	}
+
+	peak, hits := run(context.Background())
+	if peak < 2 {
+		t.Fatalf("multiple embedding spaces did not run in parallel: peak=%d", peak)
+	}
+	if len(hits) != 2 || hits[0].ChunkID != "chunk-emb-a" || hits[1].ChunkID != "chunk-emb-b" {
+		t.Fatalf("unexpected interleaved hits: %+v", hits)
+	}
+	// Under RequestTxActive, spaces must still run sequentially to avoid pinning races.
+	txPeak, _ := run(tenantdb.WithTx(context.Background(), &gorm.DB{}))
+	if txPeak != 1 {
+		t.Fatalf("embedding spaces overlapped under RequestTxActive: peak=%d", txPeak)
+	}
+}

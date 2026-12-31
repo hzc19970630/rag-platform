@@ -82,7 +82,10 @@ func (s *Service) PrepareAnswer(ctx context.Context, principal authz.Principal, 
 	if s.answers == nil {
 		return PreparedAnswer{}, fmt.Errorf("async answer publisher is not configured")
 	}
-	prepared, existing, err := s.prepare(ctx, principal, input)
+	// API replica checks budget read-only without acquiring an in-flight
+	// reservation; the Worker replica acquires and releases the reservation
+	// around actual LLM execution in RunAnswer.
+	prepared, existing, err := s.prepareWithBudget(ctx, principal, input, false)
 	if err != nil {
 		return PreparedAnswer{}, err
 	}
@@ -219,6 +222,7 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		}
 		return finalizeRelease(err)
 	}
+	defer s.releaseModelBudget(context.WithoutCancel(workCtx), principal.TenantID, conversation.KnowledgeBaseID, task.RequestID)
 	plan, err := s.resolveChatRoute(workCtx, principal.TenantID, conversation.KnowledgeBaseID)
 	if err != nil {
 		return finalizeRelease(err)
@@ -240,10 +244,17 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		return finalizeFail(CodeJobInvalid, fmt.Errorf("answer job has no recorded question"))
 	}
 	emitCtx := s.fencedJobEventsInCtx(&job, nil)
-	var withOwnedLeaseTx func(context.Context, func(context.Context) error) (bool, error)
+	var (
+		withOwnedLeaseTx func(context.Context, func(context.Context) error) (bool, error)
+		completeJobInTx  func(context.Context, string, string) error
+		completedInTx    bool
+	)
 	if txStore, ok := s.jobs.(leaseFencedTxStore); ok && job.LeaseOwner != "" {
 		withOwnedLeaseTx = func(txCheckCtx context.Context, fn func(context.Context) error) (bool, error) {
 			return txStore.WithOwnedLeaseTx(txCheckCtx, job.ID, job.TenantID, job.LeaseOwner, fn)
+		}
+		completeJobInTx = func(txCtx context.Context, answerStatus, code string) error {
+			return s.completeAnswerJobInTx(txCtx, &job, answerStatus, code)
 		}
 	}
 	prepared := preparedAnswer{
@@ -258,10 +269,18 @@ func (s *Service) RunAnswer(ctx context.Context, task tasks.Answer) error {
 		},
 		withOwnedLeaseTx: withOwnedLeaseTx,
 		emitEventInCtx:   emitCtx,
+		completeJobInTx:  completeJobInTx,
+		onCompletedInTx: func() {
+			completedInTx = true
+		},
 	}
 	result, execErr := s.execute(workCtx, prepared, func(eventType string, data map[string]any) error {
 		return emitCtx(workCtx, eventType, data)
 	})
+	if completedInTx {
+		stopHeartbeat()
+		return nil
+	}
 	if execErr != nil {
 		if errors.Is(execErr, errAnswerLeaseLost) || errors.Is(execErr, errAnswerCancelled) || cancelledOrLost() {
 			stopHeartbeat()
@@ -486,23 +505,31 @@ func (s *Service) releaseAnswerJob(ctx context.Context, job *models.AnswerJob, c
 }
 
 func (s *Service) completeAnswerJob(ctx context.Context, job *models.AnswerJob, answerStatus, code string) error {
-	status := AnswerJobCompleted
-	switch answerStatus {
-	case AnswerFailed, AnswerTimedOut, AnswerCancelled:
-		status = AnswerJobFailed
-	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancel()
+	return s.completeAnswerJobInTx(writeCtx, job, answerStatus, code)
+}
+
+func (s *Service) completeAnswerJobInTx(ctx context.Context, job *models.AnswerJob, answerStatus, code string) error {
+	jobStatus := AnswerJobCompleted
+	switch answerStatus {
+	case AnswerFailed, AnswerTimedOut, AnswerCancelled:
+		jobStatus = AnswerJobFailed
+	}
 	values := map[string]any{
-		"status": status, "error_code": code, "lease_owner": "", "lease_until": nil, "updated_at": time.Now(),
+		"status": jobStatus, "error_code": code, "lease_owner": "", "lease_until": nil, "updated_at": time.Now(),
 	}
 	if fenced, ok := s.jobs.(fencedAnswerJobStore); ok && job.LeaseOwner != "" {
-		if _, err := fenced.UpdateIfOwned(writeCtx, job.ID, job.TenantID, job.LeaseOwner, values); err != nil {
+		updated, err := fenced.UpdateIfOwned(ctx, job.ID, job.TenantID, job.LeaseOwner, values)
+		if err != nil {
 			return fmt.Errorf("complete answer job %s: %w", job.ID, err)
+		}
+		if !updated {
+			return errAnswerLeaseLost
 		}
 		return nil
 	}
-	if err := s.jobs.Update(writeCtx, job.ID, job.TenantID, values); err != nil {
+	if err := s.jobs.Update(ctx, job.ID, job.TenantID, values); err != nil {
 		return fmt.Errorf("complete answer job %s: %w", job.ID, err)
 	}
 	return nil

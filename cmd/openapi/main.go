@@ -72,15 +72,17 @@ func normalizeNewlines(data []byte) []byte {
 func Generate() ([]byte, error) {
 	generator := &schemaGenerator{schemas: map[string]any{}, building: map[reflect.Type]bool{}}
 	paths, tags := generator.paths()
-	// The shared error envelope is referenced by response components, not by a
-	// route body, so it must be registered explicitly.
+	// The shared error envelopes are referenced by response components, not by
+	// a route body, so they must be registered explicitly.
 	generator.component(reflect.TypeOf(contract.Error{}))
+	generator.component(reflect.TypeOf(contract.OpenAIErrorResponse{}))
+	generator.component(reflect.TypeOf(contract.OpsSnapshot{}))
 
 	document := map[string]any{
 		"openapi": "3.0.3",
 		"info": map[string]any{
 			"title":   "RAG Platform API",
-			"version": "0.10.0",
+			"version": "0.17.0",
 			"description": "Resource-oriented contract for the RAG platform. Route ownership follows the\n" +
 				"domain resource, not the delivery milestone. This file is generated from\n" +
 				"contracts/httpapi; every Gin business route must have a matching entry there\n" +
@@ -114,15 +116,26 @@ func Generate() ([]byte, error) {
 
 func commonResponses() map[string]any {
 	return map[string]any{
-		"BadRequest":      errorResponse("Invalid request"),
-		"Unauthorized":    errorResponse("Authentication required or invalid"),
-		"Forbidden":       errorResponse("The caller may not access this resource"),
-		"NotFound":        errorResponse("The requested resource was not found"),
-		"Conflict":        errorResponse("Resource state conflict"),
-		"PayloadTooLarge": errorResponse("Request body exceeds size limit"),
-		"TooManyRequests": errorResponse("Rate limit or quota exceeded"),
-		"InternalError":   errorResponse("Unexpected server error"),
-		"GatewayTimeout":  errorResponse("Request timed out waiting for a downstream dependency"),
+		"BadRequest":                errorResponse("Invalid request"),
+		"Unauthorized":              errorResponse("Authentication required or invalid"),
+		"Forbidden":                 errorResponse("The caller may not access this resource"),
+		"NotFound":                  errorResponse("The requested resource was not found"),
+		"Conflict":                  errorResponse("Resource state conflict"),
+		"PayloadTooLarge":           errorResponse("Request body exceeds size limit"),
+		"UnprocessableEntity":       errorResponse("Request was blocked by policy or could not be processed"),
+		"TooManyRequests":           errorResponse("Rate limit or quota exceeded"),
+		"InternalError":             errorResponse("Unexpected server error"),
+		"GatewayTimeout":            errorResponse("Request timed out waiting for a downstream dependency"),
+		"OpenAIBadRequest":          openAIErrorResponse("Invalid OpenAI-compatible request"),
+		"OpenAIUnauthorized":        openAIErrorResponse("Authentication required or invalid"),
+		"OpenAIForbidden":           openAIErrorResponse("The caller may not access this resource"),
+		"OpenAINotFound":            openAIErrorResponse("The requested resource was not found"),
+		"OpenAIConflict":            openAIErrorResponse("Resource state conflict"),
+		"OpenAIPayloadTooLarge":     openAIErrorResponse("Request body exceeds size limit"),
+		"OpenAIUnprocessableEntity": openAIErrorResponse("Request was blocked by policy or could not be processed"),
+		"OpenAITooManyRequests":     openAIErrorResponse("Rate limit or quota exceeded"),
+		"OpenAIInternalError":       openAIErrorResponse("Unexpected server error"),
+		"OpenAIGatewayTimeout":      openAIErrorResponse("Request timed out waiting for a downstream dependency"),
 	}
 }
 
@@ -132,6 +145,17 @@ func errorResponse(description string) map[string]any {
 		"content": map[string]any{
 			"application/json": map[string]any{
 				"schema": map[string]any{"$ref": "#/components/schemas/Error"},
+			},
+		},
+	}
+}
+
+func openAIErrorResponse(description string) map[string]any {
+	return map[string]any{
+		"description": description,
+		"content": map[string]any{
+			"application/json": map[string]any{
+				"schema": map[string]any{"$ref": "#/components/schemas/OpenAIErrorResponse"},
 			},
 		},
 	}
@@ -192,8 +216,12 @@ func (g *schemaGenerator) responses(route contract.Route) map[string]any {
 	responses := map[string]any{
 		strconv.Itoa(route.Success.Status): g.successResponse(route.Success),
 	}
+	prefix := ""
+	if strings.HasPrefix(route.Path, "/v1/") {
+		prefix = "OpenAI"
+	}
 	for _, status := range route.Errors {
-		responses[strconv.Itoa(status)] = map[string]any{"$ref": "#/components/responses/" + errorComponent(status)}
+		responses[strconv.Itoa(status)] = map[string]any{"$ref": "#/components/responses/" + prefix + errorComponent(status)}
 	}
 	return responses
 }
@@ -246,6 +274,8 @@ func errorComponent(status int) string {
 		return "Conflict"
 	case 413:
 		return "PayloadTooLarge"
+	case 422:
+		return "UnprocessableEntity"
 	case 429:
 		return "TooManyRequests"
 	case 504:

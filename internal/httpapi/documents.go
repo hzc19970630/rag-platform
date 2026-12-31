@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,24 +20,25 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 	protected.POST(documentUploadPath, func(c *gin.Context) {
 		// The global JSON cap skips multipart, so the upload route bounds the
 		// envelope itself before FormFile parses it into memory or temp files.
-		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, cfg.MaxFileBytes+maxMultipartEnvelopeBytes)
+		if cfg.MaxFileBytes > 0 {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, cfg.MaxFileBytes+maxMultipartEnvelopeBytes)
+		}
 		file, header, err := c.Request.FormFile("file")
 		if err != nil {
 			writeError(c, err)
 			return
 		}
 		defer file.Close()
-		content, err := io.ReadAll(io.LimitReader(file, cfg.MaxFileBytes+1))
-		if err != nil {
-			writeError(c, err)
+		if cfg.MaxFileBytes > 0 && header != nil && header.Size > cfg.MaxFileBytes {
+			writeError(c, fmt.Errorf("%w: file exceeds maximum size", apperror.ErrPayloadTooLarge))
 			return
 		}
-		if int64(len(content)) > cfg.MaxFileBytes {
-			writeError(c, apperror.Invalidf("file exceeds maximum size"))
-			return
+		var reader io.Reader = file
+		if cfg.MaxFileBytes > 0 {
+			reader = newBoundedUploadReader(file, cfg.MaxFileBytes)
 		}
 		idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
-		result, err := deps.Ingestion.Upload(c.Request.Context(), accessContext(c).Principal, ingestion.UploadInput{
+		result, err := deps.Ingestion.UploadDocumentFromReader(c.Request.Context(), accessContext(c).Principal, ingestion.UploadInput{
 			KnowledgeBaseID: c.Param("id"),
 			DocumentID:      c.PostForm("document_id"),
 			FolderID:        c.PostForm("folder_id"),
@@ -44,12 +46,11 @@ func RegisterDocumentRoutes(protected *gin.RouterGroup, cfg config.Config, deps 
 			TagNames:        splitCSV(c.PostForm("tag_names")),
 			Filename:        header.Filename,
 			MimeType:        header.Header.Get("Content-Type"),
-			Content:         content,
 			IdempotencyKey:  idempotencyKey,
 			RequestID:       c.GetHeader("X-Request-ID"),
 			TraceID:         c.GetHeader("X-Trace-ID"),
 			ActorID:         accessContext(c).Principal.SubjectID,
-		})
+		}, reader)
 		if err != nil {
 			writeError(c, err)
 			return
@@ -360,4 +361,65 @@ func parsePositivePageParam(c *gin.Context) (int, bool) {
 		return 0, false
 	}
 	return pageNumber, true
+}
+
+// boundedUploadReader streams an uploaded file while failing with
+// apperror.ErrPayloadTooLarge as soon as the stream exceeds remaining bytes,
+// avoiding full in-RAM buffering.
+type boundedUploadReader struct {
+	r         io.Reader
+	limit     int64
+	remaining int64
+}
+
+func newBoundedUploadReader(r io.Reader, limit int64) io.Reader {
+	base := boundedUploadReader{r: r, limit: limit, remaining: limit}
+	if seeker, ok := r.(io.Seeker); ok {
+		return &boundedUploadReadSeeker{boundedUploadReader: base, seeker: seeker}
+	}
+	return &base
+}
+
+func (b *boundedUploadReader) Read(p []byte) (int, error) {
+	if b.remaining <= 0 {
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("%w: file exceeds maximum size", apperror.ErrPayloadTooLarge)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.r.Read(p)
+	b.remaining -= int64(n)
+	return n, err
+}
+
+// boundedUploadReadSeeker preserves io.ReadSeeker when wrapping a seekable
+// upload source (such as multipart.File) so ingestion can hash and rewind
+// in-place without creating a duplicate temporary file on disk.
+type boundedUploadReadSeeker struct {
+	boundedUploadReader
+	seeker io.Seeker
+}
+
+func (b *boundedUploadReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	pos, err := b.seeker.Seek(offset, whence)
+	if err != nil {
+		return pos, err
+	}
+	switch {
+	case pos <= 0:
+		b.remaining = b.limit
+	case pos >= b.limit:
+		b.remaining = 0
+	default:
+		b.remaining = b.limit - pos
+	}
+	return pos, nil
 }

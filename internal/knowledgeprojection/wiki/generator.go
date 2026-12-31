@@ -284,16 +284,13 @@ func (g *Generator) block(ctx context.Context, pkg evidence.Package, pageTitle, 
 	}
 	evidence := make([]model.EvidenceItem, 0, len(selected))
 	ids := make([]string, 0, len(selected))
-	queryParts := []string{pageTitle}
-	if strings.TrimSpace(heading) != "" {
-		queryParts = append(queryParts, heading)
+	queryParts := []string{strings.TrimSpace(pageTitle)}
+	if trimmedHeading := strings.TrimSpace(heading); trimmedHeading != "" && trimmedHeading != strings.TrimSpace(pageTitle) {
+		queryParts = append(queryParts, trimmedHeading)
 	}
 	for index, chunk := range selected {
 		evidence = append(evidence, model.EvidenceItem{Index: index + 1, ChunkID: chunk.ID, HeadingPath: chunk.HeadingPath, Text: chunk.Content})
 		ids = append(ids, chunk.ID)
-		if index < 2 {
-			queryParts = append(queryParts, chunk.Content)
-		}
 	}
 	query := strings.TrimSpace(strings.Join(queryParts, " "))
 	response, err := g.chatter.Complete(ctx, model.ChatRequest{

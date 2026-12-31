@@ -448,18 +448,27 @@ func (s *Service) validSourceChunks(ctx context.Context, sources []models.WikiPa
 		DocumentVersionID string
 		ChunkID           string
 	}
-	query := s.db.WithContext(ctx).Table("wiki_page_sources s").
-		Select("s.document_version_id, s.chunk_id").
-		Joins("JOIN document_versions dv ON dv.id = s.document_version_id").
-		Joins("JOIN documents d ON d.id = s.document_id").
-		Joins("JOIN chunks c ON c.id = s.chunk_id AND c.document_version_id = s.document_version_id").
-		Where("s.document_version_id IN ? AND s.chunk_id IN ?", versionIDs, chunkIDs).
-		Where("d.latest_version_id = s.document_version_id AND d.deleted_at IS NULL").
-		Where("d.status = ? AND dv.status = ? AND c.status = ?", status.EvidenceReady, status.EvidenceReady, status.EvidenceReady)
-	if len(tenantIDs) > 0 {
-		query = query.Where("s.tenant_id IN ? AND d.tenant_id = s.tenant_id AND dv.tenant_id = s.tenant_id AND c.tenant_id = s.tenant_id", tenantIDs)
+	runQuery := func(db *gorm.DB) error {
+		query := db.Table("wiki_page_sources s").
+			Select("s.document_version_id, s.chunk_id").
+			Joins("JOIN document_versions dv ON dv.id = s.document_version_id").
+			Joins("JOIN documents d ON d.id = s.document_id").
+			Joins("JOIN chunks c ON c.id = s.chunk_id AND c.document_version_id = s.document_version_id").
+			Where("s.document_version_id IN ? AND s.chunk_id IN ?", versionIDs, chunkIDs).
+			Where("d.latest_version_id = s.document_version_id AND d.deleted_at IS NULL").
+			Where("d.status = ? AND dv.status = ? AND c.status = ?", status.EvidenceReady, status.EvidenceReady, status.EvidenceReady)
+		if len(tenantIDs) > 0 {
+			query = query.Where("s.tenant_id IN ? AND d.tenant_id = s.tenant_id AND dv.tenant_id = s.tenant_id AND c.tenant_id = s.tenant_id", tenantIDs)
+		}
+		return query.Scan(&rows).Error
 	}
-	if err := query.Scan(&rows).Error; err != nil {
+	var err error
+	if len(tenantIDs) == 1 {
+		err = tenantdb.InTx(ctx, s.db, tenantIDs[0], runQuery)
+	} else {
+		err = runQuery(s.db.WithContext(ctx))
+	}
+	if err != nil {
 		return nil, fmt.Errorf("validate knowledge sources: %w", err)
 	}
 	for _, row := range rows {

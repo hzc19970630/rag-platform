@@ -7,7 +7,9 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
+	"gorm.io/gorm"
 )
 
 // graph_evidence.go owns this slice of the service. Behavior and external contracts are
@@ -91,26 +93,65 @@ func (s *Service) currentEvidence(ctx context.Context, refs []relationstore.Sour
 		DocumentID        string `gorm:"column:document_id"`
 		DocumentVersionID string `gorm:"column:document_version_id"`
 	}
-	current := make(map[string]bool, len(chunkIDs))
-	for start := 0; start < len(chunkIDs); start += maxEvidenceChunkBatch {
-		end := start + maxEvidenceChunkBatch
-		if end > len(chunkIDs) {
-			end = len(chunkIDs)
+	tenantID := ""
+	singleTenant := true
+	for _, ref := range refs {
+		if ref.TenantID == "" {
+			continue
 		}
+		if tenantID == "" {
+			tenantID = ref.TenantID
+		} else if tenantID != ref.TenantID {
+			singleTenant = false
+			break
+		}
+	}
+	if tenantID == "" {
+		if fromCtx, ok := tenantdb.TenantFrom(ctx); ok {
+			tenantID = fromCtx
+		}
+	}
+	current := make(map[string]bool, len(chunkIDs))
+	queryBatch := func(db *gorm.DB, batch []string) error {
 		var rows []evidenceRow
-		if err := s.db.WithContext(ctx).Table("chunks c").
+		q := db.Table("chunks c").
 			Select("c.id AS chunk_id, c.knowledge_base_id, dv.document_id, c.document_version_id").
 			Joins("JOIN document_versions dv ON dv.id = c.document_version_id").
 			Joins("JOIN documents d ON d.id = dv.document_id").
-			Where("c.id IN ?", chunkIDs[start:end]).
+			Where("c.id IN ?", batch).
 			Where("d.latest_version_id = c.document_version_id AND d.deleted_at IS NULL").
 			Where("d.status = ? AND dv.status = ? AND c.status = ?",
-				ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady).
-			Scan(&rows).Error; err != nil {
-			return nil, fmt.Errorf("validate graph sources: %w", err)
+				ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady)
+		if singleTenant && tenantID != "" {
+			q = q.Where("c.tenant_id = ? AND dv.tenant_id = ? AND d.tenant_id = ?", tenantID, tenantID, tenantID)
+		}
+		if err := q.Scan(&rows).Error; err != nil {
+			return fmt.Errorf("validate graph sources: %w", err)
 		}
 		for _, row := range rows {
 			current[evidenceKey(row.ChunkID, row.DocumentID, row.DocumentVersionID, row.KnowledgeBaseID)] = true
+		}
+		return nil
+	}
+	runAllBatches := func(db *gorm.DB) error {
+		for start := 0; start < len(chunkIDs); start += maxEvidenceChunkBatch {
+			end := start + maxEvidenceChunkBatch
+			if end > len(chunkIDs) {
+				end = len(chunkIDs)
+			}
+			if err := queryBatch(db, chunkIDs[start:end]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if singleTenant && tenantID != "" {
+		if err := tenantdb.InTx(ctx, s.db, tenantID, runAllBatches); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := runAllBatches(s.db.WithContext(ctx)); err != nil {
+			return nil, err
 		}
 	}
 	for _, ref := range refs {

@@ -22,6 +22,12 @@ type SessionStore interface {
 	Touch(ctx context.Context, tenantID, conversationID string, values map[string]any) error
 }
 
+// SessionDeleter is an optional SessionStore extension for removing ephemeral
+// or failed-preflight conversations without leaving orphan rows behind.
+type SessionDeleter interface {
+	Delete(ctx context.Context, tenantID, userID, conversationID string) error
+}
+
 type PostgresSessionStore struct {
 	db *gorm.DB
 }
@@ -68,4 +74,39 @@ func (s *PostgresSessionStore) Messages(ctx context.Context, tenantID, conversat
 func (s *PostgresSessionStore) Touch(ctx context.Context, tenantID, conversationID string, values map[string]any) error {
 	return tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 		Model(&models.Conversation{}).Where("id = ?", conversationID).Updates(values).Error
+}
+
+func (s *PostgresSessionStore) Delete(ctx context.Context, tenantID, userID, conversationID string) error {
+	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var conv models.Conversation
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Where("user_id = ? AND id = ?", userID, conversationID).First(&conv).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return fmt.Errorf("load conversation for delete: %w", err)
+		}
+		var msgIDs []string
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.Message{}).
+			Where("conversation_id = ?", conversationID).Pluck("id", &msgIDs).Error; err != nil {
+			return fmt.Errorf("list conversation messages for delete: %w", err)
+		}
+		if len(msgIDs) > 0 {
+			if tx.Migrator().HasTable(&models.MessageCitation{}) {
+				if err := tenantdb.MustScoped(tx, tenantID).
+					Where("message_id IN ?", msgIDs).Delete(&models.MessageCitation{}).Error; err != nil {
+					return fmt.Errorf("delete conversation citations: %w", err)
+				}
+			}
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Where("conversation_id = ?", conversationID).Delete(&models.Message{}).Error; err != nil {
+				return fmt.Errorf("delete conversation messages: %w", err)
+			}
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Where("user_id = ? AND id = ?", userID, conversationID).Delete(&models.Conversation{}).Error; err != nil {
+			return fmt.Errorf("delete conversation: %w", err)
+		}
+		return nil
+	})
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/evidencestore"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/inboxlease"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
 	"gorm.io/gorm"
 )
@@ -63,6 +64,9 @@ type Options struct {
 	BatchMaxWait time.Duration
 	// KeywordSearcher optionally replaces the default ParadeDB BM25 Wiki query.
 	KeywordSearcher KnowledgeKeywordSearcher
+	// IndexWriter optionally mirrors published/archived/invalidated wiki pages
+	// into an external keyword index (such as OpenSearch).
+	IndexWriter KnowledgeIndexWriter
 }
 
 type Service struct {
@@ -85,12 +89,50 @@ type Service struct {
 	batchQuiet      time.Duration
 	batchMaxWait    time.Duration
 	keywordSearcher KnowledgeKeywordSearcher
+	indexWriter     KnowledgeIndexWriter
 }
 
 // SetKeywordSearcher wires a pluggable Wiki keyword/BM25 searcher. When nil,
 // Search falls back to the built-in ParadeDB BM25 query.
 func (s *Service) SetKeywordSearcher(searcher KnowledgeKeywordSearcher) {
 	s.keywordSearcher = searcher
+}
+
+// SetKnowledgeIndexWriter wires an optional external index writer (e.g.
+// OpenSearch) that receives published/deleted wiki page updates after DB commit.
+func (s *Service) SetKnowledgeIndexWriter(writer KnowledgeIndexWriter) {
+	s.indexWriter = writer
+}
+
+func (s *Service) syncKnowledgeIndex(ctx context.Context, records []models.KnowledgeIndexRecord) {
+	if s.indexWriter == nil || len(records) == 0 {
+		return
+	}
+	entries := make([]KnowledgeIndexEntry, 0, len(records))
+	for _, rec := range records {
+		entries = append(entries, KnowledgeIndexEntry{
+			PageID:          rec.WikiPageID,
+			VersionID:       rec.WikiPageVersionID,
+			TenantID:        rec.TenantID,
+			KnowledgeBaseID: rec.KnowledgeBaseID,
+			Title:           rec.Title,
+			Content:         rec.Content,
+			ACLVersion:      rec.ACLVersion,
+			Status:          rec.Status,
+		})
+	}
+	if err := s.indexWriter.IndexKnowledgeRecords(ctx, entries); err != nil {
+		slog.Warn("knowledge_index_writer_upsert_failed", "count", len(entries), "error", err)
+	}
+}
+
+func (s *Service) deleteKnowledgeIndex(ctx context.Context, tenantID string, pageIDs []string) {
+	if s.indexWriter == nil || tenantID == "" || len(pageIDs) == 0 {
+		return
+	}
+	if err := s.indexWriter.DeleteKnowledgeRecords(ctx, tenantID, pageIDs); err != nil {
+		slog.Warn("knowledge_index_writer_delete_failed", "tenant_id", tenantID, "count", len(pageIDs), "error", err)
+	}
 }
 
 func (s *Service) runtime() *pipeline.Runtime {
@@ -143,6 +185,7 @@ func NewService(options Options) *Service {
 		evidence: reader, cache: options.Cache, metrics: recorder,
 		batchQuiet: batchQuiet, batchMaxWait: batchMaxWait,
 		keywordSearcher: options.KeywordSearcher,
+		indexWriter:     options.IndexWriter,
 	}
 }
 
@@ -233,11 +276,13 @@ func (s *Service) recordAuditResource(ctx context.Context, principal authz.Princ
 	if s.db == nil {
 		return
 	}
-	_ = s.db.WithContext(ctx).Create(&models.AuditLog{
-		TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "write",
-		ResourceType: resourceType, ResourceID: resourceID, Allowed: true, Reason: reason + ":" + knowledgeBaseID,
-		RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent,
-	}).Error
+	_ = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tx.Create(&models.AuditLog{
+			TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "write",
+			ResourceType: resourceType, ResourceID: resourceID, Allowed: true, Reason: reason + ":" + knowledgeBaseID,
+			RequestID: principal.RequestID, IPAddress: principal.IPAddress, UserAgent: principal.UserAgent,
+		}).Error
+	})
 }
 
 func sha256Hex(value string) string {

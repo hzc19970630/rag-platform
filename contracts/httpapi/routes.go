@@ -380,7 +380,8 @@ var Routes = []Route{
 	{Method: http.MethodPost, Path: "/api/v1/sessions/{id}/messages/{messageId}/feedback", OperationID: "post_sessions_id_messages_messageId_feedback", Tag: "conversations",
 		Request: jsonBody((*RetrievalFeedbackRequest)(nil)), Success: noContent(), Errors: commonErrors},
 	{Method: http.MethodPost, Path: "/api/v1/sessions/{id}/messages", OperationID: "post_sessions_id_messages", Tag: "conversations",
-		Request: jsonBody((*MessageCreateRequest)(nil)), Success: eventStream((*StreamEvent)(nil)), Errors: commonErrors},
+		Request: jsonBody((*MessageCreateRequest)(nil)), Success: eventStream((*StreamEvent)(nil)),
+		Errors: []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError}},
 	{Method: http.MethodGet, Path: "/api/v1/requests/{requestID}/events", OperationID: "get_requests_requestID_events", Tag: "conversations",
 		Query: []Param{
 			{Name: "stream", Type: "string", Description: "Set to 1 to keep tailing until a terminal event arrives"},
@@ -677,5 +678,5 @@ var Routes = []Route{
 	{Method: http.MethodPost, Path: "/v1/chat/completions", OperationID: "post_openai_chat_completions", Tag: "openai",
 		Request: jsonBody((*OpenAIChatCompletionRequest)(nil)),
 		Success: ok((*OpenAIChatCompletionResponse)(nil)),
-		Errors:  []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusTooManyRequests, http.StatusGatewayTimeout, http.StatusInternalServerError}},
+		Errors:  []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusGatewayTimeout, http.StatusInternalServerError}},
 }

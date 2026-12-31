@@ -2,7 +2,10 @@ package provenance
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +15,8 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -626,5 +631,157 @@ func TestProvenanceDigestAlgAndRedactsQueryPlanAndCitationValidation(t *testing.
 	}
 	if !strings.Contains(string(expTTL.Body), `rag:digestAlg "sm3"`) {
 		t.Fatalf("expected rag:digestAlg \"sm3\" in Turtle export:\n%s", string(expTTL.Body))
+	}
+}
+
+type stageRLSRecorder struct {
+	begins        int
+	commits       int
+	setConfigArgs []string
+	queries       []string
+}
+
+type stageFakeConnector struct{ rec *stageRLSRecorder }
+
+func (c *stageFakeConnector) Connect(context.Context) (driver.Conn, error) {
+	return &stageFakeConn{rec: c.rec}, nil
+}
+func (c *stageFakeConnector) Driver() driver.Driver { return &stageFakeDriver{rec: c.rec} }
+
+type stageFakeDriver struct{ rec *stageRLSRecorder }
+
+func (d *stageFakeDriver) Open(string) (driver.Conn, error) { return &stageFakeConn{rec: d.rec}, nil }
+
+type stageFakeConn struct{ rec *stageRLSRecorder }
+
+func (*stageFakeConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (*stageFakeConn) Close() error                        { return nil }
+func (c *stageFakeConn) Begin() (driver.Tx, error) {
+	c.rec.begins++
+	return &stageFakeTx{rec: c.rec}, nil
+}
+func (c *stageFakeConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	c.rec.begins++
+	return &stageFakeTx{rec: c.rec}, nil
+}
+func (c *stageFakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if strings.Contains(query, "set_config('app.tenant_id'") && len(args) > 0 {
+		if s, ok := args[0].Value.(string); ok {
+			c.rec.setConfigArgs = append(c.rec.setConfigArgs, s)
+		}
+	}
+	return driver.RowsAffected(1), nil
+}
+func (c *stageFakeConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.rec.queries = append(c.rec.queries, query)
+	return &stageEmptyRows{}, nil
+}
+
+type stageFakeTx struct{ rec *stageRLSRecorder }
+
+func (tx *stageFakeTx) Commit() error {
+	tx.rec.commits++
+	return nil
+}
+func (*stageFakeTx) Rollback() error { return nil }
+
+type stageEmptyRows struct{}
+
+func (*stageEmptyRows) Columns() []string {
+	return []string{"id", "pipeline_run_id", "stage", "status"}
+}
+func (*stageEmptyRows) Close() error              { return nil }
+func (*stageEmptyRows) Next([]driver.Value) error { return io.EOF }
+
+func TestLoadStageRunsBindsTenantContextOutsideHTTPMiddleware(t *testing.T) {
+	// 1. SQLite end-to-end: calling GetAnswerProvenance with bare context.Background()
+	//    (no HTTP middleware tenant context) binds tenantdb.WithTenant on stage_runs query.
+	svc, db := newProvenanceFixture(t)
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	_ = db.Create(&models.Document{
+		ID: "doc-sr", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "owner-a",
+		Filename: "sr.pdf", Status: "EVIDENCE_READY", LatestVersionID: "ver-sr", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.DocumentVersion{
+		ID: "ver-sr", DocumentID: "doc-sr", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 1, Status: "EVIDENCE_READY", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.PipelineRun{
+		ID: "run-sr", PipelineType: "ingestion", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-sr", DocumentVersionID: "ver-sr", IdempotencyKey: "idem-sr",
+		Status: "COMPLETED", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.StageRun{
+		PipelineRunID: "run-sr", Stage: "parse", Status: "COMPLETED", Attempts: 1,
+		IdempotencyKey: "idem-sr-parse", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Conversation{
+		ID: "conv-sr", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", UserID: "owner-a", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	_ = db.Create(&models.Message{
+		ID: "msg-sr", ConversationID: "conv-sr", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		UserID: "owner-a", Role: "assistant", Content: "Answer [1]", Status: "COMPLETED", CreatedAt: t0, UpdatedAt: t0,
+	}).Error
+	verSR := "ver-sr"
+	_ = db.Create(&models.MessageCitation{
+		ID: "cit-sr", MessageID: "msg-sr", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentID: "doc-sr", DocumentVersionID: &verSR, CitationIndex: 1, Rank: 1, CreatedAt: t0,
+	}).Error
+
+	var seenStageTenant string
+	_ = db.Callback().Query().Before("gorm:query").Register("test:capture_stage_runs_tenant", func(tx *gorm.DB) {
+		if tx != nil && tx.Statement != nil && tx.Statement.Schema != nil && tx.Statement.Schema.Table == "stage_runs" {
+			seenStageTenant, _ = tenantdb.TenantFrom(tx.Statement.Context)
+		}
+	})
+
+	prov, err := svc.GetAnswerProvenance(context.Background(), ownerA(), "msg-sr", false)
+	if err != nil {
+		t.Fatalf("GetAnswerProvenance: %v", err)
+	}
+	if seenStageTenant != "tenant-a" {
+		t.Fatalf("stage_runs query tenant context = %q, want tenant-a", seenStageTenant)
+	}
+	if len(prov.PipelineRuns) != 1 || len(prov.PipelineRuns[0].Stages) != 1 || prov.PipelineRuns[0].Stages[0].Stage != "parse" {
+		t.Fatalf("expected stage runs loaded in provenance, got %+v", prov.PipelineRuns)
+	}
+
+	// 2. Fake Postgres under RLSModeEnforce: loadStageRuns with bare context.Background()
+	//    runs inside tenantdb.InTx and binds app.tenant_id before querying stage_runs.
+	prevMode := tenantdb.CurrentRLSMode()
+	if err := tenantdb.ConfigureRLSMode(string(tenantdb.RLSModeEnforce)); err != nil {
+		t.Fatalf("ConfigureRLSMode enforce: %v", err)
+	}
+	t.Cleanup(func() { _ = tenantdb.ConfigureRLSMode(string(prevMode)) })
+
+	rec := &stageRLSRecorder{}
+	sqlDB := sql.OpenDB(&stageFakeConnector{rec: rec})
+	defer sqlDB.Close()
+	pgDB, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+	pgSvc := NewService(pgDB, nil)
+	artifacts := pipelineArtifactBundle{
+		runIDs:      []string{"run-sr"},
+		stagesByRun: map[string][]models.StageRun{},
+	}
+	if err := pgSvc.loadStageRuns(context.Background(), "tenant-a", &artifacts); err != nil {
+		t.Fatalf("loadStageRuns under PG RLS enforce: %v", err)
+	}
+	if rec.begins != 1 || rec.commits != 1 {
+		t.Fatalf("expected stage_runs query to run inside tenantdb.InTx, got begins=%d commits=%d", rec.begins, rec.commits)
+	}
+	if len(rec.setConfigArgs) != 1 || rec.setConfigArgs[0] != "tenant-a" {
+		t.Fatalf("expected app.tenant_id=tenant-a set before querying stage_runs, got %v", rec.setConfigArgs)
+	}
+	if len(rec.queries) != 1 || !strings.Contains(rec.queries[0], "stage_runs") {
+		t.Fatalf("expected stage_runs query, got %v", rec.queries)
 	}
 }

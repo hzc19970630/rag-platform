@@ -5,6 +5,7 @@
 package tenantdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -75,14 +76,29 @@ func Require(tenantID string) error {
 
 // Scoped adds tenant_id = ? to the query. It is dialect-independent and only
 // valid for tables that own a tenant_id column; the four child tables
-// (stage_runs, projection_stage_runs, knowledge_base_members, task_inbox) must
+// (stage_runs, projection_stage_runs, knowledge_base_members, projection_units) must
 // be scoped through their parent instead.
 func Scoped(db *gorm.DB, tenantID string) (*gorm.DB, error) {
 	if err := Require(tenantID); err != nil {
 		return nil, err
 	}
-	ctx := WithTenant(db.Statement.Context, tenantID)
-	if requestTx := requestTxFor(db); requestTx != nil {
+	if db == nil {
+		return nil, fmt.Errorf("tenant scope: database is not configured")
+	}
+	var baseCtx context.Context
+	if db.Statement != nil {
+		baseCtx = db.Statement.Context
+	}
+	requestTx := requestTxFor(db)
+	if inTransaction(db) || requestTx != nil {
+		if current := TxTenantFrom(baseCtx); current != "" && current != tenantID {
+			err := fmt.Errorf("%w: active transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, current, tenantID)
+			_ = db.AddError(err)
+			return nil, err
+		}
+	}
+	ctx := WithTenant(baseCtx, tenantID)
+	if requestTx != nil {
 		db = requestTx.WithContext(ctx)
 	} else {
 		db = db.WithContext(ctx)
@@ -100,6 +116,7 @@ func Scoped(db *gorm.DB, tenantID string) (*gorm.DB, error) {
 		if err := setTenantContext(db, tenantID); err != nil {
 			return nil, err
 		}
+		db = db.WithContext(WithTxTenant(ctx, tenantID))
 	}
 	return db.Where("tenant_id = ?", tenantID), nil
 }
@@ -123,6 +140,16 @@ func MustScoped(db *gorm.DB, tenantID string) *gorm.DB {
 func SetContext(db *gorm.DB, tenantID string) error {
 	if err := Require(tenantID); err != nil {
 		return err
+	}
+	if db == nil {
+		return fmt.Errorf("tenant context: database is not configured")
+	}
+	if inTransaction(db) && db.Statement != nil {
+		if current := TxTenantFrom(db.Statement.Context); current != "" && current != tenantID {
+			err := fmt.Errorf("%w: active transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, current, tenantID)
+			_ = db.AddError(err)
+			return err
+		}
 	}
 	if CurrentRLSMode() == RLSModeOff || !isPostgres(db) || !inTransaction(db) {
 		return nil

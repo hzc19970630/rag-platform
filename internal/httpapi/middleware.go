@@ -363,6 +363,10 @@ func bearerToken(c *gin.Context) string {
 
 func requireOperator(deps MiddlewareDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if deps.Authorization == nil {
+			writeError(c, apperror.ErrForbidden)
+			return
+		}
 		if err := deps.Authorization.RequireTenantOperator(c.Request.Context(), accessContext(c).Principal); err != nil {
 			writeError(c, err)
 			return

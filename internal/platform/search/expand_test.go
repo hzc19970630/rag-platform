@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"database/sql/driver"
 	"strings"
 	"testing"
 
@@ -255,5 +256,42 @@ func TestChunkExpanderUsesBoundedInOrdinalsForSparseAnchors(t *testing.T) {
 	}
 	if !strings.Contains(neighbourChunksQuery, "c.ordinal IN ?") || strings.Contains(neighbourChunksQuery, "BETWEEN") {
 		t.Fatalf("neighbourChunksQuery must use bounded IN clause instead of BETWEEN:\n%s", neighbourChunksQuery)
+	}
+}
+
+func TestChunkExpanderBatchesMultipleDocumentVersionsIntoSingleQueryAndTx(t *testing.T) {
+	cols := []string{
+		"chunk_id", "chunk_revision", "document_id", "document_version_id",
+		"knowledge_base_id", "parent_id", "ordinal", "content", "content_hash",
+		"heading_path", "page_number", "source_path",
+	}
+	mockRows := [][]driver.Value{
+		{"c-v1-1", int64(1), "d1", "dv1", "kb1", "p1", int64(1), "v1 before", "h1", "H", int64(1), "d1.md"},
+		{"c-v2-3", int64(1), "d2", "dv2", "kb1", "p2", int64(3), "v2 after", "h2", "H", int64(1), "d2.md"},
+		{"c-v3-5", int64(1), "d3", "dv3", "kb1", "p3", int64(5), "v3 before", "h3", "H", int64(1), "d3.md"},
+	}
+	db, spy := openMockPostgresDB(t, cols, mockRows)
+	expander := NewChunkExpander(db)
+
+	selected := []ports.Candidate{
+		{ChunkID: "c-v1-2", DocumentID: "d1", DocumentVersionID: "dv1", KnowledgeBaseID: "kb1", Ordinal: 2, Score: 0.9},
+		{ChunkID: "c-v2-2", DocumentID: "d2", DocumentVersionID: "dv2", KnowledgeBaseID: "kb1", Ordinal: 2, Score: 0.8},
+		{ChunkID: "c-v3-6", DocumentID: "d3", DocumentVersionID: "dv3", KnowledgeBaseID: "kb1", Ordinal: 6, Score: 0.7},
+	}
+	out, err := expander.Expand(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"},
+	}, selected, ports.ExpansionOptions{PerSide: 1, MaxTotal: 6, ScoreFactor: 0.5})
+	if err != nil {
+		t.Fatalf("Expand failed: %v", err)
+	}
+	if len(out) != 6 {
+		t.Fatalf("expected 3 anchors + 3 neighbours, got %d (%+v)", len(out), out)
+	}
+	queries := spy.queries()
+	if len(queries) != 1 {
+		t.Fatalf("expected 1 batched SQL query across 3 DocumentVersionIDs, got %d", len(queries))
+	}
+	if strings.Count(queries[0].sql, "c.document_version_id =") != 3 {
+		t.Fatalf("expected 3 batched version predicates in single query:\n%s", queries[0].sql)
 	}
 }

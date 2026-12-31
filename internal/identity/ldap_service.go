@@ -56,6 +56,7 @@ func (s *Service) SyncLDAP(ctx context.Context) (LDAPSyncResult, error) {
 	}
 	users, err := s.ldap.ListUsers(ctx)
 	if err != nil {
+		// Never run deprovisioning against a failed or partial directory listing.
 		return result, err
 	}
 	result.Users = len(users)
@@ -71,6 +72,7 @@ func (s *Service) SyncLDAP(ctx context.Context) (LDAPSyncResult, error) {
 				// Closed registration: only already-provisioned users are synced.
 				continue
 			}
+			// Abort before deprovisioning so a partial sync cannot remove valid users.
 			return result, err
 		}
 		if membership.CreatedAt.Equal(membership.UpdatedAt) {
@@ -81,6 +83,23 @@ func (s *Service) SyncLDAP(ctx context.Context) (LDAPSyncResult, error) {
 		seen = append(seen, user.ID)
 	}
 	if len(seen) == 0 {
+		var existingLDAPCount int64
+		if countErr := s.db.WithContext(ctx).Table("memberships m").
+			Joins("JOIN users u ON u.id = m.user_id").
+			Where("m.tenant_id = ? AND u.ldap_dn <> ''", s.cfg.LDAP.TenantID).
+			Count(&existingLDAPCount).Error; countErr != nil {
+			return result, fmt.Errorf("count active ldap users: %w", countErr)
+		}
+		if existingLDAPCount > 0 {
+			if !s.cfg.LDAP.AllowEmptySyncDeprovision {
+				return result, fmt.Errorf("%w: ldap sync returned 0 mapped users while %d active ldap memberships exist; refusing mass deprovisioning", apperror.ErrConflict, existingLDAPCount)
+			}
+			removed, err := s.removeDeprovisionedLDAPUsers(ctx, s.cfg.LDAP.TenantID, seen)
+			if err != nil {
+				return result, err
+			}
+			result.Removed = removed
+		}
 		return result, nil
 	}
 	removed, err := s.removeDeprovisionedLDAPUsers(ctx, s.cfg.LDAP.TenantID, seen)
@@ -237,6 +256,9 @@ func (s *Service) resolveLDAPUser(ctx context.Context, directory LDAPIdentity, r
 }
 
 func (s *Service) removeDeprovisionedLDAPUsers(ctx context.Context, tenantID string, keepUserIDs []string) (int, error) {
+	if len(keepUserIDs) == 0 && !s.cfg.LDAP.AllowEmptySyncDeprovision {
+		return 0, fmt.Errorf("%w: refusing mass ldap deprovisioning with empty keep list", apperror.ErrConflict)
+	}
 	var removed int
 	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		if err := persistence.LockResourceXact(tx, "membership:"+tenantID, persistence.DefaultXactLockTimeout); err != nil {

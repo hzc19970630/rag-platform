@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -41,6 +42,11 @@ const (
 	defaultStaleAfter    = 5 * time.Minute
 	ensureIndexLockToken = "embedding_migration_ensure_index"
 )
+
+// chunkEmbeddingDeleteBatchSize bounds each DELETE FROM chunk_embeddings batch
+// during Rollback, Cancel, Finalize, and MarkFailed so large knowledge bases
+// never hold row locks or emit a single giant DELETE transaction.
+var chunkEmbeddingDeleteBatchSize = 5000
 
 var activeStatuses = []string{StatusPending, StatusBuilding, StatusReembedding, StatusVerifying, StatusReady, StatusCutover}
 
@@ -108,7 +114,22 @@ type Service struct {
 	publisher       Publisher
 	batchSize       int
 	indexMu         sync.Mutex
+	dimLocks        map[int]*sync.Mutex
 	lastAttempt     atomic.Int64
+}
+
+func (s *Service) dimensionMutex(dimension int) *sync.Mutex {
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	if s.dimLocks == nil {
+		s.dimLocks = make(map[int]*sync.Mutex)
+	}
+	mu, ok := s.dimLocks[dimension]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.dimLocks[dimension] = mu
+	}
+	return mu
 }
 
 func NewService(options Options) (*Service, error) {
@@ -227,7 +248,11 @@ func (s *Service) Start(ctx context.Context, principal authz.Principal, knowledg
 // boundaries: a repeated task re-reads the cursor and upserts the same rows.
 func (s *Service) Step(ctx context.Context, migrationID string) error {
 	var job models.EmbeddingMigration
-	if err := s.db.WithContext(ctx).Where("id = ?", migrationID).Take(&job).Error; err != nil {
+	query := s.db.WithContext(ctx)
+	if tenantID, ok := tenantdb.TenantFrom(ctx); ok {
+		query = tenantdb.MustScoped(query, tenantID)
+	}
+	if err := query.Where("id = ?", migrationID).Take(&job).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return apperror.ErrNotFound
 		}
@@ -316,8 +341,9 @@ func (s *Service) buildTargetIndexAndAdvance(ctx context.Context, job models.Emb
 }
 
 func (s *Service) ensureIndexGuarded(ctx context.Context, migrationID, tenantID string, dimension int) (bool, time.Time, error) {
-	s.indexMu.Lock()
-	defer s.indexMu.Unlock()
+	dimMu := s.dimensionMutex(dimension)
+	dimMu.Lock()
+	defer dimMu.Unlock()
 
 	if s.db.Dialector.Name() == "postgres" {
 		sqlDB, err := s.db.DB()
@@ -329,13 +355,14 @@ func (s *Service) ensureIndexGuarded(ctx context.Context, migrationID, tenantID 
 			return false, time.Time{}, fmt.Errorf("acquire db connection for index lock: %w", err)
 		}
 		defer func() { _ = conn.Close() }()
-		if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock(hashtext($1))", ensureIndexLockToken); err != nil {
+		lockKey := fmt.Sprintf("%s:%d", ensureIndexLockToken, dimension)
+		if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock(hashtextextended($1, 0))", lockKey); err != nil {
 			return false, time.Time{}, fmt.Errorf("acquire embedding index lock: %w", err)
 		}
 		defer func() {
 			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock(hashtext($1))", ensureIndexLockToken)
+			_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock(hashtextextended($1, 0))", lockKey)
 		}()
 	}
 
@@ -495,6 +522,7 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 	last := chunks[len(chunks)-1].ID
 	more := len(chunks) == s.batchSize
 	advanced := false
+	cleanupWritten := false
 	var nextTime time.Time
 	if err := tenantdb.InTx(ctx, s.db, job.TenantID, func(tx *gorm.DB) error {
 		var current models.EmbeddingMigration
@@ -502,6 +530,9 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 			return err
 		}
 		if current.Status != StatusReembedding || current.CursorChunkID != job.CursorChunkID {
+			if current.Status == StatusCancelled || current.Status == StatusFailed || current.Status == StatusRolledBack {
+				cleanupWritten = true
+			}
 			return nil
 		}
 		nextTime = monotonicNow(current.UpdatedAt)
@@ -523,6 +554,17 @@ func (s *Service) reembedBatch(ctx context.Context, job models.EmbeddingMigratio
 		return nil
 	}); err != nil {
 		return false, false, time.Time{}, err
+	}
+	if cleanupWritten && job.TargetModel != job.SourceModel {
+		// Cancel/MarkFailed/Rollback committed while WriteVariants was in flight.
+		// Delete the just-written target variants so no orphaned rows survive.
+		writtenIDs := make([]string, len(chunks))
+		for i := range chunks {
+			writtenIDs[i] = chunks[i].ID
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_ = s.deleteChunkEmbeddingIDs(cleanupCtx, job.TenantID, job.KnowledgeBaseID, job.TargetModel, writtenIDs)
 	}
 	return more, advanced, nextTime, nil
 }
@@ -641,12 +683,13 @@ func (s *Service) Cutover(ctx context.Context, principal authz.Principal, knowle
 }
 
 // Rollback returns the binding to the source space while the source variants
-// still exist and removes orphaned target variants. It is only available before
-// finalize.
+// still exist and removes orphaned target variants in bounded batches. It is
+// only available before finalize.
 func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowledgeBaseID, migrationID string) (models.EmbeddingMigration, error) {
 	if err := s.authorizeWrite(ctx, principal, knowledgeBaseID); err != nil {
 		return models.EmbeddingMigration{}, err
 	}
+	var cleanupModel string
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if _, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID); err != nil {
 			return err
@@ -661,6 +704,12 @@ func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowl
 		if job.KnowledgeBaseID != knowledgeBaseID {
 			return apperror.ErrNotFound
 		}
+		if job.Status == StatusRolledBack {
+			if job.TargetModel != job.SourceModel {
+				cleanupModel = job.TargetModel
+			}
+			return nil
+		}
 		if job.Status != StatusCutover {
 			return apperror.Invalidf("migration is %s, only a cut-over migration can be rolled back", job.Status)
 		}
@@ -670,10 +719,7 @@ func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowl
 			return err
 		}
 		if job.TargetModel != job.SourceModel {
-			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
-				Delete(&models.ChunkEmbedding{}).Error; err != nil {
-				return err
-			}
+			cleanupModel = job.TargetModel
 		}
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
 			Updates(map[string]any{"status": StatusRolledBack, "finished_at": now, "updated_at": now}).Error; err != nil {
@@ -684,15 +730,21 @@ func (s *Service) Rollback(ctx context.Context, principal authz.Principal, knowl
 	if err != nil {
 		return models.EmbeddingMigration{}, fmt.Errorf("roll back migration: %w", err)
 	}
+	if cleanupModel != "" {
+		if err := s.deleteChunkEmbeddingsBatched(ctx, principal.TenantID, knowledgeBaseID, cleanupModel); err != nil {
+			return models.EmbeddingMigration{}, fmt.Errorf("roll back migration cleanup: %w", err)
+		}
+	}
 	return s.loadForTenant(ctx, principal.TenantID, migrationID)
 }
 
-// Cancel stops an active migration and removes target rows. The source space is
-// untouched, so retrieval is unaffected.
+// Cancel stops an active migration and removes target rows in bounded batches.
+// The source space is untouched, so retrieval is unaffected.
 func (s *Service) Cancel(ctx context.Context, principal authz.Principal, knowledgeBaseID, migrationID string) (models.EmbeddingMigration, error) {
 	if err := s.authorizeWrite(ctx, principal, knowledgeBaseID); err != nil {
 		return models.EmbeddingMigration{}, err
 	}
+	var cleanupModel string
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if _, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID); err != nil {
 			return err
@@ -711,13 +763,13 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, knowled
 			return apperror.Invalidf("a cut-over migration must be rolled back, not cancelled")
 		}
 		if job.Status == StatusCancelled || job.Status == StatusRolledBack || job.Status == StatusFailed {
+			if job.TargetModel != job.SourceModel {
+				cleanupModel = job.TargetModel
+			}
 			return nil
 		}
 		if job.TargetModel != job.SourceModel {
-			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.TargetModel).
-				Delete(&models.ChunkEmbedding{}).Error; err != nil {
-				return err
-			}
+			cleanupModel = job.TargetModel
 		}
 		now := time.Now()
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
@@ -729,15 +781,21 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, knowled
 	if err != nil {
 		return models.EmbeddingMigration{}, fmt.Errorf("cancel migration: %w", err)
 	}
+	if cleanupModel != "" {
+		if err := s.deleteChunkEmbeddingsBatched(ctx, principal.TenantID, knowledgeBaseID, cleanupModel); err != nil {
+			return models.EmbeddingMigration{}, fmt.Errorf("cancel migration cleanup: %w", err)
+		}
+	}
 	return s.loadForTenant(ctx, principal.TenantID, migrationID)
 }
 
-// Finalize ends the rollback window by deleting the source variants. The
-// knowledge base stays on the target space.
+// Finalize ends the rollback window by deleting the source variants in bounded
+// batches. The knowledge base stays on the target space.
 func (s *Service) Finalize(ctx context.Context, principal authz.Principal, knowledgeBaseID, migrationID string) (models.EmbeddingMigration, error) {
 	if err := s.authorizeWrite(ctx, principal, knowledgeBaseID); err != nil {
 		return models.EmbeddingMigration{}, err
 	}
+	var cleanupModel string
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if _, err := lockKnowledgeBaseForUpdate(tx, principal.TenantID, knowledgeBaseID); err != nil {
 			return err
@@ -752,14 +810,17 @@ func (s *Service) Finalize(ctx context.Context, principal authz.Principal, knowl
 		if job.KnowledgeBaseID != knowledgeBaseID {
 			return apperror.ErrNotFound
 		}
+		if job.Status == StatusFinalized {
+			if job.TargetModel != job.SourceModel {
+				cleanupModel = job.SourceModel
+			}
+			return nil
+		}
 		if job.Status != StatusCutover {
 			return apperror.Invalidf("migration is %s, only a cut-over migration can be finalized", job.Status)
 		}
 		if job.TargetModel != job.SourceModel {
-			if err := tx.Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", job.TenantID, job.KnowledgeBaseID, job.SourceModel).
-				Delete(&models.ChunkEmbedding{}).Error; err != nil {
-				return err
-			}
+			cleanupModel = job.SourceModel
 		}
 		now := time.Now()
 		if err := tx.Model(&models.EmbeddingMigration{}).Where("id = ? AND tenant_id = ?", job.ID, principal.TenantID).
@@ -771,7 +832,180 @@ func (s *Service) Finalize(ctx context.Context, principal authz.Principal, knowl
 	if err != nil {
 		return models.EmbeddingMigration{}, fmt.Errorf("finalize migration: %w", err)
 	}
+	if cleanupModel != "" {
+		if err := s.deleteChunkEmbeddingsBatched(ctx, principal.TenantID, knowledgeBaseID, cleanupModel); err != nil {
+			return models.EmbeddingMigration{}, fmt.Errorf("finalize migration cleanup: %w", err)
+		}
+	}
 	return s.loadForTenant(ctx, principal.TenantID, migrationID)
+}
+
+// MarkFailed transitions an active in-progress migration to failed once retries
+// are exhausted or a terminal error occurs, and cleans up any partially written
+// target-space variants in bounded batches. Ready/cutover/terminal jobs are
+// never overwritten.
+func (s *Service) MarkFailed(ctx context.Context, tenantID, migrationID, errMsg string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	migrationID = strings.TrimSpace(migrationID)
+	if tenantID == "" || migrationID == "" {
+		return nil
+	}
+	code := extractFailureCode(errMsg)
+	var (
+		kbID         string
+		cleanupModel string
+	)
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var job models.EmbeddingMigration
+		if err := lockForUpdate(tx).Where("id = ? AND tenant_id = ?", migrationID, tenantID).Take(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		switch job.Status {
+		case StatusPending, StatusBuilding, StatusReembedding, StatusVerifying:
+		default:
+			return nil
+		}
+		now := time.Now().UTC()
+		result := tx.Model(&models.EmbeddingMigration{}).
+			Where("id = ? AND tenant_id = ? AND status IN ?", migrationID, tenantID, []string{
+				StatusPending, StatusBuilding, StatusReembedding, StatusVerifying,
+			}).
+			Updates(map[string]any{
+				"status":        StatusFailed,
+				"error_code":    code,
+				"error_message": errMsg,
+				"finished_at":   now,
+				"updated_at":    now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected > 0 && job.TargetModel != "" && job.TargetModel != job.SourceModel {
+			kbID = job.KnowledgeBaseID
+			cleanupModel = job.TargetModel
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("mark migration failed: %w", err)
+	}
+	if cleanupModel != "" && kbID != "" {
+		if err := s.deleteChunkEmbeddingsBatched(ctx, tenantID, kbID, cleanupModel); err != nil {
+			return fmt.Errorf("mark migration failed cleanup: %w", err)
+		}
+	}
+	return nil
+}
+
+func extractFailureCode(errMsg string) string {
+	const fallback = "embedding_migration_failed"
+	trimmed := strings.TrimSpace(errMsg)
+	if before, _, ok := strings.Cut(trimmed, ":"); ok {
+		candidate := strings.TrimSpace(before)
+		if len(candidate) >= 2 && len(candidate) <= 64 {
+			valid := true
+			for i := 0; i < len(candidate); i++ {
+				ch := candidate[i]
+				if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
+					valid = false
+					break
+				}
+			}
+			if valid && candidate[0] >= 'a' && candidate[0] <= 'z' {
+				return candidate
+			}
+		}
+	}
+	return fallback
+}
+
+func (s *Service) deleteChunkEmbeddingsBatched(ctx context.Context, tenantID, knowledgeBaseID, model string) error {
+	batchSize := chunkEmbeddingDeleteBatchSize
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+	for {
+		var deleted int64
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			res := tx.Exec(
+				`DELETE FROM chunk_embeddings
+				 WHERE tenant_id = ? AND knowledge_base_id = ? AND model = ?
+				   AND NOT EXISTS (
+				     SELECT 1 FROM knowledge_bases kb
+				     WHERE kb.tenant_id = chunk_embeddings.tenant_id
+				       AND kb.id = chunk_embeddings.knowledge_base_id
+				       AND kb.embedding_model = chunk_embeddings.model
+				   )
+				   AND NOT EXISTS (
+				     SELECT 1 FROM embedding_migrations em
+				     WHERE em.tenant_id = chunk_embeddings.tenant_id
+				       AND em.knowledge_base_id = chunk_embeddings.knowledge_base_id
+				       AND em.status IN ?
+				       AND (em.source_model = chunk_embeddings.model OR em.target_model = chunk_embeddings.model)
+				   )
+				   AND chunk_id IN (
+				     SELECT chunk_id FROM chunk_embeddings
+				     WHERE tenant_id = ? AND knowledge_base_id = ? AND model = ?
+				     LIMIT ?
+				   )`,
+				tenantID, knowledgeBaseID, model,
+				activeStatuses,
+				tenantID, knowledgeBaseID, model,
+				batchSize,
+			)
+			if res.Error != nil {
+				return res.Error
+			}
+			deleted = res.RowsAffected
+			return nil
+		}); err != nil {
+			return err
+		}
+		if deleted < int64(batchSize) {
+			return nil
+		}
+	}
+}
+
+func (s *Service) deleteChunkEmbeddingIDs(ctx context.Context, tenantID, knowledgeBaseID, model string, chunkIDs []string) error {
+	if len(chunkIDs) == 0 {
+		return nil
+	}
+	batchSize := chunkEmbeddingDeleteBatchSize
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+	for start := 0; start < len(chunkIDs); start += batchSize {
+		end := min(start+batchSize, len(chunkIDs))
+		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+			return tx.Exec(
+				`DELETE FROM chunk_embeddings
+				 WHERE tenant_id = ? AND knowledge_base_id = ? AND model = ?
+				   AND chunk_id IN ?
+				   AND NOT EXISTS (
+				     SELECT 1 FROM knowledge_bases kb
+				     WHERE kb.tenant_id = chunk_embeddings.tenant_id
+				       AND kb.id = chunk_embeddings.knowledge_base_id
+				       AND kb.embedding_model = chunk_embeddings.model
+				   )
+				   AND NOT EXISTS (
+				     SELECT 1 FROM embedding_migrations em
+				     WHERE em.tenant_id = chunk_embeddings.tenant_id
+				       AND em.knowledge_base_id = chunk_embeddings.knowledge_base_id
+				       AND em.status IN ?
+				       AND (em.source_model = chunk_embeddings.model OR em.target_model = chunk_embeddings.model)
+				   )`,
+				tenantID, knowledgeBaseID, model,
+				chunkIDs[start:end],
+				activeStatuses,
+			).Error
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Latest returns the most recent migration for a knowledge base. A missing row

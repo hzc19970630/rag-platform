@@ -30,6 +30,20 @@ type ModelBudgetGovernance interface {
 	RecordUsage(ctx context.Context, input modelregistry.UsageRecordInput) error
 }
 
+// ModelBudgetReadOnlyChecker is an optional extension on ModelBudgetGovernance
+// that evaluates budgets without acquiring an in-flight reservation (used by
+// async API replicas in PrepareAnswer so reservations are held only by workers).
+type ModelBudgetReadOnlyChecker interface {
+	CheckBudgetReadOnly(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string) (modelregistry.BudgetCheckResult, error)
+}
+
+// ModelBudgetReleaser is an optional extension on ModelBudgetGovernance that
+// releases an in-flight reservation when a call fails, is refused, or is
+// cancelled before RecordUsage runs.
+type ModelBudgetReleaser interface {
+	ReleaseBudgetReservation(ctx context.Context, tenantID, knowledgeBaseID, requestID string)
+}
+
 // turnOutputGuard enforces the B41 hard streaming/tool-loop invariant: once any
 // answer content bytes or tool-call event has been emitted to the SSE stream
 // for a turn, cross-model failover and replay are strictly forbidden.
@@ -136,6 +150,26 @@ func (s *Service) checkModelBudget(ctx context.Context, principal authz.Principa
 	return err
 }
 
+func (s *Service) checkModelBudgetReadOnly(ctx context.Context, principal authz.Principal, knowledgeBaseID, requestID string) error {
+	if s.models == nil {
+		return nil
+	}
+	if ro, ok := s.models.(ModelBudgetReadOnlyChecker); ok {
+		_, err := ro.CheckBudgetReadOnly(ctx, principal.TenantID, knowledgeBaseID, "chat", requestID, principal.SubjectID)
+		return err
+	}
+	return s.checkModelBudget(ctx, principal, knowledgeBaseID, requestID)
+}
+
+func (s *Service) releaseModelBudget(ctx context.Context, tenantID, knowledgeBaseID, requestID string) {
+	if s.models == nil || strings.TrimSpace(requestID) == "" {
+		return
+	}
+	if releaser, ok := s.models.(ModelBudgetReleaser); ok {
+		releaser.ReleaseBudgetReservation(ctx, tenantID, knowledgeBaseID, requestID)
+	}
+}
+
 func (s *Service) recordFallbackAudit(ctx context.Context, principal authz.Principal, knowledgeBaseID, fromModel, toModel, reason, requestID string) {
 	if s.models == nil {
 		return
@@ -186,16 +220,19 @@ func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal
 }
 
 type chatCallContext struct {
-	parentCtx          context.Context
-	principal          authz.Principal
-	knowledgeBaseID    string
-	requestID          string
-	primaryModel       string
-	preFlightFallback  bool
-	candidates         []string
-	guard              *turnOutputGuard
-	allowNoToolsBackup bool
-	onDelta            func(string) error
+	parentCtx              context.Context
+	principal              authz.Principal
+	knowledgeBaseID        string
+	requestID              string
+	primaryModel           string
+	preFlightFallback      bool
+	candidates             []string
+	guard                  *turnOutputGuard
+	allowNoToolsBackup     bool
+	onDelta                func(string) error
+	extraSystemInstruction string
+	temperature            *float64
+	maxTokens              int
 }
 
 // completeWithFallback executes one chat completion across the ordered
@@ -308,6 +345,9 @@ func (s *Service) completeWithFallbackStream(ctx context.Context, call chatCallC
 			"tenant_id", call.principal.TenantID, "knowledge_base_id", call.knowledgeBaseID,
 			"from_model", candidate, "to_model", nextCandidate, "reason", reason)
 		s.recordFallbackAudit(ctx, call.principal, call.knowledgeBaseID, candidate, nextCandidate, reason, call.requestID)
+	}
+	if lastErr != nil {
+		s.releaseModelBudget(context.WithoutCancel(ctx), call.principal.TenantID, call.knowledgeBaseID, call.requestID)
 	}
 	return model.ChatResponse{}, "", lastErr
 }

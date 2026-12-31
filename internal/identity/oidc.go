@@ -16,13 +16,17 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 )
 
 var defaultOIDCGroupClaims = []string{"groups", "roles", "realm_access.roles"}
 
 const (
-	defaultJWKSRefreshCooldown = 30 * time.Second
-	minOIDCRSAModulusBits      = 2048
+	defaultOIDCHTTPTimeout           = 15 * time.Second
+	defaultJWKSRefreshCooldown       = 30 * time.Second
+	oidcClockSkewSeconds       int64 = 30
+	minOIDCRSAModulusBits            = 2048
 )
 
 type oidcDiscoveryFlight struct {
@@ -45,9 +49,12 @@ type OIDCClient struct {
 	roleByGroup map[string]string
 
 	mu              sync.Mutex
+	guardedClient   *http.Client
+	guardedWith     *egress.Guard
 	discovery       *oidcDiscovery
 	discoveryFlight *oidcDiscoveryFlight
 	keys            map[string]*rsa.PublicKey
+	unnamedKeys     []*rsa.PublicKey
 	jwksFlight      *oidcJWKSFlight
 	lastJWKSRefresh time.Time
 	jwksCooldown    time.Duration
@@ -93,12 +100,32 @@ type jwksDocument struct {
 func NewOIDCClient(cfg OIDCOptions) *OIDCClient {
 	return &OIDCClient{
 		cfg:          cfg,
-		client:       &http.Client{Timeout: 15 * time.Second},
 		roleByGroup:  parseGroupRoleMapWith(cfg.GroupRoleMap, normalizeOIDCGroup),
 		keys:         map[string]*rsa.PublicKey{},
 		jwksCooldown: defaultJWKSRefreshCooldown,
 		now:          time.Now,
 	}
+}
+
+func (c *OIDCClient) httpClient() *http.Client {
+	if c == nil {
+		return &http.Client{Timeout: defaultOIDCHTTPTimeout}
+	}
+	if c.client != nil {
+		return c.client
+	}
+	guard := egress.DefaultGuard()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.guardedClient == nil || c.guardedWith != guard {
+		c.guardedWith = guard
+		if guard != nil {
+			c.guardedClient = guard.HTTPClient(defaultOIDCHTTPTimeout)
+		} else {
+			c.guardedClient = &http.Client{Timeout: defaultOIDCHTTPTimeout}
+		}
+	}
+	return c.guardedClient
 }
 
 func (c *OIDCClient) currentTime() time.Time {
@@ -182,7 +209,7 @@ func (c *OIDCClient) Exchange(ctx context.Context, code, verifier, nonce string)
 		return OIDCIdentity{}, err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	response, err := c.client.Do(request)
+	response, err := c.httpClient().Do(request)
 	if err != nil {
 		return OIDCIdentity{}, fmt.Errorf("oidc token exchange: %w", err)
 	}
@@ -223,17 +250,13 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, expectedNonce strin
 	if header.Alg != "RS256" {
 		return OIDCIdentity{}, fmt.Errorf("unsupported id_token algorithm %q", header.Alg)
 	}
-	key, err := c.signingKey(ctx, header.Kid)
-	if err != nil {
-		return OIDCIdentity{}, err
-	}
 	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return OIDCIdentity{}, fmt.Errorf("malformed id_token signature")
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature); err != nil {
-		return OIDCIdentity{}, fmt.Errorf("invalid id_token signature")
+	if err := c.verifyIDTokenSignature(ctx, header.Kid, digest[:], signature); err != nil {
+		return OIDCIdentity{}, err
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
@@ -250,8 +273,28 @@ func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, expectedNonce strin
 	if !audienceContains(claims["aud"], c.cfg.ClientID) {
 		return OIDCIdentity{}, fmt.Errorf("id_token audience mismatch")
 	}
-	if expires, ok := numericClaim(claims["exp"]); !ok || c.currentTime().Unix() >= expires {
+	// Per OIDC Core §3.1.3.7 rules 4-5: require azp when multiple audiences are
+	// present, and whenever azp is present require it to equal client_id.
+	if rawAZP, hasAZP := claims["azp"]; hasAZP {
+		azp, ok := rawAZP.(string)
+		if !ok || azp != c.cfg.ClientID {
+			return OIDCIdentity{}, fmt.Errorf("id_token azp mismatch")
+		}
+	} else if hasMultipleAudiences(claims["aud"]) {
+		return OIDCIdentity{}, fmt.Errorf("id_token with multiple audiences requires azp")
+	}
+	nowUnix := c.currentTime().Unix()
+	if expires, ok := numericClaim(claims["exp"]); !ok || nowUnix >= expires+oidcClockSkewSeconds {
 		return OIDCIdentity{}, fmt.Errorf("id_token expired")
+	}
+	if rawNBF, hasNBF := claims["nbf"]; hasNBF {
+		notBefore, ok := numericClaim(rawNBF)
+		if !ok {
+			return OIDCIdentity{}, fmt.Errorf("id_token nbf claim is invalid")
+		}
+		if nowUnix+oidcClockSkewSeconds < notBefore {
+			return OIDCIdentity{}, fmt.Errorf("id_token not yet valid")
+		}
 	}
 	expectedNonce = strings.TrimSpace(expectedNonce)
 	if expectedNonce == "" {
@@ -292,7 +335,7 @@ func (c *OIDCClient) flightTimeout() time.Duration {
 	if c != nil && c.client != nil && c.client.Timeout > 0 {
 		return c.client.Timeout
 	}
-	return 15 * time.Second
+	return defaultOIDCHTTPTimeout
 }
 
 func (c *OIDCClient) loadDiscovery(ctx context.Context) (oidcDiscovery, error) {
@@ -355,7 +398,7 @@ func (c *OIDCClient) fetchDiscovery(ctx context.Context) (oidcDiscovery, error) 
 	if err != nil {
 		return oidcDiscovery{}, err
 	}
-	response, err := c.client.Do(request)
+	response, err := c.httpClient().Do(request)
 	if err != nil {
 		return oidcDiscovery{}, fmt.Errorf("oidc discovery: %w", err)
 	}
@@ -376,11 +419,88 @@ func (c *OIDCClient) fetchDiscovery(ctx context.Context) (oidcDiscovery, error) 
 	return discovery, nil
 }
 
-func (c *OIDCClient) signingKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+func (c *OIDCClient) verifyIDTokenSignature(ctx context.Context, rawKid string, digest, signature []byte) error {
+	kid := strings.TrimSpace(rawKid)
+	if kid != "" {
+		key, err := c.signingKey(ctx, kid)
+		if err != nil {
+			return err
+		}
+		if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest, signature); err != nil {
+			return fmt.Errorf("invalid id_token signature")
+		}
+		return nil
+	}
+	candidates, refreshed, err := c.unnamedCandidateKeys(ctx, false)
+	if err != nil {
+		return err
+	}
+	for _, key := range candidates {
+		if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest, signature) == nil {
+			return nil
+		}
+	}
+	if !refreshed {
+		candidates, _, err = c.unnamedCandidateKeys(ctx, true)
+		if err == nil {
+			for _, key := range candidates {
+				if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest, signature) == nil {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("invalid id_token signature")
+}
+
+func (c *OIDCClient) unnamedCandidateKeys(ctx context.Context, forceRefresh bool) ([]*rsa.PublicKey, bool, error) {
 	c.mu.Lock()
-	key, ok := c.keys[kid]
+	hasKeys := len(c.keys) > 0 || len(c.unnamedKeys) > 0
 	lastRefresh := c.lastJWKSRefresh
-	hasKeys := len(c.keys) > 0
+	candidates := c.copyUnnamedCandidatesLocked()
+	c.mu.Unlock()
+
+	if !forceRefresh && len(candidates) > 0 {
+		return candidates, false, nil
+	}
+	if hasKeys && !lastRefresh.IsZero() && c.currentTime().Sub(lastRefresh) < c.jwksRefreshCooldown() {
+		if len(candidates) == 0 {
+			return nil, false, fmt.Errorf("id_token signing key %q not found", "")
+		}
+		return candidates, false, nil
+	}
+	if err := c.refreshKeys(ctx); err != nil {
+		return nil, false, err
+	}
+	c.mu.Lock()
+	candidates = c.copyUnnamedCandidatesLocked()
+	c.mu.Unlock()
+	if len(candidates) == 0 {
+		return nil, true, fmt.Errorf("id_token signing key %q not found", "")
+	}
+	return candidates, true, nil
+}
+
+func (c *OIDCClient) copyUnnamedCandidatesLocked() []*rsa.PublicKey {
+	if len(c.unnamedKeys) > 0 {
+		out := make([]*rsa.PublicKey, len(c.unnamedKeys))
+		copy(out, c.unnamedKeys)
+		return out
+	}
+	if len(c.keys) == 1 {
+		for _, key := range c.keys {
+			return []*rsa.PublicKey{key}
+		}
+	}
+	return nil
+}
+
+func (c *OIDCClient) signingKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+	kid = strings.TrimSpace(kid)
+	c.mu.Lock()
+	key, ok := c.lookupKeyLocked(kid)
+	lastRefresh := c.lastJWKSRefresh
+	hasKeys := len(c.keys) > 0 || len(c.unnamedKeys) > 0
 	c.mu.Unlock()
 	if ok {
 		return key, nil
@@ -393,11 +513,27 @@ func (c *OIDCClient) signingKey(ctx context.Context, kid string) (*rsa.PublicKey
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	key, ok = c.keys[kid]
+	key, ok = c.lookupKeyLocked(kid)
 	if !ok {
 		return nil, fmt.Errorf("id_token signing key %q not found", kid)
 	}
 	return key, nil
+}
+
+func (c *OIDCClient) lookupKeyLocked(kid string) (*rsa.PublicKey, bool) {
+	if kid != "" {
+		key, ok := c.keys[kid]
+		return key, ok
+	}
+	if len(c.unnamedKeys) == 1 {
+		return c.unnamedKeys[0], true
+	}
+	if len(c.unnamedKeys) == 0 && len(c.keys) == 1 {
+		for _, key := range c.keys {
+			return key, true
+		}
+	}
+	return nil, false
 }
 
 func (c *OIDCClient) refreshKeys(ctx context.Context) error {
@@ -417,17 +553,22 @@ func (c *OIDCClient) refreshKeys(ctx context.Context) error {
 		go func(f *oidcJWKSFlight) {
 			defer cancel()
 			var (
-				keys map[string]*rsa.PublicKey
-				err  error
+				keys        map[string]*rsa.PublicKey
+				unnamedKeys []*rsa.PublicKey
+				err         error
 			)
 			defer func() {
 				if r := recover(); r != nil && err == nil {
 					err = fmt.Errorf("oidc jwks panic: %v", r)
 				}
 				c.mu.Lock()
-				c.lastJWKSRefresh = c.currentTime()
-				if err == nil && len(keys) > 0 {
+				// Only advance lastJWKSRefresh on a successful JWKS fetch so a
+				// transient outage during key rotation does not lock out logins
+				// for the entire refresh cooldown window.
+				if err == nil && (len(keys) > 0 || len(unnamedKeys) > 0) {
 					c.keys = keys
+					c.unnamedKeys = unnamedKeys
+					c.lastJWKSRefresh = c.currentTime()
 				}
 				if c.jwksFlight == f {
 					c.jwksFlight = nil
@@ -436,7 +577,7 @@ func (c *OIDCClient) refreshKeys(ctx context.Context) error {
 				f.err = err
 				close(f.done)
 			}()
-			keys, err = c.fetchJWKS(fetchCtx)
+			keys, unnamedKeys, err = c.fetchJWKS(fetchCtx)
 		}(flight)
 	}
 	c.mu.Unlock()
@@ -449,28 +590,29 @@ func (c *OIDCClient) refreshKeys(ctx context.Context) error {
 	}
 }
 
-func (c *OIDCClient) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+func (c *OIDCClient) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, []*rsa.PublicKey, error) {
 	discovery, err := c.loadDiscovery(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, discovery.JWKSURI, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	response, err := c.client.Do(request)
+	response, err := c.httpClient().Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("oidc jwks: %w", err)
+		return nil, nil, fmt.Errorf("oidc jwks: %w", err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("oidc jwks returned status %d", response.StatusCode)
+		return nil, nil, fmt.Errorf("oidc jwks returned status %d", response.StatusCode)
 	}
 	var document jwksDocument
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&document); err != nil {
-		return nil, fmt.Errorf("decode oidc jwks: %w", err)
+		return nil, nil, fmt.Errorf("decode oidc jwks: %w", err)
 	}
 	keys := make(map[string]*rsa.PublicKey, len(document.Keys))
+	var unnamed []*rsa.PublicKey
 	for _, item := range document.Keys {
 		if item.Kty != "RSA" || item.N == "" || item.E == "" {
 			continue
@@ -500,12 +642,17 @@ func (c *OIDCClient) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, 
 		if exponent < 3 || exponent%2 == 0 {
 			continue
 		}
-		keys[item.Kid] = &rsa.PublicKey{N: n, E: exponent}
+		pub := &rsa.PublicKey{N: n, E: exponent}
+		if kid := strings.TrimSpace(item.Kid); kid == "" {
+			unnamed = append(unnamed, pub)
+		} else {
+			keys[kid] = pub
+		}
 	}
-	if len(keys) == 0 {
-		return nil, fmt.Errorf("oidc jwks contains no RSA signing keys")
+	if len(keys) == 0 && len(unnamed) == 0 {
+		return nil, nil, fmt.Errorf("oidc jwks contains no RSA signing keys")
 	}
-	return keys, nil
+	return keys, unnamed, nil
 }
 
 func audienceContains(value any, expected string) bool {
@@ -520,6 +667,11 @@ func audienceContains(value any, expected string) bool {
 		}
 	}
 	return false
+}
+
+func hasMultipleAudiences(value any) bool {
+	items, ok := value.([]any)
+	return ok && len(items) > 1
 }
 
 func stringClaim(claims map[string]any, name string) string {

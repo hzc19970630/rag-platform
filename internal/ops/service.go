@@ -19,12 +19,14 @@ type Snapshot struct {
 	ModelErrors24h   int64                       `json:"modelErrors24h"`
 	DeadLetters      map[string]int64            `json:"deadLetters"`
 	OutboxBacklog    int64                       `json:"outboxBacklog"`
+	OutboxParked     int64                       `json:"outboxParked"`
 }
 
 // PlatformSnapshot is the deployment-wide view used by the worker's Prometheus
 // gauges. It never carries tenant payloads, only counts and an age.
 type PlatformSnapshot struct {
 	OutboxBacklog                  int64   `json:"outboxBacklog"`
+	OutboxParked                   int64   `json:"outboxParked"`
 	InboxExpiredLeases             int64   `json:"inboxExpiredLeases"`
 	ProjectionPendingRuns          int64   `json:"projectionPendingRuns"`
 	ProjectionOldestPendingSeconds float64 `json:"projectionOldestPendingSeconds"`

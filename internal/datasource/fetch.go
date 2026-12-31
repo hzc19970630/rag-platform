@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 )
 
 const (
@@ -28,6 +29,9 @@ const (
 	maxManifestItem = 10000
 	maxRetry        = 3
 	limiterIdleTTL  = 30 * time.Minute
+
+	SyncModeFull        = "full"
+	SyncModeIncremental = "incremental"
 )
 
 var (
@@ -77,6 +81,7 @@ type Manifest struct {
 	DefaultACL         *SourceACL     `json:"defaultAcl,omitempty"`
 	Truncated          bool           `json:"truncated,omitempty"`
 	NextCursor         string         `json:"nextCursor,omitempty"`
+	SyncMode           string         `json:"syncMode,omitempty"`
 }
 
 type RemoteFile struct {
@@ -171,6 +176,9 @@ func NewFetcher(options FetchOptions) *Fetcher {
 			}
 			if request.URL.Scheme != "http" && request.URL.Scheme != "https" {
 				return fmt.Errorf("%w: redirect scheme must be http or https", errSecurityRejected)
+			}
+			if err := checkEgressURL(request.Context(), request.URL.String(), options.AllowPrivateNetworks); err != nil {
+				return err
 			}
 			return nil
 		},
@@ -277,6 +285,7 @@ func (f *Fetcher) FetchManifest(ctx context.Context, connectorID string, manifes
 		item.ACL = normalizeSourceACL(item.ACL)
 	}
 	manifest.DefaultACL = normalizeSourceACL(manifest.DefaultACL)
+	manifest.SyncMode = strings.ToLower(strings.TrimSpace(manifest.SyncMode))
 	return manifest, manifestHash(manifest), nil
 }
 
@@ -327,6 +336,9 @@ func (f *Fetcher) DoRequest(ctx context.Context, connectorID, method, rawURL str
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
 		return nil, "", 0, fmt.Errorf("remote URL is invalid")
 	}
+	if err := checkEgressURL(ctx, parsed.String(), f.allowPrivate); err != nil {
+		return nil, "", 0, fmt.Errorf("remote request failed: %w", err)
+	}
 	if maxBytes <= 0 {
 		maxBytes = f.maxManifest
 	}
@@ -375,7 +387,7 @@ func (f *Fetcher) DoRequest(ctx context.Context, connectorID, method, rawURL str
 		}
 		response, err := f.client.Do(request)
 		if err != nil {
-			if errors.Is(err, errSecurityRejected) {
+			if errors.Is(err, errSecurityRejected) || errors.Is(err, apperror.ErrEgressDenied) {
 				return nil, "", 0, fmt.Errorf("remote request failed: %w", err)
 			}
 			if ctx.Err() != nil {
@@ -523,6 +535,47 @@ func (r *rateLimiter) wait(ctx context.Context) error {
 	}
 }
 
+// checkEgressURL evaluates rawURL against the process-wide egress.DefaultGuard
+// when configured. Cloud metadata targets, explicit host allowlists, HTTPS
+// requirements, and tenant narrowing rules are always enforced; when
+// allowPrivate is true (dev/test FetchOptions.AllowPrivateNetworks or internal
+// operator plugin sidecars) and no allowlist or HTTPS rule is active, bare
+// private/loopback IP rejections are deferred to ssrfGuard so local test
+// servers and internal sidecars keep working.
+func checkEgressURL(ctx context.Context, rawURL string, allowPrivate bool) error {
+	eg := egress.DefaultGuard()
+	if eg == nil {
+		return nil
+	}
+	if allowPrivate {
+		policy, err := eg.EffectivePolicy(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errSecurityRejected, err)
+		}
+		if policy == nil || policy.Mode() == egress.ModeOff {
+			return nil
+		}
+		if !policy.HasAllowlist() && !policy.RequireHTTPS() && policy.DenyPrivateIPs() {
+			if parsed, parseErr := url.Parse(strings.TrimSpace(rawURL)); parseErr == nil {
+				host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+				if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+					return nil
+				}
+				if addr, ipErr := netip.ParseAddr(host); ipErr == nil && addr.Zone() == "" {
+					ipSlice := addr.AsSlice()
+					if blockedIP(ipSlice) && !isConnectorMetadataIP(ipSlice) {
+						return nil
+					}
+				}
+			}
+		}
+	}
+	if _, err := eg.ValidateURL(ctx, rawURL); err != nil {
+		return fmt.Errorf("%w: %w", errSecurityRejected, err)
+	}
+	return nil
+}
+
 // ssrfGuard validates the address that will actually be dialed. Resolving name
 // to addresses and then dialing one of those addresses prevents a DNS-rebinding
 // host from passing validation with a public IP and then connecting to a
@@ -540,6 +593,8 @@ var connectorMetadataPrefixes = []netip.Prefix{
 
 var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 var nat64LocalUsePrefix = netip.MustParsePrefix("64:ff9b:1::/48")
+var sixToFourPrefix = netip.MustParsePrefix("2002::/16")
+var teredoPrefix = netip.MustParsePrefix("2001:0000::/32")
 
 var extraBlockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("127.0.0.0/8"),
@@ -548,9 +603,12 @@ var extraBlockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
+	nat64WellKnownPrefix,
+	nat64LocalUsePrefix,
+	sixToFourPrefix,
+	teredoPrefix,
 }
 
 func isConnectorMetadataIP(ip net.IP) bool {
@@ -588,6 +646,25 @@ func isConnectorMetadataIP(ip net.IP) bool {
 					if prefix.Contains(embedded) {
 						return true
 					}
+				}
+			}
+		}
+		// RFC 3056 6to4 (2002::/16) embeds the IPv4 address in bytes 2..5.
+		if sixToFourPrefix.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{raw[2], raw[3], raw[4], raw[5]})
+			for _, prefix := range connectorMetadataPrefixes {
+				if prefix.Contains(embedded) {
+					return true
+				}
+			}
+		}
+		// RFC 4380 Teredo (2001:0000::/32) embeds the obfuscated IPv4 address in
+		// bytes 12..15 (XOR 0xff).
+		if teredoPrefix.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{^raw[12], ^raw[13], ^raw[14], ^raw[15]})
+			for _, prefix := range connectorMetadataPrefixes {
+				if prefix.Contains(embedded) {
+					return true
 				}
 			}
 		}

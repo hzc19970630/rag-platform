@@ -79,7 +79,7 @@ func TestOperationsRoutesDoNotCrossTenantBoundaries(t *testing.T) {
 	}
 
 	identityService, err := identity.NewService(db, identity.AuthOptions{
-		SigningKeys: []string{"test:secret"}, ActiveKeyID: "test", SessionTTLSeconds: 3600,
+		SigningKeys: []string{"test:secret"}, ActiveKeyID: "test", SessionTTLSeconds: 3600, DevAuthEnabled: true,
 	})
 	if err != nil {
 		t.Fatalf("identity service: %v", err)

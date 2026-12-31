@@ -7,6 +7,7 @@ package evidenceindex
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -57,6 +58,8 @@ func validateEmbeddingRecords(records []ports.EmbeddingRecord) error {
 	return nil
 }
 
+const embeddingInsertBatchSize = 250
+
 func writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.EmbeddingRecord, now time.Time) error {
 	if versionID != "" {
 		// Fence the write: a replacement may have cancelled the version
@@ -72,6 +75,34 @@ func writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.E
 		}
 		if status == "" || status == ports.StatusCancelled {
 			return apperror.ErrVersionSuperseded
+		}
+	}
+	chunkIDs := make([]string, 0, len(records))
+	seenChunkIDs := make(map[string]struct{}, len(records))
+	for _, record := range records {
+		if _, exists := seenChunkIDs[record.ChunkID]; !exists {
+			seenChunkIDs[record.ChunkID] = struct{}{}
+			chunkIDs = append(chunkIDs, record.ChunkID)
+		}
+	}
+	type chunkScope struct {
+		ID              string
+		TenantID        string
+		KnowledgeBaseID string
+	}
+	scopes := make(map[string]chunkScope, len(chunkIDs))
+	for start := 0; start < len(chunkIDs); start += embeddingInsertBatchSize {
+		end := min(start+embeddingInsertBatchSize, len(chunkIDs))
+		var rows []chunkScope
+		scopeQuery := tx.Table("chunks").Select("id, tenant_id, knowledge_base_id").Where("id IN ?", chunkIDs[start:end])
+		if versionID != "" {
+			scopeQuery = scopeQuery.Where("document_version_id = ?", versionID)
+		}
+		if err := scopeQuery.Find(&rows).Error; err != nil {
+			return fmt.Errorf("load chunk scopes: %w", err)
+		}
+		for _, row := range rows {
+			scopes[row.ID] = row
 		}
 	}
 	for _, record := range records {
@@ -94,22 +125,26 @@ func writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.E
 		if result.RowsAffected == 0 {
 			return fmt.Errorf("chunk %s is not part of version %s", record.ChunkID, versionID)
 		}
-		// Dual-write the variant row during the transition. Search reads the
-		// variant table; the legacy column keeps a rolling deployment and
-		// the migration rollback path readable.
-		if err := tx.Exec(
-			`INSERT INTO chunk_embeddings (chunk_id, tenant_id, knowledge_base_id, model, dimension, embedding, created_at, updated_at)
-			 SELECT id, tenant_id, knowledge_base_id, ?, ?, ?::halfvec, ?, ? FROM chunks WHERE id = ?
-			 ON CONFLICT (chunk_id, model) DO UPDATE SET
-			   tenant_id = EXCLUDED.tenant_id,
-			   knowledge_base_id = EXCLUDED.knowledge_base_id,
-			   dimension = EXCLUDED.dimension,
-			   embedding = EXCLUDED.embedding,
-			   updated_at = EXCLUDED.updated_at`,
-			model, len(record.Vector), vecutil.Literal(record.Vector), now, now, record.ChunkID,
-		).Error; err != nil {
-			return fmt.Errorf("store embedding variant for chunk %s: %w", record.ChunkID, err)
+	}
+	// Dual-write the variant rows in multi-row batches during the transition.
+	// Search reads the variant table; the legacy column keeps a rolling
+	// deployment and the migration rollback path readable.
+	variants := make([]VariantRecord, 0, len(records))
+	for _, record := range records {
+		scope, ok := scopes[record.ChunkID]
+		if !ok {
+			return fmt.Errorf("chunk %s is not part of version %s", record.ChunkID, versionID)
 		}
+		variants = append(variants, VariantRecord{
+			ChunkID:         record.ChunkID,
+			TenantID:        scope.TenantID,
+			KnowledgeBaseID: scope.KnowledgeBaseID,
+			Dimension:       len(record.Vector),
+			Vector:          record.Vector,
+		})
+	}
+	if err := upsertChunkEmbeddingsTx(tx, model, variants, now); err != nil {
+		return err
 	}
 	if versionID == "" {
 		return nil
@@ -122,6 +157,60 @@ func writeChunkVectorsTx(tx *gorm.DB, versionID, model string, records []ports.E
 	}
 	if result.RowsAffected == 0 {
 		return apperror.ErrVersionSuperseded
+	}
+	return nil
+}
+
+// upsertChunkEmbeddingsTx executes batched multi-row INSERT ... ON CONFLICT
+// upserts into chunk_embeddings so writing N chunk vectors issues ceil(N/250)
+// SQL statements instead of N statements. Duplicate ChunkIDs within a batch are
+// deduplicated (last-write-wins) so PostgreSQL never rejects the statement.
+func upsertChunkEmbeddingsTx(tx *gorm.DB, model string, records []VariantRecord, now time.Time) error {
+	if len(records) == 0 {
+		return nil
+	}
+	deduped := make([]VariantRecord, 0, len(records))
+	indexByChunk := make(map[string]int, len(records))
+	for _, record := range records {
+		if pos, exists := indexByChunk[record.ChunkID]; exists {
+			deduped[pos] = record
+			continue
+		}
+		indexByChunk[record.ChunkID] = len(deduped)
+		deduped = append(deduped, record)
+	}
+	for start := 0; start < len(deduped); start += embeddingInsertBatchSize {
+		end := min(start+embeddingInsertBatchSize, len(deduped))
+		batch := deduped[start:end]
+		var sqlBuilder strings.Builder
+		sqlBuilder.Grow(256 + len(batch)*40)
+		sqlBuilder.WriteString(`INSERT INTO chunk_embeddings (chunk_id, tenant_id, knowledge_base_id, model, dimension, embedding, created_at, updated_at) VALUES `)
+		args := make([]any, 0, len(batch)*8)
+		for i, record := range batch {
+			if i > 0 {
+				sqlBuilder.WriteString(", ")
+			}
+			sqlBuilder.WriteString("(?, ?, ?, ?, ?, ?::halfvec, ?, ?)")
+			args = append(args,
+				record.ChunkID,
+				record.TenantID,
+				record.KnowledgeBaseID,
+				model,
+				record.Dimension,
+				vecutil.Literal(record.Vector),
+				now,
+				now,
+			)
+		}
+		sqlBuilder.WriteString(` ON CONFLICT (chunk_id, model) DO UPDATE SET
+			tenant_id = EXCLUDED.tenant_id,
+			knowledge_base_id = EXCLUDED.knowledge_base_id,
+			dimension = EXCLUDED.dimension,
+			embedding = EXCLUDED.embedding,
+			updated_at = EXCLUDED.updated_at`)
+		if err := tx.Exec(sqlBuilder.String(), args...).Error; err != nil {
+			return fmt.Errorf("write embedding variants batch (%d rows): %w", len(batch), err)
+		}
 	}
 	return nil
 }
@@ -159,33 +248,19 @@ type VariantRecord struct {
 	Vector          []float32
 }
 
-// WriteVariants upserts target-space vectors without touching the legacy chunk
-// columns, so the source space stays searchable until cutover.
+// WriteVariants upserts target-space vectors in multi-row batches without
+// touching the legacy chunk columns, so the source space stays searchable
+// until cutover.
 func (w *Writer) WriteVariants(ctx context.Context, model string, records []VariantRecord) error {
 	if len(records) == 0 {
 		return nil
 	}
-	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		now := time.Now()
-		for _, record := range records {
-			if len(record.Vector) == 0 || len(record.Vector) != record.Dimension {
-				return fmt.Errorf("chunk %s has an invalid variant vector", record.ChunkID)
-			}
-			if err := tx.Exec(
-				`INSERT INTO chunk_embeddings (chunk_id, tenant_id, knowledge_base_id, model, dimension, embedding, created_at, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?::halfvec, ?, ?)
-				 ON CONFLICT (chunk_id, model) DO UPDATE SET
-				   tenant_id = EXCLUDED.tenant_id,
-				   knowledge_base_id = EXCLUDED.knowledge_base_id,
-				   dimension = EXCLUDED.dimension,
-				   embedding = EXCLUDED.embedding,
-				   updated_at = EXCLUDED.updated_at`,
-				record.ChunkID, record.TenantID, record.KnowledgeBaseID, model, record.Dimension,
-				vecutil.Literal(record.Vector), now, now,
-			).Error; err != nil {
-				return fmt.Errorf("write embedding variant for chunk %s: %w", record.ChunkID, err)
-			}
+	for _, record := range records {
+		if len(record.Vector) == 0 || len(record.Vector) != record.Dimension {
+			return fmt.Errorf("chunk %s has an invalid variant vector", record.ChunkID)
 		}
-		return nil
+	}
+	return w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return upsertChunkEmbeddingsTx(tx, model, records, time.Now())
 	})
 }

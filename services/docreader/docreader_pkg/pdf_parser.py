@@ -4,6 +4,7 @@ import re
 import tempfile
 
 from pypdf import PdfReader
+from pypdf.errors import FileNotDecryptedError
 
 from . import shared as _shared
 from .shared import (
@@ -119,6 +120,18 @@ def _is_scanned_pdf_page(page, plain_text):
     return len(compact) < SCANNED_PAGE_MAX_TEXT_CHARS and _page_has_large_image(page)
 
 
+def _ensure_pdf_decrypted(reader):
+    """Detect password-protected PDFs and raise terminal ValueError('encrypted_document')."""
+    if not getattr(reader, "is_encrypted", False):
+        return
+    try:
+        decrypted = reader.decrypt("")
+    except Exception as error:  # noqa: BLE001
+        raise ValueError("encrypted_document") from error
+    if not decrypted:
+        raise ValueError("encrypted_document")
+
+
 def _open_pdf_reader(source):
     """Open a PdfReader streaming directly from disk when source is path-backed.
 
@@ -130,19 +143,30 @@ def _open_pdf_reader(source):
     if path is not None:
         handle = open(path, "rb")
         try:
-            return PdfReader(handle), handle
+            reader = PdfReader(handle)
+            _ensure_pdf_decrypted(reader)
+            return reader, handle
+        except FileNotDecryptedError as error:
+            handle.close()
+            raise ValueError("encrypted_document") from error
         except Exception:
             handle.close()
             raise
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        return PdfReader(io.BytesIO(source)), None
-    if isinstance(source, io.BytesIO):
-        source.seek(0)
-        return PdfReader(source), None
-    if hasattr(source, "read") and hasattr(source, "seek"):
-        source.seek(0)
-        return PdfReader(source), None
-    return PdfReader(io.BytesIO(_shared._source_bytes(source))), None
+    try:
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            reader = PdfReader(io.BytesIO(source))
+        elif isinstance(source, io.BytesIO):
+            source.seek(0)
+            reader = PdfReader(source)
+        elif hasattr(source, "read") and hasattr(source, "seek"):
+            source.seek(0)
+            reader = PdfReader(source)
+        else:
+            reader = PdfReader(io.BytesIO(_shared._source_bytes(source)))
+        _ensure_pdf_decrypted(reader)
+        return reader, None
+    except FileNotDecryptedError as error:
+        raise ValueError("encrypted_document") from error
 
 
 class _PdfPageRenderer:
@@ -181,10 +205,15 @@ class _PdfPageRenderer:
         if self._document is None:
             if not self.available():
                 raise ValueError("render_failed")
-            if self._disk_path is not None:
-                self._document = _shared.pypdfium2.PdfDocument(self._disk_path)
-            else:
-                self._document = _shared.pypdfium2.PdfDocument(_shared._source_bytes(self._source))
+            try:
+                if self._disk_path is not None:
+                    self._document = _shared.pypdfium2.PdfDocument(self._disk_path)
+                else:
+                    self._document = _shared.pypdfium2.PdfDocument(_shared._source_bytes(self._source))
+            except Exception as error:  # noqa: BLE001
+                if "password" in str(error).lower():
+                    raise ValueError("encrypted_document") from error
+                raise
         return self._document
 
     def inspect_page_count(self):
@@ -521,7 +550,10 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
     max_pages = max(1, int(getattr(_shared, "MAX_PDF_PAGES", 2000)))
     pages_truncated = False
     try:
-        total_pdf_pages = len(reader.pages)
+        try:
+            total_pdf_pages = len(reader.pages)
+        except FileNotDecryptedError as error:
+            raise ValueError("encrypted_document") from error
         with _PdfPageRenderer(source) as renderer:
             for page_index, page in enumerate(reader.pages):
                 if page_index >= max_pages:
@@ -530,7 +562,10 @@ def parse_pdf(source, ocr_sink=None, row_sink=None):
                 if len(blocks) >= MAX_TOTAL_BLOCKS:
                     break
                 page_number = page_index + 1
-                plain_text = (page.extract_text() or "").strip()
+                try:
+                    plain_text = (page.extract_text() or "").strip()
+                except FileNotDecryptedError as error:
+                    raise ValueError("encrypted_document") from error
                 if plain_text and not _is_scanned_pdf_page(page, plain_text):
                     try:
                         layout_text = page.extract_text(extraction_mode="layout") or ""
@@ -635,6 +670,8 @@ def render_pdf_page(source, target_page, purpose="preview"):
             except TimeoutError:
                 raise
             except Exception as error:  # noqa: BLE001
+                if "password" in str(error).lower():
+                    raise ValueError("encrypted_document") from error
                 raise ValueError("render_failed") from error
             if target_page > total_pages:
                 raise ValueError("page_out_of_range")
@@ -645,6 +682,8 @@ def render_pdf_page(source, target_page, purpose="preview"):
             except TimeoutError:
                 raise
             except Exception as error:  # noqa: BLE001
+                if "password" in str(error).lower():
+                    raise ValueError("encrypted_document") from error
                 raise ValueError("render_failed") from error
             return total_pages, [{
                 "page_number": target_page, "mime_type": "image/jpeg", "content": jpeg,

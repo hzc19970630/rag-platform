@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
+	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
@@ -229,6 +231,17 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 	// idempotent because both Postgres and external IndexVersion accept
 	// EVIDENCE_READY chunks.
 	if err := w.indexWriter.IndexVersion(tenantdb.WithTenant(ctx, version.TenantID), version.ID); err != nil {
+		slog.Warn("external_index_version_failed",
+			"tenant_id", version.TenantID,
+			"knowledge_base_id", version.KnowledgeBaseID,
+			"document_id", version.DocumentID,
+			"document_version_id", version.ID,
+			"pipeline_run_id", task.PipelineRunID,
+			"error", err,
+		)
+		if w.metrics != nil {
+			w.metrics.Inc("ingestion_external_index_errors_total", metrics.Labels("stage", StageIndex, "op", "index_version"))
+		}
 		return fmt.Errorf("keyword_index_error: %w", err)
 	}
 	w.triggerProjection(ctx, version.TenantID, version.KnowledgeBaseID, packageID, knowledgeBase.ACLVersion)

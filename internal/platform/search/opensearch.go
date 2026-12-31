@@ -166,6 +166,19 @@ func (s *OpenSearchSearcher) ChunksIndex() string { return s.chunksIndex }
 // KnowledgeIndex returns the validated knowledge index name.
 func (s *OpenSearchSearcher) KnowledgeIndex() string { return s.knowledgeIndex }
 
+// CloseIdleConnections releases idle HTTP connections held by the OpenSearch client.
+func (s *OpenSearchSearcher) CloseIdleConnections() {
+	if s != nil && s.client != nil {
+		s.client.CloseIdleConnections()
+	}
+}
+
+// Close implements io.Closer by releasing idle HTTP connections.
+func (s *OpenSearchSearcher) Close() error {
+	s.CloseIdleConnections()
+	return nil
+}
+
 func normalizeOpenSearchEndpoints(raw []string) ([]string, error) {
 	endpoints := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
@@ -808,6 +821,51 @@ func (s *OpenSearchSearcher) DeleteDocumentVersion(ctx context.Context, tenantID
 	}
 	if len(parsed.Failures) > 0 {
 		return fmt.Errorf("opensearch delete version %s had %d failure(s)", versionID, len(parsed.Failures))
+	}
+	return nil
+}
+
+// DeleteKnowledgeRecords deletes published wiki page documents for (tenantID, pageIDs)
+// from `<prefix>_knowledge` using `_delete_by_query`. TenantID is strictly required
+// so cross-tenant deletion is impossible.
+func (s *OpenSearchSearcher) DeleteKnowledgeRecords(ctx context.Context, tenantID string, pageIDs []string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return fmt.Errorf("opensearch delete knowledge records: tenant id is required")
+	}
+	ids := uniqueNonEmptyStrings(pageIDs)
+	if len(ids) == 0 {
+		return nil
+	}
+	for start := 0; start < len(ids); start += maxOpenSearchTermsBatch {
+		end := min(start+maxOpenSearchTermsBatch, len(ids))
+		payload, err := json.Marshal(map[string]any{
+			"query": map[string]any{
+				"bool": map[string]any{
+					"filter": []map[string]any{
+						{"term": map[string]any{"tenant_id": tenantID}},
+						{"terms": map[string]any{"page_id": ids[start:end]}},
+					},
+				},
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("encode opensearch delete knowledge records: %w", err)
+		}
+		respBytes, err := s.doJSON(ctx, http.MethodPost, "/"+s.knowledgeIndex+"/_delete_by_query?conflicts=proceed", "application/json", payload, true)
+		if err != nil {
+			return fmt.Errorf("opensearch delete knowledge records: %w", err)
+		}
+		if len(respBytes) == 0 {
+			continue
+		}
+		var parsed openSearchDeleteByQueryResponse
+		if err := json.Unmarshal(respBytes, &parsed); err != nil {
+			return fmt.Errorf("decode opensearch delete knowledge response: %w", err)
+		}
+		if len(parsed.Failures) > 0 {
+			return fmt.Errorf("opensearch delete knowledge records had %d failure(s)", len(parsed.Failures))
+		}
 	}
 	return nil
 }

@@ -932,3 +932,52 @@ func TestVaultTransitStartupNeedsRotationAnd403NegativeCacheRecovery(t *testing.
 		t.Fatalf("expected 2 metadata probes (initial 403 + recovery), got %d", reads)
 	}
 }
+
+func TestKeyManagerRequireTLSRejectsPlaintextHTTP(t *testing.T) {
+	// Vault KMS with RequireTLS=true rejects http:// and accepts https://.
+	if _, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  "http://vault.internal:8200",
+		VaultToken: "tok",
+		VaultKey:   "rag-kek",
+		RequireTLS: true,
+	}); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("Vault KMS http:// with RequireTLS=true = %v, want https:// error", err)
+	}
+	if km, err := NewKeyManager(KMSOptions{
+		Provider:   KMSProviderVault,
+		VaultAddr:  "https://vault.internal:8200",
+		VaultToken: "tok",
+		VaultKey:   "rag-kek",
+		RequireTLS: true,
+	}); err != nil || km == nil {
+		t.Fatalf("Vault KMS https:// with RequireTLS=true failed: %v", err)
+	}
+
+	// HTTP KMS with RequireTLS=true rejects http:// and accepts https://.
+	if _, err := NewKeyManager(KMSOptions{
+		Provider:     KMSProviderHTTP,
+		HTTPEndpoint: "http://kms.internal:8080",
+		KeyID:        "kms-v1",
+		RequireTLS:   true,
+	}); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("HTTP KMS http:// with RequireTLS=true = %v, want https:// error", err)
+	}
+	if km, err := NewKeyManager(KMSOptions{
+		Provider:     KMSProviderHTTP,
+		HTTPEndpoint: "https://kms.internal:8080",
+		KeyID:        "kms-v1",
+		RequireTLS:   true,
+	}); err != nil || km == nil {
+		t.Fatalf("HTTP KMS https:// with RequireTLS=true failed: %v", err)
+	}
+
+	// Unsupported scheme is always rejected even with RequireTLS=false.
+	if _, err := NewKeyManager(KMSOptions{
+		Provider:     KMSProviderHTTP,
+		HTTPEndpoint: "ftp://kms.internal:21",
+		KeyID:        "kms-v1",
+	}); err == nil {
+		t.Fatal("expected ftp:// KMS endpoint to be rejected")
+	}
+}

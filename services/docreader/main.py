@@ -906,6 +906,12 @@ def serve():
             # streaming memory footprint.
             ("grpc.max_receive_message_length", 128 * 1024 * 1024),
             ("grpc.max_send_message_length", 128 * 1024 * 1024),
+            # Match the Go client's 30s keepalive pings with PermitWithoutStream
+            # so headless-Service round_robin connections stay healthy without
+            # triggering ENHANCE_YOUR_CALM / too_many_pings.
+            ("grpc.keepalive_permit_without_calls", 1),
+            ("grpc.http2.min_recv_ping_interval_without_data_ms", 15000),
+            ("grpc.http2.max_pings_without_data", 0),
         ],
     )
     docreader_pb2_grpc.add_DocumentReaderServicer_to_server(Reader(), server)

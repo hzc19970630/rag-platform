@@ -94,7 +94,7 @@ func (s *PostgresFTSSearcher) SearchKeyword(ctx context.Context, request ports.R
 	if s.db == nil {
 		return nil, fmt.Errorf("postgres_fts recall: database is not configured")
 	}
-	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", kbIDs, request.Scope)
+	folderClause, folderArgs, denyAll := FolderSQLFilter("d", kbIDs, request.Scope)
 	if denyAll {
 		return nil, nil
 	}
@@ -271,14 +271,30 @@ func extractFTSTerms(query string) (latinTerms, cjkTerms []string) {
 			if !addCJK(segment) {
 				break
 			}
-			for _, bigram := range cjk.Bigrams(segment) {
-				if !addCJK(bigram) {
+			for _, trigram := range cjkTrigrams(segment) {
+				if !addCJK(trigram) {
 					break
 				}
 			}
 		}
 	}
 	return latinTerms, cjkTerms
+}
+
+// cjkTrigrams returns every 3-rune sliding window over value. PostgreSQL
+// pg_trgm requires >=3 characters to extract at least one trigram for GIN
+// index lookups (migration 0064); 2-char LIKE patterns yield 0 trigrams and
+// disable the GIN index for the entire OR disjunction.
+func cjkTrigrams(value string) []string {
+	runes := []rune(value)
+	if len(runes) < 3 {
+		return nil
+	}
+	result := make([]string, 0, len(runes)-2)
+	for i := 0; i+3 <= len(runes); i++ {
+		result = append(result, string(runes[i:i+3]))
+	}
+	return result
 }
 
 // splitScriptRuns splits a mixed token into contiguous CJK vs non-CJK runs so
@@ -322,21 +338,27 @@ const maxPostgresFTSCJKTerms = 16
 
 // boundFTSCJKTerms caps the number of CJK LIKE predicates emitted into SQL
 // so long CJK queries do not evaluate 64 redundant substring scans per row.
-// Whole CJK runs (> 2 runes, 2x weight) are kept first, followed by evenly
-// distributed bigrams spanning the query.
+// Whole CJK runs (> 3 runes, 2x weight) are kept first, followed by evenly
+// distributed 3-char pg_trgm-indexable trigrams, then strictly short (<=2 rune)
+// terms.
 func boundFTSCJKTerms(cjkTerms []string, limit int) []string {
 	if limit <= 0 || len(cjkTerms) <= limit {
 		return cjkTerms
 	}
 	var (
-		runs    []string
-		bigrams []string
+		runs     []string
+		trigrams []string
+		shorts   []string
 	)
 	for _, term := range cjkTerms {
-		if utf8.RuneCountInString(term) > 2 {
+		n := utf8.RuneCountInString(term)
+		switch {
+		case n > 3:
 			runs = append(runs, term)
-		} else {
-			bigrams = append(bigrams, term)
+		case n == 3:
+			trigrams = append(trigrams, term)
+		default:
+			shorts = append(shorts, term)
 		}
 	}
 	selected := make([]string, 0, limit)
@@ -354,19 +376,24 @@ func boundFTSCJKTerms(cjkTerms []string, limit int) []string {
 	for _, run := range runs {
 		add(run)
 	}
-	remaining := limit - len(selected)
-	if remaining > 0 && len(bigrams) > 0 {
-		if len(bigrams) <= remaining {
-			for _, bg := range bigrams {
-				add(bg)
+	addSpread := func(items []string) {
+		remaining := limit - len(selected)
+		if remaining <= 0 || len(items) == 0 {
+			return
+		}
+		if len(items) <= remaining {
+			for _, item := range items {
+				add(item)
 			}
-		} else {
-			for i := 0; i < remaining; i++ {
-				idx := (i * len(bigrams)) / remaining
-				add(bigrams[idx])
-			}
+			return
+		}
+		for i := 0; i < remaining; i++ {
+			idx := (i * len(items)) / remaining
+			add(items[idx])
 		}
 	}
+	addSpread(trigrams)
+	addSpread(shorts)
 	return selected
 }
 
@@ -407,18 +434,38 @@ func buildFTSScoreAndMatch(contentCol string, latinTerms, cjkTerms []string) (sc
 	}
 
 	if len(cjkTerms) > 0 {
+		var indexableCJK, shortCJK []string
+		for _, term := range cjkTerms {
+			if utf8.RuneCountInString(term) >= 3 {
+				indexableCJK = append(indexableCJK, term)
+			} else {
+				shortCJK = append(shortCJK, term)
+			}
+		}
+		// Keep pg_trgm GIN index active: whenever any >=3-rune CJK term exists,
+		// emit ONLY >=3-rune patterns into the WHERE OR disjunction so a 2-char
+		// LIKE cannot force a full-table Seq Scan. Fall back to 2-char LIKE in
+		// WHERE only when the CJK query has strictly <3-rune segments (e.g. "预算").
+		matchCJK := indexableCJK
+		if len(matchCJK) == 0 {
+			matchCJK = shortCJK
+		}
+
 		cjkCaseParts := make([]string, 0, len(cjkTerms))
 		totalWeight := 0.0
 		for _, term := range cjkTerms {
+			n := utf8.RuneCountInString(term)
 			weight := 1.0
-			if utf8.RuneCountInString(term) > 2 {
+			if n > 3 || (n == 3 && len(shortCJK) > 0) {
 				weight = 2.0
 			}
 			totalWeight += weight
 			pattern := escapeLikeContains(term)
 			cjkCaseParts = append(cjkCaseParts, fmt.Sprintf(`CASE WHEN lower(%s) LIKE ? ESCAPE '\' THEN %.1f ELSE 0.0 END`, contentCol, weight))
 			scoreArgs = append(scoreArgs, pattern)
-
+		}
+		for _, term := range matchCJK {
+			pattern := escapeLikeContains(term)
 			matchParts = append(matchParts, fmt.Sprintf(`lower(%s) LIKE ? ESCAPE '\'`, contentCol))
 			matchArgs = append(matchArgs, pattern)
 		}

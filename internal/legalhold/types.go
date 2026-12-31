@@ -45,11 +45,12 @@ type ExportPublisher interface {
 }
 
 type Options struct {
-	DownloadSigningKey string
-	DownloadTTL        time.Duration
-	ExportTTL          time.Duration
-	DefaultRetDays     int
-	MaxExportDocs      int
+	DownloadSigningKey                string
+	RequireExplicitDownloadSigningKey bool
+	DownloadTTL                       time.Duration
+	ExportTTL                         time.Duration
+	DefaultRetDays                    int
+	MaxExportDocs                     int
 }
 
 type CreateHoldInput struct {

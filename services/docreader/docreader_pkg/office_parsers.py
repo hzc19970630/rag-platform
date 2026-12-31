@@ -421,10 +421,11 @@ def _smartart_text(archive, part):
     return " / ".join(texts)
 
 
-def _pptx_media_blocks(archive, part, page, heading, stem, state):
+def _pptx_media_blocks(archive, part, page, heading, stem, state, relationships=None):
     """Chart/SmartArt text for one slide plus skipped-chart accounting."""
     blocks = []
-    relationships = _relationships(archive, part, posixpath.dirname(part))
+    if relationships is None:
+        relationships = _relationships(archive, part, posixpath.dirname(part))
     for rel_type, target in relationships.values():
         if rel_type.endswith("/chart"):
             if target in state["seen"]:
@@ -512,19 +513,27 @@ def _shape_name(shape):
     return node.attrib.get("name", "") if node is not None else ""
 
 
-def _layout_title_placeholders(archive, slide_part):
-    directory, name = posixpath.split(slide_part)
-    rels_name = posixpath.join(directory, "_rels", name + ".rels")
-    if not archive.has(rels_name):
-        return set()
-    root = archive.read_xml(rels_name)
+def _layout_title_placeholders(archive, slide_part, relationships=None, layout_cache=None):
     layout_part = ""
-    for rel in root.findall(f"{{{NS_PKG_REL}}}Relationship"):
-        if rel.attrib.get("Type", "").endswith("/slideLayout"):
-            layout_part = _resolve_target(directory, rel.attrib.get("Target", ""))
-            break
+    if relationships is not None:
+        for rel_type, target in relationships.values():
+            if rel_type.endswith("/slideLayout"):
+                layout_part = target
+                break
+    else:
+        directory, name = posixpath.split(slide_part)
+        rels_name = posixpath.join(directory, "_rels", name + ".rels")
+        if not archive.has(rels_name):
+            return set()
+        root = archive.read_xml(rels_name)
+        for rel in root.findall(f"{{{NS_PKG_REL}}}Relationship"):
+            if rel.attrib.get("Type", "").endswith("/slideLayout"):
+                layout_part = _resolve_target(directory, rel.attrib.get("Target", ""))
+                break
     if not layout_part or not archive.has(layout_part):
         return set()
+    if layout_cache is not None and layout_part in layout_cache:
+        return layout_cache[layout_part]
     layout = archive.read_xml(layout_part)
     indices = set()
     for placeholder in layout.iter(f"{{{NS_PML}}}ph"):
@@ -532,6 +541,8 @@ def _layout_title_placeholders(archive, slide_part):
             index = placeholder.attrib.get("idx", "")
             if index:
                 indices.add(index)
+    if layout_cache is not None:
+        layout_cache[layout_part] = indices
     return indices
 
 
@@ -545,9 +556,12 @@ def _is_title_shape(shape, layout_titles):
     return "title" in _shape_name(shape).lower()
 
 
-def _slide_record(archive, part):
-    root = archive.read_xml(part)
-    layout_titles = _layout_title_placeholders(archive, part)
+def _slide_record(archive, part, root=None, relationships=None, layout_cache=None):
+    if root is None:
+        root = archive.read_xml(part)
+    layout_titles = _layout_title_placeholders(
+        archive, part, relationships=relationships, layout_cache=layout_cache,
+    )
     tree = root.find(f"{{{NS_PML}}}cSld/{{{NS_PML}}}spTree")
     title_paragraphs, body_items = [], []
     if tree is not None:
@@ -588,8 +602,10 @@ def _notes_text(root):
     return "\n".join(paragraphs).strip()
 
 
-def _pptx_slide_notes(archive, part):
-    for rel_type, target in _relationships(archive, part, posixpath.dirname(part)).values():
+def _pptx_slide_notes(archive, part, relationships=None):
+    if relationships is None:
+        relationships = _relationships(archive, part, posixpath.dirname(part))
+    for rel_type, target in relationships.values():
         if not rel_type.endswith("/notesSlide") or not archive.has(target):
             continue
         try:
@@ -607,13 +623,11 @@ def _pptx_media_counts(archive, parts):
     notes = 0
     for part in parts:
         root = archive.read_xml(part)
+        rels = _relationships(archive, part, posixpath.dirname(part))
         images += sum(1 for _ in root.iter(f"{{{NS_PML}}}pic"))
         charts += sum(1 for _ in root.iter(f"{{{NS_C}}}chart"))
-        for rel_type, target in _relationships(archive, part, posixpath.dirname(part)).values():
-            if not rel_type.endswith("/notesSlide") or not archive.has(target):
-                continue
-            if _notes_text(archive.read_xml(target)):
-                notes += 1
+        if _pptx_slide_notes(archive, part, relationships=rels):
+            notes += 1
     return images, charts, notes
 
 
@@ -625,13 +639,15 @@ def _pptx_slide_size(presentation):
         return 12192000, 6858000
 
 
-def _pptx_full_page_image(archive, part, slide_size):
+def _pptx_full_page_image(archive, part, slide_size, root=None, relationships=None):
     """Largest picture that covers at least half the slide, or None."""
-    try:
-        root = archive.read_xml(part)
-    except ValueError:
-        return None
-    relationships = _relationships(archive, part, posixpath.dirname(part))
+    if root is None:
+        try:
+            root = archive.read_xml(part)
+        except ValueError:
+            return None
+    if relationships is None:
+        relationships = _relationships(archive, part, posixpath.dirname(part))
     slide_area = max(slide_size[0] * slide_size[1], 1)
     best = None
     for pic in root.iter(f"{{{NS_PML}}}pic"):
@@ -665,14 +681,30 @@ def _pptx_full_page_image(archive, part, slide_size):
     return target, payload, mime_type, width, height
 
 
-def _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, budget, has_text=False, heading_path=""):
+def _pptx_ocr_pages(
+    archive,
+    part,
+    page,
+    slide_size,
+    ocr_sink,
+    budget,
+    has_text=False,
+    heading_path="",
+    root=None,
+    relationships=None,
+):
     """Emit OcrPage events for full-page image slides and mixed slide pictures."""
-    try:
-        root = archive.read_xml(part)
-    except ValueError:
-        return 0, 0
+    if root is None:
+        try:
+            root = archive.read_xml(part)
+        except ValueError:
+            return 0, 0
+    if relationships is None:
+        relationships = _relationships(archive, part, posixpath.dirname(part))
     if not has_text:
-        image = _pptx_full_page_image(archive, part, slide_size)
+        image = _pptx_full_page_image(
+            archive, part, slide_size, root=root, relationships=relationships,
+        )
         if image is not None:
             target, payload, _, _, _ = image
             if ocr_sink is None or target in budget["seen"]:
@@ -686,7 +718,6 @@ def _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, budget, has_text=
             return emitted, 0
     if ocr_sink is None:
         return 0, 0
-    relationships = _relationships(archive, part, posixpath.dirname(part))
     emitted = 0
     for pic in root.iter(f"{{{NS_PML}}}pic"):
         blip = pic.find(f".//{{{NS_DML}}}blip")
@@ -719,15 +750,36 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
             if not target:
                 raise ValueError("unsupported_corrupt_document")
             parts.append(target[1])
-        images, charts, notes = _pptx_media_counts(archive, parts[:MAX_PPTX_SLIDES])
-        records = [(page, part, _slide_record(archive, part)) for page, part in enumerate(parts[:MAX_PPTX_SLIDES], 1)]
-        deck_title = next((title for _, _, (title, _) in records if title), "")
+
+        # Parse each slide XML, its relationships, and its notes XML at most
+        # ONCE and reuse the parsed trees across media counts, text/table
+        # extraction, notes, and OCR passes.
+        visible_parts = parts[:MAX_PPTX_SLIDES]
+        layout_cache = {}
+        images = 0
+        charts = 0
+        notes = 0
+        records = []
+        for page, part in enumerate(visible_parts, 1):
+            slide_root = archive.read_xml(part)
+            slide_rels = _relationships(archive, part, posixpath.dirname(part))
+            images += sum(1 for _ in slide_root.iter(f"{{{NS_PML}}}pic"))
+            charts += sum(1 for _ in slide_root.iter(f"{{{NS_C}}}chart"))
+            note_text = _pptx_slide_notes(archive, part, relationships=slide_rels)
+            if note_text:
+                notes += 1
+            record = _slide_record(
+                archive, part, root=slide_root, relationships=slide_rels, layout_cache=layout_cache,
+            )
+            records.append((page, part, slide_root, slide_rels, note_text, record))
+
+        deck_title = next((title for _, _, _, _, _, (title, _) in records if title), "")
         heading_root = deck_title or stem
         blocks = []
         media_state = {"seen": set(), "extracted_charts": 0, "skipped_smartart": 0}
         ocr_budget = _new_ocr_budget()
         extracted_notes = 0
-        for page, part, (title, items) in records:
+        for page, part, slide_root, slide_rels, note_text, (title, items) in records:
             if len(blocks) >= MAX_TOTAL_BLOCKS:
                 break
             heading_path = heading_root if not title or title == heading_root else f"{heading_root} / {title}"
@@ -748,16 +800,20 @@ def parse_pptx(source, filename, row_sink=None, ocr_sink=None):
                     continue
                 blocks.append(block(f"slide-{page}-{len(blocks)}", kind, payload, heading_path, page, f"slide:{page}"))
             if len(blocks) < MAX_TOTAL_BLOCKS:
-                blocks.extend(_pptx_media_blocks(archive, part, page, heading_path, stem, media_state))
-            if len(blocks) < MAX_TOTAL_BLOCKS:
-                note_text = _pptx_slide_notes(archive, part)
-                if note_text:
-                    blocks.append(block(
-                        f"slide-{page}-notes", "paragraph", note_text[:MAX_BLOCK_CHARS],
-                        heading_path, page, f"slide:{page}:notes",
-                    ))
-                    extracted_notes += 1
-            _pptx_ocr_pages(archive, part, page, slide_size, ocr_sink, ocr_budget, has_text=bool(items), heading_path=heading_path)
+                blocks.extend(
+                    _pptx_media_blocks(archive, part, page, heading_path, stem, media_state, relationships=slide_rels)
+                )
+            if len(blocks) < MAX_TOTAL_BLOCKS and note_text:
+                blocks.append(block(
+                    f"slide-{page}-notes", "paragraph", note_text[:MAX_BLOCK_CHARS],
+                    heading_path, page, f"slide:{page}:notes",
+                ))
+                extracted_notes += 1
+            _pptx_ocr_pages(
+                archive, part, page, slide_size, ocr_sink, ocr_budget,
+                has_text=bool(items), heading_path=heading_path,
+                root=slide_root, relationships=slide_rels,
+            )
         charts = max(charts - media_state["extracted_charts"], 0) + media_state["skipped_smartart"]
         if len(parts) > len(records) or len(blocks) >= MAX_TOTAL_BLOCKS:
             blocks.append(block("slide-truncated", "paragraph", f"[truncated: {max(len(parts) - len(records), 1)} more slides]", heading_root, 0, "slide:truncated"))
@@ -785,11 +841,22 @@ def render_pptx_page(source, filename, target_page, purpose="preview"):
         total_pages = len(visible_parts)
         if target_page < 1 or target_page > total_pages:
             raise ValueError("page_out_of_range")
+        layout_cache = {}
         part = visible_parts[target_page - 1]
-        title, items = _slide_record(archive, part)
+        slide_root = archive.read_xml(part)
+        slide_rels = _relationships(archive, part, posixpath.dirname(part))
+        title, items = _slide_record(
+            archive, part, root=slide_root, relationships=slide_rels, layout_cache=layout_cache,
+        )
         heading_root = title or stem
         for candidate_part in visible_parts:
-            candidate_title, _ = _slide_record(archive, candidate_part)
+            if candidate_part == part:
+                candidate_title = title
+            else:
+                cand_rels = _relationships(archive, candidate_part, posixpath.dirname(candidate_part))
+                candidate_title, _ = _slide_record(
+                    archive, candidate_part, relationships=cand_rels, layout_cache=layout_cache,
+                )
             if candidate_title:
                 heading_root = candidate_title
                 break
@@ -799,6 +866,7 @@ def render_pptx_page(source, filename, target_page, purpose="preview"):
         _pptx_ocr_pages(
             archive, part, target_page, slide_size, collected.append, budget,
             has_text=bool(items), heading_path=heading_path,
+            root=slide_root, relationships=slide_rels,
         )
         if not collected and budget["skipped"]:
             raise ValueError(budget["skipped"][0]["reason"])

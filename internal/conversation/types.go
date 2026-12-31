@@ -4,6 +4,7 @@
 package conversation
 
 import (
+	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"github.com/hzc19970630/rag-platform/internal/status"
@@ -93,6 +94,17 @@ type AskInput struct {
 	// TagIDs optionally restricts retrieval to documents carrying every listed
 	// tag (AND semantics). Tags only narrow evidence; they never widen access.
 	TagIDs []string
+	// ExtraHistory optionally carries caller-supplied prior turns (e.g. from
+	// OpenAI /v1/chat/completions multi-turn messages) appended after any
+	// persisted session history.
+	ExtraHistory []model.Turn
+	// ExtraSystemInstruction optionally appends caller-provided system/developer
+	// style instructions without relaxing grounding or citation rules.
+	ExtraSystemInstruction string
+	// Temperature optionally overrides the chat adapter's sampling temperature.
+	Temperature *float64
+	// MaxTokens optionally overrides the chat adapter's max output tokens.
+	MaxTokens *int
 }
 
 // CitationView is an expanded, validated citation returned to the client.

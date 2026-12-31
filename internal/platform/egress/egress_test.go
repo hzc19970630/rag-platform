@@ -595,3 +595,156 @@ func TestSSRFBlocksLocalUseNAT64CloudMetadata(t *testing.T) {
 		t.Fatal("64:ff9b:1::10.0.0.1 should not be classified as cloud metadata")
 	}
 }
+
+func TestIntersectPreservesParentAuditDirectIPHookAndIPv6TransitionPrefixes(t *testing.T) {
+	// 1. Intersect combining deployment ModeAudit with a tenant override MUST preserve
+	//    parentDecision.Audited so baseline audit alerts are never swallowed.
+	deployAudit, err := NewPolicy(Config{
+		Mode:      ModeAudit,
+		Allowlist: []string{"official.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy deployAudit: %v", err)
+	}
+	narrowed, err := deployAudit.Intersect(TenantOverride{
+		Enabled:      true,
+		AllowedHosts: []string{"shadow.example.com", "official.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("Intersect: %v", err)
+	}
+	dURL := narrowed.ValidateURL("https://shadow.example.com/v1")
+	if !dURL.Allowed || !dURL.Audited {
+		t.Fatalf("expected tenant-allowed host violating deployment audit baseline to stay Allowed=true & Audited=true, got %+v", dURL)
+	}
+	dIP := narrowed.validateResolvedIP("shadow.example.com", "443", netip.MustParseAddr("93.184.216.34"))
+	if !dIP.Allowed || !dIP.Audited {
+		t.Fatalf("expected validateResolvedIP to preserve parent Audited=true, got %+v", dIP)
+	}
+	// Host allowed by BOTH deployment and tenant is allowed without Audited=true.
+	dBoth := narrowed.ValidateURL("https://official.example.com/v1")
+	if !dBoth.Allowed || dBoth.Audited {
+		t.Fatalf("expected host allowed by both parent and tenant not to be flagged Audited, got %+v", dBoth)
+	}
+	// Host denied by tenant override is blocked even when parent is ModeAudit.
+	dDenied := narrowed.ValidateURL("https://blocked.example.com/v1")
+	if dDenied.Allowed {
+		t.Fatalf("expected host outside tenant override to be blocked, got %+v", dDenied)
+	}
+
+	// 2. Direct-IP dials in dialContext emit g.hook on denial and audit.
+	strictPolicy, err := NewPolicy(Config{Mode: ModeEnforce, DenyPrivateIPs: true})
+	if err != nil {
+		t.Fatalf("NewPolicy strict: %v", err)
+	}
+	var directHookTargets []string
+	var directHookDecisions []Decision
+	directGuard := NewGuard(strictPolicy, nil, func(_ context.Context, target string, d Decision) {
+		directHookTargets = append(directHookTargets, target)
+		directHookDecisions = append(directHookDecisions, d)
+	})
+	directClient := directGuard.HTTPClient(2 * time.Second)
+	grt := directClient.Transport.(*guardedRoundTripper)
+	tr := grt.strict.(*http.Transport)
+	if _, err := tr.DialContext(context.Background(), "tcp", "127.0.0.1:443"); !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("direct dial to private IP = %v, want ErrEgressDenied", err)
+	}
+	if len(directHookTargets) != 1 || directHookTargets[0] != "tcp://127.0.0.1:443" || directHookDecisions[0].Allowed {
+		t.Fatalf("expected g.hook emitted on denied direct-IP dial, got targets=%v decisions=%+v", directHookTargets, directHookDecisions)
+	}
+
+	// 3. IPv6 transition (6to4 2002::/16, Teredo 2001:0000::/32) and RFC 2544 benchmarking
+	//    (198.18.0.0/15) prefixes are blocked under DenyPrivateIPs, and 6to4/Teredo-wrapped
+	//    cloud metadata is blocked even with DenyPrivateIPs=false.
+	for _, blocked := range []string{
+		"http://[2002:0a00:0001::1]/v1",
+		"http://[2002:c0a8:0101::1]/v1",
+		"http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/v1",
+		"http://198.18.0.1/v1",
+		"http://198.19.255.254/v1",
+		"http://[::ffff:198.18.1.2]/v1",
+	} {
+		if d := strictPolicy.ValidateURL(blocked); d.Allowed {
+			t.Errorf("expected transition/benchmarking IP %q to be blocked by DenyPrivateIPs", blocked)
+		}
+	}
+	metaPolicy, err := NewPolicy(Config{Mode: ModeEnforce, DenyPrivateIPs: false})
+	if err != nil {
+		t.Fatalf("NewPolicy meta: %v", err)
+	}
+	// 6to4 embedding 169.254.169.254 (a9fe:a9fe) and Teredo embedding ~169.254.169.254 (5601:5601).
+	for _, wrappedMeta := range []string{
+		"http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+		"http://[2001:0000:4136:e378:8000:63bf:5601:5601]/latest/meta-data/",
+	} {
+		if d := metaPolicy.ValidateURL(wrappedMeta); d.Allowed {
+			t.Errorf("expected 6to4/Teredo-wrapped cloud metadata %q to be blocked even with DenyPrivateIPs=false", wrappedMeta)
+		}
+	}
+}
+
+func TestPolicyHasAllowlistWalksParentChain(t *testing.T) {
+	var nilPolicy *Policy
+	if nilPolicy.HasAllowlist() {
+		t.Fatal("nil policy must report HasAllowlist()=false")
+	}
+
+	noAllowlist, err := NewPolicy(Config{Mode: ModeEnforce, DenyPrivateIPs: true})
+	if err != nil {
+		t.Fatalf("NewPolicy noAllowlist: %v", err)
+	}
+	if noAllowlist.HasAllowlist() {
+		t.Fatal("policy without allowlist must report HasAllowlist()=false")
+	}
+
+	deployAllowlist, err := NewPolicy(Config{
+		Mode:      ModeEnforce,
+		Allowlist: []string{"api.openai.com"},
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy deployAllowlist: %v", err)
+	}
+	if !deployAllowlist.HasAllowlist() {
+		t.Fatal("deployment policy with allowlist must report HasAllowlist()=true")
+	}
+
+	// Tenant override with empty AllowedHosts still inherits the deployment allowlist.
+	emptyTenantOverDeploy, err := deployAllowlist.Intersect(TenantOverride{
+		Enabled:        true,
+		AllowedHosts:   nil,
+		DenyPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("Intersect empty tenant: %v", err)
+	}
+	if len(emptyTenantOverDeploy.Allowlist()) != 0 {
+		t.Fatalf("expected child Allowlist() to be empty, got %v", emptyTenantOverDeploy.Allowlist())
+	}
+	if !emptyTenantOverDeploy.HasAllowlist() {
+		t.Fatal("narrowed policy with parent allowlist must report HasAllowlist()=true")
+	}
+
+	// Tenant override with AllowedHosts over empty deployment reports HasAllowlist()=true.
+	tenantWithHosts, err := noAllowlist.Intersect(TenantOverride{
+		Enabled:      true,
+		AllowedHosts: []string{"tenant.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("Intersect tenantWithHosts: %v", err)
+	}
+	if !tenantWithHosts.HasAllowlist() {
+		t.Fatal("tenant policy with AllowedHosts must report HasAllowlist()=true")
+	}
+
+	// Tenant override without AllowedHosts over empty deployment reports HasAllowlist()=false.
+	bothEmpty, err := noAllowlist.Intersect(TenantOverride{
+		Enabled:        true,
+		DenyPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("Intersect bothEmpty: %v", err)
+	}
+	if bothEmpty.HasAllowlist() {
+		t.Fatal("policy with neither child nor parent allowlist must report HasAllowlist()=false")
+	}
+}

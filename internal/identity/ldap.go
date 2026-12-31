@@ -100,7 +100,7 @@ func (c *LDAPClient) ListUsers(ctx context.Context) ([]LDAPIdentity, error) {
 		c.attributes(),
 		nil,
 	)
-	entries, err := conn.Search(request)
+	entries, err := conn.SearchWithPaging(request, defaultLDAPPageSize)
 	if err != nil {
 		return nil, fmt.Errorf("ldap list users: %w", err)
 	}
@@ -127,7 +127,10 @@ func (c *LDAPClient) RoleForGroups(groups []string) (string, bool) {
 	})
 }
 
-const defaultLDAPTimeout = 10 * time.Second
+const (
+	defaultLDAPTimeout         = 10 * time.Second
+	defaultLDAPPageSize uint32 = 500
+)
 
 func (c *LDAPClient) effectiveTimeout(ctx context.Context) (time.Duration, error) {
 	timeout := time.Duration(c.cfg.TimeoutSeconds) * time.Second
@@ -160,9 +163,19 @@ func (c *LDAPClient) connect(ctx context.Context) (*ldap.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ldap connect: %w", err)
 	}
+	scheme := strings.ToLower(parsed.Scheme)
+	switch scheme {
+	case "ldaps":
+	case "ldap":
+		if !c.cfg.StartTLS && !c.cfg.AllowInsecure {
+			return nil, fmt.Errorf("ldap connect: cleartext ldap:// is disallowed without StartTLS or explicit AllowInsecure")
+		}
+	default:
+		return nil, fmt.Errorf("ldap connect: unsupported scheme %q", parsed.Scheme)
+	}
 	dialer := &net.Dialer{Timeout: timeout}
 	options := []ldap.DialOpt{ldap.DialWithDialer(dialer)}
-	if parsed.Scheme == "ldaps" {
+	if scheme == "ldaps" {
 		options = append(options, ldap.DialWithTLSConfig(&tls.Config{
 			ServerName:         parsed.Hostname(),
 			InsecureSkipVerify: c.cfg.TLSSkipVerify,
@@ -174,7 +187,7 @@ func (c *LDAPClient) connect(ctx context.Context) (*ldap.Conn, error) {
 		return nil, fmt.Errorf("ldap connect: %w", err)
 	}
 	conn.SetTimeout(timeout)
-	if c.cfg.StartTLS {
+	if c.cfg.StartTLS && scheme != "ldaps" {
 		if err := conn.StartTLS(&tls.Config{
 			ServerName:         parsed.Hostname(),
 			InsecureSkipVerify: c.cfg.TLSSkipVerify,

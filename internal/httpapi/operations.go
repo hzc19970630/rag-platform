@@ -231,7 +231,7 @@ func RegisterOperationsRoutes(protected *gin.RouterGroup, cfg config.Config, dep
 		if err != nil {
 			snapshot["operations"] = gin.H{"error": err.Error()}
 		} else {
-			snapshot["operations"] = report
+			snapshot["operations"] = views.OpsSnapshot(report)
 		}
 		// Provider health is probed lazily and cached by the catalog, so this
 		// stays a diagnostics view rather than a request-path dependency.

@@ -1,18 +1,22 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	contract "github.com/hzc19970630/rag-platform/contracts/httpapi"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/transport/views"
 )
@@ -87,13 +91,25 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 			writeOpenAIInvalidRequest(c, "model (e.g. kb:<knowledge_base_id>) or rag_options.knowledge_base_id is required", "model")
 			return
 		}
-		query, ok := extractLastOpenAIUserMessage(req.Messages)
+		if req.Temperature != nil {
+			t := *req.Temperature
+			if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 2 {
+				writeOpenAIInvalidRequest(c, "temperature must be between 0 and 2", "temperature")
+				return
+			}
+		}
+		if req.MaxTokens != nil && *req.MaxTokens <= 0 {
+			writeOpenAIInvalidRequest(c, "max_tokens must be positive", "max_tokens")
+			return
+		}
+		query, extraSystem, extraHistory, ok := parseOpenAIMessages(req.Messages)
 		if !ok {
 			writeOpenAIInvalidRequest(c, "messages must contain at least one non-empty user message", "messages")
 			return
 		}
 
 		principal := accessContext(c).Principal
+		createdSession := false
 		if sessionID == "" {
 			// Pass an empty title here so raw unscreened prompts are never persisted
 			// to conversations.title before Query DLP runs inside Conversation.Ask.
@@ -107,12 +123,29 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 				return
 			}
 			sessionID = conv.ID
+			createdSession = true
 		}
 
+		persistSession := !createdSession || req.RAGOptions == nil || req.RAGOptions.PersistSession == nil || *req.RAGOptions.PersistSession
+		cleanupSession := func() {
+			if !createdSession {
+				return
+			}
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+			defer cancel()
+			_ = deps.Conversation.DeleteConversation(cleanCtx, principal, sessionID)
+		}
+
+		askCtx := c.Request.Context()
+
 		askInput := conversation.AskInput{
-			ConversationID: sessionID,
-			Query:          query,
-			RequestID:      requestIDFor(c),
+			ConversationID:         sessionID,
+			Query:                  query,
+			RequestID:              requestIDFor(c),
+			ExtraHistory:           extraHistory,
+			ExtraSystemInstruction: extraSystem,
+			Temperature:            req.Temperature,
+			MaxTokens:              req.MaxTokens,
 		}
 		includeCitations := true
 		if req.RAGOptions != nil {
@@ -123,14 +156,23 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 			}
 		}
 
+		responseSessionID := sessionID
+		if !persistSession {
+			responseSessionID = ""
+		}
+
 		created := time.Now().UTC().Unix()
 		if !req.Stream {
-			result, err := deps.Conversation.Ask(c.Request.Context(), principal, askInput, nil)
+			result, err := deps.Conversation.Ask(askCtx, principal, askInput, nil)
 			if err != nil {
+				cleanupSession()
 				writeOpenAIError(c, err)
 				return
 			}
-			resp := buildOpenAICompletionResponse(result, created, responseModel, sessionID, includeCitations)
+			if !persistSession {
+				cleanupSession()
+			}
+			resp := buildOpenAICompletionResponse(result, created, responseModel, responseSessionID, includeCitations)
 			if logger != nil {
 				logger.Info("openai_completion_finished", "request_id", result.RequestID, "status", result.Status, "citations", len(result.Citations), "stream", false)
 			}
@@ -138,7 +180,9 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 			return
 		}
 
+		defer enterAnswerTail(deps.Metrics)()
 		stream := newOpenAISSEStream(c, created, responseModel)
+		defer stream.close()
 		if askInput.RequestID != "" {
 			stream.setRequestID(askInput.RequestID)
 		}
@@ -161,9 +205,10 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 			return stream.emitDelta(chunk)
 		}
 
-		result, err := deps.Conversation.Ask(c.Request.Context(), principal, askInput, emit)
+		result, err := deps.Conversation.Ask(askCtx, principal, askInput, emit)
 		if err != nil {
-			if !stream.started {
+			cleanupSession()
+			if !stream.isStarted() {
 				writeOpenAIError(c, err)
 				return
 			}
@@ -176,8 +221,11 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 			_ = stream.finish(conversation.AnswerResult{
 				RequestID: askInput.RequestID,
 				Status:    conversation.AnswerFailed,
-			}, sessionID, includeCitations)
+			}, responseSessionID, includeCitations)
 			return
+		}
+		if !persistSession {
+			cleanupSession()
 		}
 
 		if result.RequestID != "" {
@@ -197,7 +245,7 @@ func RegisterOpenAIRoutes(protected *gin.RouterGroup, _ config.Config, deps Open
 				return
 			}
 		}
-		_ = stream.finish(result, sessionID, includeCitations)
+		_ = stream.finish(result, responseSessionID, includeCitations)
 		if logger != nil {
 			logger.Info("openai_completion_finished", "request_id", result.RequestID, "status", result.Status, "citations", len(result.Citations), "stream", true)
 		}
@@ -224,17 +272,46 @@ func resolveOpenAITarget(req openAIChatCompletionRequestWire) (kbID, sessionID, 
 	return kbID, sessionID, responseModel
 }
 
-func extractLastOpenAIUserMessage(messages []openAIChatMessageWire) (string, bool) {
+func parseOpenAIMessages(messages []openAIChatMessageWire) (query string, extraSystem string, extraHistory []model.Turn, ok bool) {
+	lastUserIdx := -1
 	for i := len(messages) - 1; i >= 0; i-- {
 		if !strings.EqualFold(strings.TrimSpace(messages[i].Role), "user") {
 			continue
 		}
 		text := extractOpenAIMessageText(messages[i].Content)
 		if strings.TrimSpace(text) != "" {
-			return text, true
+			lastUserIdx = i
+			query = text
+			break
 		}
 	}
-	return "", false
+	if lastUserIdx < 0 {
+		return "", "", nil, false
+	}
+	var systemParts []string
+	for i, msg := range messages {
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		text := extractOpenAIMessageText(msg.Content)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		switch role {
+		case "system", "developer":
+			systemParts = append(systemParts, text)
+		case "user", "assistant":
+			if i < lastUserIdx {
+				extraHistory = append(extraHistory, model.Turn{Role: role, Content: text})
+			}
+		}
+	}
+	return query, strings.Join(systemParts, "\n\n"), extraHistory, true
+}
+
+func openAIFinishReason(result conversation.AnswerResult) string {
+	if result.Status == conversation.AnswerRefused || result.ErrorCode == apperror.CodeDLPBlocked {
+		return "content_filter"
+	}
+	return "stop"
 }
 
 func extractOpenAIMessageText(raw json.RawMessage) string {
@@ -275,7 +352,7 @@ func buildOpenAICompletionResponse(result conversation.AnswerResult, created int
 					Role:    "assistant",
 					Content: result.Content,
 				},
-				FinishReason: "stop",
+				FinishReason: openAIFinishReason(result),
 			},
 		},
 		Usage: contract.OpenAIUsage{
@@ -295,30 +372,44 @@ func buildOpenAICompletionResponse(result conversation.AnswerResult, created int
 
 type openAISSEStream struct {
 	c            *gin.Context
+	mu           sync.Mutex
 	flusher      http.Flusher
 	completionID string
 	created      int64
 	model        string
 	started      bool
+	pingInterval time.Duration
+	done         chan struct{}
+	stopOnce     sync.Once
+	wg           sync.WaitGroup
 }
 
 func newOpenAISSEStream(c *gin.Context, created int64, model string) *openAISSEStream {
 	flusher, _ := c.Writer.(http.Flusher)
 	return &openAISSEStream{
-		c:       c,
-		flusher: flusher,
-		created: created,
-		model:   model,
+		c:            c,
+		flusher:      flusher,
+		created:      created,
+		model:        model,
+		pingInterval: defaultSSEPingInterval,
 	}
 }
 
+func (s *openAISSEStream) isStarted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
+}
+
 func (s *openAISSEStream) setRequestID(requestID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.completionID == "" && strings.TrimSpace(requestID) != "" {
 		s.completionID = "chatcmpl-" + strings.TrimSpace(requestID)
 	}
 }
 
-func (s *openAISSEStream) id() string {
+func (s *openAISSEStream) idLocked() string {
 	if s.completionID != "" {
 		return s.completionID
 	}
@@ -326,6 +417,8 @@ func (s *openAISSEStream) id() string {
 }
 
 func (s *openAISSEStream) ensureStarted() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.started {
 		return nil
 	}
@@ -335,8 +428,17 @@ func (s *openAISSEStream) ensureStarted() error {
 	s.c.Header("Connection", "keep-alive")
 	s.c.Header("X-Accel-Buffering", "no")
 	s.c.Status(http.StatusOK)
-	return s.writeChunk(contract.OpenAIChatCompletionChunk{
-		ID:      s.id(),
+	s.done = make(chan struct{})
+	if s.flusher != nil {
+		interval := s.pingInterval
+		if interval <= 0 {
+			interval = defaultSSEPingInterval
+		}
+		s.wg.Add(1)
+		go s.heartbeat(interval)
+	}
+	return s.writeChunkLocked(contract.OpenAIChatCompletionChunk{
+		ID:      s.idLocked(),
 		Object:  "chat.completion.chunk",
 		Created: s.created,
 		Model:   s.model,
@@ -349,9 +451,50 @@ func (s *openAISSEStream) ensureStarted() error {
 	})
 }
 
+func (s *openAISSEStream) heartbeat(interval time.Duration) {
+	defer s.wg.Done()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+		}
+		s.mu.Lock()
+		select {
+		case <-s.done:
+			s.mu.Unlock()
+			return
+		default:
+		}
+		_, err := fmt.Fprint(s.c.Writer, ": ping\n\n")
+		if err == nil {
+			s.flusher.Flush()
+		}
+		s.mu.Unlock()
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *openAISSEStream) close() {
+	s.mu.Lock()
+	if s.done != nil {
+		s.stopOnce.Do(func() {
+			close(s.done)
+		})
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
 func (s *openAISSEStream) emitDelta(content string) error {
-	return s.writeChunk(contract.OpenAIChatCompletionChunk{
-		ID:      s.id(),
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeChunkLocked(contract.OpenAIChatCompletionChunk{
+		ID:      s.idLocked(),
 		Object:  "chat.completion.chunk",
 		Created: s.created,
 		Model:   s.model,
@@ -365,9 +508,16 @@ func (s *openAISSEStream) emitDelta(content string) error {
 }
 
 func (s *openAISSEStream) finish(result conversation.AnswerResult, sessionID string, includeCitations bool) error {
-	stop := "stop"
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done != nil {
+		s.stopOnce.Do(func() {
+			close(s.done)
+		})
+	}
+	reason := openAIFinishReason(result)
 	chunk := contract.OpenAIChatCompletionChunk{
-		ID:      s.id(),
+		ID:      s.idLocked(),
 		Object:  "chat.completion.chunk",
 		Created: s.created,
 		Model:   s.model,
@@ -375,7 +525,7 @@ func (s *openAISSEStream) finish(result conversation.AnswerResult, sessionID str
 			{
 				Index:        0,
 				Delta:        contract.OpenAIChatDelta{},
-				FinishReason: &stop,
+				FinishReason: &reason,
 			},
 		},
 		Usage: &contract.OpenAIUsage{
@@ -390,7 +540,7 @@ func (s *openAISSEStream) finish(result conversation.AnswerResult, sessionID str
 	if includeCitations && len(result.Citations) > 0 {
 		chunk.RAGCitations = views.Citations(result.Citations)
 	}
-	if err := s.writeChunk(chunk); err != nil {
+	if err := s.writeChunkLocked(chunk); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprint(s.c.Writer, "data: [DONE]\n\n"); err != nil {
@@ -402,7 +552,7 @@ func (s *openAISSEStream) finish(result conversation.AnswerResult, sessionID str
 	return nil
 }
 
-func (s *openAISSEStream) writeChunk(chunk contract.OpenAIChatCompletionChunk) error {
+func (s *openAISSEStream) writeChunkLocked(chunk contract.OpenAIChatCompletionChunk) error {
 	payload, err := json.Marshal(chunk)
 	if err != nil {
 		return err

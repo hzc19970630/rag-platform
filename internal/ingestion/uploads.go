@@ -123,7 +123,7 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 		return UploadSessionResult{}, apperror.Invalidf("file size is required")
 	}
 	if s.maxBytes > 0 && input.SizeBytes > s.maxBytes {
-		return UploadSessionResult{}, apperror.Invalidf("file exceeds maximum size")
+		return UploadSessionResult{}, fmt.Errorf("%w: file exceeds maximum size", apperror.ErrPayloadTooLarge)
 	}
 	if strings.TrimSpace(input.Filename) == "" {
 		return UploadSessionResult{}, apperror.Invalidf("filename is required")

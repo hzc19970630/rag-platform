@@ -361,7 +361,8 @@ func (s *Service) InvalidateKnowledgeBase(ctx context.Context, tenantID, knowled
 		message = "knowledge_base_changed"
 	}
 	key := fmt.Sprintf("acl:%s:%d", message, knowledgeBase.ACLVersion)
-	return tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+	var stalePageIDs []string
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		if _, err := projectionintent.RecordTx(tx, projectionintent.Input{
 			TenantID: tenantID, KnowledgeBaseID: knowledgeBaseID, Kind: projectionintent.KindACL,
 			IdempotencyKey: key,
@@ -371,6 +372,12 @@ func (s *Service) InvalidateKnowledgeBase(ctx context.Context, tenantID, knowled
 		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).
 			Where("tenant_id = ? AND knowledge_base_id = ? AND status <> ? AND status <> ?", tenantID, knowledgeBaseID, PageArchived, PageStale).
 			Updates(map[string]any{"status": PageStale, "updated_at": now}).Error; err != nil {
+			return err
+		}
+		if err := tx.Raw(
+			"SELECT DISTINCT wiki_page_id FROM knowledge_index_records WHERE tenant_id = ? AND knowledge_base_id = ?",
+			tenantID, knowledgeBaseID,
+		).Scan(&stalePageIDs).Error; err != nil {
 			return err
 		}
 		if err := tx.Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).Delete(&models.KnowledgeIndexRecord{}).Error; err != nil {
@@ -389,7 +396,11 @@ func (s *Service) InvalidateKnowledgeBase(ctx context.Context, tenantID, knowled
 			Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?", tenantID, knowledgeBaseID,
 				append(activeStatusesFor(ProjectionTypeWiki), activeStatusesFor(ProjectionTypeRelation)...)).
 			Updates(map[string]any{"status": ProjectionCancelled, "error_code": "invalidated", "error_message": message, "updated_at": now}).Error
-	})
+	}); err != nil {
+		return err
+	}
+	s.deleteKnowledgeIndex(ctx, tenantID, stalePageIDs)
+	return nil
 }
 
 // ScheduleMissing is the self-healing sweep. A trigger that failed before it
@@ -605,14 +616,21 @@ func (s *Service) ListRuns(ctx context.Context, principal authz.Principal, knowl
 
 func (s *Service) GetRun(ctx context.Context, principal authz.Principal, runID string) (RunDetail, error) {
 	var run models.ProjectionRun
-	if err := s.db.WithContext(ctx).First(&run, "id = ? AND tenant_id = ?", runID, principal.TenantID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).First(&run, "id = ?", runID).Error
+	}); err != nil {
 		return RunDetail{}, apperror.ErrNotFound
 	}
 	if _, err := s.authorize(ctx, principal, run.KnowledgeBaseID, "read"); err != nil {
 		return RunDetail{}, err
 	}
 	var stages []models.ProjectionStageRun
-	if err := s.db.WithContext(ctx).Where("projection_run_id = ?", run.ID).Order("id").Find(&stages).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.SetContext(tx, principal.TenantID); err != nil {
+			return err
+		}
+		return tx.Where("projection_run_id = ?", run.ID).Order("id").Find(&stages).Error
+	}); err != nil {
 		return RunDetail{}, err
 	}
 	return RunDetail{Run: run, Stages: stages}, nil
@@ -623,7 +641,9 @@ func (s *Service) Retry(ctx context.Context, principal authz.Principal, runID st
 		return models.ProjectionRun{}, apperror.ErrForbidden
 	}
 	var run models.ProjectionRun
-	if err := s.db.WithContext(ctx).First(&run, "id = ? AND tenant_id = ?", runID, principal.TenantID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).First(&run, "id = ?", runID).Error
+	}); err != nil {
 		return models.ProjectionRun{}, apperror.ErrNotFound
 	}
 	if _, err := s.authorize(ctx, principal, run.KnowledgeBaseID, "write"); err != nil {
@@ -652,7 +672,9 @@ func (s *Service) Cancel(ctx context.Context, principal authz.Principal, runID s
 		return models.ProjectionRun{}, apperror.ErrForbidden
 	}
 	var run models.ProjectionRun
-	if err := s.db.WithContext(ctx).First(&run, "id = ? AND tenant_id = ?", runID, principal.TenantID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).First(&run, "id = ?", runID).Error
+	}); err != nil {
 		return models.ProjectionRun{}, apperror.ErrNotFound
 	}
 	if _, err := s.authorize(ctx, principal, run.KnowledgeBaseID, "write"); err != nil {
@@ -746,11 +768,32 @@ var terminalRunStatuses = []string{
 	ProjectionCancelled, ProjectionSuperseded,
 }
 
-// reconcileUnits closes units of terminal runs that are still PROCESSING. A
-// cancelled or superseded run leaves its in-flight rows behind otherwise, and
-// a stale PROCESSING row makes operator views claim work is still running.
+const defaultStuckUnitTimeout = 15 * time.Minute
+
+func (s *Service) stuckUnitTimeout() time.Duration {
+	timeout := s.unitTimeout
+	if timeout <= 0 {
+		timeout = s.timeout
+	}
+	if timeout > 0 {
+		stuck := timeout * 2
+		if s.leaseTTL > 0 && s.leaseTTL*2 > stuck {
+			stuck = s.leaseTTL * 2
+		}
+		return stuck
+	}
+	if s.leaseTTL > 0 {
+		return s.leaseTTL * 2
+	}
+	return defaultStuckUnitTimeout
+}
+
+// reconcileUnits closes units of terminal runs that are still PROCESSING and
+// recovers stuck PROCESSING units whose lease/update timestamp exceeded
+// stuckUnitTimeout even while the parent run is still active (EXTRACTING), so
+// a crashed worker can never leave a relation projection run hanging forever.
 func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	terminal := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: terminal runs across tenants").
 		Model(&models.ProjectionRun{}).Select("id").Where("status IN ?", terminalRunStatuses)
 	result := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: close units of terminal runs across tenants").
@@ -765,14 +808,93 @@ func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
 	if result.Error != nil {
 		return 0, result.Error
 	}
-	return int(result.RowsAffected), nil
+	closed := int(result.RowsAffected)
+
+	// Recover stuck PROCESSING units belonging to still-active runs whose
+	// updated_at crossed stuckUnitTimeout and which do not hold an active inbox lease.
+	cutoff := now.Add(-s.stuckUnitTimeout())
+	activeRunStatuses := []string{RelationPending, RelationExtracting, RelationRetrying}
+	hasInboxTable := s.db.Migrator().HasTable(&models.TaskInbox{})
+	type stuckUnitRow struct {
+		UnitID          string `gorm:"column:unit_id"`
+		ProjectionRunID string `gorm:"column:projection_run_id"`
+		TenantID        string `gorm:"column:tenant_id"`
+	}
+	q := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: find stuck processing units across tenants").
+		Table("projection_units u").
+		Select("u.id AS unit_id, u.projection_run_id, r.tenant_id").
+		Joins("JOIN projection_runs r ON r.id = u.projection_run_id").
+		Where("u.status = ? AND u.updated_at < ? AND r.status IN ?", StageProcessing, cutoff, activeRunStatuses)
+	if hasInboxTable {
+		q = q.Where("NOT EXISTS (SELECT 1 FROM task_inbox ti WHERE ti.idempotency_key = u.id AND ti.status = ? AND ti.lease_until IS NOT NULL AND ti.lease_until > ?)", inboxProcessing, now)
+	}
+	var stuck []stuckUnitRow
+	if err := q.Scan(&stuck).Error; err != nil {
+		return closed, err
+	}
+	const stuckCode = "unit_lease_expired"
+	const stuckMsg = "projection unit exceeded processing timeout while worker was lost"
+	for _, item := range stuck {
+		var recovered bool
+		if err := tenantdb.InTx(ctx, s.db, item.TenantID, func(tx *gorm.DB) error {
+			if err := tenantdb.SetContext(tx, item.TenantID); err != nil {
+				return err
+			}
+			upd := tx.Model(&models.ProjectionUnit{}).
+				Where("id = ? AND status = ? AND updated_at < ?", item.UnitID, StageProcessing, cutoff).
+				Updates(map[string]any{
+					"status": StageFailed, "error_code": stuckCode,
+					"error_message": stuckMsg, "updated_at": now,
+				})
+			if upd.Error != nil {
+				return upd.Error
+			}
+			if upd.RowsAffected == 0 {
+				return nil
+			}
+			recovered = true
+			var run models.ProjectionRun
+			if err := tenantdb.MustScoped(tx, item.TenantID).First(&run, "id = ?", item.ProjectionRunID).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil
+				}
+				return err
+			}
+			if _, _, _, err := refreshRelationUnitCounts(tx, &run); err != nil {
+				return err
+			}
+			_ = markStageRun(tx, item.TenantID, run.ID+":"+StageExtract, StageFailed, stuckCode, stuckMsg, now)
+			if err := tenantdb.MustScoped(tx, item.TenantID).Model(&models.ProjectionRun{}).
+				Where("id = ? AND status IN ?", run.ID, activeRunStatuses).
+				Updates(map[string]any{
+					"status": RelationFailed, "error_code": stuckCode,
+					"error_message": stuckMsg, "updated_at": now,
+				}).Error; err != nil {
+				return err
+			}
+			if hasInboxTable {
+				return pipeline.FailProcessingInbox(ctx, tx, item.UnitID, stuckMsg)
+			}
+			return nil
+		}); err != nil {
+			return closed, err
+		}
+		if recovered {
+			closed++
+		}
+	}
+	return closed, nil
 }
 
 func (s *Service) reconcileWiki(ctx context.Context) (int, error) {
 	now := time.Now()
-	var staleIDs []string
+	type staleWikiRow struct {
+		ID       string `gorm:"column:id"`
+		TenantID string `gorm:"column:tenant_id"`
+	}
+	var staleRows []staleWikiRow
 	if err := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: stale wiki pages across tenants").Table("wiki_pages p").
-		Select("p.id").
+		Select("p.id, p.tenant_id").
 		Where("p.status IN ?", []string{PagePublished, PageReviewRequired, PageDraft}).
 		Where(`p.acl_version <> (SELECT kb.acl_version FROM knowledge_bases kb WHERE kb.id = p.knowledge_base_id)
 		    OR EXISTS (
@@ -783,19 +905,31 @@ func (s *Service) reconcileWiki(ctx context.Context) (int, error) {
 		        WHERE v.id = COALESCE(p.published_version_id, p.current_version_id)
 		          AND (d.id IS NULL OR d.deleted_at IS NOT NULL OR d.latest_version_id <> s.document_version_id
 		               OR dv.status <> ?)
-		    )`, status.EvidenceReady).Scan(&staleIDs).Error; err != nil {
+		    )`, status.EvidenceReady).Scan(&staleRows).Error; err != nil {
 		return 0, err
 	}
-	if len(staleIDs) == 0 {
+	if len(staleRows) == 0 {
 		return 0, nil
 	}
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	staleIDs := make([]string, 0, len(staleRows))
+	byTenant := make(map[string][]string)
+	for _, row := range staleRows {
+		staleIDs = append(staleIDs, row.ID)
+		byTenant[row.TenantID] = append(byTenant[row.TenantID], row.ID)
+	}
+	err := tenantdb.Unscoped(s.db.WithContext(ctx), "projection reconcile: mark stale wiki pages across tenants").Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&models.WikiPage{}).Where("id IN ?", staleIDs).Updates(map[string]any{"status": PageStale, "updated_at": now}).Error; err != nil {
 			return err
 		}
 		return tx.Where("wiki_page_id IN ?", staleIDs).Delete(&models.KnowledgeIndexRecord{}).Error
 	})
-	return len(staleIDs), err
+	if err != nil {
+		return len(staleIDs), err
+	}
+	for tenantID, pageIDs := range byTenant {
+		s.deleteKnowledgeIndex(ctx, tenantID, pageIDs)
+	}
+	return len(staleIDs), nil
 }
 
 // reconcileGraph enforces the same invariants at snapshot level: a pending or

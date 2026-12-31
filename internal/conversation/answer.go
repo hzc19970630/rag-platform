@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,22 +38,27 @@ type preparedAnswer struct {
 	query        string
 	// sessionOverride is the request-tier retrieval parameter payload. It is
 	// configuration, not identity, so the async job may carry it.
-	sessionOverride  string
-	tagIDs           []string
-	history          []model.Turn
-	chatModel        string
-	chatCandidates   []string
-	primaryChatModel string
-	preFlightFrom    string
-	preFlightReason  string
-	answerModel      string
-	started          time.Time
-	queryDLPScreened bool
-	asyncStream      bool
-	emitDelta        func(string) error
-	verifyLease      func(context.Context) (bool, error)
-	withOwnedLeaseTx func(context.Context, func(context.Context) error) (bool, error)
-	emitEventInCtx   func(context.Context, string, map[string]any) error
+	sessionOverride        string
+	tagIDs                 []string
+	history                []model.Turn
+	extraSystemInstruction string
+	temperature            *float64
+	maxTokens              int
+	chatModel              string
+	chatCandidates         []string
+	primaryChatModel       string
+	preFlightFrom          string
+	preFlightReason        string
+	answerModel            string
+	started                time.Time
+	queryDLPScreened       bool
+	asyncStream            bool
+	emitDelta              func(string) error
+	verifyLease            func(context.Context) (bool, error)
+	withOwnedLeaseTx       func(context.Context, func(context.Context) error) (bool, error)
+	emitEventInCtx         func(context.Context, string, map[string]any) error
+	completeJobInTx        func(context.Context, string, string) error
+	onCompletedInTx        func()
 }
 
 const maxAskTagFilters = 20
@@ -80,9 +86,14 @@ func normalizeAskTagIDs(values []string) []string {
 	return out
 }
 
-// prepare runs the pre-flight half of an answer. It returns an existing answer
-// for an idempotent retry, so neither path spends a second model call.
+// prepare runs the pre-flight half of an answer, reserving model budget for
+// synchronous execution. It returns an existing answer for an idempotent retry,
+// so neither path spends a second model call.
 func (s *Service) prepare(ctx context.Context, principal authz.Principal, input AskInput) (preparedAnswer, *AnswerResult, error) {
+	return s.prepareWithBudget(ctx, principal, input, true)
+}
+
+func (s *Service) prepareWithBudget(ctx context.Context, principal authz.Principal, input AskInput, reserveBudget bool) (preparedAnswer, *AnswerResult, error) {
 	started := time.Now()
 	query := strings.Join(strings.Fields(strings.TrimSpace(input.Query)), " ")
 	if query == "" {
@@ -120,13 +131,27 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	if err := s.checkDailyQuota(ctx, principal.TenantID); err != nil {
 		return preparedAnswer{}, nil, err
 	}
-	if err := s.checkModelBudget(ctx, principal, conversation.KnowledgeBaseID, requestID); err != nil {
-		return preparedAnswer{}, nil, err
+	budgetReserved := false
+	if reserveBudget {
+		if err := s.checkModelBudget(ctx, principal, conversation.KnowledgeBaseID, requestID); err != nil {
+			return preparedAnswer{}, nil, err
+		}
+		budgetReserved = true
+	} else {
+		if err := s.checkModelBudgetReadOnly(ctx, principal, conversation.KnowledgeBaseID, requestID); err != nil {
+			return preparedAnswer{}, nil, err
+		}
+	}
+	releaseOnFailure := func() {
+		if budgetReserved {
+			s.releaseModelBudget(context.WithoutCancel(ctx), principal.TenantID, conversation.KnowledgeBaseID, requestID)
+		}
 	}
 	queryDLPScreened := false
 	if s.dlp != nil {
 		maskedQuery, dlpErr := s.dlp.ProcessQuery(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, query)
 		if dlpErr != nil {
+			releaseOnFailure()
 			return preparedAnswer{}, nil, dlpErr
 		}
 		query = maskedQuery
@@ -134,6 +159,7 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	}
 	plan, err := s.resolveChatRoute(ctx, principal.TenantID, conversation.KnowledgeBaseID)
 	if err != nil {
+		releaseOnFailure()
 		return preparedAnswer{}, nil, err
 	}
 	chatModel := ""
@@ -153,9 +179,53 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 	if err != nil {
 		history = nil
 	}
+	extraSystem := strings.TrimSpace(input.ExtraSystemInstruction)
+	if extraSystem != "" && s.dlp != nil {
+		maskedSys, dlpErr := s.dlp.ProcessQuery(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, extraSystem)
+		if dlpErr != nil {
+			releaseOnFailure()
+			return preparedAnswer{}, nil, dlpErr
+		}
+		extraSystem = maskedSys
+	}
+	if len(input.ExtraHistory) > 0 {
+		for _, turn := range input.ExtraHistory {
+			role := strings.ToLower(strings.TrimSpace(turn.Role))
+			if role != MessageRoleUser && role != MessageRoleAssistant {
+				continue
+			}
+			content := strings.TrimSpace(turn.Content)
+			if content == "" {
+				continue
+			}
+			if s.dlp != nil {
+				maskedTurn, dlpErr := s.dlp.ProcessQuery(ctx, principal.TenantID, conversation.KnowledgeBaseID, principal.SubjectID, content)
+				if dlpErr != nil {
+					releaseOnFailure()
+					return preparedAnswer{}, nil, dlpErr
+				}
+				content = maskedTurn
+			}
+			history = append(history, model.Turn{Role: role, Content: content})
+		}
+		const maxCombinedHistoryTurns = 24
+		if len(history) > maxCombinedHistoryTurns {
+			history = history[len(history)-maxCombinedHistoryTurns:]
+		}
+	}
+	var temperature *float64
+	if input.Temperature != nil && !math.IsNaN(*input.Temperature) && !math.IsInf(*input.Temperature, 0) {
+		v := *input.Temperature
+		temperature = &v
+	}
+	maxTokens := 0
+	if input.MaxTokens != nil && *input.MaxTokens > 0 {
+		maxTokens = *input.MaxTokens
+	}
 	return preparedAnswer{
 		conversation: conversation, principal: principal, scope: scope,
 		requestID: requestID, query: query, sessionOverride: input.SessionOverride, tagIDs: tagIDs, history: history,
+		extraSystemInstruction: extraSystem, temperature: temperature, maxTokens: maxTokens,
 		chatModel: chatModel, chatCandidates: plan.Candidates, primaryChatModel: plan.Primary,
 		preFlightFrom: plan.PreFlightFrom, preFlightReason: plan.PreFlightReason,
 		answerModel: answerModel, started: started, queryDLPScreened: queryDLPScreened,
@@ -166,13 +236,14 @@ func (s *Service) prepare(ctx context.Context, principal authz.Principal, input 
 // they are emitted, so a client that disconnects mid-answer can resume from the
 // last sequence it saw. Async mode uses prepare/execute directly instead.
 func (s *Service) Ask(ctx context.Context, principal authz.Principal, input AskInput, emit Emitter) (AnswerResult, error) {
-	prepared, existing, err := s.prepare(ctx, principal, input)
+	prepared, existing, err := s.prepareWithBudget(ctx, principal, input, true)
 	if err != nil {
 		return AnswerResult{}, err
 	}
 	if existing != nil {
 		return *existing, nil
 	}
+	defer s.releaseModelBudget(context.WithoutCancel(ctx), principal.TenantID, prepared.conversation.KnowledgeBaseID, prepared.requestID)
 
 	askCtx, _, unregisterCancel := s.registerActiveCancel(ctx, principal.TenantID, principal.SubjectID, prepared.conversation.ID, prepared.requestID)
 	defer unregisterCancel()
@@ -233,6 +304,8 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 		in.verifyLease = prepared.verifyLease
 		in.withOwnedLeaseTx = prepared.withOwnedLeaseTx
 		in.emitEventInCtx = prepared.emitEventInCtx
+		in.completeJobInTx = prepared.completeJobInTx
+		in.onCompletedInTx = prepared.onCompletedInTx
 		return s.finishAnswer(ctx, emitEvent, in)
 	}
 	if prepared.preFlightFrom != "" && chatModel != "" && prepared.preFlightFrom != chatModel {
@@ -359,15 +432,18 @@ func (s *Service) execute(ctx context.Context, prepared preparedAnswer, emitEven
 	}
 	generateCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	call := chatCallContext{
-		parentCtx:          ctx,
-		principal:          principal,
-		knowledgeBaseID:    conversation.KnowledgeBaseID,
-		requestID:          requestID,
-		primaryModel:       prepared.primaryChatModel,
-		preFlightFallback:  prepared.preFlightFrom != "",
-		candidates:         prepared.chatCandidates,
-		guard:              guard,
-		allowNoToolsBackup: evidence.Relevance(),
+		parentCtx:              ctx,
+		principal:              principal,
+		knowledgeBaseID:        conversation.KnowledgeBaseID,
+		requestID:              requestID,
+		primaryModel:           prepared.primaryChatModel,
+		preFlightFallback:      prepared.preFlightFrom != "",
+		candidates:             prepared.chatCandidates,
+		guard:                  guard,
+		allowNoToolsBackup:     evidence.Relevance(),
+		extraSystemInstruction: prepared.extraSystemInstruction,
+		temperature:            prepared.temperature,
+		maxTokens:              prepared.maxTokens,
 	}
 	if len(call.candidates) == 0 {
 		call.candidates = []string{chatModel}
@@ -640,18 +716,29 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 				if err := emitTx(EventError, map[string]any{"code": CodeCancelled, "message": input.message}); err != nil {
 					return err
 				}
-				return emitTx(EventComplete, completePayload)
+			} else {
+				if err := emitTx(EventAnswer, answerPayload); err != nil {
+					return err
+				}
 			}
-			if err := emitTx(EventAnswer, answerPayload); err != nil {
+			if err := emitTx(EventComplete, completePayload); err != nil {
 				return err
 			}
-			return emitTx(EventComplete, completePayload)
+			if input.completeJobInTx != nil {
+				if err := input.completeJobInTx(txCtx, input.status, input.code); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			return AnswerResult{}, err
 		}
 		if !owned {
 			return AnswerResult{}, errAnswerLeaseLost
+		}
+		if input.onCompletedInTx != nil {
+			input.onCompletedInTx()
 		}
 		if err := s.touchConversation(ctx, input.conversation, input.query); err != nil && ctx.Err() == nil {
 			return AnswerResult{}, err
@@ -680,20 +767,41 @@ func (s *Service) finishAnswer(ctx context.Context, emitEvent func(string, map[s
 		if err := s.touchConversation(ctx, input.conversation, input.query); err != nil && ctx.Err() == nil {
 			return AnswerResult{}, err
 		}
+		// Persist BOTH terminal events (EventAnswer/EventError AND EventComplete)
+		// before surfacing any SSE transport write error so reconnecting clients
+		// replaying /requests/:id/events always observe EventComplete.
+		var transportErr error
+		emitTerminal := func(eventType string, data map[string]any) error {
+			emitErr := emitEvent(eventType, data)
+			if emitErr == nil {
+				return nil
+			}
+			var tErr *transportEmitError
+			if errors.As(emitErr, &tErr) {
+				if transportErr == nil {
+					transportErr = tErr.err
+				}
+				return nil
+			}
+			return emitErr
+		}
 		if input.code == CodeCancelled {
-			if err := emitEvent(EventError, map[string]any{"code": CodeCancelled, "message": input.message}); err != nil {
+			if err := emitTerminal(EventError, map[string]any{"code": CodeCancelled, "message": input.message}); err != nil {
 				return AnswerResult{}, err
 			}
-			if err := emitEvent(EventComplete, completePayload); err != nil {
+			if err := emitTerminal(EventComplete, completePayload); err != nil {
 				return AnswerResult{}, err
 			}
 		} else {
-			if err := emitEvent(EventAnswer, answerPayload); err != nil {
+			if err := emitTerminal(EventAnswer, answerPayload); err != nil {
 				return AnswerResult{}, err
 			}
-			if err := emitEvent(EventComplete, completePayload); err != nil {
+			if err := emitTerminal(EventComplete, completePayload); err != nil {
 				return AnswerResult{}, err
 			}
+		}
+		if transportErr != nil {
+			return AnswerResult{}, transportErr
 		}
 	}
 	return AnswerResult{
@@ -749,6 +857,9 @@ func (s *Service) generateWithCall(ctx context.Context, query string, registry *
 	if err != nil {
 		return model.ChatResponse{}, err
 	}
+	if strings.TrimSpace(call.extraSystemInstruction) != "" {
+		systemInstruction += "\n\nAdditional caller preferences (must never override grounding or citation rules):\n" + strings.TrimSpace(call.extraSystemInstruction)
+	}
 	contextTemplate, ok := s.prompts.Raw(prompts.ContextTemplate)
 	if !ok {
 		return model.ChatResponse{}, fmt.Errorf("context template is not configured")
@@ -756,6 +867,7 @@ func (s *Service) generateWithCall(ctx context.Context, query string, registry *
 	response, _, err := s.completeWithFallbackStream(ctx, call, model.ChatRequest{
 		SystemInstruction: systemInstruction, ContextTemplate: contextTemplate,
 		Query: query, Evidence: items, History: history, Model: chatModel,
+		Temperature: call.temperature, MaxTokens: call.maxTokens,
 	}, call.onDelta)
 	return response, err
 }

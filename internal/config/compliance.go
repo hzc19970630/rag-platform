@@ -275,6 +275,35 @@ func (c ComplianceConfig) ValidateExternalEgress(searchCfg SearchConfig, parserC
 	return nil
 }
 
+// ValidateOIDCEgress validates OIDC_ISSUER against MODEL_EGRESS_MODE=enforce
+// when OIDC authentication is enabled so misconfigured egress policies fail
+// fast at startup instead of failing runtime logins with ErrEgressDenied.
+func (c ComplianceConfig) ValidateOIDCEgress(oidcCfg OIDCConfig) error {
+	if !oidcCfg.Enabled {
+		return nil
+	}
+	policy, err := egress.NewPolicy(egress.Config{
+		Mode:           c.ModelEgressMode,
+		Allowlist:      c.ModelEgressAllowlist,
+		DenyPrivateIPs: c.ModelEgressDenyPrivateIPs,
+		RequireHTTPS:   c.ModelEgressRequireHTTPS,
+	})
+	if err != nil {
+		return err
+	}
+	if policy.Mode() != egress.ModeEnforce {
+		return nil
+	}
+	issuer := strings.TrimSpace(oidcCfg.Issuer)
+	if err := validateHTTPURL("OIDC_ISSUER", issuer); err != nil {
+		return err
+	}
+	if d := policy.ValidateURL(issuer); !d.Allowed {
+		return fmt.Errorf("OIDC_ISSUER (%s) violates MODEL_EGRESS_MODE=enforce: %s", issuer, d.Reason)
+	}
+	return nil
+}
+
 // ParseAuditHMACVerifyKeys parses a comma- or semicolon-separated list of
 // "kid=secret" entries for verifying pre-rotation HMAC audit chain rows.
 // Error messages never echo secret material.

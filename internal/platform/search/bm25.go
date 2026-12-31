@@ -86,7 +86,7 @@ func (s *BM25Searcher) SearchKeyword(ctx context.Context, request ports.RecallRe
 	if s.db == nil {
 		return nil, fmt.Errorf("bm25 recall: database is not configured")
 	}
-	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", kbIDs, request.Scope)
+	folderClause, folderArgs, denyAll := FolderSQLFilter("d", kbIDs, request.Scope)
 	if denyAll {
 		return nil, nil
 	}

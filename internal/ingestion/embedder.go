@@ -179,6 +179,19 @@ func (e *RemoteEmbedder) Probe(ctx context.Context) error {
 	return netprobe.Check(ctx, e.healthURL, e.apiKey)
 }
 
+// CloseIdleConnections releases idle HTTP connections held by the embedder client.
+func (e *RemoteEmbedder) CloseIdleConnections() {
+	if e != nil && e.client != nil {
+		e.client.CloseIdleConnections()
+	}
+}
+
+// Close implements io.Closer by releasing idle HTTP connections.
+func (e *RemoteEmbedder) Close() error {
+	e.CloseIdleConnections()
+	return nil
+}
+
 type embeddingRequest struct {
 	Model string   `json:"model"`
 	Input []string `json:"input"`

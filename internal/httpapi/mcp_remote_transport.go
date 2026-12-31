@@ -19,6 +19,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/config"
+	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/prompts"
 	"github.com/hzc19970630/rag-platform/internal/transport/mcpserver"
@@ -29,40 +30,147 @@ const (
 	mcpHeaderSessionID      = "Mcp-Session-Id"
 	mcpMaxResourceCountPage = 5
 	mcpInternalMetaHeader   = "X-Rag-Mcp-Req-Meta"
+	mcpRequestMetaTTL       = 60 * time.Second
+	mcpRequestMetaSweep     = 30 * time.Second
 )
 
 type mcpRequestMeta struct {
 	Principal authz.Principal
 	RequestID string
+	TraceID   string
 	IPAddress string
 	UserAgent string
+	CreatedAt time.Time
+	ExpiresAt time.Time
 }
 
-var mcpRequestMetaStore sync.Map
+var (
+	mcpRequestMetaMu         sync.RWMutex
+	mcpRequestMetaStore      = make(map[string]mcpRequestMeta)
+	mcpRequestMetaLastSweep  time.Time
+	mcpRequestMetaMaxEntries = 4096
+)
 
-func attachMCPRequestMeta(req *http.Request, authInfo mcpRemoteAuth) (*http.Request, func()) {
+func sweepExpiredMCPRequestMetaLocked(now time.Time) {
+	for key, meta := range mcpRequestMetaStore {
+		if !meta.ExpiresAt.IsZero() && now.After(meta.ExpiresAt) {
+			delete(mcpRequestMetaStore, key)
+		}
+	}
+	mcpRequestMetaLastSweep = now
+}
+
+func evictOldestMCPRequestMetaLocked(targetLen int) {
+	for len(mcpRequestMetaStore) > targetLen {
+		var (
+			evictKey        string
+			evictExpiresAt  time.Time
+			evictCreatedAt  time.Time
+			foundTTL        bool
+			fallbackKey     string
+			fallbackCreated time.Time
+			foundAny        bool
+		)
+		for k, meta := range mcpRequestMetaStore {
+			if !meta.ExpiresAt.IsZero() {
+				if !foundTTL ||
+					meta.ExpiresAt.Before(evictExpiresAt) ||
+					(meta.ExpiresAt.Equal(evictExpiresAt) && meta.CreatedAt.Before(evictCreatedAt)) {
+					evictKey = k
+					evictExpiresAt = meta.ExpiresAt
+					evictCreatedAt = meta.CreatedAt
+					foundTTL = true
+				}
+			}
+			if !foundAny || meta.CreatedAt.Before(fallbackCreated) {
+				fallbackKey = k
+				fallbackCreated = meta.CreatedAt
+				foundAny = true
+			}
+		}
+		if foundTTL {
+			delete(mcpRequestMetaStore, evictKey)
+		} else if foundAny {
+			delete(mcpRequestMetaStore, fallbackKey)
+		} else {
+			break
+		}
+	}
+}
+
+func loadMCPRequestMeta(nonce string) (mcpRequestMeta, bool) {
+	if nonce == "" {
+		return mcpRequestMeta{}, false
+	}
+	mcpRequestMetaMu.RLock()
+	meta, ok := mcpRequestMetaStore[nonce]
+	mcpRequestMetaMu.RUnlock()
+	if !ok {
+		return mcpRequestMeta{}, false
+	}
+	now := time.Now()
+	if !meta.ExpiresAt.IsZero() && now.After(meta.ExpiresAt) {
+		mcpRequestMetaMu.Lock()
+		if cur, exists := mcpRequestMetaStore[nonce]; exists && !cur.ExpiresAt.IsZero() && now.After(cur.ExpiresAt) {
+			delete(mcpRequestMetaStore, nonce)
+		}
+		mcpRequestMetaMu.Unlock()
+		return mcpRequestMeta{}, false
+	}
+	return meta, true
+}
+
+func attachMCPRequestMeta(req *http.Request, authInfo mcpRemoteAuth, ttl time.Duration) (*http.Request, func()) {
+	now := time.Now()
 	nonce := newMCPRequestID()
-	mcpRequestMetaStore.Store(nonce, mcpRequestMeta{
+	var expiresAt time.Time
+	if ttl > 0 {
+		expiresAt = now.Add(ttl)
+	}
+	entry := mcpRequestMeta{
 		Principal: authInfo.Principal,
 		RequestID: authInfo.Principal.RequestID,
+		TraceID:   authInfo.TraceID,
 		IPAddress: authInfo.Principal.IPAddress,
 		UserAgent: authInfo.Principal.UserAgent,
-	})
+		CreatedAt: now,
+		ExpiresAt: expiresAt,
+	}
+	mcpRequestMetaMu.Lock()
+	maxEntries := mcpRequestMetaMaxEntries
+	if mcpRequestMetaLastSweep.IsZero() || now.Sub(mcpRequestMetaLastSweep) >= mcpRequestMetaSweep || (maxEntries > 0 && len(mcpRequestMetaStore) >= maxEntries) {
+		sweepExpiredMCPRequestMetaLocked(now)
+	}
+	if maxEntries > 0 && len(mcpRequestMetaStore) >= maxEntries {
+		evictOldestMCPRequestMetaLocked(maxEntries - 1)
+	}
+	mcpRequestMetaStore[nonce] = entry
+	mcpRequestMetaMu.Unlock()
+
 	cloned := req.Clone(context.WithValue(req.Context(), mcpRemoteAuthCtxKey{}, authInfo))
 	cloned.Header.Set(mcpInternalMetaHeader, nonce)
 	if authInfo.Principal.RequestID != "" {
 		cloned.Header.Set("X-Request-ID", authInfo.Principal.RequestID)
 	}
-	return cloned, func() { mcpRequestMetaStore.Delete(nonce) }
+	if authInfo.TraceID != "" {
+		cloned.Header.Set("X-Trace-ID", authInfo.TraceID)
+	}
+	return cloned, func() {
+		mcpRequestMetaMu.Lock()
+		delete(mcpRequestMetaStore, nonce)
+		mcpRequestMetaMu.Unlock()
+	}
 }
 
 type mcpRemoteAuthCtxKey struct{}
 type mcpCallPrincipalCtxKey struct{}
+type mcpCallCacheCtxKey struct{}
 
 type mcpRemoteAuth struct {
 	Principal authz.Principal
 	RawToken  string
 	RequestID string
+	TraceID   string
 	OwnerKey  string
 	Transport string
 }
@@ -137,7 +245,7 @@ func RegisterMCPRemoteRoutes(api *gin.RouterGroup, cfg config.Config, deps MCPRe
 			return
 		}
 		authInfo.Transport = "/api/v1" + mcpRemotePath
-		req, releaseMeta := attachMCPRequestMeta(c.Request, authInfo)
+		req, releaseMeta := attachMCPRequestMeta(c.Request, authInfo, 0)
 		defer releaseMeta()
 		sessionID := strings.TrimSpace(c.GetHeader(mcpHeaderSessionID))
 
@@ -187,24 +295,41 @@ func RegisterMCPRemoteRoutes(api *gin.RouterGroup, cfg config.Config, deps MCPRe
 	}
 
 	handleSSE := func(c *gin.Context) {
+		if cfg.MCP.RemoteStateless {
+			c.AbortWithStatusJSON(http.StatusNotImplemented, gin.H{
+				"error":   "not_implemented",
+				"message": "legacy stateful SSE endpoint /api/v1/mcp/sse is unavailable when MCP_REMOTE_STATELESS=true; use stateless Streamable HTTP at /api/v1/mcp",
+			})
+			return
+		}
 		authInfo, ok := remoteAuthFromContext(c)
 		if !ok {
 			writeError(c, apperror.ErrUnauthenticated)
 			return
 		}
 		authInfo.Transport = "/api/v1" + mcpRemoteSSEPath
-		req, releaseMeta := attachMCPRequestMeta(c.Request, authInfo)
-		defer releaseMeta()
+		metaTTL := time.Duration(0)
+		if c.Request.Method == http.MethodPost {
+			metaTTL = mcpRequestMetaTTL
+		}
+		req, releaseMeta := attachMCPRequestMeta(c.Request, authInfo, metaTTL)
 
 		if c.Request.Method == http.MethodPost {
 			sessionID := strings.TrimSpace(c.Query("sessionid"))
 			if sessionID != "" && guard.checkOwner(sessionID, authInfo.OwnerKey) {
+				releaseMeta()
 				writeError(c, apperror.ErrForbidden)
 				return
 			}
+			// Legacy SSE POST enqueues the JSON-RPC message and returns 202
+			// Accepted immediately while the async SSE goroutine processes it.
+			// Keep the metadata entry until its short TTL expires so the async
+			// goroutine always observes the live Principal, RequestID, TraceID,
+			// and IPAddress without racing releaseMeta().
 			sseHandler.ServeHTTP(c.Writer, req)
 			return
 		}
+		defer releaseMeta()
 
 		// GET opens a long-lived SSE stream; reserve a tenant/global session slot
 		// up front and pin the emitted sessionid to the authenticated caller.
@@ -293,10 +418,15 @@ func mcpRemoteAuthMiddleware(cfg config.Config, deps MCPRemoteDeps) gin.HandlerF
 			}
 		}
 		c.Set(accessContextKey, authz.AccessContext{Principal: principal, RequestID: requestID})
+		traceID := sanitizeHeaderValue(c.GetHeader("X-Trace-ID"), 128)
+		if traceID == "" {
+			traceID = observability.TraceID(c.Request.Context())
+		}
 		c.Set("mcp_remote_auth", mcpRemoteAuth{
 			Principal: principal,
 			RawToken:  rawToken,
 			RequestID: requestID,
+			TraceID:   traceID,
 			OwnerKey:  mcpSessionOwnerKey(principal),
 		})
 		ctx := tenantdb.WithTenant(c.Request.Context(), principal.TenantID)

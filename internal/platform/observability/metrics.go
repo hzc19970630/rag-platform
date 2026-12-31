@@ -15,18 +15,29 @@ import (
 	"time"
 )
 
+const (
+	defaultMaxSeries      = 10000
+	overflowDroppedMetric = "observability_series_dropped_total"
+	overflowLabelKey      = "_overflow"
+	overflowLabelValue    = "true"
+)
+
 type seriesMeta struct {
 	name   string
 	labels map[string]string
 }
 
 type Registry struct {
-	mu       sync.Mutex
-	counters map[string]int64
-	gauges   map[string]float64
-	timings  map[string]*Timing
-	series   map[string]seriesMeta
-	started  time.Time
+	mu            sync.Mutex
+	counters      map[string]int64
+	gauges        map[string]float64
+	timings       map[string]*Timing
+	series        map[string]seriesMeta
+	knownMetrics  map[string]struct{}
+	regularSeries int
+	maxSeries     int
+	droppedSeries int64
+	started       time.Time
 }
 
 type Timing struct {
@@ -44,13 +55,33 @@ var timingBucketBoundsMS = []int64{1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 
 var defaultRegistry = New()
 
 func New() *Registry {
-	return &Registry{
-		counters: map[string]int64{},
-		gauges:   map[string]float64{},
-		timings:  map[string]*Timing{},
-		series:   map[string]seriesMeta{},
-		started:  time.Now(),
+	return NewWithMaxSeries(defaultMaxSeries)
+}
+
+// NewWithMaxSeries constructs a Registry with an explicit cardinality cap.
+// Values <= 0 fall back to defaultMaxSeries.
+func NewWithMaxSeries(maxSeries int) *Registry {
+	if maxSeries <= 0 {
+		maxSeries = defaultMaxSeries
 	}
+	return &Registry{
+		counters:     map[string]int64{},
+		gauges:       map[string]float64{},
+		timings:      map[string]*Timing{},
+		series:       map[string]seriesMeta{},
+		knownMetrics: map[string]struct{}{},
+		maxSeries:    maxSeries,
+		started:      time.Now(),
+	}
+}
+
+// DroppedSeries returns the cumulative number of observations whose label set
+// or metric name exceeded the registry cardinality cap.
+func (r *Registry) DroppedSeries() int64 {
+	r.mu.Lock()
+	dropped := r.droppedSeries
+	r.mu.Unlock()
+	return dropped
 }
 
 func Default() *Registry { return defaultRegistry }
@@ -79,10 +110,48 @@ func (r *Registry) recordSeriesLocked(key, name string, labels map[string]string
 	r.series[key] = seriesMeta{name: name, labels: copied}
 }
 
-func (r *Registry) Inc(name string, labels map[string]string) {
+// resolveSeriesLocked returns the canonical series key to update under the
+// cardinality cap. Existing series always pass through; once regularSeries
+// reaches maxSeries, known metric names fold into a single bounded
+// {_overflow="true"} bucket and unknown metric names are dropped while
+// incrementing droppedSeries.
+func (r *Registry) resolveSeriesLocked(name string, labels map[string]string) (string, bool) {
 	key := metricKey(name, labels)
+	if _, exists := r.series[key]; exists {
+		return key, true
+	}
+	limit := r.maxSeries
+	if limit <= 0 {
+		limit = defaultMaxSeries
+	}
+	if r.regularSeries < limit {
+		r.recordSeriesLocked(key, name, labels)
+		r.regularSeries++
+		if r.knownMetrics == nil {
+			r.knownMetrics = map[string]struct{}{}
+		}
+		r.knownMetrics[name] = struct{}{}
+		return key, true
+	}
+	if r.droppedSeries < math.MaxInt64 {
+		r.droppedSeries++
+	}
+	if _, known := r.knownMetrics[name]; known {
+		overflowLabels := map[string]string{overflowLabelKey: overflowLabelValue}
+		overflowKey := metricKey(name, overflowLabels)
+		r.recordSeriesLocked(overflowKey, name, overflowLabels)
+		return overflowKey, true
+	}
+	return "", false
+}
+
+func (r *Registry) Inc(name string, labels map[string]string) {
 	r.mu.Lock()
-	r.recordSeriesLocked(key, name, labels)
+	key, ok := r.resolveSeriesLocked(name, labels)
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
 	if r.counters[key] < math.MaxInt64 {
 		r.counters[key]++
 	}
@@ -95,9 +164,12 @@ func (r *Registry) Add(name string, value int64, labels map[string]string) {
 	if value <= 0 {
 		return
 	}
-	key := metricKey(name, labels)
 	r.mu.Lock()
-	r.recordSeriesLocked(key, name, labels)
+	key, ok := r.resolveSeriesLocked(name, labels)
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
 	if r.counters[key] > math.MaxInt64-value {
 		r.counters[key] = math.MaxInt64
 	} else {
@@ -110,9 +182,12 @@ func (r *Registry) Add(name string, value int64, labels map[string]string) {
 // can fall as well as rise, so a scrape reports the latest sample rather than
 // an accumulated total.
 func (r *Registry) SetGauge(name string, labels map[string]string, value float64) {
-	key := metricKey(name, labels)
 	r.mu.Lock()
-	r.recordSeriesLocked(key, name, labels)
+	key, ok := r.resolveSeriesLocked(name, labels)
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
 	r.gauges[key] = value
 	r.mu.Unlock()
 }
@@ -121,10 +196,13 @@ func (r *Registry) Observe(name string, duration time.Duration, labels map[strin
 	if duration < 0 {
 		duration = 0
 	}
-	key := metricKey(name, labels)
 	milliseconds := float64(duration.Microseconds()) / 1000.0
 	r.mu.Lock()
-	r.recordSeriesLocked(key, name, labels)
+	key, ok := r.resolveSeriesLocked(name, labels)
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
 	timing, ok := r.timings[key]
 	if !ok {
 		timing = &Timing{Buckets: make([]int64, len(timingBucketBoundsMS))}
@@ -152,9 +230,16 @@ func (r *Registry) Snapshot() map[string]any {
 		name, labels := splitMetricKey(canonicalKey)
 		return snapshotMetricKey(name, labels)
 	}
-	counters := make(map[string]int64, len(r.counters))
+	counters := make(map[string]int64, len(r.counters)+1)
 	for key, value := range r.counters {
 		counters[displayKey(key)] = value
+	}
+	if r.droppedSeries > 0 {
+		if counters[overflowDroppedMetric] > math.MaxInt64-r.droppedSeries {
+			counters[overflowDroppedMetric] = math.MaxInt64
+		} else {
+			counters[overflowDroppedMetric] += r.droppedSeries
+		}
 	}
 	gauges := make(map[string]float64, len(r.gauges))
 	for key, value := range r.gauges {
@@ -253,7 +338,7 @@ func round(value float64) float64 {
 // exported as a separate gauge for existing panels.
 func (r *Registry) WritePrometheus(writer io.Writer) error {
 	r.mu.Lock()
-	counters := make(map[string]int64, len(r.counters))
+	counters := make(map[string]int64, len(r.counters)+1)
 	for key, value := range r.counters {
 		counters[key] = value
 	}
@@ -267,7 +352,7 @@ func (r *Registry) WritePrometheus(writer io.Writer) error {
 		copied.Buckets = append([]int64(nil), value.Buckets...)
 		timings[key] = copied
 	}
-	series := make(map[string]seriesMeta, len(r.series))
+	series := make(map[string]seriesMeta, len(r.series)+1)
 	for key, meta := range r.series {
 		var copiedLabels map[string]string
 		if len(meta.labels) > 0 {
@@ -277,6 +362,15 @@ func (r *Registry) WritePrometheus(writer io.Writer) error {
 			}
 		}
 		series[key] = seriesMeta{name: meta.name, labels: copiedLabels}
+	}
+	if r.droppedSeries > 0 {
+		droppedKey := metricKey(overflowDroppedMetric, nil)
+		series[droppedKey] = seriesMeta{name: overflowDroppedMetric}
+		if counters[droppedKey] > math.MaxInt64-r.droppedSeries {
+			counters[droppedKey] = math.MaxInt64
+		} else {
+			counters[droppedKey] += r.droppedSeries
+		}
 	}
 	r.mu.Unlock()
 

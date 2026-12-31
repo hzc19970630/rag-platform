@@ -90,6 +90,22 @@ func (s *Service) SetDLPGuard(guard DLPGuard) {
 	s.dlp = guard
 }
 
+// SetChannelTimeout configures an optional per-channel soft timeout on the
+// underlying PlanExecutor so slow secondary channels degrade gracefully.
+func (s *Service) SetChannelTimeout(channel string, timeout time.Duration) {
+	if s.executor != nil {
+		s.executor.SetChannelTimeout(channel, timeout)
+	}
+}
+
+// SetDefaultChannelTimeout configures an optional default per-channel soft
+// timeout on the underlying PlanExecutor.
+func (s *Service) SetDefaultChannelTimeout(timeout time.Duration) {
+	if s.executor != nil {
+		s.executor.SetDefaultChannelTimeout(timeout)
+	}
+}
+
 // TenantParamsResolver loads the tenant tier of the retrieval override chain.
 // It is optional: tests and single-tenant fixtures keep the deployment tier.
 type TenantParamsResolver interface {
@@ -733,9 +749,9 @@ func SortCandidates(candidates []Candidate) {
 	})
 }
 
-// applyTokenLimit trims the tail of the ranked evidence list until the
-// assembled context fits the configured budget. Trimming from the tail keeps the
-// highest ranked evidence, which is what generation needs most.
+// applyTokenLimit fills the ranked evidence budget while skipping individual
+// oversized chunks so subsequent smaller chunks that still fit within limit
+// are not discarded prematurely.
 func applyTokenLimit(candidates []Candidate, limit int) ([]Candidate, int) {
 	if limit <= 0 {
 		return candidates, estimateTokens(candidates)
@@ -745,7 +761,7 @@ func applyTokenLimit(candidates []Candidate, limit int) ([]Candidate, int) {
 	for _, candidate := range candidates {
 		cost := token.Estimate(candidate.Content) + token.Estimate(candidate.HeadingPath)
 		if used+cost > limit && len(kept) > 0 {
-			break
+			continue
 		}
 		used += cost
 		kept = append(kept, candidate)
@@ -849,7 +865,9 @@ func (s *Service) resolveTargetConfig(ctx context.Context, scope authz.Authoriza
 	)
 	if input.KnowledgeBaseID != "" && s.db != nil {
 		var knowledgeBase models.KnowledgeBase
-		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", scope.TenantID, input.KnowledgeBaseID).First(&knowledgeBase).Error; err != nil {
+		if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, scope.TenantID).Where("id = ?", input.KnowledgeBaseID).First(&knowledgeBase).Error
+		}); err != nil {
 			return IndexingStrategy{}, Params{}, nil, fmt.Errorf("load knowledge base retrieval config: %w", err)
 		}
 		knowledgeBaseRaw = knowledgeBase.RetrievalConfig
@@ -861,7 +879,9 @@ func (s *Service) resolveTargetConfig(ctx context.Context, scope authz.Authoriza
 		strategiesByKB = map[string]IndexingStrategy{knowledgeBase.ID: parsed}
 	} else if len(targetIDs) > 1 && s.db != nil {
 		var rows []models.KnowledgeBase
-		if err := s.db.WithContext(ctx).Where("tenant_id = ? AND id IN ?", scope.TenantID, targetIDs).Find(&rows).Error; err != nil {
+		if err := tenantdb.InTx(ctx, s.db, scope.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, scope.TenantID).Where("id IN ?", targetIDs).Find(&rows).Error
+		}); err != nil {
 			return IndexingStrategy{}, Params{}, nil, fmt.Errorf("load federated knowledge base config: %w", err)
 		}
 		if len(rows) > 0 {

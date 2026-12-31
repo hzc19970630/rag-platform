@@ -14,6 +14,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/identity"
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -49,6 +50,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "adminctl: configuration invalid: %v\n", err)
 		os.Exit(1)
 	}
+	if err := configureAuditCrypto(cfg.Compliance); err != nil {
+		fmt.Fprintf(os.Stderr, "adminctl: audit crypto initialization failed: %v\n", err)
+		os.Exit(1)
+	}
 	db, err := persistence.Open(cfg.AdminDBURL(), persistence.PoolOptions{
 		MaxOpenConns:    cfg.DatabaseMaxOpenConns,
 		MaxIdleConns:    cfg.DatabaseMaxIdleConns,
@@ -70,6 +75,41 @@ func main() {
 		fmt.Fprintf(os.Stderr, "adminctl: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func configureAuditCrypto(cfg config.ComplianceConfig) error {
+	cryptoProfile, err := cryptoagile.NormalizeProfile(cfg.CryptoProfile)
+	if err != nil {
+		return err
+	}
+	if cryptoProfile.IsSM() {
+		if err := cryptoagile.SelfTest(); err != nil {
+			return fmt.Errorf("gm cryptographic self-test: %w", err)
+		}
+	}
+	cryptoagile.SetDefaultProfile(cryptoProfile)
+	sm2Signer, err := cryptoagile.NewSM2Signer(cryptoagile.SM2Config{
+		KeyID:      cfg.CryptoSM2KeyID,
+		PrivateKey: cfg.CryptoSM2PrivateKey,
+		PublicKey:  cfg.CryptoSM2PublicKey,
+		VerifyKeys: cfg.CryptoSM2VerifyKeys,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize sm2 signer: %w", err)
+	}
+	verifyKeys, err := config.ParseAuditHMACVerifyKeys(cfg.AuditHMACVerifyKeys)
+	if err != nil {
+		return fmt.Errorf("parse audit hmac verify keys: %w", err)
+	}
+	persistence.ConfigureAuditChainSignerWithOptions(persistence.AuditChainSignerOptions{
+		Profile:            cryptoProfile,
+		HMACKey:            cfg.AuditHMACKey,
+		HMACKID:            cfg.AuditHMACKID,
+		HMACVerifyKeys:     verifyKeys,
+		SM2Signer:          sm2Signer,
+		AllowUnkeyedLegacy: cfg.AuditChainAllowUnkeyedLegacy,
+	})
+	return nil
 }
 
 func closeDB(db *gorm.DB) {

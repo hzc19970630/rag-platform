@@ -17,8 +17,11 @@ import (
 // projectionTargetEpoch reads the current target epoch for a knowledge base.
 func (s *Service) projectionTargetEpoch(ctx context.Context, tenantID, knowledgeBaseID string) (int64, error) {
 	var state models.KnowledgeProjectionState
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).
-		First(&state).Error; err != nil {
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Where("knowledge_base_id = ?", knowledgeBaseID).
+			First(&state).Error
+	})
+	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return 0, nil
 		}
@@ -46,10 +49,12 @@ func (s *Service) markRunSuperseded(ctx context.Context, run *models.ProjectionR
 	if s.metrics != nil {
 		s.metrics.Inc("projection_run_superseded_total", metrics.Labels("projection_type", run.ProjectionType))
 	}
-	return s.db.WithContext(ctx).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
-		"status": ProjectionSuperseded, "error_code": "epoch_superseded",
-		"error_message": message, "completed_at": &now, "updated_at": now,
-	}).Error
+	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"status": ProjectionSuperseded, "error_code": "epoch_superseded",
+			"error_message": message, "completed_at": &now, "updated_at": now,
+		}).Error
+	})
 }
 
 // markProjectionApplied advances one projection's applied epoch under a row

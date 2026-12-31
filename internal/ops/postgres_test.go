@@ -26,6 +26,8 @@ func TestPlatformSnapshotCountsBacklogAndLag(t *testing.T) {
 	rows := []any{
 		&models.OutboxEvent{TenantID: "t", AggregateType: "a", AggregateID: "1", EventType: "e", IdempotencyKey: "o1", Payload: "{}", Attempts: 1},
 		&models.OutboxEvent{TenantID: "t", AggregateType: "a", AggregateID: "2", EventType: "e", IdempotencyKey: "o2", Payload: "{}", Attempts: 1, PublishedAt: &now},
+		&models.OutboxEvent{TenantID: "t", AggregateType: "a", AggregateID: "3", EventType: "e", IdempotencyKey: "o3", Payload: "{}", Attempts: 10, LastError: "malformed payload"},
+		&models.OutboxEvent{TenantID: "t", AggregateType: "a", AggregateID: "4", EventType: "e", IdempotencyKey: "o4", Payload: "{}", Attempts: 12, LastError: "exhausted"},
 		&models.TaskInbox{IdempotencyKey: "i1", TaskType: "ingestion", Status: "PROCESSING", LeaseUntil: &past},
 		&models.TaskInbox{IdempotencyKey: "i2", TaskType: "ingestion", Status: "PROCESSING", LeaseUntil: &future},
 		&models.TaskInbox{IdempotencyKey: "i3", TaskType: "ingestion", Status: "SUCCEEDED", LeaseUntil: &past},
@@ -44,6 +46,9 @@ func TestPlatformSnapshotCountsBacklogAndLag(t *testing.T) {
 	}
 	if snapshot.OutboxBacklog != 1 {
 		t.Fatalf("outbox backlog = %d, want 1", snapshot.OutboxBacklog)
+	}
+	if snapshot.OutboxParked != 2 {
+		t.Fatalf("outbox parked = %d, want 2", snapshot.OutboxParked)
 	}
 	if snapshot.InboxExpiredLeases != 1 {
 		t.Fatalf("expired inbox leases = %d, want 1", snapshot.InboxExpiredLeases)
@@ -83,7 +88,9 @@ func TestSnapshotTenantIsolationInsideInTx(t *testing.T) {
 		&models.TaskDeadLetter{IdempotencyKey: "dl-a", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "v-a", TaskType: "ingestion", Stage: "parse", Attempts: 3, LastError: "err", Payload: "{}", Status: "PENDING", CreatedAt: now, UpdatedAt: now},
 		&models.TaskDeadLetter{IdempotencyKey: "dl-b", TenantID: "tenant-b", KnowledgeBaseID: "kb-b", DocumentVersionID: "v-b", TaskType: "ingestion", Stage: "parse", Attempts: 3, LastError: "err", Payload: "{}", Status: "PENDING", CreatedAt: now, UpdatedAt: now},
 		&models.OutboxEvent{TenantID: "tenant-a", AggregateType: "doc", AggregateID: "d-a", EventType: "e", IdempotencyKey: "ob-a", Payload: "{}", Attempts: 1},
+		&models.OutboxEvent{TenantID: "tenant-a", AggregateType: "doc", AggregateID: "d-a-parked", EventType: "e", IdempotencyKey: "ob-a-parked", Payload: "{}", Attempts: 10, LastError: "poison pill"},
 		&models.OutboxEvent{TenantID: "tenant-b", AggregateType: "doc", AggregateID: "d-b", EventType: "e", IdempotencyKey: "ob-b", Payload: "{}", Attempts: 1},
+		&models.OutboxEvent{TenantID: "tenant-b", AggregateType: "doc", AggregateID: "d-b-parked", EventType: "e", IdempotencyKey: "ob-b-parked", Payload: "{}", Attempts: 10, LastError: "poison pill"},
 	}
 	for _, row := range rows {
 		if err := db.Create(row).Error; err != nil {
@@ -98,7 +105,7 @@ func TestSnapshotTenantIsolationInsideInTx(t *testing.T) {
 	if snap.Stages["parse"]["succeeded"] != 1 || snap.Stages["parse"]["failed"] != 1 || snap.ParseFailureRate != 0.5 {
 		t.Fatalf("unexpected tenant-a parse stages/rate: stages=%+v rate=%v", snap.Stages, snap.ParseFailureRate)
 	}
-	if snap.ModelErrors24h != 1 || snap.DeadLetters["PENDING"] != 1 || snap.OutboxBacklog != 1 {
+	if snap.ModelErrors24h != 1 || snap.DeadLetters["PENDING"] != 1 || snap.OutboxBacklog != 1 || snap.OutboxParked != 1 {
 		t.Fatalf("unexpected tenant-a snapshot counts: %+v", snap)
 	}
 }

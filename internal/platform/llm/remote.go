@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -32,6 +33,7 @@ type RemoteChatter struct {
 	apiKey         string
 	model          string
 	maxTokens      int
+	temperature    *float64
 	healthURL      string
 	supportsTools  bool
 	supportsVision bool
@@ -45,7 +47,9 @@ type RemoteChatterOptions struct {
 	APIKey    string
 	Model     string
 	MaxTokens int
-	Timeout   time.Duration
+	// Temperature optionally overrides the default deterministic 0 temperature.
+	Temperature *float64
+	Timeout     time.Duration
 	// HealthURL overrides the liveness endpoint. Empty uses /models, which is
 	// part of the OpenAI-compatible surface this adapter targets.
 	HealthURL string
@@ -100,12 +104,18 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 			httpClient = &http.Client{Timeout: opts.Timeout}
 		}
 	}
+	var temp *float64
+	if opts.Temperature != nil && !math.IsNaN(*opts.Temperature) && !math.IsInf(*opts.Temperature, 0) {
+		v := *opts.Temperature
+		temp = &v
+	}
 	streamClient := buildStreamingHTTPClient(httpClient, opts.Timeout)
 	return &RemoteChatter{
 		baseURL:        baseURL,
 		apiKey:         opts.APIKey,
 		model:          opts.Model,
 		maxTokens:      opts.MaxTokens,
+		temperature:    temp,
 		healthURL:      healthURL,
 		supportsTools:  supportsTools,
 		supportsVision: supportsVision,
@@ -113,6 +123,28 @@ func NewRemoteChatter(opts RemoteChatterOptions) (*RemoteChatter, error) {
 		streamClient:   streamClient,
 		guard:          guard,
 	}, nil
+}
+
+type temperatureContextKey struct{}
+
+// WithTemperature attaches an optional per-request sampling temperature override
+// onto ctx for RemoteChatter calls. Values that are NaN or Inf are ignored.
+func WithTemperature(ctx context.Context, temperature float64) context.Context {
+	if ctx == nil || math.IsNaN(temperature) || math.IsInf(temperature, 0) {
+		return ctx
+	}
+	return context.WithValue(ctx, temperatureContextKey{}, temperature)
+}
+
+func temperatureFromContext(ctx context.Context) (float64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	v, ok := ctx.Value(temperatureContextKey{}).(float64)
+	if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
 }
 
 // buildStreamingHTTPClient creates a dedicated streaming client with Timeout=0
@@ -215,6 +247,26 @@ func (c *RemoteChatter) SupportsVisionModel(context.Context, string) bool { retu
 // the result, so this runs at most once per health TTL.
 func (c *RemoteChatter) Probe(ctx context.Context) error {
 	return netprobe.Check(ctx, c.healthURL, c.apiKey)
+}
+
+// CloseIdleConnections releases idle HTTP connections held by both the regular
+// and streaming HTTP clients.
+func (c *RemoteChatter) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+	if c.streamClient != nil && c.streamClient != c.client {
+		c.streamClient.CloseIdleConnections()
+	}
+}
+
+// Close implements io.Closer by releasing idle HTTP connections.
+func (c *RemoteChatter) Close() error {
+	c.CloseIdleConnections()
+	return nil
 }
 
 type chatToolFunction struct {
@@ -342,7 +394,7 @@ func (c *RemoteChatter) Complete(ctx context.Context, request model.ChatRequest)
 	if len(request.Images) > 0 && !c.supportsVision {
 		return model.ChatResponse{}, fmt.Errorf("%w: model %s", model.ErrVisionUnsupported, modelName)
 	}
-	body, err := c.marshalChatRequest(request, modelName, maxTokens, false)
+	body, err := c.marshalChatRequest(ctx, request, modelName, maxTokens, false, false)
 	if err != nil {
 		return model.ChatResponse{}, err
 	}
@@ -439,11 +491,28 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 	if len(request.Images) > 0 && !c.supportsVision {
 		return model.ChatResponse{}, fmt.Errorf("%w: model %s", model.ErrVisionUnsupported, modelName)
 	}
-	body, err := c.marshalChatRequest(request, modelName, maxTokens, true)
+	resp, streamErr := c.streamCompleteOnce(ctx, request, modelName, maxTokens, true, onDelta)
+	if streamErr != nil && isUnsupportedStreamOptionsError(streamErr) {
+		resp, streamErr = c.streamCompleteOnce(ctx, request, modelName, maxTokens, false, onDelta)
+	}
+	if streamErr != nil {
+		return model.ChatResponse{}, streamErr
+	}
+	span.SetAttributes(
+		attribute.Int("gen_ai.usage.input_tokens", resp.PromptTokens),
+		attribute.Int("gen_ai.usage.output_tokens", resp.CompletionTokens),
+		attribute.String("gen_ai.response.model", resp.Model),
+	)
+	return resp, nil
+}
+
+func (c *RemoteChatter) streamCompleteOnce(ctx context.Context, request model.ChatRequest, modelName string, maxTokens int, includeStreamOptions bool, onDelta func(string) error) (model.ChatResponse, error) {
+	body, err := c.marshalChatRequest(ctx, request, modelName, maxTokens, true, includeStreamOptions)
 	if err != nil {
 		return model.ChatResponse{}, err
 	}
 
+	var response model.ChatResponse
 	var callbackErr error
 	if err := c.guard.Do(ctx, func(attemptCtx context.Context) error {
 		httpRequest, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewReader(body))
@@ -500,11 +569,6 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 				}
 			}
 			response = decoded
-			span.SetAttributes(
-				attribute.Int("gen_ai.usage.input_tokens", decoded.PromptTokens),
-				attribute.Int("gen_ai.usage.output_tokens", decoded.CompletionTokens),
-				attribute.String("gen_ai.response.model", decoded.Model),
-			)
 			return nil
 		}
 
@@ -580,11 +644,6 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 			PromptTokens:     promptTokens,
 			CompletionTokens: completionTokens,
 		}
-		span.SetAttributes(
-			attribute.Int("gen_ai.usage.input_tokens", promptTokens),
-			attribute.Int("gen_ai.usage.output_tokens", completionTokens),
-			attribute.String("gen_ai.response.model", responseModel),
-		)
 		return nil
 	}); err != nil {
 		if callbackErr != nil {
@@ -598,7 +657,33 @@ func (c *RemoteChatter) StreamComplete(ctx context.Context, request model.ChatRe
 	return response, nil
 }
 
-func (c *RemoteChatter) marshalChatRequest(request model.ChatRequest, modelName string, maxTokens int, stream bool) ([]byte, error) {
+func isUnsupportedStreamOptionsError(err error) bool {
+	var statusErr *resilience.StatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	if statusErr.StatusCode != http.StatusBadRequest && statusErr.StatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+	msg := strings.ToLower(statusErr.Message)
+	for _, needle := range []string{
+		"stream_options",
+		"include_usage",
+		"unknown field",
+		"unrecognized",
+		"extra_forbidden",
+		"additional properties",
+		"unsupported field",
+		"unsupported parameter",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *RemoteChatter) marshalChatRequest(ctx context.Context, request model.ChatRequest, modelName string, maxTokens int, stream, includeStreamOptions bool) ([]byte, error) {
 	messages := make([]chatRequestMessage, 0, len(request.History)+2)
 	if strings.TrimSpace(request.SystemInstruction) != "" {
 		messages = append(messages, chatRequestMessage{
@@ -642,17 +727,29 @@ func (c *RemoteChatter) marshalChatRequest(request model.ChatRequest, modelName 
 	if toolChoice == "" && len(tools) > 0 {
 		toolChoice = "auto"
 	}
+	temperature := 0.0
+	if c.temperature != nil {
+		temperature = *c.temperature
+	}
+	if ctxTemp, ok := temperatureFromContext(ctx); ok {
+		temperature = ctxTemp
+	}
+	if request.Temperature != nil && !math.IsNaN(*request.Temperature) && !math.IsInf(*request.Temperature, 0) {
+		temperature = *request.Temperature
+	}
 	reqPayload := chatRequest{
 		Model:       modelName,
 		Messages:    messages,
 		Tools:       tools,
 		ToolChoice:  toolChoice,
 		MaxTokens:   maxTokens,
-		Temperature: 0,
+		Temperature: temperature,
 	}
 	if stream {
 		reqPayload.Stream = true
-		reqPayload.StreamOptions = &chatStreamOptions{IncludeUsage: true}
+		if includeStreamOptions {
+			reqPayload.StreamOptions = &chatStreamOptions{IncludeUsage: true}
+		}
 	}
 	body, err := json.Marshal(reqPayload)
 	if err != nil {

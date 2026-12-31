@@ -37,6 +37,7 @@ func identityOptions(cfg config.AuthConfig) identity.AuthOptions {
 			URL:                 cfg.LDAP.URL,
 			StartTLS:            cfg.LDAP.StartTLS,
 			TLSSkipVerify:       cfg.LDAP.TLSSkipVerify,
+			AllowInsecure:       cfg.LDAP.AllowInsecure,
 			BindDN:              cfg.LDAP.BindDN,
 			BindPassword:        cfg.LDAP.BindPassword,
 			BaseDN:              cfg.LDAP.BaseDN,

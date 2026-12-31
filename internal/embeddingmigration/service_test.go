@@ -17,6 +17,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/embedding"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -495,5 +496,287 @@ func TestReconcileStalledReenqueuesOldActiveJobs(t *testing.T) {
 	}
 	if len(publisher.attempts) != before+1 || publisher.attempts[len(publisher.attempts)-1] <= 0 {
 		t.Fatalf("expected stalled job to be re-enqueued with positive attempt, got %v", publisher.attempts)
+	}
+}
+
+type hookWriter struct {
+	*dbWriter
+	onWrite func()
+}
+
+func (h *hookWriter) WriteVariants(ctx context.Context, model string, records []VariantRecord) error {
+	if err := h.dbWriter.WriteVariants(ctx, model, records); err != nil {
+		return err
+	}
+	if h.onWrite != nil {
+		h.onWrite()
+	}
+	return nil
+}
+
+// Regression test: when Cancel commits while reembedBatch's WriteVariants is in
+// flight, reembedBatch must detect the cancelled status under lock and delete
+// the just-written target variants so zero orphaned rows remain.
+func TestReembedBatchCancelTOCTOUCleansUpOrphanedVariants(t *testing.T) {
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 2)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+
+	var svc *Service
+	var jobID string
+	writer := &hookWriter{
+		dbWriter: &dbWriter{db: db},
+		onWrite: func() {
+			// Simulate Cancel committing right after WriteVariants succeeded.
+			if _, err := svc.Cancel(ctx, principal, "kb-1", jobID); err != nil {
+				t.Errorf("concurrent Cancel: %v", err)
+			}
+		},
+	}
+	var err error
+	svc, err = NewService(Options{
+		DB: db, Authz: allowAuthz{allowed: true},
+		Models:          fixedCatalog{binding: embedding.Binding{Model: "target-embed", Dimension: 8}},
+		EmbedderFactory: testFactory{embedder: testEmbedder{name: "target-embed", dimension: 8}},
+		Writer:          writer, Indexer: &testIndexer{}, Publisher: &testPublisher{}, BatchSize: 1,
+	})
+	if err != nil {
+		t.Fatalf("new service: %v", err)
+	}
+	job, err := svc.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	jobID = job.ID
+	if err := svc.Step(ctx, job.ID); err != nil { // pending -> building -> reembedding
+		t.Fatalf("step build: %v", err)
+	}
+	if err := svc.Step(ctx, job.ID); err != nil { // reembedBatch races with Cancel
+		t.Fatalf("step reembed: %v", err)
+	}
+
+	var leftover int64
+	if err := db.Model(&models.ChunkEmbedding{}).Where("model = ?", "target-embed").Count(&leftover).Error; err != nil {
+		t.Fatalf("count target variants: %v", err)
+	}
+	if leftover != 0 {
+		t.Fatalf("expected 0 orphaned target variants after TOCTOU Cancel race, found %d", leftover)
+	}
+}
+
+func TestBatchedDeleteInCancelRollbackFinalizeAndMarkFailed(t *testing.T) {
+	prevBatch := chunkEmbeddingDeleteBatchSize
+	chunkEmbeddingDeleteBatchSize = 2
+	t.Cleanup(func() { chunkEmbeddingDeleteBatchSize = prevBatch })
+
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 5)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+	svc, _, _, _ := newTestService(t, db, true)
+
+	// Seed 5 source variants so Finalize exercises multi-batch deletion (2+2+1).
+	now := time.Now().UTC()
+	for i := 0; i < 5; i++ {
+		if err := db.Create(&models.ChunkEmbedding{
+			ChunkID: "chunk-" + string(rune('a'+i)), TenantID: "tenant-1", KnowledgeBaseID: "kb-1",
+			Model: "source-embed", Dimension: 4, Embedding: "vec", CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed source variant %d: %v", i, err)
+		}
+	}
+
+	// 1. MarkFailed transitions active migration to failed and batch-deletes partial target variants.
+	job1, err := svc.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start job1: %v", err)
+	}
+	for i := 0; i < 4; i++ { // build + 3 chunks
+		if err := svc.Step(tenantdb.WithTenant(ctx, "tenant-1"), job1.ID); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+	}
+	// Cross-tenant Step must not find the migration.
+	if err := svc.Step(tenantdb.WithTenant(ctx, "other-tenant"), job1.ID); !errors.Is(err, apperror.ErrNotFound) {
+		t.Fatalf("cross-tenant Step = %v, want ErrNotFound", err)
+	}
+	if err := svc.MarkFailed(ctx, "tenant-1", job1.ID, "dimension_mismatch: bad dim"); err != nil {
+		t.Fatalf("MarkFailed: %v", err)
+	}
+	failedJob, err := svc.load(ctx, job1.ID)
+	if err != nil {
+		t.Fatalf("load failed job: %v", err)
+	}
+	if failedJob.Status != StatusFailed || failedJob.ErrorCode != "dimension_mismatch" || failedJob.FinishedAt == nil {
+		t.Fatalf("unexpected failed job: %+v", failedJob)
+	}
+	var targetCount int64
+	if err := db.Model(&models.ChunkEmbedding{}).Where("model = ?", "target-embed").Count(&targetCount).Error; err != nil {
+		t.Fatalf("count target after MarkFailed: %v", err)
+	}
+	if targetCount != 0 {
+		t.Fatalf("MarkFailed must batch-delete partial target variants, found %d", targetCount)
+	}
+
+	// 2. Full run -> Cutover -> Finalize batch-deletes all 5 source variants across 3 batches (2+2+1).
+	job2, err := svc.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start job2: %v", err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := svc.Step(tenantdb.WithTenant(ctx, "tenant-1"), job2.ID); err != nil {
+			t.Fatalf("job2 step %d: %v", i, err)
+		}
+		cur, _ := svc.load(ctx, job2.ID)
+		if cur.Status == StatusReady {
+			break
+		}
+	}
+	if _, err := svc.Cutover(ctx, principal, "kb-1", job2.ID); err != nil {
+		t.Fatalf("Cutover: %v", err)
+	}
+	finalized, err := svc.Finalize(ctx, principal, "kb-1", job2.ID)
+	if err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if finalized.Status != StatusFinalized {
+		t.Fatalf("finalized status = %s", finalized.Status)
+	}
+	var sourceCount int64
+	if err := db.Model(&models.ChunkEmbedding{}).Where("model = ?", "source-embed").Count(&sourceCount).Error; err != nil {
+		t.Fatalf("count source after Finalize: %v", err)
+	}
+	if sourceCount != 0 {
+		t.Fatalf("Finalize must batch-delete all source variants, found %d", sourceCount)
+	}
+}
+
+func TestBatchedDeleteGuardsActiveModelsAndRetryableRollbackFinalize(t *testing.T) {
+	prevBatch := chunkEmbeddingDeleteBatchSize
+	chunkEmbeddingDeleteBatchSize = 2
+	t.Cleanup(func() { chunkEmbeddingDeleteBatchSize = prevBatch })
+
+	db := openTestDB(t)
+	seedMigrationFixture(t, db, 4)
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "owner", TenantID: "tenant-1"}
+	svc, _, _, _ := newTestService(t, db, true)
+	now := time.Now().UTC()
+
+	seedModelRows := func(modelName string, dim int) {
+		for i := 0; i < 4; i++ {
+			row := models.ChunkEmbedding{
+				ChunkID: "chunk-" + string(rune('a'+i)), TenantID: "tenant-1", KnowledgeBaseID: "kb-1",
+				Model: modelName, Dimension: dim, Embedding: "vec", CreatedAt: now, UpdatedAt: now,
+			}
+			if err := db.Where("chunk_id = ? AND model = ?", row.ChunkID, row.Model).FirstOrCreate(&row).Error; err != nil {
+				t.Fatalf("seed %s chunk %d: %v", modelName, i, err)
+			}
+		}
+	}
+	countModel := func(modelName string) int64 {
+		var n int64
+		if err := db.Model(&models.ChunkEmbedding{}).Where("tenant_id = ? AND knowledge_base_id = ? AND model = ?", "tenant-1", "kb-1", modelName).Count(&n).Error; err != nil {
+			t.Fatalf("count %s: %v", modelName, err)
+		}
+		return n
+	}
+
+	// 1. Both deleteChunkEmbeddingsBatched and deleteChunkEmbeddingIDs MUST NOT
+	//    delete rows for the KB's current embedding_model ("source-embed").
+	seedModelRows("source-embed", 4)
+	if err := svc.deleteChunkEmbeddingsBatched(ctx, "tenant-1", "kb-1", "source-embed"); err != nil {
+		t.Fatalf("deleteChunkEmbeddingsBatched current model: %v", err)
+	}
+	if err := svc.deleteChunkEmbeddingIDs(ctx, "tenant-1", "kb-1", "source-embed", []string{"chunk-a", "chunk-b"}); err != nil {
+		t.Fatalf("deleteChunkEmbeddingIDs current model: %v", err)
+	}
+	if got := countModel("source-embed"); got != 4 {
+		t.Fatalf("current KB model embeddings were deleted: got %d, want 4", got)
+	}
+
+	// 2. Both helpers MUST NOT delete rows referenced as target_model or source_model
+	//    by ANY active migration (e.g., pending / reembedding / cutover).
+	seedModelRows("target-embed", 8)
+	activeJob, err := svc.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start activeJob: %v", err)
+	}
+	if err := svc.deleteChunkEmbeddingsBatched(ctx, "tenant-1", "kb-1", "target-embed"); err != nil {
+		t.Fatalf("deleteChunkEmbeddingsBatched active target: %v", err)
+	}
+	if err := svc.deleteChunkEmbeddingIDs(ctx, "tenant-1", "kb-1", "target-embed", []string{"chunk-a", "chunk-b"}); err != nil {
+		t.Fatalf("deleteChunkEmbeddingIDs active target: %v", err)
+	}
+	if got := countModel("target-embed"); got != 4 {
+		t.Fatalf("active migration target embeddings were deleted: got %d, want 4", got)
+	}
+
+	// 3. Rollback on already StatusRolledBack is idempotent and cleans up any
+	//    leftover target rows (simulating a retry after interrupted batch cleanup).
+	for i := 0; i < 12; i++ {
+		if err := svc.Step(ctx, activeJob.ID); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		cur, _ := svc.load(ctx, activeJob.ID)
+		if cur.Status == StatusReady {
+			break
+		}
+	}
+	if _, err := svc.Cutover(ctx, principal, "kb-1", activeJob.ID); err != nil {
+		t.Fatalf("Cutover: %v", err)
+	}
+	if _, err := svc.Rollback(ctx, principal, "kb-1", activeJob.ID); err != nil {
+		t.Fatalf("first Rollback: %v", err)
+	}
+	// Re-seed orphaned target rows as if batch cleanup failed midway on first Rollback.
+	seedModelRows("target-embed", 8)
+	rolledRetry, err := svc.Rollback(ctx, principal, "kb-1", activeJob.ID)
+	if err != nil {
+		t.Fatalf("retry Rollback on StatusRolledBack: %v", err)
+	}
+	if rolledRetry.Status != StatusRolledBack {
+		t.Fatalf("retry Rollback status = %s, want %s", rolledRetry.Status, StatusRolledBack)
+	}
+	if got := countModel("target-embed"); got != 0 {
+		t.Fatalf("retry Rollback did not finish deleting leftover target rows: got %d, want 0", got)
+	}
+
+	// 4. Finalize on already StatusFinalized is idempotent and cleans up any
+	//    leftover source rows (simulating a retry after interrupted batch cleanup).
+	job2, err := svc.Start(ctx, principal, "kb-1", "target-embed")
+	if err != nil {
+		t.Fatalf("start job2: %v", err)
+	}
+	for i := 0; i < 12; i++ {
+		if err := svc.Step(ctx, job2.ID); err != nil {
+			t.Fatalf("job2 step %d: %v", i, err)
+		}
+		cur, _ := svc.load(ctx, job2.ID)
+		if cur.Status == StatusReady {
+			break
+		}
+	}
+	if _, err := svc.Cutover(ctx, principal, "kb-1", job2.ID); err != nil {
+		t.Fatalf("job2 Cutover: %v", err)
+	}
+	if _, err := svc.Finalize(ctx, principal, "kb-1", job2.ID); err != nil {
+		t.Fatalf("first Finalize: %v", err)
+	}
+	// Re-seed orphaned source rows as if batch cleanup failed midway on first Finalize.
+	seedModelRows("source-embed", 4)
+	finRetry, err := svc.Finalize(ctx, principal, "kb-1", job2.ID)
+	if err != nil {
+		t.Fatalf("retry Finalize on StatusFinalized: %v", err)
+	}
+	if finRetry.Status != StatusFinalized {
+		t.Fatalf("retry Finalize status = %s, want %s", finRetry.Status, StatusFinalized)
+	}
+	if got := countModel("source-embed"); got != 0 {
+		t.Fatalf("retry Finalize did not finish deleting leftover source rows: got %d, want 0", got)
+	}
+	if got := countModel("target-embed"); got != 4 {
+		t.Fatalf("retry Finalize must preserve active target embeddings: got %d, want 4", got)
 	}
 }

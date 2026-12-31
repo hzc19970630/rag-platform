@@ -110,6 +110,15 @@ func TestDLPServiceCRUDStagesAndAudit(t *testing.T) {
 	if err != nil || dryAudit.Modified || dryAudit.Total != 1 {
 		t.Fatalf("DryRun audit_only: %+v %v", dryAudit, err)
 	}
+	// DryRun enforces MaxDryRunSampleBytes cap.
+	if _, err := svc.DryRun(ctx, admin, "", strings.Repeat("a", MaxDryRunSampleBytes), &cand); err != nil {
+		t.Fatalf("DryRun at exact MaxDryRunSampleBytes limit failed: %v", err)
+	}
+	if _, err := svc.DryRun(ctx, admin, "", strings.Repeat("a", MaxDryRunSampleBytes+1), &cand); err == nil {
+		t.Fatal("expected DryRun exceeding MaxDryRunSampleBytes to fail")
+	} else if _, isValidation := apperror.AsValidation(err); !isValidation {
+		t.Fatalf("expected validation error for oversized DryRun sample, got %T: %v", err, err)
+	}
 
 	// ApplyStage on default (mask) and KB override (block on ingest, disabled on output).
 	resMask, err := svc.ApplyStage(ctx, "t-1", "", StageIngest, "邮箱bob@bank.test")

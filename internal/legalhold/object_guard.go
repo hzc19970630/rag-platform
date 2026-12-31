@@ -108,28 +108,68 @@ func NewGuardedObjectStore(inner FullObjectStore, holds *Service) *GuardedObject
 	return &GuardedObjectStore{inner: inner, holds: holds}
 }
 
+type readerObjectStore interface {
+	PutReader(ctx context.Context, key string, body io.Reader, size int64, contentType string) error
+}
+
+func (g *GuardedObjectStore) checkPutAllowed(ctx context.Context, key string) error {
+	if g.holds == nil {
+		return nil
+	}
+	normalizedKey := normalizeObjectPath(key)
+	if isSafeEDiscoveryPath(key, normalizedKey) {
+		return nil
+	}
+	if hasTraversalSegment(key) {
+		return g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite")
+	}
+	if normalizedKey == "" {
+		return nil
+	}
+	exists, err := g.objectExists(ctx, key, normalizedKey)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite")
+	}
+	return nil
+}
+
 func (g *GuardedObjectStore) Put(ctx context.Context, key string, content []byte, contentType string) error {
-	if g.holds != nil {
-		normalizedKey := normalizeObjectPath(key)
-		if !isSafeEDiscoveryPath(key, normalizedKey) {
-			if hasTraversalSegment(key) {
-				if err := g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite"); err != nil {
-					return err
-				}
-			} else if normalizedKey != "" {
-				exists, err := g.objectExists(ctx, key, normalizedKey)
-				if err != nil {
-					return err
-				}
-				if exists {
-					if err := g.holds.checkObjectKeyHold(ctx, key, "overwrite_object", "object overwrite"); err != nil {
-						return err
-					}
-				}
-			}
-		}
+	if err := g.checkPutAllowed(ctx, key); err != nil {
+		return err
 	}
 	return g.inner.Put(ctx, key, content, contentType)
+}
+
+// PutReader streams an object write through the underlying store when it
+// implements PutReader, enforcing the same legal-hold overwrite guard as Put.
+func (g *GuardedObjectStore) PutReader(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
+	if err := g.checkPutAllowed(ctx, key); err != nil {
+		return err
+	}
+	if rs, ok := g.inner.(readerObjectStore); ok {
+		return rs.PutReader(ctx, key, body, size, contentType)
+	}
+	if body == nil {
+		if size > 0 {
+			return fmt.Errorf("read object %s: nil body for size %d", key, size)
+		}
+		return g.inner.Put(ctx, key, nil, contentType)
+	}
+	var src io.Reader = body
+	if size >= 0 {
+		src = io.LimitReader(body, size+1)
+	}
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return fmt.Errorf("read object %s: %w", key, err)
+	}
+	if size >= 0 && int64(len(data)) != size {
+		return fmt.Errorf("read object %s: size mismatch (read %d, expected %d)", key, len(data), size)
+	}
+	return g.inner.Put(ctx, key, data, contentType)
 }
 
 func (g *GuardedObjectStore) objectExists(ctx context.Context, rawKey, normalizedKey string) (bool, error) {

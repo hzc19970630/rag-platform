@@ -252,6 +252,11 @@ func TestIdentityOptionsMapsOIDCRoleSettings(t *testing.T) {
 	if !opts.SCIM.Enabled || opts.SCIM.GroupRoleMap != "Eng-Admins=admin;Staff=member" || opts.SCIM.DefaultRole != "viewer" {
 		t.Fatalf("SCIM options = %+v", opts.SCIM)
 	}
+
+	ldapOpts := identityOptions(config.AuthConfig{LDAP: config.LDAPConfig{AllowInsecure: true}})
+	if !ldapOpts.LDAP.AllowInsecure {
+		t.Fatal("identityOptions must forward LDAP.AllowInsecure")
+	}
 }
 
 func TestDLPRuntimeAdapterOutputDLPActive(t *testing.T) {

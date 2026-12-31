@@ -20,22 +20,22 @@ import (
 
 func (s *Service) pageCounts(ctx context.Context, tenantID, knowledgeBaseID string) (PageCounts, error) {
 	var counts PageCounts
-	if err := s.db.WithContext(ctx).Model(&models.WikiPage{}).Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).Count(&counts.Total).Error; err != nil {
-		return counts, err
-	}
-	if err := s.db.WithContext(ctx).Model(&models.WikiPage{}).Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, PagePublished).Count(&counts.Published).Error; err != nil {
-		return counts, err
-	}
-	if err := s.db.WithContext(ctx).Model(&models.WikiPage{}).Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, PageReviewRequired).Count(&counts.PendingReview).Error; err != nil {
-		return counts, err
-	}
-	if err := s.db.WithContext(ctx).Model(&models.WikiPage{}).Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, PageStale).Count(&counts.Stale).Error; err != nil {
-		return counts, err
-	}
-	if err := s.db.WithContext(ctx).Model(&models.KnowledgeIndexRecord{}).Where("tenant_id = ? AND knowledge_base_id = ? AND status = ?", tenantID, knowledgeBaseID, IndexActive).Count(&counts.Indexed).Error; err != nil {
-		return counts, err
-	}
-	return counts, nil
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).Where("knowledge_base_id = ?", knowledgeBaseID).Count(&counts.Total).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).Where("knowledge_base_id = ? AND status = ?", knowledgeBaseID, PagePublished).Count(&counts.Published).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).Where("knowledge_base_id = ? AND status = ?", knowledgeBaseID, PageReviewRequired).Count(&counts.PendingReview).Error; err != nil {
+			return err
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).Where("knowledge_base_id = ? AND status = ?", knowledgeBaseID, PageStale).Count(&counts.Stale).Error; err != nil {
+			return err
+		}
+		return tenantdb.MustScoped(tx, tenantID).Model(&models.KnowledgeIndexRecord{}).Where("knowledge_base_id = ? AND status = ?", knowledgeBaseID, IndexActive).Count(&counts.Indexed).Error
+	})
+	return counts, err
 }
 
 func (s *Service) ListPages(ctx context.Context, principal authz.Principal, knowledgeBaseID string) ([]PageSummary, error) {
@@ -44,32 +44,38 @@ func (s *Service) ListPages(ctx context.Context, principal authz.Principal, know
 		return nil, err
 	}
 	var pages []models.WikiPage
-	if err := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ? AND status <> ?", principal.TenantID, knowledgeBaseID, PageStale).
-		Order("page_type, title").Find(&pages).Error; err != nil {
-		return nil, err
-	}
 	versions := map[string]models.WikiPageVersion{}
-	ids := make([]string, 0, len(pages)*2)
-	activeVersionByPage := make(map[string]string, len(pages))
-	for _, page := range pages {
-		if page.CurrentVersionID != nil {
-			ids = append(ids, *page.CurrentVersionID)
+	activeVersionByPage := map[string]string{}
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("knowledge_base_id = ? AND status <> ?", knowledgeBaseID, PageStale).
+			Order("page_type, title").Find(&pages).Error; err != nil {
+			return err
 		}
-		if page.PublishedVersionID != nil {
-			ids = append(ids, *page.PublishedVersionID)
-			activeVersionByPage[page.ID] = *page.PublishedVersionID
-		} else if page.CurrentVersionID != nil {
-			activeVersionByPage[page.ID] = *page.CurrentVersionID
+		ids := make([]string, 0, len(pages)*2)
+		activeVersionByPage = make(map[string]string, len(pages))
+		for _, page := range pages {
+			if page.CurrentVersionID != nil {
+				ids = append(ids, *page.CurrentVersionID)
+			}
+			if page.PublishedVersionID != nil {
+				ids = append(ids, *page.PublishedVersionID)
+				activeVersionByPage[page.ID] = *page.PublishedVersionID
+			} else if page.CurrentVersionID != nil {
+				activeVersionByPage[page.ID] = *page.CurrentVersionID
+			}
 		}
-	}
-	if len(ids) > 0 {
-		var rows []models.WikiPageVersion
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("id IN ?", ids).Find(&rows).Error; err != nil {
-			return nil, err
+		if len(ids) > 0 {
+			var rows []models.WikiPageVersion
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("id IN ?", ids).Find(&rows).Error; err != nil {
+				return err
+			}
+			for _, row := range rows {
+				versions[row.ID] = row
+			}
 		}
-		for _, row := range rows {
-			versions[row.ID] = row
-		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	var versionReadable map[string]bool
 	if scopeRestrictedForKB(scope, knowledgeBaseID) && len(pages) > 0 {
@@ -109,7 +115,9 @@ func (s *Service) ListPages(ctx context.Context, principal authz.Principal, know
 
 func (s *Service) GetPage(ctx context.Context, principal authz.Principal, pageID string) (PageDetail, error) {
 	var page models.WikiPage
-	if err := s.db.WithContext(ctx).First(&page, "id = ? AND tenant_id = ?", pageID, principal.TenantID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).First(&page, "id = ?", pageID).Error
+	}); err != nil {
 		return PageDetail{}, apperror.ErrNotFound
 	}
 	scope, err := s.authorize(ctx, principal, page.KnowledgeBaseID, "read")
@@ -132,15 +140,17 @@ func (s *Service) GetPage(ctx context.Context, principal authz.Principal, pageID
 		return detail, nil
 	}
 	var version models.WikiPageVersion
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).First(&version, "id = ?", *versionID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, principal.TenantID).First(&version, "id = ?", *versionID).Error; err != nil {
+			return err
+		}
+		return tenantdb.MustScoped(tx, principal.TenantID).Where("wiki_page_version_id = ?", version.ID).Order("id").Find(&detail.Sources).Error
+	}); err != nil {
 		return PageDetail{}, err
 	}
 	detail.Version = &version
 	if err := json.Unmarshal([]byte(version.Blocks), &detail.Blocks); err != nil {
 		return PageDetail{}, fmt.Errorf("decode wiki blocks: %w", err)
-	}
-	if err := s.db.WithContext(ctx).Where("wiki_page_version_id = ?", version.ID).Order("id").Find(&detail.Sources).Error; err != nil {
-		return PageDetail{}, err
 	}
 	if restricted {
 		ok, err := s.sourcesReadable(ctx, scope, detail.Sources)
@@ -156,7 +166,9 @@ func (s *Service) GetPage(ctx context.Context, principal authz.Principal, pageID
 
 func (s *Service) ListVersions(ctx context.Context, principal authz.Principal, pageID string) ([]models.WikiPageVersion, error) {
 	var page models.WikiPage
-	if err := s.db.WithContext(ctx).First(&page, "id = ? AND tenant_id = ?", pageID, principal.TenantID).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).First(&page, "id = ?", pageID).Error
+	}); err != nil {
 		return nil, apperror.ErrNotFound
 	}
 	scope, err := s.authorize(ctx, principal, page.KnowledgeBaseID, "read")
@@ -164,7 +176,9 @@ func (s *Service) ListVersions(ctx context.Context, principal authz.Principal, p
 		return nil, err
 	}
 	var versions []models.WikiPageVersion
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("wiki_page_id = ?", pageID).Order("version DESC").Find(&versions).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).Where("wiki_page_id = ?", pageID).Order("version DESC").Find(&versions).Error
+	}); err != nil {
 		return nil, err
 	}
 	if scopeRestrictedForKB(scope, page.KnowledgeBaseID) && len(versions) > 0 {
@@ -326,12 +340,19 @@ func (s *Service) Publish(ctx context.Context, principal authz.Principal, pageID
 	if version.ReviewStatus != ReviewApproved {
 		return models.WikiPage{}, fmt.Errorf("%w: only approved versions can be published", apperror.ErrConflict)
 	}
-	var mapping models.WikiGenerationPage
-	if err := s.db.WithContext(ctx).Where("wiki_page_version_id = ?", version.ID).First(&mapping).Error; err == nil {
-		var generation models.WikiGeneration
-		if err := s.db.WithContext(ctx).First(&generation, "id = ?", mapping.GenerationID).Error; err == nil && generation.Status != status.Active {
-			return models.WikiPage{}, fmt.Errorf("%w: wait for the whole generation to activate", apperror.ErrConflict)
+	var waitForGeneration bool
+	_ = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		var mapping models.WikiGenerationPage
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("wiki_page_version_id = ?", version.ID).First(&mapping).Error; err == nil {
+			var generation models.WikiGeneration
+			if err := tenantdb.MustScoped(tx, principal.TenantID).First(&generation, "id = ?", mapping.GenerationID).Error; err == nil && generation.Status != status.Active {
+				waitForGeneration = true
+			}
 		}
+		return nil
+	})
+	if waitForGeneration {
+		return models.WikiPage{}, fmt.Errorf("%w: wait for the whole generation to activate", apperror.ErrConflict)
 	}
 	return s.publishVersion(ctx, principal, page, version, "wiki_publish")
 }
@@ -359,7 +380,7 @@ func (s *Service) publishVersion(ctx context.Context, principal authz.Principal,
 		s.invalidatePage(ctx, page.TenantID, page.ID)
 		return models.WikiPage{}, fmt.Errorf("%w: acl_changed: rebuild and review the page under the current ACL", apperror.ErrConflict)
 	}
-	if err := s.validateSources(ctx, version.ID); err != nil {
+	if err := s.validateSources(ctx, page.TenantID, version.ID); err != nil {
 		s.invalidatePage(ctx, page.TenantID, page.ID)
 		return models.WikiPage{}, err
 	}
@@ -368,16 +389,16 @@ func (s *Service) publishVersion(ctx context.Context, principal authz.Principal,
 		return models.WikiPage{}, err
 	}
 	now := time.Now()
+	record := models.KnowledgeIndexRecord{
+		ID: stableID("kir", page.ID, version.ID), TenantID: page.TenantID, KnowledgeBaseID: page.KnowledgeBaseID,
+		WikiPageID: page.ID, WikiPageVersionID: version.ID, Title: page.Title, Content: version.Content,
+		ContentHash: sha256Hex(page.Title + "\n" + version.Content), Embedding: vecutil.Literal(vector),
+		EmbeddingModel: binding.Model, EmbeddingDimension: binding.Dimension,
+		ACLVersion: knowledgeBase.ACLVersion, Status: IndexActive, IndexedAt: &now, CreatedAt: now, UpdatedAt: now,
+	}
 	err = tenantdb.InTx(ctx, s.db, page.TenantID, func(tx *gorm.DB) error {
 		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("wiki_page_id = ?", page.ID).Delete(&models.KnowledgeIndexRecord{}).Error; err != nil {
 			return err
-		}
-		record := models.KnowledgeIndexRecord{
-			ID: stableID("kir", page.ID, version.ID), TenantID: page.TenantID, KnowledgeBaseID: page.KnowledgeBaseID,
-			WikiPageID: page.ID, WikiPageVersionID: version.ID, Title: page.Title, Content: version.Content,
-			ContentHash: sha256Hex(page.Title + "\n" + version.Content), Embedding: vecutil.Literal(vector),
-			EmbeddingModel: binding.Model, EmbeddingDimension: binding.Dimension,
-			ACLVersion: knowledgeBase.ACLVersion, Status: IndexActive, IndexedAt: &now, CreatedAt: now, UpdatedAt: now,
 		}
 		if err := tx.Create(&record).Error; err != nil {
 			return err
@@ -390,6 +411,7 @@ func (s *Service) publishVersion(ctx context.Context, principal authz.Principal,
 	if err != nil {
 		return models.WikiPage{}, err
 	}
+	s.syncKnowledgeIndex(ctx, []models.KnowledgeIndexRecord{record})
 	page.PublishedVersionID = &version.ID
 	page.Status = PagePublished
 	page.ACLVersion = knowledgeBase.ACLVersion
@@ -414,33 +436,43 @@ func (s *Service) Rebuild(ctx context.Context, principal authz.Principal, knowle
 
 func (s *Service) loadPageVersion(ctx context.Context, tenantID, pageID, versionID string) (models.WikiPage, models.WikiPageVersion, error) {
 	var page models.WikiPage
-	if err := s.db.WithContext(ctx).First(&page, "id = ? AND tenant_id = ?", pageID, tenantID).Error; err != nil {
-		return models.WikiPage{}, models.WikiPageVersion{}, apperror.ErrNotFound
-	}
 	var version models.WikiPageVersion
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).First(&version, "id = ? AND wiki_page_id = ?", versionID, pageID).Error; err != nil {
-		return models.WikiPage{}, models.WikiPageVersion{}, apperror.ErrNotFound
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, tenantID).First(&page, "id = ?", pageID).Error; err != nil {
+			return apperror.ErrNotFound
+		}
+		if err := tenantdb.MustScoped(tx, tenantID).First(&version, "id = ? AND wiki_page_id = ?", versionID, pageID).Error; err != nil {
+			return apperror.ErrNotFound
+		}
+		return nil
+	}); err != nil {
+		return models.WikiPage{}, models.WikiPageVersion{}, err
 	}
 	return page, version, nil
 }
 
-func (s *Service) validateSources(ctx context.Context, versionID string) error {
+func (s *Service) validateSources(ctx context.Context, tenantID, versionID string) error {
 	var total, invalid int64
-	if err := s.db.WithContext(ctx).Table("wiki_page_sources s").
-		Where("s.wiki_page_version_id = ?", versionID).Count(&total).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := tx.Table("wiki_page_sources s").
+			Where("s.tenant_id = ? AND s.wiki_page_version_id = ?", tenantID, versionID).Count(&total).Error; err != nil {
+			return err
+		}
+		if total == 0 {
+			return nil
+		}
+		return tx.Table("wiki_page_sources s").
+			Joins("LEFT JOIN document_versions dv ON dv.id = s.document_version_id").
+			Joins("LEFT JOIN documents d ON d.id = s.document_id").
+			Joins("LEFT JOIN chunks c ON c.id = s.chunk_id").
+			Where("s.tenant_id = ? AND s.wiki_page_version_id = ? AND (d.id IS NULL OR dv.id IS NULL OR c.id IS NULL OR d.latest_version_id <> s.document_version_id OR d.deleted_at IS NOT NULL OR d.status <> ? OR dv.status <> ? OR c.status <> ?)",
+				tenantID, versionID, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady).
+			Count(&invalid).Error
+	}); err != nil {
 		return err
 	}
 	if total == 0 {
 		return fmt.Errorf("%w: page version has no source chunks", apperror.ErrConflict)
-	}
-	if err := s.db.WithContext(ctx).Table("wiki_page_sources s").
-		Joins("LEFT JOIN document_versions dv ON dv.id = s.document_version_id").
-		Joins("LEFT JOIN documents d ON d.id = s.document_id").
-		Joins("LEFT JOIN chunks c ON c.id = s.chunk_id").
-		Where("s.wiki_page_version_id = ? AND (d.id IS NULL OR dv.id IS NULL OR c.id IS NULL OR d.latest_version_id <> s.document_version_id OR d.deleted_at IS NOT NULL OR d.status <> ? OR dv.status <> ? OR c.status <> ?)",
-			versionID, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady, ingestion.StatusEvidenceReady).
-		Count(&invalid).Error; err != nil {
-		return err
 	}
 	if invalid > 0 {
 		return fmt.Errorf("%w: a source chunk is no longer evidence-ready; rebuild is required", apperror.ErrConflict)
@@ -478,6 +510,11 @@ func (s *Service) embeddingFor(ctx context.Context, tenantID, knowledgeBaseID st
 
 func (s *Service) invalidatePage(ctx context.Context, tenantID, pageID string) {
 	now := time.Now()
-	tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.WikiPage{}).Where("id = ?", pageID).Updates(map[string]any{"status": PageStale, "updated_at": now})
-	tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("wiki_page_id = ?", pageID).Delete(&models.KnowledgeIndexRecord{})
+	_ = tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, tenantID).Model(&models.WikiPage{}).Where("id = ?", pageID).Updates(map[string]any{"status": PageStale, "updated_at": now}).Error; err != nil {
+			return err
+		}
+		return tenantdb.MustScoped(tx, tenantID).Where("wiki_page_id = ?", pageID).Delete(&models.KnowledgeIndexRecord{}).Error
+	})
+	s.deleteKnowledgeIndex(ctx, tenantID, []string{pageID})
 }

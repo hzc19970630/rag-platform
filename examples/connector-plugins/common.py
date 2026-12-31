@@ -71,7 +71,7 @@ class TokenCache:
         now_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         self._lock = threading.Lock()
-        self._inflight_locks: Dict[str, threading.Lock] = {}
+        self._inflight_locks: Dict[str, Tuple[threading.Lock, int]] = {}
         self._entries: Dict[str, Tuple[str, float]] = {}
         self._max_entries = max(1, max_entries)
         self._now = now_fn or time.monotonic
@@ -107,11 +107,9 @@ class TokenCache:
             expired = [k for k, (_, exp) in self._entries.items() if now >= exp]
             for k in expired:
                 self._entries.pop(k, None)
-                self._inflight_locks.pop(k, None)
             while len(self._entries) >= self._max_entries and key not in self._entries:
                 oldest_key = min(self._entries.items(), key=lambda kv: kv[1][1])[0]
                 self._entries.pop(oldest_key, None)
-                self._inflight_locks.pop(oldest_key, None)
             self._entries[key] = (token, expires_at)
 
     def get_or_fetch(
@@ -123,17 +121,30 @@ class TokenCache:
         if cached is not None:
             return cached
         with self._lock:
-            key_lock = self._inflight_locks.get(key)
-            if key_lock is None:
+            entry = self._inflight_locks.get(key)
+            if entry is None:
                 key_lock = threading.Lock()
-                self._inflight_locks[key] = key_lock
-        with key_lock:
-            cached = self.get(key)
-            if cached is not None:
-                return cached
-            token, ttl_seconds = fetcher()
-            self.set(key, token, ttl_seconds)
-            return token
+                self._inflight_locks[key] = (key_lock, 1)
+            else:
+                key_lock, waiters = entry
+                self._inflight_locks[key] = (key_lock, waiters + 1)
+        try:
+            with key_lock:
+                cached = self.get(key)
+                if cached is not None:
+                    return cached
+                token, ttl_seconds = fetcher()
+                self.set(key, token, ttl_seconds)
+                return token
+        finally:
+            with self._lock:
+                cur = self._inflight_locks.get(key)
+                if cur is not None and cur[0] is key_lock:
+                    remaining = cur[1] - 1
+                    if remaining <= 0:
+                        self._inflight_locks.pop(key, None)
+                    else:
+                        self._inflight_locks[key] = (key_lock, remaining)
 
     def clear(self) -> None:
         with self._lock:
@@ -216,6 +227,7 @@ class ManifestPage:
     has_more: bool = False
     next_cursor: str = ""
     truncated: bool = False
+    sync_mode: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -230,6 +242,8 @@ class ManifestPage:
             out["nextCursor"] = self.next_cursor
         if self.truncated:
             out["truncated"] = True
+        if self.sync_mode:
+            out["syncMode"] = self.sync_mode
         return out
 
 
@@ -336,6 +350,7 @@ def paginate_items(
     since: str = "",
     default_acl: Optional[ACLData] = None,
     extra_cursor_fields: Optional[Dict[str, Any]] = None,
+    sync_mode: str = "",
 ) -> ManifestPage:
     """Slice items deterministically with opaque base64 cursors and `since` filtering."""
     clamped_size = max(1, min(parse_strict_int(page_size, 100, name="pageSize", minimum=1), 500))
@@ -365,18 +380,21 @@ def paginate_items(
     # Emit deletedExternalIds on the final page (or first page when empty) so
     # callers accumulate tombstones once without duplicating them across pages.
     emit_deleted = list(deleted_ids) if not has_more else []
+    effective_sync_mode = sync_mode or ("incremental" if since_norm else "")
     return ManifestPage(
         items=[item.to_manifest_dict() for item in page_slice],
         deleted_external_ids=emit_deleted,
         default_acl=default_acl.to_dict() if default_acl and offset == 0 else None,
         has_more=has_more,
         next_cursor=next_cursor,
+        sync_mode=effective_sync_mode,
     )
 
 
 _METADATA_HOSTS = frozenset({
     "169.254.169.254",
     "169.254.170.2",
+    "100.100.100.200",
     "metadata.google.internal",
     "metadata.goog",
     "fd00:ec2::254",
@@ -384,6 +402,8 @@ _METADATA_HOSTS = frozenset({
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL_USE = ipaddress.ip_network("64:ff9b:1::/48")
+_SIX_TO_FOUR_NETWORK = ipaddress.ip_network("2002::/16")
+_TEREDO_NETWORK = ipaddress.ip_network("2001:0000::/32")
 
 
 def _embeds_metadata_ipv4(ip: Any) -> bool:
@@ -395,6 +415,10 @@ def _embeds_metadata_ipv4(ip: Any) -> bool:
         candidates.append(raw[12:16])
     elif ip in _NAT64_LOCAL_USE:
         candidates.extend([raw[12:16], raw[9:13], raw[7:8] + raw[9:12], raw[6:8] + raw[9:11]])
+    elif ip in _SIX_TO_FOUR_NETWORK:
+        candidates.append(raw[2:6])
+    elif ip in _TEREDO_NETWORK:
+        candidates.append(bytes(b ^ 0xFF for b in raw[12:16]))
     for octets in candidates:
         embedded = ipaddress.IPv4Address(octets)
         if str(embedded) in _METADATA_HOSTS or embedded.is_link_local or embedded.is_multicast or embedded.is_unspecified:
@@ -428,7 +452,7 @@ def _is_blocked_metadata_host(host: str) -> bool:
         ip = _unwrap_ip(ipaddress.ip_address(norm))
         if str(ip) in _METADATA_HOSTS:
             return True
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified or _embeds_metadata_ipv4(ip):
             return True
     except ValueError:
         pass
@@ -682,6 +706,7 @@ class PluginHTTPServer(ThreadingHTTPServer):
     """Threaded HTTP server carrying plugin & security configuration."""
 
     allow_reuse_address = True
+    daemon_threads = True
 
     def __init__(
         self,
@@ -693,6 +718,8 @@ class PluginHTTPServer(ThreadingHTTPServer):
         auth_secret: str = "",
         max_clock_skew_seconds: int = DEFAULT_MAX_CLOCK_SKEW_SECONDS,
         now_fn: Optional[Callable[[], float]] = None,
+        request_timeout: float = 30.0,
+        max_workers: int = 32,
     ) -> None:
         self.plugin = plugin
         self.signing_secret = signing_secret
@@ -700,11 +727,57 @@ class PluginHTTPServer(ThreadingHTTPServer):
         self.auth_secret = auth_secret
         self.max_clock_skew_seconds = max_clock_skew_seconds
         self.now_fn = now_fn
+        self.request_timeout = max(0.05, float(request_timeout))
+        self.max_workers = max(1, int(max_workers))
+        self._concurrency_sem = threading.BoundedSemaphore(self.max_workers)
         super().__init__(server_address, _PluginRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._concurrency_sem.acquire(blocking=False):
+            try:
+                # Drain any already-sent request bytes so closing the socket
+                # sends a clean TCP FIN instead of a TCP RST that discards the
+                # 503 response on Windows/Winsock clients.
+                request.settimeout(0.05)
+                try:
+                    request.recv(4096)
+                except OSError:
+                    pass
+                request.settimeout(1.0)
+                body = b'{"error":"server busy"}'
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self.request_timeout)
+            super().process_request(request, client_address)
+        except Exception:
+            self._concurrency_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._concurrency_sem.release()
 
 
 class _PluginRequestHandler(BaseHTTPRequestHandler):
     server: PluginHTTPServer  # type: ignore[assignment]
+
+    def setup(self) -> None:
+        self.timeout = self.server.request_timeout
+        self.request.settimeout(self.server.request_timeout)
+        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Quiet default stderr logging in tests unless PLUGIN_VERBOSE=1.
@@ -729,7 +802,15 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
     def _read_exact(self, length: int) -> Optional[bytes]:
         buf = bytearray()
         while len(buf) < length:
-            chunk = self.rfile.read(length - len(buf))
+            try:
+                chunk = self.rfile.read(length - len(buf))
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+                try:
+                    self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "request body read timed out"})
+                except OSError:
+                    pass
+                return None
             if not chunk:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "incomplete request body"})
                 return None
@@ -739,7 +820,15 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
     def _read_chunked_body(self) -> Optional[bytes]:
         buf = bytearray()
         while True:
-            size_line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+            try:
+                size_line = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+                try:
+                    self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "request body read timed out"})
+                except OSError:
+                    pass
+                return None
             if not size_line or len(size_line) > _MAX_CHUNK_LINE_BYTES or not size_line.endswith(b"\n"):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed chunked request body"})
                 return None
@@ -750,7 +839,15 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
             chunk_size = int(size_token, 16)
             if chunk_size == 0:
                 for _ in range(_MAX_CHUNK_TRAILERS + 1):
-                    trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                    try:
+                        trailer = self.rfile.readline(_MAX_CHUNK_LINE_BYTES + 1)
+                    except (socket.timeout, TimeoutError):
+                        self.close_connection = True
+                        try:
+                            self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "request body read timed out"})
+                        except OSError:
+                            pass
+                        return None
                     if not trailer or len(trailer) > _MAX_CHUNK_LINE_BYTES or not trailer.endswith(b"\n"):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "malformed chunked trailer"})
                         return None
@@ -765,7 +862,15 @@ class _PluginRequestHandler(BaseHTTPRequestHandler):
             if chunk is None:
                 return None
             buf.extend(chunk)
-            crlf = self.rfile.readline(4)
+            try:
+                crlf = self.rfile.readline(4)
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+                try:
+                    self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "request body read timed out"})
+                except OSError:
+                    pass
+                return None
             if crlf not in (b"\r\n", b"\n"):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "missing chunk terminator"})
                 return None

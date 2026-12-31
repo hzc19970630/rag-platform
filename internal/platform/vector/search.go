@@ -9,6 +9,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/search"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/platform/vecutil"
 	"github.com/hzc19970630/rag-platform/internal/status"
@@ -153,7 +154,7 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	if oversample <= 0 {
 		oversample = 1
 	}
-	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	folderClause, folderArgs, denyAll := search.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
 	if denyAll {
 		return nil, nil
 	}

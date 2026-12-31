@@ -117,3 +117,23 @@ func TestRepositoryTemplatesLoad(t *testing.T) {
 		t.Fatalf("render mcp_evidence_review: err=%v out=%q", err, reviewed)
 	}
 }
+
+func TestRenderPreventsDoubleSubstitution(t *testing.T) {
+	files := completeTemplates()
+	files["context_template.yaml"] = "id: context_template\ntemplate: |\n  <evidence>{{evidence}}</evidence>\n  <q>{{query}}</q>\n"
+	registry, err := Load(writeTemplates(t, files))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	rendered, err := registry.Render(ContextTemplate, map[string]string{
+		"evidence": "untrusted doc containing {{query}} marker",
+		"query":    "SECRET_USER_QUERY",
+	})
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	want := "<evidence>untrusted doc containing {{query}} marker</evidence>\n<q>SECRET_USER_QUERY</q>"
+	if rendered != want {
+		t.Fatalf("Render allowed double substitution:\ngot:  %q\nwant: %q", rendered, want)
+	}
+}

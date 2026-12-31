@@ -67,9 +67,9 @@ func classifyDomainError(err error) domainErrorSpec {
 	fieldValidation := errors.As(err, &fieldErrors)
 	invalidJSON := errors.As(err, &syntaxError) || errors.As(err, &typeError) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 	switch {
-	case errors.As(err, &maxBytesError):
-		// Both the JSON cap and the multipart envelope cap surface through
-		// MaxBytesReader; report a stable code instead of a 500.
+	case errors.As(err, &maxBytesError) || errors.Is(err, apperror.ErrPayloadTooLarge):
+		// Both the JSON cap, multipart envelope cap, and file size cap surface
+		// as HTTP 413 Payload Too Large with a stable machine error code.
 		return domainErrorSpec{
 			status:     http.StatusRequestEntityTooLarge,
 			code:       apperror.CodePayloadTooLarge,

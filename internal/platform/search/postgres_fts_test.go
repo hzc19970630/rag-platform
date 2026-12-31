@@ -50,14 +50,21 @@ func TestExtractFTSTermsPartitionsLatinCJKAndBlocksInjection(t *testing.T) {
 		t.Fatalf("pure latin = (%v, %v)", latin, cjkTerms)
 	}
 
-	// Mixed unspaced Latin + CJK splits cleanly on script boundary without bogus ASCII bigrams.
+	// Mixed unspaced Latin + CJK splits cleanly on script boundary and emits
+	// >=3-rune pg_trgm-indexable trigrams (never 2-char bigrams for >=3 rune runs).
 	latin, cjkTerms = extractFTSTerms("PostgreSQL数据库性能")
 	if !reflect.DeepEqual(latin, []string{"postgresql"}) {
 		t.Fatalf("mixed latin = %v, want [postgresql]", latin)
 	}
-	wantCJK := []string{"数据库性能", "数据", "据库", "库性", "性能"}
+	wantCJK := []string{"数据库性能", "数据库", "据库性", "库性能"}
 	if !reflect.DeepEqual(cjkTerms, wantCJK) {
 		t.Fatalf("mixed cjk = %v, want %v", cjkTerms, wantCJK)
+	}
+
+	// Strictly 2-char CJK query keeps the 2-char segment so short queries like "预算" still match.
+	latin, cjkTerms = extractFTSTerms("预算")
+	if len(latin) != 0 || !reflect.DeepEqual(cjkTerms, []string{"预算"}) {
+		t.Fatalf("2-char cjk = (%v, %v), want ([], [预算])", latin, cjkTerms)
 	}
 
 	// SQL/tsquery injection payload cannot leak operators, quotes, or punctuation.
@@ -98,17 +105,40 @@ func TestBuildFTSScoreAndMatchShapes(t *testing.T) {
 		t.Fatalf("unexpected latin args: score=%v match=%v", scoreArgs, matchArgs)
 	}
 
-	// CJK-only uses weighted lower(...) LIKE ? ESCAPE '\' normalized score and OR match.
+	// CJK-only with >=3-rune term excludes 2-char patterns from WHERE so pg_trgm GIN index stays enabled,
+	// while still allowing scoring weights across all passed terms.
 	scoreExpr, scoreArgs, matchExpr, matchArgs = buildFTSScoreAndMatch("c.content", nil, []string{"数据库", "数据", "据库"})
 	if !strings.Contains(scoreExpr, "THEN 2.0 ELSE 0.0") || !strings.Contains(scoreExpr, "THEN 1.0 ELSE 0.0") || !strings.Contains(scoreExpr, "/ 4.0") {
 		t.Fatalf("unexpected cjk scoreExpr: %s", scoreExpr)
 	}
-	if strings.Count(matchExpr, `lower(c.content) LIKE ? ESCAPE '\'`) != 3 {
-		t.Fatalf("unexpected cjk matchExpr: %s", matchExpr)
+	if strings.Count(matchExpr, `lower(c.content) LIKE ? ESCAPE '\'`) != 1 {
+		t.Fatalf("expected only >=3-rune term in WHERE matchExpr, got: %s", matchExpr)
 	}
-	wantCJKPatterns := []any{"%数据库%", "%数据%", "%据库%"}
-	if !reflect.DeepEqual(scoreArgs, wantCJKPatterns) || !reflect.DeepEqual(matchArgs, wantCJKPatterns) {
+	wantScorePatterns := []any{"%数据库%", "%数据%", "%据库%"}
+	wantMatchPatterns := []any{"%数据库%"}
+	if !reflect.DeepEqual(scoreArgs, wantScorePatterns) || !reflect.DeepEqual(matchArgs, wantMatchPatterns) {
 		t.Fatalf("unexpected cjk args: score=%v match=%v", scoreArgs, matchArgs)
+	}
+
+	// 3+ char CJK query ("向量检索阈值") emits ONLY >=3-rune LIKE clauses in WHERE (all pg_trgm-indexable).
+	_, trigramCJK := extractFTSTerms("向量检索阈值")
+	_, _, trigramMatchExpr, trigramMatchArgs := buildFTSScoreAndMatch("c.content", nil, trigramCJK)
+	if len(trigramMatchArgs) != 5 {
+		t.Fatalf("expected 5 >=3-rune match patterns for 向量检索阈值, got %v (expr=%s)", trigramMatchArgs, trigramMatchExpr)
+	}
+	for _, arg := range trigramMatchArgs {
+		s, _ := arg.(string)
+		trimmed := strings.Trim(s, "%")
+		if len([]rune(trimmed)) < 3 {
+			t.Fatalf("2-char pattern %q leaked into pg_trgm WHERE clause: %s", s, trigramMatchExpr)
+		}
+	}
+
+	// Strictly 2-char CJK query ("预算") falls back to 2-char LIKE in WHERE so short queries still match.
+	_, twoCharCJK := extractFTSTerms("预算")
+	_, _, twoCharMatchExpr, twoCharMatchArgs := buildFTSScoreAndMatch("c.content", nil, twoCharCJK)
+	if twoCharMatchExpr != `lower(c.content) LIKE ? ESCAPE '\'` || !reflect.DeepEqual(twoCharMatchArgs, []any{"%预算%"}) {
+		t.Fatalf("unexpected 2-char fallback match: expr=%s args=%v", twoCharMatchExpr, twoCharMatchArgs)
 	}
 
 	// Mixed combines both expressions.
@@ -789,8 +819,8 @@ func TestPostgresFTSSearcherSQLiteCJKAndWildcardEscaping(t *testing.T) {
 		`INSERT INTO documents VALUES ('d1', 't1', 'kb1', 'EVIDENCE_READY', 'dv1', '', NULL, 0), ('d2', 't1', 'kb1', 'EVIDENCE_READY', 'dv2', '', NULL, 0)`,
 		`INSERT INTO document_versions VALUES ('dv1', 'd1', 't1'), ('dv2', 'd2', 't1')`,
 		`INSERT INTO chunks VALUES
-			('c-full', 't1', 'kb1', 'dv1', 'p1', 1, '企业知识库全文检索架构设计', 'h1', '架构', 1, 'a.md', 'EVIDENCE_READY', 1),
-			('c-partial', 't1', 'kb1', 'dv2', 'p2', 1, '普通文档仅提及知识管理', 'h2', '其他', 1, 'b.md', 'EVIDENCE_READY', 1),
+			('c-full', 't1', 'kb1', 'dv1', 'p1', 1, '企业知识库全文检索架构设计，支持知识库检索优化', 'h1', '架构', 1, 'a.md', 'EVIDENCE_READY', 1),
+			('c-partial', 't1', 'kb1', 'dv2', 'p2', 1, '普通文档仅提及知识库管理与预算规划', 'h2', '其他', 1, 'b.md', 'EVIDENCE_READY', 1),
 			('c-literal', 't1', 'kb1', 'dv1', 'p1', 2, '折扣率 50%_测试\目录', 'h3', '符号', 2, 'c.md', 'EVIDENCE_READY', 1),
 			('c-nonlit', 't1', 'kb1', 'dv2', 'p2', 2, '折扣率 509X测试X目录', 'h4', '符号', 2, 'd.md', 'EVIDENCE_READY', 1)`,
 		`INSERT INTO wiki_pages VALUES ('wp1', 't1', 'kb1', 'PUBLISHED', 'wpv1')`,
@@ -811,6 +841,14 @@ func TestPostgresFTSSearcherSQLiteCJKAndWildcardEscaping(t *testing.T) {
 	}
 	if len(hits) != 2 || hits[0].ChunkID != "c-full" || hits[0].Score <= hits[1].Score {
 		t.Fatalf("expected c-full ranked above c-partial, got %+v", hits)
+	}
+
+	// Strictly 2-char CJK query ("预算") still matches via 2-char fallback.
+	shortHits, err := searcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "预算", TopK: 5,
+	})
+	if err != nil || len(shortHits) != 1 || shortHits[0].ChunkID != "c-partial" {
+		t.Fatalf("sqlite 2-char CJK SearchKeyword = (%+v, %v), want c-partial", shortHits, err)
 	}
 
 	khits, err := searcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb1", "知识库检索", 5)

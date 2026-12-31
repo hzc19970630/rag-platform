@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -74,7 +75,7 @@ func RegisterUploadRoutes(protected *gin.RouterGroup, cfg config.Config, deps In
 			return
 		}
 		if cfg.MaxFileBytes > 0 && size > cfg.MaxFileBytes {
-			writeError(c, apperror.Invalidf("file exceeds maximum size"))
+			writeError(c, fmt.Errorf("%w: file exceeds maximum size", apperror.ErrPayloadTooLarge))
 			return
 		}
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, size)

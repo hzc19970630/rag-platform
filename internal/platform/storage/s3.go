@@ -193,14 +193,26 @@ func (s *S3Store) ObjectCipher() string {
 }
 
 func (s *S3Store) Put(ctx context.Context, key string, content []byte, contentType string) error {
+	return s.PutReader(ctx, key, bytes.NewReader(content), int64(len(content)), contentType)
+}
+
+// PutReader streams an object of known byte length straight to S3/MinIO without
+// buffering the full payload in memory.
+func (s *S3Store) PutReader(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
+	if body == nil {
+		if size > 0 {
+			return fmt.Errorf("put object %s: nil body for size %d", key, size)
+		}
+		body = bytes.NewReader(nil)
+	}
 	if s.sseMode == SSEModeSM4 {
-		return s.putSM4(ctx, key, bytes.NewReader(content), int64(len(content)), contentType)
+		return s.putSM4(ctx, key, body, size, contentType)
 	}
 	opts, err := s.putOptions(contentType)
 	if err != nil {
 		return err
 	}
-	if _, err := s.client.PutObject(ctx, s.bucket, key, bytes.NewReader(content), int64(len(content)), opts); err != nil {
+	if _, err := s.client.PutObject(ctx, s.bucket, key, body, size, opts); err != nil {
 		return fmt.Errorf("put object %s: %w", key, err)
 	}
 	return nil

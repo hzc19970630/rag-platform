@@ -41,13 +41,14 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		if !requireSessionCredential(c) {
 			return
 		}
-		access := accessContext(c)
-		rows, err := deps.Authorization.ListAudit(c.Request.Context(), access.Principal, 100)
+		page, err := deps.Authorization.QueryAuditPage(c.Request.Context(), accessContext(c).Principal, parseAuditQuery(c))
 		if err != nil {
 			writeError(c, err)
 			return
 		}
-		c.JSON(http.StatusOK, httpapi.AuditEventList{Items: views.AuditEvents(rows)})
+		c.JSON(http.StatusOK, httpapi.AuditEventList{
+			Items: views.AuditEvents(page.Items), Total: page.Total, Limit: page.Limit, Offset: page.Offset,
+		})
 	})
 
 	localLoginLimit := cfg.Auth.LocalAdmin.RateLimitPerMinute
@@ -390,19 +391,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		if !requireSessionCredential(c) {
 			return
 		}
-		query := authz.AuditQuery{
-			ActorID:      c.Query("actorId"),
-			Action:       c.Query("action"),
-			ResourceType: c.Query("resourceType"),
-			ResourceID:   c.Query("resourceId"),
-			Limit:        intQuery(c, "limit"),
-			Offset:       intQuery(c, "offset"),
-		}
-		if raw := strings.TrimSpace(c.Query("allowed")); raw != "" {
-			allowed := raw == "true" || raw == "1"
-			query.Allowed = &allowed
-		}
-		page, err := deps.Authorization.QueryAuditPage(c.Request.Context(), accessContext(c).Principal, query)
+		page, err := deps.Authorization.QueryAuditPage(c.Request.Context(), accessContext(c).Principal, parseAuditQuery(c))
 		if err != nil {
 			writeError(c, err)
 			return
@@ -411,4 +400,20 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 			Items: views.AuditEvents(page.Items), Total: page.Total, Limit: page.Limit, Offset: page.Offset,
 		})
 	})
+}
+
+func parseAuditQuery(c *gin.Context) authz.AuditQuery {
+	query := authz.AuditQuery{
+		ActorID:      c.Query("actorId"),
+		Action:       c.Query("action"),
+		ResourceType: c.Query("resourceType"),
+		ResourceID:   c.Query("resourceId"),
+		Limit:        intQuery(c, "limit"),
+		Offset:       intQuery(c, "offset"),
+	}
+	if raw := strings.TrimSpace(c.Query("allowed")); raw != "" {
+		allowed := raw == "true" || raw == "1"
+		query.Allowed = &allowed
+	}
+	return query
 }

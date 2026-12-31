@@ -39,6 +39,7 @@ type OpenAIRAGOptions struct {
 	TagIDs           []string `json:"tag_ids,omitempty"`
 	IncludeCitations *bool    `json:"include_citations,omitempty"`
 	SessionOverride  string   `json:"session_override,omitempty"`
+	PersistSession   *bool    `json:"persist_session,omitempty"`
 }
 
 type OpenAIChatCompletionRequest struct {

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/hzc19970630/rag-platform/internal/apperror"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 )
 
 // oidcTestProvider is a wire-level OpenID provider: discovery, JWKS and token
@@ -567,5 +571,218 @@ func TestOIDCInflightLeaderCancellationDoesNotPoisonFollowers(t *testing.T) {
 	}
 	if got := jwksHits.Load(); got != 1 {
 		t.Fatalf("expected 1 JWKS fetch despite leader cancel, got %d", got)
+	}
+}
+
+func TestOIDCHardeningEgressGuardFailedJWKSNBFAndAZPAndEmptyKid(t *testing.T) {
+	// 1. Egress DefaultGuard blocks SSRF on discovery/token/JWKS unless custom client is injected.
+	provider := newOIDCTestProvider(t, "client-1")
+	provider.nonce = "nonce-1"
+
+	strictPolicy, err := egress.NewPolicy(egress.Config{
+		Mode:           egress.ModeEnforce,
+		DenyPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("egress.NewPolicy: %v", err)
+	}
+	egress.SetDefaultGuard(egress.NewGuard(strictPolicy, nil, nil))
+	t.Cleanup(func() { egress.SetDefaultGuard(nil) })
+
+	guardedClient := provider.client(t)
+	if _, err := guardedClient.AuthorizationURL(context.Background(), "s1", "nonce-1", "v1"); !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("OIDC discovery with DenyPrivateIPs DefaultGuard = %v, want ErrEgressDenied", err)
+	}
+	// Custom-injected HTTP client bypasses DefaultGuard for isolated tests.
+	customClient := provider.client(t)
+	customClient.client = &http.Client{Timeout: 5 * time.Second}
+	if _, err := customClient.AuthorizationURL(context.Background(), "s1", "nonce-1", "v1"); err != nil {
+		t.Fatalf("OIDC discovery with custom-injected http.Client failed: %v", err)
+	}
+	egress.SetDefaultGuard(nil)
+
+	// 2. nbf (with clock skew matching exp) and azp validation per OIDC Core §3.1.3.7.
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	c := provider.client(t)
+	c.now = func() time.Time { return now }
+
+	signClaims := func(mutate func(map[string]any)) string {
+		claims := map[string]any{
+			"iss": provider.issuer, "aud": "client-1", "sub": "user-42",
+			"exp": now.Add(time.Hour).Unix(), "iat": now.Unix(), "nonce": "nonce-1",
+		}
+		if mutate != nil {
+			mutate(claims)
+		}
+		tok, signErr := provider.signToken(claims)
+		if signErr != nil {
+			t.Fatalf("signToken: %v", signErr)
+		}
+		return tok
+	}
+
+	// Future nbf beyond 30s clock skew fails; within 30s skew succeeds; non-numeric nbf fails.
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["nbf"] = now.Add(60 * time.Second).Unix()
+	}), "nonce-1"); err == nil || !strings.Contains(err.Error(), "not yet valid") {
+		t.Fatalf("future nbf = %v, want not yet valid error", err)
+	}
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["nbf"] = now.Add(20 * time.Second).Unix()
+	}), "nonce-1"); err != nil {
+		t.Fatalf("nbf within clock skew failed: %v", err)
+	}
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["nbf"] = "not-a-number"
+	}), "nonce-1"); err == nil || !strings.Contains(err.Error(), "nbf") {
+		t.Fatalf("invalid nbf type = %v, want nbf error", err)
+	}
+	// exp within 30s clock skew succeeds; beyond 30s skew fails.
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["exp"] = now.Add(-15 * time.Second).Unix()
+	}), "nonce-1"); err != nil {
+		t.Fatalf("exp within clock skew failed: %v", err)
+	}
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["exp"] = now.Add(-31 * time.Second).Unix()
+	}), "nonce-1"); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("exp past clock skew = %v, want expired error", err)
+	}
+
+	// Multi-audience without azp fails; with wrong azp fails; with matching azp succeeds;
+	// single audience with wrong azp fails.
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["aud"] = []any{"client-1", "other-client"}
+	}), "nonce-1"); err == nil || !strings.Contains(err.Error(), "azp") {
+		t.Fatalf("multi-aud without azp = %v, want azp error", err)
+	}
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["aud"] = []any{"client-1", "other-client"}
+		m["azp"] = "other-client"
+	}), "nonce-1"); err == nil || !strings.Contains(err.Error(), "azp") {
+		t.Fatalf("multi-aud wrong azp = %v, want azp error", err)
+	}
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["aud"] = []any{"client-1", "other-client"}
+		m["azp"] = "client-1"
+	}), "nonce-1"); err != nil {
+		t.Fatalf("multi-aud with valid azp failed: %v", err)
+	}
+	if _, err := c.verifyIDToken(context.Background(), signClaims(func(m map[string]any) {
+		m["azp"] = "attacker-client"
+	}), "nonce-1"); err == nil || !strings.Contains(err.Error(), "azp") {
+		t.Fatalf("single-aud wrong azp = %v, want azp error", err)
+	}
+
+	// 3. Failed fetchJWKS must NOT advance lastJWKSRefresh (no 30s lockout on key rotation).
+	key1, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key2, _ := rsa.GenerateKey(rand.Reader, 2048)
+	var failJWKS atomic.Bool
+	var rotated atomic.Bool
+	var rotServer *httptest.Server
+	rotServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 rotServer.URL,
+				"authorization_endpoint": rotServer.URL + "/authorize",
+				"token_endpoint":         rotServer.URL + "/token",
+				"jwks_uri":               rotServer.URL + "/jwks",
+			})
+		case "/jwks":
+			if failJWKS.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			keys := []map[string]string{{
+				"kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig",
+				"n": base64.RawURLEncoding.EncodeToString(key1.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key1.E)).Bytes()),
+			}}
+			if rotated.Load() {
+				keys = append(keys, map[string]string{
+					"kty": "RSA", "kid": "k2", "alg": "RS256", "use": "sig",
+					"n": base64.RawURLEncoding.EncodeToString(key2.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key2.E)).Bytes()),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer rotServer.Close()
+
+	rotNow := now
+	rotClient := NewOIDCClient(OIDCOptions{Enabled: true, Issuer: rotServer.URL, ClientID: "client-1"})
+	rotClient.now = func() time.Time { return rotNow }
+	rotClient.jwksCooldown = 30 * time.Second
+
+	if _, err := rotClient.signingKey(context.Background(), "k1"); err != nil {
+		t.Fatalf("initial k1 fetch: %v", err)
+	}
+	// Advance past cooldown, simulate transient 503 during key rotation.
+	rotNow = rotNow.Add(35 * time.Second)
+	failJWKS.Store(true)
+	if _, err := rotClient.signingKey(context.Background(), "k2"); err == nil {
+		t.Fatal("expected 503 JWKS error for k2")
+	}
+	// 1 second later (well inside 30s cooldown), IdP recovers with k2: MUST succeed immediately!
+	rotNow = rotNow.Add(1 * time.Second)
+	failJWKS.Store(false)
+	rotated.Store(true)
+	if _, err := rotClient.signingKey(context.Background(), "k2"); err != nil {
+		t.Fatalf("failed JWKS refresh wrongly advanced cooldown and blocked k2 recovery: %v", err)
+	}
+
+	// 4. Multiple empty-kid RSA keys in JWKS must NOT clobber each other.
+	var emptyKidServer *httptest.Server
+	emptyKidServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"issuer":                 emptyKidServer.URL,
+				"authorization_endpoint": emptyKidServer.URL + "/authorize",
+				"token_endpoint":         emptyKidServer.URL + "/token",
+				"jwks_uri":               emptyKidServer.URL + "/jwks",
+			})
+		case "/jwks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{
+				{
+					"kty": "RSA", "kid": "", "alg": "RS256", "use": "sig",
+					"n": base64.RawURLEncoding.EncodeToString(key1.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key1.E)).Bytes()),
+				},
+				{
+					"kty": "RSA", "kid": "", "alg": "RS256", "use": "sig",
+					"n": base64.RawURLEncoding.EncodeToString(key2.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key2.E)).Bytes()),
+				},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer emptyKidServer.Close()
+
+	signWithKey := func(k *rsa.PrivateKey) string {
+		hdr, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+		pl, _ := json.Marshal(map[string]any{
+			"iss": emptyKidServer.URL, "aud": "client-1", "sub": "user-empty-kid",
+			"exp": now.Add(time.Hour).Unix(), "nonce": "n-empty",
+		})
+		input := base64.RawURLEncoding.EncodeToString(hdr) + "." + base64.RawURLEncoding.EncodeToString(pl)
+		sum := sha256.Sum256([]byte(input))
+		sig, _ := rsa.SignPKCS1v15(rand.Reader, k, crypto.SHA256, sum[:])
+		return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	emptyClient := NewOIDCClient(OIDCOptions{Enabled: true, Issuer: emptyKidServer.URL, ClientID: "client-1"})
+	emptyClient.now = func() time.Time { return now }
+	if _, err := emptyClient.verifyIDToken(context.Background(), signWithKey(key1), "n-empty"); err != nil {
+		t.Fatalf("token signed by FIRST empty-kid key failed (clobbered by second key): %v", err)
+	}
+	if _, err := emptyClient.verifyIDToken(context.Background(), signWithKey(key2), "n-empty"); err != nil {
+		t.Fatalf("token signed by SECOND empty-kid key failed: %v", err)
 	}
 }

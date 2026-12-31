@@ -293,3 +293,60 @@ func TestComplianceKeyRotationAuditLegacyAndTablehouseTokenConfig(t *testing.T) 
 		t.Fatal("expected invalid KMS_HTTP_ALLOWED_KEYS to fail validation")
 	}
 }
+
+func TestModelEgressEnforceValidatesOIDCIssuerAtStartup(t *testing.T) {
+	// 1. Disallowed OIDC_ISSUER fails fast in Config.Validate("api") when MODEL_EGRESS_MODE=enforce.
+	env := productionAPIEnv()
+	env["MODEL_EGRESS_MODE"] = "enforce"
+	env["MODEL_EGRESS_ALLOWLIST"] = "api.example.com"
+	env["MODEL_EGRESS_REQUIRE_HTTPS"] = "true"
+	if err := LoadFrom(lookupFrom(env)).Validate("api"); err == nil || !strings.Contains(err.Error(), "OIDC_ISSUER") {
+		t.Fatalf("expected MODEL_EGRESS_MODE=enforce rejection for disallowed OIDC_ISSUER, got %v", err)
+	}
+
+	// 2. Plain HTTP OIDC_ISSUER fails fast when MODEL_EGRESS_REQUIRE_HTTPS=true even if host is allowlisted.
+	envHTTP := productionAPIEnv()
+	envHTTP["MODEL_EGRESS_MODE"] = "enforce"
+	envHTTP["MODEL_EGRESS_ALLOWLIST"] = "api.example.com,idp.example.com"
+	envHTTP["MODEL_EGRESS_REQUIRE_HTTPS"] = "true"
+	envHTTP["OIDC_ISSUER"] = "http://idp.example.com"
+	if err := LoadFrom(lookupFrom(envHTTP)).Validate("api"); err == nil || !strings.Contains(err.Error(), "OIDC_ISSUER") {
+		t.Fatalf("expected MODEL_EGRESS_REQUIRE_HTTPS rejection for HTTP OIDC_ISSUER, got %v", err)
+	}
+
+	// 3. Private/loopback OIDC_ISSUER fails fast when MODEL_EGRESS_DENY_PRIVATE_IPS=true.
+	envPriv := productionAPIEnv()
+	envPriv["MODEL_EGRESS_MODE"] = "enforce"
+	envPriv["MODEL_EGRESS_DENY_PRIVATE_IPS"] = "true"
+	envPriv["OIDC_ISSUER"] = "https://127.0.0.1:8443"
+	if err := LoadFrom(lookupFrom(envPriv)).Validate("api"); err == nil || !strings.Contains(err.Error(), "OIDC_ISSUER") {
+		t.Fatalf("expected MODEL_EGRESS_DENY_PRIVATE_IPS rejection for loopback OIDC_ISSUER, got %v", err)
+	}
+
+	// 4. Allowlisted HTTPS OIDC_ISSUER passes Config.Validate("api").
+	envOK := productionAPIEnv()
+	envOK["MODEL_EGRESS_MODE"] = "enforce"
+	envOK["MODEL_EGRESS_ALLOWLIST"] = "api.example.com,idp.example.com"
+	envOK["MODEL_EGRESS_REQUIRE_HTTPS"] = "true"
+	if err := LoadFrom(lookupFrom(envOK)).Validate("api"); err != nil {
+		t.Fatalf("allowlisted HTTPS OIDC_ISSUER should pass Validate(api), got %v", err)
+	}
+
+	// 5. Disabled OIDC is ignored even when OIDC_ISSUER is not allowlisted.
+	envDisabled := productionAPIEnv()
+	envDisabled["OIDC_ENABLED"] = "false"
+	envDisabled["LOCAL_ADMIN_LOGIN_ENABLED"] = "true"
+	envDisabled["MODEL_EGRESS_MODE"] = "enforce"
+	envDisabled["MODEL_EGRESS_ALLOWLIST"] = "api.example.com"
+	if err := LoadFrom(lookupFrom(envDisabled)).Validate("api"); err != nil {
+		t.Fatalf("disabled OIDC must not fail egress validation, got %v", err)
+	}
+
+	// 6. Audit mode does not block startup for non-allowlisted OIDC_ISSUER.
+	envAudit := productionAPIEnv()
+	envAudit["MODEL_EGRESS_MODE"] = "audit"
+	envAudit["MODEL_EGRESS_ALLOWLIST"] = "api.example.com"
+	if err := LoadFrom(lookupFrom(envAudit)).Validate("api"); err != nil {
+		t.Fatalf("audit mode should allow non-allowlisted OIDC_ISSUER, got %v", err)
+	}
+}

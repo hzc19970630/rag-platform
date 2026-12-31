@@ -128,6 +128,17 @@ func ReconcileReport(view ingestion.ReconcileReport) httpapi.ReconcileReport {
 	}
 }
 
+func OpsSnapshot(report ops.Snapshot) httpapi.OpsSnapshot {
+	return httpapi.OpsSnapshot{
+		Stages:           report.Stages,
+		ParseFailureRate: report.ParseFailureRate,
+		ModelErrors24h:   report.ModelErrors24h,
+		DeadLetters:      report.DeadLetters,
+		OutboxBacklog:    report.OutboxBacklog,
+		OutboxParked:     report.OutboxParked,
+	}
+}
+
 func MCPConnectionsResponse(report ops.MCPConnectionsReport) httpapi.MCPConnectionsResponse {
 	connections := make([]httpapi.MCPConnectionSummary, 0, len(report.Connections))
 	for _, item := range report.Connections {

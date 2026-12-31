@@ -30,26 +30,28 @@ type SCIMOptions struct {
 }
 
 type LDAPOptions struct {
-	Enabled             bool
-	URL                 string
-	StartTLS            bool
-	TLSSkipVerify       bool
-	BindDN              string
-	BindPassword        string
-	BaseDN              string
-	UserFilter          string
-	UserIDAttribute     string
-	EmailAttribute      string
-	NameAttribute       string
-	GroupAttribute      string
-	GroupFilter         string
-	TenantID            string
-	AutoProvision       bool
-	DefaultRole         string
-	GroupRoleMap        string
-	SyncUserFilter      string
-	SyncIntervalSeconds int
-	TimeoutSeconds      int
+	Enabled                   bool
+	URL                       string
+	StartTLS                  bool
+	TLSSkipVerify             bool
+	AllowInsecure             bool
+	AllowEmptySyncDeprovision bool
+	BindDN                    string
+	BindPassword              string
+	BaseDN                    string
+	UserFilter                string
+	UserIDAttribute           string
+	EmailAttribute            string
+	NameAttribute             string
+	GroupAttribute            string
+	GroupFilter               string
+	TenantID                  string
+	AutoProvision             bool
+	DefaultRole               string
+	GroupRoleMap              string
+	SyncUserFilter            string
+	SyncIntervalSeconds       int
+	TimeoutSeconds            int
 }
 
 type OIDCOptions struct {

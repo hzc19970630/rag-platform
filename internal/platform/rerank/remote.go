@@ -94,6 +94,19 @@ func (r *RemoteReranker) Probe(ctx context.Context) error {
 	return netprobe.Check(ctx, r.healthURL, r.apiKey)
 }
 
+// CloseIdleConnections releases idle HTTP connections held by the reranker client.
+func (r *RemoteReranker) CloseIdleConnections() {
+	if r != nil && r.client != nil {
+		r.client.CloseIdleConnections()
+	}
+}
+
+// Close implements io.Closer by releasing idle HTTP connections.
+func (r *RemoteReranker) Close() error {
+	r.CloseIdleConnections()
+	return nil
+}
+
 type rerankRequest struct {
 	Model           string           `json:"model"`
 	Query           string           `json:"query"`

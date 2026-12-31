@@ -564,6 +564,9 @@ func (s *Service) RevokeSession(ctx context.Context, rawToken string) error {
 }
 
 func (s *Service) ResolveDevelopmentPrincipal(ctx context.Context, userID, tenantID string) (authz.Principal, error) {
+	if !s.cfg.DevAuthEnabled {
+		return authz.Principal{}, fmt.Errorf("%w: development authentication is disabled", apperror.ErrForbidden)
+	}
 	var membership models.Membership
 	if err := s.db.WithContext(ctx).First(&membership, "tenant_id = ? AND user_id = ?", tenantID, userID).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {

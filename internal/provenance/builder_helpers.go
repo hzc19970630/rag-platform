@@ -372,7 +372,7 @@ func anyKBOutsideScope(kbIDs, allowedKBs []string) bool {
 	return false
 }
 
-func (s *Service) loadPipelineArtifacts(ctx context.Context, scoped func() *gorm.DB, verIDSet, docIDSet map[string]struct{}) (pipelineArtifactBundle, error) {
+func (s *Service) loadPipelineArtifacts(ctx context.Context, tenantID string, scoped func() *gorm.DB, verIDSet, docIDSet map[string]struct{}) (pipelineArtifactBundle, error) {
 	artifacts := pipelineArtifactBundle{
 		runsByVersion:     make(map[string][]models.PipelineRun, len(verIDSet)),
 		runIDs:            make([]string, 0, len(verIDSet)),
@@ -383,7 +383,7 @@ func (s *Service) loadPipelineArtifacts(ctx context.Context, scoped func() *gorm
 	if err := s.loadRunsAndPackages(scoped, verIDSet, &artifacts); err != nil {
 		return pipelineArtifactBundle{}, err
 	}
-	if err := s.loadStageRuns(ctx, &artifacts); err != nil {
+	if err := s.loadStageRuns(ctx, tenantID, &artifacts); err != nil {
 		return pipelineArtifactBundle{}, err
 	}
 	if err := s.loadConnectorItems(scoped, docIDSet, &artifacts); err != nil {
@@ -429,20 +429,34 @@ func (s *Service) loadRunsAndPackages(scoped func() *gorm.DB, verIDSet map[strin
 	return nil
 }
 
-func (s *Service) loadStageRuns(ctx context.Context, artifacts *pipelineArtifactBundle) error {
+func (s *Service) loadStageRuns(ctx context.Context, tenantID string, artifacts *pipelineArtifactBundle) error {
 	if len(artifacts.runIDs) == 0 {
 		return nil
 	}
-	var stageRows []models.StageRun
-	if err := forEachBatch(artifacts.runIDs, maxBatchedINClauseSize, func(batch []string) error {
-		var part []models.StageRun
-		// stage_runs is a child table scoped via pipeline_run_id (already tenant-verified).
-		if err := s.db.WithContext(ctx).Where("pipeline_run_id IN ?", batch).Order("id ASC").Find(&part).Error; err != nil {
-			return err
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		if fromCtx, ok := tenantdb.TenantFrom(ctx); ok {
+			tenantID = strings.TrimSpace(fromCtx)
 		}
-		stageRows = append(stageRows, part...)
-		return nil
-	}); err != nil {
+	}
+	if tenantID != "" {
+		ctx = tenantdb.WithTenant(ctx, tenantID)
+	}
+	var stageRows []models.StageRun
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return forEachBatch(artifacts.runIDs, maxBatchedINClauseSize, func(batch []string) error {
+			var part []models.StageRun
+			// stage_runs is a child table scoped via pipeline_run_id (already tenant-verified);
+			// running inside tenantdb.InTx with WithTenant binds app.tenant_id so child-table
+			// RLS never fails closed when invoked outside HTTP middleware.
+			if err := tx.Where("pipeline_run_id IN ?", batch).Order("id ASC").Find(&part).Error; err != nil {
+				return err
+			}
+			stageRows = append(stageRows, part...)
+			return nil
+		})
+	})
+	if err != nil {
 		return fmt.Errorf("load stage runs: %w", err)
 	}
 	for _, st := range stageRows {

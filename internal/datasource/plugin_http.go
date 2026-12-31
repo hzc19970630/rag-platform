@@ -21,6 +21,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 )
 
 const (
@@ -36,6 +37,9 @@ const (
 	maxPluginV2MaxPages     = 500
 	defaultPluginSchemaPath = "/v2/schema"
 	maxPluginSchemaBytes    = 512 * 1024
+
+	maxPluginTenantGuards = 4096
+	pluginGuardIdleTTL    = 30 * time.Minute
 
 	pluginSignatureTimestampHeader = "X-Rag-Plugin-Timestamp"
 	pluginSignatureHeader          = "X-Rag-Plugin-Signature"
@@ -72,6 +76,11 @@ type PluginManifest struct {
 // endpoints independently of untrusted tenant Fetcher.allowPrivate while still
 // blocking cloud metadata IPs and inheriting per-connector rate limiting and
 // response byte caps.
+type pluginTenantGuard struct {
+	guard    *resilience.Guard
+	lastUsed time.Time
+}
+
 type HTTPPluginConnector struct {
 	schemaVersion  string
 	descriptor     ConnectorDescriptor
@@ -90,16 +99,22 @@ type HTTPPluginConnector struct {
 	client         *http.Client
 	guardMu        sync.RWMutex
 	guard          *resilience.Guard
+	guardConfig    *resilience.Config
+	tenantGuards   map[string]*pluginTenantGuard
 }
 
-func newPluginResilienceGuard() *resilience.Guard {
-	return resilience.New(resilience.Config{
+func defaultPluginResilienceConfig() resilience.Config {
+	return resilience.Config{
 		FailureThreshold:       5,
 		Cooldown:               30 * time.Second,
 		MaxConcurrentPerTenant: 4,
-		MaxAttempts:            1,
+		MaxAttempts:            maxRetry,
 		BaseBackoff:            200 * time.Millisecond,
-	})
+	}
+}
+
+func newPluginResilienceGuard() *resilience.Guard {
+	return resilience.New(defaultPluginResilienceConfig())
 }
 
 func newPluginHTTPClient(timeout time.Duration, requireTLS bool) *http.Client {
@@ -136,6 +151,9 @@ func newPluginHTTPClient(timeout time.Duration, requireTLS bool) *http.Client {
 			if request.URL.Scheme != "http" && request.URL.Scheme != "https" {
 				return fmt.Errorf("%w: redirect scheme must be http or https", errSecurityRejected)
 			}
+			if err := checkEgressURL(request.Context(), request.URL.String(), true); err != nil {
+				return err
+			}
 			return nil
 		},
 	}
@@ -151,25 +169,87 @@ func (c *HTTPPluginConnector) httpClient() *http.Client {
 }
 
 func (c *HTTPPluginConnector) resilienceGuard() *resilience.Guard {
-	c.guardMu.RLock()
-	g := c.guard
-	c.guardMu.RUnlock()
-	if g != nil {
-		return g
-	}
-	c.guardMu.Lock()
-	defer c.guardMu.Unlock()
-	if c.guard == nil {
-		c.guard = newPluginResilienceGuard()
-	}
-	return c.guard
+	return c.resilienceGuardFor(context.Background())
 }
 
-// SetGuard replaces the per-plugin circuit breaker guard (primarily for tests
-// or custom operator resilience tuning).
+func (c *HTTPPluginConnector) resilienceGuardFor(ctx context.Context) *resilience.Guard {
+	c.guardMu.RLock()
+	override := c.guard
+	c.guardMu.RUnlock()
+	if override != nil {
+		return override
+	}
+	tenantKey, ok := tenantdb.TenantFrom(ctx)
+	if !ok || strings.TrimSpace(tenantKey) == "" {
+		tenantKey = "_unscoped"
+	}
+	now := time.Now()
+	c.guardMu.Lock()
+	defer c.guardMu.Unlock()
+	if c.guard != nil {
+		return c.guard
+	}
+	if c.tenantGuards == nil {
+		c.tenantGuards = make(map[string]*pluginTenantGuard)
+	}
+	if entry, exists := c.tenantGuards[tenantKey]; exists && entry != nil && entry.guard != nil {
+		entry.lastUsed = now
+		return entry.guard
+	}
+	if len(c.tenantGuards) >= maxPluginTenantGuards {
+		c.evictTenantGuardsLocked(now)
+	}
+	cfg := defaultPluginResilienceConfig()
+	if c.guardConfig != nil {
+		cfg = *c.guardConfig
+	}
+	g := resilience.New(cfg)
+	c.tenantGuards[tenantKey] = &pluginTenantGuard{guard: g, lastUsed: now}
+	return g
+}
+
+func (c *HTTPPluginConnector) evictTenantGuardsLocked(now time.Time) {
+	cutoff := now.Add(-pluginGuardIdleTTL)
+	for k, entry := range c.tenantGuards {
+		if entry == nil || entry.lastUsed.Before(cutoff) {
+			delete(c.tenantGuards, k)
+		}
+	}
+	for len(c.tenantGuards) >= maxPluginTenantGuards {
+		var oldestKey string
+		var oldestAt time.Time
+		first := true
+		for k, entry := range c.tenantGuards {
+			if first || entry.lastUsed.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = entry.lastUsed
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(c.tenantGuards, oldestKey)
+	}
+}
+
+// SetGuard replaces the circuit breaker guard with a shared explicit override
+// (primarily for tests or custom single-guard tuning).
 func (c *HTTPPluginConnector) SetGuard(g *resilience.Guard) {
 	c.guardMu.Lock()
 	c.guard = g
+	c.guardMu.Unlock()
+}
+
+// SetGuardConfig configures per-tenant circuit breaker / retry settings and
+// resets cached tenant guards so subsequent calls use isolated per-tenant
+// breakers with cfg.
+func (c *HTTPPluginConnector) SetGuardConfig(cfg resilience.Config) {
+	copied := cfg
+	c.guardMu.Lock()
+	c.guard = nil
+	c.guardConfig = &copied
+	c.tenantGuards = nil
 	c.guardMu.Unlock()
 }
 
@@ -215,125 +295,106 @@ func (c *HTTPPluginConnector) doPluginHTTP(ctx context.Context, fetcher *Fetcher
 	if c.requireTLS && !strings.EqualFold(parsed.Scheme, "https") {
 		return nil, "", fmt.Errorf("plugin request failed: %w: https endpoint is required", errSecurityRejected)
 	}
-	client := c.httpClient()
-	guard := c.resilienceGuard()
-	headers := c.pluginHeaders(accept, method == http.MethodPost)
-	var lastErr error
-	for attempt := 0; attempt < maxRetry; attempt++ {
-		if err := fetcher.WaitRateLimit(ctx, connectorID, requestsPerSecond); err != nil {
-			return nil, "", err
-		}
-
-		var (
-			respBody        []byte
-			respContentType string
-			statusCode      int
-			retryAfter      string
-			oversized       bool
-		)
-		// Each retry attempt gets a fresh timeout bounded by the parent ctx so
-		// an attempt that timed out does not leave subsequent attempts with an
-		// already-expired context.
-		attemptCtx, attemptCancel := c.pluginContext(ctx)
-		callErr := guard.Do(attemptCtx, func(callCtx context.Context) error {
-			var bodyReader io.Reader
-			if len(payload) > 0 {
-				bodyReader = bytes.NewReader(payload)
-			}
-			request, reqErr := http.NewRequestWithContext(callCtx, method, parsed.String(), bodyReader)
-			if reqErr != nil {
-				return apperror.Invalidf("build plugin request: %v", reqErr)
-			}
-			request.Header.Set("User-Agent", "rag-platform-connector/1.0")
-			for k, v := range headers {
-				if strings.TrimSpace(k) != "" {
-					request.Header.Set(k, v)
-				}
-			}
-			if c.signingSecret != "" {
-				ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
-				reqPath := parsed.Path
-				if reqPath == "" {
-					reqPath = "/"
-				}
-				request.Header.Set(pluginSignatureTimestampHeader, ts)
-				request.Header.Set(pluginSignatureHeader, SignPluginRequest(c.signingSecret, ts, method, reqPath, payload))
-			}
-
-			response, doErr := client.Do(request)
-			if doErr != nil {
-				if errors.Is(doErr, errSecurityRejected) {
-					return fmt.Errorf("%w: %w", apperror.ErrEgressDenied, doErr)
-				}
-				if callCtx.Err() != nil {
-					return callCtx.Err()
-				}
-				return fmt.Errorf("plugin request failed: %w", doErr)
-			}
-			body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
-			closeErr := response.Body.Close()
-			if readErr != nil {
-				return fmt.Errorf("read plugin response: %w", readErr)
-			}
-			if closeErr != nil {
-				return fmt.Errorf("close plugin response: %w", closeErr)
-			}
-			if int64(len(body)) > maxBytes {
-				oversized = true
-				return apperror.Invalidf("plugin response exceeds the configured size limit")
-			}
-			statusCode = response.StatusCode
-			if response.StatusCode == http.StatusOK {
-				respBody = body
-				respContentType = response.Header.Get("Content-Type")
-				return nil
-			}
-			retryAfter = response.Header.Get("Retry-After")
-			return resilience.ProviderStatusError(response.StatusCode, "")
-		})
-		attemptCancel()
-
-		if callErr == nil {
-			return respBody, respContentType, nil
-		}
-		if errors.Is(callErr, resilience.ErrCircuitOpen) {
-			return nil, "", &RetryableError{Err: fmt.Errorf("plugin %s circuit breaker open: %w", c.descriptor.Type, callErr)}
-		}
-		if errors.Is(callErr, errSecurityRejected) {
-			return nil, "", fmt.Errorf("plugin request failed: %w", callErr)
-		}
-		if oversized {
-			return nil, "", fmt.Errorf("plugin response exceeds the configured size limit")
-		}
-		if ctx.Err() != nil {
-			return nil, "", ctx.Err()
-		}
-		if statusCode != 0 {
-			if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
-				lastErr = fmt.Errorf("plugin returned HTTP %d", statusCode)
-				if attempt+1 < maxRetry {
-					if err := sleepContext(ctx, retryDelay(attempt, retryAfter)); err != nil {
-						return nil, "", err
-					}
-					continue
-				}
-				break
-			}
-			return nil, "", fmt.Errorf("plugin returned HTTP %d", statusCode)
-		}
-		if _, isVal := apperror.AsValidation(callErr); isVal {
-			return nil, "", callErr
-		}
-		lastErr = callErr
-		if attempt+1 < maxRetry {
-			if err := sleepContext(ctx, retryDelay(attempt, "")); err != nil {
-				return nil, "", err
-			}
-			continue
-		}
-		break
+	if err := checkEgressURL(ctx, parsed.String(), true); err != nil {
+		return nil, "", fmt.Errorf("plugin request failed: %w", err)
 	}
-	return nil, "", &RetryableError{Err: lastErr}
+	if err := fetcher.WaitRateLimit(ctx, connectorID, requestsPerSecond); err != nil {
+		return nil, "", err
+	}
+	client := c.httpClient()
+	guard := c.resilienceGuardFor(ctx)
+	headers := c.pluginHeaders(accept, method == http.MethodPost)
+	attemptTimeout := c.timeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = defaultPluginTimeout
+	}
+
+	var (
+		respBody        []byte
+		respContentType string
+		oversized       bool
+	)
+	callErr := guard.DoWithTimeout(ctx, attemptTimeout, func(callCtx context.Context) error {
+		var bodyReader io.Reader
+		if len(payload) > 0 {
+			bodyReader = bytes.NewReader(payload)
+		}
+		request, reqErr := http.NewRequestWithContext(callCtx, method, parsed.String(), bodyReader)
+		if reqErr != nil {
+			return apperror.Invalidf("build plugin request: %v", reqErr)
+		}
+		request.Header.Set("User-Agent", "rag-platform-connector/1.0")
+		for k, v := range headers {
+			if strings.TrimSpace(k) != "" {
+				request.Header.Set(k, v)
+			}
+		}
+		if c.signingSecret != "" {
+			ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+			reqPath := parsed.Path
+			if reqPath == "" {
+				reqPath = "/"
+			}
+			request.Header.Set(pluginSignatureTimestampHeader, ts)
+			request.Header.Set(pluginSignatureHeader, SignPluginRequest(c.signingSecret, ts, method, reqPath, payload))
+		}
+
+		response, doErr := client.Do(request)
+		if doErr != nil {
+			if errors.Is(doErr, errSecurityRejected) || errors.Is(doErr, apperror.ErrEgressDenied) {
+				return fmt.Errorf("%w: %w", apperror.ErrEgressDenied, doErr)
+			}
+			if callCtx.Err() != nil {
+				return callCtx.Err()
+			}
+			return resilience.Retryable(fmt.Errorf("plugin request failed: %w", doErr))
+		}
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
+		closeErr := response.Body.Close()
+		if readErr != nil {
+			return resilience.Retryable(fmt.Errorf("read plugin response: %w", readErr))
+		}
+		if closeErr != nil {
+			return resilience.Retryable(fmt.Errorf("close plugin response: %w", closeErr))
+		}
+		if int64(len(body)) > maxBytes {
+			oversized = true
+			return apperror.Invalidf("plugin response exceeds the configured size limit")
+		}
+		if response.StatusCode == http.StatusOK {
+			respBody = body
+			respContentType = response.Header.Get("Content-Type")
+			return nil
+		}
+		return resilience.ProviderStatusError(response.StatusCode, "")
+	})
+
+	if callErr == nil {
+		return respBody, respContentType, nil
+	}
+	if errors.Is(callErr, resilience.ErrCircuitOpen) {
+		return nil, "", &RetryableError{Err: fmt.Errorf("plugin %s circuit breaker open: %w", c.descriptor.Type, callErr)}
+	}
+	if errors.Is(callErr, errSecurityRejected) || errors.Is(callErr, apperror.ErrEgressDenied) {
+		return nil, "", fmt.Errorf("plugin request failed: %w", callErr)
+	}
+	if oversized {
+		return nil, "", fmt.Errorf("plugin response exceeds the configured size limit")
+	}
+	if ctx.Err() != nil {
+		return nil, "", ctx.Err()
+	}
+	var statusErr *resilience.StatusError
+	if errors.As(callErr, &statusErr) {
+		if statusErr.StatusCode == http.StatusTooManyRequests || statusErr.StatusCode >= 500 {
+			return nil, "", &RetryableError{Err: fmt.Errorf("plugin returned HTTP %d", statusErr.StatusCode)}
+		}
+		return nil, "", fmt.Errorf("plugin returned HTTP %d", statusErr.StatusCode)
+	}
+	if _, isVal := apperror.AsValidation(callErr); isVal {
+		return nil, "", callErr
+	}
+	return nil, "", &RetryableError{Err: callErr}
 }
 
 func (c *HTTPPluginConnector) Type() string { return c.descriptor.Type }
@@ -404,6 +465,7 @@ type pluginV2ManifestResponse struct {
 	HasMore            bool           `json:"hasMore"`
 	NextCursor         string         `json:"nextCursor,omitempty"`
 	Truncated          bool           `json:"truncated,omitempty"`
+	SyncMode           string         `json:"syncMode,omitempty"`
 }
 
 func (c *HTTPPluginConnector) pluginHeaders(accept string, includeContentType bool) map[string]string {
@@ -541,6 +603,7 @@ func (c *HTTPPluginConnector) fetchManifestV1(ctx context.Context, fetcher *Fetc
 		return Manifest{}, "", fmt.Errorf("plugin %s manifest contains more than %d items", c.descriptor.Type, maxManifestItem)
 	}
 	manifest.DefaultACL = normalizeSourceACL(manifest.DefaultACL)
+	manifest.SyncMode = strings.ToLower(strings.TrimSpace(manifest.SyncMode))
 	seen := make(map[string]struct{}, len(manifest.Items))
 	for i := range manifest.Items {
 		item := &manifest.Items[i]
@@ -594,6 +657,8 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 	var defaultACL *SourceACL
 	truncated := false
 	lastNextCursor := ""
+	syncMode := ""
+	effectivePageSize := min(pageSize, itemCap)
 
 	for page := 0; page < maxPages; page++ {
 		payload, err := json.Marshal(pluginV2ManifestRequest{
@@ -602,7 +667,7 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 			Credential:  credential,
 			MaxItems:    config.MaxItemsPerRun,
 			Cursor:      cursor,
-			PageSize:    pageSize,
+			PageSize:    effectivePageSize,
 			Since:       since,
 		})
 		if err != nil {
@@ -625,6 +690,11 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 		}
 		if resp.Truncated {
 			truncated = true
+		}
+		if mode := strings.ToLower(strings.TrimSpace(resp.SyncMode)); mode != "" {
+			if mode == SyncModeIncremental || syncMode == "" {
+				syncMode = mode
+			}
 		}
 
 		hitItemCap := false
@@ -668,9 +738,15 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 
 		nextCursor := strings.TrimSpace(resp.NextCursor)
 		if hitItemCap {
-			// Retain the cursor of the partially consumed page rather than
-			// advancing to nextCursor so resuming does not skip dropped items
-			// from this page.
+			// If page 0 itself exceeds itemCap, retaining cursor would restart
+			// on the exact same page forever with zero forward progress. Fail
+			// clearly so the operator can raise maxItemsPerRun or lower pageSize.
+			if page == 0 {
+				return Manifest{}, "", fmt.Errorf("plugin %s v2 manifest page 1 exceeded maxItemsPerRun (%d); increase maxItemsPerRun or reduce plugin pageSize", c.descriptor.Type, itemCap)
+			}
+			// Retain the cursor of the partially consumed later page rather
+			// than advancing to nextCursor so resuming does not skip dropped
+			// items from this page while still making forward progress.
 			lastNextCursor = cursor
 			break
 		}
@@ -699,6 +775,7 @@ func (c *HTTPPluginConnector) fetchManifestV2(ctx context.Context, fetcher *Fetc
 		DefaultACL:         defaultACL,
 		Truncated:          truncated,
 		NextCursor:         lastNextCursor,
+		SyncMode:           syncMode,
 	}
 	return manifest, pluginManifestHash(manifest), nil
 }

@@ -477,3 +477,125 @@ func TestGuardEvictsIdleTenantsAndKeepsActiveBulkheads(t *testing.T) {
 		t.Fatalf("second acquire on active tenant = %v, want DeadlineExceeded", err)
 	}
 }
+
+func TestGuardDoWithTimeoutTripsBreakerAndRetries(t *testing.T) {
+	guard := New(Config{
+		FailureThreshold: 2,
+		Cooldown:         time.Minute,
+		MaxAttempts:      2,
+		BaseBackoff:      time.Millisecond,
+	})
+	guard.sleep = func(context.Context, time.Duration) error { return nil }
+
+	var attempts atomic.Int32
+	for call := 0; call < 2; call++ {
+		err := guard.DoWithTimeout(context.Background(), 20*time.Millisecond, func(callCtx context.Context) error {
+			attempts.Add(1)
+			<-callCtx.Done()
+			return callCtx.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("call %d err = %v, want DeadlineExceeded", call+1, err)
+		}
+	}
+	if got := attempts.Load(); got != 4 {
+		t.Fatalf("expected 4 total attempts (2 calls x 2 retries), got %d", got)
+	}
+
+	// Third call must be rejected immediately because hung attempt timeouts tripped the breaker.
+	err := guard.DoWithTimeout(context.Background(), 20*time.Millisecond, func(context.Context) error {
+		attempts.Add(1)
+		return nil
+	})
+	if !errors.Is(err, ErrCircuitOpen) || attempts.Load() != 4 {
+		t.Fatalf("expected ErrCircuitOpen with 0 extra calls, got err=%v attempts=%d", err, attempts.Load())
+	}
+
+	// Attempt 1 timeout followed by attempt 2 success succeeds cleanly.
+	guard2 := New(Config{FailureThreshold: 2, MaxAttempts: 2, BaseBackoff: time.Millisecond})
+	guard2.sleep = func(context.Context, time.Duration) error { return nil }
+	var n atomic.Int32
+	err = guard2.DoWithTimeout(context.Background(), 25*time.Millisecond, func(callCtx context.Context) error {
+		if n.Add(1) == 1 {
+			<-callCtx.Done()
+			return callCtx.Err()
+		}
+		return nil
+	})
+	if err != nil || n.Load() != 2 {
+		t.Fatalf("retry after attempt timeout = %v (attempts=%d), want nil after 2", err, n.Load())
+	}
+}
+
+func TestGuardHalfOpenStalePreOpenVerdictsDoNotCorruptBreaker(t *testing.T) {
+	var clockNano atomic.Int64
+	baseTime := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	clockNano.Store(baseTime.UnixNano())
+	guard := newGuardWithFakeClock(Config{
+		FailureThreshold:       1,
+		Cooldown:               10 * time.Second,
+		MaxConcurrentPerTenant: 8,
+		MaxAttempts:            1,
+	}, func() time.Time { return time.Unix(0, clockNano.Load()) })
+
+	// Two slow calls enter while breaker is CLOSED (gen 0).
+	started1, release1, done1 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	started2, release2, done2 := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		done1 <- guard.Do(context.Background(), func(context.Context) error {
+			close(started1)
+			<-release1
+			return nil // stale success
+		})
+	}()
+	go func() {
+		done2 <- guard.Do(context.Background(), func(context.Context) error {
+			close(started2)
+			<-release2
+			return ProviderStatusError(503, "stale failure")
+		})
+	}()
+	<-started1
+	<-started2
+
+	// Trip the breaker open and advance past cooldown.
+	_ = guard.Do(context.Background(), func(context.Context) error {
+		return ProviderStatusError(503, "down")
+	})
+	clockNano.Store(baseTime.Add(15 * time.Second).UnixNano())
+
+	// Probe C acquires the exclusive half-open slot.
+	startedC, releaseC, doneC := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		doneC <- guard.Do(context.Background(), func(context.Context) error {
+			close(startedC)
+			<-releaseC
+			return nil
+		})
+	}()
+	<-startedC
+
+	// Both stale pre-open calls finish (one success, one failure) during C's half-open probe.
+	close(release1)
+	close(release2)
+	if err := <-done1; err != nil {
+		t.Fatalf("stale call 1 err = %v", err)
+	}
+	if err := <-done2; err == nil {
+		t.Fatal("stale call 2 expected 503 error")
+	}
+
+	// Breaker must STILL be half-open with probe C active (not closed by call 1, not reopened by call 2).
+	if err := guard.Do(context.Background(), func(context.Context) error { return nil }); !errors.Is(err, ErrCircuitOpen) {
+		t.Fatalf("expected ErrCircuitOpen while probe C is in flight, got %v", err)
+	}
+
+	// Probe C succeeds -> breaker closes.
+	close(releaseC)
+	if err := <-doneC; err != nil {
+		t.Fatalf("probe C err = %v", err)
+	}
+	if err := guard.Do(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("breaker must be closed after probe C succeeded, got %v", err)
+	}
+}

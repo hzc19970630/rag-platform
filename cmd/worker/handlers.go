@@ -16,7 +16,6 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/conversation"
 	"github.com/hzc19970630/rag-platform/internal/datasource"
-	"github.com/hzc19970630/rag-platform/internal/embeddingmigration"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection"
 	"github.com/hzc19970630/rag-platform/internal/legalhold"
@@ -306,27 +305,10 @@ func recordEmbeddingMigrationFailure(logger *slog.Logger, application *app.Appli
 	if terminal, ok := apperror.AsTerminal(taskErr); ok && strings.TrimSpace(terminal.Code) != "" {
 		code = terminal.Code
 	}
-	if application != nil && application.DB != nil && strings.TrimSpace(message.TenantID) != "" && strings.TrimSpace(message.MigrationID) != "" {
-		recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if application != nil && application.Embeddings != nil && strings.TrimSpace(message.TenantID) != "" && strings.TrimSpace(message.MigrationID) != "" {
+		recordCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		now := time.Now().UTC()
-		if err := tenantdb.InTx(recordCtx, application.DB, message.TenantID, func(tx *gorm.DB) error {
-			return tenantdb.MustScoped(tx, message.TenantID).
-				Model(&models.EmbeddingMigration{}).
-				Where("id = ? AND status IN ?", message.MigrationID, []string{
-					embeddingmigration.StatusPending,
-					embeddingmigration.StatusBuilding,
-					embeddingmigration.StatusReembedding,
-					embeddingmigration.StatusVerifying,
-				}).
-				Updates(map[string]any{
-					"status":        embeddingmigration.StatusFailed,
-					"error_code":    code,
-					"error_message": taskErr.Error(),
-					"finished_at":   now,
-					"updated_at":    now,
-				}).Error
-		}); err != nil {
+		if err := application.Embeddings.MarkFailed(recordCtx, message.TenantID, message.MigrationID, taskErr.Error()); err != nil {
 			logger.Error("embedding_migration_failure_record_failed", "tenant_id", message.TenantID, "migration_id", message.MigrationID, "error", err)
 			return
 		}

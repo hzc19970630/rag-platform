@@ -288,3 +288,52 @@ func TestEvidenceAndSourceHelpers(t *testing.T) {
 		t.Fatal("empty blocks must produce no sources")
 	}
 }
+
+func TestGenerateDoesNotDuplicateChunkContentIntoQuery(t *testing.T) {
+	chatter := &fakeChatter{text: "summarized block"}
+	registry, err := prompts.Load("../../../config/prompt_templates")
+	if err != nil {
+		t.Fatalf("load prompts: %v", err)
+	}
+	generator, err := NewGenerator(chatter, registry)
+	if err != nil {
+		t.Fatalf("new generator: %v", err)
+	}
+	uniqueBody := "UNIQUE_LONG_CHUNK_PAYLOAD_SHOULD_ONLY_LIVE_IN_EVIDENCE"
+	pkg := testPackage("pkg-1", "doc-1", "ver-1", "hash-1", 1,
+		testChunk("chunk-1", "parent-1", "Architecture", uniqueBody+" part 1", 0),
+		testChunk("chunk-2", "parent-1", "Architecture", uniqueBody+" part 2", 1),
+	)
+	if _, _, err := generator.Generate(context.Background(), "KB", []evidence.Package{pkg}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if len(chatter.requests) == 0 {
+		t.Fatal("expected at least one generation request")
+	}
+	for i, req := range chatter.requests {
+		if len(req.Evidence) == 0 {
+			t.Fatalf("request %d missing evidence items", i)
+		}
+		if req.Query == "" {
+			t.Fatalf("request %d has empty query", i)
+		}
+		for _, item := range req.Evidence {
+			if len(item.Text) > 0 && containsSubstring(req.Query, uniqueBody) {
+				t.Fatalf("request %d duplicated chunk content into Query: %q", i, req.Query)
+			}
+		}
+	}
+}
+
+func containsSubstring(s, substr string) bool {
+	return len(substr) > 0 && len(s) >= len(substr) && indexOf(s, substr) >= 0
+}
+
+func indexOf(s, substr string) int {
+	for i := 0; i+len(substr) <= len(s); i++ {
+		if s[i:i+len(substr)] == substr {
+			return i
+		}
+	}
+	return -1
+}

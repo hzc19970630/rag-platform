@@ -82,11 +82,7 @@ func classify(pkg, dep string) string {
 		if dep == "internal/config" || isComposition(dep) || hasPrefix(dep, "internal/platform") {
 			return RuleContractsNoDomain
 		}
-		// contracts/ports needs authz.AuthorizationScope for scope-bearing recall
-		// ports; no other contract package may import domain packages, and
-		// contracts/ports itself must never import ingestion, retrieval, or other
-		// business domains.
-		if isDomain(dep) && !(pkg == "internal/contracts/ports" && dep == "internal/authz") {
+		if isDomain(dep) {
 			return RuleContractsNoDomain
 		}
 	case isDomain(pkg):

@@ -42,7 +42,7 @@ func openWorkerTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.EmbeddingMigration{}, &models.EDiscoveryExport{}); err != nil {
+	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.EmbeddingMigration{}, &models.ChunkEmbedding{}, &models.EDiscoveryExport{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -91,14 +91,27 @@ func TestRecordEmbeddingMigrationFailurePersistsTerminalState(t *testing.T) {
 	db := openWorkerTestDB(t)
 	now := time.Now().UTC()
 	for _, row := range []models.EmbeddingMigration{
-		{ID: "emig-active", TenantID: "t1", KnowledgeBaseID: "kb1", Status: embeddingmigration.StatusReembedding, TargetModel: "m2", TargetDimension: 4, CreatedAt: now, UpdatedAt: now},
-		{ID: "emig-ready", TenantID: "t1", KnowledgeBaseID: "kb2", Status: embeddingmigration.StatusReady, TargetModel: "m2", TargetDimension: 4, CreatedAt: now, UpdatedAt: now},
+		{ID: "emig-active", TenantID: "t1", KnowledgeBaseID: "kb1", Status: embeddingmigration.StatusReembedding, SourceModel: "m1", SourceDimension: 4, TargetModel: "m2", TargetDimension: 4, CreatedAt: now, UpdatedAt: now},
+		{ID: "emig-ready", TenantID: "t1", KnowledgeBaseID: "kb2", Status: embeddingmigration.StatusReady, SourceModel: "m1", SourceDimension: 4, TargetModel: "m2", TargetDimension: 4, CreatedAt: now, UpdatedAt: now},
 	} {
 		if err := db.Create(&row).Error; err != nil {
 			t.Fatalf("seed %s: %v", row.ID, err)
 		}
 	}
-	application := &app.Application{DB: db}
+	if err := db.Create(&models.ChunkEmbedding{
+		ChunkID: "c-partial", TenantID: "t1", KnowledgeBaseID: "kb1",
+		Model: "m2", Dimension: 4, Embedding: "vec", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed partial chunk embedding: %v", err)
+	}
+	migSvc, err := embeddingmigration.NewService(embeddingmigration.Options{
+		DB: db, Authz: stubMigAuthz{}, Models: stubMigModels{}, EmbedderFactory: stubMigFactory{},
+		Writer: stubMigWriter{}, Indexer: stubMigIndexer{}, Publisher: &stubMigPublisher{},
+	})
+	if err != nil {
+		t.Fatalf("embeddingmigration.NewService: %v", err)
+	}
+	application := &app.Application{DB: db, Embeddings: migSvc}
 	payload, _ := json.Marshal(tasks.EmbeddingMigration{TenantID: "t1", MigrationID: "emig-active"})
 	task := asynq.NewTask(queue.TaskTypeEmbeddingMigration, payload)
 
@@ -120,6 +133,13 @@ func TestRecordEmbeddingMigrationFailurePersistsTerminalState(t *testing.T) {
 	}
 	if active.Status != embeddingmigration.StatusFailed || active.ErrorCode != "dimension_mismatch" || active.FinishedAt == nil {
 		t.Fatalf("expected failed migration row, got %+v", active)
+	}
+	var leftoverVariants int64
+	if err := db.Model(&models.ChunkEmbedding{}).Where("knowledge_base_id = ? AND model = ?", "kb1", "m2").Count(&leftoverVariants).Error; err != nil {
+		t.Fatalf("count partial variants: %v", err)
+	}
+	if leftoverVariants != 0 {
+		t.Fatalf("expected MarkFailed to clean up partial target variants, found %d", leftoverVariants)
 	}
 
 	// Ready migration must never be overwritten to failed by a late/duplicate failure.
@@ -373,5 +393,68 @@ func TestMaintenanceTickReconcilesStalledMigrationsAndDoesNotStarveProjectionOnI
 	// 2. Projection pass STILL ran despite Ingestion.Reconcile failing.
 	if projCache.purgeCalls != 1 {
 		t.Fatalf("expected runProjectionAndIdentityPasses to run despite Ingestion.Reconcile error, purgeCalls=%d", projCache.purgeCalls)
+	}
+}
+
+func TestBuildDefaultChunkerDefaultsToTokenAwareUnlessExplicitRune(t *testing.T) {
+	// Default config (CHUNK_STRATEGY unset) must select TokenAwareChunker.
+	defaultCfg := config.LoadFrom(func(string) (string, bool) { return "", false })
+	ch, strat := buildDefaultChunker(defaultCfg)
+	if _, ok := ch.(ingestion.TokenAwareChunker); !ok || strat != ingestion.StrategyTokenAware {
+		t.Fatalf("default chunker = %T (%q), want TokenAwareChunker (%q)", ch, strat, ingestion.StrategyTokenAware)
+	}
+
+	// Explicit CHUNK_STRATEGY=marker_aware_window selects RuneChunker.
+	runeCfg := config.LoadFrom(func(key string) (string, bool) {
+		if key == "CHUNK_STRATEGY" {
+			return ingestion.StrategyMarkerAwareWindow, true
+		}
+		return "", false
+	})
+	rch, rstrat := buildDefaultChunker(runeCfg)
+	if _, ok := rch.(ingestion.RuneChunker); !ok || rstrat != ingestion.StrategyMarkerAwareWindow {
+		t.Fatalf("explicit rune chunker = %T (%q), want RuneChunker (%q)", rch, rstrat, ingestion.StrategyMarkerAwareWindow)
+	}
+
+	// Explicit CHUNK_STRATEGY=hierarchical selects TokenAwareChunker in hierarchical mode.
+	hierCfg := config.LoadFrom(func(key string) (string, bool) {
+		if key == "CHUNK_STRATEGY" {
+			return ingestion.StrategyHierarchical, true
+		}
+		return "", false
+	})
+	hch, hstrat := buildDefaultChunker(hierCfg)
+	if _, ok := hch.(ingestion.TokenAwareChunker); !ok || hstrat != ingestion.StrategyHierarchical {
+		t.Fatalf("hierarchical chunker = %T (%q), want TokenAwareChunker (%q)", hch, hstrat, ingestion.StrategyHierarchical)
+	}
+}
+
+func TestMaintenanceSubtaskTimeoutIsolatesHungTask(t *testing.T) {
+	runner := &maintenanceRunner{
+		logger:         discardLogger(),
+		subtaskTimeout: 40 * time.Millisecond,
+	}
+	parentCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	// First subtask hangs until its 40ms sub-timeout fires.
+	var firstErr error
+	runner.runSubtask(parentCtx, "slow_retention", func(subCtx context.Context) {
+		<-subCtx.Done()
+		firstErr = subCtx.Err()
+	})
+	if !errors.Is(firstErr, context.DeadlineExceeded) {
+		t.Fatalf("expected slow subtask to hit DeadlineExceeded, got %v", firstErr)
+	}
+
+	// Subsequent subtask must still receive a fresh, non-expired context!
+	secondRan := false
+	runner.runSubtask(parentCtx, "ingestion_reconcile", func(subCtx context.Context) {
+		if subCtx.Err() == nil {
+			secondRan = true
+		}
+	})
+	if !secondRan {
+		t.Fatal("subsequent maintenance subtask was starved after earlier subtask timed out")
 	}
 }

@@ -43,18 +43,24 @@ var cloudMetadataPrefixes = []netip.Prefix{
 var (
 	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 	nat64LocalUsePrefix  = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFourPrefix      = netip.MustParsePrefix("2002::/16")      // RFC 3056 6to4
+	teredoPrefix         = netip.MustParsePrefix("2001:0000::/32") // RFC 4380 Teredo
 )
 
 // nonPublicPrefixes supplements Go's netip.Addr helpers with RFC 6598 CGNAT,
 // RFC 1122 "this network" (0.0.0.0/8), RFC 3927 link-local (169.254.0.0/16),
-// RFC 1112 reserved/broadcast (240.0.0.0/4), and RFC 6052/8215 NAT64 prefixes.
+// RFC 2544 benchmarking (198.18.0.0/15), RFC 1112 reserved/broadcast
+// (240.0.0.0/4), RFC 6052/8215 NAT64, RFC 3056 6to4, and RFC 4380 Teredo.
 var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
 	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("240.0.0.0/4"),
 	nat64WellKnownPrefix,
 	nat64LocalUsePrefix,
+	sixToFourPrefix,
+	teredoPrefix,
 }
 
 // Config describes the deployment-level model egress baseline.
@@ -296,6 +302,15 @@ func (p *Policy) Allowlist() []string {
 	return append([]string(nil), p.rules.raw...)
 }
 
+// HasAllowlist reports whether this policy or any parent deployment baseline
+// restricts outbound targets with an explicit allowlist.
+func (p *Policy) HasAllowlist() bool {
+	if p == nil {
+		return false
+	}
+	return !p.rules.empty() || (p.parent != nil && p.parent.HasAllowlist())
+}
+
 // Intersect returns a narrowed policy that enforces both the deployment
 // baseline (p) and the tenant override. A tenant can never relax deployment
 // restrictions.
@@ -410,6 +425,23 @@ func isCloudMetadata(addr netip.Addr) bool {
 			}
 		}
 	}
+	// RFC 3056 6to4 (2002::/16) embeds the IPv4 address in bytes 2..5.
+	if sixToFourPrefix.Contains(addr) {
+		raw := addr.As16()
+		embedded := netip.AddrFrom4([4]byte{raw[2], raw[3], raw[4], raw[5]})
+		if matchesCloudMetadataPrefix(embedded) {
+			return true
+		}
+	}
+	// RFC 4380 Teredo (2001:0000::/32) embeds the obfuscated IPv4 address in
+	// bytes 12..15 (XOR 0xff).
+	if teredoPrefix.Contains(addr) {
+		raw := addr.As16()
+		embedded := netip.AddrFrom4([4]byte{^raw[12], ^raw[13], ^raw[14], ^raw[15]})
+		if matchesCloudMetadataPrefix(embedded) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -454,10 +486,14 @@ func (p *Policy) ValidateURL(rawURL string) Decision {
 			port = "80"
 		}
 	}
+	var parentAudited Decision
 	if p.parent != nil && p.parent.mode != ModeOff {
 		parentDecision := p.parent.ValidateURL(rawURL)
 		if !parentDecision.Allowed {
 			return parentDecision
+		}
+		if parentDecision.Audited {
+			parentAudited = parentDecision
 		}
 	}
 	if p.requireHTTPS && scheme != "https" {
@@ -479,6 +515,9 @@ func (p *Policy) ValidateURL(rawURL string) Decision {
 	if !p.rules.empty() && !p.rules.matchesHostPort(host, port) {
 		return p.decide(false, host, fmt.Sprintf("host %q is not in model egress allowlist", host))
 	}
+	if parentAudited.Audited {
+		return Decision{Allowed: true, Audited: true, Mode: parentAudited.Mode, Host: host, Reason: parentAudited.Reason}
+	}
 	return Decision{Allowed: true, Mode: p.mode, Host: host, Reason: "allowed"}
 }
 
@@ -487,9 +526,14 @@ func (p *Policy) validateResolvedIP(host, port string, addr netip.Addr) Decision
 		return Decision{Allowed: true, Mode: ModeOff, Host: host}
 	}
 	addr = normalizeIP(addr)
+	var parentAudited Decision
 	if p.parent != nil && p.parent.mode != ModeOff {
-		if d := p.parent.validateResolvedIP(host, port, addr); !d.Allowed {
+		d := p.parent.validateResolvedIP(host, port, addr)
+		if !d.Allowed {
 			return d
+		}
+		if d.Audited {
+			parentAudited = d
 		}
 	}
 	if isCloudMetadata(addr) && !p.rules.matchesIP(addr, port) {
@@ -500,6 +544,9 @@ func (p *Policy) validateResolvedIP(host, port string, addr netip.Addr) Decision
 	}
 	if !p.rules.empty() && !p.rules.matchesHostPort(host, port) && !p.rules.matchesIP(addr, port) {
 		return p.decide(false, host, fmt.Sprintf("host %q (%s) is not in model egress allowlist", host, addr))
+	}
+	if parentAudited.Audited {
+		return Decision{Allowed: true, Audited: true, Mode: parentAudited.Mode, Host: host, Reason: parentAudited.Reason}
 	}
 	return Decision{Allowed: true, Mode: p.mode, Host: host, Reason: "allowed"}
 }
@@ -645,7 +692,8 @@ func policyAllowsCloudMetadata(p *Policy) bool {
 				return true
 			}
 		}
-		if rule.prefix.Overlaps(nat64WellKnownPrefix) || rule.prefix.Overlaps(nat64LocalUsePrefix) {
+		if rule.prefix.Overlaps(nat64WellKnownPrefix) || rule.prefix.Overlaps(nat64LocalUsePrefix) ||
+			rule.prefix.Overlaps(sixToFourPrefix) || rule.prefix.Overlaps(teredoPrefix) {
 			return true
 		}
 	}
@@ -674,8 +722,13 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		if parsedIP, parseErr := netip.ParseAddr(host); parseErr == nil {
 			cleanIP := normalizeIP(parsedIP)
 			d := policy.validateResolvedIP(host, port, cleanIP)
-			if !d.Allowed {
-				return nil, BlockedError(d)
+			if !d.Allowed || d.Audited {
+				if g.hook != nil {
+					g.hook(ctx, "tcp://"+addr, d)
+				}
+				if !d.Allowed {
+					return nil, BlockedError(d)
+				}
 			}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(cleanIP.String(), port))
 		}

@@ -11,7 +11,9 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
 	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection/relation"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
+	"gorm.io/gorm"
 )
 
 // persistSnapshot writes one immutable graph snapshot. Relations without a
@@ -146,10 +148,12 @@ func (s *Service) persistSnapshot(ctx context.Context, run *models.ProjectionRun
 	}); err != nil {
 		return err
 	}
-	return s.db.WithContext(ctx).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
-		"acl_version": knowledgeBase.ACLVersion, "model": s.relation.Model(), "prompt_version": s.relation.PromptVersion(),
-		"error_code": "", "error_message": "", "updated_at": now,
-	}).Error
+	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"acl_version": knowledgeBase.ACLVersion, "model": s.relation.Model(), "prompt_version": s.relation.PromptVersion(),
+			"error_code": "", "error_message": "", "updated_at": now,
+		}).Error
+	})
 }
 
 func (s *Service) loadRunSnapshot(ctx context.Context, runID string) (*relationstore.Snapshot, error) {

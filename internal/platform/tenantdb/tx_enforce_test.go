@@ -672,3 +672,87 @@ func TestInTxRejectsCrossTenantSwitchAndNilDB(t *testing.T) {
 		t.Fatalf("cross-tenant request-tx InTx = %v, want ErrTenantScopeMismatch", err)
 	}
 }
+
+func TestScopedRejectsNestedCrossTenantPoisoning(t *testing.T) {
+	if err := ConfigureRLSMode(string(RLSModeEnforce)); err != nil {
+		t.Fatalf("configure rls mode: %v", err)
+	}
+	defer func() { _ = ConfigureRLSMode(string(RLSModeShadow)) }()
+
+	rec := &fakePGRecorder{}
+	db := openFakePostgresDB(t, rec)
+	InstallOperationTxCallbacks(db)
+
+	// 1. Inside a tenant-a InTx, nested Scoped(tx, "tenant-b") MUST error with
+	//    ErrTenantScopeMismatch, record the error on tx, and never issue set_config for tenant-b.
+	err := InTx(context.Background(), db, "tenant-a", func(tx *gorm.DB) error {
+		if TxTenantFrom(tx.Statement.Context) != "tenant-a" {
+			t.Fatalf("expected active tx tenant-a, got %q", TxTenantFrom(tx.Statement.Context))
+		}
+		// Same-tenant nested Scoped succeeds without extra set_config.
+		if _, sameErr := Scoped(tx, "tenant-a"); sameErr != nil {
+			t.Fatalf("same-tenant Scoped inside InTx failed: %v", sameErr)
+		}
+		if rec.setConfigs != 1 {
+			t.Fatalf("same-tenant Scoped should not re-issue set_config, got %d", rec.setConfigs)
+		}
+		// Cross-tenant Scoped MUST fail with ErrTenantScopeMismatch.
+		scopedB, crossErr := Scoped(tx, "tenant-b")
+		if scopedB != nil || !errors.Is(crossErr, ErrTenantScopeMismatch) {
+			t.Fatalf("nested Scoped(tx, tenant-b) = (%v, %v), want (nil, ErrTenantScopeMismatch)", scopedB, crossErr)
+		}
+		if !errors.Is(tx.Error, ErrTenantScopeMismatch) {
+			t.Fatalf("expected tx.Error to carry ErrTenantScopeMismatch, got %v", tx.Error)
+		}
+		if TxTenantFrom(tx.Statement.Context) != "tenant-a" {
+			t.Fatalf("active tx tenant was altered: got %q, want tenant-a", TxTenantFrom(tx.Statement.Context))
+		}
+		return crossErr
+	})
+	if !errors.Is(err, ErrTenantScopeMismatch) {
+		t.Fatalf("InTx error = %v, want ErrTenantScopeMismatch", err)
+	}
+	if rec.setConfigs != 1 || rec.rollbacks != 1 || rec.commits != 0 {
+		t.Fatalf("cross-tenant Scoped must never overwrite app.tenant_id and must rollback, got %+v", rec)
+	}
+
+	// 2. Inside BeginRequestTx for tenant-a, Scoped(db.WithContext(reqCtx), "tenant-b") fails closed.
+	rec.reset()
+	reqCtx, finish, err := BeginRequestTx(context.Background(), db, "tenant-a")
+	if err != nil {
+		t.Fatalf("BeginRequestTx: %v", err)
+	}
+	defer finish(nil)
+	if _, err := Scoped(db.WithContext(reqCtx), "tenant-b"); !errors.Is(err, ErrTenantScopeMismatch) {
+		t.Fatalf("request-tx Scoped(tenant-b) = %v, want ErrTenantScopeMismatch", err)
+	}
+	if rec.setConfigs != 1 {
+		t.Fatalf("request-tx cross-tenant Scoped must not call set_config, got %d", rec.setConfigs)
+	}
+
+	// 3. SetContext inside a bound tx also rejects cross-tenant switching.
+	rec.reset()
+	_ = InTx(context.Background(), db, "tenant-a", func(tx *gorm.DB) error {
+		if err := SetContext(tx, "tenant-b"); !errors.Is(err, ErrTenantScopeMismatch) {
+			t.Fatalf("SetContext(tx, tenant-b) = %v, want ErrTenantScopeMismatch", err)
+		}
+		return nil
+	})
+	if rec.setConfigs != 1 {
+		t.Fatalf("cross-tenant SetContext must not call set_config, got %d", rec.setConfigs)
+	}
+
+	// 4. Operation callbacks reject cross-tenant WithTenant inside a bound tx.
+	rec.reset()
+	_ = InTx(context.Background(), db, "tenant-a", func(tx *gorm.DB) error {
+		var rows []scopedRow
+		poisonCtx := WithTenant(tx.Statement.Context, "tenant-b")
+		if err := tx.WithContext(poisonCtx).Find(&rows).Error; !errors.Is(err, ErrTenantScopeMismatch) {
+			t.Fatalf("cross-tenant Find inside bound tx = %v, want ErrTenantScopeMismatch", err)
+		}
+		return nil
+	})
+	if rec.setConfigs != 1 {
+		t.Fatalf("cross-tenant Find inside bound tx must not call set_config, got %d", rec.setConfigs)
+	}
+}

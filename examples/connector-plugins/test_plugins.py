@@ -779,13 +779,186 @@ class TestConnectorPluginsV2(unittest.TestCase):
                 conn3.putrequest("POST", "/v2/test")
                 conn3.putheader("Transfer-Encoding", "chunked")
                 conn3.putheader("Content-Length", "2")
-                conn3.endheaders()
-                conn3.send(b"0\r\n\r\n")
+                conn3.endheaders(message_body=b"0\r\n\r\n")
                 resp3 = conn3.getresponse()
                 resp3.read()
                 self.assertEqual(resp3.status, 400)
             finally:
                 conn3.close()
+
+    def test_wave1b_imds_alibaba_token_cache_cleanup_sharepoint_sync_mode_and_server_hardening(self) -> None:
+        # 1. Alibaba Cloud IMDS 100.100.100.200 (and IPv4-mapped / NAT64 / DNS) blocked even with allow_private=True.
+        for blocked in (
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::ffff:100.100.100.200]/latest/meta-data/",
+            "http://[64:ff9b::100.100.100.200]/latest/meta-data/",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected Alibaba IMDS block for {blocked}"):
+                validate_upstream_url(blocked, allow_private=True)
+        fake_ali = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.100.100.200", 80))]
+        with mock.patch("common.socket.getaddrinfo", return_value=fake_ali):
+            with self.assertRaises(ValueError):
+                validate_upstream_url("http://ali-rebind.example/latest/meta-data/", allow_private=True)
+
+        # 1b. 6to4 (2002::/16) and Teredo (2001:0000::/32) wrapped IMDS blocked even with allow_private=True.
+        for wrapped_ip in (
+            "2002:a9fe:a9fe::1",                        # 6to4 -> 169.254.169.254
+            "2002:6464:64c8::1",                        # 6to4 -> 100.100.100.200 (Alibaba IMDS)
+            "2001:0000:4136:e378:8000:63bf:5601:5601",  # Teredo -> ~169.254.169.254
+            "2001:0000:4136:e378:8000:63bf:9b9b:9b37",  # Teredo -> ~100.100.100.200
+        ):
+            with self.assertRaises(ValueError, msg=f"expected transition IMDS literal block for {wrapped_ip}"):
+                validate_upstream_url(f"http://[{wrapped_ip}]/latest/meta-data/", allow_private=True)
+            fake_v6 = [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (wrapped_ip, 80, 0, 0))]
+            with mock.patch("common.socket.getaddrinfo", return_value=fake_v6):
+                with self.assertRaises(ValueError, msg=f"expected transition IMDS DNS block for {wrapped_ip}"):
+                    validate_upstream_url("http://transition-rebind.example/latest/meta-data/", allow_private=True)
+
+        # 2. TokenCache.get_or_fetch cleans up _inflight_locks on exception (no leak).
+        cache = TokenCache()
+        for i in range(10):
+            with self.assertRaises(RuntimeError):
+                cache.get_or_fetch(f"failing-key-{i}", lambda: (_ for _ in ()).throw(RuntimeError("oauth down")))
+        self.assertEqual(len(cache._inflight_locks), 0, "_inflight_locks leaked entries on exception")
+
+        # 3. SharePoint delta responses emit syncMode="incremental" (both demo and live modes).
+        sp = ConfluenceSharePointPlugin()
+        with _RunningPlugin(sp) as srv:
+            # First page -> final page carrying deltaToken emits syncMode="incremental".
+            cursor = ""
+            final_page: Dict[str, Any] = {}
+            while True:
+                status, raw, _ = srv.request(
+                    "POST",
+                    "/v2/manifest",
+                    {
+                        "connectorId": "sp-conn",
+                        "config": {"provider": "sharepoint", "useDemoData": True},
+                        "cursor": cursor,
+                        "pageSize": 2,
+                    },
+                )
+                self.assertEqual(status, 200)
+                final_page = json.loads(raw)
+                if not final_page.get("hasMore"):
+                    break
+                cursor = final_page["nextCursor"]
+            self.assertEqual(final_page.get("syncMode"), "incremental")
+            delta_cursor = final_page["nextCursor"]
+
+            # Subsequent call passing the deltaToken cursor ALSO emits syncMode="incremental".
+            status, raw, _ = srv.request(
+                "POST",
+                "/v2/manifest",
+                {
+                    "connectorId": "sp-conn",
+                    "config": {"provider": "sharepoint", "useDemoData": True},
+                    "cursor": delta_cursor,
+                    "pageSize": 2,
+                },
+            )
+            self.assertEqual(status, 200)
+            delta_page = json.loads(raw)
+            self.assertEqual(delta_page.get("syncMode"), "incremental")
+
+        # Live SharePoint delta page also emits syncMode="incremental".
+        graph_reply = {
+            "value": [{"id": "item_9", "name": "q4.md", "eTag": "e9", "parentReference": {"path": "/drive/root:/Docs"}}],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/sites/s1/drive/root/delta?token=tok-next",
+        }
+        with mock.patch("confluence_sharepoint_plugin.validate_upstream_url"), mock.patch(
+            "confluence_sharepoint_plugin.http_json_request", return_value=graph_reply
+        ):
+            live_page = sp.fetch_manifest_page(
+                "sp-live",
+                {"provider": "sharepoint", "siteId": "s1", "baseUrl": "https://graph.microsoft.com", "useDemoData": False},
+                {"type": "bearer", "token": "tok"},
+                cursor=encode_cursor({"deltaToken": "tok-prev"}),
+                page_size=10,
+                since="",
+                max_items=50,
+            )
+            self.assertEqual(live_page.sync_mode, "incremental")
+            self.assertEqual(live_page.to_dict().get("syncMode"), "incremental")
+
+        # 4. PluginHTTPServer enforces request socket timeout and bounded concurrency (503 when saturated).
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _SlowTestPlugin(BaseConnectorPlugin):
+            plugin_type = "slow_hardening_test"
+
+            def config_schema(self) -> Dict[str, Any]:
+                return {"type": "object", "properties": {}}
+
+            def test_connection(self, connector_id: str, config: Dict[str, Any], credential: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+                entered.set()
+                release.wait(timeout=5.0)
+                return {"ok": True, "message": "ok", "sampleCount": 0}
+
+            def fetch_manifest_page(self, *args: Any, **kwargs: Any) -> ManifestPage:
+                return ManifestPage(items=[])
+
+            def fetch_file(self, *args: Any, **kwargs: Any) -> Tuple[bytes, str]:
+                return b"", "text/plain"
+
+        hardened = PluginHTTPServer(
+            ("127.0.0.1", 0),
+            _SlowTestPlugin(),
+            request_timeout=0.2,
+            max_workers=1,
+        )
+        t = threading.Thread(target=hardened.serve_forever, daemon=True)
+        t.start()
+        try:
+            # 4a. Slowloris partial body times out with 408 instead of hanging forever.
+            slow_sock = socket.create_connection(("127.0.0.1", hardened.server_port), timeout=2.0)
+            try:
+                slow_sock.sendall(
+                    b"POST /v2/test HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 500\r\n\r\n"
+                    b'{"partial":'
+                )
+                resp_raw = slow_sock.recv(4096)
+                self.assertIn(b"408", resp_raw)
+            finally:
+                slow_sock.close()
+
+            # 4b. Bounded concurrency: with max_workers=1, a 2nd concurrent request receives 503 immediately.
+            def _run_blocking() -> int:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{hardened.server_port}/v2/test",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+                    return r.status
+
+            holder_status: List[int] = []
+            worker_t = threading.Thread(target=lambda: holder_status.append(_run_blocking()))
+            worker_t.start()
+            self.assertTrue(entered.wait(timeout=2.0), "first request did not reach handler")
+
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{hardened.server_port}/healthz",
+                method="GET",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_503:
+                urllib.request.urlopen(req2, timeout=2)
+            self.assertEqual(ctx_503.exception.code, 503)
+
+            release.set()
+            worker_t.join(timeout=5)
+            self.assertEqual(holder_status, [200])
+        finally:
+            release.set()
+            hardened.shutdown()
+            hardened.server_close()
+            t.join(timeout=5)
 
 
 if __name__ == "__main__":

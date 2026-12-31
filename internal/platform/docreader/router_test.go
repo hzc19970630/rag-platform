@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	docreaderv1 "github.com/hzc19970630/rag-platform/contracts/proto/docreader/v1"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -906,5 +907,90 @@ func TestParserRouterEmitsTableRowBatchesAndSheetMetaForExternalTables(t *testin
 	}
 	if len(res.Sheets) != 1 || res.Sheets[0].Name != "table_1" || res.Sheets[0].TotalRows != 2 || res.TotalSheets != 1 {
 		t.Fatalf("expected SheetMeta populated on ParseResult, got sheets=%+v totalSheets=%d", res.Sheets, res.TotalSheets)
+	}
+}
+
+func TestParseMarkdownTableRowsEscapedPipesAndCaptionFootnoteSkipping(t *testing.T) {
+	// 1. Escaped pipes (\|) inside Markdown cells must NOT shift columns in Tablehouse Parquet.
+	md := strings.Join([]string{
+		"Table 1 | Regional Revenue (USD | EUR)",
+		"| Region | Formula | Amount |",
+		"| --- | --- | --- |",
+		`| North \| East | A \| B | $1,200 |`,
+		`| South | C \|\| D | $800 |`,
+		"Note: Figures exclude tax | unaudited",
+	}, "\n")
+	rows := parseMarkdownTableRows(md)
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows (header + 2 data rows), got %d: %#v", len(rows), rows)
+	}
+	if rows[0][0] != "Region" || rows[0][1] != "Formula" || rows[0][2] != "Amount" {
+		t.Fatalf("caption leaked into header: %#v", rows[0])
+	}
+	if len(rows[1]) != 3 || rows[1][0] != "North | East" || rows[1][1] != "A | B" || rows[1][2] != "$1,200" {
+		t.Fatalf("escaped pipes shifted row 1: %#v", rows[1])
+	}
+	if len(rows[2]) != 3 || rows[2][0] != "South" || rows[2][1] != "C || D" || rows[2][2] != "$800" {
+		t.Fatalf("escaped double pipes shifted row 2: %#v", rows[2])
+	}
+
+	// 2. End-to-end MinerU HTML table with literal '|' in cells + caption/footnote containing '|'
+	//    round-trips cleanly into enrichExternalTableSheets without shifting columns or misreading caption as header.
+	rawMinerU, _ := json.Marshal(map[string]any{
+		"content_list": []map[string]any{
+			{
+				"type":           "table",
+				"table_caption":  []string{"Table 2 | Summary | FY2026"},
+				"table_body":     "<table><tr><th>Metric | Unit</th><th>Notes</th></tr><tr><td>Revenue | USD</td><td>Net | Q1</td></tr></table>",
+				"table_footnote": []string{"Source: Finance | Internal"},
+				"page_idx":       0,
+			},
+		},
+	})
+	parsed, err := parseMinerUResponse(rawMinerU, ports.SourceObject{Filename: "fin.pdf"}, []byte("pdf"))
+	if err != nil {
+		t.Fatalf("parseMinerUResponse: %v", err)
+	}
+	batches := enrichExternalTableSheets(&parsed)
+	if len(batches) != 1 || len(parsed.Sheets) != 1 {
+		t.Fatalf("expected 1 batch and 1 sheet, got batches=%d sheets=%d", len(batches), len(parsed.Sheets))
+	}
+	if len(batches[0].Header) != 2 || batches[0].Header[0] != "Metric | Unit" || batches[0].Header[1] != "Notes" {
+		t.Fatalf("unexpected sheet header: %#v", batches[0].Header)
+	}
+	if len(batches[0].Rows) != 1 || len(batches[0].Rows[0]) != 2 || batches[0].Rows[0][0] != "Revenue | USD" || batches[0].Rows[0][1] != "Net | Q1" {
+		t.Fatalf("unexpected sheet rows: %#v", batches[0].Rows)
+	}
+
+	// 3. Caption that is itself outer-pipe-framed before a real Markdown table is still skipped via separator anchoring.
+	framedCaptionMD := "| Caption | Info |\n| Col1 | Col2 |\n| --- | --- |\n| v1 | v2 |"
+	framedRows := parseMarkdownTableRows(framedCaptionMD)
+	if len(framedRows) != 2 || framedRows[0][0] != "Col1" || framedRows[1][0] != "v1" {
+		t.Fatalf("framed caption leaked into rows: %#v", framedRows)
+	}
+}
+
+func TestTruncateTextPreservesValidUTF8Runes(t *testing.T) {
+	cjk := "中文错误信息测试：解析失败"
+	for limit := 1; limit <= len(cjk)+2; limit++ {
+		out := truncateText(cjk, limit)
+		if len(out) > limit {
+			t.Fatalf("truncateText(limit=%d) len=%d > limit", limit, len(out))
+		}
+		if !utf8.ValidString(out) {
+			t.Fatalf("truncateText(limit=%d) produced invalid UTF-8: %x", limit, []byte(out))
+		}
+	}
+	if got := truncateText("中文测试", 5); got != "中" {
+		t.Fatalf("truncateText(中文测试, 5) = %q, want %q", got, "中")
+	}
+	if got := truncateText("中文测试", 6); got != "中文" {
+		t.Fatalf("truncateText(中文测试, 6) = %q, want %q", got, "中文")
+	}
+	if got := truncateText("😀🚀✅", 5); got != "😀" {
+		t.Fatalf("truncateText(emoji, 5) = %q, want %q", got, "😀")
+	}
+	if got := truncateText("中文", 2); got != "" {
+		t.Fatalf("truncateText(中文, 2) = %q, want empty string", got)
 	}
 }

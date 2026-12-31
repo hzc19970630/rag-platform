@@ -24,6 +24,13 @@ type ObjectStore interface {
 	DeletePrefix(ctx context.Context, prefix string) error
 }
 
+// ReaderObjectStore is an optional extension of ObjectStore that accepts a
+// streaming io.Reader so large single-shot uploads do not need to buffer the
+// entire file in memory.
+type ReaderObjectStore interface {
+	PutReader(ctx context.Context, key string, body io.Reader, sizeBytes int64, contentType string) error
+}
+
 // MultipartPart is one uploaded part of an incomplete object.
 type MultipartPart = ports.MultipartPart
 

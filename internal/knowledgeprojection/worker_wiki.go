@@ -144,11 +144,13 @@ func (s *Service) collect(ctx context.Context, run *models.ProjectionRun) error 
 	if err != nil {
 		return err
 	}
-	return s.db.WithContext(ctx).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
-		"source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
-		"model": s.generator.Model(), "prompt_version": s.generator.PromptVersion(),
-		"error_code": "", "error_message": "", "updated_at": time.Now(),
-	}).Error
+	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
+			"model": s.generator.Model(), "prompt_version": s.generator.PromptVersion(),
+			"error_code": "", "error_message": "", "updated_at": time.Now(),
+		}).Error
+	})
 }
 
 func (s *Service) generate(ctx context.Context, run *models.ProjectionRun) error {
@@ -177,10 +179,12 @@ func (s *Service) generate(ctx context.Context, run *models.ProjectionRun) error
 			return err
 		}
 	}
-	return s.db.WithContext(ctx).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
-		"acl_version": knowledgeBase.ACLVersion, "model": s.generator.Model(), "prompt_version": s.generator.PromptVersion(),
-		"error_code": "", "error_message": "", "updated_at": now,
-	}).Error
+	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"acl_version": knowledgeBase.ACLVersion, "model": s.generator.Model(), "prompt_version": s.generator.PromptVersion(),
+			"error_code": "", "error_message": "", "updated_at": now,
+		}).Error
+	})
 }
 
 func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun) error {
@@ -210,10 +214,12 @@ func (s *Service) finalize(ctx context.Context, run *models.ProjectionRun) error
 	if _, err := s.buildGeneration(ctx, run, knowledgeBase, sourceHash); err != nil {
 		return err
 	}
-	return s.db.WithContext(ctx).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
-		"status": ProjectionReady, "source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
-		"completed_at": &now, "error_code": "", "error_message": "", "updated_at": now,
-	}).Error
+	return tenantdb.InTx(ctx, s.db, run.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, run.TenantID).Model(&models.ProjectionRun{}).Where("id = ?", run.ID).Updates(map[string]any{
+			"status": ProjectionReady, "source_hash": sourceHash, "acl_version": knowledgeBase.ACLVersion,
+			"completed_at": &now, "error_code": "", "error_message": "", "updated_at": now,
+		}).Error
+	})
 }
 
 func (s *Service) persistPage(ctx context.Context, run *models.ProjectionRun, knowledgeBase models.KnowledgeBase, page GeneratedPage, now time.Time) error {
@@ -229,9 +235,9 @@ func (s *Service) persistPage(ctx context.Context, run *models.ProjectionRun, kn
 	if err != nil {
 		return fmt.Errorf("encode wiki blocks: %w", err)
 	}
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	return tenantdb.InTx(ctx, s.db, knowledgeBase.TenantID, func(tx *gorm.DB) error {
 		var existing models.WikiPage
-		lookupErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		lookupErr := tenantdb.MustScoped(tx, knowledgeBase.TenantID).Clauses(clause.Locking{Strength: "UPDATE"}).
 			Where("knowledge_base_id = ? AND page_type = ? AND slug = ?", knowledgeBase.ID, page.PageType, page.Slug).
 			First(&existing).Error
 		if lookupErr != nil && !errors.Is(lookupErr, gorm.ErrRecordNotFound) {

@@ -199,6 +199,10 @@ func beginWriteOperationTx(tx *gorm.DB) {
 		return
 	}
 	if inTransaction(tx) {
+		if boundTenant := TxTenantFrom(tx.Statement.Context); boundTenant != "" && boundTenant != tenantID {
+			_ = tx.AddError(fmt.Errorf("%w: active transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, boundTenant, tenantID))
+			return
+		}
 		// If GORM's own BeginTransaction started a transaction or a caller opened
 		// db.Transaction directly without InTx/BeginRequestTx, ensure app.tenant_id
 		// is bound on the active connection before SQL runs.
@@ -225,6 +229,10 @@ func beginOperationTx(tx *gorm.DB) {
 		return
 	}
 	if inTransaction(tx) {
+		if boundTenant := TxTenantFrom(tx.Statement.Context); boundTenant != "" && boundTenant != tenantID {
+			_ = tx.AddError(fmt.Errorf("%w: active transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, boundTenant, tenantID))
+			return
+		}
 		// Symmetrically with beginWriteOperationTx, ensure raw db.Transaction(...)
 		// blocks without InTx/BeginRequestTx still bind app.tenant_id before reads.
 		if TxTenantFrom(tx.Statement.Context) != tenantID {
@@ -253,6 +261,10 @@ func beginRowOperationTx(tx *gorm.DB) {
 		return
 	}
 	if inTransaction(tx) {
+		if boundTenant := TxTenantFrom(tx.Statement.Context); boundTenant != "" && boundTenant != tenantID {
+			_ = tx.AddError(fmt.Errorf("%w: active transaction is scoped to %q, cannot switch to %q", ErrTenantScopeMismatch, boundTenant, tenantID))
+			return
+		}
 		if TxTenantFrom(tx.Statement.Context) != tenantID {
 			if err := execTenantContext(tx.Statement.Context, tx.Statement.ConnPool, tenantID); err != nil {
 				_ = tx.AddError(err)

@@ -25,6 +25,8 @@ const (
 	StageQuery  = "query"
 	StageOutput = "output"
 
+	MaxDryRunSampleBytes = 256 * 1024
+
 	cacheTTL = 30 * time.Second
 )
 
@@ -287,6 +289,9 @@ func (s *Service) DeletePolicy(ctx context.Context, principal authz.Principal, i
 func (s *Service) DryRun(ctx context.Context, principal authz.Principal, kbID, sample string, candidate *PolicySpec) (Result, error) {
 	if err := s.requireAdmin(ctx, principal); err != nil {
 		return Result{}, err
+	}
+	if len(sample) > MaxDryRunSampleBytes {
+		return Result{}, apperror.Invalidf("sample exceeds maximum size of %d bytes", MaxDryRunSampleBytes)
 	}
 	var engine *Engine
 	if candidate != nil {

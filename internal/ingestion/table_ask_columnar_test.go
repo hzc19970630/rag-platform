@@ -59,7 +59,7 @@ func TestCompileColumnarPlan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile sum: %v", err)
 	}
-	if !strings.Contains(compiled.SQL, `SUM(TRY_CAST("数量" AS DOUBLE))`) || !strings.Contains(compiled.SQL, `CAST("客户" AS VARCHAR) = ?`) {
+	if !strings.Contains(compiled.SQL, "SUM("+numericSQL(`"数量"`)+")") || !strings.Contains(compiled.SQL, `CAST("客户" AS VARCHAR) = ?`) {
 		t.Fatalf("sum sql = %s", compiled.SQL)
 	}
 	if len(compiled.Params) != 1 || compiled.Params[0] != "张三" || compiled.Limit != 1 {
@@ -180,7 +180,7 @@ func TestCompileColumnarPlanWhitespaceDuplicateAndOrderBy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile whitespace column: %v", err)
 	}
-	if !strings.Contains(sumPlan.SQL, `SUM(TRY_CAST("金额" AS DOUBLE))`) {
+	if !strings.Contains(sumPlan.SQL, "SUM("+numericSQL(`"金额"`)+")") {
 		t.Fatalf("sum sql = %s", sumPlan.SQL)
 	}
 
@@ -191,7 +191,7 @@ func TestCompileColumnarPlanWhitespaceDuplicateAndOrderBy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile duplicate column: %v", err)
 	}
-	if !strings.Contains(dupPlan.SQL, `SUM(TRY_CAST("金额_2" AS DOUBLE))`) {
+	if !strings.Contains(dupPlan.SQL, "SUM("+numericSQL(`"金额_2"`)+")") {
 		t.Fatalf("dup sql = %s", dupPlan.SQL)
 	}
 
@@ -202,7 +202,7 @@ func TestCompileColumnarPlanWhitespaceDuplicateAndOrderBy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile reserved header column: %v", err)
 	}
-	if !strings.Contains(reservedPlan.SQL, `MAX(TRY_CAST("__row_number_2" AS DOUBLE))`) {
+	if !strings.Contains(reservedPlan.SQL, "MAX("+numericSQL(`"__row_number_2"`)+")") {
 		t.Fatalf("reserved sql = %s", reservedPlan.SQL)
 	}
 
@@ -213,7 +213,7 @@ func TestCompileColumnarPlanWhitespaceDuplicateAndOrderBy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile top with whitespace orderBy: %v", err)
 	}
-	if !strings.Contains(topPlan.SQL, `ORDER BY TRY_CAST("排名" AS DOUBLE) DESC`) {
+	if !strings.Contains(topPlan.SQL, "ORDER BY "+numericSQL(`"排名"`)+" DESC") {
 		t.Fatalf("top sql dropped OrderBy: %s", topPlan.SQL)
 	}
 
@@ -246,7 +246,7 @@ func TestCompileColumnarPlanGroupByDateRangeAndOffset(t *testing.T) {
 		t.Fatalf("compile grouped plan: %v", err)
 	}
 	wantFragments := []string{
-		`SELECT "部门", "地区", SUM(TRY_CAST("营收" AS DOUBLE)) AS metric_value, COUNT(*) AS row_count FROM t WHERE`,
+		`SELECT "部门", "地区", SUM(` + numericSQL(`"营收"`) + `) AS metric_value, COUNT(*) AS row_count FROM t WHERE`,
 		`TRY_CAST(CAST("下单日期" AS VARCHAR) AS DATE) >= CAST(? AS DATE)`,
 		`TRY_CAST(CAST("下单日期" AS VARCHAR) AS TIMESTAMP) <= CAST(? AS TIMESTAMP)`,
 		`GROUP BY "部门", "地区"`,
@@ -314,5 +314,49 @@ func TestCompileColumnarPlanGroupByDateRangeAndOffset(t *testing.T) {
 		if _, err := compileColumnarPlan(header, bad); err == nil {
 			t.Fatalf("badPlans[%d] unexpectedly compiled: %+v", i, bad)
 		}
+	}
+}
+
+func TestColumnarNumericCleaningAndKeywordParamBudget(t *testing.T) {
+	header := []string{"订单号", "客户", "金额"}
+
+	// 1. Numeric range filters and aggregates clean currency/commas/percents via REGEXP_REPLACE.
+	whereSQL, whereParams, err := columnarWhere(header, []TableFilter{
+		{Column: "金额", Op: "gte", Value: "100"},
+	})
+	if err != nil {
+		t.Fatalf("columnarWhere: %v", err)
+	}
+	if !strings.Contains(whereSQL, "REGEXP_REPLACE") || !strings.Contains(whereSQL, "TRY_CAST") || len(whereParams) != 1 {
+		t.Fatalf("unexpected numeric range filter SQL: %q params=%v", whereSQL, whereParams)
+	}
+
+	// 2. lookupColumnar caps keyword tokens so len(filters) + 2*len(keywords) never exceeds maxTableSQLParams (32).
+	service, reader := newTableSQLFixture(t, nil)
+	filters := make([]TableFilter, 0, 26)
+	for i := 0; i < 26; i++ {
+		filters = append(filters, TableFilter{Column: "客户", Op: "ne", Value: "noise"})
+	}
+	// Rich question producing >8 tokens.
+	question := "find alpha beta gamma delta epsilon zeta eta theta iota kappa lambda"
+	res, err := service.AskTable(context.Background(), ownerPrincipal(), "kb-a", TableAskInput{
+		Question: question,
+		AssetID:  "asset-orders",
+		Filters:  filters,
+	})
+	if err != nil {
+		t.Fatalf("AskTable with 26 filters + many keywords must succeed within 32-param cap, got: %v", err)
+	}
+	if res.AssetID != "asset-orders" || len(reader.calls) == 0 {
+		t.Fatalf("unexpected result: %+v calls=%d", res, len(reader.calls))
+	}
+	// Directly verify columnarKeywordClauseWithLimit respects exact cap.
+	_, kwParams, _, scoreParams := columnarKeywordClauseWithLimit(header, question, 3)
+	if len(kwParams) != 3 || len(scoreParams) != 3 {
+		t.Fatalf("expected 3+3 keyword params, got %d+%d", len(kwParams), len(scoreParams))
+	}
+	w0, p0, o0, sp0 := columnarKeywordClauseWithLimit(header, question, 0)
+	if w0 != "" || len(p0) != 0 || o0 != "" || len(sp0) != 0 {
+		t.Fatalf("expected empty clause for maxTokens=0, got %q %v %q %v", w0, p0, o0, sp0)
 	}
 }

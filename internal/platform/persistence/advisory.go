@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,17 +79,27 @@ func LockResourceXact(tx *gorm.DB, key string, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = DefaultXactLockTimeout
 	}
+	var prevLockTimeout string
+	havePrevLockTimeout := false
+	if err := tx.Raw("SELECT current_setting('lock_timeout', true)").Scan(&prevLockTimeout).Error; err == nil && strings.TrimSpace(prevLockTimeout) != "" {
+		havePrevLockTimeout = true
+	}
 	// SET does not accept bind parameters; set_config with local=true is the
 	// parameterized equivalent scoped to this transaction.
 	if err := tx.Exec("SELECT set_config('lock_timeout', ?, true)", fmt.Sprintf("%dms", timeout.Milliseconds())).Error; err != nil {
 		return fmt.Errorf("set lock timeout: %w", err)
 	}
-	if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", key).Error; err != nil {
+	if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", key).Error; err != nil {
 		var state interface{ SQLState() string }
 		if errors.As(err, &state) && state.SQLState() == "55P03" {
 			return fmt.Errorf("resource_busy: %w", apperror.ErrConflict)
 		}
 		return fmt.Errorf("acquire resource lock: %w", err)
+	}
+	if havePrevLockTimeout {
+		if err := tx.Exec("SELECT set_config('lock_timeout', ?, true)", prevLockTimeout).Error; err != nil {
+			return fmt.Errorf("restore lock timeout: %w", err)
+		}
 	}
 	return nil
 }

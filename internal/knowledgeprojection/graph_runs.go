@@ -9,6 +9,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/relationstore"
+	"gorm.io/gorm"
 )
 
 // graph_runs.go owns this slice of the service. Behavior and external contracts are
@@ -34,14 +35,21 @@ func (s *Service) ListRelationRuns(ctx context.Context, principal authz.Principa
 // GetGraphRun returns the relation run detail with its current snapshot.
 func (s *Service) GetGraphRun(ctx context.Context, principal authz.Principal, runID string) (GraphRunDetail, error) {
 	var run models.ProjectionRun
-	if err := s.db.WithContext(ctx).First(&run, "id = ? AND tenant_id = ? AND projection_type = ?", runID, principal.TenantID, ProjectionTypeRelation).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, principal.TenantID).First(&run, "id = ? AND projection_type = ?", runID, ProjectionTypeRelation).Error
+	}); err != nil {
 		return GraphRunDetail{}, apperror.ErrNotFound
 	}
 	if _, err := s.authorize(ctx, principal, run.KnowledgeBaseID, "read"); err != nil {
 		return GraphRunDetail{}, err
 	}
 	var stages []models.ProjectionStageRun
-	if err := s.db.WithContext(ctx).Where("projection_run_id = ?", run.ID).Order("id").Find(&stages).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.SetContext(tx, principal.TenantID); err != nil {
+			return err
+		}
+		return tx.Where("projection_run_id = ?", run.ID).Order("id").Find(&stages).Error
+	}); err != nil {
 		return GraphRunDetail{}, err
 	}
 	detail := GraphRunDetail{Run: run, Stages: stages}

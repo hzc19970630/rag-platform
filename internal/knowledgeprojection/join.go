@@ -273,13 +273,15 @@ func (s *Service) ensureProjectionState(ctx context.Context, knowledgeBase model
 		}
 	}
 	state.UpdatedAt = time.Now()
-	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "tenant_id"}, {Name: "knowledge_base_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"acl_version", "wiki_expected_hash", "wiki_prompt_version", "wiki_model",
-			"relation_expected_hash", "relation_prompt_version", "relation_model", "updated_at",
-		}),
-	}).Create(&state).Error; err != nil {
+	if err := tenantdb.InTx(ctx, s.db, knowledgeBase.TenantID, func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "tenant_id"}, {Name: "knowledge_base_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{
+				"acl_version", "wiki_expected_hash", "wiki_prompt_version", "wiki_model",
+				"relation_expected_hash", "relation_prompt_version", "relation_model", "updated_at",
+			}),
+		}).Create(&state).Error
+	}); err != nil {
 		return models.KnowledgeProjectionState{}, err
 	}
 	return state, nil
@@ -326,7 +328,9 @@ func (s *Service) wikiConfiguration() (string, string, error) {
 
 func (s *Service) loadProjectionState(ctx context.Context, tenantID, knowledgeBaseID string) (models.KnowledgeProjectionState, bool, error) {
 	var state models.KnowledgeProjectionState
-	err := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, knowledgeBaseID).First(&state).Error
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Where("knowledge_base_id = ?", knowledgeBaseID).First(&state).Error
+	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return state, false, nil
 	}
@@ -348,10 +352,12 @@ func (s *Service) upsertWikiExpectedHash(ctx context.Context, knowledgeBase mode
 		TenantID: knowledgeBase.TenantID, KnowledgeBaseID: knowledgeBase.ID, ACLVersion: knowledgeBase.ACLVersion,
 		WikiExpectedHash: hash, WikiPromptVersion: prompt, WikiModel: model, UpdatedAt: time.Now(),
 	}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "knowledge_base_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"wiki_expected_hash", "wiki_prompt_version", "wiki_model", "updated_at"}),
-	}).Create(&state).Error
+	return tenantdb.InTx(ctx, s.db, knowledgeBase.TenantID, func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "knowledge_base_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"wiki_expected_hash", "wiki_prompt_version", "wiki_model", "updated_at"}),
+		}).Create(&state).Error
+	})
 }
 
 func (s *Service) upsertRelationExpectedHash(ctx context.Context, knowledgeBase models.KnowledgeBase, hash string) error {
@@ -363,10 +369,12 @@ func (s *Service) upsertRelationExpectedHash(ctx context.Context, knowledgeBase 
 		TenantID: knowledgeBase.TenantID, KnowledgeBaseID: knowledgeBase.ID, ACLVersion: knowledgeBase.ACLVersion,
 		RelationExpectedHash: hash, RelationPromptVersion: prompt, RelationModel: model, UpdatedAt: time.Now(),
 	}
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "knowledge_base_id"}},
-		DoUpdates: clause.AssignmentColumns([]string{"relation_expected_hash", "relation_prompt_version", "relation_model", "updated_at"}),
-	}).Create(&state).Error
+	return tenantdb.InTx(ctx, s.db, knowledgeBase.TenantID, func(tx *gorm.DB) error {
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "knowledge_base_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"relation_expected_hash", "relation_prompt_version", "relation_model", "updated_at"}),
+		}).Create(&state).Error
+	})
 }
 
 // InvalidateProjectionState drops the cached hashes so the next gated query
@@ -392,8 +400,10 @@ func (s *Service) InvalidateProjectionState(ctx context.Context, tenantID, knowl
 
 func (s *Service) latestRun(ctx context.Context, tenantID, knowledgeBaseID, projectionType string) (*models.ProjectionRun, error) {
 	var run models.ProjectionRun
-	err := s.db.WithContext(ctx).Where("tenant_id = ? AND knowledge_base_id = ? AND projection_type = ?", tenantID, knowledgeBaseID, projectionType).
-		Order("created_at DESC, id DESC").First(&run).Error
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		return tenantdb.MustScoped(tx, tenantID).Where("knowledge_base_id = ? AND projection_type = ?", knowledgeBaseID, projectionType).
+			Order("created_at DESC, id DESC").First(&run).Error
+	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode"
@@ -50,6 +51,7 @@ type KMSOptions struct {
 	Timeout            time.Duration
 	DEKCacheTTL        time.Duration
 	HTTPClient         *http.Client
+	RequireTLS         bool
 	SM2Signer          *cryptoagile.SM2Signer
 	SM2PreviousSigners []*cryptoagile.SM2Signer
 }
@@ -80,6 +82,9 @@ func NewKeyManager(opts KMSOptions) (KeyManager, error) {
 		}
 		if addr == "" || token == "" || key == "" {
 			return nil, fmt.Errorf("vault kms requires KMS_VAULT_ADDR, KMS_VAULT_TOKEN and KMS_VAULT_KEY")
+		}
+		if err := validateKMSEndpointScheme(KMSProviderVault, addr, opts.RequireTLS); err != nil {
+			return nil, err
 		}
 		escapedMount, err := sanitizeVaultMountPath(mount)
 		if err != nil {
@@ -119,6 +124,9 @@ func NewKeyManager(opts KMSOptions) (KeyManager, error) {
 		}
 		if endpoint == "" {
 			return nil, fmt.Errorf("http kms requires KMS_HTTP_ENDPOINT")
+		}
+		if err := validateKMSEndpointScheme(KMSProviderHTTP, endpoint, opts.RequireTLS); err != nil {
+			return nil, err
 		}
 		if !isValidHTTPKMSKeyID(keyID) {
 			return nil, fmt.Errorf("invalid http kms key id %q", keyID)
@@ -173,6 +181,25 @@ type kmsStatusError struct {
 
 func (e *kmsStatusError) Error() string {
 	return fmt.Sprintf("%s %s %s returned %d: %s", e.provider, e.method, e.path, e.statusCode, e.body)
+}
+
+func validateKMSEndpointScheme(provider, rawURL string, requireTLS bool) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed == nil || strings.TrimSpace(parsed.Host) == "" {
+		return fmt.Errorf("%s kms endpoint %q is invalid", provider, rawURL)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	switch scheme {
+	case "https":
+		return nil
+	case "http":
+		if requireTLS {
+			return fmt.Errorf("%s kms endpoint must use https:// when RequireTLS is enabled", provider)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s kms endpoint has unsupported scheme %q (expected https or http)", provider, parsed.Scheme)
+	}
 }
 
 func cloneNoRedirectHTTPClient(base *http.Client, timeout time.Duration) *http.Client {

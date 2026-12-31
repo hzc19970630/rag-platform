@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/metrics"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -44,15 +45,60 @@ type WeightedFusionStrategy interface {
 // failing channel is dropped while the others may still ground the answer;
 // every attempted channel failing fails the query.
 type PlanExecutor struct {
-	channels map[string]RecallChannel
-	fusions  map[string]FusionStrategy
-	metrics  metrics.Recorder
+	channels              map[string]RecallChannel
+	fusions               map[string]FusionStrategy
+	metrics               metrics.Recorder
+	mu                    sync.RWMutex
+	channelTimeouts       map[string]time.Duration
+	defaultChannelTimeout time.Duration
 }
 
 // SetMetrics attaches an optional metrics recorder for degraded recall channel
 // observability. Passing nil disables metric emission.
 func (e *PlanExecutor) SetMetrics(recorder metrics.Recorder) {
 	e.metrics = recorder
+}
+
+// SetChannelTimeout configures an optional soft timeout for a specific recall
+// channel (such as "wiki" or "relation"). When a slow channel exceeds its soft
+// timeout while the parent request context is still active, it degrades
+// gracefully instead of aborting succeeded channels. Zero or negative disables.
+func (e *PlanExecutor) SetChannelTimeout(channel string, timeout time.Duration) {
+	name := strings.ToLower(strings.TrimSpace(channel))
+	if name == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.channelTimeouts == nil {
+		e.channelTimeouts = make(map[string]time.Duration)
+	}
+	if timeout <= 0 {
+		delete(e.channelTimeouts, name)
+		return
+	}
+	e.channelTimeouts[name] = timeout
+}
+
+// SetDefaultChannelTimeout configures an optional default soft timeout for any
+// recall channel without a channel-specific override. Zero or negative disables.
+func (e *PlanExecutor) SetDefaultChannelTimeout(timeout time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if timeout <= 0 {
+		e.defaultChannelTimeout = 0
+		return
+	}
+	e.defaultChannelTimeout = timeout
+}
+
+func (e *PlanExecutor) channelTimeoutFor(channel string) time.Duration {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if t, ok := e.channelTimeouts[strings.ToLower(channel)]; ok && t > 0 {
+		return t
+	}
+	return e.defaultChannelTimeout
 }
 
 func NewPlanExecutor(channels []RecallChannel, fusions []FusionStrategy) *PlanExecutor {
@@ -98,17 +144,53 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 		failures  []channelFailure
 		attempted int
 	)
+	// A request transaction pins one driver connection, and that connection
+	// cannot execute two statements at once. Channels run one after another in
+	// that mode; without it they stay parallel.
+	serialized := tenantdb.RequestTxActive(ctx)
 	run := func(channel RecallChannel) {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				panicErr := fmt.Errorf("panic: %v", recovered)
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("%s: %w", channel.Name(), panicErr))
-				failures = append(failures, channelFailure{channel: channel.Name(), err: panicErr})
-				mu.Unlock()
+		channelCtx := ctx
+		var cancel context.CancelFunc
+		timeout := e.channelTimeoutFor(channel.Name())
+		if timeout > 0 {
+			channelCtx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+		var (
+			result []Hit
+			err    error
+		)
+		if timeout > 0 && !serialized {
+			type recallOutcome struct {
+				hits []Hit
+				err  error
 			}
-		}()
-		result, err := channel.Recall(ctx, request, params)
+			done := make(chan recallOutcome, 1)
+			go func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						done <- recallOutcome{err: fmt.Errorf("panic: %v", recovered)}
+					}
+				}()
+				h, callErr := channel.Recall(channelCtx, request, params)
+				done <- recallOutcome{hits: h, err: callErr}
+			}()
+			select {
+			case out := <-done:
+				result, err = out.hits, out.err
+			case <-channelCtx.Done():
+				err = channelCtx.Err()
+			}
+		} else {
+			func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						err = fmt.Errorf("panic: %v", recovered)
+					}
+				}()
+				result, err = channel.Recall(channelCtx, request, params)
+			}()
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
@@ -118,10 +200,6 @@ func (e *PlanExecutor) Execute(ctx context.Context, plan QueryPlan, params Param
 		}
 		hits[channel.Name()] = result
 	}
-	// A request transaction pins one driver connection, and that connection
-	// cannot execute two statements at once. Channels run one after another in
-	// that mode; without it they stay parallel.
-	serialized := tenantdb.RequestTxActive(ctx)
 	for _, name := range selected {
 		channel, ok := e.channels[strings.ToLower(name)]
 		if !ok {
@@ -454,13 +532,46 @@ func (c VectorChannel) Recall(ctx context.Context, request RecallRequest, params
 	if err != nil {
 		return nil, err
 	}
-	perSpace := make([][]Hit, 0, len(groups))
-	for _, group := range groups {
-		hits, err := c.recallSpace(ctx, request, params, group)
-		if err != nil {
-			return nil, err
+	if len(groups) <= 1 || tenantdb.RequestTxActive(ctx) {
+		perSpace := make([][]Hit, 0, len(groups))
+		for _, group := range groups {
+			hits, err := c.recallSpace(ctx, request, params, group)
+			if err != nil {
+				return nil, err
+			}
+			perSpace = append(perSpace, hits)
 		}
-		perSpace = append(perSpace, hits)
+		return interleaveHits(perSpace, params.EmbeddingTopK), nil
+	}
+	perSpace := make([][]Hit, len(groups))
+	spaceErrs := make([]error, len(groups))
+	spaceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	for idx, group := range groups {
+		wg.Add(1)
+		go func(position int, grp vectorSpaceGroup) {
+			defer wg.Done()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					spaceErrs[position] = fmt.Errorf("vector space recall panic: %v", recovered)
+					cancel()
+				}
+			}()
+			hits, callErr := c.recallSpace(spaceCtx, request, params, grp)
+			if callErr != nil {
+				spaceErrs[position] = callErr
+				cancel()
+				return
+			}
+			perSpace[position] = hits
+		}(idx, group)
+	}
+	wg.Wait()
+	for _, spaceErr := range spaceErrs {
+		if spaceErr != nil {
+			return nil, spaceErr
+		}
 	}
 	return interleaveHits(perSpace, params.EmbeddingTopK), nil
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -595,5 +596,123 @@ func TestEDiscoveryAuditJSONLIncludesChainFieldsAndTruncationFlags(t *testing.T)
 	}
 	if fullView.ScopeDeclaration["truncated"] != false || fullView.ScopeDeclaration["documentsTruncated"] != false || fullView.ScopeDeclaration["auditEventsTruncated"] != false {
 		t.Fatalf("expected non-truncated flags=false, got %+v", fullView.ScopeDeclaration)
+	}
+}
+
+func TestRequireExplicitDownloadSigningKeyAndTempZipPermissions(t *testing.T) {
+	f := newHoldFixture(t)
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	// 1. NewServiceChecked fails closed when RequireExplicitDownloadSigningKey=true and key is empty.
+	if svc, err := NewServiceChecked(f.db, f.authz, f.objects, f.pub, Options{
+		RequireExplicitDownloadSigningKey: true,
+		DownloadSigningKey:                "   ",
+	}); svc != nil || !errors.Is(err, ErrDownloadSigningKeyRequired) {
+		t.Fatalf("NewServiceChecked(empty key, required=true) = (%v, %v), want (nil, ErrDownloadSigningKeyRequired)", svc, err)
+	}
+	if svc, err := NewServiceChecked(f.db, f.authz, f.objects, f.pub, Options{
+		RequireExplicitDownloadSigningKey: true,
+		DownloadSigningKey:                "explicit-shared-signing-key",
+	}); err != nil || svc == nil || svc.SigningKeyError() != nil {
+		t.Fatalf("NewServiceChecked(explicit key) = (%v, %v)", svc, err)
+	}
+
+	// 2. NewService with RequireExplicitDownloadSigningKey=true and empty key MUST NOT
+	//    synthesize a random per-replica key, and must fail closed on download link issue/verify.
+	failClosedSvc := NewService(f.db, f.authz, f.objects, f.pub, Options{
+		RequireExplicitDownloadSigningKey: true,
+	})
+	failClosedSvc.now = func() time.Time { return f.now }
+	if !errors.Is(failClosedSvc.SigningKeyError(), ErrDownloadSigningKeyRequired) {
+		t.Fatalf("SigningKeyError() = %v, want ErrDownloadSigningKeyRequired", failClosedSvc.SigningKeyError())
+	}
+	if len(failClosedSvc.signingKey) != 0 {
+		t.Fatalf("expected empty signingKey when RequireExplicitDownloadSigningKey=true without key, got len=%d", len(failClosedSvc.signingKey))
+	}
+
+	exp, err := f.service.CreateExport(ctx, ownerA, CreateExportInput{KnowledgeBaseID: "kb-a"})
+	if err != nil {
+		t.Fatalf("CreateExport: %v", err)
+	}
+	if err := f.service.ProcessExport(ctx, "tenant-a", exp.ID); err != nil {
+		t.Fatalf("ProcessExport: %v", err)
+	}
+	if _, err := failClosedSvc.IssueDownloadLink(ctx, ownerA, exp.ID); !errors.Is(err, ErrDownloadSigningKeyRequired) {
+		t.Fatalf("IssueDownloadLink without required signing key = %v, want ErrDownloadSigningKeyRequired", err)
+	}
+	if _, err := failClosedSvc.OpenExportDownload(ctx, ownerA, exp.ID, "a.b"); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("OpenExportDownload without required signing key = %v, want ErrForbidden", err)
+	}
+
+	// 3. Temp ZIP file created by newZipBundleBuilder enforces 0600 permissions and cleans up.
+	zb, err := newZipBundleBuilder(f.now)
+	if err != nil {
+		t.Fatalf("newZipBundleBuilder: %v", err)
+	}
+	tmpPath := zb.path
+	info, err := os.Stat(tmpPath)
+	if err != nil {
+		zb.cleanup()
+		t.Fatalf("stat temp zip: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		zb.cleanup()
+		t.Fatalf("temp zip mode = %04o, want 0600", info.Mode().Perm())
+	}
+	zb.cleanup()
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("temp zip %s was not cleaned up: %v", tmpPath, err)
+	}
+}
+
+func TestGuardedObjectStorePutReaderForwardsFallsBackAndEnforcesLegalHold(t *testing.T) {
+	f := newHoldFixture(t)
+	ctx := context.Background()
+	ownerA := p("tenant-a", "owner-a", "session")
+
+	if _, err := f.service.CreateHold(ctx, ownerA, CreateHoldInput{
+		ScopeType:  ScopeKnowledgeBase,
+		ScopeID:    "kb-a",
+		CaseNumber: "CASE-PUTREADER-1",
+		Reason:     "Verify PutReader streaming and overwrite guard",
+		Custodian:  "owner-a",
+	}); err != nil {
+		t.Fatalf("CreateHold: %v", err)
+	}
+
+	// 1. Inner implementing PutReader receives streaming calls directly.
+	streamingInner := &failingDeleteObjectStore{memoryObjectStore: f.objects}
+	guardedStreaming := NewGuardedObjectStore(streamingInner, f.service)
+
+	newKey := "tenants/tenant-a/knowledge-bases/kb-a/documents/doc-stream/versions/v1/source/doc.txt"
+	body := []byte("brand new streamed evidence")
+	if err := guardedStreaming.PutReader(ctx, newKey, bytes.NewReader(body), int64(len(body)), "text/plain"); err != nil {
+		t.Fatalf("PutReader initial write failed: %v", err)
+	}
+	if streamingInner.streamCalls != 1 {
+		t.Fatalf("expected PutReader to forward to inner PutReader, got streamCalls=%d", streamingInner.streamCalls)
+	}
+	if got, err := f.objects.Get(ctx, newKey); err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("stored bytes = (%q, %v), want %q", string(got), err, string(body))
+	}
+
+	// Overwriting an existing held object via PutReader must fail closed without invoking inner.
+	if err := guardedStreaming.PutReader(ctx, newKey, bytes.NewReader([]byte("tampered")), 8, "text/plain"); !errors.Is(err, apperror.ErrLegalHoldActive) {
+		t.Fatalf("PutReader overwrite of held key = %v, want ErrLegalHoldActive", err)
+	}
+	if streamingInner.streamCalls != 1 {
+		t.Fatalf("blocked PutReader must not call inner PutReader, got streamCalls=%d", streamingInner.streamCalls)
+	}
+
+	// 2. Inner without PutReader falls back cleanly to Put.
+	guardedFallback := NewGuardedObjectStore(f.objects, f.service)
+	fbKey := "tenants/tenant-b/knowledge-bases/kb-b/documents/doc-fb/versions/v1/source/fb.txt"
+	fbBody := []byte("fallback put bytes")
+	if err := guardedFallback.PutReader(ctx, fbKey, bytes.NewReader(fbBody), int64(len(fbBody)), "text/plain"); err != nil {
+		t.Fatalf("PutReader fallback failed: %v", err)
+	}
+	if got, err := f.objects.Get(ctx, fbKey); err != nil || !bytes.Equal(got, fbBody) {
+		t.Fatalf("fallback stored bytes = (%q, %v), want %q", string(got), err, string(fbBody))
 	}
 }

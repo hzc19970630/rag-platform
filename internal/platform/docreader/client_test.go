@@ -280,3 +280,24 @@ func TestParseBlocksStreamNilOnRowsAndCallbacks(t *testing.T) {
 		t.Fatalf("callbacks: rows=%d ocr=%d blocks=%d", gotRows, gotOCR, len(res.Blocks))
 	}
 }
+
+func TestNormalizeTargetForK8sRoundRobin(t *testing.T) {
+	cases := map[string]string{
+		"docreader-headless:50051":                 "dns:///docreader-headless:50051",
+		"127.0.0.1:50051":                          "dns:///127.0.0.1:50051",
+		"[::1]:50051":                              "dns:///[::1]:50051",
+		"  docreader.rag.svc.cluster.local:50051 ": "dns:///docreader.rag.svc.cluster.local:50051",
+		"dns:///docreader:50051":                   "dns:///docreader:50051",
+		"dns:docreader:50051":                      "dns:docreader:50051",
+		"passthrough:///docreader:50051":           "passthrough:///docreader:50051",
+		"unix:///tmp/docreader.sock":               "unix:///tmp/docreader.sock",
+		"unix:/tmp/docreader.sock":                 "unix:/tmp/docreader.sock",
+		"ipv4:10.0.0.1:50051,10.0.0.2:50051":       "ipv4:10.0.0.1:50051,10.0.0.2:50051",
+		"":                                         "",
+	}
+	for input, want := range cases {
+		if got := normalizeTarget(input); got != want {
+			t.Fatalf("normalizeTarget(%q) = %q, want %q", input, got, want)
+		}
+	}
+}

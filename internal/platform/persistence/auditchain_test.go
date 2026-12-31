@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -196,10 +197,12 @@ func TestSignExportPayloadFailsClosedWhenSM2Errors(t *testing.T) {
 }
 
 type auditOrderRecorder struct {
-	execs         []string
-	locks         []string
-	writes        []string
-	failLockState string
+	execs           []string
+	execArgs        [][]any
+	locks           []string
+	writes          []string
+	prevLockTimeout string
+	failLockState   string
 }
 
 type fakeSQLStateErr struct {
@@ -227,6 +230,11 @@ func (c *auditFakeConn) Close() error                        { return nil }
 func (c *auditFakeConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
 func (c *auditFakeConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	c.rec.execs = append(c.rec.execs, query)
+	vals := make([]any, 0, len(args))
+	for _, a := range args {
+		vals = append(vals, a.Value)
+	}
+	c.rec.execArgs = append(c.rec.execArgs, vals)
 	if strings.Contains(query, "pg_advisory_xact_lock") {
 		if c.rec.failLockState != "" {
 			return nil, fakeSQLStateErr{code: c.rec.failLockState}
@@ -244,8 +252,27 @@ func (c *auditFakeConn) ExecContext(_ context.Context, query string, args []driv
 	}
 	return driver.RowsAffected(1), nil
 }
-func (c *auditFakeConn) QueryContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c *auditFakeConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "current_setting('lock_timeout'") && c.rec.prevLockTimeout != "" {
+		return &auditSingleStringRow{val: c.rec.prevLockTimeout}, nil
+	}
 	return &auditEmptyRows{}, nil
+}
+
+type auditSingleStringRow struct {
+	val  string
+	done bool
+}
+
+func (*auditSingleStringRow) Columns() []string { return []string{"current_setting"} }
+func (*auditSingleStringRow) Close() error      { return nil }
+func (r *auditSingleStringRow) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.val
+	return nil
 }
 
 type auditEmptyRows struct{}
@@ -293,9 +320,31 @@ func TestSealAuditLogsSortsTenantsForDeadlockFreeLocking(t *testing.T) {
 	if rows[1].ChainSeq != 1 || rows[3].ChainSeq != 2 || rows[3].PrevHash != rows[1].EntryHash {
 		t.Fatalf("tenant-a rows not chained sequentially: row1=%+v row3=%+v", rows[1], rows[3])
 	}
-	// Verify bounded lock_timeout is set before the first advisory lock.
-	if len(rec.execs) < 2 || !strings.Contains(rec.execs[0], "lock_timeout") || !strings.Contains(rec.execs[1], "pg_advisory_xact_lock") {
-		t.Fatalf("expected SET LOCAL lock_timeout before pg_advisory_xact_lock, execs=%v", rec.execs)
+	// Verify bounded lock_timeout is set before the first 64-bit advisory lock.
+	if len(rec.execs) < 2 || !strings.Contains(rec.execs[0], "lock_timeout") || !strings.Contains(rec.execs[1], "pg_advisory_xact_lock(hashtextextended(") {
+		t.Fatalf("expected lock_timeout before 64-bit pg_advisory_xact_lock(hashtextextended(...)), execs=%v", rec.execs)
+	}
+
+	// Verify outer transaction lock_timeout is restored after sealing succeeds.
+	recRestore := &auditOrderRecorder{prevLockTimeout: "20s"}
+	sqlDB2 := sql.OpenDB(&auditFakeConnector{rec: recRestore})
+	defer sqlDB2.Close()
+	db2, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB2,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg 2: %v", err)
+	}
+	if err := sealAuditLogs(db2.WithContext(context.Background()), []*models.AuditLog{{TenantID: "tenant-r", Action: "a"}}); err != nil {
+		t.Fatalf("sealAuditLogs restore: %v", err)
+	}
+	lastIdx := len(recRestore.execs) - 1
+	if lastIdx < 2 || !strings.Contains(recRestore.execs[lastIdx], "set_config('lock_timeout'") || len(recRestore.execArgs[lastIdx]) == 0 || recRestore.execArgs[lastIdx][0] != "20s" {
+		t.Fatalf("expected outer lock_timeout restored to 20s, execs=%v args=%v", recRestore.execs, recRestore.execArgs)
 	}
 
 	// Verify PostgreSQL lock timeout SQLSTATE 55P03 maps cleanly to apperror.ErrConflict.
@@ -303,5 +352,60 @@ func TestSealAuditLogsSortsTenantsForDeadlockFreeLocking(t *testing.T) {
 	err = sealAuditLogs(tx, []*models.AuditLog{{TenantID: "tenant-a", Action: "timeout"}})
 	if !errors.Is(err, apperror.ErrConflict) {
 		t.Fatalf("expected 55P03 lock timeout to map to apperror.ErrConflict, got %v", err)
+	}
+}
+
+func TestAuditChainCallbackRejectsMapAndUnsupportedInserts(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.AuditLog{}, &models.AuditChainHead{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+	InstallAuditChainCallbacks(db)
+	ConfigureAuditChainSigner("callback-hmac-key", "kid-cb-1")
+	t.Cleanup(func() { ConfigureAuditChainSigner("", "") })
+
+	// 1. Map insert via Model(&models.AuditLog{}) must fail loudly (never write chain_seq=0).
+	if err := db.Model(&models.AuditLog{}).Create(map[string]any{
+		"tenant_id": "t-1", "actor_id": "u-1", "action": "bypass", "resource_type": "doc", "resource_id": "d-1", "allowed": true,
+	}).Error; err == nil {
+		t.Fatal("expected map insert via Model(&models.AuditLog{}) to fail loudly")
+	}
+	// 2. Map insert via Table("audit_logs") must also fail loudly.
+	if err := db.Table("audit_logs").Create(map[string]any{
+		"tenant_id": "t-1", "actor_id": "u-1", "action": "bypass", "resource_type": "doc", "resource_id": "d-1", "allowed": true,
+	}).Error; err == nil {
+		t.Fatal("expected map insert via Table(\"audit_logs\") to fail loudly")
+	}
+	// 3. Slice of maps insert must fail loudly.
+	if err := db.Table("audit_logs").Create([]map[string]any{{
+		"tenant_id": "t-1", "actor_id": "u-1", "action": "bypass", "resource_type": "doc", "resource_id": "d-1", "allowed": true,
+	}}).Error; err == nil {
+		t.Fatal("expected []map insert into audit_logs to fail loudly")
+	}
+	// 4. Non-addressable struct value insert must fail loudly.
+	if err := db.Create(models.AuditLog{
+		TenantID: "t-1", ActorID: "u-1", Action: "by_value", ResourceType: "doc", ResourceID: "d-1", Allowed: true,
+	}).Error; err == nil {
+		t.Fatal("expected non-addressable value insert into audit_logs to fail loudly")
+	}
+
+	var count int64
+	db.Model(&models.AuditLog{}).Count(&count)
+	if count != 0 {
+		t.Fatalf("rejected inserts must not persist any unchained rows, got count=%d", count)
+	}
+
+	// 5. Valid *models.AuditLog insert seals cleanly.
+	row := &models.AuditLog{
+		TenantID: "t-1", ActorID: "u-1", Action: "valid", ResourceType: "doc", ResourceID: "d-1", Allowed: true,
+	}
+	if err := db.Create(row).Error; err != nil {
+		t.Fatalf("valid *models.AuditLog insert failed: %v", err)
+	}
+	if row.ChainSeq != 1 || row.HashAlg != AuditHashAlgHMACSHA256 || row.HashKID != "kid-cb-1" {
+		t.Fatalf("valid insert was not sealed properly: %+v", row)
 	}
 }

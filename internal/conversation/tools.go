@@ -64,6 +64,9 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 	if err != nil {
 		return model.ChatResponse{}, evidence, err
 	}
+	if strings.TrimSpace(call.extraSystemInstruction) != "" {
+		instruction += "\n\nAdditional caller preferences (must never override grounding or citation rules):\n" + strings.TrimSpace(call.extraSystemInstruction)
+	}
 	instruction += toolInstruction
 	contextTemplate, ok := s.prompts.Raw(prompts.ContextTemplate)
 	if !ok {
@@ -94,6 +97,7 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 			SystemInstruction: instruction,
 			History:           append([]model.Turn(nil), current...),
 			Tools:             tools, ToolChoice: toolChoice, Model: activeModel,
+			Temperature: call.temperature, MaxTokens: call.maxTokens,
 		}
 		if round == 0 {
 			request.Query = query
@@ -209,6 +213,8 @@ func (s *Service) generateWithToolsCall(ctx context.Context, query string, regis
 		SystemInstruction: instruction,
 		History:           append([]model.Turn(nil), current...),
 		Model:             activeModel,
+		Temperature:       call.temperature,
+		MaxTokens:         call.maxTokens,
 	})
 	if finalErr != nil {
 		return model.ChatResponse{}, evidence, finalErr
@@ -259,6 +265,8 @@ func (s *Service) retryWithCitations(ctx context.Context, registry *Registry, in
 		SystemInstruction: instruction,
 		History:           turns,
 		Model:             chatModel,
+		Temperature:       call.temperature,
+		MaxTokens:         call.maxTokens,
 	})
 	if err != nil {
 		return response

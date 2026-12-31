@@ -415,6 +415,11 @@ func TestResolveDevelopmentPrincipal(t *testing.T) {
 	if _, err := service.ResolveDevelopmentPrincipal(ctx, "ghost", "tenant-a"); !errors.Is(err, apperror.ErrForbidden) {
 		t.Fatalf("unknown principal = %v, want forbidden", err)
 	}
+
+	disabled := newIdentityAuthService(t, db, func(options *AuthOptions) { options.DevAuthEnabled = false })
+	if _, err := disabled.ResolveDevelopmentPrincipal(ctx, "owner-a", "tenant-a"); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("ResolveDevelopmentPrincipal with DevAuthEnabled=false = %v, want ErrForbidden", err)
+	}
 }
 
 func TestOIDCBeginAndCompleteWithProvisioning(t *testing.T) {

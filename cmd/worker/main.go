@@ -23,6 +23,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/logging"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
+	"github.com/hzc19970630/rag-platform/internal/platform/outbox"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
 	"github.com/hzc19970630/rag-platform/internal/platform/queue"
 )
@@ -112,8 +113,8 @@ func runWorker() error {
 		return err
 	}
 	logger.Info("embedding_adapter_ready", "source", cfg.Embedding.Source, "model", cfg.Embedding.Model, "dimension", cfg.Embedding.Dimension)
-	chunker := ingestion.NewRuneChunker(ingestion.RuneChunkerOptions{Size: cfg.Chunk.Size, Overlap: cfg.Chunk.Overlap, Markers: cfg.Chunk.Markers, MinSize: cfg.Chunk.MinSize})
-	logger.Info("chunking_policy_ready", "strategy", chunker.Strategy(), "size", cfg.Chunk.Size, "overlap", cfg.Chunk.Overlap, "min_size", cfg.Chunk.MinSize, "markers", len(cfg.Chunk.Markers))
+	chunker, chunkStrategy := buildDefaultChunker(cfg)
+	logger.Info("chunking_policy_ready", "strategy", chunkStrategy, "size", cfg.Chunk.Size, "overlap", cfg.Chunk.Overlap, "min_size", cfg.Chunk.MinSize, "markers", len(cfg.Chunk.Markers))
 	pipeline := ingestion.NewPipelineWorker(application.DB, application.Objects, application.Docreader, embedder, application.Index, chunker, time.Duration(cfg.TaskTimeoutSeconds)*time.Second)
 	pipeline.SetParseTransport(cfg.StreamChunkBytes, time.Duration(cfg.ParseTimeoutSeconds)*time.Second)
 	pipeline.SetEmbeddingBudget(cfg.EmbeddingChunkWarningThreshold, cfg.EmbeddingMaxChunksPerDocument)
@@ -178,13 +179,13 @@ func runWorker() error {
 		}()
 	}
 	startBG(func() {
-		ingestion.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(bgCtx)
+		ingestion.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
 	})
 	startBG(func() {
-		datasource.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(bgCtx)
+		datasource.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
 	})
 	startBG(func() {
-		knowledgeprojection.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).Run(bgCtx)
+		knowledgeprojection.NewOutboxPublisher(application.DB, application.Queue, cfg.Limits.OutboxMaxAttempts, cfg.Limits.OutboxBatchSize).WithMetrics(metricsRegistry).Run(bgCtx)
 	})
 	startBG(func() {
 		runMaintenance(bgCtx, application, cfg, logger, metricsRegistry)
@@ -281,7 +282,32 @@ const (
 	taskHistoryPurgeBatchSize = 200
 	retentionPurgeMaxBatches  = 10
 	maxMaintenanceTickTimeout = 2 * time.Minute
+	maintenanceSubtaskTimeout = 30 * time.Second
 )
+
+// buildDefaultChunker defaults to structure- and token-aware chunking unless
+// the operator explicitly configured legacy rune-window mode via CHUNK_STRATEGY.
+func buildDefaultChunker(cfg config.Config) (ingestion.Chunker, string) {
+	strategy := strings.ToLower(strings.TrimSpace(cfg.Chunk.Strategy))
+	explicitStrategy := cfg.ChunkEnvKeys != nil && cfg.ChunkEnvKeys["strategy"]
+	if strategy == "rune" || (explicitStrategy && strategy == ingestion.StrategyMarkerAwareWindow) {
+		c := ingestion.NewRuneChunker(ingestion.RuneChunkerOptions{
+			Size:    cfg.Chunk.Size,
+			Overlap: cfg.Chunk.Overlap,
+			Markers: cfg.Chunk.Markers,
+			MinSize: cfg.Chunk.MinSize,
+		})
+		return c, c.Strategy()
+	}
+	c := ingestion.NewTokenAwareChunker(ingestion.TokenAwareChunkerOptions{
+		ChunkSize:    cfg.Chunk.Size,
+		OverlapRunes: cfg.Chunk.Overlap,
+		MinRunes:     cfg.Chunk.MinSize,
+		Markers:      cfg.Chunk.Markers,
+		Strategy:     strategy,
+	})
+	return c, c.Strategy()
+}
 
 func maintenanceTickTimeout(interval time.Duration) time.Duration {
 	if interval <= 0 || interval > maxMaintenanceTickTimeout {
@@ -378,15 +404,32 @@ func runMaintenance(ctx context.Context, application *app.Application, cfg confi
 const maintenanceAdvisoryLockKey int64 = 0x7261675F6D61696E
 
 type maintenanceRunner struct {
-	application *app.Application
-	cfg         config.Config
-	logger      *slog.Logger
-	staleAfter  time.Duration
-	gauges      metrics.Gauge
+	application    *app.Application
+	cfg            config.Config
+	logger         *slog.Logger
+	staleAfter     time.Duration
+	subtaskTimeout time.Duration
+	gauges         metrics.Gauge
 
 	lastRetentionPurge map[string]time.Time
 	lastLDAPSync       time.Time
 	projectionCursor   string
+}
+
+func (m *maintenanceRunner) runSubtask(parent context.Context, name string, fn func(context.Context)) {
+	if parent.Err() != nil {
+		return
+	}
+	timeout := m.subtaskTimeout
+	if timeout <= 0 {
+		timeout = maintenanceSubtaskTimeout
+	}
+	subCtx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	fn(subCtx)
+	if errors.Is(subCtx.Err(), context.DeadlineExceeded) && parent.Err() == nil && m.logger != nil {
+		m.logger.Warn("maintenance_subtask_timeout", "subtask", name, "timeout", timeout.String())
+	}
 }
 
 type retentionPurgeTarget struct {
@@ -423,6 +466,7 @@ func (m *maintenanceRunner) collectGauges(ctx context.Context) {
 		return
 	}
 	m.gauges.SetGauge("outbox_backlog", nil, float64(snapshot.OutboxBacklog))
+	m.gauges.SetGauge("outbox_parked", nil, float64(snapshot.OutboxParked))
 	m.gauges.SetGauge("inbox_expired_leases", nil, float64(snapshot.InboxExpiredLeases))
 	m.gauges.SetGauge("projection_pending_runs", nil, float64(snapshot.ProjectionPendingRuns))
 	m.gauges.SetGauge("projection_lag_seconds", nil, snapshot.ProjectionOldestPendingSeconds)
@@ -436,50 +480,71 @@ func (m *maintenanceRunner) collectGauges(ctx context.Context) {
 
 func (m *maintenanceRunner) tick(ctx context.Context) {
 	application, logger := m.application, m.logger
-	if purged, err := application.Ingestion.PurgeExpired(ctx, 50); err != nil {
-		logger.Error("maintenance_purge_failed", "error", err)
-	} else if purged > 0 {
-		logger.Info("maintenance_purge_complete", "purged", purged)
-	}
+	m.runSubtask(ctx, "ingestion_purge_expired", func(subCtx context.Context) {
+		if purged, err := application.Ingestion.PurgeExpired(subCtx, 50); err != nil {
+			logger.Error("maintenance_purge_failed", "error", err)
+		} else if purged > 0 {
+			logger.Info("maintenance_purge_complete", "purged", purged)
+		}
+	})
 	if application.LegalHold != nil {
-		if expiredExports, err := application.LegalHold.ExpireExports(ctx, 50); err != nil {
-			logger.Error("ediscovery_export_expiry_failed", "error", err)
-		} else if expiredExports > 0 {
-			logger.Info("ediscovery_exports_expired", "exports", expiredExports)
-		}
+		m.runSubtask(ctx, "ediscovery_expire_exports", func(subCtx context.Context) {
+			if expiredExports, err := application.LegalHold.ExpireExports(subCtx, 50); err != nil {
+				logger.Error("ediscovery_export_expiry_failed", "error", err)
+			} else if expiredExports > 0 {
+				logger.Info("ediscovery_exports_expired", "exports", expiredExports)
+			}
+		})
 	}
-	if expiredSessions, err := application.Ingestion.ExpireUploadSessions(ctx, time.Now(), 50); err != nil {
-		logger.Error("upload_session_expiry_failed", "error", err)
-	} else if expiredSessions > 0 {
-		logger.Warn("upload_sessions_expired", "sessions", expiredSessions)
-		if m.gauges != nil {
-			m.gauges.SetGauge("upload_sessions_expired_last", nil, float64(expiredSessions))
+	m.runSubtask(ctx, "upload_session_expire", func(subCtx context.Context) {
+		if expiredSessions, err := application.Ingestion.ExpireUploadSessions(subCtx, time.Now(), 50); err != nil {
+			logger.Error("upload_session_expiry_failed", "error", err)
+		} else if expiredSessions > 0 {
+			logger.Warn("upload_sessions_expired", "sessions", expiredSessions)
+			if m.gauges != nil {
+				m.gauges.SetGauge("upload_sessions_expired_last", nil, float64(expiredSessions))
+			}
 		}
-	}
-	m.purgeRetentionTables(ctx)
+	})
+	m.runSubtask(ctx, "retention_purge", func(subCtx context.Context) {
+		m.purgeRetentionTables(subCtx)
+	})
+	m.runSubtask(ctx, "outbox_purge_published", func(subCtx context.Context) {
+		recorder, _ := m.gauges.(metrics.Recorder)
+		purger := outbox.New(outbox.Options{DB: application.DB, Label: "outbox retention", Metrics: recorder})
+		if purged, err := purger.PurgePublished(subCtx, 7*24*time.Hour, 500); err != nil {
+			logger.Error("outbox_purge_published_failed", "error", err)
+		} else if purged > 0 {
+			logger.Info("outbox_purge_published_complete", "rows", purged)
+		}
+	})
 	m.runConnectorAndAnswerSweeps(ctx)
 
 	if application.Embeddings != nil {
-		if requeued, err := application.Embeddings.ReconcileStalled(ctx, 5*time.Minute); err != nil {
-			logger.Error("embedding_migration_reconcile_failed", "error", err)
-		} else if requeued > 0 {
-			logger.Info("embedding_migrations_reconciled", "requeued", requeued)
-		}
+		m.runSubtask(ctx, "embedding_migration_reconcile", func(subCtx context.Context) {
+			if requeued, err := application.Embeddings.ReconcileStalled(subCtx, 5*time.Minute); err != nil {
+				logger.Error("embedding_migration_reconcile_failed", "error", err)
+			} else if requeued > 0 {
+				logger.Info("embedding_migrations_reconciled", "requeued", requeued)
+			}
+		})
 	}
 
-	report, err := application.Ingestion.Reconcile(ctx, m.staleAfter)
-	if err != nil {
-		logger.Error("maintenance_reconcile_failed", "error", err)
-	} else if report.DocumentsRepaired+report.VersionsRepaired+int64(report.StagesRequeued+report.PipelinesCancelled)+report.InboxesExpired+report.DeadLettersResolved > 0 {
-		logger.Info("maintenance_reconcile_complete",
-			"documents_repaired", report.DocumentsRepaired,
-			"versions_repaired", report.VersionsRepaired,
-			"stages_requeued", report.StagesRequeued,
-			"pipelines_cancelled", report.PipelinesCancelled,
-			"inboxes_expired", report.InboxesExpired,
-			"dead_letters_resolved", report.DeadLettersResolved,
-		)
-	}
+	m.runSubtask(ctx, "ingestion_reconcile", func(subCtx context.Context) {
+		report, err := application.Ingestion.Reconcile(subCtx, m.staleAfter)
+		if err != nil {
+			logger.Error("maintenance_reconcile_failed", "error", err)
+		} else if report.DocumentsRepaired+report.VersionsRepaired+int64(report.StagesRequeued+report.PipelinesCancelled)+report.InboxesExpired+report.DeadLettersResolved > 0 {
+			logger.Info("maintenance_reconcile_complete",
+				"documents_repaired", report.DocumentsRepaired,
+				"versions_repaired", report.VersionsRepaired,
+				"stages_requeued", report.StagesRequeued,
+				"pipelines_cancelled", report.PipelinesCancelled,
+				"inboxes_expired", report.InboxesExpired,
+				"dead_letters_resolved", report.DeadLettersResolved,
+			)
+		}
+	})
 	m.runProjectionAndIdentityPasses(ctx)
 }
 
@@ -551,56 +616,72 @@ func (m *maintenanceRunner) purgeRetentionTables(ctx context.Context) {
 }
 
 func (m *maintenanceRunner) runConnectorAndAnswerSweeps(ctx context.Context) {
-	if triggered, err := m.application.DataSources.Maintenance().ScheduleDue(ctx, 20); err != nil {
-		m.logger.Error("connector_schedule_failed", "error", err)
-	} else if triggered > 0 {
-		m.logger.Info("connector_sync_scheduled", "runs", triggered)
-	}
-	if expired, err := m.application.DataSources.Maintenance().ExpireStaleRuns(ctx, time.Now()); err != nil {
-		m.logger.Error("connector_run_expiry_failed", "error", err)
-	} else if expired > 0 {
-		m.logger.Warn("connector_runs_expired", "runs", expired)
-	}
+	m.runSubtask(ctx, "connector_schedule_due", func(subCtx context.Context) {
+		if triggered, err := m.application.DataSources.Maintenance().ScheduleDue(subCtx, 20); err != nil {
+			m.logger.Error("connector_schedule_failed", "error", err)
+		} else if triggered > 0 {
+			m.logger.Info("connector_sync_scheduled", "runs", triggered)
+		}
+	})
+	m.runSubtask(ctx, "connector_expire_stale", func(subCtx context.Context) {
+		if expired, err := m.application.DataSources.Maintenance().ExpireStaleRuns(subCtx, time.Now()); err != nil {
+			m.logger.Error("connector_run_expiry_failed", "error", err)
+		} else if expired > 0 {
+			m.logger.Warn("connector_runs_expired", "runs", expired)
+		}
+	})
 	// An answer job whose worker disappeared must end with a terminal event,
 	// otherwise the HTTP tail (and every reconnect) waits forever.
-	if staleAnswers, err := m.application.Conversation.SweepStaleAnswers(ctx, time.Now(), 100); err != nil {
-		m.logger.Error("answer_job_sweep_failed", "error", err)
-	} else if staleAnswers > 0 {
-		m.logger.Warn("answer_jobs_expired", "jobs", staleAnswers)
-	}
+	m.runSubtask(ctx, "answer_sweep_stale", func(subCtx context.Context) {
+		if staleAnswers, err := m.application.Conversation.SweepStaleAnswers(subCtx, time.Now(), 100); err != nil {
+			m.logger.Error("answer_job_sweep_failed", "error", err)
+		} else if staleAnswers > 0 {
+			m.logger.Warn("answer_jobs_expired", "jobs", staleAnswers)
+		}
+	})
 }
 
 func (m *maintenanceRunner) runProjectionAndIdentityPasses(ctx context.Context) {
-	if scheduled, err := m.application.Projection.SchedulePendingChanges(ctx, 50); err != nil {
-		m.logger.Error("projection_batch_schedule_failed", "error", err)
-	} else if scheduled > 0 {
-		m.logger.Info("projection_batch_scheduled", "runs", scheduled)
-	}
-	if scheduled, nextCursor, err := m.application.Projection.ScheduleMissing(ctx, 20, m.projectionCursor); err != nil {
-		m.logger.Error("projection_schedule_failed", "error", err)
-	} else {
-		m.projectionCursor = nextCursor
-		if scheduled > 0 {
-			m.logger.Info("projection_scheduled", "runs", scheduled)
+	m.runSubtask(ctx, "projection_schedule_pending", func(subCtx context.Context) {
+		if scheduled, err := m.application.Projection.SchedulePendingChanges(subCtx, 50); err != nil {
+			m.logger.Error("projection_batch_schedule_failed", "error", err)
+		} else if scheduled > 0 {
+			m.logger.Info("projection_batch_scheduled", "runs", scheduled)
 		}
-	}
+	})
+	m.runSubtask(ctx, "projection_schedule_missing", func(subCtx context.Context) {
+		if scheduled, nextCursor, err := m.application.Projection.ScheduleMissing(subCtx, 20, m.projectionCursor); err != nil {
+			m.logger.Error("projection_schedule_failed", "error", err)
+		} else {
+			m.projectionCursor = nextCursor
+			if scheduled > 0 {
+				m.logger.Info("projection_scheduled", "runs", scheduled)
+			}
+		}
+	})
 	if m.cfg.Auth.LDAP.Enabled && m.cfg.Auth.LDAP.SyncIntervalSeconds > 0 &&
 		time.Since(m.lastLDAPSync) >= time.Duration(m.cfg.Auth.LDAP.SyncIntervalSeconds)*time.Second {
 		m.lastLDAPSync = time.Now()
-		if result, err := m.application.Identity.SyncLDAP(ctx); err != nil {
-			m.logger.Error("ldap_sync_failed", "error", err)
-		} else {
-			m.logger.Info("ldap_sync_complete", "users", result.Users, "created", result.Created, "updated", result.Updated, "removed", result.Removed)
+		m.runSubtask(ctx, "ldap_sync", func(subCtx context.Context) {
+			if result, err := m.application.Identity.SyncLDAP(subCtx); err != nil {
+				m.logger.Error("ldap_sync_failed", "error", err)
+			} else {
+				m.logger.Info("ldap_sync_complete", "users", result.Users, "created", result.Created, "updated", result.Updated, "removed", result.Removed)
+			}
+		})
+	}
+	m.runSubtask(ctx, "projection_reconcile", func(subCtx context.Context) {
+		if reconciled, err := m.application.Projection.Reconcile(subCtx); err != nil {
+			m.logger.Error("projection_reconcile_failed", "error", err)
+		} else if reconciled > 0 {
+			m.logger.Info("projection_reconciled", "rows", reconciled)
 		}
-	}
-	if reconciled, err := m.application.Projection.Reconcile(ctx); err != nil {
-		m.logger.Error("projection_reconcile_failed", "error", err)
-	} else if reconciled > 0 {
-		m.logger.Info("projection_reconciled", "rows", reconciled)
-	}
-	if purged, err := m.application.Projection.PurgeGenerationCache(ctx, 500); err != nil {
-		m.logger.Error("projection_cache_purge_failed", "error", err)
-	} else if purged > 0 {
-		m.logger.Info("projection_cache_purged", "rows", purged)
-	}
+	})
+	m.runSubtask(ctx, "projection_cache_purge", func(subCtx context.Context) {
+		if purged, err := m.application.Projection.PurgeGenerationCache(subCtx, 500); err != nil {
+			m.logger.Error("projection_cache_purge_failed", "error", err)
+		} else if purged > 0 {
+			m.logger.Info("projection_cache_purged", "rows", purged)
+		}
+	})
 }

@@ -61,64 +61,181 @@ ROW_NUMBER_FIELD = "__row_number"
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 LEADING_COMMENTS = re.compile(r"^(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*", re.S)
 SELECT_STATEMENT = re.compile(r"^(?i:select|with)\b")
-SQL_FORBIDDEN_FUNC_PREFIXES = (
-    "duckdb_",
-    "pragma_",
-    "pg_",
-    "sqlite_",
-    "read_",
-    "parquet_",
-    "iceberg_",
-    "delta_",
-    "http_",
-    "s3_",
-)
-SQL_FORBIDDEN_FUNCS = frozenset({
-    "glob",
-    "range",
-    "generate_series",
-    "repeat",
-    "repeat_row",
-    "bar",
-    "lpad",
-    "rpad",
-    "printf",
-    "format",
-    "bitstring",
-    "bitstring_agg",
-    "string_agg",
-    "group_concat",
-    "listagg",
-    "array_agg",
-    "list_value",
-    "unnest",
-    "levenshtein",
-    "damerau_levenshtein",
-    "regexp_matches",
-    "regexp_full_match",
-    "regexp_extract_all",
-    "which_secret",
-    "list_resize",
-    "array_resize",
-    "current_setting",
-    "set_setting",
-    "current_query",
-    "getvariable",
-    "setvariable",
-    "txid_current",
-    "getenv",
-    "query",
-    "query_table",
-    "sniff_csv",
-    "test_all_types",
-    "test_vector_types",
-    "version",
-    "current_database",
-    "current_catalog",
-    "current_schema",
-    "current_schemas",
-    "checkpoint",
-    "force_checkpoint",
+# Strict allowlist of safe DuckDB scalar, aggregate, date, string, math, and
+# operator functions permitted in user/LLM-generated SQL queries. Any function
+# not in this set (including list, list_string_agg, json_group_array, array_agg,
+# string_agg, group_concat, repeat, lpad, rpad, printf, format, read_*, glob,
+# duckdb_*, pragma_*, etc.) is rejected fail-closed.
+SQL_ALLOWED_FUNCS = frozenset({
+    # Arithmetic, concatenation, and LIKE/ILIKE operator functions
+    "+",
+    "-",
+    "*",
+    "/",
+    "//",
+    "%",
+    "||",
+    "~~",
+    "!~~",
+    "~~*",
+    "!~~*",
+    "like_escape",
+    "not_like_escape",
+    "ilike_escape",
+    "not_ilike_escape",
+    # Safe scalar aggregates (no unbounded list/string concatenation aggregates)
+    "count",
+    "count_star",
+    "sum",
+    "avg",
+    "mean",
+    "min",
+    "max",
+    "median",
+    "mode",
+    "stddev",
+    "stddev_samp",
+    "stddev_pop",
+    "variance",
+    "var_samp",
+    "var_pop",
+    "quantile",
+    "quantile_cont",
+    "quantile_disc",
+    "percentile_cont",
+    "percentile_disc",
+    "any_value",
+    "first",
+    "last",
+    "arg_min",
+    "arg_max",
+    "min_by",
+    "max_by",
+    "bool_and",
+    "bool_or",
+    "product",
+    "approx_count_distinct",
+    # Math functions
+    "abs",
+    "round",
+    "floor",
+    "ceil",
+    "ceiling",
+    "trunc",
+    "mod",
+    "power",
+    "pow",
+    "sqrt",
+    "cbrt",
+    "exp",
+    "ln",
+    "log",
+    "log10",
+    "log2",
+    "sign",
+    "pi",
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "greatest",
+    "least",
+    "isnan",
+    "isinf",
+    "isfinite",
+    # Safe non-amplifying string functions
+    "lower",
+    "lcase",
+    "upper",
+    "ucase",
+    "trim",
+    "btrim",
+    "ltrim",
+    "rtrim",
+    "length",
+    "char_length",
+    "character_length",
+    "octet_length",
+    "substr",
+    "substring",
+    "left",
+    "right",
+    "replace",
+    "regexp_replace",
+    "concat",
+    "concat_ws",
+    "split_part",
+    "instr",
+    "position",
+    "strpos",
+    "starts_with",
+    "prefix",
+    "ends_with",
+    "suffix",
+    "contains",
+    "reverse",
+    "ascii",
+    "initcap",
+    "nullif",
+    "ifnull",
+    "coalesce",
+    # Date/time functions
+    "date_part",
+    "datepart",
+    "date_trunc",
+    "datetrunc",
+    "date_diff",
+    "datediff",
+    "date_add",
+    "date_sub",
+    "extract",
+    "year",
+    "month",
+    "day",
+    "dayofweek",
+    "dow",
+    "isodow",
+    "dayofyear",
+    "doy",
+    "week",
+    "weekofyear",
+    "quarter",
+    "hour",
+    "minute",
+    "second",
+    "millisecond",
+    "microsecond",
+    "epoch",
+    "strftime",
+    "strptime",
+    "make_date",
+    "make_timestamp",
+    "last_day",
+    "age",
+    "to_days",
+    "to_months",
+    "to_years",
+    "to_hours",
+    "to_minutes",
+    "to_seconds",
+    "current_date",
+    "today",
+    # Window / conditional helpers
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "nth_value",
+    "percent_rank",
+    "cume_dist",
+    "if",
 })
 
 _PARSER_LOCK = threading.Lock()
@@ -217,9 +334,9 @@ def _validate_startup_config():
 
 @app.middleware("http")
 async def bearer_auth_middleware(request: Request, call_next):
-    is_healthz = request.method == "GET" and request.url.path == "/healthz"
+    is_health_probe = request.method == "GET" and request.url.path in ("/healthz", "/readyz")
     token = AUTH_TOKEN
-    if not is_healthz:
+    if not is_health_probe:
         if not token and _is_production():
             return JSONResponse(
                 status_code=503,
@@ -443,6 +560,12 @@ def _is_iso_timestamp(value):
         return False
 
 
+def _numeric_sql_expr(col_ref):
+    cleaned = f"REGEXP_REPLACE(CAST({col_ref} AS VARCHAR), '[$,，¥￥€£%元 \\t\\r\\n]+', '', 'g')"
+    signed = f"REGEXP_REPLACE({cleaned}, '^\\(([0-9]+(?:\\.[0-9]+)?)\\)$', '-\\1')"
+    return f"TRY_CAST({signed} AS DOUBLE)"
+
+
 def _sql_filter(col_ref, op, value, column_type):
     op = (op or "").strip().lower()
     value = (value or "").strip()
@@ -457,7 +580,7 @@ def _sql_filter(col_ref, op, value, column_type):
         raise RequestError(400, f"unsupported filter op: {op}")
     sql_op = operators[op]
     if column_type in ("int", "float") and _is_number(value):
-        return f"TRY_CAST({col_ref} AS DOUBLE) {sql_op} ?", float(value)
+        return f"{_numeric_sql_expr(col_ref)} {sql_op} ?", float(value)
     if _is_iso_date(value):
         return f"TRY_CAST(CAST({col_ref} AS VARCHAR) AS DATE) {sql_op} CAST(? AS DATE)", value
     if _is_iso_timestamp(value):
@@ -552,7 +675,7 @@ def _query(body):
         order_index = index_by_name[order_by]
         direction = "DESC" if body.get("desc") else "ASC"
         if column_types[order_index] in ("int", "float"):
-            order_sql = f" ORDER BY TRY_CAST({_quote(f'c{order_index}')} AS DOUBLE) {direction} NULLS LAST"
+            order_sql = f" ORDER BY {_numeric_sql_expr(_quote(f'c{order_index}'))} {direction} NULLS LAST"
         else:
             order_sql = f" ORDER BY lower({_quote(f'c{order_index}')}) {direction} NULLS LAST"
 
@@ -561,14 +684,15 @@ def _query(body):
 
     connection = duckdb.connect()
     try:
+        connection.register("__sheet", dataset)
         connection.execute(f"SET memory_limit='{MEMORY_MB}MB'")
         connection.execute("SET threads=2")
         connection.execute("SET temp_directory='/tmp'")
         connection.execute(f"SET max_temp_directory_size='{MAX_TEMP_MB}MB'")
         connection.execute("SET autoinstall_known_extensions=false")
         connection.execute("SET autoload_known_extensions=false")
+        connection.execute("SET disabled_filesystems='LocalFileSystem,HTTPFileSystem,S3FileSystem'")
         connection.execute("SET enable_external_access=false")
-        connection.register("__sheet", dataset)
     except Exception:
         connection.close()
         raise
@@ -701,15 +825,107 @@ def _parse_sql_ast(sql):
     return ast
 
 
-def _is_forbidden_function(name):
-    if name in SQL_FORBIDDEN_FUNCS:
+def _is_allowed_function(name):
+    return name in SQL_ALLOWED_FUNCS
+
+
+def _extract_column_ref(expr):
+    """Extract normalized column_names tuple if expr is a column reference
+    (optionally wrapped in a cast or single-argument case-folding function)."""
+    if not isinstance(expr, dict):
+        return None
+    expr_type = expr.get("type")
+    if expr_type == "COLUMN_REF":
+        names = expr.get("column_names")
+        if isinstance(names, list) and names:
+            return tuple(str(part).strip().lower() for part in names)
+        return None
+    if expr_type == "OPERATOR_CAST":
+        return _extract_column_ref(expr.get("child"))
+    if expr_type == "FUNCTION" and expr.get("class") == "FUNCTION":
+        fn_name = str(expr.get("function_name") or "").strip().lower()
+        children = expr.get("children")
+        if fn_name in ("lower", "lcase", "upper", "ucase", "trim", "btrim") and isinstance(children, list) and len(children) == 1:
+            return _extract_column_ref(children[0])
+    return None
+
+
+def _is_constant_expr(expr):
+    if not isinstance(expr, dict):
         return True
-    return any(name.startswith(prefix) for prefix in SQL_FORBIDDEN_FUNC_PREFIXES)
+    expr_type = expr.get("type")
+    if expr_type in ("VALUE_CONSTANT", "VALUE_NULL"):
+        return True
+    if expr_type == "OPERATOR_CAST":
+        return _is_constant_expr(expr.get("child"))
+    return False
+
+
+def _collect_table_names(node, out):
+    if isinstance(node, list):
+        for item in node:
+            _collect_table_names(item, out)
+        return
+    if not isinstance(node, dict):
+        return
+    if node.get("type") == "BASE_TABLE":
+        name = str(node.get("table_name") or "").strip().lower()
+        if name:
+            out.add(name)
+    for key, value in node.items():
+        if key != "cte_map":
+            _collect_table_names(value, out)
+
+
+def _validate_join_predicate(condition):
+    """Enforce strict conjunctive column-equality join predicates to block
+    tautological/cartesian joins (ON 1=1, ON TRUE, ON a.x=a.x, OR 1=1)."""
+    if not isinstance(condition, dict):
+        raise RequestError(400, "JOIN requires an explicit column-equality ON condition")
+
+    branches = []
+
+    def _flatten_and(expr):
+        if not isinstance(expr, dict):
+            raise RequestError(400, "invalid JOIN condition")
+        expr_type = expr.get("type")
+        if expr_type == "CONJUNCTION_AND":
+            for child in expr.get("children") or []:
+                _flatten_and(child)
+            return
+        if expr_type == "CONJUNCTION_OR":
+            raise RequestError(400, "OR predicates are not allowed in JOIN ON conditions")
+        branches.append(expr)
+
+    _flatten_and(condition)
+    if not branches:
+        raise RequestError(400, "JOIN requires an explicit column-equality ON condition")
+
+    has_equi_join = False
+    for branch in branches:
+        if _is_constant_expr(branch):
+            raise RequestError(400, "tautological JOIN condition is not allowed")
+        btype = branch.get("type")
+        if btype in ("COMPARE_EQUAL", "COMPARE_NOT_DISTINCT_FROM"):
+            left = branch.get("left")
+            right = branch.get("right")
+            if _is_constant_expr(left) and _is_constant_expr(right):
+                raise RequestError(400, "tautological JOIN condition is not allowed")
+            left_col = _extract_column_ref(left)
+            right_col = _extract_column_ref(right)
+            if left_col is not None and right_col is not None:
+                if left_col == right_col:
+                    raise RequestError(400, "self-equal JOIN condition is not allowed")
+                if len(left_col) >= 2 and len(right_col) >= 2 and left_col[0] == right_col[0]:
+                    raise RequestError(400, "JOIN condition must equate columns from both sides")
+                has_equi_join = True
+    if not has_equi_join:
+        raise RequestError(400, "JOIN requires a column-equality predicate (e.g. ON a.col = b.col)")
 
 
 def _validate_ast_node(node, active_ctes, depth=0, state=None):
     if state is None:
-        state = {"joins": 0, "ctes": 0, "set_ops": 0, "table_refs": {}}
+        state = {"joins": 0, "ctes": 0, "set_ops": 0, "table_refs": {}, "joined_ctes": set()}
     if depth > 128:
         raise RequestError(400, "sql nesting is too deep")
     if isinstance(node, list):
@@ -732,8 +948,14 @@ def _validate_ast_node(node, active_ctes, depth=0, state=None):
             cte_name = str(entry.get("key") or "").strip().lower()
             if cte_name == "__sheet":
                 raise RequestError(400, "disallowed table reference: __sheet")
-            _validate_ast_node(entry.get("value"), frozenset(local_ctes), depth + 1, state)
+            joins_before = state["joins"]
+            cte_value = entry.get("value")
+            _validate_ast_node(cte_value, frozenset(local_ctes), depth + 1, state)
             if cte_name:
+                referenced = set()
+                _collect_table_names(cte_value, referenced)
+                if state["joins"] > joins_before or (referenced & state["joined_ctes"]):
+                    state["joined_ctes"].add(cte_name)
                 local_ctes.add(cte_name)
         next_ctes = frozenset(local_ctes)
 
@@ -751,11 +973,22 @@ def _validate_ast_node(node, active_ctes, depth=0, state=None):
         join_type = str(node.get("join_type") or "").strip().upper()
         if ref_type == "CROSS" or join_type == "CROSS":
             raise RequestError(400, "CROSS JOIN is not allowed")
-        if ref_type == "POSITIONAL":
-            raise RequestError(400, "POSITIONAL JOIN is not allowed")
+        if ref_type in ("POSITIONAL", "NATURAL", "ASOF"):
+            raise RequestError(400, f"{ref_type} JOIN is not allowed")
         state["joins"] += 1
         if state["joins"] > SQL_MAX_JOINS:
             raise RequestError(400, f"at most {SQL_MAX_JOINS} JOINs are allowed")
+        join_tables = set()
+        _collect_table_names(node.get("left"), join_tables)
+        _collect_table_names(node.get("right"), join_tables)
+        if join_tables & state["joined_ctes"]:
+            raise RequestError(400, "chained JOIN over a joined CTE is not allowed")
+        using_cols = node.get("using_columns")
+        if isinstance(using_cols, list) and using_cols:
+            if not all(isinstance(col, str) and col.strip() for col in using_cols):
+                raise RequestError(400, "invalid USING join columns")
+        else:
+            _validate_join_predicate(node.get("condition"))
     elif node_type == "SET_OPERATION_NODE":
         state["set_ops"] += 1
         if state["set_ops"] > SQL_MAX_SET_OPS:
@@ -784,7 +1017,7 @@ def _validate_ast_node(node, active_ctes, depth=0, state=None):
         fn_name = str(node.get("function_name") or "").strip().lower()
         if fn_catalog or (fn_schema and fn_schema != "main"):
             raise RequestError(400, f"disallowed function schema: {fn_schema or fn_catalog}.{fn_name}")
-        if _is_forbidden_function(fn_name):
+        if not _is_allowed_function(fn_name):
             raise RequestError(400, f"disallowed function: {fn_name}")
 
     for key, value in node.items():
@@ -942,10 +1175,33 @@ def readyz():
     try:
         info = FILESYSTEM.get_file_info(BUCKET)
         if info.type.name == "NotFound":
-            return JSONResponse(status_code=503, content={"status": "unavailable", "error": "bucket not found"})
-        return {"status": "ok", "bucket": BUCKET}
-    except Exception as error:  # noqa: BLE001 - readiness reports the failure
-        return JSONResponse(status_code=503, content={"status": "unavailable", "error": str(error)[:200]})
+            _LOGGER.warning("tablehouse readiness check failed: bucket not found")
+            return JSONResponse(status_code=503, content={"status": "unavailable", "error": "storage_not_ready"})
+        conn = duckdb.connect()
+        try:
+            probe = conn.execute("SELECT 1").fetchone()
+            if not probe or probe[0] != 1:
+                _LOGGER.warning("tablehouse readiness check failed: duckdb probe failed")
+                return JSONResponse(status_code=503, content={"status": "unavailable", "error": "query_engine_not_ready"})
+        finally:
+            conn.close()
+        return {"status": "ok", "duckdb": "ok"}
+    except Exception as error:  # noqa: BLE001 - readiness reports generic status without leaking internals
+        _LOGGER.warning("tablehouse readiness check failed: %s", error)
+        return JSONResponse(status_code=503, content={"status": "unavailable", "error": "service_not_ready"})
+
+
+def _cleanup_sheet_parts(sheet_path, parts=None):
+    """Remove all uploaded Parquet part files for a sheet after row-limit overflow."""
+    targets = list(parts) if parts is not None else _list_parts(sheet_path)
+    for part in targets:
+        path = part.get("path") if isinstance(part, dict) else part
+        if not path:
+            continue
+        try:
+            FILESYSTEM.delete_file(path)
+        except (FileNotFoundError, OSError):
+            pass
 
 
 def _materialize_batch(body):
@@ -963,6 +1219,7 @@ def _materialize_batch(body):
     start = int(body.get("row_start") or 0)
     parsed_rows = int(body.get("parsed_rows") or 0)
     if parsed_rows > MAX_SHEET_ROWS or len(rows) > MAX_SHEET_ROWS:
+        _cleanup_sheet_parts(sheet_path)
         raise RequestError(413, "sheet row limit exceeded")
 
     written = None
@@ -976,11 +1233,7 @@ def _materialize_batch(body):
     parts = _list_parts(sheet_path)
     total_rows = sum(part["rows"] for part in parts)
     if total_rows > MAX_SHEET_ROWS:
-        if written:
-            try:
-                FILESYSTEM.delete_file(written["path"])
-            except OSError:
-                pass
+        _cleanup_sheet_parts(sheet_path, parts=parts)
         raise RequestError(413, "sheet row limit exceeded")
     total_rows, total_bytes, manifest_size = _finish_sheet(sheet_path, header, column_types, body, parts=parts)
     return {"status": "done", "rows": total_rows, "bytes": total_bytes, "path": sheet_path, "manifestBytes": manifest_size}
@@ -1005,6 +1258,7 @@ def _finish_existing(body):
         column_types = ["string"] * len(header)
     total_rows = sum(part["rows"] for part in parts)
     if total_rows > MAX_SHEET_ROWS:
+        _cleanup_sheet_parts(sheet_path, parts=parts)
         raise RequestError(413, "sheet row limit exceeded")
     total_rows, total_bytes, manifest_size = _finish_sheet(sheet_path, header, column_types, body, parts=parts)
     return {"status": "done", "rows": total_rows, "bytes": total_bytes, "path": sheet_path, "manifestBytes": manifest_size}
@@ -1078,8 +1332,13 @@ async def materialize_rows(request: Request):
 @app.post("/materialize/finish")
 async def materialize_finish(request: Request):
     try:
-        body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
-        return await run_in_threadpool(_finish_existing, body)
+        if not MATERIALIZE_SLOTS.acquire(blocking=False):
+            return JSONResponse(status_code=429, content={"error": "tablehouse busy"})
+        try:
+            body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
+            return await run_in_threadpool(_finish_existing, body)
+        finally:
+            MATERIALIZE_SLOTS.release()
     except Exception as error:  # noqa: BLE001
         return _translate(error)
 
@@ -1087,8 +1346,13 @@ async def materialize_finish(request: Request):
 @app.post("/materialize/version/clear")
 async def materialize_clear(request: Request):
     try:
-        body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
-        return await run_in_threadpool(_clear_version, body)
+        if not MATERIALIZE_SLOTS.acquire(blocking=False):
+            return JSONResponse(status_code=429, content={"error": "tablehouse busy"})
+        try:
+            body = await _read_bounded_json(request, MAX_CONTROL_BODY_BYTES)
+            return await run_in_threadpool(_clear_version, body)
+        finally:
+            MATERIALIZE_SLOTS.release()
     except Exception as error:  # noqa: BLE001
         return _translate(error)
 

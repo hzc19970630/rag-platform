@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -94,5 +95,80 @@ func TestS3StoreReadyChecksBucketExistence(t *testing.T) {
 	status.Store(http.StatusInternalServerError)
 	if err := store.Ready(context.Background()); err == nil {
 		t.Fatal("Ready on 500 must fail")
+	}
+}
+
+func decodeAWSChunkedBody(raw []byte, contentSha256 string) []byte {
+	if !strings.HasPrefix(contentSha256, "STREAMING-") {
+		return raw
+	}
+	var out bytes.Buffer
+	rest := raw
+	for len(rest) > 0 {
+		idx := bytes.Index(rest, []byte("\r\n"))
+		if idx < 0 {
+			break
+		}
+		header := string(rest[:idx])
+		sizeHex, _, _ := strings.Cut(header, ";")
+		var chunkLen int
+		if _, err := fmt.Sscanf(strings.TrimSpace(sizeHex), "%x", &chunkLen); err != nil {
+			break
+		}
+		rest = rest[idx+2:]
+		if chunkLen == 0 {
+			break
+		}
+		if len(rest) < chunkLen {
+			break
+		}
+		out.Write(rest[:chunkLen])
+		rest = rest[chunkLen:]
+		if bytes.HasPrefix(rest, []byte("\r\n")) {
+			rest = rest[2:]
+		}
+	}
+	return out.Bytes()
+}
+
+func TestS3StorePutReaderStreamsDirectly(t *testing.T) {
+	var (
+		gotMethod      string
+		gotPath        string
+		gotContentType string
+		gotBody        []byte
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			gotContentType = r.Header.Get("Content-Type")
+			raw, _ := io.ReadAll(r.Body)
+			gotBody = decodeAWSChunkedBody(raw, r.Header.Get("X-Amz-Content-Sha256"))
+			w.Header().Set("ETag", `"etag-stream-1"`)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	endpoint := strings.TrimPrefix(srv.URL, "http://")
+	store, err := NewS3(endpoint, "", "ak", "sk", "us-east-1", "rag-bucket", false, true, 0)
+	if err != nil {
+		t.Fatalf("NewS3: %v", err)
+	}
+	payload := []byte("streamed straight to s3 via PutReader")
+	if err := store.PutReader(context.Background(), "tenants/t1/doc.txt", bytes.NewReader(payload), int64(len(payload)), "text/plain"); err != nil {
+		t.Fatalf("PutReader: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotPath != "/rag-bucket/tenants/t1/doc.txt" || gotContentType != "text/plain" {
+		t.Fatalf("unexpected PUT request: method=%s path=%s ct=%q", gotMethod, gotPath, gotContentType)
+	}
+	if !bytes.Equal(gotBody, payload) {
+		t.Fatalf("PUT body = %q, want %q", string(gotBody), string(payload))
+	}
+	if err := store.PutReader(context.Background(), "tenants/t1/nil.txt", nil, 5, "text/plain"); err == nil {
+		t.Fatal("PutReader with nil body and positive size must fail")
 	}
 }

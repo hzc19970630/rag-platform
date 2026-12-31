@@ -106,10 +106,17 @@ type SourceACL struct {
 	Departments []string             `json:"departments,omitempty"`
 	Users       []string             `json:"users,omitempty"`
 	Principals  []SourceACLPrincipal `json:"principals,omitempty"`
+
+	// hasUnrecognizedEntries marks that raw non-empty source ACL entries were
+	// supplied (e.g. unrecognized principal types) and dropped during
+	// normalization so resolveItemGrants fails closed instead of falling back
+	// to broad manifest defaultAcl.
+	hasUnrecognizedEntries bool
+	unrecognizedKeys       []string
 }
 
 func (a *SourceACL) isEmpty() bool {
-	return a == nil || (len(a.Groups) == 0 && len(a.Departments) == 0 && len(a.Users) == 0 && len(a.Principals) == 0)
+	return a == nil || (!a.hasUnrecognizedEntries && len(a.Groups) == 0 && len(a.Departments) == 0 && len(a.Users) == 0 && len(a.Principals) == 0)
 }
 
 // ExternalACLRule maps a remote group/department/user identifier (or "*" for
@@ -392,10 +399,45 @@ func dedupeNonEmptyStrings(values []string, maxLen, maxCount int) []string {
 }
 
 // normalizeSourceACL sanitizes and bounds external ACL entries in O(P).
+// If raw input carried non-empty ACL entries that were all unrecognized or
+// invalid (such as unknown principal types), it returns a fail-closed marker
+// SourceACL so downstream ACL resolution does not fall back to defaultAcl.
 func normalizeSourceACL(raw *SourceACL) *SourceACL {
 	if raw == nil {
 		return nil
 	}
+	hasUnrecognized := raw.hasUnrecognizedEntries
+	var unrecognized []string
+	unrecognizedSeen := make(map[string]struct{})
+	recordUnrecognized := func(entry string) {
+		hasUnrecognized = true
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" || len(unrecognized) >= maxUnmappedKeysReported {
+			return
+		}
+		trimmed = truncate(trimmed, 255)
+		key := strings.ToLower(trimmed)
+		if _, dup := unrecognizedSeen[key]; dup {
+			return
+		}
+		unrecognizedSeen[key] = struct{}{}
+		unrecognized = append(unrecognized, trimmed)
+	}
+	for _, prev := range raw.unrecognizedKeys {
+		recordUnrecognized(prev)
+	}
+	checkOversized := func(prefix string, values []string) {
+		for _, v := range values {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "" && utf8.RuneCountInString(trimmed) > 255 {
+				recordUnrecognized(prefix + ":" + trimmed)
+			}
+		}
+	}
+	checkOversized("group", raw.Groups)
+	checkOversized("department", raw.Departments)
+	checkOversized("user", raw.Users)
+
 	groups := dedupeNonEmptyStrings(raw.Groups, 255, maxPrincipalsPerItem)
 	depts := dedupeNonEmptyStrings(raw.Departments, 255, maxPrincipalsPerItem)
 	users := dedupeNonEmptyStrings(raw.Users, 255, maxPrincipalsPerItem)
@@ -403,11 +445,23 @@ func normalizeSourceACL(raw *SourceACL) *SourceACL {
 	seen := make(map[string]struct{}, len(raw.Principals))
 	for _, p := range raw.Principals {
 		pType := strings.ToLower(strings.TrimSpace(p.Type))
+		id := strings.TrimSpace(p.ID)
 		if pType != models.FolderACLPrincipalUser && pType != models.FolderACLPrincipalDepartment && pType != models.FolderACLPrincipalGroup {
+			if pType != "" || id != "" {
+				if pType != "" && id != "" {
+					recordUnrecognized(pType + ":" + id)
+				} else if pType != "" {
+					recordUnrecognized(pType)
+				} else {
+					recordUnrecognized(id)
+				}
+			}
 			continue
 		}
-		id := strings.TrimSpace(p.ID)
 		if id == "" || utf8.RuneCountInString(id) > 255 {
+			if id != "" {
+				recordUnrecognized(pType + ":" + id)
+			}
 			continue
 		}
 		role := strings.ToLower(strings.TrimSpace(p.Role))
@@ -425,13 +479,21 @@ func normalizeSourceACL(raw *SourceACL) *SourceACL {
 		}
 	}
 	if len(groups) == 0 && len(depts) == 0 && len(users) == 0 && len(principals) == 0 {
+		if hasUnrecognized {
+			return &SourceACL{
+				hasUnrecognizedEntries: true,
+				unrecognizedKeys:       unrecognized,
+			}
+		}
 		return nil
 	}
 	return &SourceACL{
-		Groups:      groups,
-		Departments: depts,
-		Users:       users,
-		Principals:  principals,
+		Groups:                 groups,
+		Departments:            depts,
+		Users:                  users,
+		Principals:             principals,
+		hasUnrecognizedEntries: hasUnrecognized,
+		unrecognizedKeys:       unrecognized,
 	}
 }
 
@@ -454,6 +516,7 @@ func canonicalizeSourceACL(raw *SourceACL) *SourceACL {
 	sortStringsCaseInsensitive(norm.Groups)
 	sortStringsCaseInsensitive(norm.Departments)
 	sortStringsCaseInsensitive(norm.Users)
+	sortStringsCaseInsensitive(norm.unrecognizedKeys)
 	sort.Slice(norm.Principals, func(i, j int) bool {
 		if norm.Principals[i].Type != norm.Principals[j].Type {
 			return norm.Principals[i].Type < norm.Principals[j].Type
@@ -475,7 +538,7 @@ func sourceACLCanonicalDigest(acl *SourceACL) string {
 	if norm == nil {
 		return ""
 	}
-	entries := make([]string, 0, len(norm.Groups)+len(norm.Departments)+len(norm.Users)+len(norm.Principals))
+	entries := make([]string, 0, len(norm.Groups)+len(norm.Departments)+len(norm.Users)+len(norm.Principals)+len(norm.unrecognizedKeys)+1)
 	for _, g := range norm.Groups {
 		entries = append(entries, "g:"+strings.ToLower(g))
 	}
@@ -487,6 +550,12 @@ func sourceACLCanonicalDigest(acl *SourceACL) string {
 	}
 	for _, p := range norm.Principals {
 		entries = append(entries, "p:"+p.Type+":"+strings.ToLower(p.ID)+":"+p.Role)
+	}
+	if norm.hasUnrecognizedEntries {
+		entries = append(entries, "unrecognized:1")
+		for _, k := range norm.unrecognizedKeys {
+			entries = append(entries, "x:"+strings.ToLower(k))
+		}
 	}
 	sort.Strings(entries)
 	sum := sha256.Sum256([]byte(strings.Join(entries, "\n")))
@@ -856,6 +925,9 @@ func (r *tenantPrincipalResolver) resolveSourceACL(acl *SourceACL, cfg *ACLMappi
 		if !r.resolveOneExternalKey(p.ID, p.Type, role, cfg, byKey, acc) {
 			recordUnmapped(p.Type + ":" + p.ID)
 		}
+	}
+	for _, rawUnrecognized := range norm.unrecognizedKeys {
+		recordUnmapped(rawUnrecognized)
 	}
 	return sortedGrants(acc), unmapped
 }

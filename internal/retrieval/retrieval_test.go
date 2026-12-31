@@ -283,3 +283,39 @@ func TestNoopRerankerIsNotCountedAsApplied(t *testing.T) {
 		t.Fatalf("the no-op reranker must be identifiable so it is not reported as applied")
 	}
 }
+
+func TestLexicalRerankerScoresUnspacedCJKQueries(t *testing.T) {
+	candidates := []Candidate{
+		{ChunkID: "irrelevant", Content: "今天天气晴朗，适合户外散步。", Score: 0.9},
+		{ChunkID: "relevant", Content: "系统通过向量检索与阈值配置来过滤低相关文档。", Score: 0.1},
+	}
+	reranked, err := LexicalReranker{}.Rerank(context.Background(), "向量检索阈值是多少", candidates)
+	if err != nil {
+		t.Fatalf("CJK rerank: %v", err)
+	}
+	if reranked[0].ChunkID != "relevant" {
+		t.Fatalf("expected CJK matching candidate first, got %+v", reranked)
+	}
+	if reranked[0].RerankScore == nil || *reranked[0].RerankScore <= 0 {
+		t.Fatalf("unspaced CJK query must produce positive rerank score, got %+v", reranked[0].RerankScore)
+	}
+	if reranked[1].RerankScore == nil || *reranked[1].RerankScore != 0 {
+		t.Fatalf("unrelated candidate should score 0, got %+v", reranked[1].RerankScore)
+	}
+}
+
+func TestApplyTokenLimitSkipsOversizedAndKeepsSubsequentFittingChunks(t *testing.T) {
+	candidates := []Candidate{
+		{ChunkID: "first", Content: "aaaa"}, // 2+1 = 3? wait: 4 runes -> 2 + 1? Let's use generous sizes
+		{ChunkID: "oversized", Content: string(make([]byte, 200))},
+		{ChunkID: "third-small", Content: "bbbb"},
+	}
+	candidates[1].Content = "this is a very long chunk that far exceeds the remaining token budget for this context window"
+	kept, used := applyTokenLimit(candidates, 12)
+	if len(kept) != 2 || kept[0].ChunkID != "first" || kept[1].ChunkID != "third-small" {
+		t.Fatalf("expected oversized middle chunk skipped and subsequent fitting chunk kept, got %+v (used=%d)", kept, used)
+	}
+	if used > 12 {
+		t.Fatalf("token usage %d exceeded limit 12", used)
+	}
+}

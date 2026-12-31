@@ -787,14 +787,14 @@ func TestValidateSourcesCatchesHardDeletedDocument(t *testing.T) {
 	ctx := context.Background()
 
 	// Healthy source validates cleanly.
-	if err := service.validateSources(ctx, "wv1"); err != nil {
+	if err := service.validateSources(ctx, "t1", "wv1"); err != nil {
 		t.Fatalf("validateSources healthy: %v", err)
 	}
 	// Hard-deleting the backing document row must be caught (LEFT JOIN, not INNER JOIN).
 	if err := db.Exec("DELETE FROM documents WHERE id = ?", "d1").Error; err != nil {
 		t.Fatalf("hard delete document: %v", err)
 	}
-	if err := service.validateSources(ctx, "wv1"); !errors.Is(err, apperror.ErrConflict) {
+	if err := service.validateSources(ctx, "t1", "wv1"); !errors.Is(err, apperror.ErrConflict) {
 		t.Fatalf("validateSources after hard delete = %v, want ErrConflict", err)
 	}
 }

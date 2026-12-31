@@ -638,3 +638,90 @@ func TestRemoteChatterStreamingSupportsLongStreamsAndHeaderTimeout(t *testing.T)
 		}
 	})
 }
+
+func TestRemoteChatterStreamRetriesWithoutStreamOptionsOnHTTP400(t *testing.T) {
+	var seenStreamOptions []bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		_, hasStreamOpts := raw["stream_options"]
+		seenStreamOptions = append(seenStreamOptions, hasStreamOpts)
+		if hasStreamOpts {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"message":"unknown field stream_options"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"model\":\"legacy-gw\",\"choices\":[{\"delta\":{\"content\":\"fallback stream ok [1]\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	chatter, err := NewRemoteChatter(RemoteChatterOptions{BaseURL: server.URL, Model: "legacy-gw", Timeout: time.Second})
+	if err != nil {
+		t.Fatalf("NewRemoteChatter: %v", err)
+	}
+	var deltas []string
+	resp, err := chatter.StreamComplete(context.Background(), model.ChatRequest{Query: "hi"}, func(d string) error {
+		deltas = append(deltas, d)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamComplete failed on stream_options fallback: %v", err)
+	}
+	if len(seenStreamOptions) != 2 || !seenStreamOptions[0] || seenStreamOptions[1] {
+		t.Fatalf("expected [true, false] stream_options attempts, got %v", seenStreamOptions)
+	}
+	if resp.Text != "fallback stream ok [1]" || len(deltas) != 1 {
+		t.Fatalf("unexpected fallback response: resp=%+v deltas=%v", resp, deltas)
+	}
+}
+
+func TestRemoteChatterHonorsTemperatureAndMaxTokens(t *testing.T) {
+	var received []chatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req chatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		received = append(received, req)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	defer server.Close()
+
+	optTemp := 0.35
+	chatter, err := NewRemoteChatter(RemoteChatterOptions{
+		BaseURL: server.URL, Model: "m", MaxTokens: 512, Temperature: &optTemp, Timeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteChatter: %v", err)
+	}
+	if _, err := chatter.Complete(context.Background(), model.ChatRequest{Query: "a", MaxTokens: 2048}); err != nil {
+		t.Fatalf("Complete 1: %v", err)
+	}
+	if _, err := chatter.Complete(WithTemperature(context.Background(), 0.7), model.ChatRequest{Query: "b"}); err != nil {
+		t.Fatalf("Complete 2: %v", err)
+	}
+	reqTemp := 1.15
+	if _, err := chatter.Complete(WithTemperature(context.Background(), 0.7), model.ChatRequest{Query: "c", Temperature: &reqTemp}); err != nil {
+		t.Fatalf("Complete 3: %v", err)
+	}
+	if len(received) != 3 {
+		t.Fatalf("received %d requests, want 3", len(received))
+	}
+	if received[0].Temperature != 0.35 || received[0].MaxTokens != 2048 {
+		t.Fatalf("req[0] = temp:%v maxTokens:%d, want 0.35 / 2048", received[0].Temperature, received[0].MaxTokens)
+	}
+	if received[1].Temperature != 0.7 || received[1].MaxTokens != 512 {
+		t.Fatalf("req[1] = temp:%v maxTokens:%d, want 0.7 / 512", received[1].Temperature, received[1].MaxTokens)
+	}
+	if received[2].Temperature != 1.15 {
+		t.Fatalf("req[2] = temp:%v, want 1.15 (request.Temperature overrides context)", received[2].Temperature)
+	}
+}

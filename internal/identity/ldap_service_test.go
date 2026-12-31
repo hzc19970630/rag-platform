@@ -15,6 +15,7 @@ import (
 
 type fakeLDAP struct {
 	users       []LDAPIdentity
+	listErr     error
 	roles       map[string]string
 	defaultRole string
 }
@@ -32,7 +33,7 @@ func (f *fakeLDAP) Authenticate(_ context.Context, username, password string) (L
 }
 
 func (f *fakeLDAP) ListUsers(context.Context) ([]LDAPIdentity, error) {
-	return append([]LDAPIdentity(nil), f.users...), nil
+	return append([]LDAPIdentity(nil), f.users...), f.listErr
 }
 
 func (f *fakeLDAP) RoleForGroups(groups []string) (string, bool) {
@@ -181,5 +182,59 @@ func TestLDAPGroupRoleMapping(t *testing.T) {
 	}
 	if _, ok := client.RoleForGroups([]string{"cn=unknown,ou=groups"}); ok {
 		t.Fatal("unmapped group must be rejected without a default role")
+	}
+}
+
+func TestSyncLDAPGuardsAgainstPartialErrorsAndEmptyMassDeprovisioning(t *testing.T) {
+	directory := &fakeLDAP{
+		users: []LDAPIdentity{
+			{DN: "cn=alice,ou=people,dc=example,dc=com", Username: "alice", Email: "alice@example.com", Groups: []string{"admins"}, TenantID: "tenant-a"},
+			{DN: "cn=bob,ou=people,dc=example,dc=com", Username: "bob", Email: "bob@example.com", Groups: []string{"viewers"}, TenantID: "tenant-a"},
+		},
+		roles: map[string]string{"admins": "admin", "viewers": "viewer"},
+	}
+	service := newLDAPTestService(t, directory)
+	ctx := context.Background()
+	if _, err := service.SyncLDAP(ctx); err != nil {
+		t.Fatalf("initial SyncLDAP: %v", err)
+	}
+
+	// 1. Partial directory result with a non-nil error MUST NOT deprovision any users.
+	directory.users = directory.users[:1] // only alice returned before error
+	directory.listErr = errors.New("ldap size limit exceeded")
+	if _, err := service.SyncLDAP(ctx); err == nil {
+		t.Fatal("expected SyncLDAP to propagate ListUsers error")
+	}
+	var memberships int64
+	service.db.Model(&models.Membership{}).Where("tenant_id = ?", "tenant-a").Count(&memberships)
+	if memberships != 2 {
+		t.Fatalf("partial ListUsers error wrongly deprovisioned users: remaining memberships=%d, want 2", memberships)
+	}
+
+	// 2. Empty directory result (len(seen)==0) while active LDAP users exist MUST fail closed
+	//    and refuse mass deprovisioning unless AllowEmptySyncDeprovision is explicitly set.
+	directory.listErr = nil
+	directory.users = nil
+	if _, err := service.SyncLDAP(ctx); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("empty SyncLDAP with active LDAP users = %v, want ErrConflict", err)
+	}
+	service.db.Model(&models.Membership{}).Where("tenant_id = ?", "tenant-a").Count(&memberships)
+	if memberships != 2 {
+		t.Fatalf("empty SyncLDAP wrongly mass-deprovisioned users: remaining memberships=%d, want 2", memberships)
+	}
+
+	// 3. Direct call to removeDeprovisionedLDAPUsers with empty keep list also fails closed.
+	if _, err := service.removeDeprovisionedLDAPUsers(ctx, "tenant-a", nil); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("removeDeprovisionedLDAPUsers(empty) = %v, want ErrConflict", err)
+	}
+
+	// 4. Explicit AllowEmptySyncDeprovision permits verified empty directory cleanup.
+	service.cfg.LDAP.AllowEmptySyncDeprovision = true
+	res, err := service.SyncLDAP(ctx)
+	if err != nil {
+		t.Fatalf("SyncLDAP with AllowEmptySyncDeprovision=true: %v", err)
+	}
+	if res.Removed != 2 {
+		t.Fatalf("expected 2 non-owner users removed when explicitly verified empty, got %d", res.Removed)
 	}
 }

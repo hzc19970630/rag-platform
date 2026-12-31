@@ -297,7 +297,13 @@ func (e *Extractor) extractBatch(ctx context.Context, pkg evidence.Package, chun
 	}
 	parsed, ok := parseRelationJSON(response.Text)
 	if !ok {
-		return RelationProjectionPackage{}, nil
+		if strings.TrimSpace(response.Text) == "" || e.chatter.Name() == "local-extractive" {
+			return RelationProjectionPackage{}, nil
+		}
+		// Never silently drop malformed non-empty LLM output: returning a
+		// retryable error avoids poisoning projection_generation_cache with
+		// an empty extraction result.
+		return RelationProjectionPackage{}, fmt.Errorf("relation extraction returned invalid JSON (len=%d)", len(response.Text))
 	}
 	parsed.TenantID = pkg.TenantID
 	parsed.KnowledgeBaseID = pkg.KnowledgeBaseID
@@ -408,21 +414,33 @@ func parseRelationJSON(text string) (RelationProjectionPackage, bool) {
 	return parsed, true
 }
 
+// chunksMentioning returns chunk IDs whose text contains ALL provided names
+// (case-insensitive). Requiring every name prevents relation provenance
+// fabrication when subject and object appear only in unrelated chunks.
 func chunksMentioning(chunks []evidence.Chunk, names ...string) []string {
+	if len(names) == 0 {
+		return nil
+	}
 	terms := make([]string, 0, len(names))
 	for _, name := range names {
-		if term := strings.ToLower(strings.TrimSpace(name)); term != "" {
-			terms = append(terms, term)
+		term := strings.ToLower(strings.TrimSpace(name))
+		if term == "" {
+			return nil
 		}
+		terms = append(terms, term)
 	}
 	var ids []string
 	for _, chunk := range chunks {
 		lowered := strings.ToLower(chunk.Content)
+		matchedAll := true
 		for _, term := range terms {
-			if strings.Contains(lowered, term) {
-				ids = append(ids, chunk.ID)
+			if !strings.Contains(lowered, term) {
+				matchedAll = false
 				break
 			}
+		}
+		if matchedAll {
+			ids = append(ids, chunk.ID)
 		}
 	}
 	return ids

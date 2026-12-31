@@ -161,14 +161,34 @@ func TestGenerateEmitsQueryHeaderParamsAndExtendedErrorResponses(t *testing.T) {
 	responses := objectAt(t, components, "responses")
 	for _, name := range []string{
 		"BadRequest", "Unauthorized", "Forbidden", "NotFound",
-		"Conflict", "PayloadTooLarge", "TooManyRequests", "InternalError", "GatewayTimeout",
+		"Conflict", "PayloadTooLarge", "UnprocessableEntity", "TooManyRequests", "InternalError", "GatewayTimeout",
+		"OpenAIBadRequest", "OpenAIUnauthorized", "OpenAIForbidden", "OpenAINotFound",
+		"OpenAIConflict", "OpenAIPayloadTooLarge", "OpenAIUnprocessableEntity", "OpenAITooManyRequests", "OpenAIInternalError", "OpenAIGatewayTimeout",
 	} {
 		if _, ok := responses[name]; !ok {
 			t.Errorf("components.responses missing %q", name)
 		}
 	}
+	if got := errorComponent(422); got != "UnprocessableEntity" {
+		t.Fatalf("errorComponent(422) = %q, want UnprocessableEntity", got)
+	}
+	schemas := objectAt(t, components, "schemas")
+	if _, ok := schemas["OpenAIErrorResponse"]; !ok {
+		t.Fatal("components.schemas missing OpenAIErrorResponse")
+	}
+	if _, ok := schemas["OpsSnapshot"]; !ok {
+		t.Fatal("components.schemas missing OpsSnapshot")
+	}
 
 	paths := objectAt(t, document, "paths")
+	openAIChatOp := objectAt(t, objectAt(t, paths, "/v1/chat/completions"), "post")
+	openAIChatResponses := objectAt(t, openAIChatOp, "responses")
+	if resp422, ok := openAIChatResponses["422"].(map[string]any); !ok || resp422["$ref"] != "#/components/responses/OpenAIUnprocessableEntity" {
+		t.Fatalf("/v1/chat/completions 422 response = %#v, want OpenAIUnprocessableEntity ref", openAIChatResponses["422"])
+	}
+	if resp401, ok := openAIChatResponses["401"].(map[string]any); !ok || resp401["$ref"] != "#/components/responses/OpenAIUnauthorized" {
+		t.Fatalf("/v1/chat/completions 401 response = %#v, want OpenAIUnauthorized ref", openAIChatResponses["401"])
+	}
 	eventsOp := objectAt(t, objectAt(t, paths, "/api/v1/requests/{requestID}/events"), "get")
 	rawParams, ok := eventsOp["parameters"].([]any)
 	if !ok || len(rawParams) < 4 {

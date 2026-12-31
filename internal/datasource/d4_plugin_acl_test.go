@@ -945,23 +945,25 @@ func TestConnectorPluginV2RequireTLSAndCircuitBreaker(t *testing.T) {
 		BaseBackoff:      time.Millisecond,
 	}))
 
-	// First FetchManifest call triggers 2 5xx attempts -> trips breaker -> 3rd attempt immediately hits ErrCircuitOpen!
-	_, _, err = cbConn.FetchManifest(ctx, nil, "c-cb", ConnectorConfig{MaxItemsPerRun: 10}, nil)
-	if !errors.Is(err, resilience.ErrCircuitOpen) {
-		t.Fatalf("expected ErrCircuitOpen after hitting failure threshold, got %v", err)
-	}
-	if !IsRetryable(err) {
-		t.Fatalf("circuit open error should be retryable for worker scheduling, got %v", err)
+	// Two failing FetchManifest calls reach FailureThreshold=2 and open the circuit breaker.
+	for i := 0; i < 2; i++ {
+		_, _, err = cbConn.FetchManifest(ctx, nil, "c-cb", ConnectorConfig{MaxItemsPerRun: 10}, nil)
+		if err == nil || !IsRetryable(err) {
+			t.Fatalf("call %d expected retryable 500 error, got %v", i+1, err)
+		}
 	}
 	hitsAfterTrip := hits.Load()
 	if hitsAfterTrip != 2 {
 		t.Fatalf("expected exactly 2 server hits before circuit opened, got %d", hitsAfterTrip)
 	}
 
-	// Subsequent call must short-circuit immediately with 0 additional HTTP hits!
+	// Subsequent call must short-circuit immediately with ErrCircuitOpen and 0 additional HTTP hits!
 	_, _, err2 := cbConn.FetchManifest(ctx, nil, "c-cb", ConnectorConfig{MaxItemsPerRun: 10}, nil)
 	if !errors.Is(err2, resilience.ErrCircuitOpen) {
 		t.Fatalf("expected ErrCircuitOpen on subsequent call, got %v", err2)
+	}
+	if !IsRetryable(err2) {
+		t.Fatalf("circuit open error should be retryable for worker scheduling, got %v", err2)
 	}
 	if hits.Load() != hitsAfterTrip {
 		t.Fatalf("open circuit breaker must not send requests: before=%d after=%d", hitsAfterTrip, hits.Load())

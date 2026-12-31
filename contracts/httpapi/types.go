@@ -2041,6 +2041,15 @@ type ReconcileReport struct {
 	DeadLettersResolved int64 `json:"deadLettersResolved"`
 }
 
+type OpsSnapshot struct {
+	Stages           map[string]map[string]int64 `json:"stages"`
+	ParseFailureRate float64                     `json:"parseFailureRate"`
+	ModelErrors24h   int64                       `json:"modelErrors24h"`
+	DeadLetters      map[string]int64            `json:"deadLetters"`
+	OutboxBacklog    int64                       `json:"outboxBacklog"`
+	OutboxParked     int64                       `json:"outboxParked"`
+}
+
 type OpsMetrics map[string]any
 
 // B13 tenant model catalog. The admin surface manages providers; the catalog

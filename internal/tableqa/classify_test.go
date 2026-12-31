@@ -167,3 +167,56 @@ func TestShouldForceToolAndHasTableSignalAvoidProseOverTrigger(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregateAndTopPrecedenceOverMeaning(t *testing.T) {
+	header := []string{"product", "revenue", "price", "quantity", "销售额", "金额", "单价", "库存"}
+	cases := []struct {
+		question  string
+		route     string
+		operation string
+		column    string
+		topN      int
+		desc      bool
+	}{
+		// English "What is / What's" aggregate & top queries must NOT fall into RouteExplain.
+		{"What is the total revenue?", RouteAggregate, OpSum, "revenue", 0, false},
+		{"What's the sum of price?", RouteAggregate, OpSum, "price", 0, false},
+		{"What is the average price?", RouteAggregate, OpAvg, "price", 0, false},
+		{"What is the maximum revenue?", RouteAggregate, OpMax, "revenue", 0, false},
+		{"What is the minimum quantity?", RouteAggregate, OpMin, "quantity", 0, false},
+		{"What is the count of rows?", RouteAggregate, OpCount, "", 0, false},
+		{"What is the number of records?", RouteAggregate, OpCount, "", 0, false},
+		{"What is the top 5 revenue?", RouteAggregate, OpTop, "revenue", 5, true},
+		{"Explain the highest revenue value", RouteAggregate, OpMax, "revenue", 0, false},
+
+		// Chinese "是什么" aggregate & top queries must route to aggregate/top.
+		{"总销售额是什么？", RouteAggregate, OpSum, "销售额", 0, false},
+		{"销售额总和是什么？", RouteAggregate, OpSum, "销售额", 0, false},
+		{"总金额是什么", RouteAggregate, OpSum, "金额", 0, false},
+		{"平均单价是什么？", RouteAggregate, OpAvg, "单价", 0, false},
+		{"最高销售额是什么？", RouteAggregate, OpMax, "销售额", 0, false},
+		{"最低库存是什么？", RouteAggregate, OpMin, "库存", 0, false},
+		{"总共有多少行是什么情况", RouteAggregate, OpCount, "", 0, false},
+		{"销售额最高的前3名是什么？", RouteAggregate, OpTop, "销售额", 3, true},
+		{"库存最低的前5个是什么？", RouteAggregate, OpTop, "库存", 5, false},
+
+		// Pure meaning/schema queries without aggregate cues still route to RouteExplain.
+		{"这张表是什么？", RouteExplain, "", "", 0, false},
+		{"What is this table about?", RouteExplain, "", "", 0, false},
+		{"What are the columns of this table?", RouteExplain, "", "", 0, false},
+		{"Explain the meaning of this dataset", RouteExplain, "", "", 0, false},
+	}
+	for _, tc := range cases {
+		res := Resolve(tc.question, header)
+		if res.Route != tc.route || res.Operation != tc.operation {
+			t.Fatalf("%q => route=%s op=%s (rules=%v), want route=%s op=%s",
+				tc.question, res.Route, res.Operation, res.MatchedRules, tc.route, tc.operation)
+		}
+		if tc.column != "" && res.Column != tc.column {
+			t.Fatalf("%q => column=%q, want %q", tc.question, res.Column, tc.column)
+		}
+		if tc.topN > 0 && (res.TopN != tc.topN || res.Desc != tc.desc) {
+			t.Fatalf("%q => topN=%d desc=%t, want topN=%d desc=%t", tc.question, res.TopN, res.Desc, tc.topN, tc.desc)
+		}
+	}
+}

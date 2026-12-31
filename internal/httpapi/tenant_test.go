@@ -208,7 +208,7 @@ func newTenantHTTPTest(t *testing.T) (*gin.Engine, *identity.Service, *gorm.DB) 
 	}
 
 	identities, err := identity.NewService(db, identity.AuthOptions{
-		SigningKeys: []string{"test:secret"}, ActiveKeyID: "test", SessionTTLSeconds: 3600, APIKeyPepper: "test-pepper",
+		SigningKeys: []string{"test:secret"}, ActiveKeyID: "test", SessionTTLSeconds: 3600, APIKeyPepper: "test-pepper", DevAuthEnabled: true,
 	})
 	if err != nil {
 		t.Fatalf("identity service: %v", err)

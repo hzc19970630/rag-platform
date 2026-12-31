@@ -291,6 +291,12 @@ func (s *Service) buildAndStoreExportBundle(
 }
 
 func (s *Service) signDownloadToken(claims downloadTokenClaims) (string, error) {
+	if s == nil || len(s.signingKey) == 0 {
+		if s != nil && s.signingKeyErr != nil {
+			return "", s.signingKeyErr
+		}
+		return "", ErrDownloadSigningKeyRequired
+	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", err
@@ -303,6 +309,9 @@ func (s *Service) signDownloadToken(claims downloadTokenClaims) (string, error) 
 }
 
 func (s *Service) verifyDownloadToken(raw string) (downloadTokenClaims, error) {
+	if s == nil || len(s.signingKey) == 0 {
+		return downloadTokenClaims{}, apperror.ErrForbidden
+	}
 	parts := strings.Split(strings.TrimSpace(raw), ".")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return downloadTokenClaims{}, apperror.ErrForbidden
@@ -374,6 +383,12 @@ func newZipBundleBuilder(modified time.Time) (*zipBundleBuilder, error) {
 	tmpFile, err := os.CreateTemp("", "ediscovery-*.zip")
 	if err != nil {
 		return nil, fmt.Errorf("create temp ediscovery zip: %w", err)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		name := tmpFile.Name()
+		_ = tmpFile.Close()
+		_ = os.Remove(name)
+		return nil, fmt.Errorf("chmod temp ediscovery zip: %w", err)
 	}
 	profile := cryptoagile.DefaultProfile()
 	bundleHasher := cryptoagile.NewHash(profile)

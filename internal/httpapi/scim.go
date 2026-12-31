@@ -388,6 +388,9 @@ func scimPrincipal(c *gin.Context) identity.SCIMPrincipal {
 }
 
 func scimBaseURL(c *gin.Context, cfg config.Config) string {
+	if base := strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/"); base != "" {
+		return base + "/api/v1/scim/v2"
+	}
 	host := strings.TrimSpace(c.Request.Host)
 	if host == "" {
 		return "/api/v1/scim/v2"

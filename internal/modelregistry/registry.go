@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"sort"
@@ -114,6 +115,9 @@ type Options struct {
 	ProbeProvider func(context.Context, ProviderRoute) error
 	// Metrics records budget warnings, blocks, tokens and fallback switches.
 	Metrics metrics.Recorder
+	// BudgetStore optionally backs multi-replica budget reservations and RPM
+	// quotas (e.g., via NewRedisBudgetStore). Nil uses in-process maps.
+	BudgetStore BudgetReservationStore
 }
 
 // Registry is safe for concurrent use by the API and worker processes.
@@ -140,6 +144,7 @@ type Registry struct {
 	warnedBudgets      map[string]time.Time
 	budgetLocks        [budgetLockShards]sync.Mutex
 	budgetReservations map[string][]budgetReservation
+	budgetStore        BudgetReservationStore
 	knownTables        sync.Map
 }
 
@@ -208,6 +213,7 @@ func New(db *gorm.DB, options Options) (*Registry, error) {
 		usage:                 make(map[string]usageWindow),
 		warnedBudgets:         make(map[string]time.Time),
 		budgetReservations:    make(map[string][]budgetReservation),
+		budgetStore:           options.BudgetStore,
 	}
 	for _, entry := range options.Models {
 		entry.Name = strings.TrimSpace(entry.Name)
@@ -303,7 +309,7 @@ func (r *Registry) ResolveForKnowledgeBase(ctx context.Context, tenantID, knowle
 	if err != nil {
 		return Resolution{}, err
 	}
-	if err := r.consumeQuota(tenantID, capability); err != nil {
+	if err := r.consumeQuota(ctx, tenantID, capability); err != nil {
 		return Resolution{}, err
 	}
 	return resolution, nil
@@ -810,11 +816,40 @@ func (r *Registry) TestDeploymentCapability(ctx context.Context, capability mode
 	return result, nil
 }
 
-func (r *Registry) consumeQuota(tenantID string, capability model.Capability) error {
+// SetBudgetStore attaches an optional shared BudgetReservationStore (such as
+// NewRedisBudgetStore) for cross-replica budget reservations and RPM quotas.
+// Passing nil reverts to in-process maps.
+func (r *Registry) SetBudgetStore(store BudgetReservationStore) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.budgetStore = store
+	r.mu.Unlock()
+}
+
+func (r *Registry) activeBudgetStore() BudgetReservationStore {
+	r.mu.Lock()
+	store := r.budgetStore
+	r.mu.Unlock()
+	return store
+}
+
+func (r *Registry) consumeQuota(ctx context.Context, tenantID string, capability model.Capability) error {
 	if r.requestsPerMinute <= 0 {
 		return nil
 	}
 	now := r.now()
+	if store := r.activeBudgetStore(); store != nil {
+		admitted, err := store.ConsumeRPM(ctx, tenantID, string(capability), r.requestsPerMinute, now)
+		if err == nil {
+			if !admitted {
+				return fmt.Errorf("%w: the model request budget of %d per minute has been consumed", apperror.ErrQuotaExceeded, r.requestsPerMinute)
+			}
+			return nil
+		}
+		slog.Warn("model_rpm_store_fallback", "tenant_id", tenantID, "capability", string(capability), "error", err)
+	}
 	key := tenantID + "|" + string(capability)
 	r.mu.Lock()
 	defer r.mu.Unlock()

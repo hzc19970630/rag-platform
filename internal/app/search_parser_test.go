@@ -14,13 +14,16 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/config"
 	"github.com/hzc19970630/rag-platform/internal/ingestion"
+	"github.com/hzc19970630/rag-platform/internal/knowledgeprojection"
 	"github.com/hzc19970630/rag-platform/internal/platform/docreader"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/evidenceindex"
+	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/search"
 	"github.com/hzc19970630/rag-platform/internal/retrieval"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
+	"time"
 )
 
 type stubKnowledgeKeywordSearcher struct {
@@ -365,5 +368,124 @@ func TestRetrievalDefaultsDelegatesToConfigParams(t *testing.T) {
 	want := retrieval.DefaultParams()
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("retrievalDefaults = %+v, want %+v", got, want)
+	}
+}
+
+func TestOpenSearchEnsureIndexesKnowledgeWriterAndLiveAllowedDocuments(t *testing.T) {
+	db := openTestSQLiteDB(t)
+	if err := db.AutoMigrate(&models.Document{}, &models.DocumentSourceACL{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now().UTC()
+	deletedAt := now
+	seedDocs := []models.Document{
+		{ID: "doc-user", TenantID: "t1", KnowledgeBaseID: "kb1", OwnerID: "u1", Filename: "u.txt", SourceACLEnforced: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "doc-dept", TenantID: "t1", KnowledgeBaseID: "kb1", OwnerID: "u1", Filename: "d.txt", SourceACLEnforced: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "doc-grp", TenantID: "t1", KnowledgeBaseID: "kb1", OwnerID: "u1", Filename: "g.txt", SourceACLEnforced: true, CreatedAt: now, UpdatedAt: now},
+		{ID: "doc-deleted", TenantID: "t1", KnowledgeBaseID: "kb1", OwnerID: "u1", Filename: "x.txt", SourceACLEnforced: true, DeletedAt: &deletedAt, CreatedAt: now, UpdatedAt: now},
+		{ID: "doc-other-tenant", TenantID: "t2", KnowledgeBaseID: "kb1", OwnerID: "u1", Filename: "t2.txt", SourceACLEnforced: true, CreatedAt: now, UpdatedAt: now},
+	}
+	for _, doc := range seedDocs {
+		if err := db.Create(&doc).Error; err != nil {
+			t.Fatalf("seed doc %s: %v", doc.ID, err)
+		}
+	}
+	seedACLs := []models.DocumentSourceACL{
+		{TenantID: "t1", DocumentID: "doc-user", PrincipalType: "user", PrincipalID: "alice", CreatedAt: now},
+		{TenantID: "t1", DocumentID: "doc-dept", PrincipalType: "department", PrincipalID: "dept-eng", CreatedAt: now},
+		{TenantID: "t1", DocumentID: "doc-grp", PrincipalType: "group", PrincipalID: "grp-sec", CreatedAt: now},
+		{TenantID: "t1", DocumentID: "doc-deleted", PrincipalType: "user", PrincipalID: "alice", CreatedAt: now},
+		{TenantID: "t2", DocumentID: "doc-other-tenant", PrincipalType: "user", PrincipalID: "alice", CreatedAt: now},
+	}
+	for _, acl := range seedACLs {
+		if err := db.Create(&acl).Error; err != nil {
+			t.Fatalf("seed acl: %v", err)
+		}
+	}
+
+	resolver := newOpenSearchAllowedDocumentsFunc(db)
+	gotIDs, err := resolver(context.Background(), "t1", []string{"kb1"}, "alice", []string{"dept-eng"}, []string{"grp-sec"})
+	if err != nil {
+		t.Fatalf("allowed docs resolver: %v", err)
+	}
+	gotSet := map[string]bool{}
+	for _, id := range gotIDs {
+		gotSet[id] = true
+	}
+	if len(gotSet) != 3 || !gotSet["doc-user"] || !gotSet["doc-dept"] || !gotSet["doc-grp"] {
+		t.Fatalf("unexpected live allowed doc IDs: %v", gotIDs)
+	}
+
+	// Verify EnsureIndexes + knowledgeIndexWriterAdapter.
+	var putPaths []string
+	var bulkCalls, deleteCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPut:
+			putPaths = append(putPaths, r.URL.Path)
+			_, _ = w.Write([]byte(`{"acknowledged":true}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/rag_idx_knowledge/_bulk":
+			bulkCalls++
+			_, _ = w.Write([]byte(`{"errors":false,"items":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/rag_idx_knowledge/_delete_by_query":
+			deleteCalls++
+			_, _ = w.Write([]byte(`{"deleted":1,"failures":[]}`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	wiring, err := buildKeywordSearchers(config.SearchConfig{
+		Backend:               "opensearch",
+		OpenSearchEndpoints:   []string{srv.URL},
+		OpenSearchIndexPrefix: "rag_idx",
+		OpenSearchTimeoutSec:  5,
+	}, db, nil)
+	if err != nil {
+		t.Fatalf("buildKeywordSearchers: %v", err)
+	}
+	if err := ensureOpenSearchIndexes(context.Background(), wiring); err != nil {
+		t.Fatalf("ensureOpenSearchIndexes: %v", err)
+	}
+	if len(putPaths) != 2 || putPaths[0] != "/rag_idx_chunks" || putPaths[1] != "/rag_idx_knowledge" {
+		t.Fatalf("unexpected EnsureIndexes PUT paths: %v", putPaths)
+	}
+	if wiring.knowledgeWriter == nil {
+		t.Fatal("expected knowledgeWriter to be wired in OpenSearch mode")
+	}
+	if err := wiring.knowledgeWriter.IndexKnowledgeRecords(context.Background(), []knowledgeprojection.KnowledgeIndexEntry{
+		{PageID: "p1", VersionID: "v1", TenantID: "t1", KnowledgeBaseID: "kb1", Title: "T", Content: "Body", Status: "ACTIVE"},
+	}); err != nil {
+		t.Fatalf("IndexKnowledgeRecords: %v", err)
+	}
+	if err := wiring.knowledgeWriter.DeleteKnowledgeRecords(context.Background(), "t1", []string{"p1"}); err != nil {
+		t.Fatalf("DeleteKnowledgeRecords: %v", err)
+	}
+	if bulkCalls != 1 || deleteCalls != 1 {
+		t.Fatalf("expected bulk=1 delete=1, got bulk=%d delete=%d", bulkCalls, deleteCalls)
+	}
+	if err := wiring.openSearch.Close(); err != nil {
+		t.Fatalf("openSearch.Close: %v", err)
+	}
+
+	// EnsureIndexes must fail fast when OpenSearch returns 500.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`cluster down`))
+	}))
+	defer failSrv.Close()
+	failWiring, err := buildKeywordSearchers(config.SearchConfig{
+		Backend:               "opensearch",
+		OpenSearchEndpoints:   []string{failSrv.URL},
+		OpenSearchIndexPrefix: "rag_fail",
+		OpenSearchTimeoutSec:  1,
+	}, db, nil)
+	if err != nil {
+		t.Fatalf("buildKeywordSearchers(fail): %v", err)
+	}
+	if err := ensureOpenSearchIndexes(context.Background(), failWiring); err == nil {
+		t.Fatal("expected ensureOpenSearchIndexes to fail fast on 500")
 	}
 }

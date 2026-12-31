@@ -52,6 +52,48 @@ def _worker_oversized_payload(size):
     return {"size": size}, b"X" * size
 
 
+def _worker_report_rlimits():
+    import resource
+
+    return {
+        "pid": os.getpid(),
+        "as": list(resource.getrlimit(resource.RLIMIT_AS)),
+        "cpu": list(resource.getrlimit(resource.RLIMIT_CPU)),
+        "fsize": list(resource.getrlimit(resource.RLIMIT_FSIZE)),
+    }, b"ok"
+
+
+def _worker_raise_value_error(msg):
+    raise ValueError(msg)
+
+
+def _worker_report_hardened_env():
+    return {
+        "pid": os.getpid(),
+        "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX", ""),
+        "omp_num_threads": os.environ.get("OMP_NUM_THREADS", ""),
+    }, b"env-ok"
+
+
+def _worker_slow_atexit_ok(payload):
+    import atexit as _atexit
+
+    def _slow_teardown():
+        time.sleep(2.0)
+
+    _atexit.register(_slow_teardown)
+    return {"pid": os.getpid()}, payload
+
+
+def _worker_burn_cpu_briefly(target_seconds):
+    start = time.process_time()
+    acc = 0
+    while (time.process_time() - start) < float(target_seconds):
+        for i in range(10000):
+            acc += i * i
+    return {"pid": os.getpid(), "cpu": time.process_time(), "acc": acc % 97}, b"burned"
+
+
 def _text_pdf_from_stream(stream_bytes):
     objs = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -1002,6 +1044,308 @@ class DocreaderHardeningTests(unittest.TestCase):
                 os.environ.pop("DOCREADER_ISOLATE_NATIVE_WORKERS", None)
             else:
                 os.environ["DOCREADER_ISOLATE_NATIVE_WORKERS"] = prev_env
+
+    def test_warm_worker_pool_reuses_recycles_and_applies_rlimits(self):
+        prev_max_tasks = os.environ.get("DOCREADER_NATIVE_WORKER_MAX_TASKS")
+        prev_mem = os.environ.get("DOCREADER_NATIVE_WORKER_MAX_MEMORY_MB")
+        prev_cpu = os.environ.get("DOCREADER_NATIVE_WORKER_MAX_CPU_SECONDS")
+        prev_fsize = os.environ.get("DOCREADER_NATIVE_WORKER_MAX_FSIZE_MB")
+        subprocess_worker.shutdown_worker_pool()
+        try:
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_TASKS"] = "3"
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_MEMORY_MB"] = "1536"
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_CPU_SECONDS"] = "90"
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_FSIZE_MB"] = "32"
+
+            # 1. Warm worker is reused across consecutive calls up to MAX_TASKS_PER_WORKER=3.
+            m1, p1 = subprocess_worker.run_isolated(_worker_echo_ok, (b"one",), timeout_sec=5.0)
+            m2, p2 = subprocess_worker.run_isolated(_worker_echo_ok, (b"two",), timeout_sec=5.0)
+            m3, p3 = subprocess_worker.run_isolated(_worker_echo_ok, (b"three",), timeout_sec=5.0)
+            self.assertEqual((p1, p2, p3), (b"one", b"two", b"three"))
+            self.assertEqual(m1["pid"], m2["pid"])
+            self.assertEqual(m2["pid"], m3["pid"])
+            self.assertNotEqual(m1["pid"], os.getpid())
+
+            # 2. Fourth call spawns a fresh recycled child PID!
+            m4, _ = subprocess_worker.run_isolated(_worker_echo_ok, (b"four",), timeout_sec=5.0)
+            self.assertNotEqual(m4["pid"], m1["pid"])
+
+            # 3. Error immediately recycles the child worker so tainted state never carries over.
+            with self.assertRaises(ValueError):
+                subprocess_worker.run_isolated(_worker_raise_value_error, ("bad_input",), timeout_sec=5.0)
+            m5, _ = subprocess_worker.run_isolated(_worker_echo_ok, (b"five",), timeout_sec=5.0)
+            self.assertNotEqual(m5["pid"], m4["pid"])
+
+            # 4. OS rlimits (RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE) are applied inside Unix children.
+            if subprocess_worker.resource is not None:
+                rmeta, rpay = subprocess_worker.run_isolated(_worker_report_rlimits, (), timeout_sec=5.0)
+                self.assertEqual(rpay, b"ok")
+                self.assertLessEqual(rmeta["as"][0], 1536 * 1024 * 1024)
+                self.assertGreater(rmeta["as"][0], 0)
+                self.assertLessEqual(rmeta["cpu"][0], 90)
+                self.assertGreater(rmeta["cpu"][0], 0)
+                self.assertLessEqual(rmeta["fsize"][0], 32 * 1024 * 1024)
+                self.assertGreater(rmeta["fsize"][0], 0)
+        finally:
+            subprocess_worker.shutdown_worker_pool()
+            for key, prev in (
+                ("DOCREADER_NATIVE_WORKER_MAX_TASKS", prev_max_tasks),
+                ("DOCREADER_NATIVE_WORKER_MAX_MEMORY_MB", prev_mem),
+                ("DOCREADER_NATIVE_WORKER_MAX_CPU_SECONDS", prev_cpu),
+                ("DOCREADER_NATIVE_WORKER_MAX_FSIZE_MB", prev_fsize),
+            ):
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
+
+    def test_encrypted_pdf_raises_terminal_encrypted_document(self):
+        text_pdf = _text_pdf_from_stream(b"BT /F1 14 Tf 1 0 0 1 72 720 Tm (Secret) Tj ET")
+        writer = PdfWriter()
+        writer.add_page(PdfReader(io.BytesIO(text_pdf)).pages[0])
+        writer.encrypt("top-secret-password")
+        enc_buf = io.BytesIO()
+        writer.write(enc_buf)
+        enc_bytes = enc_buf.getvalue()
+
+        with self.assertRaises(ValueError) as parse_ctx:
+            docreader_main.parse_content("locked.pdf", "application/pdf", enc_bytes)
+        self.assertEqual(str(parse_ctx.exception), "encrypted_document")
+
+        with self.assertRaises(ValueError) as render_ctx:
+            pdf_parser.render_pdf_page(enc_bytes, 1, purpose="preview")
+        self.assertEqual(str(render_ctx.exception), "encrypted_document")
+
+        # Also verify disk-backed encrypted PDF closes handle cleanly and returns encrypted_document via gRPC.
+        reader = docreader_main.Reader()
+        resp = reader.ParseDocument(
+            shared.docreader_pb2.ParseDocumentRequest(
+                schema_version="SourceObjectV1",
+                document_version_id="v-enc-pdf",
+                filename="locked.pdf",
+                mime_type="application/pdf",
+                content=enc_bytes,
+            ),
+            None,
+        )
+        self.assertEqual(resp.error_code, "encrypted_document")
+
+    def test_pptx_parses_each_slide_xml_once(self):
+        def _zip_bytes(parts):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for name, content in parts.items():
+                    zf.writestr(name, content)
+            return buf.getvalue()
+
+        pres_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>'
+            '<p:sldSz cx="12192000" cy="6858000"/></p:presentation>'
+        )
+        pres_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>'
+            "</Relationships>"
+        )
+        slide_tpl = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="1" name="Title 1"/><p:cNvSpPr/>'
+            '<p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>'
+            '<p:txBody><a:p><a:r><a:t>Slide %d</a:t></a:r></a:p></p:txBody></p:sp>'
+            "</p:spTree></p:cSld></p:sld>"
+        )
+        slide_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+            '<Relationship Id="rIdNotes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>'
+            "</Relationships>"
+        )
+        layout_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+            '<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="1" name="Title"/><p:cNvSpPr/>'
+            '<p:nvPr><p:ph type="title" idx="0"/></p:nvPr></p:nvSpPr></p:sp></p:spTree></p:cSld></p:sldLayout>'
+        )
+        notes_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>'
+            '<p:txBody><a:p><a:r><a:t>Cached note</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>'
+        )
+        pptx_bytes = _zip_bytes({
+            "ppt/presentation.xml": pres_xml,
+            "ppt/_rels/presentation.xml.rels": pres_rels,
+            "ppt/slides/slide1.xml": slide_tpl % 1,
+            "ppt/slides/slide2.xml": slide_tpl % 2,
+            "ppt/slides/_rels/slide1.xml.rels": slide_rels,
+            "ppt/slides/_rels/slide2.xml.rels": slide_rels,
+            "ppt/slideLayouts/slideLayout1.xml": layout_xml,
+            "ppt/notesSlides/notesSlide1.xml": notes_xml,
+        })
+
+        read_counts = {}
+        orig_read_xml = shared._OoxmlArchive.read_xml
+
+        def _counting_read_xml(self_arch, name):
+            read_counts[name] = read_counts.get(name, 0) + 1
+            return orig_read_xml(self_arch, name)
+
+        shared._OoxmlArchive.read_xml = _counting_read_xml
+        try:
+            blocks, title = docreader_main.parse_content(
+                "cached.pptx", shared.SLIDE_MIME, pptx_bytes, ocr_sink=lambda _p: None,
+            )
+            self.assertEqual(title, "Slide 1")
+            self.assertTrue(any(b.text == "Cached note" for b in blocks))
+            self.assertEqual(read_counts.get("ppt/slides/slide1.xml"), 1)
+            self.assertEqual(read_counts.get("ppt/slides/slide2.xml"), 1)
+            self.assertEqual(read_counts.get("ppt/slides/_rels/slide1.xml.rels"), 1)
+            self.assertEqual(read_counts.get("ppt/slides/_rels/slide2.xml.rels"), 1)
+            # Shared slideLayout1.xml parsed only once across both slides.
+            self.assertEqual(read_counts.get("ppt/slideLayouts/slideLayout1.xml"), 1)
+        finally:
+            shared._OoxmlArchive.read_xml = orig_read_xml
+
+    def test_wps_rtf_depth_limit_and_ole_et_size_guard(self):
+        # 1. Excessively nested RTF braces fail closed with document_too_complex.
+        deep_rtf = b"{\\rtf1" + (b"{" * (wps_parsers._MAX_RTF_DEPTH + 10)) + b"boom" + (b"}" * (wps_parsers._MAX_RTF_DEPTH + 11))
+        with self.assertRaises(ValueError) as rtf_ctx:
+            wps_parsers.parse_wps(deep_rtf, "deep.wps")
+        self.assertEqual(str(rtf_ctx.exception), "document_too_complex")
+
+        # Valid shallow RTF still parses cleanly.
+        ok_rtf = b"{\\rtf1\\ansi Hello {\\b WPS} World\\par}"
+        blocks, _ = wps_parsers.parse_wps(ok_rtf, "ok.wps")
+        self.assertTrue(any("Hello WPS World" in b.text for b in blocks))
+
+        # 2. Oversized OLE .et file is rejected before loading into xlrd.
+        prev_et_cap = wps_parsers._MAX_OLE_ET_BYTES
+        try:
+            wps_parsers._MAX_OLE_ET_BYTES = 128
+            oversized_et = wps_parsers._OLE2_MAGIC + (b"\x00" * 256)
+            with self.assertRaises(ValueError) as et_ctx:
+                wps_parsers.parse_et(oversized_et, "huge.et")
+            self.assertEqual(str(et_ctx.exception), "document_too_complex")
+        finally:
+            wps_parsers._MAX_OLE_ET_BYTES = prev_et_cap
+
+    def test_subprocess_worker_hardening_defaults_soft_cpu_recycle_and_final_task_return(self):
+        import types
+
+        # 1. Default VSZ cap raised to 4096 MiB and RLIMIT_CPU scales with max_tasks.
+        self.assertEqual(subprocess_worker.DEFAULT_WORKER_MAX_MEMORY_MB, 4096)
+        env_keys = (
+            "DOCREADER_NATIVE_WORKER_MAX_TASKS",
+            "DOCREADER_NATIVE_WORKER_MAX_MEMORY_MB",
+            "DOCREADER_NATIVE_WORKER_MAX_CPU_SECONDS",
+            "DOCREADER_NATIVE_WORKER_SOFT_CPU_SECONDS",
+            "MALLOC_ARENA_MAX",
+        )
+        saved_env = {k: os.environ.get(k) for k in env_keys}
+        subprocess_worker.shutdown_worker_pool()
+        try:
+            for k in env_keys:
+                os.environ.pop(k, None)
+            mem_bytes, cpu_sec, _ = subprocess_worker.configured_worker_rlimits()
+            self.assertEqual(mem_bytes, 4096 * 1024 * 1024)
+            self.assertGreaterEqual(cpu_sec, max(600, subprocess_worker.DEFAULT_MAX_TASKS_PER_WORKER * 30))
+
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_TASKS"] = "40"
+            _, scaled_cpu, _ = subprocess_worker.configured_worker_rlimits()
+            self.assertEqual(scaled_cpu, 40 * 30)
+
+            # 2. _harden_child_env sets MALLOC_ARENA_MAX=2 via setdefault and child observes it.
+            os.environ.pop("MALLOC_ARENA_MAX", None)
+            subprocess_worker._harden_child_env()
+            self.assertEqual(os.environ.get("MALLOC_ARENA_MAX"), "2")
+            os.environ["MALLOC_ARENA_MAX"] = "4"
+            subprocess_worker._harden_child_env()
+            self.assertEqual(os.environ.get("MALLOC_ARENA_MAX"), "4")
+            os.environ.pop("MALLOC_ARENA_MAX", None)
+
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_TASKS"] = "5"
+            env_meta, env_payload = subprocess_worker.run_isolated(_worker_report_hardened_env, (), timeout_sec=5.0)
+            self.assertEqual(env_payload, b"env-ok")
+            self.assertEqual(env_meta["malloc_arena_max"], "2")
+            self.assertEqual(env_meta["omp_num_threads"], "1")
+
+            # 3. _op_rapidocr_recognize passes single-threaded ONNX kwargs and falls back on TypeError.
+            calls = []
+
+            class _KwargsRapidOCR:
+                def __init__(self, **kwargs):
+                    calls.append(kwargs)
+
+                def __call__(self, _payload):
+                    return [([[0, 0], [10, 0], [10, 10], [0, 10]], "hello", 0.99)], None
+
+            class _NoKwargsRapidOCR:
+                def __init__(self):
+                    calls.append("fallback-no-kwargs")
+
+                def __call__(self, _payload):
+                    return [([[0, 0], [10, 0], [10, 10], [0, 10]], "fallback", 0.99)], None
+
+            orig_mod = sys.modules.get("rapidocr_onnxruntime")
+            orig_engine = subprocess_worker._CHILD_RAPIDOCR_ENGINE
+            try:
+                fake_mod = types.ModuleType("rapidocr_onnxruntime")
+                fake_mod.RapidOCR = _KwargsRapidOCR
+                sys.modules["rapidocr_onnxruntime"] = fake_mod
+                subprocess_worker._CHILD_RAPIDOCR_ENGINE = None
+                _, out1 = subprocess_worker._op_rapidocr_recognize("bytes", b"img")
+                self.assertEqual(out1, b"hello")
+                self.assertEqual(calls[0], {"intra_op_num_threads": 1, "inter_op_num_threads": 1})
+
+                fake_mod.RapidOCR = _NoKwargsRapidOCR
+                subprocess_worker._CHILD_RAPIDOCR_ENGINE = None
+                _, out2 = subprocess_worker._op_rapidocr_recognize("bytes", b"img")
+                self.assertEqual(out2, b"fallback")
+                self.assertEqual(calls[1], "fallback-no-kwargs")
+            finally:
+                subprocess_worker._CHILD_RAPIDOCR_ENGINE = orig_engine
+                if orig_mod is None:
+                    sys.modules.pop("rapidocr_onnxruntime", None)
+                else:
+                    sys.modules["rapidocr_onnxruntime"] = orig_mod
+
+            # 4. Final task (max_tasks reached) ALWAYS returns completed payload even on slow teardown.
+            subprocess_worker.shutdown_worker_pool()
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_TASKS"] = "1"
+            meta_final, payload_final = subprocess_worker.run_isolated(
+                _worker_slow_atexit_ok,
+                (b"completed-25th-page",),
+                timeout_sec=5.0,
+                grace_seconds=0.1,
+            )
+            self.assertEqual(payload_final, b"completed-25th-page")
+            self.assertNotEqual(meta_final["pid"], os.getpid())
+
+            # 5. Soft CPU process_time check recycles warm worker cleanly between tasks (new PID, no error).
+            subprocess_worker.shutdown_worker_pool()
+            os.environ["DOCREADER_NATIVE_WORKER_MAX_TASKS"] = "10"
+            os.environ["DOCREADER_NATIVE_WORKER_SOFT_CPU_SECONDS"] = "0.05"
+            m_cpu1, p_cpu1 = subprocess_worker.run_isolated(_worker_burn_cpu_briefly, (0.08,), timeout_sec=5.0)
+            self.assertEqual(p_cpu1, b"burned")
+            m_cpu2, p_cpu2 = subprocess_worker.run_isolated(_worker_echo_ok, (b"after-soft-recycle",), timeout_sec=5.0)
+            self.assertEqual(p_cpu2, b"after-soft-recycle")
+            self.assertNotEqual(m_cpu1["pid"], m_cpu2["pid"])
+        finally:
+            subprocess_worker.shutdown_worker_pool()
+            for k, prev in saved_env.items():
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
 
 
 if __name__ == "__main__":

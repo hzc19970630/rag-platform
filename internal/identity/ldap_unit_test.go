@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/go-ldap/ldap/v3"
@@ -160,5 +161,29 @@ func TestServiceAuthSwitchesAndAudience(t *testing.T) {
 		if _, err := dead.Authenticate(context.Background(), "alice", "secret"); err == nil {
 			t.Fatalf("unreachable directory %s must fail", address)
 		}
+	}
+}
+
+func TestLDAPConnectRejectsCleartextWithoutStartTLSOrAllowInsecure(t *testing.T) {
+	// Cleartext ldap:// without StartTLS or AllowInsecure must fail before dialing.
+	cleartext := ldapTestClient(LDAPOptions{URL: "ldap://ldap.example.com:389", TimeoutSeconds: 1})
+	if _, err := cleartext.connect(context.Background()); err == nil || !strings.Contains(err.Error(), "cleartext") {
+		t.Fatalf("cleartext ldap:// connect = %v, want cleartext rejection", err)
+	}
+
+	// Unsupported scheme is also rejected.
+	badScheme := ldapTestClient(LDAPOptions{URL: "http://ldap.example.com:389", TimeoutSeconds: 1})
+	if _, err := badScheme.connect(context.Background()); err == nil || !strings.Contains(err.Error(), "unsupported scheme") {
+		t.Fatalf("http:// connect = %v, want unsupported scheme error", err)
+	}
+
+	// StartTLS or explicit AllowInsecure proceeds past the cleartext guard to dial.
+	withStartTLS := ldapTestClient(LDAPOptions{URL: "ldap://127.0.0.1:1", StartTLS: true, TimeoutSeconds: 1})
+	if _, err := withStartTLS.connect(context.Background()); err == nil || strings.Contains(err.Error(), "cleartext") {
+		t.Fatalf("ldap:// with StartTLS should reach dialer, got %v", err)
+	}
+	withAllowInsecure := ldapTestClient(LDAPOptions{URL: "ldap://127.0.0.1:1", AllowInsecure: true, TimeoutSeconds: 1})
+	if _, err := withAllowInsecure.connect(context.Background()); err == nil || strings.Contains(err.Error(), "cleartext") {
+		t.Fatalf("ldap:// with AllowInsecure should reach dialer, got %v", err)
 	}
 }

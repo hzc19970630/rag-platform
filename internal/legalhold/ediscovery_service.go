@@ -136,13 +136,20 @@ func (s *Service) CreateExport(ctx context.Context, principal authz.Principal, i
 	return toExportView(row), nil
 }
 
-// ListExports lists tenant-scoped eDiscovery export jobs.
-func (s *Service) ListExports(ctx context.Context, principal authz.Principal) ([]ExportView, error) {
+// ListExports lists tenant-scoped eDiscovery export jobs with an optional
+// status filter.
+func (s *Service) ListExports(ctx context.Context, principal authz.Principal, status ...string) ([]ExportView, error) {
 	if err := s.requireOperator(ctx, principal); err != nil {
 		return nil, err
 	}
 	var rows []models.EDiscoveryExport
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+	query := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID)
+	if len(status) > 0 {
+		if trimmed := strings.ToUpper(strings.TrimSpace(status[0])); trimmed != "" {
+			query = query.Where("status = ?", trimmed)
+		}
+	}
+	if err := query.
 		Order("created_at DESC").
 		Limit(100).
 		Find(&rows).Error; err != nil {

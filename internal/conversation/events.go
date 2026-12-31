@@ -58,6 +58,17 @@ func (s *Service) appendEvent(ctx context.Context, requestID, tenantID, userID s
 	return s.appendEventAt(ctx, requestID, tenantID, userID, *sequence, eventType, data, emit)
 }
 
+// transportEmitError marks an error returned by the live SSE Emitter AFTER the
+// event was durably persisted to stream_events. Callers finishing a turn use
+// this to guarantee EventComplete is still persisted even if the client
+// disconnected while writing EventAnswer or EventError.
+type transportEmitError struct {
+	err error
+}
+
+func (e *transportEmitError) Error() string { return e.err.Error() }
+func (e *transportEmitError) Unwrap() error { return e.err }
+
 // appendEventAt persists one event at an explicit sequence. Async runs
 // allocate the sequence from answer_jobs, so the API's pre-flight events and
 // the worker's events share one counter even across processes.
@@ -78,7 +89,10 @@ func (s *Service) appendEventAt(ctx context.Context, requestID, tenantID, userID
 	if emit == nil {
 		return nil
 	}
-	return emit(Event{EventID: eventID(requestID, sequence), RequestID: requestID, Sequence: sequence, Type: eventType, Data: data})
+	if err := emit(Event{EventID: eventID(requestID, sequence), RequestID: requestID, Sequence: sequence, Type: eventType, Data: data}); err != nil {
+		return &transportEmitError{err: err}
+	}
+	return nil
 }
 
 func eventID(requestID string, sequence int) string {

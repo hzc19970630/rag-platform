@@ -108,7 +108,7 @@ func (e *ChunkExpander) appendParents(ctx context.Context, request ports.RecallR
 	if len(parentIDs) == 0 {
 		return nil
 	}
-	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	folderClause, folderArgs, denyAll := FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
 	if denyAll {
 		return nil
 	}
@@ -132,6 +132,20 @@ func (e *ChunkExpander) appendParents(ctx context.Context, request ports.RecallR
 	return nil
 }
 
+const neighbourChunksBatchQueryPrefix = `
+SELECT` + chunkColumnList + `
+FROM chunks c
+JOIN document_versions dv ON dv.id = c.document_version_id
+JOIN documents d ON d.id = dv.document_id
+WHERE c.tenant_id = ?
+  AND c.status = ?
+  AND c.parent_id IS NOT NULL
+  AND (`
+
+const neighbourChunksBatchQuerySuffix = `)
+  AND d.deleted_at IS NULL
+  AND d.latest_version_id = dv.id`
+
 func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.RecallRequest, selected []ports.Candidate, options ports.ExpansionOptions, result *[]ports.Candidate, seen map[string]bool, anchorScore map[string]float64) error {
 	ordinalsByVersion := map[string][]int{}
 	for _, candidate := range selected {
@@ -148,6 +162,9 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 		}
 		ordinalsByVersion[candidate.DocumentVersionID] = append(ordinalsByVersion[candidate.DocumentVersionID], candidate.Ordinal)
 	}
+	if len(ordinalsByVersion) == 0 {
+		return nil
+	}
 	// The cap makes iteration order observable: without a stable order the same
 	// query could drop different neighbours once MaxTotal is reached.
 	versionIDs := make([]string, 0, len(ordinalsByVersion))
@@ -156,45 +173,86 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 	}
 	sort.Strings(versionIDs)
 
-	added := 0
-	folderClause, folderArgs, denyAll := ports.FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
+	folderClause, folderArgs, denyAll := FolderSQLFilter("d", request.KnowledgeBaseIDs, request.Scope)
 	if denyAll {
 		return nil
 	}
-	const maxNeighbourOrdinalBatch = 1000
+
+	type versionBatch struct {
+		versionID string
+		targets   []int
+	}
+	const maxNeighbourOrdinalBatch = 500
+	const maxNeighbourQueryOrdinals = 1000
+	var batches []versionBatch
 	for _, versionID := range versionIDs {
-		ordinals := ordinalsByVersion[versionID]
-		targets := neighbourOrdinals(ordinals, options.PerSide)
-		if len(targets) == 0 {
-			continue
-		}
+		targets := neighbourOrdinals(ordinalsByVersion[versionID], options.PerSide)
 		for start := 0; start < len(targets); start += maxNeighbourOrdinalBatch {
 			end := start + maxNeighbourOrdinalBatch
 			if end > len(targets) {
 				end = len(targets)
 			}
-			query := neighbourChunksQuery
-			args := []any{request.TenantID, versionID, status.EvidenceReady, targets[start:end]}
+			batches = append(batches, versionBatch{versionID: versionID, targets: targets[start:end]})
+		}
+	}
+	if len(batches) == 0 {
+		return nil
+	}
+
+	// Execute all neighbour lookups across all distinct DocumentVersionIDs in a
+	// single tenantdb.InTx transaction and batched SQL queries instead of N+1
+	// transactions per version.
+	var allHits []ports.Hit
+	err := tenantdb.InTx(ctx, e.db, request.TenantID, func(tx *gorm.DB) error {
+		i := 0
+		for i < len(batches) {
+			var clauses []string
+			args := []any{request.TenantID, status.EvidenceReady}
+			ordinalsInQuery := 0
+			for i < len(batches) {
+				if len(clauses) > 0 && ordinalsInQuery+len(batches[i].targets) > maxNeighbourQueryOrdinals {
+					break
+				}
+				clauses = append(clauses, "(c.document_version_id = ? AND c.ordinal IN ?)")
+				args = append(args, batches[i].versionID, batches[i].targets)
+				ordinalsInQuery += len(batches[i].targets)
+				i++
+			}
+			var q strings.Builder
+			q.WriteString(neighbourChunksBatchQueryPrefix)
+			q.WriteString(strings.Join(clauses, " OR "))
+			q.WriteString(neighbourChunksBatchQuerySuffix)
 			if folderClause != "" {
-				query = strings.Replace(query, "ORDER BY c.ordinal", "  AND "+folderClause+"\nORDER BY c.ordinal", 1)
+				q.WriteString("\n  AND ")
+				q.WriteString(folderClause)
 				args = append(args, folderArgs...)
 			}
-			hits, err := e.load(ctx, request.TenantID, query, args...)
+			q.WriteString("\nORDER BY c.document_version_id ASC, c.ordinal ASC")
+
+			hits, err := scanExpansionRows(tx, q.String(), args...)
 			if err != nil {
 				return err
 			}
-			for _, hit := range hits {
-				if added >= options.MaxTotal {
-					return nil
-				}
-				if seen[hit.ChunkID] || !withinWindow(hit.Ordinal, ordinals, options.PerSide) || strings.HasPrefix(hit.SourcePath, "faq:") {
-					continue
-				}
-				anchor := bestAnchor(selected, hit.ChunkID, hit.DocumentVersionID, anchorScore)
-				appendExpanded(result, seen, hit, ports.ChannelNeighbor, anchor, options.ScoreFactor)
-				added++
-			}
+			allHits = append(allHits, hits...)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	added := 0
+	for _, hit := range allHits {
+		if added >= options.MaxTotal {
+			return nil
+		}
+		ordinals := ordinalsByVersion[hit.DocumentVersionID]
+		if seen[hit.ChunkID] || !withinWindow(hit.Ordinal, ordinals, options.PerSide) || strings.HasPrefix(hit.SourcePath, "faq:") {
+			continue
+		}
+		anchor := bestAnchor(selected, hit.ChunkID, hit.DocumentVersionID, anchorScore)
+		appendExpanded(result, seen, hit, ports.ChannelNeighbor, anchor, options.ScoreFactor)
+		added++
 	}
 	return nil
 }
@@ -241,22 +299,35 @@ func neighbourWindow(ordinals []int, perSide int) (int, int) {
 	return low - perSide, high + perSide
 }
 
+func scanExpansionRows(tx *gorm.DB, query string, values ...any) ([]ports.Hit, error) {
+	rows, err := tx.Raw(query, values...).Rows()
+	if err != nil {
+		return nil, fmt.Errorf("load expansion chunks: %w", err)
+	}
+	defer rows.Close()
+	var hits []ports.Hit
+	for rows.Next() {
+		var hit ports.Hit
+		if err := rows.Scan(&hit.ChunkID, &hit.ChunkRevision, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath); err != nil {
+			return nil, fmt.Errorf("scan expansion chunk: %w", err)
+		}
+		hits = append(hits, hit)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hits, nil
+}
+
 func (e *ChunkExpander) load(ctx context.Context, tenantID, query string, values ...any) ([]ports.Hit, error) {
 	var hits []ports.Hit
 	err := tenantdb.InTx(ctx, e.db, tenantID, func(tx *gorm.DB) error {
-		rows, err := tx.Raw(query, values...).Rows()
+		loaded, err := scanExpansionRows(tx, query, values...)
 		if err != nil {
-			return fmt.Errorf("load expansion chunks: %w", err)
+			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var hit ports.Hit
-			if err := rows.Scan(&hit.ChunkID, &hit.ChunkRevision, &hit.DocumentID, &hit.DocumentVersionID, &hit.KnowledgeBaseID, &hit.ParentID, &hit.Ordinal, &hit.Content, &hit.ContentHash, &hit.HeadingPath, &hit.PageNumber, &hit.SourcePath); err != nil {
-				return fmt.Errorf("scan expansion chunk: %w", err)
-			}
-			hits = append(hits, hit)
-		}
-		return rows.Err()
+		hits = loaded
+		return nil
 	})
 	if err != nil {
 		return nil, err

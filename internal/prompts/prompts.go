@@ -158,24 +158,29 @@ func (r *Registry) IDs() []string {
 	return ids
 }
 
-// Render substitutes {{name}} placeholders with the supplied values. Unknown
-// placeholders are left untouched so a template can reference a variable that
-// only some call sites provide.
+// Render substitutes {{name}} placeholders with the supplied values in a single
+// pass so replacement values containing "{{other}}" never undergo secondary
+// substitution. Unknown placeholders are left untouched so a template can
+// reference a variable that only some call sites provide.
 func (r *Registry) Render(id string, values map[string]string) (string, error) {
 	raw, ok := r.templates[id]
 	if !ok {
 		return "", fmt.Errorf("unknown prompt template %q", id)
 	}
-	rendered := raw
+	if len(values) == 0 {
+		return strings.TrimRight(raw, "\n"), nil
+	}
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)
 	}
-	// Sort so output is deterministic when several placeholders are replaced.
+	// Sort so replacement order is deterministic when several placeholders exist.
 	sort.Strings(names)
+	pairs := make([]string, 0, len(names)*2)
 	for _, name := range names {
-		rendered = strings.ReplaceAll(rendered, "{{"+name+"}}", values[name])
+		pairs = append(pairs, "{{"+name+"}}", values[name])
 	}
+	rendered := strings.NewReplacer(pairs...).Replace(raw)
 	return strings.TrimRight(rendered, "\n"), nil
 }
 

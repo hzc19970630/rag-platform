@@ -230,17 +230,22 @@ func TestCampaignLifecycleImmediateRevocationAndExceptions(t *testing.T) {
 		return ReviewItemView{}
 	}
 
-	// Exception must require both reason and future expiry.
+	// Exception must require both reason and future expiry; owner cannot self-approve their own API key.
 	scopedKeyItem := findItem(SubjectAPIKey, "key-scoped")
-	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, scopedKeyItem.ID, DecideItemInput{Decision: "exception", Reason: ""}); err == nil {
+	if _, err := f.service.DecideItem(ctx, admin, campaign.ID, scopedKeyItem.ID, DecideItemInput{Decision: "exception", Reason: ""}); err == nil {
 		t.Fatalf("expected error on exception without reason")
 	}
 	past := f.now.Add(-time.Hour)
-	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, scopedKeyItem.ID, DecideItemInput{Decision: "exception", Reason: "legacy integration", ExceptionExpiresAt: &past}); err == nil {
+	if _, err := f.service.DecideItem(ctx, admin, campaign.ID, scopedKeyItem.ID, DecideItemInput{Decision: "exception", Reason: "legacy integration", ExceptionExpiresAt: &past}); err == nil {
 		t.Fatalf("expected error on exception with past expiry")
 	}
 	exp := f.now.Add(14 * 24 * time.Hour)
-	decidedEx, err := f.service.DecideItem(ctx, owner, campaign.ID, scopedKeyItem.ID, DecideItemInput{
+	if _, err := f.service.DecideItem(ctx, owner, campaign.ID, scopedKeyItem.ID, DecideItemInput{
+		Decision: "exception", Reason: "self-approve own api key", ExceptionExpiresAt: &exp,
+	}); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("owner self-approving own API key = %v, want ErrForbidden", err)
+	}
+	decidedEx, err := f.service.DecideItem(ctx, admin, campaign.ID, scopedKeyItem.ID, DecideItemInput{
 		Decision: "exception", Reason: "legacy pipeline migration", ExceptionExpiresAt: &exp,
 	})
 	if err != nil || decidedEx.Decision != DecisionException || decidedEx.ExceptionExpiresAt == nil {
@@ -318,7 +323,7 @@ func TestCampaignLifecycleImmediateRevocationAndExceptions(t *testing.T) {
 	for _, item := range currentItems {
 		if item.Decision == DecisionPending {
 			decider := owner
-			if item.SubjectID == owner.SubjectID {
+			if item.SubjectID == owner.SubjectID || item.Snapshot.CreatedBy == owner.SubjectID {
 				decider = admin
 			}
 			if _, err := f.service.DecideItem(ctx, decider, campaign.ID, item.ID, DecideItemInput{Decision: "confirm"}); err != nil {

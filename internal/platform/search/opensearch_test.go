@@ -556,6 +556,12 @@ func TestOpenSearchBulkPartialErrorsDelete404AndBypassSourceACL(t *testing.T) {
 	if err := searcher.DeleteDocumentVersion(context.Background(), "t1", "dv-missing"); err != nil {
 		t.Fatalf("DeleteDocumentVersion 404 should be no-op, got %v", err)
 	}
+	if err := searcher.DeleteKnowledgeRecords(context.Background(), "", []string{"p1"}); err == nil {
+		t.Fatal("DeleteKnowledgeRecords without tenant must fail")
+	}
+	if err := searcher.DeleteKnowledgeRecords(context.Background(), "t1", []string{"p1", "p2"}); err != nil {
+		t.Fatalf("DeleteKnowledgeRecords 404 should be no-op, got %v", err)
+	}
 
 	// Deterministic 400 errors must NOT trip the circuit breaker (3 consecutive 400s still reach server).
 	for i := 0; i < 3; i++ {

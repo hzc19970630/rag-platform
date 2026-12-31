@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -34,12 +35,13 @@ var (
 )
 
 type cursorState struct {
-	ManifestHash string   `json:"manifestHash,omitempty"`
-	Position     int      `json:"position"`
-	Phase        string   `json:"phase,omitempty"`
-	UnmappedKeys []string `json:"unmappedKeys,omitempty"`
-	StartCursor  string   `json:"startCursor,omitempty"`
-	NextCursor   string   `json:"nextCursor,omitempty"`
+	ManifestHash         string   `json:"manifestHash,omitempty"`
+	Position             int      `json:"position"`
+	Phase                string   `json:"phase,omitempty"`
+	UnmappedKeys         []string `json:"unmappedKeys,omitempty"`
+	StartCursor          string   `json:"startCursor,omitempty"`
+	NextCursor           string   `json:"nextCursor,omitempty"`
+	LegalHeldExternalIDs []string `json:"legalHeldExternalIds,omitempty"`
 }
 
 type syncCounters struct {
@@ -124,6 +126,7 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 	if err != nil || !ready {
 		return err
 	}
+	ctx = tenantdb.WithTenant(ctx, exec.connector.TenantID)
 	defer func() {
 		if retErr != nil && !errors.Is(retErr, errSyncLeaseLost) {
 			// Release our active lease to NULL so Asynq retries can reclaim the
@@ -199,8 +202,13 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 		return w.failTerminal(ctx, exec.connector, exec.run, exec.state, exec.counters,
 			fmt.Sprintf("manifest contains %d items, above the configured limit of %d", len(manifest.Items), exec.config.MaxItemsPerRun))
 	}
-	if exec.state.ManifestHash != hash || exec.state.Position < 0 || exec.state.Position > len(manifest.Items) {
-		exec.state = cursorState{ManifestHash: hash, Phase: cursorPhaseItems, StartCursor: startCursor}
+	if exec.state.ManifestHash != hash || exec.state.Phase == cursorPhaseDone || exec.state.Position < 0 || exec.state.Position > len(manifest.Items) {
+		exec.state = cursorState{
+			ManifestHash:         hash,
+			Phase:                cursorPhaseItems,
+			StartCursor:          startCursor,
+			LegalHeldExternalIDs: exec.state.LegalHeldExternalIDs,
+		}
 	}
 	if exec.state.Phase == "" {
 		exec.state.Phase = cursorPhaseItems
@@ -245,7 +253,7 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 	}
 	exec.state.Phase = cursorPhaseDone
 	finalStatus := finalSyncStatus(exec.counters)
-	if finalStatus == StatusSucceeded || finalStatus == StatusPartial {
+	if finalStatus == StatusSucceeded {
 		exec.state.NextCursor = strings.TrimSpace(manifest.NextCursor)
 	}
 	if err := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary); err != nil {
@@ -270,8 +278,8 @@ func (w *Worker) resolveStartCursor(ctx context.Context, exec *syncExecution) (s
 		var prev models.SyncRun
 		err := tenantdb.MustScoped(w.db.WithContext(ctx), exec.connector.TenantID).
 			Select("id, cursor, finished_at").
-			Where("connector_id = ? AND id <> ? AND status IN ?",
-				exec.connector.ID, exec.run.ID, []string{StatusSucceeded, StatusPartial}).
+			Where("connector_id = ? AND id <> ? AND status = ?",
+				exec.connector.ID, exec.run.ID, StatusSucceeded).
 			Order("finished_at DESC, created_at DESC, id DESC").
 			First(&prev).Error
 		if err == nil {
@@ -460,7 +468,7 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	mapping := mappings[item.ExternalID]
 	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && unchangedByMetadata(*mapping, item) {
 		if exec.config.ACLMode == ACLModeSourceItemACL && mapping.ACLHash != aclHash {
-			return w.syncItemACLOnly(ctx, exec, mapping, itemGrants, aclHash, index)
+			return w.syncItemACLOnly(ctx, exec, mapping, item.Version, itemGrants, aclHash, index)
 		}
 		exec.counters.skipped++
 		return w.advanceCursor(ctx, exec, index)
@@ -485,7 +493,10 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	}
 	if mapping != nil && mapping.Status == ItemActive && mapping.DocumentID != nil && mapping.ContentHash == file.ContentHash {
 		if exec.config.ACLMode == ACLModeSourceItemACL && mapping.ACLHash != aclHash {
-			return w.syncItemACLOnly(ctx, exec, mapping, itemGrants, aclHash, index)
+			return w.syncItemACLOnly(ctx, exec, mapping, item.Version, itemGrants, aclHash, index)
+		}
+		if item.Version != "" && mapping.RemoteVersion != item.Version {
+			return w.refreshItemRemoteVersion(ctx, exec, mapping, item.Version, index)
 		}
 		exec.counters.skipped++
 		return w.advanceCursor(ctx, exec, index)
@@ -515,10 +526,14 @@ func (w *Worker) syncSingleItem(ctx context.Context, exec *syncExecution, port C
 	return w.persistSyncedMapping(ctx, exec, item, filename, file.ContentHash, aclHash, itemGrants, result, index, mapping, mappings)
 }
 
-func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mapping *models.ConnectorItem, grants []resolvedGrant, aclHash string, index int) error {
+func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mapping *models.ConnectorItem, remoteVersion string, grants []resolvedGrant, aclHash string, index int) error {
 	now := time.Now().UTC()
 	exec.counters.updated++
 	exec.state.Position = index + 1
+	updates := map[string]any{"acl_hash": aclHash, "last_synced_at": &now, "updated_at": now}
+	if remoteVersion != "" && mapping.RemoteVersion != remoteVersion {
+		updates["remote_version"] = remoteVersion
+	}
 	var changed bool
 	err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
 		var err error
@@ -529,7 +544,7 @@ func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mappi
 		if err := tenantdb.MustScoped(tx, exec.connector.TenantID).
 			Model(&models.ConnectorItem{}).
 			Where("id = ?", mapping.ID).
-			Updates(map[string]any{"acl_hash": aclHash, "last_synced_at": &now, "updated_at": now}).Error; err != nil {
+			Updates(updates).Error; err != nil {
 			return err
 		}
 		return w.saveProgressTx(tx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary)
@@ -544,6 +559,32 @@ func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mappi
 		exec.aclChanged = true
 	}
 	mapping.ACLHash = aclHash
+	if remoteVersion != "" {
+		mapping.RemoteVersion = remoteVersion
+	}
+	return nil
+}
+
+func (w *Worker) refreshItemRemoteVersion(ctx context.Context, exec *syncExecution, mapping *models.ConnectorItem, remoteVersion string, index int) error {
+	now := time.Now().UTC()
+	exec.counters.skipped++
+	exec.state.Position = index + 1
+	err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+		if err := tenantdb.MustScoped(tx, exec.connector.TenantID).
+			Model(&models.ConnectorItem{}).
+			Where("id = ?", mapping.ID).
+			Updates(map[string]any{"remote_version": remoteVersion, "last_synced_at": &now, "updated_at": now}).Error; err != nil {
+			return err
+		}
+		return w.saveProgressTx(tx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary)
+	})
+	if err != nil {
+		if errors.Is(err, errSyncLeaseLost) {
+			return err
+		}
+		return fmt.Errorf("refresh remote version for %q: %w", mapping.ExternalID, err)
+	}
+	mapping.RemoteVersion = remoteVersion
 	return nil
 }
 
@@ -626,6 +667,45 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 	return nil
 }
 
+func (w *Worker) loadKnownLegalHeld(ctx context.Context, exec *syncExecution) map[string]struct{} {
+	known := make(map[string]struct{}, len(exec.state.LegalHeldExternalIDs))
+	for _, id := range exec.state.LegalHeldExternalIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			known[trimmed] = struct{}{}
+		}
+	}
+	if w.db != nil {
+		var prev models.SyncRun
+		err := tenantdb.MustScoped(w.db.WithContext(ctx), exec.connector.TenantID).
+			Select("cursor").
+			Where("connector_id = ? AND id <> ? AND status IN ?",
+				exec.connector.ID, exec.run.ID, []string{StatusSucceeded, StatusPartial, StatusFailed}).
+			Order("finished_at DESC, created_at DESC, id DESC").
+			First(&prev).Error
+		if err == nil {
+			prevState := decodeCursor(prev.Cursor)
+			for _, id := range prevState.LegalHeldExternalIDs {
+				if trimmed := strings.TrimSpace(id); trimmed != "" {
+					known[trimmed] = struct{}{}
+				}
+			}
+		}
+	}
+	return known
+}
+
+func sortedStringSet(set map[string]struct{}) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, manifest Manifest, mappings map[string]*models.ConnectorItem) error {
 	explicitDeletes := make(map[string]struct{}, len(manifest.DeletedExternalIDs))
 	for _, rawID := range manifest.DeletedExternalIDs {
@@ -643,11 +723,28 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			present[item.ExternalID] = struct{}{}
 		}
 	}
-	if manifest.Truncated {
-		slog.Warn("datasource worker skipping implicit tombstone reconciliation for truncated manifest",
+	knownLegalHeld := w.loadKnownLegalHeld(ctx, exec)
+	stillHeld := make(map[string]struct{}, len(knownLegalHeld))
+	skipImplicitTombstones := manifest.Truncated || strings.EqualFold(strings.TrimSpace(manifest.SyncMode), SyncModeIncremental)
+	if skipImplicitTombstones {
+		// Retain known legal-held tombstones for items not explicitly re-added
+		// in this incremental/truncated slice so a later full sync does not
+		// re-escalate already-known legal-held items as failures.
+		for id := range knownLegalHeld {
+			if _, reappeared := present[id]; reappeared {
+				continue
+			}
+			if m := mappings[id]; m != nil && m.Status == ItemActive {
+				stillHeld[id] = struct{}{}
+			}
+		}
+		exec.state.LegalHeldExternalIDs = sortedStringSet(stillHeld)
+		slog.Warn("datasource worker skipping implicit tombstone reconciliation",
 			"tenant_id", exec.connector.TenantID,
 			"connector_id", exec.connector.ID,
 			"run_id", exec.run.ID,
+			"truncated", manifest.Truncated,
+			"sync_mode", manifest.SyncMode,
 			"items", len(manifest.Items),
 			"explicit_deletes", len(explicitDeletes))
 		if len(explicitDeletes) == 0 {
@@ -664,7 +761,7 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 		if mapping == nil || mapping.Status != ItemActive {
 			continue
 		}
-		if manifest.Truncated {
+		if skipImplicitTombstones {
 			if _, explicitlyDeleted := explicitDeletes[mapping.ExternalID]; !explicitlyDeleted {
 				continue
 			}
@@ -717,12 +814,26 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			if errors.Is(err, errSyncLeaseLost) {
 				return err
 			}
-			// B32 legal hold protects the document from external deletion; record
-			// an item-level failure and keep the mapping active without aborting
-			// the rest of the sync run.
+			// B32 legal hold protects the document from external deletion.
+			// Record an item-level failure on the first encounter so operators
+			// are alerted; on subsequent runs while the hold stays active,
+			// skip duplicate failure escalation so the connector does not fail
+			// forever (or block cursor advancement) while still tombstoning
+			// automatically once the hold is released.
 			if errors.Is(err, apperror.ErrLegalHoldActive) {
-				exec.counters.failed++
-				exec.summary = appendSummary(exec.summary, mapping.ExternalID, apperror.CodeLegalHoldActive)
+				stillHeld[mapping.ExternalID] = struct{}{}
+				exec.state.LegalHeldExternalIDs = sortedStringSet(stillHeld)
+				if _, alreadyKnown := knownLegalHeld[mapping.ExternalID]; alreadyKnown {
+					exec.counters.skipped++
+					slog.Info("datasource worker skipping already-known legal-held tombstone",
+						"tenant_id", exec.connector.TenantID,
+						"connector_id", exec.connector.ID,
+						"run_id", exec.run.ID,
+						"external_id", mapping.ExternalID)
+				} else {
+					exec.counters.failed++
+					exec.summary = appendSummary(exec.summary, mapping.ExternalID, apperror.CodeLegalHoldActive)
+				}
 				if saveErr := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary); saveErr != nil {
 					return saveErr
 				}
@@ -730,12 +841,14 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			}
 			return fmt.Errorf("tombstone connector item %q: %w", mapping.ExternalID, err)
 		}
+		delete(stillHeld, mapping.ExternalID)
 		exec.counters.deleted++
 		mapping.Status = ItemTombstoned
 		if sourceACLDeleted || exec.config.ACLMode == ACLModeSourceItemACL {
 			exec.aclChanged = true
 		}
 	}
+	exec.state.LegalHeldExternalIDs = sortedStringSet(stillHeld)
 	return nil
 }
 

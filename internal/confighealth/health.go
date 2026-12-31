@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -647,17 +648,22 @@ func (s *Service) storedDriftCheck(ctx context.Context, tenantID string, now tim
 	}
 	problems := make([]string, 0)
 	var tenant models.Tenant
-	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), s.db).Where("id = ?", tenantID).Take(&tenant).Error; err == nil {
+	if err := tenantdb.FromContext(tenantdb.WithTenant(ctx, tenantID), s.db).Where("id = ?", tenantID).Take(&tenant).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return newCheck(id, StatusError, SeverityHigh, "无法查询租户存储配置", err.Error(), "检查数据库连接与 tenants 表可读性", now)
+		}
+	} else {
 		problems = append(problems, validateStored("tenant.retrieval", configschema.DomainRetrieval, tenant.RetrievalConfig)...)
 		problems = append(problems, validateStored("tenant.chunking", configschema.DomainChunking, tenant.ChunkingConfig)...)
 	}
 	var knowledgeBases []models.KnowledgeBase
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.KnowledgeBase{}).
-		Select("id, retrieval_config, chunking_config").Find(&knowledgeBases).Error; err == nil {
-		for _, knowledgeBase := range knowledgeBases {
-			problems = append(problems, validateStored("knowledge_base."+knowledgeBase.ID, configschema.DomainRetrieval, knowledgeBase.RetrievalConfig)...)
-			problems = append(problems, validateStored("knowledge_base."+knowledgeBase.ID+".chunking", configschema.DomainChunking, knowledgeBase.ChunkingConfig)...)
-		}
+		Select("id, retrieval_config, chunking_config").Find(&knowledgeBases).Error; err != nil {
+		return newCheck(id, StatusError, SeverityHigh, "无法查询知识库存储配置", err.Error(), "检查数据库连接与 knowledge_bases 表可读性", now)
+	}
+	for _, knowledgeBase := range knowledgeBases {
+		problems = append(problems, validateStored("knowledge_base."+knowledgeBase.ID, configschema.DomainRetrieval, knowledgeBase.RetrievalConfig)...)
+		problems = append(problems, validateStored("knowledge_base."+knowledgeBase.ID+".chunking", configschema.DomainChunking, knowledgeBase.ChunkingConfig)...)
 	}
 	if len(problems) > 0 {
 		return newCheck(id, StatusError, SeverityHigh, "存储配置与 schema 漂移", strings.Join(problems, "; "),
