@@ -56,7 +56,7 @@ func TestVisionOCRFallbackChainAndBudgetCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.OcrCache{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 
@@ -175,7 +175,7 @@ func TestOfflineCPUOCRPureAirGappedCacheAndVLMFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.OcrCache{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 
@@ -342,7 +342,7 @@ func TestVisionOCREstimatesTokensWhenProviderReportsZeroUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.OcrCache{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 

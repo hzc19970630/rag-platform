@@ -816,7 +816,6 @@ func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
 	// updated_at crossed stuckUnitTimeout and which do not hold an active inbox lease.
 	cutoff := now.Add(-s.stuckUnitTimeout())
 	activeRunStatuses := []string{RelationPending, RelationExtracting, RelationRetrying}
-	hasInboxTable := s.db.Migrator().HasTable(&models.TaskInbox{})
 	type stuckUnitRow struct {
 		UnitID          string `gorm:"column:unit_id"`
 		ProjectionRunID string `gorm:"column:projection_run_id"`
@@ -826,10 +825,8 @@ func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
 		Table("projection_units u").
 		Select("u.id AS unit_id, u.projection_run_id, r.tenant_id").
 		Joins("JOIN projection_runs r ON r.id = u.projection_run_id").
-		Where("u.status = ? AND u.updated_at < ? AND r.status IN ?", StageProcessing, cutoff, activeRunStatuses)
-	if hasInboxTable {
-		q = q.Where("NOT EXISTS (SELECT 1 FROM task_inbox ti WHERE ti.idempotency_key = u.id AND ti.status = ? AND ti.lease_until IS NOT NULL AND ti.lease_until > ?)", inboxProcessing, now)
-	}
+		Where("u.status = ? AND u.updated_at < ? AND r.status IN ?", StageProcessing, cutoff, activeRunStatuses).
+		Where("NOT EXISTS (SELECT 1 FROM task_inbox ti WHERE ti.idempotency_key = u.id AND ti.status = ? AND ti.lease_until IS NOT NULL AND ti.lease_until > ?)", inboxProcessing, now)
 	var stuck []stuckUnitRow
 	if err := q.Scan(&stuck).Error; err != nil {
 		return closed, err
@@ -874,10 +871,7 @@ func (s *Service) reconcileUnits(ctx context.Context) (int, error) {
 				}).Error; err != nil {
 				return err
 			}
-			if hasInboxTable {
-				return pipeline.FailProcessingInbox(ctx, tx, item.UnitID, stuckMsg)
-			}
-			return nil
+			return pipeline.FailProcessingInbox(ctx, tx, item.UnitID, stuckMsg)
 		}); err != nil {
 			return closed, err
 		}

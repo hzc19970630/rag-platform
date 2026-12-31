@@ -24,10 +24,23 @@ func newLeaseDB(t *testing.T) *gorm.DB {
 		t.Fatalf("sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.TaskInbox{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate inbox: %v", err)
 	}
 	return db
+}
+
+func seedPipelineRun(t *testing.T, db *gorm.DB, id, tenantID string) {
+	t.Helper()
+	now := time.Now()
+	if err := db.Create(&models.PipelineRun{
+		ID: id, PipelineType: "ingestion", TenantID: tenantID,
+		KnowledgeBaseID: "kb-1", DocumentID: "doc-1", DocumentVersionID: "dv-1",
+		RequestID: "req-1", TraceID: "trace-1", IdempotencyKey: id,
+		Status: "QUEUED", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create pipeline run %s: %v", id, err)
+	}
 }
 
 func loadLeaseRow(t *testing.T, db *gorm.DB, key string) models.TaskInbox {
@@ -41,9 +54,6 @@ func loadLeaseRow(t *testing.T, db *gorm.DB, key string) models.TaskInbox {
 
 func TestClaimCopiesOwningRunTenant(t *testing.T) {
 	db := newLeaseDB(t)
-	if err := db.AutoMigrate(&models.PipelineRun{}); err != nil {
-		t.Fatalf("migrate pipeline runs: %v", err)
-	}
 	now := time.Now()
 	run := models.PipelineRun{
 		ID: "pipe-tenant-a", PipelineType: "ingestion", TenantID: "tenant-a",
@@ -92,23 +102,26 @@ func TestClaimCopiesOwningRunTenant(t *testing.T) {
 	}
 }
 
-// Tools and lightweight test databases only migrate task_inbox. Without a
-// parent table there is nothing to verify, so the historical NULL-tenant row
-// stays allowed.
-func TestClaimWithoutParentTablesKeepsNullTenant(t *testing.T) {
+// Non-prefixed idempotency keys have no owning run to resolve, so they keep a
+// NULL tenant, whereas an unknown run:stage key is rejected as stale.
+func TestClaimUnprefixedKeyKeepsNullTenantAndUnknownRunIsStale(t *testing.T) {
 	db := newLeaseDB(t)
-	key := "run:parse"
+	key := "standalone-task"
 	if claimed, err := Claim(context.Background(), db, key, "document.ingestion.v1", 0, New("owner-a", time.Minute)); err != nil || !claimed {
 		t.Fatalf("claim = %v, %v", claimed, err)
 	}
 	row := loadLeaseRow(t, db, key)
 	if row.TenantID != nil {
-		t.Fatalf("no parent table means no attribution, got %q", *row.TenantID)
+		t.Fatalf("unprefixed key must not attribute a tenant, got %q", *row.TenantID)
+	}
+	if claimed, err := Claim(context.Background(), db, "missing-run:parse", "document.ingestion.v1", 0, New("owner-a", time.Minute)); !errors.Is(err, ErrStaleDelivery) || claimed {
+		t.Fatalf("unknown run:stage claim = (%v, %v), want (false, ErrStaleDelivery)", claimed, err)
 	}
 }
 
 func TestRenewExtendsOnlyTheOwnerLease(t *testing.T) {
 	db := newLeaseDB(t)
+	seedPipelineRun(t, db, "run", "tenant-1")
 	ctx := context.Background()
 	key := "run:parse"
 	if claimed, err := Claim(ctx, db, key, "document.ingestion.v1", 0, New("owner-a", time.Second)); err != nil || !claimed {
@@ -135,6 +148,7 @@ func TestRenewExtendsOnlyTheOwnerLease(t *testing.T) {
 
 func TestReleaseNeverClearsAnotherWorkersLease(t *testing.T) {
 	db := newLeaseDB(t)
+	seedPipelineRun(t, db, "run", "tenant-1")
 	ctx := context.Background()
 	key := "run:parse"
 	if claimed, err := Claim(ctx, db, key, "document.ingestion.v1", 0, New("owner-a", time.Minute)); err != nil || !claimed {
@@ -161,6 +175,7 @@ func TestReleaseNeverClearsAnotherWorkersLease(t *testing.T) {
 
 func TestKeepRenewsUntilStopped(t *testing.T) {
 	db := newLeaseDB(t)
+	seedPipelineRun(t, db, "run", "tenant-1")
 	ctx := context.Background()
 	key := "run:parse"
 	lease := New("owner-a", 300*time.Millisecond)
@@ -186,6 +201,7 @@ func TestKeepRenewsUntilStopped(t *testing.T) {
 
 func TestKeepReportsLostLease(t *testing.T) {
 	db := newLeaseDB(t)
+	seedPipelineRun(t, db, "run", "tenant-1")
 	ctx := context.Background()
 	key := "run:parse"
 	lease := New("owner-a", 300*time.Millisecond)
@@ -208,6 +224,7 @@ func TestKeepReportsLostLease(t *testing.T) {
 
 func TestKeepMarksLeaseLostWhenRenewErrorsExceedDeadline(t *testing.T) {
 	db := newLeaseDB(t)
+	seedPipelineRun(t, db, "run", "tenant-1")
 	ctx := context.Background()
 	key := "run:parse-db-outage"
 	lease := New("owner-a", 120*time.Millisecond)
@@ -234,27 +251,9 @@ func TestKeepMarksLeaseLostWhenRenewErrorsExceedDeadline(t *testing.T) {
 	}
 }
 
-func TestTenantScopedClaimRenewReleaseAndPositiveOnlyTableCache(t *testing.T) {
+func TestTenantScopedClaimRenewRelease(t *testing.T) {
 	db := newLeaseDB(t)
-	// First probe before pipeline_runs exists: must NOT cache negative presence!
-	if hasParentTable(db, "pipeline_runs") {
-		t.Fatal("pipeline_runs should not exist before AutoMigrate")
-	}
-	if err := db.AutoMigrate(&models.PipelineRun{}); err != nil {
-		t.Fatalf("migrate pipeline runs: %v", err)
-	}
-	if !hasParentTable(db, "pipeline_runs") {
-		t.Fatal("hasParentTable cached negative result after pipeline_runs was migrated")
-	}
-	now := time.Now()
-	if err := db.Create(&models.PipelineRun{
-		ID: "pipe-t1", PipelineType: "ingestion", TenantID: "t1",
-		KnowledgeBaseID: "kb-1", DocumentID: "doc-1", DocumentVersionID: "dv-1",
-		RequestID: "req-1", TraceID: "trace-1", IdempotencyKey: "pipe-t1",
-		Status: "QUEUED", CreatedAt: now, UpdatedAt: now,
-	}).Error; err != nil {
-		t.Fatalf("seed pipeline run: %v", err)
-	}
+	seedPipelineRun(t, db, "pipe-t1", "t1")
 
 	// Wrong tenant context must treat another tenant's run as stale (no cross-tenant visibility).
 	ctxOther := tenantdb.WithTenant(context.Background(), "t2")

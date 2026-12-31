@@ -76,9 +76,6 @@ func insertChunks(tx *gorm.DB, version models.DocumentVersion, rows []chunkRow, 
 			return fmt.Errorf("insert chunk batch: %w", err)
 		}
 	}
-	if !tx.Migrator().HasTable(&models.ChunkRevision{}) {
-		return nil
-	}
 	revisions := make([]models.ChunkRevision, 0, len(rows))
 	for _, item := range rows {
 		if item.ParentID == "" {

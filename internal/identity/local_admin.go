@@ -219,8 +219,6 @@ func BootstrapLocalAdmin(ctx context.Context, db *gorm.DB, input BootstrapLocalA
 			return fmt.Errorf("create local admin user: %w", err)
 		}
 
-		hasAuthRev := tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuthorizationRevision{})
-		hasAuditLogs := tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuditLog{})
 		membership := models.Membership{
 			TenantID:  tenant.ID,
 			UserID:    user.ID,
@@ -237,28 +235,24 @@ func BootstrapLocalAdmin(ctx context.Context, db *gorm.DB, input BootstrapLocalA
 			if err := tenantTx.Create(&membership).Error; err != nil {
 				return fmt.Errorf("create local admin membership: %w", err)
 			}
-			if hasAuthRev {
-				rev := models.AuthorizationRevision{TenantID: tenant.ID, Revision: 1, UpdatedAt: now}
-				if err := tenantTx.Clauses(clause.OnConflict{
-					Columns:   []clause.Column{{Name: "tenant_id"}},
-					DoUpdates: clause.Assignments(map[string]any{"revision": gorm.Expr("authorization_revisions.revision + 1"), "updated_at": now}),
-				}).Create(&rev).Error; err != nil {
-					return fmt.Errorf("bump authorization revision: %w", err)
-				}
+			rev := models.AuthorizationRevision{TenantID: tenant.ID, Revision: 1, UpdatedAt: now}
+			if err := tenantTx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "tenant_id"}},
+				DoUpdates: clause.Assignments(map[string]any{"revision": gorm.Expr("authorization_revisions.revision + 1"), "updated_at": now}),
+			}).Create(&rev).Error; err != nil {
+				return fmt.Errorf("bump authorization revision: %w", err)
 			}
-			if hasAuditLogs {
-				if err := tenantTx.Create(&models.AuditLog{
-					TenantID:     tenant.ID,
-					ActorID:      user.ID,
-					Action:       "local_admin_bootstrapped",
-					ResourceType: "user",
-					ResourceID:   user.ID,
-					Allowed:      true,
-					Reason:       "cli=adminctl;role=owner;must_change_password=true",
-					CreatedAt:    now,
-				}).Error; err != nil {
-					return fmt.Errorf("record local admin bootstrap audit: %w", err)
-				}
+			if err := tenantTx.Create(&models.AuditLog{
+				TenantID:     tenant.ID,
+				ActorID:      user.ID,
+				Action:       "local_admin_bootstrapped",
+				ResourceType: "user",
+				ResourceID:   user.ID,
+				Allowed:      true,
+				Reason:       "cli=adminctl;role=owner;must_change_password=true",
+				CreatedAt:    now,
+			}).Error; err != nil {
+				return fmt.Errorf("record local admin bootstrap audit: %w", err)
 			}
 			return nil
 		}); err != nil {
@@ -325,9 +319,6 @@ func ResetLocalAdminPassword(ctx context.Context, db *gorm.DB, rawEmail, newPass
 		if err != nil {
 			return err
 		}
-		hasAuthSessions := tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuthSession{})
-		hasAPIKeys := tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.APIKey{})
-		hasAuditLogs := tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuditLog{})
 		roles := make([]LocalAdminTenantRole, 0, len(allTenantIDs))
 		for _, tid := range allTenantIDs {
 			if err := tenantdb.InTx(ctx, tx, tid, func(tenantTx *gorm.DB) error {
@@ -338,13 +329,11 @@ func ResetLocalAdminPassword(ctx context.Context, db *gorm.DB, rawEmail, newPass
 					Find(&tenantMemberships).Error; err != nil {
 					return fmt.Errorf("load local admin memberships: %w", err)
 				}
-				if hasAPIKeys {
-					if err := tenantdb.MustScoped(tenantTx, tid).
-						Model(&models.APIKey{}).
-						Where("created_by = ? AND revoked_at IS NULL", user.ID).
-						Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-						return fmt.Errorf("revoke local admin api keys: %w", err)
-					}
+				if err := tenantdb.MustScoped(tenantTx, tid).
+					Model(&models.APIKey{}).
+					Where("created_by = ? AND revoked_at IS NULL", user.ID).
+					Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+					return fmt.Errorf("revoke local admin api keys: %w", err)
 				}
 				if len(tenantMemberships) == 0 {
 					return nil
@@ -352,34 +341,30 @@ func ResetLocalAdminPassword(ctx context.Context, db *gorm.DB, rawEmail, newPass
 				for _, m := range tenantMemberships {
 					roles = append(roles, LocalAdminTenantRole{TenantID: m.TenantID, Role: m.Role})
 				}
-				if hasAuthSessions {
-					if err := tenantdb.MustScoped(tenantTx, tid).
-						Model(&models.AuthSession{}).
-						Where("user_id = ? AND revoked_at IS NULL", user.ID).
-						Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-						return fmt.Errorf("revoke local admin sessions: %w", err)
-					}
+				if err := tenantdb.MustScoped(tenantTx, tid).
+					Model(&models.AuthSession{}).
+					Where("user_id = ? AND revoked_at IS NULL", user.ID).
+					Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+					return fmt.Errorf("revoke local admin sessions: %w", err)
 				}
-				if hasAuditLogs {
-					if err := tenantTx.Create(&models.AuditLog{
-						TenantID:     tid,
-						ActorID:      user.ID,
-						Action:       "local_admin_password_reset",
-						ResourceType: "user",
-						ResourceID:   user.ID,
-						Allowed:      true,
-						Reason:       "cli=adminctl;must_change_password=true",
-						CreatedAt:    now,
-					}).Error; err != nil {
-						return fmt.Errorf("record local admin reset audit: %w", err)
-					}
+				if err := tenantTx.Create(&models.AuditLog{
+					TenantID:     tid,
+					ActorID:      user.ID,
+					Action:       "local_admin_password_reset",
+					ResourceType: "user",
+					ResourceID:   user.ID,
+					Allowed:      true,
+					Reason:       "cli=adminctl;must_change_password=true",
+					CreatedAt:    now,
+				}).Error; err != nil {
+					return fmt.Errorf("record local admin reset audit: %w", err)
 				}
 				return nil
 			}); err != nil {
 				return err
 			}
 		}
-		if hasAPIKeys && tx.Dialector.Name() != "postgres" {
+		if tx.Dialector != nil && tx.Dialector.Name() != "postgres" {
 			// Non-PostgreSQL test fixtures (SQLite without foreign-key enforcement)
 			// may contain orphaned api_keys whose tenant row was deleted; sweep them.
 			if err := tenantdb.Unscoped(tx, "local_admin_password_reset_revoke_api_keys").
@@ -514,31 +499,25 @@ func ResetLocalAdminMFA(ctx context.Context, db *gorm.DB, rawEmail, rawTenantID 
 		if tenantFilter != "" {
 			auditReason += ";guard_tenant=" + tenantFilter
 		}
-		hasAuthSessions := tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuthSession{})
-		hasAuditLogs := tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuditLog{})
 		for _, tid := range tenantIDs {
 			if err := tenantdb.InTx(ctx, tx, tid, func(tenantTx *gorm.DB) error {
-				if hasAuthSessions {
-					if err := tenantdb.MustScoped(tenantTx, tid).
-						Model(&models.AuthSession{}).
-						Where("user_id = ? AND revoked_at IS NULL", user.ID).
-						Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-						return fmt.Errorf("revoke local admin sessions: %w", err)
-					}
+				if err := tenantdb.MustScoped(tenantTx, tid).
+					Model(&models.AuthSession{}).
+					Where("user_id = ? AND revoked_at IS NULL", user.ID).
+					Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+					return fmt.Errorf("revoke local admin sessions: %w", err)
 				}
-				if hasAuditLogs {
-					if err := tenantTx.Create(&models.AuditLog{
-						TenantID:     tid,
-						ActorID:      user.ID,
-						Action:       "local_admin_mfa_reset",
-						ResourceType: "user",
-						ResourceID:   user.ID,
-						Allowed:      true,
-						Reason:       auditReason,
-						CreatedAt:    now,
-					}).Error; err != nil {
-						return fmt.Errorf("record local admin mfa reset audit: %w", err)
-					}
+				if err := tenantTx.Create(&models.AuditLog{
+					TenantID:     tid,
+					ActorID:      user.ID,
+					Action:       "local_admin_mfa_reset",
+					ResourceType: "user",
+					ResourceID:   user.ID,
+					Allowed:      true,
+					Reason:       auditReason,
+					CreatedAt:    now,
+				}).Error; err != nil {
+					return fmt.Errorf("record local admin mfa reset audit: %w", err)
 				}
 				return nil
 			}); err != nil {

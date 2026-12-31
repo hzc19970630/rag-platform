@@ -38,9 +38,6 @@ func (m *mockKnowledgeKeywordSearcher) SearchKnowledgeKeyword(_ context.Context,
 
 func TestSearchUsesPluggableKeywordSearcherWithoutParadeDBSQL(t *testing.T) {
 	service, db := newWikiSecurityFixture(t)
-	if err := db.AutoMigrate(&models.EvidencePackage{}, &models.ProjectionRun{}); err != nil {
-		t.Fatalf("migrate join tables: %v", err)
-	}
 	ctx := context.Background()
 	now := time.Now().UTC()
 
@@ -167,9 +164,6 @@ func TestSearchPropagatesPluggableKeywordSearcherErrorWhenAllChannelsFail(t *tes
 
 func TestSearchPluggableKeywordSearcherFiltersStaleArchivedAndCrossKBHits(t *testing.T) {
 	service, db := newWikiSecurityFixture(t)
-	if err := db.AutoMigrate(&models.EvidencePackage{}, &models.ProjectionRun{}); err != nil {
-		t.Fatalf("migrate join tables: %v", err)
-	}
 	ctx := context.Background()
 	now := time.Now().UTC()
 

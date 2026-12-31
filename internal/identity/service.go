@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -26,19 +25,17 @@ const (
 )
 
 type Service struct {
-	db                *gorm.DB
-	runtimeDB         *gorm.DB
-	cfg               AuthOptions
-	signer            *tokenSigner
-	oidc              *OIDCClient
-	ldap              LDAPDirectory
-	secretCipher      SecretCipher
-	fallbackCipher    SecretCipher
-	mfaChallenges     *mfaChallengeStore
-	nowFunc           func() time.Time
-	onAuthzChanged    func(context.Context, string) error
-	hasUsersTable     atomic.Bool
-	hasSCIMUsersTable atomic.Bool
+	db             *gorm.DB
+	runtimeDB      *gorm.DB
+	cfg            AuthOptions
+	signer         *tokenSigner
+	oidc           *OIDCClient
+	ldap           LDAPDirectory
+	secretCipher   SecretCipher
+	fallbackCipher SecretCipher
+	mfaChallenges  *mfaChallengeStore
+	nowFunc        func() time.Time
+	onAuthzChanged func(context.Context, string) error
 }
 
 // SetClock overrides the time source for session/TOTP/challenge evaluation.
@@ -82,34 +79,6 @@ func (s *Service) tenantDB() *gorm.DB {
 		return s.runtimeDB
 	}
 	return s.db
-}
-
-func (s *Service) hasUsers(ctx context.Context) bool {
-	if s == nil || s.db == nil {
-		return false
-	}
-	if s.hasUsersTable.Load() {
-		return true
-	}
-	if s.db.WithContext(ctx).Migrator().HasTable(&models.User{}) {
-		s.hasUsersTable.Store(true)
-		return true
-	}
-	return false
-}
-
-func (s *Service) hasSCIMUsers(ctx context.Context) bool {
-	if s == nil || s.db == nil {
-		return false
-	}
-	if s.hasSCIMUsersTable.Load() {
-		return true
-	}
-	if s.db.WithContext(ctx).Migrator().HasTable(&models.SCIMUser{}) {
-		s.hasSCIMUsersTable.Store(true)
-		return true
-	}
-	return false
 }
 
 type SessionResult struct {
@@ -380,13 +349,11 @@ func (s *Service) denyUnmappedOIDCLogin(ctx context.Context, tenantID, userID, u
 		if err := revokeUserTenantSessions(tx, tenantID, userID, now); err != nil {
 			return fmt.Errorf("revoke unmapped oidc sessions: %w", err)
 		}
-		if tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.APIKey{}) {
-			if err := tenantdb.MustScoped(tx, tenantID).
-				Model(&models.APIKey{}).
-				Where("created_by = ? AND revoked_at IS NULL", userID).
-				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-				return fmt.Errorf("revoke unmapped oidc api keys: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, tenantID).
+			Model(&models.APIKey{}).
+			Where("created_by = ? AND revoked_at IS NULL", userID).
+			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("revoke unmapped oidc api keys: %w", err)
 		}
 		if err := tx.Create(&models.AuditLog{
 			TenantID: tenantID, ActorID: userID, Action: "login",
@@ -545,20 +512,6 @@ type sessionWithUser struct {
 }
 
 func (s *Service) loadActiveSessionWithUser(ctx context.Context, tokenID string) (sessionWithUser, error) {
-	if s.db.Dialector.Name() != "postgres" && !s.db.Migrator().HasTable(&models.User{}) {
-		var session models.AuthSession
-		if err := s.db.WithContext(ctx).Where("token_id = ? AND revoked_at IS NULL", tokenID).First(&session).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return sessionWithUser{}, apperror.ErrUnauthenticated
-			}
-			return sessionWithUser{}, fmt.Errorf("load auth session: %w", err)
-		}
-		return sessionWithUser{
-			ID: session.ID, UserID: session.UserID, TenantID: session.TenantID,
-			TokenID: session.TokenID, ExpiresAt: session.ExpiresAt, LastSeenAt: session.LastSeenAt,
-			AuthSource: models.AuthSourceExternal,
-		}, nil
-	}
 	var row sessionWithUser
 	tx := s.db.WithContext(ctx).Table("auth_sessions").
 		Select("auth_sessions.id, auth_sessions.user_id, auth_sessions.tenant_id, auth_sessions.token_id, auth_sessions.expires_at, auth_sessions.last_seen_at, COALESCE(users.auth_source, 'external') AS auth_source, COALESCE(users.must_change_password, FALSE) AS must_change_password, COALESCE(users.mfa_enabled, FALSE) AS mfa_enabled").

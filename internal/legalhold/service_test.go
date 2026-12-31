@@ -106,26 +106,7 @@ func newHoldFixture(t *testing.T) *holdFixture {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.User{},
-		&models.Tenant{},
-		&models.Membership{},
-		&models.AuthorizationRevision{},
-		&models.KnowledgeBase{},
-		&models.KnowledgeBaseMember{},
-		&models.Folder{},
-		&models.FolderACLEntry{},
-		&models.Document{},
-		&models.DocumentVersion{},
-		&models.Chunk{},
-		&models.Conversation{},
-		&models.Message{},
-		&models.MessageCitation{},
-		&models.AuditLog{},
-		&models.LegalHold{},
-		&models.RetentionPolicy{},
-		&models.EDiscoveryExport{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	authzSvc, err := authz.NewService(authz.NewPostgresStores(db))

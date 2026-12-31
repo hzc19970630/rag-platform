@@ -42,14 +42,7 @@ func TestComplianceRotationAndEgressNarrowing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Connector{}, &models.ModelProvider{},
-		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
-		&models.DLPPolicy{}, &models.TenantEgressPolicy{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	persistence.InstallAuditChainCallbacks(db)
@@ -203,11 +196,7 @@ func TestRotateCredentialsRotatesUserMFASecretsScopedToTenantMembers(t *testing.
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.Connector{}, &models.ModelProvider{},
-		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	persistence.InstallAuditChainCallbacks(db)
@@ -306,11 +295,7 @@ func TestRotateCredentialsRunsKMSOutsideDBTxWithOptimisticCompare(t *testing.T) 
 	// external KMS HTTP call is in flight would deadlock if RotateCredentials
 	// held an open DB transaction across KMS calls.
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.Connector{}, &models.ModelProvider{},
-		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	persistence.InstallAuditChainCallbacks(db)
@@ -429,10 +414,7 @@ func TestEgressCrossReplicaPubSubInvalidationAndOutageIsolation(t *testing.T) {
 	if sqlDB, err := db.DB(); err == nil {
 		t.Cleanup(func() { _ = sqlDB.Close() })
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuditLog{}, &models.TenantEgressPolicy{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	now := time.Now().UTC()
@@ -577,11 +559,7 @@ func TestRotateCredentialsMigratesFallbackMFASecretsAndErrorsWithoutDecryptor(t 
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.Connector{}, &models.ModelProvider{},
-		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	persistence.InstallAuditChainCallbacks(db)
@@ -669,7 +647,7 @@ func TestEgressPubSubReconnectEvictsCacheAndRecoversAfterOutage(t *testing.T) {
 	if sqlDB, err := db.DB(); err == nil {
 		t.Cleanup(func() { _ = sqlDB.Close() })
 	}
-	if err := db.AutoMigrate(&models.Tenant{}, &models.TenantEgressPolicy{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	now := time.Now().UTC()

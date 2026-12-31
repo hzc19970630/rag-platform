@@ -209,13 +209,6 @@ func TestWorkerLegalHoldUpdateAdvancesCursorAndCompletesPartial(t *testing.T) {
 func TestWorkerPolicyBlockedAdvancementAndACLReconciliation(t *testing.T) {
 	ctx := context.Background()
 	db, svc, authorizer := setupD4TestEnv(t)
-	if err := db.AutoMigrate(
-		&models.Chunk{}, &models.ChunkRevision{}, &models.ChunkEmbedding{},
-		&models.EmbeddingMigration{}, &models.TableAsset{},
-		&models.EvidencePackage{}, &models.TaskInbox{},
-	); err != nil {
-		t.Fatalf("migrate ingestion tables: %v", err)
-	}
 
 	var (
 		heldBody   = "policy document v1"
@@ -407,13 +400,6 @@ func TestRetryDelayHonorsRetryAfterWithCap(t *testing.T) {
 func TestWorkerIncrementalSyncCarriesForwardPolicyBlockedItems(t *testing.T) {
 	ctx := context.Background()
 	db, svc, authorizer := setupD4TestEnv(t)
-	if err := db.AutoMigrate(
-		&models.Chunk{}, &models.ChunkRevision{}, &models.ChunkEmbedding{},
-		&models.EmbeddingMigration{}, &models.TableAsset{},
-		&models.EvidencePackage{}, &models.TaskInbox{},
-	); err != nil {
-		t.Fatalf("migrate ingestion tables: %v", err)
-	}
 
 	var (
 		currentManifest Manifest

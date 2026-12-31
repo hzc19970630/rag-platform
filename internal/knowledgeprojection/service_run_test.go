@@ -37,7 +37,7 @@ func newSweepFixture(t *testing.T, count int, sameTimestamp bool) (*Service, *re
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.KnowledgeBase{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)

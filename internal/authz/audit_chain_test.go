@@ -21,12 +21,7 @@ func openAuditChainTestDB(t *testing.T) (*gorm.DB, *Service) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	persistence.InstallAuditChainCallbacks(db)

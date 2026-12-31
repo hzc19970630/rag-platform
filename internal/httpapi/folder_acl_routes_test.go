@@ -32,21 +32,6 @@ import (
 
 func TestFolderACLHTTPRoutesAndMeScope(t *testing.T) {
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(
-		&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.Folder{}, &models.FolderACLEntry{},
-		&models.Chunk{}, &models.ChunkRevision{}, &models.TableAsset{}, &models.TableRow{},
-		&models.Tag{}, &models.DocumentTag{}, &models.WikiPage{}, &models.WikiPageVersion{},
-		&models.WikiPageSource{}, &models.KnowledgeIndexRecord{}, &models.ProjectionRun{},
-		&models.ProjectionStageRun{}, &models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-		&models.EvidencePackage{}, &models.TaskInbox{}, &models.TaskDeadLetter{},
-		&models.PipelineRun{}, &models.StageRun{}, &models.EmbeddingMigration{},
-		&models.OutboxEvent{}, &models.SyncRun{}, &models.AnswerJob{},
-		&models.MessageCitation{}, &models.StreamEvent{}, &models.Connector{},
-		&models.ConnectorItem{}, &models.Conversation{}, &models.ModelProvider{},
-		&models.ModelCatalogEntry{}, &models.TenantPreset{}, &models.OcrCache{},
-	); err != nil {
-		t.Fatalf("migrate folder acl http tables: %v", err)
-	}
 
 	now := time.Now().UTC()
 	parentID := "fld-http-root"

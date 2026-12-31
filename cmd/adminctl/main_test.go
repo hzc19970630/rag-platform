@@ -23,14 +23,7 @@ func openAdminctlTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{},
-		&models.User{},
-		&models.Membership{},
-		&models.AuthSession{},
-		&models.AuditLog{},
-		&models.AuthorizationRevision{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	return db
@@ -195,9 +188,6 @@ func TestAdminctlSealsAuditRowsWithConfiguredHMACAndSM3Signer(t *testing.T) {
 	}
 	db := openAdminctlTestDB(t)
 	defer closeDB(db)
-	if err := db.AutoMigrate(&models.AuditChainHead{}); err != nil {
-		t.Fatalf("automigrate audit_chain_heads: %v", err)
-	}
 	persistence.InstallAuditChainCallbacks(db)
 
 	var out, errOut bytes.Buffer
@@ -257,9 +247,6 @@ func TestAdminctlSealsAuditRowsWithConfiguredHMACAndSM3Signer(t *testing.T) {
 
 	smDB := openAdminctlTestDB(t)
 	defer closeDB(smDB)
-	if err := smDB.AutoMigrate(&models.AuditChainHead{}); err != nil {
-		t.Fatalf("automigrate sm audit_chain_heads: %v", err)
-	}
 	persistence.InstallAuditChainCallbacks(smDB)
 	out.Reset()
 	errOut.Reset()

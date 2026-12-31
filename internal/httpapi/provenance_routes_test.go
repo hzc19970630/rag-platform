@@ -27,15 +27,7 @@ func TestProvenanceRoutesEndToEnd(t *testing.T) {
 	}
 	sqlDB, _ := db.DB()
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{}, &models.AuthSession{}, &models.APIKey{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.AuthorizationRevision{},
-		&models.AuditLog{}, &models.Folder{}, &models.FolderACLEntry{},
-		&models.Document{}, &models.DocumentVersion{}, &models.PipelineRun{}, &models.StageRun{},
-		&models.Chunk{}, &models.ChunkRevision{}, &models.EvidencePackage{}, &models.TableAsset{},
-		&models.Connector{}, &models.ConnectorItem{},
-		&models.Conversation{}, &models.Message{}, &models.MessageCitation{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)

@@ -543,9 +543,6 @@ func TestWebDAVConnectorBFSAndCycleProtection(t *testing.T) {
 func TestConnectorTargetFolderTestAndLegalHoldResilientTombstone(t *testing.T) {
 	service, db := newDSFixture(t)
 	ctx := context.Background()
-	if err := db.AutoMigrate(&models.Folder{}); err != nil {
-		t.Fatalf("migrate folder table: %v", err)
-	}
 	now := time.Now()
 	if err := db.Create(&models.Folder{
 		ID: "fld-compliance", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",

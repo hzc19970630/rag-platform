@@ -84,15 +84,6 @@ func (c *spyVisionChatter) Complete(context.Context, model.ChatRequest) (model.C
 func newOCRReviewFixture(t *testing.T) (*Service, *gorm.DB, *ocrReviewMemoryObjects, *spyVisionChatter) {
 	t.Helper()
 	db := newTestDB(t)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.AuthorizationRevision{},
-		&models.AuditLog{}, &models.Chunk{}, &models.ChunkRevision{},
-		&models.OcrCache{}, &models.EmbeddingMigration{}, &models.OutboxEvent{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-	); err != nil {
-		t.Fatalf("migrate ocr review tables: %v", err)
-	}
 	authorizer, err := authz.NewService(authz.NewPostgresStores(db))
 	if err != nil {
 		t.Fatalf("authz: %v", err)

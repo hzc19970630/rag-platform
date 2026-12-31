@@ -26,10 +26,7 @@ func openIdentityDB(t *testing.T) *gorm.DB {
 		t.Fatalf("identity db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.User{}, &models.Tenant{}, &models.Membership{},
-		&models.AuthSession{}, &models.AuditLog{}, &models.APIKey{}, &models.KnowledgeBase{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate identity tables: %v", err)
 	}
 	return db

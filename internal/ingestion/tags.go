@@ -96,18 +96,16 @@ func (s *Service) DeleteTag(ctx context.Context, principal authz.Principal, tagI
 	}
 	var affectedDocIDs []string
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
-		if tx.Migrator().HasTable(&models.DocumentTag{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentTag{}).
-				Where("knowledge_base_id = ? AND tag_id = ?", tag.KnowledgeBaseID, tag.ID).
-				Distinct("document_id").
-				Pluck("document_id", &affectedDocIDs).Error; err != nil {
-				return fmt.Errorf("load tagged documents: %w", err)
-			}
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND tag_id = ?", tag.KnowledgeBaseID, tag.ID).
-				Delete(&models.DocumentTag{}).Error; err != nil {
-				return fmt.Errorf("delete document tag bindings: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentTag{}).
+			Where("knowledge_base_id = ? AND tag_id = ?", tag.KnowledgeBaseID, tag.ID).
+			Distinct("document_id").
+			Pluck("document_id", &affectedDocIDs).Error; err != nil {
+			return fmt.Errorf("load tagged documents: %w", err)
+		}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("knowledge_base_id = ? AND tag_id = ?", tag.KnowledgeBaseID, tag.ID).
+			Delete(&models.DocumentTag{}).Error; err != nil {
+			return fmt.Errorf("delete document tag bindings: %w", err)
 		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).
 			Where("id = ? AND knowledge_base_id = ?", tag.ID, tag.KnowledgeBaseID).
@@ -316,10 +314,7 @@ func ensureTagIDsByNameTx(tx *gorm.DB, tenantID, knowledgeBaseID string, names [
 // by name) to a document inside the upload registration transaction so worker
 // chunking deterministically sees tags (including "faq") on first ingestion.
 func attachDocumentTagsTx(tx *gorm.DB, tenantID, knowledgeBaseID, documentID string, tagIDs, tagNames []string) error {
-	if len(tagIDs) == 0 && len(tagNames) == 0 {
-		return nil
-	}
-	if !tx.Migrator().HasTable(&models.Tag{}) || !tx.Migrator().HasTable(&models.DocumentTag{}) {
+	if tx == nil || (len(tagIDs) == 0 && len(tagNames) == 0) {
 		return nil
 	}
 	merged := make([]string, 0, len(tagIDs)+len(tagNames))
@@ -377,9 +372,6 @@ func attachDocumentTagsTx(tx *gorm.DB, tenantID, knowledgeBaseID, documentID str
 // Scan/Row cursor receives app.tenant_id under TENANT_RLS_MODE=enforce.
 func hasFAQTag(ctx context.Context, db *gorm.DB, tenantID, knowledgeBaseID, documentID string) (bool, error) {
 	if db == nil || documentID == "" {
-		return false, nil
-	}
-	if !db.Migrator().HasTable(&models.DocumentTag{}) || !db.Migrator().HasTable(&models.Tag{}) {
 		return false, nil
 	}
 	var hit int

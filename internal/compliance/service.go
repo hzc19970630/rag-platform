@@ -344,14 +344,12 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 			Find(&providers).Error; err != nil {
 			return fmt.Errorf("load model providers for rotation: %w", err)
 		}
-		if tx.Dialector.Name() == "postgres" || (tx.Migrator().HasTable(&models.Membership{}) && tx.Migrator().HasTable(&models.User{})) {
-			if err := tx.Model(&models.User{}).
-				Select("users.id, users.mfa_totp_secret_cipher, users.mfa_totp_pending_cipher").
-				Joins("JOIN memberships m ON m.user_id = users.id AND m.tenant_id = ?", principal.TenantID).
-				Where("users.mfa_totp_secret_cipher <> '' OR users.mfa_totp_pending_cipher <> ''").
-				Find(&mfaUsers).Error; err != nil {
-				return fmt.Errorf("load user mfa secrets for rotation: %w", err)
-			}
+		if err := tx.Model(&models.User{}).
+			Select("users.id, users.mfa_totp_secret_cipher, users.mfa_totp_pending_cipher").
+			Joins("JOIN memberships m ON m.user_id = users.id AND m.tenant_id = ?", principal.TenantID).
+			Where("users.mfa_totp_secret_cipher <> '' OR users.mfa_totp_pending_cipher <> ''").
+			Find(&mfaUsers).Error; err != nil {
+			return fmt.Errorf("load user mfa secrets for rotation: %w", err)
 		}
 		return nil
 	}); err != nil {

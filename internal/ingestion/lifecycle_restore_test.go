@@ -23,10 +23,7 @@ func openRestoreTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Document{}, &models.DocumentVersion{}, &models.PipelineRun{},
-		&models.StageRun{}, &models.EvidencePackage{}, &models.TaskInbox{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	return db

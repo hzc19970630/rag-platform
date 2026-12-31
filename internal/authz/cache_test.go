@@ -21,7 +21,7 @@ func openAuthzDB(t *testing.T) *gorm.DB {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Membership{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Folder{}, &models.FolderACLEntry{}, &models.AuthorizationRevision{}, &models.AuditLog{}, &models.AuthSession{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate authz tables: %v", err)
 	}
 	return db

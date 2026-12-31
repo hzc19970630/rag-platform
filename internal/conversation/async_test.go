@@ -28,9 +28,6 @@ func (p *fakeAnswerPublisher) PublishAnswer(_ context.Context, task tasks.Answer
 func newAsyncFixture(t *testing.T, answer string) (*Service, *gorm.DB, *fixedChatter, *fakeAnswerPublisher) {
 	t.Helper()
 	synchronous, db, chat := newAskFixture(t, answer)
-	if err := db.AutoMigrate(&models.AnswerJob{}); err != nil {
-		t.Fatalf("migrate answer jobs: %v", err)
-	}
 	publisher := &fakeAnswerPublisher{}
 	service := NewService(Options{
 		Stores: NewPostgresStores(db), Authz: synchronous.authz, Retrieval: synchronous.retrieval,

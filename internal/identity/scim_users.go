@@ -15,10 +15,7 @@ import (
 )
 
 func (s *Service) scimUserDeactivated(ctx context.Context, tenantID, userID string) (bool, error) {
-	if s.db == nil || tenantID == "" || userID == "" {
-		return false, nil
-	}
-	if !s.hasSCIMUsers(ctx) {
+	if s == nil || s.db == nil || tenantID == "" || userID == "" {
 		return false, nil
 	}
 	var row models.SCIMUser

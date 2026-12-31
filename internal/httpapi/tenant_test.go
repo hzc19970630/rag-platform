@@ -158,11 +158,7 @@ func newTenantHTTPTest(t *testing.T) (*gin.Engine, *identity.Service, *gorm.DB) 
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{}, &models.AuthorizationRevision{},
-		&models.APIKey{}, &models.KnowledgeBase{}, &models.Document{}, &models.DocumentVersion{},
-		&models.Message{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate tenant tables: %v", err)
 	}
 	now := time.Now()

@@ -547,9 +547,6 @@ func (s *Service) scimUserDeactivatedTx(tx *gorm.DB, tenantID, userID string) (b
 	if tx == nil || tenantID == "" || userID == "" {
 		return false, nil
 	}
-	if tx.Dialector.Name() != "postgres" && !s.hasSCIMUsersTable.Load() && !tx.Migrator().HasTable(&models.SCIMUser{}) {
-		return false, nil
-	}
 	var row models.SCIMUser
 	err := tx.Where("tenant_id = ? AND user_id = ?", tenantID, userID).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -563,9 +560,6 @@ func (s *Service) scimUserDeactivatedTx(tx *gorm.DB, tenantID, userID string) (b
 
 func (s *Service) recordMFAAudit(tx *gorm.DB, tenantID, actorID, action string, allowed bool, reason, requestID, ipAddress, userAgent string) error {
 	if tx == nil || strings.TrimSpace(tenantID) == "" {
-		return nil
-	}
-	if tx.Dialector.Name() != "postgres" && !tx.Migrator().HasTable(&models.AuditLog{}) {
 		return nil
 	}
 	return tx.Create(&models.AuditLog{
@@ -840,13 +834,11 @@ func (s *Service) ConfirmMFASetup(ctx context.Context, principal authz.Principal
 		if res.RowsAffected == 0 {
 			return fmt.Errorf("%w: pending MFA setup changed or already confirmed", apperror.ErrConflict)
 		}
-		if tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuthSession{}) {
-			if err := tenantdb.Unscoped(tx, "mfa_confirm_revoke_other_sessions").
-				Model(&models.AuthSession{}).
-				Where("user_id = ? AND id <> ? AND revoked_at IS NULL", user.ID, principal.CredentialID).
-				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-				return fmt.Errorf("revoke pre-mfa sessions: %w", err)
-			}
+		if err := tenantdb.Unscoped(tx, "mfa_confirm_revoke_other_sessions").
+			Model(&models.AuthSession{}).
+			Where("user_id = ? AND id <> ? AND revoked_at IS NULL", user.ID, principal.CredentialID).
+			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("revoke pre-mfa sessions: %w", err)
 		}
 		if err := s.recordMFAAudit(tx, principal.TenantID, user.ID, "mfa_enrolled", true, "totp", principal.RequestID, principal.IPAddress, principal.UserAgent); err != nil {
 			return fmt.Errorf("record mfa enrolled audit: %w", err)
@@ -1304,20 +1296,18 @@ func (s *Service) VerifyMFAChallenge(ctx context.Context, rawChallenge, rawCode,
 
 		auditAction := firstNonEmpty(claims.AuditAction, "login")
 		auditReason := firstNonEmpty(claims.AuditReason, "credential_type=session") + ";mfa=" + factor
-		if tx.Dialector.Name() == "postgres" || tx.Migrator().HasTable(&models.AuditLog{}) {
-			if err := tx.Create(&models.AuditLog{
-				TenantID:     membership.TenantID,
-				ActorID:      user.ID,
-				Action:       auditAction,
-				ResourceType: "session",
-				ResourceID:   sessionID,
-				Allowed:      true,
-				Reason:       auditReason,
-				IPAddress:    truncate(ipAddress, 128),
-				UserAgent:    truncate(userAgent, 512),
-			}).Error; err != nil {
-				return fmt.Errorf("record mfa login audit: %w", err)
-			}
+		if err := tx.Create(&models.AuditLog{
+			TenantID:     membership.TenantID,
+			ActorID:      user.ID,
+			Action:       auditAction,
+			ResourceType: "session",
+			ResourceID:   sessionID,
+			Allowed:      true,
+			Reason:       auditReason,
+			IPAddress:    truncate(ipAddress, 128),
+			UserAgent:    truncate(userAgent, 512),
+		}).Error; err != nil {
+			return fmt.Errorf("record mfa login audit: %w", err)
 		}
 		return nil
 	})

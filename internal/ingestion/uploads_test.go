@@ -113,13 +113,6 @@ func (m *memoryMultipart) abortedCount() int {
 func newUploadFixture(t *testing.T, support UploadSupport) (*Service, *gorm.DB, *memoryMultipart, authz.Principal) {
 	t.Helper()
 	db := newTestDB(t)
-	if err := db.AutoMigrate(
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.AuthorizationRevision{},
-		&models.AuditLog{}, &models.UploadSession{}, &models.User{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-	); err != nil {
-		t.Fatalf("migrate upload tables: %v", err)
-	}
 	authorizer, err := authz.NewService(authz.NewPostgresStores(db))
 	if err != nil {
 		t.Fatalf("new authz service: %v", err)

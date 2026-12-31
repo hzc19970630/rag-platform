@@ -30,20 +30,7 @@ func openScopeStoreTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Membership{},
-		&models.KnowledgeBase{},
-		&models.KnowledgeBaseMember{},
-		&models.Folder{},
-		&models.FolderACLEntry{},
-		&models.Department{},
-		&models.DepartmentMember{},
-		&models.SCIMGroupMember{},
-		&models.Document{},
-		&models.DocumentVersion{},
-		&models.Chunk{},
-		&models.DocumentSourceACL{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate scope store schema: %v", err)
 	}
 	return db
@@ -591,16 +578,6 @@ func TestScopeStoreMultiBatchRunsInSingleEnforceTransaction(t *testing.T) {
 	tenantdb.InstallOperationTxCallbacks(db)
 
 	store := NewPostgresScopeStore(db)
-	for _, table := range []string{
-		"folders",
-		"folder_acl_entries",
-		"documents",
-		"document_source_acls",
-		"departments",
-		"department_members",
-	} {
-		store.tables.present.Store(table, struct{}{})
-	}
 
 	const count = 600 // > authzInBatchSize (500) -> 2 batches per list
 	ids := make([]string, count)

@@ -48,50 +48,20 @@ func forEachIDBatch(ids []string, batchSize int, fn func([]string) error) error 
 	return nil
 }
 
-type policyTableFlags struct {
-	folders            bool
-	folderACLs         bool
-	departments        bool
-	deptMembers        bool
-	scimGroupMembers   bool
-	documentSourceACLs bool
-	documents          bool
-}
-
 type PostgresPolicyStore struct {
-	db     *gorm.DB
-	tables tablePresenceCache
+	db *gorm.DB
 }
 
 func NewPostgresPolicyStore(db *gorm.DB) *PostgresPolicyStore {
 	return &PostgresPolicyStore{db: db}
 }
 
-func (s *PostgresPolicyStore) hasTable(name string, model any) bool {
-	return s.tables.hasTable(s.db, name, model)
-}
-
-func (s *PostgresPolicyStore) probePolicyTables() policyTableFlags {
-	return policyTableFlags{
-		folders:            s.hasTable("folders", &models.Folder{}),
-		folderACLs:         s.hasTable("folder_acl_entries", &models.FolderACLEntry{}),
-		departments:        s.hasTable("departments", &models.Department{}),
-		deptMembers:        s.hasTable("department_members", &models.DepartmentMember{}),
-		scimGroupMembers:   s.hasTable("scim_group_members", &models.SCIMGroupMember{}),
-		documentSourceACLs: s.hasTable("document_source_acls", &models.DocumentSourceACL{}),
-		documents:          s.hasTable("documents", &models.Document{}),
-	}
-}
-
 func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID string) (TenantPolicyData, error) {
 	ctx = tenantdb.WithTenant(ctx, tenantID)
-	// Probe optional tables before opening the snapshot transaction so SQLite
-	// tests with SetMaxOpenConns(1) cannot deadlock inside Migrator().HasTable.
-	tables := s.probePolicyTables()
 	var data TenantPolicyData
 	err := tenantdb.InReadOnlySnapshotTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		var loadErr error
-		data, loadErr = loadTenantPolicyTx(tx, tenantID, tables)
+		data, loadErr = loadTenantPolicyTx(tx, tenantID)
 		return loadErr
 	})
 	if err != nil {
@@ -106,7 +76,6 @@ func (s *PostgresPolicyStore) LoadTenantPolicy(ctx context.Context, tenantID str
 // projected.
 func (s *PostgresPolicyStore) LoadTenantPolicySnapshot(ctx context.Context, tenantID string) (int64, TenantPolicyData, error) {
 	ctx = tenantdb.WithTenant(ctx, tenantID)
-	tables := s.probePolicyTables()
 	var (
 		revision        int64
 		data            TenantPolicyData
@@ -125,7 +94,7 @@ func (s *PostgresPolicyStore) LoadTenantPolicySnapshot(ctx context.Context, tena
 			}
 			revision = row.Revision
 			var loadErr error
-			data, loadErr = loadTenantPolicyTx(tx, tenantID, tables)
+			data, loadErr = loadTenantPolicyTx(tx, tenantID)
 			return loadErr
 		})
 	}
@@ -149,7 +118,7 @@ func (s *PostgresPolicyStore) LoadTenantPolicySnapshot(ctx context.Context, tena
 	return revision, data, nil
 }
 
-func loadTenantPolicyTx(tx *gorm.DB, tenantID string, tables policyTableFlags) (TenantPolicyData, error) {
+func loadTenantPolicyTx(tx *gorm.DB, tenantID string) (TenantPolicyData, error) {
 	var memberships []models.Membership
 	if err := tenantdb.MustScoped(tx, tenantID).Find(&memberships).Error; err != nil {
 		return TenantPolicyData{}, fmt.Errorf("load tenant memberships: %w", err)
@@ -176,70 +145,60 @@ func loadTenantPolicyTx(tx *gorm.DB, tenantID string, tables policyTableFlags) (
 		}); err != nil {
 			return TenantPolicyData{}, fmt.Errorf("load knowledge base memberships: %w", err)
 		}
-		if tables.folders {
-			folderBatches := 0
-			if err := forEachIDBatch(kbIDs, authzInBatchSize, func(batch []string) error {
-				folderBatches++
-				var part []models.Folder
-				if err := tenantdb.MustScoped(tx, tenantID).
-					Where("knowledge_base_id IN ?", batch).
-					Order("path").
-					Find(&part).Error; err != nil {
-					return err
-				}
-				folders = append(folders, part...)
-				return nil
-			}); err != nil {
-				return TenantPolicyData{}, fmt.Errorf("load tenant folders: %w", err)
+		folderBatches := 0
+		if err := forEachIDBatch(kbIDs, authzInBatchSize, func(batch []string) error {
+			folderBatches++
+			var part []models.Folder
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Where("knowledge_base_id IN ?", batch).
+				Order("path").
+				Find(&part).Error; err != nil {
+				return err
 			}
-			if folderBatches > 1 {
-				sort.Slice(folders, func(i, j int) bool {
-					if folders[i].Path != folders[j].Path {
-						return folders[i].Path < folders[j].Path
-					}
-					return folders[i].ID < folders[j].ID
-				})
-			}
+			folders = append(folders, part...)
+			return nil
+		}); err != nil {
+			return TenantPolicyData{}, fmt.Errorf("load tenant folders: %w", err)
 		}
-		if tables.folderACLs {
-			if err := forEachIDBatch(kbIDs, authzInBatchSize, func(batch []string) error {
-				var part []models.FolderACLEntry
-				if err := tenantdb.MustScoped(tx, tenantID).
-					Where("knowledge_base_id IN ?", batch).
-					Find(&part).Error; err != nil {
-					return err
+		if folderBatches > 1 {
+			sort.Slice(folders, func(i, j int) bool {
+				if folders[i].Path != folders[j].Path {
+					return folders[i].Path < folders[j].Path
 				}
-				folderACLEntries = append(folderACLEntries, part...)
-				return nil
-			}); err != nil {
-				return TenantPolicyData{}, fmt.Errorf("load folder acl entries: %w", err)
+				return folders[i].ID < folders[j].ID
+			})
+		}
+		if err := forEachIDBatch(kbIDs, authzInBatchSize, func(batch []string) error {
+			var part []models.FolderACLEntry
+			if err := tenantdb.MustScoped(tx, tenantID).
+				Where("knowledge_base_id IN ?", batch).
+				Find(&part).Error; err != nil {
+				return err
 			}
+			folderACLEntries = append(folderACLEntries, part...)
+			return nil
+		}); err != nil {
+			return TenantPolicyData{}, fmt.Errorf("load folder acl entries: %w", err)
 		}
 	}
 	var departments []models.Department
-	if tables.departments {
-		if err := tenantdb.MustScoped(tx, tenantID).
-			Order("depth ASC, path ASC").
-			Find(&departments).Error; err != nil {
-			return TenantPolicyData{}, fmt.Errorf("load tenant departments: %w", err)
-		}
+	if err := tenantdb.MustScoped(tx, tenantID).
+		Order("depth ASC, path ASC").
+		Find(&departments).Error; err != nil {
+		return TenantPolicyData{}, fmt.Errorf("load tenant departments: %w", err)
 	}
 	var deptMembers []models.DepartmentMember
-	if tables.deptMembers {
-		if err := tenantdb.MustScoped(tx, tenantID).
-			Find(&deptMembers).Error; err != nil {
-			return TenantPolicyData{}, fmt.Errorf("load tenant department members: %w", err)
-		}
+	if err := tenantdb.MustScoped(tx, tenantID).
+		Find(&deptMembers).Error; err != nil {
+		return TenantPolicyData{}, fmt.Errorf("load tenant department members: %w", err)
 	}
 	var scimGroupMembers []models.SCIMGroupMember
-	if tables.scimGroupMembers {
-		if err := tenantdb.MustScoped(tx, tenantID).
-			Find(&scimGroupMembers).Error; err != nil {
-			return TenantPolicyData{}, fmt.Errorf("load tenant scim group members: %w", err)
-		}
+	if err := tenantdb.MustScoped(tx, tenantID).
+		Find(&scimGroupMembers).Error; err != nil {
+		return TenantPolicyData{}, fmt.Errorf("load tenant scim group members: %w", err)
 	}
 	var sourceACLGrants []SourceACLDiscoveryGrant
-	if len(kbIDs) > 0 && tables.documentSourceACLs && tables.documents {
+	if len(kbIDs) > 0 {
 		if err := forEachIDBatch(kbIDs, authzInBatchSize, func(batch []string) error {
 			var part []SourceACLDiscoveryGrant
 			if err := tx.Table("document_source_acls dsa").
@@ -269,9 +228,6 @@ func loadTenantPolicyTx(tx *gorm.DB, tenantID string, tables policyTableFlags) (
 }
 
 func (s *PostgresPolicyStore) LoadFolderPath(ctx context.Context, tenantID, knowledgeBaseID, folderID string) (string, bool, error) {
-	if !s.hasTable("folders", &models.Folder{}) {
-		return "", false, nil
-	}
 	var folder models.Folder
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
 		Where("knowledge_base_id = ? AND id = ?", knowledgeBaseID, folderID).

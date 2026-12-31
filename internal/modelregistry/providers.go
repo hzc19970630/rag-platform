@@ -725,16 +725,14 @@ func (r *Registry) boundModelSetTx(tx *gorm.DB, tenantID string) (map[string]str
 			bound[fallback] = struct{}{}
 		}
 	}
-	if r.hasTable(tx, &models.Tenant{}, "tenants") {
-		var tenant models.Tenant
-		if tErr := tx.Select("id", "ocr_vision_model").Where("id = ?", tenantID).Take(&tenant).Error; tErr == nil {
-			vision := strings.TrimSpace(tenant.OCRVisionModel)
-			if vision != "" && vision != visionModelDisabledSentinel && vision != visionModelOfflineSentinel && !IsOfflineOCRModel(vision) {
-				bound[vision] = struct{}{}
-			}
-		} else if !errors.Is(tErr, gorm.ErrRecordNotFound) {
-			return nil, fmt.Errorf("check tenant vision model binding: %w", tErr)
+	var tenant models.Tenant
+	if tErr := tx.Select("id", "ocr_vision_model").Where("id = ?", tenantID).Take(&tenant).Error; tErr == nil {
+		vision := strings.TrimSpace(tenant.OCRVisionModel)
+		if vision != "" && vision != visionModelDisabledSentinel && vision != visionModelOfflineSentinel && !IsOfflineOCRModel(vision) {
+			bound[vision] = struct{}{}
 		}
+	} else if !errors.Is(tErr, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("check tenant vision model binding: %w", tErr)
 	}
 	return bound, nil
 }

@@ -159,12 +159,7 @@ func newAskFixture(t *testing.T, answer string) (*Service, *gorm.DB, *fixedChatt
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Membership{}, &models.AuthorizationRevision{}, &models.KnowledgeBase{},
-		&models.KnowledgeBaseMember{}, &models.AuditLog{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
-		&models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate conversation tables: %v", err)
 	}
 	if err := db.Create(&models.Membership{TenantID: "tenant-a", UserID: "user-a", Role: "owner"}).Error; err != nil {

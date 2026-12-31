@@ -205,9 +205,6 @@ func TestInProcessMCPBackendNilServiceChecksAndErrorMapping(t *testing.T) {
 func TestRemoteMCPBlocksMustChangePasswordAndSearchOnlyResourceRead(t *testing.T) {
 	// 1. MustChangePassword session bearer is rejected on /api/v1/mcp with 403 password_change_required.
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.SCIMUser{}, &models.AuthorizationRevision{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	if _, err := identity.BootstrapLocalAdmin(t.Context(), db, identity.BootstrapLocalAdminInput{
 		TenantID: "tenant-local", TenantName: "Local Org",
 		Email: "mcp-admin@local.test", Password: "InitPassword#2026!",
@@ -335,9 +332,6 @@ func TestAPIKeyBlockedFromTenantMemberWritesAndAuditQuery(t *testing.T) {
 func TestLDAPLoginRateLimitingAndRedirectAuthErrorEscaping(t *testing.T) {
 	// 1. LDAP login enforces IP + username rate limiting.
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.SCIMUser{}, &models.AuthorizationRevision{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	identities, err := identity.NewService(db, identity.AuthOptions{
 		SigningKeys: []string{"test:secret-key-32-chars-minimum-123456"}, ActiveKeyID: "test", SessionTTLSeconds: 3600,
 		APIKeyPepper: "test-pepper",

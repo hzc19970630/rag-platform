@@ -38,15 +38,7 @@ func TestB8ComplianceHardeningRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.APIKey{}, &models.AuthSession{},
-		&models.Connector{}, &models.ModelProvider{},
-		&models.AuditLog{}, &models.AuditChainHead{}, &models.AuditChainCheckpoint{},
-		&models.DLPPolicy{}, &models.TenantEgressPolicy{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	persistence.InstallAuditChainCallbacks(db)
@@ -343,13 +335,7 @@ func TestEDiscoveryDownloadHeadersStandardAndSM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{}, &models.Document{}, &models.DocumentVersion{},
-		&models.Chunk{}, &models.MessageCitation{}, &models.APIKey{}, &models.AuthSession{},
-		&models.AuditLog{}, &models.LegalHold{}, &models.RetentionPolicy{}, &models.EDiscoveryExport{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	now := time.Now().UTC()

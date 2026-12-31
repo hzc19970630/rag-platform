@@ -34,13 +34,7 @@ func TestOperationsRoutesDoNotCrossTenantBoundaries(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Membership{}, &models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.PipelineRun{}, &models.StageRun{}, &models.TaskInbox{},
-		&models.OutboxEvent{}, &models.TaskDeadLetter{},
-		&models.ProjectionRun{}, &models.ProjectionStageRun{},
-		&models.SyncRun{}, &models.AnswerJob{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate ops tables: %v", err)
 	}
 

@@ -151,9 +151,6 @@ func TestPurgeAuditLogsRejectsZeroCutoff(t *testing.T) {
 
 func TestPurgeAuditLogsSkipsTenantUnderActiveLegalHold(t *testing.T) {
 	db := openAuthzDB(t)
-	if err := db.AutoMigrate(&models.LegalHold{}); err != nil {
-		t.Fatalf("migrate legal_holds: %v", err)
-	}
 	old := time.Now().UTC().Add(-48 * time.Hour)
 	for _, entry := range []models.AuditLog{
 		{TenantID: "tenant-held", ActorID: "u1", Action: "read", ResourceType: "doc", ResourceID: "d1", Allowed: true, CreatedAt: old},
@@ -207,9 +204,6 @@ func TestPurgeAuditLogsSkipsTenantUnderActiveLegalHold(t *testing.T) {
 func TestPurgeAuditLogsUsesMaintenanceDBForPerTenantDelete(t *testing.T) {
 	maintDB := openAuthzDB(t)
 	appDB := openAuthzDB(t) // distinct empty DB representing non-privileged runtime pool
-	if err := maintDB.AutoMigrate(&models.AuditChainHead{}, &models.AuditChainCheckpoint{}); err != nil {
-		t.Fatalf("migrate maint audit tables: %v", err)
-	}
 	old := time.Now().UTC().Add(-48 * time.Hour)
 	if err := maintDB.Create(&models.AuditLog{
 		TenantID: "tenant-maint", ActorID: "u1", Action: "read", ResourceType: "doc", ResourceID: "d1", Allowed: true, CreatedAt: old,

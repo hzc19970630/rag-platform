@@ -152,9 +152,6 @@ func TestFailedAskReleasesBudgetReservation(t *testing.T) {
 
 func TestAsyncPrepareAnswerUsesReadOnlyBudgetAndRunAnswerCompletesJobAtomicallyInTx(t *testing.T) {
 	base, db, _ := newAskFixture(t, "Documented answer [1].")
-	if err := db.AutoMigrate(&models.AnswerJob{}); err != nil {
-		t.Fatalf("migrate answer jobs: %v", err)
-	}
 	gov := &trackingBudgetResolver{}
 	publisher := &fakeAnswerPublisher{}
 	baseStore := NewPostgresAnswerJobStore(db)

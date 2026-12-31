@@ -11,9 +11,6 @@ import (
 func setupFolderACLDB(t *testing.T) (*Service, func()) {
 	t.Helper()
 	db := openAuthzDB(t)
-	if err := db.AutoMigrate(&models.User{}, &models.Document{}, &models.DocumentVersion{}, &models.Chunk{}); err != nil {
-		t.Fatalf("migrate folder acl fixture tables: %v", err)
-	}
 	now := time.Now().UTC()
 	users := []models.User{
 		{ID: "owner-a", Email: "owner-a@test", DisplayName: "Owner A", CreatedAt: now, UpdatedAt: now},
@@ -256,9 +253,6 @@ func TestFolderACLScopeAndFilterReadable(t *testing.T) {
 
 func TestFolderACLMoveOutOfSubtreeAndRevokeIsImmediate(t *testing.T) {
 	db := openAuthzDB(t)
-	if err := db.AutoMigrate(&models.User{}, &models.Document{}, &models.DocumentVersion{}, &models.Chunk{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	if err := db.Create([]models.User{
 		{ID: "owner-a", Email: "o@test", DisplayName: "O"},
 		{ID: "u1", Email: "u1@test", DisplayName: "U1"},

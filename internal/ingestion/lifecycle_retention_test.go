@@ -23,8 +23,7 @@ func newRetentionFixture(t *testing.T) (*Service, *gorm.DB) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.PipelineRun{}, &models.StageRun{}, &models.OutboxEvent{},
-		&models.TaskInbox{}, &models.TaskDeadLetter{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	return &Service{db: db}, db

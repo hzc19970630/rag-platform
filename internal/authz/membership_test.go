@@ -13,9 +13,6 @@ import (
 
 func seedAuthzUsers(t *testing.T, db *gorm.DB) {
 	t.Helper()
-	if err := db.AutoMigrate(&models.User{}); err != nil {
-		t.Fatalf("migrate users: %v", err)
-	}
 	users := []models.User{
 		{ID: "owner-a", Email: "owner-a@example.test", DisplayName: "Owner A"},
 		{ID: "viewer-a", Email: "viewer-a@example.test", DisplayName: "Viewer A"},

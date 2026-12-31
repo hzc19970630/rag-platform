@@ -62,11 +62,7 @@ func TestAPIKeyRateLimitMCPTelemetryAndOpsIsolation(t *testing.T) {
 		t.Fatalf("sql handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.User{}, &models.Membership{}, &models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.APIKey{}, &models.MCPToolInvocation{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Folder{}, &models.FolderACLEntry{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 
@@ -246,11 +242,7 @@ func TestAPIKeyMCPToolAllowlistEnforcementAndAudit(t *testing.T) {
 		t.Fatalf("sql handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.User{}, &models.Membership{}, &models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.APIKey{}, &models.MCPToolInvocation{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Folder{}, &models.FolderACLEntry{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 

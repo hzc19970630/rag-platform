@@ -52,7 +52,7 @@ func TestEnsureProjectionStateUsesCurrentPackageMetaWithoutLoadingPackageJSON(t 
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.KnowledgeProjectionState{}, &models.EvidencePackage{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 
@@ -138,9 +138,6 @@ func TestProjectionUnitStageNeverRevivesSupersededRun(t *testing.T) {
 
 func TestEvaluateJoinChecksActiveWikiGenerationAndActiveGraphSnapshot(t *testing.T) {
 	service, db := newProjectionViewsFixture(t)
-	if err := db.AutoMigrate(&models.GraphSnapshot{}, &models.GraphEntity{}, &models.GraphEntityAlias{}, &models.GraphRelation{}, &models.GraphRelationSource{}); err != nil {
-		t.Fatalf("migrate graph tables: %v", err)
-	}
 	service.store = pgrelationstore.New(db)
 	registry, err := prompts.Load(filepath.Join("..", "..", "config", "prompt_templates"))
 	if err != nil {

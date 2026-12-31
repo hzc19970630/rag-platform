@@ -130,18 +130,16 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 		if _, _, err := canManageKBRevocationTx(tx, principal, item.KnowledgeBaseID); err != nil {
 			return err
 		}
-		if s.hasTable(tx, &s.hasFolderACLTable, &models.FolderACLEntry{}) {
-			pType, pID := parseFolderACLSubject(item.SubjectID)
-			q := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND folder_id = ?", item.KnowledgeBaseID, item.FolderID)
-			if pType == models.FolderACLPrincipalUser {
-				q = q.Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", pType, pID, pID)
-			} else {
-				q = q.Where("principal_type = ? AND principal_id = ?", pType, pID)
-			}
-			if err := q.Delete(&models.FolderACLEntry{}).Error; err != nil {
-				return fmt.Errorf("revoke folder acl: %w", err)
-			}
+		pType, pID := parseFolderACLSubject(item.SubjectID)
+		q := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("knowledge_base_id = ? AND folder_id = ?", item.KnowledgeBaseID, item.FolderID)
+		if pType == models.FolderACLPrincipalUser {
+			q = q.Where("(principal_type = ? OR principal_type = '') AND (principal_id = ? OR user_id = ?)", pType, pID, pID)
+		} else {
+			q = q.Where("principal_type = ? AND principal_id = ?", pType, pID)
+		}
+		if err := q.Delete(&models.FolderACLEntry{}).Error; err != nil {
+			return fmt.Errorf("revoke folder acl: %w", err)
 		}
 		if item.KnowledgeBaseID != "" {
 			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.KnowledgeBase{}).
@@ -177,9 +175,6 @@ func (s *Service) executeRevocationTx(ctx context.Context, tx *gorm.DB, principa
 		}
 		if actorRole != "owner" && actorRole != "admin" {
 			return apperror.ErrForbidden
-		}
-		if !s.hasTable(tx, &s.hasSCIMTokenTable, &models.SCIMToken{}) {
-			return nil
 		}
 		return tenantdb.MustScoped(tx, principal.TenantID).Model(&models.SCIMToken{}).
 			Where("id = ? AND revoked_at IS NULL", item.SubjectID).

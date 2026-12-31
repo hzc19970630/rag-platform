@@ -30,19 +30,7 @@ func setupD4TestEnv(t *testing.T) (*gorm.DB, *Service, *authz.Service) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.Document{}, &models.DocumentVersion{}, &models.DocumentSourceACL{},
-		&models.PipelineRun{}, &models.StageRun{}, &models.OutboxEvent{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-		&models.Tag{}, &models.DocumentTag{},
-		&models.Connector{}, &models.ConnectorItem{}, &models.SyncRun{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	if err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS connector_items_connector_external ON connector_items (connector_id, external_id)").Error; err != nil {

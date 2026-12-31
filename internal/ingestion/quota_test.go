@@ -75,7 +75,7 @@ func openQuotaDB(t *testing.T) *gorm.DB {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Document{}, &models.DocumentVersion{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate ingestion tables: %v", err)
 	}
 	return db

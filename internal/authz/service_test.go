@@ -76,7 +76,7 @@ func TestPurgeAuditLogsDeletesOnlyExpiredRowsInBatches(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.AuditLog{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate audit logs: %v", err)
 	}
 	now := time.Now().UTC()
@@ -125,7 +125,7 @@ func TestQueryAuditPageReturnsTotalAndOffset(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.AuditLog{}, &models.Membership{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate audit tables: %v", err)
 	}
 	if err := db.Create(&models.Membership{TenantID: "tenant-1", UserID: "user-1", Role: "owner"}).Error; err != nil {

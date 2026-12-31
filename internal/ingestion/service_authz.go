@@ -92,7 +92,7 @@ func (s *Service) authorizedDocument(ctx context.Context, principal authz.Princi
 }
 
 func (s *Service) hasDirectSourceACLGrant(ctx context.Context, scope authz.AuthorizationScope, document models.Document) (bool, error) {
-	if !s.db.Migrator().HasTable(&models.DocumentSourceACL{}) {
+	if s == nil || s.db == nil {
 		return false, nil
 	}
 	clauses := []string{"(principal_type = ? AND principal_id = ?)"}

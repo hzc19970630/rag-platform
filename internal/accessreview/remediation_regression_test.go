@@ -111,9 +111,6 @@ func TestDelegatedNonAdminReviewerCannotRevokeAdminAPIKeyOrSCIMToken(t *testing.
 func TestRevokeTenantMemberCleansDocumentSourceACLAndSCIMGroupMember(t *testing.T) {
 	f := newTestFixture(t)
 	ctx := context.Background()
-	if err := f.db.AutoMigrate(&models.DocumentSourceACL{}, &models.SCIMGroup{}, &models.SCIMGroupMember{}); err != nil {
-		t.Fatalf("migrate extra tables: %v", err)
-	}
 	// Seed DocumentSourceACL and SCIMGroupMember for stale-a (to be revoked) and member-a (to be preserved).
 	if err := f.db.Create(&models.DocumentSourceACL{
 		TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-1", ConnectorID: "conn-1",
@@ -424,9 +421,6 @@ func TestSelfApprovalBlockedForAPIKeyAndSCIMToken(t *testing.T) {
 func TestSelfApprovalBlockedForDepartmentAndGroupFolderACL(t *testing.T) {
 	f := newTestFixture(t)
 	ctx := context.Background()
-	if err := f.db.AutoMigrate(&models.Department{}, &models.DepartmentMember{}, &models.SCIMGroup{}, &models.SCIMGroupMember{}); err != nil {
-		t.Fatalf("migrate dept/scim tables: %v", err)
-	}
 	parentDept := models.Department{
 		ID: "dept-root", TenantID: "tenant-a", Name: "Engineering", Path: "/dept-root/", Depth: 1, Source: "manual",
 		CreatedAt: f.now, UpdatedAt: f.now,

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
@@ -36,12 +35,10 @@ type MultiWriter struct {
 	pg            *Writer
 	external      ExternalSearchSink
 	maintenanceDB *gorm.DB
-	tableMu       sync.RWMutex
-	tableCache    map[string]bool
 }
 
 func NewMultiWriter(pg *Writer, external ExternalSearchSink) *MultiWriter {
-	return &MultiWriter{pg: pg, external: external, tableCache: make(map[string]bool, 8)}
+	return &MultiWriter{pg: pg, external: external}
 }
 
 // SetMaintenanceDB configures the BYPASSRLS handle used only when a caller
@@ -60,23 +57,6 @@ func (w *MultiWriter) maintDB() *gorm.DB {
 		return w.pg.db
 	}
 	return nil
-}
-
-func (w *MultiWriter) hasTable(tx *gorm.DB, name string) bool {
-	w.tableMu.RLock()
-	exists, ok := w.tableCache[name]
-	w.tableMu.RUnlock()
-	if ok {
-		return exists
-	}
-	exists = tx.Migrator().HasTable(name)
-	w.tableMu.Lock()
-	if w.tableCache == nil {
-		w.tableCache = make(map[string]bool, 8)
-	}
-	w.tableCache[name] = exists
-	w.tableMu.Unlock()
-	return exists
 }
 
 var _ ports.EvidenceIndexWriter = (*MultiWriter)(nil)
@@ -413,7 +393,7 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 	revisions := make(map[string]int, len(chunkIDs))
 
 	err := tenantdb.InTx(ctx, w.pg.db, version.TenantID, func(tx *gorm.DB) error {
-		if version.KnowledgeBaseID != "" && w.hasTable(tx, "knowledge_bases") {
+		if version.KnowledgeBaseID != "" {
 			var kb models.KnowledgeBase
 			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.KnowledgeBase{}).
 				Select("acl_version").
@@ -425,19 +405,17 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			}
 		}
 
-		if w.hasTable(tx, "documents") {
-			var doc models.Document
-			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Document{}).
-				Where("id = ?", version.DocumentID).
-				First(&doc).Error; err == nil {
-				meta.folderID = doc.FolderID
-				meta.sourceACLEnforced = doc.SourceACLEnforced
-			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("load document %s: %w", version.DocumentID, err)
-			}
+		var doc models.Document
+		if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Document{}).
+			Where("id = ?", version.DocumentID).
+			First(&doc).Error; err == nil {
+			meta.folderID = doc.FolderID
+			meta.sourceACLEnforced = doc.SourceACLEnforced
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("load document %s: %w", version.DocumentID, err)
 		}
 
-		if meta.folderID != "" && w.hasTable(tx, "folders") {
+		if meta.folderID != "" {
 			var folder models.Folder
 			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Folder{}).
 				Where("id = ?", meta.folderID).
@@ -448,18 +426,16 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			}
 		}
 
-		if w.hasTable(tx, "document_tags") {
-			var tagIDs []string
-			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.DocumentTag{}).
-				Where("document_id = ?", version.DocumentID).
-				Order("tag_id").
-				Pluck("tag_id", &tagIDs).Error; err != nil {
-				return fmt.Errorf("load document tags for %s: %w", version.DocumentID, err)
-			}
-			meta.tagIDs = tagIDs
+		var tagIDs []string
+		if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.DocumentTag{}).
+			Where("document_id = ?", version.DocumentID).
+			Order("tag_id").
+			Pluck("tag_id", &tagIDs).Error; err != nil {
+			return fmt.Errorf("load document tags for %s: %w", version.DocumentID, err)
 		}
+		meta.tagIDs = tagIDs
 
-		if meta.sourceACLEnforced && w.hasTable(tx, "document_source_acls") {
+		if meta.sourceACLEnforced {
 			var aclRows []struct {
 				PrincipalType string
 				PrincipalID   string
@@ -487,7 +463,7 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 			meta.allowedPrincipals = principals
 		}
 
-		if len(chunkIDs) > 0 && w.hasTable(tx, "chunks") {
+		if len(chunkIDs) > 0 {
 			const chunkIDBatchSize = 500
 			for start := 0; start < len(chunkIDs); start += chunkIDBatchSize {
 				end := min(start+chunkIDBatchSize, len(chunkIDs))

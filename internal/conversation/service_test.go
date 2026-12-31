@@ -25,7 +25,7 @@ func TestLoadAnswerScopedToTenantUserAndConversation(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate conversation tables: %v", err)
 	}
 
@@ -91,7 +91,7 @@ func TestPurgeStreamEventsDeletesOnlyExpiredRowsInBatches(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate conversation tables: %v", err)
 	}
 	now := time.Now().UTC()
@@ -163,7 +163,7 @@ func TestFinishAnswerPersistsAfterClientCancellation(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate conversation tables: %v", err)
 	}
 
@@ -308,7 +308,7 @@ func openConversationTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Message{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate messages: %v", err)
 	}
 	return db

@@ -124,61 +124,59 @@ func (s *PostgresSessionStore) Delete(ctx context.Context, tenantID, userID, con
 			return fmt.Errorf("list conversation messages for delete: %w", err)
 		}
 		if len(msgIDs) > 0 {
-			if tx.Migrator().HasTable(&models.MessageCitation{}) {
-				if s.legalHold != nil {
-					seenCited := make(map[string]struct{})
-					var citedDocs []models.Document
-					for start := 0; start < len(msgIDs); start += conversationDeleteBatchSize {
-						end := min(start+conversationDeleteBatchSize, len(msgIDs))
-						var citedRows []struct {
-							DocumentID      string
-							KnowledgeBaseID string
-						}
-						if err := tenantdb.MustScoped(tx, tenantID).
-							Model(&models.MessageCitation{}).
-							Select("DISTINCT document_id, knowledge_base_id").
-							Where("message_id IN ? AND document_id <> ''", msgIDs[start:end]).
-							Scan(&citedRows).Error; err != nil {
-							return fmt.Errorf("load conversation citations for legal hold check: %w", err)
-						}
-						for _, row := range citedRows {
-							kbID := row.KnowledgeBaseID
-							if kbID == "" {
-								kbID = conv.KnowledgeBaseID
-							}
-							key := row.DocumentID + "\x00" + kbID
-							if _, dup := seenCited[key]; dup {
-								continue
-							}
-							seenCited[key] = struct{}{}
-							citedDocs = append(citedDocs, models.Document{
-								ID:              row.DocumentID,
-								TenantID:        tenantID,
-								KnowledgeBaseID: kbID,
-							})
-						}
+			if s.legalHold != nil {
+				seenCited := make(map[string]struct{})
+				var citedDocs []models.Document
+				for start := 0; start < len(msgIDs); start += conversationDeleteBatchSize {
+					end := min(start+conversationDeleteBatchSize, len(msgIDs))
+					var citedRows []struct {
+						DocumentID      string
+						KnowledgeBaseID string
 					}
-					if len(citedDocs) > 0 {
-						held, holdErr := s.legalHold.BatchHeldDocumentIDs(tenantdb.WithTx(ctx, tx), tenantID, citedDocs)
-						if holdErr != nil {
-							return fmt.Errorf("check conversation legal holds: %w", holdErr)
+					if err := tenantdb.MustScoped(tx, tenantID).
+						Model(&models.MessageCitation{}).
+						Select("DISTINCT document_id, knowledge_base_id").
+						Where("message_id IN ? AND document_id <> ''", msgIDs[start:end]).
+						Scan(&citedRows).Error; err != nil {
+						return fmt.Errorf("load conversation citations for legal hold check: %w", err)
+					}
+					for _, row := range citedRows {
+						kbID := row.KnowledgeBaseID
+						if kbID == "" {
+							kbID = conv.KnowledgeBaseID
 						}
-						for _, doc := range citedDocs {
-							if match, ok := held[doc.ID]; ok {
-								cp := match
-								blockedMatch = &cp
-								return fmt.Errorf("%w: conversation cites document %s under legal hold %s (case %s)",
-									apperror.ErrLegalHoldActive, doc.ID, match.HoldID, match.CaseNumber)
-							}
+						key := row.DocumentID + "\x00" + kbID
+						if _, dup := seenCited[key]; dup {
+							continue
+						}
+						seenCited[key] = struct{}{}
+						citedDocs = append(citedDocs, models.Document{
+							ID:              row.DocumentID,
+							TenantID:        tenantID,
+							KnowledgeBaseID: kbID,
+						})
+					}
+				}
+				if len(citedDocs) > 0 {
+					held, holdErr := s.legalHold.BatchHeldDocumentIDs(tenantdb.WithTx(ctx, tx), tenantID, citedDocs)
+					if holdErr != nil {
+						return fmt.Errorf("check conversation legal holds: %w", holdErr)
+					}
+					for _, doc := range citedDocs {
+						if match, ok := held[doc.ID]; ok {
+							cp := match
+							blockedMatch = &cp
+							return fmt.Errorf("%w: conversation cites document %s under legal hold %s (case %s)",
+								apperror.ErrLegalHoldActive, doc.ID, match.HoldID, match.CaseNumber)
 						}
 					}
 				}
-				for start := 0; start < len(msgIDs); start += conversationDeleteBatchSize {
-					end := min(start+conversationDeleteBatchSize, len(msgIDs))
-					if err := tenantdb.MustScoped(tx, tenantID).
-						Where("message_id IN ?", msgIDs[start:end]).Delete(&models.MessageCitation{}).Error; err != nil {
-						return fmt.Errorf("delete conversation citations: %w", err)
-					}
+			}
+			for start := 0; start < len(msgIDs); start += conversationDeleteBatchSize {
+				end := min(start+conversationDeleteBatchSize, len(msgIDs))
+				if err := tenantdb.MustScoped(tx, tenantID).
+					Where("message_id IN ?", msgIDs[start:end]).Delete(&models.MessageCitation{}).Error; err != nil {
+					return fmt.Errorf("delete conversation citations: %w", err)
 				}
 			}
 			if err := tenantdb.MustScoped(tx, tenantID).

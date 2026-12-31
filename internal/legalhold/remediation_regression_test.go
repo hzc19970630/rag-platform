@@ -447,9 +447,6 @@ func TestObjectGuardNonCanonicalKeyFailsClosedUnderRLSEnforceWithoutTenantContex
 
 func TestEDiscoveryAuditJSONLIncludesChainFieldsAndTruncationFlags(t *testing.T) {
 	f := newHoldFixture(t)
-	if err := f.db.AutoMigrate(&models.AuditChainHead{}, &models.AuditChainCheckpoint{}); err != nil {
-		t.Fatalf("migrate audit chain tables: %v", err)
-	}
 	persistence.InstallAuditChainCallbacks(f.db)
 	signer := persistence.ConfigureAuditChainSigner("ediscovery-hmac-secret", "kid-ed-1")
 	t.Cleanup(func() { persistence.ConfigureAuditChainSigner("", "") })
@@ -788,14 +785,14 @@ func TestLegalHoldRetentionHasTableReusesContextTxOnSingleConnPool(t *testing.T)
 		ScopeType:  ScopeDocument,
 		ScopeID:    "doc-a1",
 		CaseNumber: "CASE-TX-1",
-		Reason:     "Verify cold hasTable reuses WithTx",
+		Reason:     "Verify legal hold and retention queries reuse WithTx",
 		Custodian:  "owner-a",
 	}); err != nil {
 		t.Fatalf("CreateHold: %v", err)
 	}
 
-	// Build a fresh service with cold atomic table-existence caches so every
-	// hasTable check executes Migrator().HasTable inside the active WithTx.
+	// Build a fresh service and run retention/legal-hold queries inside an active
+	// WithTx on a single-connection pool to verify context tx reuse never deadlocks.
 	coldSvc := NewService(f.db, f.authz, f.objects, f.pub, Options{})
 	coldSvc.now = func() time.Time { return f.now }
 
@@ -820,15 +817,12 @@ func TestLegalHoldRetentionHasTableReusesContextTxOnSingleConnPool(t *testing.T)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("cold hasTable inside single-conn InTx failed: %v", err)
+		t.Fatalf("legal hold/retention queries inside single-conn InTx failed: %v", err)
 	}
 }
 
 func TestObjectGuardBlocksTablehouseKeysTableAssetsCanonicalNonVersionKeysAndAuditsOverwrite(t *testing.T) {
 	f := newHoldFixture(t)
-	if err := f.db.AutoMigrate(&models.TableAsset{}); err != nil {
-		t.Fatalf("migrate table_assets: %v", err)
-	}
 	ctx := context.Background()
 	ownerA := p("tenant-a", "owner-a", "session")
 
@@ -932,9 +926,6 @@ func TestObjectGuardBlocksTablehouseKeysTableAssetsCanonicalNonVersionKeysAndAud
 
 func TestObjectGuardFailClosedEmptyPrefixNonGreedyPatternsTraversalAndTableAssetParentPrefix(t *testing.T) {
 	f := newHoldFixture(t)
-	if err := f.db.AutoMigrate(&models.TableAsset{}); err != nil {
-		t.Fatalf("migrate table_assets: %v", err)
-	}
 	ctx := context.Background()
 	ownerA := p("tenant-a", "owner-a", "session")
 

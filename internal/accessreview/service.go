@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -21,31 +20,12 @@ import (
 // Service owns B33 access review campaigns, hygiene findings, immediate
 // revocations, and tenant-scoped permission exports.
 type Service struct {
-	db                      *gorm.DB
-	authz                   *authz.Service
-	now                     func() time.Time
-	hasFolderACLTable       atomic.Bool
-	hasSCIMTokenTable       atomic.Bool
-	hasDeptTable            atomic.Bool
-	hasDeptMemberTable      atomic.Bool
-	hasSCIMGroupMemberTable atomic.Bool
+	db    *gorm.DB
+	authz *authz.Service
+	now   func() time.Time
 }
 
 const sqlInBatchSize = 500
-
-func (s *Service) hasTable(db *gorm.DB, cached *atomic.Bool, model any) bool {
-	if s == nil || db == nil {
-		return false
-	}
-	if cached.Load() {
-		return true
-	}
-	if db.Migrator().HasTable(model) {
-		cached.Store(true)
-		return true
-	}
-	return false
-}
 
 func forEachBatch(ids []string, size int, fn func(batch []string) error) error {
 	if size <= 0 {
@@ -603,7 +583,7 @@ func (s *Service) isSelfAccessItemTx(tx *gorm.DB, tenantID string, item models.A
 		return true, nil
 	}
 	subjectID = strings.TrimSpace(subjectID)
-	if subjectID == "" {
+	if subjectID == "" || s == nil || tx == nil {
 		return false, nil
 	}
 	switch item.SubjectType {
@@ -615,9 +595,6 @@ func (s *Service) isSelfAccessItemTx(tx *gorm.DB, tenantID string, item models.A
 		}
 		switch pType {
 		case models.FolderACLPrincipalDepartment:
-			if !s.hasTable(tx, &s.hasDeptMemberTable, &models.DepartmentMember{}) {
-				return false, nil
-			}
 			var memberships []models.DepartmentMember
 			if err := tenantdb.MustScoped(tx, tenantID).
 				Select("department_id").
@@ -637,7 +614,7 @@ func (s *Service) isSelfAccessItemTx(tx *gorm.DB, tenantID string, item models.A
 					directIDs = append(directIDs, m.DepartmentID)
 				}
 			}
-			if len(directIDs) == 0 || !s.hasTable(tx, &s.hasDeptTable, &models.Department{}) {
+			if len(directIDs) == 0 {
 				return false, nil
 			}
 			var depts []models.Department
@@ -656,9 +633,6 @@ func (s *Service) isSelfAccessItemTx(tx *gorm.DB, tenantID string, item models.A
 			}
 			return false, nil
 		case models.FolderACLPrincipalGroup:
-			if !s.hasTable(tx, &s.hasSCIMGroupMemberTable, &models.SCIMGroupMember{}) {
-				return false, nil
-			}
 			var count int64
 			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.SCIMGroupMember{}).
 				Where("group_id = ? AND user_id = ?", pID, subjectID).
@@ -680,9 +654,6 @@ func (s *Service) isSelfAccessItemTx(tx *gorm.DB, tenantID string, item models.A
 		}
 		return strings.TrimSpace(row.CreatedBy) == subjectID, nil
 	case SubjectSCIMToken:
-		if !s.hasTable(tx, &s.hasSCIMTokenTable, &models.SCIMToken{}) {
-			return false, nil
-		}
 		var row models.SCIMToken
 		if err := tenantdb.MustScoped(tx, tenantID).Select("created_by").Where("id = ?", item.SubjectID).First(&row).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

@@ -38,7 +38,7 @@ func tailFixture(t *testing.T) (*gorm.DB, *conversation.Service) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Message{}, &models.StreamEvent{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate replay tables: %v", err)
 	}
 	if err := db.Create(&models.Message{

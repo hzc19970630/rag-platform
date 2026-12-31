@@ -307,7 +307,7 @@ func TestPersistAndLoadCitationsPreservesChunkRevision(t *testing.T) {
 		t.Fatalf("sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate conversation tables: %v", err)
 	}
 
@@ -418,9 +418,6 @@ func TestExtractIndexesHandlesInlineCodeSpansIndentedFencesAndTildeStrikethrough
 func TestResolveCitationsEnforcesAllMultiSourceChunks(t *testing.T) {
 	service, db, _ := newAskFixture(t, "Answer [1].")
 	now := time.Now().UTC()
-	if err := db.AutoMigrate(&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.DocumentSourceACL{}); err != nil {
-		t.Fatalf("migrate acl tables: %v", err)
-	}
 	docs := []models.Document{
 		{ID: "d-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "user-a", Filename: "pub.md", LatestVersionID: "v-pub", FolderID: "fld-pub", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
 		{ID: "d-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "user-a", Filename: "sec.md", LatestVersionID: "v-sec", FolderID: "fld-sec", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
@@ -471,9 +468,6 @@ func TestResolveCitationsEnforcesAllMultiSourceChunks(t *testing.T) {
 func TestResolveCitationsEnforcesTableDocumentACLAndFailsClosedOnEmptyDocumentID(t *testing.T) {
 	service, db, _ := newAskFixture(t, "Answer [1].")
 	now := time.Now().UTC()
-	if err := db.AutoMigrate(&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.DocumentSourceACL{}); err != nil {
-		t.Fatalf("migrate acl tables: %v", err)
-	}
 	docs := []models.Document{
 		{ID: "d-tbl-pub", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "user-a", Filename: "pub.xlsx", LatestVersionID: "v-tbl-pub", FolderID: "fld-pub", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},
 		{ID: "d-tbl-sec", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "user-a", Filename: "sec.xlsx", LatestVersionID: "v-tbl-sec", FolderID: "fld-sec", Status: "EVIDENCE_READY", CreatedAt: now, UpdatedAt: now},

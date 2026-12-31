@@ -120,9 +120,6 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 		return 0, nil
 	}
 
-	hasHeads := maint.Migrator().HasTable(&models.AuditChainHead{})
-	hasCheckpoints := maint.Migrator().HasTable(&models.AuditChainCheckpoint{})
-	hasLegalHolds := maint.Migrator().HasTable(&models.LegalHold{})
 	nowUTC := time.Now().UTC()
 	remaining := limit
 	var deleted int64
@@ -147,18 +144,16 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 			// P0-3: Never purge audit logs for a tenant under an active (or
 			// dual-control RELEASE_PENDING) legal hold, since eDiscovery bundles
 			// include audit_logs as regulated evidence.
-			if hasLegalHolds {
-				var holdID string
-				if err := tenantdb.MustScoped(tx, tenantID).Model(&models.LegalHold{}).
-					Select("id").
-					Where("status IN ? AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?)",
-						[]string{"ACTIVE", "RELEASE_PENDING"}, nowUTC, nowUTC).
-					Limit(1).Scan(&holdID).Error; err != nil {
-					return fmt.Errorf("check legal holds before audit purge: %w", err)
-				}
-				if holdID != "" {
-					return nil
-				}
+			var holdID string
+			if err := tenantdb.MustScoped(tx, tenantID).Model(&models.LegalHold{}).
+				Select("id").
+				Where("status IN ? AND starts_at <= ? AND (ends_at IS NULL OR ends_at > ?)",
+					[]string{"ACTIVE", "RELEASE_PENDING"}, nowUTC, nowUTC).
+				Limit(1).Scan(&holdID).Error; err != nil {
+				return fmt.Errorf("check legal holds before audit purge: %w", err)
+			}
+			if holdID != "" {
+				return nil
 			}
 
 			budget := remaining
@@ -189,16 +184,14 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 					startAfterSeq int64 = 0
 					hasHead       bool
 				)
-				if hasHeads {
-					var head models.AuditChainHead
-					headErr := tenantdb.MustScoped(tx, tenantID).First(&head).Error
-					if headErr == nil {
-						hasHead = true
-						startAfterSeq = head.AnchorSeq
-						expectedSeq = head.AnchorSeq + 1
-					} else if !errors.Is(headErr, gorm.ErrRecordNotFound) {
-						return fmt.Errorf("load audit chain head for purge: %w", headErr)
-					}
+				var head models.AuditChainHead
+				headErr := tenantdb.MustScoped(tx, tenantID).First(&head).Error
+				if headErr == nil {
+					hasHead = true
+					startAfterSeq = head.AnchorSeq
+					expectedSeq = head.AnchorSeq + 1
+				} else if !errors.Is(headErr, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("load audit chain head for purge: %w", headErr)
 				}
 				var chainedRows []models.AuditLog
 				if err := tenantdb.MustScoped(tx, tenantID).Model(&models.AuditLog{}).
@@ -250,34 +243,30 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 
 			now := time.Now().UTC()
 			if chainedCount > 0 && maxSeq > 0 {
-				if hasCheckpoints {
-					cpID, err := newCheckpointID()
-					if err != nil {
-						return err
-					}
-					cp := models.AuditChainCheckpoint{
-						ID:          cpID,
-						TenantID:    tenantID,
-						PurgedUpTo:  maxSeq,
-						AnchorHash:  anchorHash,
-						PurgedCount: chainedCount,
-						CreatedAt:   now,
-					}
-					if err := tx.Create(&cp).Error; err != nil {
-						return fmt.Errorf("record audit chain checkpoint: %w", err)
-					}
+				cpID, err := newCheckpointID()
+				if err != nil {
+					return err
 				}
-				if hasHeads {
-					if err := tenantdb.MustScoped(tx, tenantID).
-						Model(&models.AuditChainHead{}).
-						Where("anchor_seq < ?", maxSeq).
-						Updates(map[string]any{
-							"anchor_seq":  maxSeq,
-							"anchor_hash": anchorHash,
-							"updated_at":  now,
-						}).Error; err != nil {
-						return fmt.Errorf("advance audit chain anchor: %w", err)
-					}
+				cp := models.AuditChainCheckpoint{
+					ID:          cpID,
+					TenantID:    tenantID,
+					PurgedUpTo:  maxSeq,
+					AnchorHash:  anchorHash,
+					PurgedCount: chainedCount,
+					CreatedAt:   now,
+				}
+				if err := tx.Create(&cp).Error; err != nil {
+					return fmt.Errorf("record audit chain checkpoint: %w", err)
+				}
+				if err := tenantdb.MustScoped(tx, tenantID).
+					Model(&models.AuditChainHead{}).
+					Where("anchor_seq < ?", maxSeq).
+					Updates(map[string]any{
+						"anchor_seq":  maxSeq,
+						"anchor_hash": anchorHash,
+						"updated_at":  now,
+					}).Error; err != nil {
+					return fmt.Errorf("advance audit chain anchor: %w", err)
 				}
 			}
 			return nil

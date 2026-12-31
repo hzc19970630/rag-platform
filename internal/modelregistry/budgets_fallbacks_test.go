@@ -25,15 +25,7 @@ func openB41TestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{},
-		&models.KnowledgeBase{},
-		&models.ModelProvider{},
-		&models.ModelCatalogEntry{},
-		&models.ModelBudgetPolicy{},
-		&models.ModelUsageEvent{},
-		&models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()

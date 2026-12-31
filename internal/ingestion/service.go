@@ -631,14 +631,11 @@ func (s *Service) Get(ctx context.Context, principal authz.Principal, documentID
 	if _, err := s.authorizedDocument(ctx, principal, document, "read"); err != nil {
 		return DocumentView{}, err
 	}
-	var docTags []TagRef
-	if s.db.Migrator().HasTable(&models.Tag{}) && s.db.Migrator().HasTable(&models.DocumentTag{}) {
-		tagMap, err := s.documentTags(ctx, principal.TenantID, document.KnowledgeBaseID, []models.Document{document})
-		if err != nil {
-			return DocumentView{}, err
-		}
-		docTags = tagMap[document.ID]
+	tagMap, err := s.documentTags(ctx, principal.TenantID, document.KnowledgeBaseID, []models.Document{document})
+	if err != nil {
+		return DocumentView{}, err
 	}
+	docTags := tagMap[document.ID]
 	if document.LatestVersionID == "" {
 		return DocumentView{Document: document, Tags: docTags}, nil
 	}

@@ -28,10 +28,7 @@ func openRelationUnitTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.ProjectionRun{}, &models.ProjectionStageRun{}, &models.ProjectionUnit{},
-		&models.TaskInbox{}, &models.OutboxEvent{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	return db

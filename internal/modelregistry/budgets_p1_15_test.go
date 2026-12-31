@@ -942,9 +942,6 @@ func TestBudgetWatermarkUTCMidnightRolloverAndPerScopeMaxEventID(t *testing.T) {
 
 func TestDeploymentVisionModelAcceptedByVisionSettingAndOCRFallbacks(t *testing.T) {
 	db := openB41TestDB(t)
-	if err := db.AutoMigrate(&models.Tenant{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}); err != nil {
-		t.Fatalf("migrate vision tables: %v", err)
-	}
 	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
 
 	reg, err := New(db, Options{

@@ -478,18 +478,6 @@ func (fakeFixedEmbedder) Embed(_ context.Context, texts []string) ([][]float32, 
 func setupFAQTestEnv(t *testing.T) (*gorm.DB, *Service, *memoryObjects, authz.Principal) {
 	t.Helper()
 	db := newTestDB(t)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.AuthorizationRevision{},
-		&models.Folder{}, &models.FolderACLEntry{}, &models.Tag{}, &models.DocumentTag{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.UploadSession{}, &models.Document{}, &models.DocumentVersion{},
-		&models.PipelineRun{}, &models.StageRun{}, &models.OutboxEvent{},
-		&models.Chunk{}, &models.ChunkRevision{}, &models.ChunkEmbedding{}, &models.EmbeddingMigration{},
-		&models.TableAsset{}, &models.EvidencePackage{}, &models.KnowledgeProjectionState{}, &models.ProjectionChange{}, &models.AuditLog{},
-	); err != nil {
-		t.Fatalf("automigrate: %v", err)
-	}
 	now := time.Now().UTC()
 	owner := authz.Principal{SubjectID: "owner-1", TenantID: "tenant-a", CredentialType: "session"}
 	db.Create(&models.Tenant{ID: "tenant-a", Name: "Tenant A", Quota: "{}", RetrievalConfig: "{}", ChunkingConfig: "{}", CreatedAt: now, UpdatedAt: now})

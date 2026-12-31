@@ -882,15 +882,11 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, id stri
 		if err := tx.Where("knowledge_base_id = ?", id).Delete(&models.KnowledgeBaseMember{}).Error; err != nil {
 			return fmt.Errorf("delete knowledge base members: %w", err)
 		}
-		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("knowledge_base_id = ?", id).Delete(&models.FolderACLEntry{}).Error; err != nil {
-				return fmt.Errorf("delete knowledge base folder acl entries: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("knowledge_base_id = ?", id).Delete(&models.FolderACLEntry{}).Error; err != nil {
+			return fmt.Errorf("delete knowledge base folder acl entries: %w", err)
 		}
-		if tx.Migrator().HasTable(&models.ModelBudgetPolicy{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Where("knowledge_base_id = ?", id).Delete(&models.ModelBudgetPolicy{}).Error; err != nil {
-				return fmt.Errorf("delete knowledge base model budget policy: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Where("knowledge_base_id = ?", id).Delete(&models.ModelBudgetPolicy{}).Error; err != nil {
+			return fmt.Errorf("delete knowledge base model budget policy: %w", err)
 		}
 		return nil
 	})

@@ -57,10 +57,7 @@ func newKBFixture(t *testing.T) (*Service, *gorm.DB) {
 		t.Fatalf("sqlite handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.AuditLog{}, &models.Document{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate knowledge base tables: %v", err)
 	}
 	now := time.Now()

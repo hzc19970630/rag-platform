@@ -22,14 +22,7 @@ func openIsolatedIdentitySQLite(t *testing.T, name string) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite %s: %v", name, err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthSession{}, &models.APIKey{}, &models.AuditLog{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.SCIMToken{}, &models.SCIMUser{}, &models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.Department{}, &models.DepartmentMember{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate %s: %v", name, err)
 	}
 	now := time.Now().UTC()

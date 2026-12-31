@@ -33,15 +33,6 @@ type sourceACLFixture struct {
 func newSourceACLFixture(t *testing.T) sourceACLFixture {
 	t.Helper()
 	service, db, objects := newReparseFixture(t)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Folder{}, &models.FolderACLEntry{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.DocumentSourceACL{}, &models.UploadSession{},
-		&models.ChunkRevision{}, &models.OcrCache{}, &models.EmbeddingMigration{},
-	); err != nil {
-		t.Fatalf("migrate source acl tables: %v", err)
-	}
 	now := time.Now().UTC()
 	if err := db.Create(&models.Tenant{
 		ID: "tenant-a", Name: "Tenant A", Quota: "{}", RetrievalConfig: "{}", ChunkingConfig: "{}",

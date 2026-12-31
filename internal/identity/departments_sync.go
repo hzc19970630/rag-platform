@@ -22,9 +22,6 @@ func (s *Service) ListIdentityGroups(ctx context.Context, principal authz.Princi
 		return nil, err
 	}
 	tdb := s.tenantDB()
-	if !tdb.Migrator().HasTable(&models.SCIMGroup{}) {
-		return []IdentityGroupView{}, nil
-	}
 	var groups []models.SCIMGroup
 	counts := make(map[string]int64)
 	deptByKey := make(map[string]models.Department)
@@ -37,32 +34,28 @@ func (s *Service) ListIdentityGroups(ctx context.Context, principal authz.Princi
 		if len(groups) == 0 {
 			return nil
 		}
-		if tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
-			var agg []struct {
-				GroupID string `gorm:"column:group_id"`
-				Count   int64  `gorm:"column:cnt"`
-			}
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Model(&models.SCIMGroupMember{}).
-				Select("group_id, COUNT(*) AS cnt").
-				Group("group_id").
-				Scan(&agg).Error; err != nil {
-				return fmt.Errorf("count scim group members: %w", err)
-			}
-			for _, item := range agg {
-				counts[item.GroupID] = item.Count
-			}
+		var agg []struct {
+			GroupID string `gorm:"column:group_id"`
+			Count   int64  `gorm:"column:cnt"`
 		}
-		if tx.Migrator().HasTable(&models.Department{}) {
-			var bound []models.Department
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("external_group_key <> ''").
-				Find(&bound).Error; err != nil {
-				return fmt.Errorf("load bound departments: %w", err)
-			}
-			for _, dept := range bound {
-				deptByKey[normalizeGroupKey(dept.ExternalGroupKey)] = dept
-			}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Model(&models.SCIMGroupMember{}).
+			Select("group_id, COUNT(*) AS cnt").
+			Group("group_id").
+			Scan(&agg).Error; err != nil {
+			return fmt.Errorf("count scim group members: %w", err)
+		}
+		for _, item := range agg {
+			counts[item.GroupID] = item.Count
+		}
+		var bound []models.Department
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("external_group_key <> ''").
+			Find(&bound).Error; err != nil {
+			return fmt.Errorf("load bound departments: %w", err)
+		}
+		for _, dept := range bound {
+			deptByKey[normalizeGroupKey(dept.ExternalGroupKey)] = dept
 		}
 		return nil
 	}); err != nil {
@@ -97,7 +90,7 @@ func (s *Service) ListIdentityGroups(ctx context.Context, principal authz.Princi
 // SCIM group (id <> excludeGroupID) in the tenant.
 func retainUsersBySiblingSCIMGroupsTx(tx *gorm.DB, tenantID, excludeGroupID string, depts []models.Department) (map[string]map[string]struct{}, error) {
 	retained := make(map[string]map[string]struct{}, len(depts))
-	if len(depts) == 0 || !tx.Migrator().HasTable(&models.SCIMGroup{}) || !tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
+	if tx == nil || len(depts) == 0 {
 		return retained, nil
 	}
 	var otherGroups []models.SCIMGroup
@@ -158,10 +151,7 @@ func retainUsersBySiblingSCIMGroupsTx(tx *gorm.DB, tenantID, excludeGroupID stri
 // (while preserving members that still belong via another matching SCIM group
 // and never touching manual/OIDC/LDAP memberships).
 func cleanupDetachedSCIMDepartmentsTx(tx *gorm.DB, tenantID string, previous, current models.SCIMGroup) (bool, error) {
-	if previous.DisplayName == current.DisplayName && previous.ExternalID == current.ExternalID {
-		return false, nil
-	}
-	if !tx.Migrator().HasTable(&models.Department{}) || !tx.Migrator().HasTable(&models.DepartmentMember{}) {
+	if tx == nil || (previous.DisplayName == current.DisplayName && previous.ExternalID == current.ExternalID) {
 		return false, nil
 	}
 	var boundDepts []models.Department
@@ -222,54 +212,50 @@ func cleanupDetachedSCIMDepartmentsTx(tx *gorm.DB, tenantID string, previous, cu
 // department whose external_group_key matches the group (preserving manual
 // assignments) and reports whether authorization caches must be bumped.
 func syncSCIMGroupToDepartmentsTx(tx *gorm.DB, tenantID string, group models.SCIMGroup, nextMemberIDs []string, deleted bool, now time.Time) (bool, error) {
+	if tx == nil {
+		return false, nil
+	}
 	changed := false
 	// Any folder ACL directly granted to this SCIM group requires cache refresh.
-	if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-		if deleted {
-			res := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
-				Delete(&models.FolderACLEntry{})
-			if res.Error != nil {
-				return false, fmt.Errorf("delete scim group folder acls: %w", res.Error)
-			}
-			if res.RowsAffected > 0 {
-				changed = true
-			}
-		} else {
-			var aclCount int64
-			if err := tx.Model(&models.FolderACLEntry{}).
-				Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
-				Count(&aclCount).Error; err != nil {
-				return false, fmt.Errorf("count scim group folder acls: %w", err)
-			}
-			if aclCount > 0 {
-				changed = true
-			}
+	if deleted {
+		res := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
+			Delete(&models.FolderACLEntry{})
+		if res.Error != nil {
+			return false, fmt.Errorf("delete scim group folder acls: %w", res.Error)
+		}
+		if res.RowsAffected > 0 {
+			changed = true
+		}
+	} else {
+		var aclCount int64
+		if err := tx.Model(&models.FolderACLEntry{}).
+			Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
+			Count(&aclCount).Error; err != nil {
+			return false, fmt.Errorf("count scim group folder acls: %w", err)
+		}
+		if aclCount > 0 {
+			changed = true
 		}
 	}
-	if tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
-		if deleted {
-			res := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
-				Delete(&models.DocumentSourceACL{})
-			if res.Error != nil {
-				return false, fmt.Errorf("delete scim group document source acls: %w", res.Error)
-			}
-			if res.RowsAffected > 0 {
-				changed = true
-			}
-		} else {
-			var aclCount int64
-			if err := tx.Model(&models.DocumentSourceACL{}).
-				Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
-				Count(&aclCount).Error; err != nil {
-				return false, fmt.Errorf("count scim group document source acls: %w", err)
-			}
-			if aclCount > 0 {
-				changed = true
-			}
+	if deleted {
+		res := tx.Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
+			Delete(&models.DocumentSourceACL{})
+		if res.Error != nil {
+			return false, fmt.Errorf("delete scim group document source acls: %w", res.Error)
 		}
-	}
-	if !tx.Migrator().HasTable(&models.Department{}) || !tx.Migrator().HasTable(&models.DepartmentMember{}) {
-		return changed, nil
+		if res.RowsAffected > 0 {
+			changed = true
+		}
+	} else {
+		var aclCount int64
+		if err := tx.Model(&models.DocumentSourceACL{}).
+			Where("tenant_id = ? AND principal_type = ? AND principal_id = ?", tenantID, models.FolderACLPrincipalGroup, group.ID).
+			Count(&aclCount).Error; err != nil {
+			return false, fmt.Errorf("count scim group document source acls: %w", err)
+		}
+		if aclCount > 0 {
+			changed = true
+		}
 	}
 	var boundDepts []models.Department
 	if err := tx.Where("tenant_id = ? AND external_group_key <> ''", tenantID).Find(&boundDepts).Error; err != nil {
@@ -380,7 +366,7 @@ func syncSCIMGroupToDepartmentsTx(tx *gorm.DB, tenantID string, group models.SCI
 // against departments bound via external_group_key in O(D + G), never touching
 // manually assigned department memberships.
 func (s *Service) syncUserDepartmentsFromGroups(ctx context.Context, tenantID, userID string, groups []string, source string) error {
-	if !s.db.Migrator().HasTable(&models.Department{}) || !s.db.Migrator().HasTable(&models.DepartmentMember{}) {
+	if s == nil || s.db == nil {
 		return nil
 	}
 	var boundDepts []models.Department
@@ -466,7 +452,7 @@ func (s *Service) syncUserDepartmentsFromGroups(ctx context.Context, tenantID, u
 }
 
 func backfillDepartmentFromSCIMTx(tx *gorm.DB, tenantID string, dept models.Department, now time.Time) (int64, error) {
-	if dept.ExternalGroupKey == "" || !tx.Migrator().HasTable(&models.SCIMGroup{}) || !tx.Migrator().HasTable(&models.SCIMGroupMember{}) {
+	if tx == nil || dept.ExternalGroupKey == "" {
 		return 0, nil
 	}
 	var groups []models.SCIMGroup

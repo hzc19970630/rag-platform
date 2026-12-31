@@ -27,14 +27,7 @@ func TestFilterReadableMultiKBFolderAndSourceACLAndUnknownResourceType(t *testin
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Membership{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.DocumentSourceACL{},
-		&models.AuthorizationRevision{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()
@@ -161,9 +154,6 @@ func TestAPIKeyEmptyCapabilitiesDeniedFailClosed(t *testing.T) {
 
 func TestMembershipPrivilegeEscalationAPIKeysAtomicLastOwnerAndFullCleanup(t *testing.T) {
 	service, db := newAuthzFixture(t)
-	if err := db.AutoMigrate(&models.APIKey{}, &models.SCIMGroup{}, &models.SCIMGroupMember{}, &models.DocumentSourceACL{}, &models.DepartmentMember{}); err != nil {
-		t.Fatalf("automigrate extra tables: %v", err)
-	}
 	ctx := context.Background()
 	owner := Principal{TenantID: "tenant-a", SubjectID: "owner-a", CredentialType: "session"}
 	admin := Principal{TenantID: "tenant-a", SubjectID: "admin-a", CredentialType: "session"}
@@ -270,14 +260,7 @@ func TestCasbinSubjectRoleNamespaceIsolationAndSourceACLPolicyFilters(t *testing
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Membership{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.Document{}, &models.DocumentSourceACL{},
-		&models.AuthorizationRevision{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()
@@ -425,23 +408,6 @@ func TestBuildScopeDoesNotRebuildCasbinAndPerTenantLockDoesNotBlockOtherTenants(
 	}
 	close(releaseA)
 	wg.Wait()
-}
-
-func TestTablePresenceCacheOnlyCachesPositiveResults(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("open sqlite: %v", err)
-	}
-	var cache tablePresenceCache
-	if cache.hasTable(db, "folders", &models.Folder{}) {
-		t.Fatal("expected false before table migration")
-	}
-	if err := db.AutoMigrate(&models.Folder{}); err != nil {
-		t.Fatalf("automigrate folders: %v", err)
-	}
-	if !cache.hasTable(db, "folders", &models.Folder{}) {
-		t.Fatal("expected true immediately after table migration (false must not be cached)")
-	}
 }
 
 type concurrentInjectAuditStore struct {
@@ -1075,11 +1041,7 @@ func TestFilterReadableRejectsCrossKBForgedDocumentAndChunkRefs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Membership{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
-		&models.DocumentSourceACL{}, &models.AuthorizationRevision{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()

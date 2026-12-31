@@ -57,20 +57,6 @@ func (httpTestVisionChatter) Complete(context.Context, model.ChatRequest) (model
 
 func TestOCRReviewHTTPHandlers(t *testing.T) {
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(
-		&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.Chunk{}, &models.ChunkRevision{},
-		&models.TableAsset{}, &models.TableRow{}, &models.Folder{}, &models.Tag{}, &models.DocumentTag{},
-		&models.WikiPage{}, &models.WikiPageVersion{}, &models.WikiPageSource{},
-		&models.KnowledgeIndexRecord{}, &models.ProjectionRun{}, &models.ProjectionStageRun{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{}, &models.EvidencePackage{},
-		&models.TaskInbox{}, &models.TaskDeadLetter{}, &models.PipelineRun{}, &models.StageRun{},
-		&models.EmbeddingMigration{}, &models.OutboxEvent{}, &models.SyncRun{}, &models.AnswerJob{},
-		&models.MessageCitation{}, &models.StreamEvent{}, &models.Connector{}, &models.ConnectorItem{},
-		&models.Conversation{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.TenantPreset{},
-		&models.OcrCache{},
-	); err != nil {
-		t.Fatalf("migrate ocr review http tables: %v", err)
-	}
 
 	now := time.Now().UTC()
 	for _, seed := range []any{

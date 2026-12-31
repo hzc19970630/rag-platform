@@ -41,7 +41,7 @@ func TestEnsureProjectionStateCachesExpectedHash(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.KnowledgeProjectionState{}, &models.EvidencePackage{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate projection state: %v", err)
 	}
 	reader := &countingEvidenceReader{packages: []evidence.Package{{ID: "pkg-1", ContentHash: "hash-1"}}}

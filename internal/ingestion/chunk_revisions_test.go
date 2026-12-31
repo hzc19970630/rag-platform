@@ -123,14 +123,6 @@ func (p *chunkRevSpyProjection) MarkDocumentStale(_ context.Context, _, _, docID
 func newChunkRevFixture(t *testing.T, txWriter bool) (*Service, *gorm.DB, *chunkRevSpyEmbedder, *chunkRevSpyIndexWriter, *chunkRevSpyProjection) {
 	t.Helper()
 	db := newTestDB(t)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.AuthorizationRevision{},
-		&models.AuditLog{}, &models.Chunk{}, &models.ChunkRevision{},
-		&models.EmbeddingMigration{}, &models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-	); err != nil {
-		t.Fatalf("migrate chunk revision tables: %v", err)
-	}
 	authorizer, err := authz.NewService(authz.NewPostgresStores(db))
 	if err != nil {
 		t.Fatalf("new authz service: %v", err)

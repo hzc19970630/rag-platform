@@ -723,9 +723,6 @@ func (e shortEmbedder) Name() string   { return "short-embed" }
 func newWorkerFixture(t *testing.T) (*PipelineWorker, *gorm.DB, *memoryObjects, *recordingIndexWriter, *stubReader) {
 	t.Helper()
 	db := newTestDB(t)
-	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.Chunk{}, &models.EmbeddingMigration{}, &models.AuditLog{}); err != nil {
-		t.Fatalf("migrate worker tables: %v", err)
-	}
 	now := time.Now()
 	if err := db.Create(&models.KnowledgeBase{ID: "kb-a", TenantID: "tenant-a", OwnerID: "user-a", Name: "KB", ACLVersion: 3, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
 		t.Fatalf("seed knowledge base: %v", err)

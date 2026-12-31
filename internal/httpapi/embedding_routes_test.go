@@ -80,11 +80,7 @@ func newEmbeddingHTTPRouter(t *testing.T) http.Handler {
 		t.Fatalf("sqlite handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.KnowledgeBase{}, &models.Membership{}, &models.AuthorizationRevision{},
-		&models.AuditLog{}, &models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
-		&models.ChunkEmbedding{}, &models.EmbeddingMigration{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate embedding tables: %v", err)
 	}
 	now := time.Now().UTC()

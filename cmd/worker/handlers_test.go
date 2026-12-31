@@ -43,7 +43,7 @@ func openWorkerTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.EmbeddingMigration{}, &models.ChunkEmbedding{}, &models.EDiscoveryExport{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -334,16 +334,12 @@ func TestMaintenanceTickReconcilesStalledMigrationsAndDoesNotStarveProjectionOnI
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.EmbeddingMigration{},
-		&models.Connector{}, &models.SyncRun{},
-		&models.AnswerJob{},
-		&models.UploadSession{},
-		&models.Document{},
-		&models.KnowledgeBase{}, &models.EvidencePackage{},
-		&models.ProjectionChange{}, &models.KnowledgeProjectionState{}, &models.ProjectionRun{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
+	}
+	// Intentionally drop pipeline_runs / stage_runs tables so application.Ingestion.Reconcile returns an error!
+	if err := db.Exec(`DROP TABLE pipeline_runs; DROP TABLE stage_runs`).Error; err != nil {
+		t.Fatalf("drop pipeline_runs/stage_runs: %v", err)
 	}
 	staleTime := time.Now().UTC().Add(-10 * time.Minute)
 	if err := db.Create(&models.EmbeddingMigration{

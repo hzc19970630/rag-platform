@@ -16,17 +16,6 @@ import (
 func openSCIMTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := openIdentityDB(t)
-	if err := db.AutoMigrate(
-		&models.SCIMToken{},
-		&models.SCIMUser{},
-		&models.SCIMGroup{},
-		&models.SCIMGroupMember{},
-		&models.KnowledgeBaseMember{},
-		&models.Folder{},
-		&models.FolderACLEntry{},
-	); err != nil {
-		t.Fatalf("migrate scim tables: %v", err)
-	}
 	seedIdentityDB(t, db)
 	if err := db.Create(&models.Tenant{ID: "tenant-b", Name: "Tenant B"}).Error; err != nil {
 		t.Fatalf("seed tenant-b: %v", err)

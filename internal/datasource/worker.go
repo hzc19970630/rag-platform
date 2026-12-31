@@ -155,20 +155,18 @@ func (w *Worker) Process(ctx context.Context, task SyncTask) (retErr error) {
 		}
 		bumpCtx, bumpCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer bumpCancel()
-		if hasTableCached(w.db, &models.KnowledgeBase{}, "knowledge_bases") {
-			if aclErr := tenantdb.InTx(bumpCtx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
-				return tenantdb.MustScoped(tx, exec.connector.TenantID).
-					Model(&models.KnowledgeBase{}).
-					Where("id = ?", exec.connector.KnowledgeBaseID).
-					UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error
-			}); aclErr != nil {
-				slog.Warn("datasource worker failed to bump knowledge base acl_version after ACL changes",
-					"tenant_id", exec.connector.TenantID,
-					"knowledge_base_id", exec.connector.KnowledgeBaseID,
-					"connector_id", exec.connector.ID,
-					"run_id", exec.run.ID,
-					"error", aclErr)
-			}
+		if aclErr := tenantdb.InTx(bumpCtx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+			return tenantdb.MustScoped(tx, exec.connector.TenantID).
+				Model(&models.KnowledgeBase{}).
+				Where("id = ?", exec.connector.KnowledgeBaseID).
+				UpdateColumn("acl_version", gorm.Expr("acl_version + 1")).Error
+		}); aclErr != nil {
+			slog.Warn("datasource worker failed to bump knowledge base acl_version after ACL changes",
+				"tenant_id", exec.connector.TenantID,
+				"knowledge_base_id", exec.connector.KnowledgeBaseID,
+				"connector_id", exec.connector.ID,
+				"run_id", exec.run.ID,
+				"error", aclErr)
 		}
 		if w.authz != nil {
 			if bumpErr := w.authz.BumpRevision(bumpCtx, exec.connector.TenantID); bumpErr != nil {
@@ -678,7 +676,7 @@ func (w *Worker) refreshItemRemoteVersion(ctx context.Context, exec *syncExecuti
 }
 
 func (w *Worker) recordACLSyncAudit(ctx context.Context, exec *syncExecution) error {
-	if !hasTableCached(w.db, &models.AuditLog{}, "audit_logs") {
+	if w.db == nil {
 		return nil
 	}
 	return tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
@@ -922,7 +920,6 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 	if err := w.saveProgress(ctx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, exec.counters, exec.summary); err != nil {
 		return err
 	}
-	hasSourceACLTable := hasTableCached(w.db, &models.DocumentSourceACL{}, "document_source_acls")
 	for _, mapping := range mappings {
 		if mapping == nil || mapping.Status != ItemActive {
 			continue
@@ -964,16 +961,14 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 				if tombErr != nil && !errors.Is(tombErr, apperror.ErrNotFound) {
 					return fmt.Errorf("tombstone document for %q: %w", mapping.ExternalID, tombErr)
 				}
-				if hasSourceACLTable {
-					del := tenantdb.MustScoped(tx, exec.connector.TenantID).
-						Where("document_id = ? AND connector_id = ?", *mapping.DocumentID, exec.connector.ID).
-						Delete(&models.DocumentSourceACL{})
-					if del.Error != nil {
-						return fmt.Errorf("delete tombstoned document source acls for %q: %w", mapping.ExternalID, del.Error)
-					}
-					if del.RowsAffected > 0 {
-						sourceACLDeleted = true
-					}
+				del := tenantdb.MustScoped(tx, exec.connector.TenantID).
+					Where("document_id = ? AND connector_id = ?", *mapping.DocumentID, exec.connector.ID).
+					Delete(&models.DocumentSourceACL{})
+				if del.Error != nil {
+					return fmt.Errorf("delete tombstoned document source acls for %q: %w", mapping.ExternalID, del.Error)
+				}
+				if del.RowsAffected > 0 {
+					sourceACLDeleted = true
 				}
 			}
 			if err := tenantdb.MustScoped(tx, exec.connector.TenantID).

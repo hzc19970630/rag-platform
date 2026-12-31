@@ -268,9 +268,6 @@ func (f fakeFallbackCatalog) ValidateOCRFallbacks(_ context.Context, _ string, r
 
 func TestFallbackModelsValidationAuditAndConfiguration(t *testing.T) {
 	db := openConfigurationTestDB(t)
-	if err := db.AutoMigrate(&models.ModelBudgetPolicy{}); err != nil {
-		t.Fatalf("automigrate budget policy: %v", err)
-	}
 	seedAuthorization(t, db)
 	principal := authz.Principal{SubjectID: "editor", TenantID: "tenant-1"}
 

@@ -27,13 +27,7 @@ func newWikiSecurityFixture(t *testing.T) (*Service, *gorm.DB) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.KnowledgeBase{}, &models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
-		&models.WikiPage{}, &models.WikiPageVersion{}, &models.WikiPageSource{},
-		&models.WikiGeneration{}, &models.WikiGenerationPage{},
-		&models.KnowledgeProjectionState{},
-		&models.KnowledgeIndexRecord{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	now := time.Now().UTC()

@@ -104,9 +104,6 @@ func (s *Service) ListDepartments(ctx context.Context, principal authz.Principal
 		return nil, err
 	}
 	tdb := s.tenantDB()
-	if !tdb.Migrator().HasTable(&models.Department{}) {
-		return []DepartmentView{}, nil
-	}
 	var rows []models.Department
 	counts := make(map[string]int64)
 	if err := tenantdb.InTx(ctx, tdb, principal.TenantID, func(tx *gorm.DB) error {
@@ -115,7 +112,7 @@ func (s *Service) ListDepartments(ctx context.Context, principal authz.Principal
 			Find(&rows).Error; err != nil {
 			return fmt.Errorf("list departments: %w", err)
 		}
-		if len(rows) > 0 && tx.Migrator().HasTable(&models.DepartmentMember{}) {
+		if len(rows) > 0 {
 			var agg []struct {
 				DepartmentID string `gorm:"column:department_id"`
 				Count        int64  `gorm:"column:cnt"`
@@ -419,19 +416,15 @@ func (s *Service) DeleteDepartment(ctx context.Context, principal authz.Principa
 			Where("department_id = ?", current.ID).Delete(&models.DepartmentMember{}).Error; err != nil {
 			return fmt.Errorf("delete department members: %w", err)
 		}
-		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("principal_type = ? AND principal_id = ?", models.FolderACLPrincipalDepartment, current.ID).
-				Delete(&models.FolderACLEntry{}).Error; err != nil {
-				return fmt.Errorf("delete department folder acls: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("principal_type = ? AND principal_id = ?", models.FolderACLPrincipalDepartment, current.ID).
+			Delete(&models.FolderACLEntry{}).Error; err != nil {
+			return fmt.Errorf("delete department folder acls: %w", err)
 		}
-		if tx.Migrator().HasTable(&models.DocumentSourceACL{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("principal_type = ? AND principal_id = ?", models.FolderACLPrincipalDepartment, current.ID).
-				Delete(&models.DocumentSourceACL{}).Error; err != nil {
-				return fmt.Errorf("delete department document source acls: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("principal_type = ? AND principal_id = ?", models.FolderACLPrincipalDepartment, current.ID).
+			Delete(&models.DocumentSourceACL{}).Error; err != nil {
+			return fmt.Errorf("delete department document source acls: %w", err)
 		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).
 			Where("id = ?", current.ID).Delete(&models.Department{}).Error; err != nil {

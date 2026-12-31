@@ -61,17 +61,8 @@ func openFullMultiDB(t *testing.T) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	if err := db.AutoMigrate(&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.Folder{}, &models.DocumentTag{}); err != nil {
-		t.Fatalf("automigrate: %v", err)
-	}
-	if err := db.Exec(`CREATE TABLE document_source_acls (
-		tenant_id TEXT NOT NULL,
-		knowledge_base_id TEXT NOT NULL,
-		document_id TEXT NOT NULL,
-		principal_type TEXT NOT NULL,
-		principal_id TEXT NOT NULL
-	)`).Error; err != nil {
-		t.Fatalf("create document_source_acls: %v", err)
+	if err := models.MigrateAllSQLite(db); err != nil {
+		t.Fatalf("migrate all sqlite: %v", err)
 	}
 	return db
 }
@@ -101,7 +92,10 @@ func seedMultiVersion(t *testing.T, db *gorm.DB) {
 	}).Error; err != nil {
 		t.Fatalf("create tag: %v", err)
 	}
-	if err := db.Exec(`INSERT INTO document_source_acls VALUES ('t1', 'kb-1', 'doc-1', 'user', 'u1'), ('t1', 'kb-1', 'doc-1', 'group', 'g-sec')`).Error; err != nil {
+	if err := db.Create(&[]models.DocumentSourceACL{
+		{TenantID: "t1", KnowledgeBaseID: "kb-1", DocumentID: "doc-1", PrincipalType: "user", PrincipalID: "u1", CreatedAt: now},
+		{TenantID: "t1", KnowledgeBaseID: "kb-1", DocumentID: "doc-1", PrincipalType: "group", PrincipalID: "g-sec", CreatedAt: now},
+	}).Error; err != nil {
 		t.Fatalf("insert source acls: %v", err)
 	}
 	if err := db.Create(&models.Chunk{
@@ -316,17 +310,6 @@ func TestMultiWriterIndexVersionIdempotentReplayAndCachesHasTable(t *testing.T) 
 	mw := NewMultiWriter(New(db), sink)
 	ctx := tenantdb.WithTenant(context.Background(), "t1")
 
-	if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
-		t.Fatalf("first IndexVersion replay: %v", err)
-	}
-	// Verify HasTable results were cached after the first call.
-	mw.tableMu.RLock()
-	cachedCount := len(mw.tableCache)
-	mw.tableMu.RUnlock()
-	if cachedCount < 4 {
-		t.Fatalf("expected cached HasTable entries, got %d", cachedCount)
-	}
-
 	schemaQueries := 0
 	const cbName = "test:count_schema_queries"
 	if err := db.Callback().Raw().Before("gorm:raw").Register(cbName, func(tx *gorm.DB) {
@@ -339,10 +322,13 @@ func TestMultiWriterIndexVersionIdempotentReplayAndCachesHasTable(t *testing.T) 
 	defer func() { _ = db.Callback().Raw().Remove(cbName) }()
 
 	if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
+		t.Fatalf("first IndexVersion replay: %v", err)
+	}
+	if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
 		t.Fatalf("second IndexVersion replay: %v", err)
 	}
 	if schemaQueries != 0 {
-		t.Fatalf("expected 0 HasTable catalog queries after warm cache, got %d", schemaQueries)
+		t.Fatalf("expected 0 catalog queries, got %d", schemaQueries)
 	}
 	if len(sink.indexed) != 2 {
 		t.Fatalf("expected both IndexVersion replays to mirror chunks, got %d batches", len(sink.indexed))
@@ -483,9 +469,6 @@ func TestMultiWriterIndexVersionGuardsConcurrentACLRevocationAndRollback(t *test
 	//    during IndexChunks triggers a bounded refresh so stale ACLs never win.
 	t.Run("acl_revocation_during_index_chunks_triggers_refresh", func(t *testing.T) {
 		db := openFullMultiDB(t)
-		if err := db.AutoMigrate(&models.KnowledgeBase{}); err != nil {
-			t.Fatalf("migrate knowledge_bases: %v", err)
-		}
 		seedMultiVersion(t, db)
 		now := time.Now().UTC()
 		if err := db.Create(&models.KnowledgeBase{

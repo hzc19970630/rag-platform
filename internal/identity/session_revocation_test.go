@@ -23,7 +23,7 @@ func TestAuthenticateRejectsRevokedSession(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.AuthSession{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate auth sessions: %v", err)
 	}
 	service, err := NewService(db, AuthOptions{
@@ -71,7 +71,7 @@ func TestRevokeSessionIsTenantScoped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.AuthSession{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate auth sessions: %v", err)
 	}
 	service, err := NewService(db, AuthOptions{

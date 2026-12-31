@@ -251,9 +251,6 @@ func (s *Service) isInFlightDerivedObjectOverwriteAllowed(ctx context.Context, n
 	if suffix != "normalized.json" {
 		return false
 	}
-	if !s.hasTable(s.contextDB(ctx), &s.hasDocVersionsTable, &models.DocumentVersion{}) {
-		return false
-	}
 	var status string
 	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		return tenantdb.MustScoped(tx, tenantID).Model(&models.DocumentVersion{}).
@@ -373,9 +370,6 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 	if isSafeEDiscoveryPath(key, normalizedKey) {
 		return nil
 	}
-	if !s.hasTable(s.contextDB(ctx), &s.hasLegalHoldsTable, &models.LegalHold{}) {
-		return nil
-	}
 	if hasTraversalSegment(key) && (normalizedKey == "" || normalizedKey == "ediscovery" || strings.HasPrefix(normalizedKey, "ediscovery/")) {
 		if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
 			if err := s.enforceTenantHold(ctx, tenantID, action, verb); err != nil {
@@ -440,12 +434,6 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 		}
 	}
 
-	ctxDB := s.contextDB(ctx)
-	hasDocVersions := s.hasTable(ctxDB, &s.hasDocVersionsTable, &models.DocumentVersion{})
-	hasTableAssets := s.hasTable(ctxDB, &s.hasTableAssetsTable, &models.TableAsset{})
-	if !hasDocVersions && !hasTableAssets {
-		return nil
-	}
 	lookupKeys := []string{normalizedKey}
 	if trimmedKey := strings.TrimSpace(key); trimmedKey != "" && trimmedKey != normalizedKey {
 		lookupKeys = append(lookupKeys, trimmedKey)
@@ -461,21 +449,17 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 	}
 	if tenantID, ok := tenantdb.TenantFrom(ctx); ok && strings.TrimSpace(tenantID) != "" {
 		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
-			if hasDocVersions {
-				if err := applyKeyFilter(tenantdb.MustScoped(tx, tenantID).
-					Select("id, tenant_id, knowledge_base_id, document_id")).
-					Find(&versions).Error; err != nil {
-					return err
-				}
+			if err := applyKeyFilter(tenantdb.MustScoped(tx, tenantID).
+				Select("id, tenant_id, knowledge_base_id, document_id")).
+				Find(&versions).Error; err != nil {
+				return err
 			}
-			if hasTableAssets {
-				if err := applyTableAssetStorageFilter(
-					tenantdb.MustScoped(tx, tenantID).
-						Select("tenant_id, knowledge_base_id, document_id, document_version_id"),
-					tableExactURIs, tableSchemePatterns,
-				).Find(&tableAssets).Error; err != nil {
-					return err
-				}
+			if err := applyTableAssetStorageFilter(
+				tenantdb.MustScoped(tx, tenantID).
+					Select("tenant_id, knowledge_base_id, document_id, document_version_id"),
+				tableExactURIs, tableSchemePatterns,
+			).Find(&tableAssets).Error; err != nil {
+				return err
 			}
 			return nil
 		}); err != nil {
@@ -488,22 +472,18 @@ func (s *Service) checkObjectKeyHold(ctx context.Context, key, action, verb stri
 		if tenantdb.CurrentRLSMode() == tenantdb.RLSModeEnforce {
 			return fmt.Errorf("%w: non-canonical %s key %q requires tenant context under RLS enforce mode", apperror.ErrLegalHoldActive, verb, key)
 		}
-		if hasDocVersions {
-			if err := applyKeyFilter(tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard object deletion by non-canonical object key").
-				Select("id, tenant_id, knowledge_base_id, document_id")).
-				Find(&versions).Error; err != nil {
-				return fmt.Errorf("lookup object key for legal hold check: %w", err)
-			}
+		if err := applyKeyFilter(tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard object deletion by non-canonical object key").
+			Select("id, tenant_id, knowledge_base_id, document_id")).
+			Find(&versions).Error; err != nil {
+			return fmt.Errorf("lookup object key for legal hold check: %w", err)
 		}
-		if hasTableAssets {
-			if err := applyTableAssetStorageFilter(
-				tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard table asset deletion by non-canonical storage uri").
-					Model(&models.TableAsset{}).
-					Select("tenant_id, knowledge_base_id, document_id, document_version_id"),
-				tableExactURIs, tableSchemePatterns,
-			).Find(&tableAssets).Error; err != nil {
-				return fmt.Errorf("lookup table asset key for legal hold check: %w", err)
-			}
+		if err := applyTableAssetStorageFilter(
+			tenantdb.Unscoped(s.db.WithContext(ctx), "legal_hold: guard table asset deletion by non-canonical storage uri").
+				Model(&models.TableAsset{}).
+				Select("tenant_id, knowledge_base_id, document_id, document_version_id"),
+			tableExactURIs, tableSchemePatterns,
+		).Find(&tableAssets).Error; err != nil {
+			return fmt.Errorf("lookup table asset key for legal hold check: %w", err)
 		}
 	}
 	if len(versions) == 0 && len(tableAssets) == 0 {
@@ -562,9 +542,6 @@ func (s *Service) CheckObjectPrefixDeletion(ctx context.Context, prefix string) 
 	// "tenants/t1/knowledge-bases/kb1/documents/doc" would sweep sibling held
 	// documents like "doc-a1/...". Empty/whitespace prefixes also fail closed.
 	if hasTrailingSlash(prefix) && isSafeEDiscoveryPath(prefix, normalizedPrefix) {
-		return nil
-	}
-	if !s.hasTable(s.contextDB(ctx), &s.hasLegalHoldsTable, &models.LegalHold{}) {
 		return nil
 	}
 
@@ -712,7 +689,7 @@ func (s *Service) enforceDocumentHold(ctx context.Context, tenantID, kbID, docID
 }
 
 func (s *Service) lookupDocumentKnowledgeBaseID(ctx context.Context, tenantID, docID string) (string, error) {
-	if !s.hasTable(s.contextDB(ctx), &s.hasDocumentsTable, &models.Document{}) {
+	if s == nil || s.db == nil {
 		return "", nil
 	}
 	var docs []models.Document

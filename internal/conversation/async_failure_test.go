@@ -28,9 +28,6 @@ func (c *blockingChatter) Name() string { return "blocking-chat" }
 func newFailureFixture(t *testing.T, chatter Chatter, timeout time.Duration) (*Service, *gorm.DB, *fakeAnswerPublisher) {
 	t.Helper()
 	synchronous, db, _ := newAskFixture(t, "unused")
-	if err := db.AutoMigrate(&models.AnswerJob{}); err != nil {
-		t.Fatalf("migrate answer jobs: %v", err)
-	}
 	publisher := &fakeAnswerPublisher{}
 	service := NewService(Options{
 		Stores: NewPostgresStores(db), Authz: synchronous.authz, Retrieval: synchronous.retrieval,

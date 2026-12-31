@@ -244,7 +244,7 @@ func (s *Service) CreateUploadSession(ctx context.Context, principal authz.Princ
 		}
 		if len(requestedTagIDs) > 0 || len(requestedTagNames) > 0 {
 			resolvedTagIDs := append([]string(nil), requestedTagIDs...)
-			if len(requestedTagNames) > 0 && tx.Migrator().HasTable(&models.Tag{}) {
+			if len(requestedTagNames) > 0 {
 				namedIDs, err := ensureTagIDsByNameTx(tx, principal.TenantID, input.KnowledgeBaseID, requestedTagNames)
 				if err != nil {
 					return err

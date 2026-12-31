@@ -64,13 +64,7 @@ func setupCancelTestRouter(t *testing.T, devAuth bool, asyncEnabled bool, chatte
 		t.Fatalf("sqlite handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.AuditLog{}, &models.AuthSession{}, &models.APIKey{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Folder{}, &models.FolderACLEntry{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
-		&models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.AnswerJob{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()

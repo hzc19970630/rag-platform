@@ -61,7 +61,7 @@ func newLDAPTestService(t *testing.T, directory *fakeLDAP) *Service {
 	}
 	sqlDB, _ := db.DB()
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.User{}, &models.Tenant{}, &models.Membership{}, &models.AuthSession{}, &models.AuditLog{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	now := time.Now()

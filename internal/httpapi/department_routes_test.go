@@ -23,14 +23,7 @@ func TestDepartmentAndOrgPrincipalFolderACLRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthSession{}, &models.APIKey{}, &models.AuthorizationRevision{},
-		&models.AuditLog{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.SCIMGroup{}, &models.SCIMGroupMember{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()

@@ -13,7 +13,7 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-func openDeprovisionTestDB(t *testing.T, migrateOptional bool) *gorm.DB {
+func openDeprovisionTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
@@ -24,33 +24,14 @@ func openDeprovisionTestDB(t *testing.T, migrateOptional bool) *gorm.DB {
 		t.Fatalf("sql db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	baseModels := []any{
-		&models.Membership{},
-		&models.AuthSession{},
-	}
-	if err := db.AutoMigrate(baseModels...); err != nil {
-		t.Fatalf("automigrate base tables: %v", err)
-	}
-	if migrateOptional {
-		optionalModels := []any{
-			&models.KnowledgeBase{},
-			&models.KnowledgeBaseMember{},
-			&models.DepartmentMember{},
-			&models.SCIMGroupMember{},
-			&models.FolderACLEntry{},
-			&models.DocumentSourceACL{},
-			&models.APIKey{},
-			&models.SCIMUser{},
-		}
-		if err := db.AutoMigrate(optionalModels...); err != nil {
-			t.Fatalf("automigrate optional tables: %v", err)
-		}
+	if err := models.MigrateAllSQLite(db); err != nil {
+		t.Fatalf("migrate sqlite schema: %v", err)
 	}
 	return db
 }
 
 func TestDeprovisionTenantMemberTxFullCleanupAndTenantIsolation(t *testing.T) {
-	db := openDeprovisionTestDB(t, true)
+	db := openDeprovisionTestDB(t)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 	must := func(v any) {
@@ -239,34 +220,13 @@ func TestDeprovisionTenantMemberTxFullCleanupAndTenantIsolation(t *testing.T) {
 }
 
 func TestDeprovisionTenantMemberTxOptionsAndPartialSchema(t *testing.T) {
-	// Start with minimal schema (no optional tables) to ensure HasTable handles
-	// missing tables gracefully AND does not cache false once tables appear later.
-	db := openDeprovisionTestDB(t, false)
+	db := openDeprovisionTestDB(t)
 	now := time.Now().UTC()
 	if err := db.Create(&models.Membership{TenantID: "t1", UserID: "u1", Role: "member", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
 		t.Fatalf("seed membership: %v", err)
 	}
 	if err := db.Create(&models.AuthSession{ID: "s1", TenantID: "t1", UserID: "u1", TokenID: "tok1", ExpiresAt: now.Add(time.Hour), LastSeenAt: now, CreatedAt: now, UpdatedAt: now}).Error; err != nil {
 		t.Fatalf("seed session: %v", err)
-	}
-
-	// Run with DeleteMembership=false, RevokeSessions=false -> membership & session preserved.
-	if err := tenantdb.InTx(context.Background(), db, "t1", func(tx *gorm.DB) error {
-		res, err := DeprovisionTenantMemberTx(tx, "t1", "u1", DeprovisionMemberOptions{Now: now})
-		if err != nil {
-			return err
-		}
-		if res.MembershipsDeleted != 0 || res.SessionsRevoked != 0 {
-			t.Fatalf("expected 0 deletions when flags disabled, got %+v", res)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("partial schema noop deprovision: %v", err)
-	}
-
-	// Now migrate APIKey on the same *sql.DB and ensure positive-only table cache discovers it immediately.
-	if err := db.AutoMigrate(&models.APIKey{}); err != nil {
-		t.Fatalf("migrate api_keys: %v", err)
 	}
 	if err := db.Create(&models.APIKey{
 		ID: "k1", TenantID: "t1", CreatedBy: "u1", Name: "key", KeyPrefix: "rk_1", KeyHash: "h",
@@ -275,17 +235,32 @@ func TestDeprovisionTenantMemberTxOptionsAndPartialSchema(t *testing.T) {
 		t.Fatalf("seed api key: %v", err)
 	}
 
+	// Run with DeleteMembership=false, RevokeSessions=false, RevokeAPIKeys=false -> preserved.
+	if err := tenantdb.InTx(context.Background(), db, "t1", func(tx *gorm.DB) error {
+		res, err := DeprovisionTenantMemberTx(tx, "t1", "u1", DeprovisionMemberOptions{Now: now})
+		if err != nil {
+			return err
+		}
+		if res.MembershipsDeleted != 0 || res.SessionsRevoked != 0 || res.APIKeysRevoked != 0 {
+			t.Fatalf("expected 0 deletions when flags disabled, got %+v", res)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("noop options deprovision: %v", err)
+	}
+
+	// Running with DefaultDeprovisionOptions cleans membership, session, and API key.
 	if err := tenantdb.InTx(context.Background(), db, "t1", func(tx *gorm.DB) error {
 		res, err := DeprovisionTenantMemberTx(tx, "t1", "u1", DefaultDeprovisionOptions(now))
 		if err != nil {
 			return err
 		}
 		if res.MembershipsDeleted != 1 || res.SessionsRevoked != 1 || res.APIKeysRevoked != 1 {
-			t.Fatalf("expected membership, session, and newly migrated api key cleaned, got %+v", res)
+			t.Fatalf("expected membership, session, and api key cleaned, got %+v", res)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("post-migration deprovision: %v", err)
+		t.Fatalf("default options deprovision: %v", err)
 	}
 
 	// Invalid arguments fail closed.
@@ -297,26 +272,5 @@ func TestDeprovisionTenantMemberTxOptionsAndPartialSchema(t *testing.T) {
 	}
 	if _, err := DeprovisionTenantMemberTx(db, "t1", "", DefaultDeprovisionOptions(now)); err == nil {
 		t.Fatal("expected error for empty userID")
-	}
-
-	// Verify hasDeprovisionTable caches positive table discovery inside a GORM transaction
-	// (where tx.Config.ConnPool is *sql.Tx rather than *sql.DB).
-	if err := tenantdb.InTx(context.Background(), db, "t1", func(tx *gorm.DB) error {
-		key := deprovisionCacheKey(tx)
-		if key == nil {
-			t.Fatal("expected non-nil deprovisionCacheKey inside GORM transaction")
-		}
-		if !hasDeprovisionTable(tx, "memberships", &models.Membership{}) {
-			t.Fatal("expected memberships table to be detected inside tx")
-		}
-		deprovisionTablesMu.RLock()
-		_, cached := deprovisionTables[key]["memberships"]
-		deprovisionTablesMu.RUnlock()
-		if !cached {
-			t.Fatal("expected positive HasTable result to be memoized inside GORM transaction")
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("tx cache check: %v", err)
 	}
 }

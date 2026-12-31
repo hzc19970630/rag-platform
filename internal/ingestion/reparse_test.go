@@ -90,13 +90,6 @@ func (m *memoryObjects) DeletePrefix(_ context.Context, prefix string) error {
 func newReparseFixture(t *testing.T) (*Service, *gorm.DB, *memoryObjects) {
 	t.Helper()
 	db := newTestDB(t)
-	if err := db.AutoMigrate(
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.AuthorizationRevision{},
-		&models.AuditLog{}, &models.Chunk{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-	); err != nil {
-		t.Fatalf("migrate reparse tables: %v", err)
-	}
 	authorizer, err := authz.NewService(authz.NewPostgresStores(db))
 	if err != nil {
 		t.Fatalf("new authz service: %v", err)

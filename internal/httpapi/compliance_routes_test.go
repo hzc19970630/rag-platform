@@ -155,18 +155,7 @@ func newComplianceRouteHarness(t *testing.T) *complianceRouteHarness {
 	}
 	sqlDB, _ := db.DB()
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.User{}, &models.Tenant{}, &models.Membership{},
-		&models.AuthSession{}, &models.AuditLog{}, &models.APIKey{}, &models.SCIMToken{},
-		&models.AuthorizationRevision{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.EvidencePackage{},
-		&models.PipelineRun{}, &models.StageRun{}, &models.OutboxEvent{}, &models.TaskInbox{}, &models.TaskDeadLetter{},
-		&models.Conversation{}, &models.Message{}, &models.MessageCitation{},
-		&models.ProjectionChange{}, &models.KnowledgeProjectionState{},
-		&models.AccessReviewCampaign{}, &models.AccessReviewItem{},
-		&models.LegalHold{}, &models.RetentionPolicy{}, &models.EDiscoveryExport{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 

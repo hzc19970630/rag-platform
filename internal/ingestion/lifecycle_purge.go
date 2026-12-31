@@ -262,12 +262,10 @@ func (s *Service) purgeDocumentContentKeepMetadata(ctx context.Context, document
 	now := time.Now()
 	err := tenantdb.InTx(ctx, s.db, document.TenantID, func(tx *gorm.DB) error {
 		if len(versionIDs) > 0 {
-			if tx.Migrator().HasTable(&models.ChunkRevision{}) {
-				if err := tenantdb.MustScoped(tx, document.TenantID).Where("chunk_id IN (?)",
-					tenantdb.MustScoped(tx, document.TenantID).Table("chunks").Select("id").Where("document_version_id IN ?", versionIDs),
-				).Delete(&models.ChunkRevision{}).Error; err != nil {
-					return err
-				}
+			if err := tenantdb.MustScoped(tx, document.TenantID).Where("chunk_id IN (?)",
+				tenantdb.MustScoped(tx, document.TenantID).Table("chunks").Select("id").Where("document_version_id IN ?", versionIDs),
+			).Delete(&models.ChunkRevision{}).Error; err != nil {
+				return err
 			}
 			if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.Chunk{}).Error; err != nil {
 				return err
@@ -275,15 +273,11 @@ func (s *Service) purgeDocumentContentKeepMetadata(ctx context.Context, document
 			if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.EvidencePackage{}).Error; err != nil {
 				return err
 			}
-			if tx.Migrator().HasTable(&models.TableRow{}) {
-				if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableRow{}).Error; err != nil {
-					return err
-				}
+			if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableRow{}).Error; err != nil {
+				return err
 			}
-			if tx.Migrator().HasTable(&models.TableAsset{}) {
-				if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableAsset{}).Error; err != nil {
-					return err
-				}
+			if err := tenantdb.MustScoped(tx, document.TenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableAsset{}).Error; err != nil {
+				return err
 			}
 		}
 		deletedAt := document.DeletedAt
@@ -347,12 +341,10 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 	}
 	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
 		if len(versionIDs) > 0 {
-			if tx.Migrator().HasTable(&models.ChunkRevision{}) {
-				if err := tenantdb.MustScoped(tx, tenantID).Where("chunk_id IN (?)",
-					tenantdb.MustScoped(tx, tenantID).Table("chunks").Select("id").Where("document_version_id IN ?", versionIDs),
-				).Delete(&models.ChunkRevision{}).Error; err != nil {
-					return err
-				}
+			if err := tenantdb.MustScoped(tx, tenantID).Where("chunk_id IN (?)",
+				tenantdb.MustScoped(tx, tenantID).Table("chunks").Select("id").Where("document_version_id IN ?", versionIDs),
+			).Delete(&models.ChunkRevision{}).Error; err != nil {
+				return err
 			}
 			if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.Chunk{}).Error; err != nil {
 				return err
@@ -360,15 +352,11 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 			if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.EvidencePackage{}).Error; err != nil {
 				return err
 			}
-			if tx.Migrator().HasTable(&models.TableRow{}) {
-				if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableRow{}).Error; err != nil {
-					return err
-				}
+			if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableRow{}).Error; err != nil {
+				return err
 			}
-			if tx.Migrator().HasTable(&models.TableAsset{}) {
-				if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableAsset{}).Error; err != nil {
-					return err
-				}
+			if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TableAsset{}).Error; err != nil {
+				return err
 			}
 			if err := tenantdb.MustScoped(tx, tenantID).Where("document_version_id IN ?", versionIDs).Delete(&models.TaskDeadLetter{}).Error; err != nil {
 				return err
@@ -407,7 +395,7 @@ func (s *Service) purgeDocument(ctx context.Context, tenantID, documentID string
 		if err := tenantdb.MustScoped(tx, tenantID).Where("document_id = ?", documentID).Delete(&models.DocumentVersion{}).Error; err != nil {
 			return err
 		}
-		if doc.DeletedAt == nil && tx.Migrator().HasTable(&models.KnowledgeProjectionState{}) && tx.Migrator().HasTable(&models.ProjectionChange{}) {
+		if doc.DeletedAt == nil {
 			if _, err := projectionintent.RecordTx(tx, projectionintent.Input{
 				TenantID: doc.TenantID, KnowledgeBaseID: doc.KnowledgeBaseID, Kind: projectionintent.KindDelete,
 				DocumentID: doc.ID, DocumentVersionID: doc.LatestVersionID,

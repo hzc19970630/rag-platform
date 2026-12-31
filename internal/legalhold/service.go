@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -35,12 +34,6 @@ type Service struct {
 	maxExportAudits     int
 	maxExportBundleSize int64
 	now                 func() time.Time
-	hasLegalHoldsTable  atomic.Bool
-	hasRetentionTable   atomic.Bool
-	hasExportsTable     atomic.Bool
-	hasDocVersionsTable atomic.Bool
-	hasDocumentsTable   atomic.Bool
-	hasTableAssetsTable atomic.Bool
 }
 
 // SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
@@ -80,30 +73,6 @@ var (
 	// the configured MaxExportBundleBytes disk safety budget.
 	ErrExportBundleTooLarge = errors.New("legalhold: ediscovery export bundle exceeds maximum size limit")
 )
-
-func (s *Service) contextDB(ctx context.Context) *gorm.DB {
-	if s == nil || s.db == nil {
-		if tx := tenantdb.TxFrom(ctx); tx != nil {
-			return tx.WithContext(ctx)
-		}
-		return nil
-	}
-	return tenantdb.FromContext(ctx, s.db)
-}
-
-func (s *Service) hasTable(db *gorm.DB, cached *atomic.Bool, model any) bool {
-	if s == nil || db == nil {
-		return false
-	}
-	if cached.Load() {
-		return true
-	}
-	if db.Migrator().HasTable(model) {
-		cached.Store(true)
-		return true
-	}
-	return false
-}
 
 func forEachBatch(ids []string, size int, fn func(batch []string) error) error {
 	if size <= 0 {

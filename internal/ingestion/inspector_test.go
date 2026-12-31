@@ -27,26 +27,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 	}
 	// A single connection keeps every statement on the same in-memory database.
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Document{},
-		&models.DocumentVersion{},
-		&models.TableAsset{},
-		&models.TableRow{},
-		&models.Folder{},
-		&models.Tag{},
-		&models.DocumentTag{},
-		&models.EvidencePackage{},
-		&models.PipelineRun{},
-		&models.StageRun{},
-		&models.TaskInbox{},
-		&models.TaskDeadLetter{},
-		&models.OutboxEvent{},
-		&models.ProjectionRun{},
-		&models.ProjectionStageRun{},
-		&models.SyncRun{},
-		&models.AnswerJob{},
-		&models.Membership{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db

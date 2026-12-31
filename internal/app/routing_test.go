@@ -551,7 +551,7 @@ func TestOCRVisionModelFourHopWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.ModelProvider{}, &models.ModelCatalogEntry{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate model catalog tables: %v", err)
 	}
 	reg, err := newModelRegistry(db, cfg, "deepseek-chat", "none", "hash-v1", nil, nil, nil, nil, nil, nil)

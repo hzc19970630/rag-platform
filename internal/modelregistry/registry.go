@@ -157,7 +157,6 @@ type Registry struct {
 	budgetLocks            [budgetLockShards]sync.Mutex
 	budgetReservations     map[string][]budgetReservation
 	budgetStore            BudgetReservationStore
-	knownTables            sync.Map
 }
 
 // SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
@@ -556,23 +555,6 @@ func (r *Registry) resolve(ctx context.Context, capability model.Capability, req
 		return Resolution{}, fmt.Errorf("model registry: no healthy %s provider is available", capability)
 	}
 	return r.degraded(bound.ref(), fallback, "bound provider is unhealthy")
-}
-
-// hasTable memoizes positive table-existence checks per Registry so hot paths
-// never issue repeated information_schema queries on PostgreSQL while still
-// discovering tables migrated lazily in unit tests.
-func (r *Registry) hasTable(db *gorm.DB, model any, tableName string) bool {
-	if db == nil {
-		return false
-	}
-	if _, ok := r.knownTables.Load(tableName); ok {
-		return true
-	}
-	if db.Migrator().HasTable(model) {
-		r.knownTables.Store(tableName, struct{}{})
-		return true
-	}
-	return false
 }
 
 func (r *Registry) loadTenantEntry(ctx context.Context, tenantID, name string) (models.ModelCatalogEntry, models.ModelProvider, error) {

@@ -25,7 +25,7 @@ func TestTenantChunkingResolverSelectsStrategy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&models.Tenant{}, &models.KnowledgeBase{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()

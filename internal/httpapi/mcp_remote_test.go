@@ -111,15 +111,7 @@ func newRemoteMCPHarness(t *testing.T, mutateCfg func(*config.Config)) *remoteTe
 		t.Fatalf("sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{}, &models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.AuthSession{}, &models.APIKey{}, &models.MCPToolInvocation{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{}, &models.Tag{}, &models.DocumentTag{},
-		&models.Document{}, &models.DocumentVersion{}, &models.PipelineRun{}, &models.StageRun{},
-		&models.Chunk{}, &models.ChunkRevision{}, &models.TableAsset{}, &models.OutboxEvent{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now()
@@ -941,12 +933,7 @@ func TestMCPAskPropagatesUpstreamErrorsAcrossAllThreePaths(t *testing.T) {
 		t.Fatalf("sqlite handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Membership{}, &models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{},
-		&models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.AnswerJob{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()

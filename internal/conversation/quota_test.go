@@ -33,7 +33,7 @@ func TestCheckDailyQuotaUsesResolvedTenantLimit(t *testing.T) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Message{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate messages: %v", err)
 	}
 	now := time.Now()

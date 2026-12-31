@@ -54,7 +54,6 @@ func (s *Service) loadTenantAccessState(ctx context.Context, tenantID string, cu
 			kbIDs = append(kbIDs, kb.ID)
 		}
 		if len(kbIDs) > 0 {
-			hasFolderACL := s.hasTable(tx, &s.hasFolderACLTable, &models.FolderACLEntry{})
 			if err := forEachBatch(kbIDs, sqlInBatchSize, func(batch []string) error {
 				var kbPart []models.KnowledgeBaseMember
 				if err := tx.Where("knowledge_base_id IN ?", batch).Order("knowledge_base_id ASC, created_at ASC, user_id ASC").Find(&kbPart).Error; err != nil {
@@ -69,13 +68,11 @@ func (s *Service) loadTenantAccessState(ctx context.Context, tenantID string, cu
 				for _, folder := range folders {
 					state.foldersByID[folder.ID] = folder
 				}
-				if hasFolderACL {
-					var aclPart []models.FolderACLEntry
-					if err := tenantdb.MustScoped(tx, tenantID).Where("knowledge_base_id IN ?", batch).Order("knowledge_base_id ASC, folder_id ASC, user_id ASC").Find(&aclPart).Error; err != nil {
-						return fmt.Errorf("load folder acl entries: %w", err)
-					}
-					state.folderACLs = append(state.folderACLs, aclPart...)
+				var aclPart []models.FolderACLEntry
+				if err := tenantdb.MustScoped(tx, tenantID).Where("knowledge_base_id IN ?", batch).Order("knowledge_base_id ASC, folder_id ASC, user_id ASC").Find(&aclPart).Error; err != nil {
+					return fmt.Errorf("load folder acl entries: %w", err)
 				}
+				state.folderACLs = append(state.folderACLs, aclPart...)
 				return nil
 			}); err != nil {
 				return err
@@ -84,10 +81,8 @@ func (s *Service) loadTenantAccessState(ctx context.Context, tenantID string, cu
 		if err := tenantdb.MustScoped(tx, tenantID).Order("created_at DESC, id ASC").Find(&state.apiKeys).Error; err != nil {
 			return fmt.Errorf("load api keys: %w", err)
 		}
-		if s.hasTable(tx, &s.hasSCIMTokenTable, &models.SCIMToken{}) {
-			if err := tenantdb.MustScoped(tx, tenantID).Order("created_at DESC, id ASC").Find(&state.scimTokens).Error; err != nil {
-				return fmt.Errorf("load scim tokens: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, tenantID).Order("created_at DESC, id ASC").Find(&state.scimTokens).Error; err != nil {
+			return fmt.Errorf("load scim tokens: %w", err)
 		}
 
 		// Latest session activity per user in one grouped query.

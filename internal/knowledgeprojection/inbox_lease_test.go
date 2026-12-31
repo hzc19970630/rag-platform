@@ -27,8 +27,16 @@ func newInboxTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.TaskInbox{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate inbox: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.ProjectionRun{
+		ID: "run", TenantID: "tenant-1", KnowledgeBaseID: "kb-1", EvidencePackageID: "pkg-1",
+		ProjectionType: ProjectionTypeWiki, Status: ProjectionRunning, ACLVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed projection run: %v", err)
 	}
 	return db
 }

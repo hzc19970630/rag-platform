@@ -405,12 +405,10 @@ func (s *Service) DeleteFolder(ctx context.Context, principal authz.Principal, f
 			Update("folder_id", nil).Error; err != nil {
 			return fmt.Errorf("detach deleted folder documents: %w", err)
 		}
-		if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-			if err := tenantdb.MustScoped(tx, principal.TenantID).
-				Where("knowledge_base_id = ? AND folder_id = ?", current.KnowledgeBaseID, current.ID).
-				Delete(&models.FolderACLEntry{}).Error; err != nil {
-				return fmt.Errorf("delete folder acl entries: %w", err)
-			}
+		if err := tenantdb.MustScoped(tx, principal.TenantID).
+			Where("knowledge_base_id = ? AND folder_id = ?", current.KnowledgeBaseID, current.ID).
+			Delete(&models.FolderACLEntry{}).Error; err != nil {
+			return fmt.Errorf("delete folder acl entries: %w", err)
 		}
 		if err := tenantdb.MustScoped(tx, principal.TenantID).
 			Where("id = ? AND knowledge_base_id = ?", current.ID, current.KnowledgeBaseID).
@@ -554,12 +552,10 @@ func (s *Service) deleteFolderTree(ctx context.Context, principal authz.Principa
 				Update("folder_id", nil).Error; err != nil {
 				return fmt.Errorf("detach folder documents: %w", err)
 			}
-			if tx.Migrator().HasTable(&models.FolderACLEntry{}) {
-				if err := tenantdb.MustScoped(tx, principal.TenantID).
-					Where("knowledge_base_id = ? AND folder_id IN ?", current.KnowledgeBaseID, folderIDs).
-					Delete(&models.FolderACLEntry{}).Error; err != nil {
-					return fmt.Errorf("delete folder acl entries: %w", err)
-				}
+			if err := tenantdb.MustScoped(tx, principal.TenantID).
+				Where("knowledge_base_id = ? AND folder_id IN ?", current.KnowledgeBaseID, folderIDs).
+				Delete(&models.FolderACLEntry{}).Error; err != nil {
+				return fmt.Errorf("delete folder acl entries: %w", err)
 			}
 			for _, node := range subtree {
 				if err := tenantdb.MustScoped(tx, principal.TenantID).

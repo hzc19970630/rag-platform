@@ -266,10 +266,7 @@ func TestDLPRuntimeAdapterOutputDLPActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.KnowledgeBase{}, &models.DLPPolicy{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate dlp tables: %v", err)
 	}
 	now := time.Now().UTC()
@@ -566,25 +563,15 @@ func TestCompositionRootWirings(t *testing.T) {
 		t.Fatalf("sqlite handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Folder{}, &models.FolderACLEntry{},
-		&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.UploadSession{},
-		&models.Conversation{}, &models.Message{}, &models.MessageCitation{}, &models.StreamEvent{}, &models.AnswerJob{},
-		&models.LegalHold{}, &models.RetentionPolicy{}, &models.EDiscoveryExport{},
-		&models.DLPPolicy{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.ModelBudgetPolicy{}, &models.ModelUsageEvent{},
-		&models.WikiPage{}, &models.WikiPageVersion{}, &models.WikiPageSource{}, &models.KnowledgeIndexRecord{},
-		&models.GraphSnapshot{}, &models.GraphEntity{}, &models.GraphRelation{}, &models.GraphRelationSource{},
-		&models.ProjectionRun{}, &models.ProjectionUnit{}, &models.ProjectionStageRun{}, &models.KnowledgeProjectionState{},
-		&models.ProjectionChange{}, &models.WikiGeneration{}, &models.WikiGenerationPage{}, &models.ProjectionGenerationCache{},
-		&models.RetrievalEvalRun{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	maintDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
 		t.Fatalf("open maint sqlite: %v", err)
+	}
+	if err := models.MigrateAllSQLite(maintDB); err != nil {
+		t.Fatalf("migrate maint sqlite: %v", err)
 	}
 
 	var osDeleteCalls atomic.Int32

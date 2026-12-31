@@ -40,13 +40,7 @@ func newSCIMRouteHarness(t *testing.T, scimEnabled bool, groupRoleMap, defaultRo
 		t.Fatalf("sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.User{}, &models.Tenant{}, &models.Membership{},
-		&models.AuthSession{}, &models.AuditLog{}, &models.APIKey{},
-		&models.AuthorizationRevision{}, &models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.SCIMToken{}, &models.SCIMUser{}, &models.SCIMGroup{}, &models.SCIMGroupMember{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	for _, tenant := range []models.Tenant{

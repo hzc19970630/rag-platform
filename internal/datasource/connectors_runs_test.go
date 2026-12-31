@@ -27,14 +27,7 @@ func newDSFixture(t *testing.T) (*Service, *gorm.DB) {
 		t.Fatalf("sqlite handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Connector{}, &models.SyncRun{}, &models.ConnectorItem{}, &models.OutboxEvent{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{}, &models.Membership{},
-		&models.AuthorizationRevision{}, &models.AuditLog{},
-		&models.Document{}, &models.DocumentVersion{}, &models.PipelineRun{}, &models.StageRun{},
-		&models.TaskInbox{}, &models.TaskDeadLetter{}, &models.Chunk{}, &models.EvidencePackage{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate datasource tables: %v", err)
 	}
 	// Production migrations add the composite uniqueness the item upsert relies

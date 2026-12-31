@@ -24,8 +24,17 @@ func newTestDB(t *testing.T) *gorm.DB {
 		t.Fatalf("sql db: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.TaskInbox{}, &models.OutboxEvent{}, &models.TaskDeadLetter{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now()
+	if err := db.Create(&models.PipelineRun{
+		ID: "run", PipelineType: "ingestion", TenantID: "tenant-1",
+		KnowledgeBaseID: "kb-1", DocumentID: "doc-1", DocumentVersionID: "dv-1",
+		RequestID: "req-1", TraceID: "trace-1", IdempotencyKey: "run",
+		Status: "QUEUED", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed pipeline run: %v", err)
 	}
 	return db
 }

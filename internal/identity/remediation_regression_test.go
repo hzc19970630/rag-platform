@@ -54,9 +54,6 @@ func TestListAPIKeysEnforcesTenantAdminRole(t *testing.T) {
 func TestLocalAdminPasswordChangesRevokeAPIKeysAndKillSwitchBlocksAPIKeys(t *testing.T) {
 	ctx := context.Background()
 	db := openLocalAdminTestDB(t)
-	if err := db.AutoMigrate(&models.APIKey{}); err != nil {
-		t.Fatalf("migrate api_keys: %v", err)
-	}
 
 	boot, err := BootstrapLocalAdmin(ctx, db, BootstrapLocalAdminInput{
 		TenantID: "t-local", TenantName: "Local Bank", Email: "local@bank.test",
@@ -154,9 +151,6 @@ func TestAuthenticateAPIKeyRejectsSCIMDeactivatedUser(t *testing.T) {
 
 func TestSCIMDeactivationCleansLegacyFolderACLDocumentSourceACLAndGroupMembers(t *testing.T) {
 	db := openSCIMTestDB(t)
-	if err := db.AutoMigrate(&models.Document{}, &models.DocumentSourceACL{}, &models.Department{}, &models.DepartmentMember{}); err != nil {
-		t.Fatalf("migrate extra tables: %v", err)
-	}
 	service, _ := newSCIMTestService(t, db, "Auditors=viewer", "")
 	ctx := context.Background()
 
@@ -252,15 +246,6 @@ func TestLDAPDeprovisioningCleansAllAccessTablesAndNotifiesAuthz(t *testing.T) {
 		roles: map[string]string{"admins": "admin", "viewers": "viewer"},
 	}
 	service := newLDAPTestService(t, directory)
-	if err := service.db.AutoMigrate(
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Document{}, &models.DocumentSourceACL{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.APIKey{},
-	); err != nil {
-		t.Fatalf("automigrate ldap deprovision tables: %v", err)
-	}
 	bumps := 0
 	service.SetAuthorizationChangedHook(func(_ context.Context, tenantID string) error {
 		if tenantID == "tenant-a" {
@@ -406,28 +391,6 @@ func TestSCIMSyncGlobalUserUnscopedAcrossTenantsAndHasSCIMUsersCache(t *testing.
 	}
 	if globalSolo.DisplayName != "Solo After" {
 		t.Fatalf("single-tenant SCIM edit did not sync global user: got %q, want %q", globalSolo.DisplayName, "Solo After")
-	}
-
-	// Verify positive-only caching of scim_users table presence on Service.
-	freshDB := openIdentityDB(t)
-	freshSvc := newIdentityAuthService(t, freshDB, nil)
-	if freshSvc.hasSCIMUsersTable.Load() {
-		t.Fatal("expected hasSCIMUsersTable=false before check")
-	}
-	if deactivated, err := freshSvc.scimUserDeactivated(ctx, "tenant-a", "u-1"); err != nil || deactivated {
-		t.Fatalf("scimUserDeactivated without table = (%v, %v), want (false, nil)", deactivated, err)
-	}
-	if freshSvc.hasSCIMUsersTable.Load() {
-		t.Fatal("missing scim_users table must not be cached as true")
-	}
-	if err := freshDB.AutoMigrate(&models.SCIMUser{}); err != nil {
-		t.Fatalf("migrate scim_users: %v", err)
-	}
-	if deactivated, err := freshSvc.scimUserDeactivated(ctx, "tenant-a", "u-1"); err != nil || deactivated {
-		t.Fatalf("scimUserDeactivated after migrate = (%v, %v), want (false, nil)", deactivated, err)
-	}
-	if !freshSvc.hasSCIMUsersTable.Load() {
-		t.Fatal("expected hasSCIMUsersTable to be cached true after table discovery")
 	}
 }
 
@@ -789,9 +752,6 @@ func TestAuthenticateAndAPIKeyThrottleLastActivityWrites(t *testing.T) {
 
 func TestDepartmentUnbindClearsExternalSourcesAndAllUnboundSyncPrunesStale(t *testing.T) {
 	db := openSCIMTestDB(t)
-	if err := db.AutoMigrate(&models.Department{}, &models.DepartmentMember{}); err != nil {
-		t.Fatalf("migrate departments: %v", err)
-	}
 	service, _ := newSCIMTestService(t, db, "", "")
 	ctx := context.Background()
 	owner := authz.Principal{SubjectID: "owner-a", TenantID: "tenant-a", CredentialType: "session"}
@@ -861,9 +821,6 @@ func TestDepartmentUnbindClearsExternalSourcesAndAllUnboundSyncPrunesStale(t *te
 
 func TestSCIMSiblingGroupDeleteAndUpdateRetainsSharedDepartmentMembers(t *testing.T) {
 	db := openSCIMTestDB(t)
-	if err := db.AutoMigrate(&models.Department{}, &models.DepartmentMember{}); err != nil {
-		t.Fatalf("migrate departments: %v", err)
-	}
 	service, _ := newSCIMTestService(t, db, "", "")
 	ctx := context.Background()
 	owner := authz.Principal{SubjectID: "owner-a", TenantID: "tenant-a", CredentialType: "session"}

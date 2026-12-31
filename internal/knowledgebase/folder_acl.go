@@ -129,7 +129,7 @@ func (s *Service) resolvePrincipalNames(ctx context.Context, tenantID string, en
 			}
 		}
 	}
-	if len(deptIDs) > 0 && s.db.Migrator().HasTable(&models.Department{}) {
+	if len(deptIDs) > 0 {
 		var depts []models.Department
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id IN ?", deptIDs).Find(&depts).Error; err == nil {
 			for _, d := range depts {
@@ -137,7 +137,7 @@ func (s *Service) resolvePrincipalNames(ctx context.Context, tenantID string, en
 			}
 		}
 	}
-	if len(groupIDs) > 0 && s.db.Migrator().HasTable(&models.SCIMGroup{}) {
+	if len(groupIDs) > 0 {
 		var groups []models.SCIMGroup
 		if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id IN ?", groupIDs).Find(&groups).Error; err == nil {
 			for _, g := range groups {
@@ -238,9 +238,6 @@ func (s *Service) ListFolderACL(ctx context.Context, principal authz.Principal, 
 func (s *Service) ListKnowledgeBaseFolderACLs(ctx context.Context, principal authz.Principal, knowledgeBaseID string) ([]KnowledgeBaseFolderACL, error) {
 	if _, err := s.authorizedScope(ctx, principal, knowledgeBaseID, "manage_members"); err != nil {
 		return nil, err
-	}
-	if !s.db.Migrator().HasTable(&models.FolderACLEntry{}) || !s.db.Migrator().HasTable(&models.Folder{}) {
-		return []KnowledgeBaseFolderACL{}, nil
 	}
 	var entries []models.FolderACLEntry
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
@@ -462,7 +459,7 @@ func normalizeFolderPrefix(path string) string {
 }
 
 func (s *Service) loadFolder(ctx context.Context, tenantID, folderID string) (models.Folder, error) {
-	if strings.TrimSpace(folderID) == "" || !s.db.Migrator().HasTable(&models.Folder{}) {
+	if strings.TrimSpace(folderID) == "" {
 		return models.Folder{}, apperror.ErrNotFound
 	}
 	var folder models.Folder

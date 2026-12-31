@@ -14,13 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/minio/minio-go/v7"
 	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 )
 
 func TestACLResolverBatchesUserQueriesAndCachesHasTable(t *testing.T) {
@@ -95,9 +93,11 @@ func TestACLResolverBatchesUserQueriesAndCachesHasTable(t *testing.T) {
 	if maxUserBindParams.Load() > 3 {
 		t.Fatalf("expected <= 3 bind params per users query, got %d", maxUserBindParams.Load())
 	}
+	if got := schemaQueries.Load(); got != 0 {
+		t.Fatalf("expected 0 schema queries on first loadTenantPrincipalResolver, got %d", got)
+	}
 
-	// Subsequent calls and per-document reconcileDocumentSourceACLsTx must reuse cached HasTable.
-	// Prime DocumentSourceACL table check once, then verify repeated calls do zero extra schema queries.
+	// Subsequent calls and per-document reconcileDocumentSourceACLsTx must issue zero schema queries.
 	docID := "doc-cache-test"
 	if err := db.Create(&models.Document{
 		ID: docID, TenantID: "t1", KnowledgeBaseID: "kb1", OwnerID: "u-owner",
@@ -110,36 +110,22 @@ func TestACLResolverBatchesUserQueriesAndCachesHasTable(t *testing.T) {
 	if _, err := reconcileDocumentSourceACLsTx(db, "t1", "kb1", "conn-1", docID, grants, now); err != nil {
 		t.Fatalf("prime reconcileDocumentSourceACLsTx: %v", err)
 	}
-	beforeSecond := schemaQueries.Load()
 	for i := 0; i < 5; i++ {
 		if _, err := loadTenantPrincipalResolver(ctx, db, "t1"); err != nil {
-			t.Fatalf("cached loadTenantPrincipalResolver %d: %v", i, err)
+			t.Fatalf("loadTenantPrincipalResolver %d: %v", i, err)
 		}
 		if _, err := reconcileDocumentSourceACLsTx(db, "t1", "kb1", "conn-1", docID, grants, now); err != nil {
-			t.Fatalf("cached reconcileDocumentSourceACLsTx %d: %v", i, err)
+			t.Fatalf("reconcileDocumentSourceACLsTx %d: %v", i, err)
 		}
 	}
-	if afterSecond := schemaQueries.Load(); afterSecond != beforeSecond {
-		t.Fatalf("expected cached HasTable to issue 0 additional schema queries, got %d (before=%d after=%d)",
-			afterSecond-beforeSecond, beforeSecond, afterSecond)
-	}
-
-	// Verify isolation: a fresh DB without document_source_acls table must NOT be poisoned by the first DB's cache.
-	otherDB, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
-	if err != nil {
-		t.Fatalf("open second sqlite: %v", err)
-	}
-	if hasTableCached(otherDB, &models.DocumentSourceACL{}, "document_source_acls") {
-		t.Fatal("HasTable cache leaked positive result from another DB instance")
+	if got := schemaQueries.Load(); got != 0 {
+		t.Fatalf("expected 0 schema queries across ACL resolver and reconciliation calls, got %d", got)
 	}
 }
 
 func TestPluginV2NextCursorPersistedAndResumedAcrossSyncRuns(t *testing.T) {
 	ctx := context.Background()
 	db, svc, _ := setupD4TestEnv(t)
-	if err := db.AutoMigrate(&models.EvidencePackage{}, &models.TaskInbox{}, &models.TaskDeadLetter{}, &models.Chunk{}); err != nil {
-		t.Fatalf("migrate ingestion tables: %v", err)
-	}
 
 	var mu sync.Mutex
 	var receivedCursors []string

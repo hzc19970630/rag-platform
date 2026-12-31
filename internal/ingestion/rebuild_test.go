@@ -67,7 +67,7 @@ func openRebuildDB(t *testing.T) *gorm.DB {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.Chunk{}, &models.KnowledgeBase{}, &models.EvidencePackage{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate rebuild tables: %v", err)
 	}
 	if err := db.Exec("ALTER TABLE chunks ADD COLUMN embedding_model varchar(128) NOT NULL DEFAULT ''").Error; err != nil {

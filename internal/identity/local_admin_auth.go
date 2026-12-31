@@ -264,13 +264,11 @@ func (s *Service) ChangeLocalPassword(ctx context.Context, principal authz.Princ
 			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
 			return fmt.Errorf("revoke prior sessions: %w", err)
 		}
-		if tx.Migrator().HasTable(&models.APIKey{}) {
-			if err := tenantdb.Unscoped(tx, "local_admin_password_change_revoke_all_tenants").
-				Model(&models.APIKey{}).
-				Where("created_by = ? AND revoked_at IS NULL", user.ID).
-				Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
-				return fmt.Errorf("revoke prior api keys: %w", err)
-			}
+		if err := tenantdb.Unscoped(tx, "local_admin_password_change_revoke_all_tenants").
+			Model(&models.APIKey{}).
+			Where("created_by = ? AND revoked_at IS NULL", user.ID).
+			Updates(map[string]any{"revoked_at": &now, "updated_at": now}).Error; err != nil {
+			return fmt.Errorf("revoke prior api keys: %w", err)
 		}
 		newSession := models.AuthSession{
 			ID:         sessionID,

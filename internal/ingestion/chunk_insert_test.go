@@ -10,9 +10,6 @@ import (
 
 func TestInsertChunksWritesEveryRowAcrossBatches(t *testing.T) {
 	db := newTestDB(t)
-	if err := db.AutoMigrate(&models.Chunk{}); err != nil {
-		t.Fatalf("migrate chunks: %v", err)
-	}
 	previousBatchSize := chunkInsertBatchSize
 	chunkInsertBatchSize = 2
 	defer func() { chunkInsertBatchSize = previousBatchSize }()

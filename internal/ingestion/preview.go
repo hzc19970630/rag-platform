@@ -474,14 +474,11 @@ func (s *Service) Status(ctx context.Context, principal authz.Principal, documen
 			return DocumentStatusView{}, fmt.Errorf("load stages: %w", err)
 		}
 	}
-	var docTags []TagRef
-	if s.db.Migrator().HasTable(&models.Tag{}) && s.db.Migrator().HasTable(&models.DocumentTag{}) {
-		tagMap, err := s.documentTags(ctx, principal.TenantID, document.KnowledgeBaseID, []models.Document{document})
-		if err != nil {
-			return DocumentStatusView{}, err
-		}
-		docTags = tagMap[document.ID]
+	tagMap, err := s.documentTags(ctx, principal.TenantID, document.KnowledgeBaseID, []models.Document{document})
+	if err != nil {
+		return DocumentStatusView{}, err
 	}
+	docTags := tagMap[document.ID]
 	return DocumentStatusView{
 		Document: document, Version: version, Pipeline: pipeline, Stages: stages,
 		ContentReady: version.Status == StatusEvidenceReady,

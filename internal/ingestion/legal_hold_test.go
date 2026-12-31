@@ -464,9 +464,6 @@ func TestCancelPendingOutboxCancelsPipelineRunStages(t *testing.T) {
 
 func TestLegalHoldBlocksReparseRebuildTablesActivateVersionAndEditChunk(t *testing.T) {
 	service, db, _ := newReparseFixture(t)
-	if err := db.AutoMigrate(&models.EmbeddingMigration{}, &models.ChunkRevision{}); err != nil {
-		t.Fatalf("migrate chunk revision tables: %v", err)
-	}
 	ctx := context.Background()
 	principal := ownerPrincipal()
 	now := time.Now().UTC()

@@ -46,6 +46,9 @@ func openTestSQLiteDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	if err := models.MigrateAllSQLite(db); err != nil {
+		t.Fatalf("migrate sqlite: %v", err)
+	}
 	return db
 }
 
@@ -96,10 +99,11 @@ func TestBuildKeywordSearchersBackends(t *testing.T) {
 	})
 
 	t.Run("opensearch wires MultiWriter, shared client, and egress guard", func(t *testing.T) {
-		if err := db.Exec(`CREATE TABLE IF NOT EXISTS knowledge_bases (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, acl_version INTEGER NOT NULL DEFAULT 0)`).Error; err != nil {
-			t.Fatalf("create knowledge_bases table: %v", err)
-		}
-		if err := db.Exec(`INSERT OR REPLACE INTO knowledge_bases (id, tenant_id, acl_version) VALUES ('kb-1', 'tenant-1', 7)`).Error; err != nil {
+		now := time.Now().UTC()
+		if err := db.Save(&models.KnowledgeBase{
+			ID: "kb-1", TenantID: "tenant-1", OwnerID: "owner-1", Name: "KB 1",
+			ACLVersion: 7, CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
 			t.Fatalf("seed knowledge_bases row: %v", err)
 		}
 		var lastReqBody string
@@ -198,7 +202,10 @@ func TestBuildKeywordSearchersBackends(t *testing.T) {
 			t.Fatalf("missing/cross-tenant/deleted KB must never query OpenSearch, saw %d total requests", reqCount)
 		}
 		// Restore kb-1 for the deny egress test below.
-		if err := db.Exec(`INSERT INTO knowledge_bases (id, tenant_id, acl_version) VALUES ('kb-1', 'tenant-1', 7)`).Error; err != nil {
+		if err := db.Create(&models.KnowledgeBase{
+			ID: "kb-1", TenantID: "tenant-1", OwnerID: "owner-1", Name: "KB 1",
+			ACLVersion: 7, CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
 			t.Fatalf("restore knowledge_bases row: %v", err)
 		}
 
@@ -417,9 +424,6 @@ func TestRetrievalDefaultsDelegatesToConfigParams(t *testing.T) {
 
 func TestOpenSearchEnsureIndexesKnowledgeWriterAndLiveAllowedDocuments(t *testing.T) {
 	db := openTestSQLiteDB(t)
-	if err := db.AutoMigrate(&models.Document{}, &models.DocumentSourceACL{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	now := time.Now().UTC()
 	deletedAt := now
 	seedDocs := []models.Document{

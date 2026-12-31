@@ -15,6 +15,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -29,7 +30,7 @@ func openIndexDB(t *testing.T) *gorm.DB {
 			_ = sqlDB.Close()
 		}
 	})
-	if err := db.AutoMigrate(&models.Chunk{}, &models.DocumentVersion{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
@@ -200,6 +201,13 @@ func TestWriteVariantsBatchesMultiRowInsertAndDeduplicates(t *testing.T) {
 func createVersion(t *testing.T, db *gorm.DB, id, status string) models.DocumentVersion {
 	t.Helper()
 	now := time.Now()
+	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.KnowledgeBase{
+		ID: "kb-1", TenantID: "tenant-1", OwnerID: "user-1", Name: "KB 1",
+		EmbeddingModel: "model", EmbeddingDimension: 3, ACLVersion: 1,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed knowledge base: %v", err)
+	}
 	version := models.DocumentVersion{
 		ID:              id,
 		DocumentID:      "doc-1",
@@ -243,9 +251,6 @@ func createChunk(t *testing.T, db *gorm.DB, id, versionID string) models.Chunk {
 
 func TestWriteEmbeddingsTxFencesKBBindingAndActiveMigration(t *testing.T) {
 	db := openIndexDB(t)
-	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.EmbeddingMigration{}); err != nil {
-		t.Fatalf("migrate kb & migration: %v", err)
-	}
 	now := time.Now().UTC()
 	if err := db.Create(&models.KnowledgeBase{
 		ID: "kb-1", TenantID: "tenant-1", OwnerID: "user-1", Name: "KB 1",
@@ -317,9 +322,6 @@ func TestWriteEmbeddingsTxFencesKBBindingAndActiveMigration(t *testing.T) {
 
 func TestWriterCachesTableExistenceAndWriteVariantsUsesTenantInTx(t *testing.T) {
 	db := openIndexDB(t)
-	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.EmbeddingMigration{}); err != nil {
-		t.Fatalf("migrate kb & migration: %v", err)
-	}
 	now := time.Now().UTC()
 	if err := db.Create(&models.KnowledgeBase{
 		ID: "kb-1", TenantID: "tenant-1", OwnerID: "user-1", Name: "KB 1",
@@ -331,17 +333,6 @@ func TestWriterCachesTableExistenceAndWriteVariantsUsesTenantInTx(t *testing.T) 
 	version := createVersion(t, db, "ver-cache", status.Chunked)
 	chunk := createChunk(t, db, "chunk-cache", version.ID)
 	writer := New(db)
-
-	// Warm table-existence caches on first call.
-	_ = db.Transaction(func(tx *gorm.DB) error {
-		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v1", []ports.EmbeddingRecord{
-			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
-		})
-	})
-	if !writer.hasKnowledgeBasesTable.Load() || !writer.hasEmbeddingMigrationsTab.Load() {
-		t.Fatalf("expected atomic table existence caches to be warm: kb=%v mig=%v",
-			writer.hasKnowledgeBasesTable.Load(), writer.hasEmbeddingMigrationsTab.Load())
-	}
 
 	catalogQueries := 0
 	const cbCatalog = "test:writer_catalog_queries"
@@ -359,8 +350,13 @@ func TestWriterCachesTableExistenceAndWriteVariantsUsesTenantInTx(t *testing.T) 
 			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
 		})
 	})
+	_ = db.Transaction(func(tx *gorm.DB) error {
+		return writer.WriteEmbeddingsTx(tx, version.ID, "model-v1", []ports.EmbeddingRecord{
+			{ChunkID: chunk.ID, Vector: []float32{1, 2, 3, 4}},
+		})
+	})
 	if catalogQueries != 0 {
-		t.Fatalf("expected 0 HasTable catalog queries on warm Writer, got %d", catalogQueries)
+		t.Fatalf("expected 0 catalog queries, got %d", catalogQueries)
 	}
 
 	// WriteVariants resolves tenant from records[0].TenantID when ctx omits tenant,

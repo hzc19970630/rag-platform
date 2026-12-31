@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
@@ -23,28 +22,10 @@ import (
 )
 
 type Writer struct {
-	db                        *gorm.DB
-	hasKnowledgeBasesTable    atomic.Bool
-	hasEmbeddingMigrationsTab atomic.Bool
+	db *gorm.DB
 }
 
 func New(db *gorm.DB) *Writer { return &Writer{db: db} }
-
-func (w *Writer) hasTable(tx *gorm.DB, cached *atomic.Bool, model any) bool {
-	if tx == nil {
-		return false
-	}
-	if cached != nil && cached.Load() {
-		return true
-	}
-	if tx.Migrator().HasTable(model) {
-		if cached != nil {
-			cached.Store(true)
-		}
-		return true
-	}
-	return false
-}
 
 var _ ports.EvidenceIndexWriter = (*Writer)(nil)
 
@@ -118,9 +99,7 @@ func (w *Writer) writeChunkVectorsTx(tx *gorm.DB, versionID, model string, recor
 		if versionMeta.Status == "" || versionMeta.Status == ports.StatusCancelled {
 			return apperror.ErrVersionSuperseded
 		}
-		hasKBTable := versionMeta.KnowledgeBaseID != "" && w.hasTable(tx, &w.hasKnowledgeBasesTable, &models.KnowledgeBase{})
-		hasMigTable := hasKBTable && w.hasTable(tx, &w.hasEmbeddingMigrationsTab, &models.EmbeddingMigration{})
-		if hasKBTable {
+		if versionMeta.KnowledgeBaseID != "" {
 			kbQuery := tx.Model(&models.KnowledgeBase{}).
 				Select("embedding_model, embedding_dimension").
 				Where("id = ? AND tenant_id = ?", versionMeta.KnowledgeBaseID, versionMeta.TenantID)
@@ -147,18 +126,16 @@ func (w *Writer) writeChunkVectorsTx(tx *gorm.DB, versionID, model string, recor
 				return fmt.Errorf("embedding_binding_changed: knowledge base %s expects %s/%d, got %s/%d",
 					versionMeta.KnowledgeBaseID, kb.EmbeddingModel, kb.EmbeddingDimension, model, wantDim)
 			}
-			if hasMigTable {
-				var migrating int64
-				if err := tx.Table("embedding_migrations").
-					Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?",
-						versionMeta.TenantID, versionMeta.KnowledgeBaseID,
-						[]string{"pending", "building_index", "reembedding", "verifying", "ready", "cutover"}).
-					Count(&migrating).Error; err != nil {
-					return fmt.Errorf("check embedding migration: %w", err)
-				}
-				if migrating > 0 {
-					return fmt.Errorf("embedding_migration_in_progress: knowledge base %s has an active embedding migration", versionMeta.KnowledgeBaseID)
-				}
+			var migrating int64
+			if err := tx.Table("embedding_migrations").
+				Where("tenant_id = ? AND knowledge_base_id = ? AND status IN ?",
+					versionMeta.TenantID, versionMeta.KnowledgeBaseID,
+					[]string{"pending", "building_index", "reembedding", "verifying", "ready", "cutover"}).
+				Count(&migrating).Error; err != nil {
+				return fmt.Errorf("check embedding migration: %w", err)
+			}
+			if migrating > 0 {
+				return fmt.Errorf("embedding_migration_in_progress: knowledge base %s has an active embedding migration", versionMeta.KnowledgeBaseID)
 			}
 		}
 		// Fence the write: a replacement may have cancelled the version

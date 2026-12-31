@@ -53,9 +53,6 @@ func seedDeadLetterFixture(t *testing.T, db *gorm.DB) Task {
 
 func TestDeadLetterWorkflow(t *testing.T) {
 	db := newTestDB(t)
-	if err := db.AutoMigrate(&models.AuditLog{}); err != nil {
-		t.Fatalf("migrate audit logs: %v", err)
-	}
 	seedOperator(t, db, "tenant-a", "user-a", "owner")
 	seedOperator(t, db, "tenant-a", "viewer-a", "viewer")
 	publisher := &recordingPublisher{}
@@ -136,9 +133,6 @@ func TestRetryDeadLetterRequiresOperator(t *testing.T) {
 
 func TestCancelPipeline(t *testing.T) {
 	db := newTestDB(t)
-	if err := db.AutoMigrate(&models.AuditLog{}); err != nil {
-		t.Fatalf("migrate audit logs: %v", err)
-	}
 	seedOperator(t, db, "tenant-a", "user-a", "owner")
 	seedOperator(t, db, "tenant-a", "viewer-a", "viewer")
 	now := time.Now()
@@ -212,9 +206,6 @@ func (p *hookPublisher) RemoveArchived(_ context.Context, task Task) error {
 // If Publish fails, dead_letter.status rolls back so the operator can retry.
 func TestRetryDeadLetterCommitsDBBeforePublishAndRollsBackOnPublishError(t *testing.T) {
 	db := newTestDB(t)
-	if err := db.AutoMigrate(&models.AuditLog{}); err != nil {
-		t.Fatalf("migrate audit logs: %v", err)
-	}
 	seedOperator(t, db, "tenant-a", "user-a", "owner")
 	task := seedDeadLetterFixture(t, db)
 	now := time.Now()
@@ -313,9 +304,6 @@ func TestRetryDeadLetterCommitsDBBeforePublishAndRollsBackOnPublishError(t *test
 // cancellation promptly.
 func TestCancelPipelineCancelsActiveDocumentVersion(t *testing.T) {
 	db := newTestDB(t)
-	if err := db.AutoMigrate(&models.AuditLog{}); err != nil {
-		t.Fatalf("migrate audit logs: %v", err)
-	}
 	seedOperator(t, db, "tenant-a", "user-a", "owner")
 	now := time.Now()
 	if err := db.Create(&models.DocumentVersion{

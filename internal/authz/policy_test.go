@@ -490,20 +490,7 @@ func openFullAuthzPolicyDB(t *testing.T) *gorm.DB {
 		t.Fatalf("db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(
-		&models.Membership{},
-		&models.KnowledgeBase{},
-		&models.KnowledgeBaseMember{},
-		&models.Folder{},
-		&models.FolderACLEntry{},
-		&models.Department{},
-		&models.DepartmentMember{},
-		&models.SCIMGroupMember{},
-		&models.Document{},
-		&models.DocumentSourceACL{},
-		&models.AuthorizationRevision{},
-		&models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate full authz schema: %v", err)
 	}
 	return db

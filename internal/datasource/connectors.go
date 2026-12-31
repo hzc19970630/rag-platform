@@ -419,42 +419,40 @@ func (s *ConnectorManager) Permissions(ctx context.Context, principal authz.Prin
 		Members:         views,
 	}
 
-	if hasTableCached(s.db, &models.FolderACLEntry{}, "folder_acl_entries") {
-		var managed []models.FolderACLEntry
-		if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
-			Where("source_connector_id = ?", connector.ID).
-			Order("folder_id, principal_type, principal_id").
-			Find(&managed).Error; err == nil && len(managed) > 0 {
-			resolver, _ := loadTenantPrincipalResolver(ctx, s.db, principal.TenantID)
-			grants := make([]ManagedFolderGrantView, 0, len(managed))
-			for _, row := range managed {
-				pType := row.EffectivePrincipalType()
-				pID := row.EffectivePrincipalID()
-				pName := ""
-				if resolver != nil {
-					switch pType {
-					case models.FolderACLPrincipalUser:
-						pName = resolver.userNameByID[pID]
-					case models.FolderACLPrincipalDepartment:
-						pName = resolver.deptByID[pID]
-					case models.FolderACLPrincipalGroup:
-						pName = resolver.groupByID[pID]
-					}
+	var managed []models.FolderACLEntry
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+		Where("source_connector_id = ?", connector.ID).
+		Order("folder_id, principal_type, principal_id").
+		Find(&managed).Error; err == nil && len(managed) > 0 {
+		resolver, _ := loadTenantPrincipalResolver(ctx, s.db, principal.TenantID)
+		grants := make([]ManagedFolderGrantView, 0, len(managed))
+		for _, row := range managed {
+			pType := row.EffectivePrincipalType()
+			pID := row.EffectivePrincipalID()
+			pName := ""
+			if resolver != nil {
+				switch pType {
+				case models.FolderACLPrincipalUser:
+					pName = resolver.userNameByID[pID]
+				case models.FolderACLPrincipalDepartment:
+					pName = resolver.deptByID[pID]
+				case models.FolderACLPrincipalGroup:
+					pName = resolver.groupByID[pID]
 				}
-				grants = append(grants, ManagedFolderGrantView{
-					FolderID:      row.FolderID,
-					PrincipalType: pType,
-					PrincipalID:   pID,
-					PrincipalName: pName,
-					Role:          row.Role,
-					ExternalKey:   row.ExternalKey,
-				})
 			}
-			resp.ManagedFolderGrants = grants
+			grants = append(grants, ManagedFolderGrantView{
+				FolderID:      row.FolderID,
+				PrincipalType: pType,
+				PrincipalID:   pID,
+				PrincipalName: pName,
+				Role:          row.Role,
+				ExternalKey:   row.ExternalKey,
+			})
 		}
+		resp.ManagedFolderGrants = grants
 	}
 
-	if aclMode == ACLModeSourceItemACL && hasTableCached(s.db, &models.DocumentSourceACL{}, "document_source_acls") {
+	if aclMode == ACLModeSourceItemACL {
 		summary := &ItemACLSummaryView{}
 		if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 			if err := tx.Table("connector_items ci").

@@ -30,12 +30,6 @@ func (w *spyKnowledgeIndexWriter) DeleteKnowledgeRecords(_ context.Context, tena
 
 func TestKnowledgeIndexWriterHookReceivesActivationAndInvalidation(t *testing.T) {
 	service, db := newWikiSecurityFixture(t)
-	if err := db.AutoMigrate(
-		&models.WikiGeneration{}, &models.WikiGenerationPage{},
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{},
-	); err != nil {
-		t.Fatalf("migrate generation tables: %v", err)
-	}
 	writer := &spyKnowledgeIndexWriter{}
 	service.SetKnowledgeIndexWriter(writer)
 
@@ -93,11 +87,6 @@ func TestKnowledgeIndexWriterHookReceivesActivationAndInvalidation(t *testing.T)
 
 func TestInvalidateKnowledgeBaseDeletesStalePagesFromExternalIndexWriter(t *testing.T) {
 	service, db := newWikiSecurityFixture(t)
-	if err := db.AutoMigrate(
-		&models.KnowledgeProjectionState{}, &models.ProjectionChange{}, &models.ProjectionRun{},
-	); err != nil {
-		t.Fatalf("migrate tables: %v", err)
-	}
 	writer := &spyKnowledgeIndexWriter{}
 	service.SetKnowledgeIndexWriter(writer)
 

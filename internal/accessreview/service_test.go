@@ -28,22 +28,7 @@ func newTestFixture(t *testing.T) *testFixture {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.User{},
-		&models.Tenant{},
-		&models.Membership{},
-		&models.AuthSession{},
-		&models.APIKey{},
-		&models.SCIMToken{},
-		&models.AuthorizationRevision{},
-		&models.KnowledgeBase{},
-		&models.KnowledgeBaseMember{},
-		&models.Folder{},
-		&models.FolderACLEntry{},
-		&models.AuditLog{},
-		&models.AccessReviewCampaign{},
-		&models.AccessReviewItem{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	authzSvc, err := authz.NewService(authz.NewPostgresStores(db))

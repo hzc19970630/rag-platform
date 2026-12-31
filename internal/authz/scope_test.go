@@ -136,12 +136,6 @@ func TestRedisScopeKeyIsStableAndNamespaced(t *testing.T) {
 
 func TestFilterReadablePrefersAuthoritativeDBFolderIDAndFailsClosedOnUnresolvedPlainKB(t *testing.T) {
 	db := openAuthzDB(t)
-	if err := db.AutoMigrate(
-		&models.User{}, &models.Document{}, &models.DocumentVersion{},
-		&models.Chunk{}, &models.DocumentSourceACL{},
-	); err != nil {
-		t.Fatalf("automigrate: %v", err)
-	}
 	now := time.Now().UTC()
 	must := func(v any) {
 		t.Helper()

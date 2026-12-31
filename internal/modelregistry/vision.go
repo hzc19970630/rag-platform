@@ -56,7 +56,7 @@ type VisionModelSetting struct {
 }
 
 func (r *Registry) loadTenantVisionRaw(ctx context.Context, tenantID string) (string, error) {
-	if r.db == nil || strings.TrimSpace(tenantID) == "" || !r.hasTable(r.db, &models.Tenant{}, "tenants") {
+	if r.db == nil || strings.TrimSpace(tenantID) == "" {
 		return "", nil
 	}
 	var row models.Tenant

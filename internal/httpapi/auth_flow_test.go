@@ -36,9 +36,6 @@ import (
 func newAuthFlowRouter(t *testing.T) (*gin.Engine, *gorm.DB) {
 	t.Helper()
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}); err != nil {
-		t.Fatalf("migrate auth sessions: %v", err)
-	}
 	identities, err := identity.NewService(db, identity.AuthOptions{
 		SigningKeys: []string{"test:secret"}, ActiveKeyID: "test", SessionTTLSeconds: 3600,
 		APIKeyPepper: "test-pepper", DevAuthEnabled: true,
@@ -341,9 +338,6 @@ func TestAPIKeyCredentialCannotManageAPIKeys(t *testing.T) {
 
 func TestOIDCCallbackClaimRoleSyncAndAuthzInvalidation(t *testing.T) {
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.FolderACLEntry{}); err != nil {
-		t.Fatalf("migrate auth tables: %v", err)
-	}
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate rsa key: %v", err)
@@ -498,9 +492,6 @@ func TestLocalAdminHTTPFlowRateLimitAndForcedPasswordChange(t *testing.T) {
 
 	// 2. Enabled router with rate limit = 3/min.
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.SCIMUser{}, &models.AuthorizationRevision{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	if _, err := identity.BootstrapLocalAdmin(t.Context(), db, identity.BootstrapLocalAdminInput{
 		TenantID: "tenant-local", TenantName: "Break Glass Org",
 		Email: "admin@local.test", Password: "InitPassword#2026!",
@@ -681,9 +672,6 @@ func assertNoCookie(t *testing.T, recorder *httptest.ResponseRecorder, name stri
 
 func TestMFAHTTPFlowAndRequiredGateOrdering(t *testing.T) {
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.SCIMUser{}, &models.AuthorizationRevision{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	if _, err := identity.BootstrapLocalAdmin(t.Context(), db, identity.BootstrapLocalAdminInput{
 		TenantID: "tenant-mfa", TenantName: "MFA Org",
 		Email: "mfa-admin@local.test", Password: "InitPassword#2026!",
@@ -972,9 +960,6 @@ func TestMFAHTTPFlowAndRequiredGateOrdering(t *testing.T) {
 
 func TestMFAVerifyEnforcesIPAndSubjectRateLimits(t *testing.T) {
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.SCIMUser{}, &models.AuthorizationRevision{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	if _, err := identity.BootstrapLocalAdmin(t.Context(), db, identity.BootstrapLocalAdminInput{
 		TenantID: "tenant-mfa-rl", TenantName: "MFA RL Org",
 		Email: "rl-admin@local.test", Password: "InitPassword#2026!",
@@ -1040,9 +1025,6 @@ func TestMFAVerifyEnforcesIPAndSubjectRateLimits(t *testing.T) {
 
 func TestOIDCLoginEnforcesEnrolledTOTPWithHttpOnlyChallengeCookie(t *testing.T) {
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.FolderACLEntry{}, &models.SCIMUser{}); err != nil {
-		t.Fatalf("migrate auth tables: %v", err)
-	}
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatalf("generate rsa key: %v", err)
@@ -1248,9 +1230,6 @@ func TestOIDCLoginEnforcesEnrolledTOTPWithHttpOnlyChallengeCookie(t *testing.T) 
 
 func TestMFASetupRateLimitNoStoreHeadersAndRotationReportView(t *testing.T) {
 	_, _, db := newTenantHTTPTest(t)
-	if err := db.AutoMigrate(&models.AuthSession{}, &models.KnowledgeBaseMember{}, &models.SCIMUser{}, &models.AuthorizationRevision{}); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	if _, err := identity.BootstrapLocalAdmin(t.Context(), db, identity.BootstrapLocalAdminInput{
 		TenantID: "tenant-setup-rl", TenantName: "Setup RL Org",
 		Email: "setup-rl@local.test", Password: "InitPassword#2026!",

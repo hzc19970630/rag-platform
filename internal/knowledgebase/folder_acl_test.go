@@ -26,9 +26,6 @@ var _ = authz.Principal{}
 func seedFolderACLFixture(t *testing.T) (*Service, string, string, string) {
 	t.Helper()
 	service, db := newKBFixture(t)
-	if err := db.AutoMigrate(&models.Folder{}, &models.FolderACLEntry{}); err != nil {
-		t.Fatalf("migrate folder acl tables: %v", err)
-	}
 	now := time.Now().UTC()
 	parentID := "fld-root"
 	childID := "fld-child"
@@ -148,9 +145,6 @@ func TestFolderACLCRUDAndInheritance(t *testing.T) {
 
 func TestFolderACLOrgPrincipalsDepartmentAndGroup(t *testing.T) {
 	service, _ := newKBFixture(t)
-	if err := service.db.AutoMigrate(&models.Folder{}, &models.FolderACLEntry{}, &models.Department{}, &models.SCIMGroup{}); err != nil {
-		t.Fatalf("automigrate org principals: %v", err)
-	}
 	now := time.Now().UTC()
 	_ = service.db.Create(&models.Folder{
 		ID: "fld-org-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
@@ -314,9 +308,6 @@ func (r *recordingProjectionLifecycle) RebuildRelations(context.Context, string,
 
 func TestFolderACLPrefixBoundaryAndACLVersionInvalidation(t *testing.T) {
 	service, db := newKBFixture(t)
-	if err := db.AutoMigrate(&models.Folder{}, &models.FolderACLEntry{}); err != nil {
-		t.Fatalf("migrate folder acl tables: %v", err)
-	}
 	rec := &recordingProjectionLifecycle{}
 	service.SetProjectionLifecycle(rec)
 

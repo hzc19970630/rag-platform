@@ -285,7 +285,7 @@ func (r *Registry) ResolveVisionChain(ctx context.Context, tenantID, knowledgeBa
 	if strings.TrimSpace(setting.EffectiveModel) != "" && !IsOfflineOCRModel(setting.EffectiveModel) {
 		requested = append(requested, strings.TrimSpace(setting.EffectiveModel))
 	}
-	if r.db != nil && strings.TrimSpace(knowledgeBaseID) != "" && r.hasTable(r.db, &models.KnowledgeBase{}, "knowledge_bases") {
+	if r.db != nil && strings.TrimSpace(knowledgeBaseID) != "" {
 		var row models.KnowledgeBase
 		err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
 			Select("id", "ocr_fallback_models").
@@ -352,7 +352,7 @@ func (r *Registry) ResolveVisionChain(ctx context.Context, tenantID, knowledgeBa
 func (r *Registry) loadTenantEntriesBatch(ctx context.Context, tenantID string, names []string) (map[string]models.ModelCatalogEntry, map[string]models.ModelProvider, error) {
 	entriesByModel := make(map[string]models.ModelCatalogEntry, len(names))
 	providersByID := make(map[string]models.ModelProvider)
-	if r.db == nil || len(names) == 0 || !r.hasTable(r.db, &models.ModelCatalogEntry{}, "model_catalog_entries") {
+	if r.db == nil || len(names) == 0 {
 		return entriesByModel, providersByID, nil
 	}
 	var entries []models.ModelCatalogEntry
@@ -373,7 +373,7 @@ func (r *Registry) loadTenantEntriesBatch(ctx context.Context, tenantID string, 
 			providerIDs = append(providerIDs, entry.ProviderID)
 		}
 	}
-	if len(providerIDs) > 0 && r.hasTable(r.db, &models.ModelProvider{}, "model_providers") {
+	if len(providerIDs) > 0 {
 		var providers []models.ModelProvider
 		if err := tenantdb.MustScoped(r.db.WithContext(ctx), tenantID).
 			Where("id IN ?", providerIDs).
@@ -445,7 +445,7 @@ func (r *Registry) RecordFallbackAudit(ctx context.Context, tenantID, knowledgeB
 	if r.metrics != nil {
 		r.metrics.Inc("model_fallback_total", metrics.Labels("capability", capLabel, "reason", reasonLabel))
 	}
-	if r.db == nil || strings.TrimSpace(tenantID) == "" || !r.hasTable(r.db, &models.AuditLog{}, "audit_logs") {
+	if r.db == nil || strings.TrimSpace(tenantID) == "" {
 		return
 	}
 	resourceID := strings.TrimSpace(knowledgeBaseID)

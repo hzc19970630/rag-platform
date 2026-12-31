@@ -138,14 +138,6 @@ func TestSyncAndAsyncStreamingNeverPersistRejectedOrUnauthorizedDeltas(t *testin
 
 		t.Run("mid_flight_acl_revocation", func(t *testing.T) {
 			service, db, _, publisher := newAsyncFixture(t, "unused")
-			if err := db.AutoMigrate(
-				&models.Folder{}, &models.FolderACLEntry{},
-				&models.Department{}, &models.DepartmentMember{},
-				&models.SCIMGroup{}, &models.SCIMGroupMember{},
-				&models.Document{}, &models.DocumentVersion{}, &models.Chunk{}, &models.DocumentSourceACL{},
-			); err != nil {
-				t.Fatalf("migrate source acl tables: %v", err)
-			}
 			// Seed a non-owner member with live D4 source ACL access on doc-1/chunk-1.
 			if err := db.Create(&models.Membership{TenantID: "tenant-a", UserID: "user-b", Role: "member"}).Error; err != nil {
 				t.Fatalf("seed member: %v", err)

@@ -16,14 +16,7 @@ func TestDepartmentTreeAndGroupFolderACLInheritanceAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.AuthorizationRevision{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()
@@ -107,14 +100,7 @@ func TestDepartmentTreeDepth12InheritanceNotTruncatedByCasbin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.Department{}, &models.DepartmentMember{},
-		&models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.AuthorizationRevision{}, &models.AuditLog{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	now := time.Now().UTC()

@@ -5,7 +5,6 @@ package inboxlease
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -180,41 +179,7 @@ func createInbox(ctx context.Context, db *gorm.DB, tenantID *string, row *models
 	return inboxDB(db).WithContext(ctx).Create(row).Error
 }
 
-type parentTableCacheKey struct {
-	sqlDB *sql.DB
-	table string
-}
-
-var (
-	parentTableCacheMu sync.RWMutex
-	parentTableCache   = make(map[parentTableCacheKey]bool)
-)
-
-func hasParentTable(owner *gorm.DB, table string) bool {
-	sqlDB, err := owner.DB()
-	if err != nil || sqlDB == nil {
-		return owner.Migrator().HasTable(table)
-	}
-	key := parentTableCacheKey{sqlDB: sqlDB, table: table}
-	parentTableCacheMu.RLock()
-	exists, cached := parentTableCache[key]
-	parentTableCacheMu.RUnlock()
-	if cached {
-		return exists
-	}
-	exists = owner.Migrator().HasTable(table)
-	// Only cache positive table presence so migrations or late test AutoMigrate
-	// calls are never hidden by a stale negative cache entry.
-	if exists {
-		parentTableCacheMu.Lock()
-		if len(parentTableCache) > 256 {
-			clear(parentTableCache)
-		}
-		parentTableCache[key] = true
-		parentTableCacheMu.Unlock()
-	}
-	return exists
-}
+var parentRunTables = []string{"pipeline_runs", "projection_runs"}
 
 // resolveTenant maps an idempotency key back to the tenant of its owning run.
 // When ctx already carries a tenant (worker handlers running on the NOBYPASSRLS
@@ -231,20 +196,9 @@ func resolveTenant(ctx context.Context, db *gorm.DB, key string) (tenantID *stri
 		return nil, false, nil
 	}
 	if hasCtxTenant {
-		var presentTables []string
-		for _, table := range []string{"pipeline_runs", "projection_runs"} {
-			if hasParentTable(db, table) {
-				presentTables = append(presentTables, table)
-			}
-		}
-		if len(presentTables) == 0 {
-			t := ctxTenant
-			return &t, false, nil
-		}
-		checked = true
 		var resolved *string
 		txErr := tenantdb.InTx(ctx, db, ctxTenant, func(tx *gorm.DB) error {
-			for _, table := range presentTables {
+			for _, table := range parentRunTables {
 				var row struct{ TenantID string }
 				if err := tenantdb.MustScoped(tx, ctxTenant).Table(table).Select("tenant_id").Where("id = ?", runID).Limit(1).Scan(&row).Error; err != nil {
 					return fmt.Errorf("resolve inbox tenant from %s: %w", table, err)
@@ -258,7 +212,7 @@ func resolveTenant(ctx context.Context, db *gorm.DB, key string) (tenantID *stri
 			return nil
 		})
 		if txErr != nil {
-			return nil, checked, txErr
+			return nil, true, txErr
 		}
 		if resolved != nil {
 			return resolved, true, nil
@@ -268,11 +222,7 @@ func resolveTenant(ctx context.Context, db *gorm.DB, key string) (tenantID *stri
 	// pipeline_runs and projection_runs are tenant tables, but resolution is
 	// the deliberate cross-tenant lookup that precedes knowing the tenant.
 	owner := tenantdb.Unscoped(db, "inbox lease: resolve owning run tenant")
-	for _, table := range []string{"pipeline_runs", "projection_runs"} {
-		if !hasParentTable(owner, table) {
-			continue
-		}
-		checked = true
+	for _, table := range parentRunTables {
 		var row struct{ TenantID string }
 		if err := owner.WithContext(ctx).Table(table).Select("tenant_id").Where("id = ?", runID).Limit(1).Scan(&row).Error; err != nil {
 			return nil, true, fmt.Errorf("resolve inbox tenant from %s: %w", table, err)
@@ -282,7 +232,7 @@ func resolveTenant(ctx context.Context, db *gorm.DB, key string) (tenantID *stri
 			return &tenantID, true, nil
 		}
 	}
-	return nil, checked, nil
+	return nil, true, nil
 }
 
 func take(ctx context.Context, db *gorm.DB, key string, tenantID *string, lease Lease, now, until time.Time) (bool, error) {

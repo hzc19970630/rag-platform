@@ -109,9 +109,6 @@ func TestInvalidateKnowledgeBaseKeepsEpoch(t *testing.T) {
 
 func TestMarkDocumentStalePreservesActiveRunsAndMarksWikiAndGraphStale(t *testing.T) {
 	service, db := newProjectionViewsFixture(t)
-	if err := db.AutoMigrate(&models.GraphSnapshot{}, &models.GraphRelation{}, &models.GraphRelationSource{}); err != nil {
-		t.Fatalf("migrate graph tables: %v", err)
-	}
 	service.store = pgrelationstore.New(db)
 	ctx := context.Background()
 	now := time.Now().UTC()

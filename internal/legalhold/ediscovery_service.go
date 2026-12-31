@@ -408,7 +408,7 @@ func exportDigestAlgFromScope(scopeRaw string) string {
 // ExpireExports removes expired eDiscovery export bundles from object storage
 // and marks their DB rows EXPIRED.
 func (s *Service) ExpireExports(ctx context.Context, limit int) (int, error) {
-	if !s.hasTable(s.db, &s.hasExportsTable, &models.EDiscoveryExport{}) {
+	if s == nil || s.db == nil {
 		return 0, nil
 	}
 	if limit <= 0 {

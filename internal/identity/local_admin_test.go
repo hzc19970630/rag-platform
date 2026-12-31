@@ -20,15 +20,7 @@ func openLocalAdminTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{},
-		&models.User{},
-		&models.Membership{},
-		&models.AuthSession{},
-		&models.AuditLog{},
-		&models.AuthorizationRevision{},
-		&models.SCIMUser{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate: %v", err)
 	}
 	return db

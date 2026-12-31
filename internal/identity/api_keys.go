@@ -210,22 +210,20 @@ func (s *Service) AuthenticateAPIKey(ctx context.Context, rawKey string) (authz.
 	authSource := models.AuthSourceExternal
 	mustChangePassword := false
 	mfaEnabled := false
-	if s.hasUsers(ctx) {
-		var user models.User
-		if err := s.db.WithContext(ctx).Select("id, auth_source, must_change_password, mfa_enabled").First(&user, "id = ?", row.CreatedBy).Error; err == nil {
-			if user.AuthSource != "" {
-				authSource = user.AuthSource
-			}
-			mfaEnabled = user.MFAEnabled
-			if authSource == models.AuthSourceLocal {
-				if !s.LocalAdminEnabled() {
-					return authz.Principal{}, apperror.ErrUnauthenticated
-				}
-				mustChangePassword = user.MustChangePassword
-			}
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return authz.Principal{}, fmt.Errorf("load api key owner: %w", err)
+	var user models.User
+	if err := s.db.WithContext(ctx).Select("id, auth_source, must_change_password, mfa_enabled").First(&user, "id = ?", row.CreatedBy).Error; err == nil {
+		if user.AuthSource != "" {
+			authSource = user.AuthSource
 		}
+		mfaEnabled = user.MFAEnabled
+		if authSource == models.AuthSourceLocal {
+			if !s.LocalAdminEnabled() {
+				return authz.Principal{}, apperror.ErrUnauthenticated
+			}
+			mustChangePassword = user.MustChangePassword
+		}
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return authz.Principal{}, fmt.Errorf("load api key owner: %w", err)
 	}
 	now := s.currentTime()
 	if row.LastUsedAt == nil || now.Sub(*row.LastUsedAt) >= lastActivityWriteInterval {

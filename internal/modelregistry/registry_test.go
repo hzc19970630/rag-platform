@@ -28,7 +28,7 @@ func openRegistryTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}
-	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.ModelProvider{}, &models.ModelCatalogEntry{}, &models.AuditLog{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	return db

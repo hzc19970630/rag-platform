@@ -34,9 +34,6 @@ type ingestionFolderFixture struct {
 func newIngestionFolderFixture(t *testing.T) ingestionFolderFixture {
 	t.Helper()
 	service, db, objects := newReparseFixture(t)
-	if err := db.AutoMigrate(&models.Folder{}, &models.FolderACLEntry{}, &models.UploadSession{}, &models.User{}, &models.OcrCache{}); err != nil {
-		t.Fatalf("migrate folder acl tables: %v", err)
-	}
 	service.SetUploadSupport(UploadSupport{Multipart: newMemoryMultipart(objects), Direct: false, PartSize: 64})
 	service.SetTablehouse(&fakeTableReader{result: ColumnarTableResult{
 		MatchedRows: 1,

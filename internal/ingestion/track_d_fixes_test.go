@@ -76,9 +76,6 @@ func (o *readerSpyObjects) Open(ctx context.Context, key string) (io.ReadCloser,
 // create a new version (rollback) rather than returning the old cancelled version.
 func TestUploadRollbackToPreviousContentCreatesNewVersion(t *testing.T) {
 	service, db, _, principal := newUploadFixture(t, UploadSupport{})
-	if err := db.AutoMigrate(&models.Chunk{}, &models.EvidencePackage{}); err != nil {
-		t.Fatalf("migrate chunks/packages: %v", err)
-	}
 	ctx := context.Background()
 
 	v1, err := service.Upload(ctx, principal, UploadInput{

@@ -190,7 +190,7 @@ type ModelUsageSummaryReport struct {
 
 // ListBudgetPolicies returns every tenant and KB budget policy for tenantID.
 func (r *Registry) ListBudgetPolicies(ctx context.Context, tenantID string) ([]BudgetPolicy, error) {
-	if r.db == nil || !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+	if r.db == nil {
 		return []BudgetPolicy{}, nil
 	}
 	var rows []models.ModelBudgetPolicy
@@ -653,10 +653,6 @@ func (r *Registry) rollbackTenantStoreReservation(ctx context.Context, store Bud
 
 func (r *Registry) checkBudget(ctx context.Context, tenantID, knowledgeBaseID, operation, requestID, actorID string, reserve bool) (BudgetCheckResult, error) {
 	if r.db == nil || strings.TrimSpace(tenantID) == "" {
-		return BudgetCheckResult{Status: BudgetStatusOK}, nil
-	}
-	if !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") ||
-		!r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
 		return BudgetCheckResult{Status: BudgetStatusOK}, nil
 	}
 	kbID := strings.TrimSpace(knowledgeBaseID)
@@ -1339,7 +1335,7 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		r.addCounter("model_tokens_total", int64(completionTokens), metrics.Labels("operation", operation, "direction", "completion"))
 	}
 
-	if r.db == nil || !r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+	if r.db == nil {
 		if !input.KeepReservation && reqID != "" {
 			r.ReleaseBudgetReservation(ctx, tenantID, kbID, reqID)
 		}
@@ -1359,7 +1355,7 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		inputCost = entry.InputCostPerMillionUSD
 		outputCost = entry.OutputCostPerMillionUSD
 	}
-	if (inputCost == 0 && outputCost == 0 || providerName == "") && r.hasTable(r.db, &models.ModelCatalogEntry{}, "model_catalog_entries") {
+	if inputCost == 0 && outputCost == 0 || providerName == "" {
 		_ = tenantdb.InTx(ctx, r.db, tenantID, func(tx *gorm.DB) error {
 			var entry models.ModelCatalogEntry
 			if err := tenantdb.MustScoped(tx, tenantID).
@@ -1384,7 +1380,7 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 		})
 	}
 	estimatedCost := estimateCostUSD(promptTokens, completionTokens, inputCost, outputCost)
-	if inputCost == 0 && outputCost == 0 && totalTokens > 0 && r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+	if inputCost == 0 && outputCost == 0 && totalTokens > 0 {
 		r.warnIfUnpricedUnderCostBudget(ctx, tenantID, strings.TrimSpace(input.KnowledgeBaseID), modelName, operation, totalTokens)
 	}
 
@@ -1466,7 +1462,7 @@ func (r *Registry) hasCostBudgetPolicy(ctx context.Context, tenantID, kbID strin
 }
 
 func (r *Registry) loadBudgetPolicyFlags(ctx context.Context, tenantID, kbID string, now time.Time) (tenantFlags, kbFlags budgetPolicyFlags, ok bool) {
-	if r.db == nil || !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+	if r.db == nil {
 		return budgetPolicyFlags{}, budgetPolicyFlags{}, true
 	}
 	tenantKey := budgetReservationKey(tenantID, "")
@@ -1588,7 +1584,7 @@ func (r *Registry) invalidateBudgetPolicyFlagsCache(tenantID string) {
 }
 
 func (r *Registry) evaluatePostWriteWarnings(ctx context.Context, tenantID, kbID, operation, requestID, actorID string) {
-	if r.db == nil || !r.hasTable(r.db, &models.ModelBudgetPolicy{}, "model_budget_policies") {
+	if r.db == nil {
 		return
 	}
 	now := r.now().UTC()
@@ -1630,7 +1626,7 @@ func (r *Registry) UsageSummary(ctx context.Context, tenantID, knowledgeBaseID s
 		ByModel:         []ModelUsageSummary{},
 		BudgetStatuses:  []BudgetScopeStatus{},
 	}
-	if r.db == nil || !r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+	if r.db == nil {
 		return report, nil
 	}
 
@@ -1747,14 +1743,12 @@ func (r *Registry) UsageSummary(ctx context.Context, tenantID, knowledgeBaseID s
 			return fmt.Errorf("aggregate model usage by model: %w", err)
 		}
 
-		if r.hasTable(tx, &models.ModelBudgetPolicy{}, "model_budget_policies") {
-			pq := tenantdb.MustScoped(tx, tenantID).Model(&models.ModelBudgetPolicy{})
-			if filterKB != "" {
-				pq = pq.Where("knowledge_base_id IN ?", []string{"", filterKB})
-			}
-			if err := pq.Order("knowledge_base_id ASC, created_at ASC").Find(&policies).Error; err != nil {
-				return fmt.Errorf("load budget policies: %w", err)
-			}
+		pq := tenantdb.MustScoped(tx, tenantID).Model(&models.ModelBudgetPolicy{})
+		if filterKB != "" {
+			pq = pq.Where("knowledge_base_id IN ?", []string{"", filterKB})
+		}
+		if err := pq.Order("knowledge_base_id ASC, created_at ASC").Find(&policies).Error; err != nil {
+			return fmt.Errorf("load budget policies: %w", err)
 		}
 		if filterKB != "" {
 			for _, p := range policies {
@@ -1895,7 +1889,7 @@ func (r *Registry) UsageSummary(ctx context.Context, tenantID, knowledgeBaseID s
 // PurgeUsageEvents deletes at most one bounded batch of expired model usage rows
 // across all tenants during worker retention maintenance.
 func (r *Registry) PurgeUsageEvents(ctx context.Context, before time.Time, limit int) (int64, error) {
-	if r.db == nil || before.IsZero() || !r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+	if r.db == nil || before.IsZero() {
 		return 0, nil
 	}
 	if limit <= 0 {
@@ -2337,7 +2331,7 @@ func (r *Registry) clearBudgetReservations(ctx context.Context, tenantID, kbID s
 }
 
 func (r *Registry) recordBudgetAudit(ctx context.Context, tenantID, actorID, requestID, action string, allowed bool, alert BudgetAlert, operation string) {
-	if r.db == nil || !r.hasTable(r.db, &models.AuditLog{}, "audit_logs") {
+	if r.db == nil {
 		return
 	}
 	if strings.TrimSpace(actorID) == "" {
@@ -2578,7 +2572,7 @@ func sumPolicyUsage(tx *gorm.DB, tenantID, kbID string, dayStart, monthStart tim
 
 func (r *Registry) loadKnowledgeBaseNames(tx *gorm.DB, tenantID string) (map[string]string, error) {
 	names := map[string]string{}
-	if !r.hasTable(tx, &models.KnowledgeBase{}, "knowledge_bases") {
+	if tx == nil {
 		return names, nil
 	}
 	var rows []models.KnowledgeBase

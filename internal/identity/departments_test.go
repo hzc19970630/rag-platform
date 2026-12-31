@@ -20,14 +20,7 @@ func setupDepartmentFixture(t *testing.T) (*Service, *gorm.DB, *int) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(
-		&models.Tenant{}, &models.User{}, &models.Membership{},
-		&models.AuthSession{}, &models.APIKey{}, &models.AuditLog{},
-		&models.KnowledgeBase{}, &models.KnowledgeBaseMember{},
-		&models.Folder{}, &models.FolderACLEntry{},
-		&models.SCIMToken{}, &models.SCIMUser{}, &models.SCIMGroup{}, &models.SCIMGroupMember{},
-		&models.Department{}, &models.DepartmentMember{},
-	); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("automigrate departments: %v", err)
 	}
 	svc, err := NewService(db, AuthOptions{

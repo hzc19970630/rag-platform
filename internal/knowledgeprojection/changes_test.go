@@ -21,7 +21,7 @@ func newChangeFixture(t *testing.T) (*Service, *gorm.DB) {
 		t.Fatalf("test db handle: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
-	if err := db.AutoMigrate(&models.KnowledgeProjectionState{}, &models.ProjectionChange{}); err != nil {
+	if err := models.MigrateAllSQLite(db); err != nil {
 		t.Fatalf("migrate test db: %v", err)
 	}
 	return NewService(Options{DB: db}), db
