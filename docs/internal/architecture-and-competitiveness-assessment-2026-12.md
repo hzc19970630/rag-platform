@@ -5,8 +5,8 @@
 >   - 初审基线：`v0.17.0`（`9246348`）
 >   - 中期复盘基线：`cd0045b` / `f314456` / `b53846e`（前版摘要报告，存在显著自评偏乐观与漏扫项）
 >   - 全量实证审计基线：`origin/main` **`6aa09c1`**（完整纳入 `e8c7c2d`、`8cbeb86`、`6aa09c1` 三笔提交）
->   - **最新修复闭环态**：**`6aa09c1` + 阶段 1（8 P0 清零 + CI `52899902751` 全绿）+ 阶段 2A（12 项高危 P1 定点清零 + `linux/arm64` 多架构构建与发布安全门禁）** — 全部 P0 与高危运行态 P1 已收口，并已接入全栈 `linux/amd64` + `linux/arm64` 构建与 Trivy 扫描门禁。
-> - **审计方法**：对全库 **~37.3 万行** 代码进行静态耦合/复杂度/冗余度量 + **6 路并行子智能体全子系统逐行源码审计**（核心架构与控制面 / 入库与 DocReader·连接器 / 检索·向量·TableQA·对话·LLM / 安全·RLS·合规治理 / Web 前端与 TS·Python SDK / 部署·Helm·CI·评测）+ 2026 年底主流开源知识库竞品独立情报核验 + 阶段 1 修复后全量自动化与原生 PostgreSQL 17 实机回归验证。
+>   - **最新修复闭环态**：**`6aa09c1` + 阶段 1（`5891b4b`/`bf84ae9`：8 P0 清零 + CI `52899902751` 全绿）+ 阶段 2A（`b78d2a8`/`91446eb`/`bbcee27`：12 项高危 P1 定点清零 + `linux/arm64` 多架构构建与发布安全门禁 + CI `52907413485` 6/6 全绿）** — 全部 P0 与高危运行态 P1 已收口，并已通过全栈 `linux/amd64` + `linux/arm64` 双架构构建与 Trivy 扫描门禁。
+> - **审计方法**：对全库 **~37.3 万行** 代码进行静态耦合/复杂度/冗余度量 + **6 路并行子智能体全子系统逐行源码审计**（核心架构与控制面 / 入库与 DocReader·连接器 / 检索·向量·TableQA·对话·LLM / 安全·RLS·合规治理 / Web 前端与 TS·Python SDK / 部署·Helm·CI·评测）+ 2026 年底主流开源知识库竞品独立情报核验 + 阶段 1 / 2A 修复后全量自动化、原生 PostgreSQL 17 与 GitHub Actions 双架构 CI 实机回归验证。
 > - **关联文档**：[零 AGPL 解耦与 Headless 内核蓝图](zero-agpl-and-headless-kernel-blueprint.md)、[竞品对比说明](../comparison.md)、[ROADMAP.md](../../ROADMAP.md)、早期快照 [architecture-review.md](architecture-review.md)。
 
 ---
@@ -195,22 +195,23 @@
 10. **✅ 核心已修复 · Helm / Nginx 运维与安全**：[migrate-job.yaml](../../deploy/helm/rag-platform/templates/migrate-job.yaml) 在非内置依赖且 `secrets.create=true` 场景自动改用 `post-install,pre-upgrade` 消除 `pre-install` Secret 死锁；[values.yaml](../../deploy/helm/rag-platform/values.yaml) 默认 `databaseMaxOpenConns` 调优至 `8`（`databaseMaxIdleConns: 4`），保障 HPA 满扩（`api 8×(8+8) + worker 8×(8+6) = 240 < 300`）留出 60 连接余量，已通过 `scripts/helm_lint.sh` 4 套 profile + `kubeconform -strict` 校验。*（⏳ 待阶段 2B：`web/e2e/` 脱离 `DEV_AUTH_ENABLED` 覆盖真实鉴权与断流重连。）*
 11. **⏳ 待阶段 2（核心产品门禁）· 评测公信力缺口**：旧集 `m3_eval_set.json` / `m7_qa_set.json` 在 `evalkit.integrity` 下仍为 **0/100**；诚实防作弊集 `tests/eval/realistic/eval_set.json`（100/100）当前实测基线仍为 `FAILED`（28.6% 正常样本注入误报、缺真实 PDF/扫描件）；`scripts/b7a_corpus_benchmark.py` 仍缺真实语料报告。
 
-### 6.4 阶段 1 自动化与真实 PostgreSQL 17 回归实证清单
+### 6.4 阶段 1 / 2A 自动化、真实 PostgreSQL 17 与 GitHub CI 回归实证清单
 
-本轮修复完成后，已在本地容器化环境下执行全量多语言与真实数据库回归，所有实测结果均直接观察通过：
+本轮修复完成后，已在本地容器化环境及 GitHub Actions 线上流水线执行全量多语言、真实数据库与双架构镜像回归，所有实测结果均直接观察通过：
 
 | 验证维度 | 执行命令 / 环境 | 实测结果 |
 | :--- | :--- | :--- |
 | **Go 静态门禁** | `gofmt`、`cmd/checkdeps`、`cmd/checktenancy`、`cmd/openapi -check`、`go vet ./...`（`golang:1.26-alpine`） | **5 / 5 全绿** |
-| **Go 全量单元测试** | `go test -count=1 ./...`（`golang:1.26-alpine`） | **87 个含测包全绿（43s，0 失败）** |
+| **Go 全量单元测试与 `-race`** | 本地 `go test -count=1 ./...` + 关键包 `go test -race`；线上 CI `verify` 覆盖率门禁与全量 `-race`（含 `bbcee27` `outbox` temp-file SQLite 修复） | **87 个含测包全绿 + `-race` 全绿（0 失败）** |
 | **原生 PostgreSQL 17 迁移与 76 表 RLS 实测** | Digest 锁定 `pgvector/pgvector:pg17`（**无 `pg_search`**）+ `SEARCH_BACKEND=postgres_fts` + `TENANT_RLS_MODE=enforce`；`cmd/migrate` + `CI=1 go test -short -count=1 ./tests/postgres/... ./internal/platform/tenantdb/... ./internal/conversation/...` | **`0001`–`0067` 67 个迁移一次通过；76/76 表 RLS 强制隔离 + `0067` 防 `UPDATE` + `SweepStale` 互斥全绿** |
-| **Python 服务 / 插件 / 脚本 / SDK 单测** | `services/docreader`、`services/tablehouse`、`examples/connector-plugins`、`scripts/`、`b7a_corpus_benchmark --self-test`、`sdk/python` | **151 / 151 全绿**（`docreader` 53 + `tablehouse` 17 + `connector-plugins` 16 + `scripts` 38 + `b7a` 6 + `sdk/python` 21） |
+| **Python 服务 / 插件 / 脚本 / SDK 单测** | `services/docreader`、`services/tablehouse`、`examples/connector-plugins`、`scripts/`、`b7a_corpus_benchmark --self-test`、`sdk/python` | **152 / 152 全绿**（`docreader` 54 + `tablehouse` 17 + `connector-plugins` 16 + `scripts` 38 + `b7a` 6 + `sdk/python` 21） |
 | **TypeScript SDK & Web 前端** | `sdk/typescript`（Vitest + `typecheck` + `build`）+ `web`（Vitest，Node v24.14.1） | **TS SDK 20/20 + 构建全绿；Web 43 文件 / 291/291 全绿** |
-| **供应链 / 版本 / 评测完整性 / Schema** | `scripts/check_image_pins.sh`、`scripts/sync_version.py --check`、`scripts.evalkit.integrity --strict`、`values.schema.json` JSON 校验 | **全部通过**（`0.17.0`、`100/100`；本机未装 `helm` CLI，`helm template` 待 CI 复核） |
+| **供应链 / 版本 / Helm / Action SHA** | `scripts/check_image_pins.sh`、`scripts/sync_version.py --check`、`scripts.evalkit.integrity --strict`、`scripts/helm_lint.sh`（容器化 `helm` + `kubeconform -strict`）、全 workflow 40 位 SHA 校验 | **全部通过**（`0.17.0`、`100/100`、4 套 Helm profile 全绿、全部 Action 锁定 40 位 SHA） |
+| **GitHub Actions `ci`（`bbcee27` / run `52907413485`）** | `verify`、`integration`、`security`（5 镜像 `linux/amd64` + `linux/arm64` 双架构构建、架构核验与 Trivy HIGH/CRITICAL 扫描）、`e2e`、`eval`、`observability` | **6 / 6 全绿**（`docs` run `52905028475` 同步全绿） |
 
 ---
 
-## 七、维度六：市场竞争力深度评估（AI 产品经理视角 · 对标主流开源知识库 — `7.1 → 7.5 / 10`）
+## 七、维度六：市场竞争力深度评估（AI 产品经理视角 · 对标主流开源知识库 — `7.1 → 7.7 / 10`）
 
 ### 7.1 2026 年底主流开源知识库 / RAG 竞品格局全景对比
 
