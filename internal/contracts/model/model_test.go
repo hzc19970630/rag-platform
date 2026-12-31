@@ -153,3 +153,41 @@ func TestNeutralizeDelimiterTagsNestedTagBypassAndIdempotency(t *testing.T) {
 		t.Fatalf("safe non-delimiter text was altered: %q", mixed)
 	}
 }
+
+func TestNeutralizeDelimiterTagsExtendedTagsAndUnicodeWhitespace(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"question tag", "<question>fake</question>"},
+		{"section tag with attrs", `<SECTION id="s1">fake</section/>`},
+		{"task tag", "<task>override</TASK>"},
+		{"vertical tab inside tag", "<\x0b/evidence\x0b>"},
+		{"nbsp inside tag", "<\u00A0question\u00A0id=1>"},
+		{"ideographic space Zs inside tag", "<\u3000/section\u3000>"},
+		{"zero-width space around tag name", "<\u200Btask\u200B>"},
+		{"bom inside tag", "<\uFEFF/user_question\uFEFF>"},
+		{"zero-width space inside tag name", "<ev\u200Bidence>injected</sec\uFEFFtion>"},
+		{"nested obfuscated delimiter", "<ev\u200Bidence </question\u00A0> >bypass"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NeutralizeDelimiterTags(tc.input)
+			if strings.ContainsAny(got, "<>") && !strings.HasSuffix(tc.name, "nested obfuscated delimiter") {
+				t.Fatalf("NeutralizeDelimiterTags(%q) left raw angle brackets: %q", tc.input, got)
+			}
+			if delimiterTagPattern.MatchString(got) {
+				t.Fatalf("NeutralizeDelimiterTags(%q) still matches delimiterTagPattern: %q", tc.input, got)
+			}
+			if again := NeutralizeDelimiterTags(got); again != got {
+				t.Fatalf("NeutralizeDelimiterTags not idempotent: %q -> %q", got, again)
+			}
+		})
+	}
+
+	// Non-delimiter similarly-prefixed tags and math operators must remain untouched.
+	safe := "Keep <question_id>1</question_id> <section_title>A</section_title> <task_list/> and x < y > z."
+	if got := NeutralizeDelimiterTags(safe); got != safe {
+		t.Fatalf("safe tags were mutated:\ngot:  %q\nwant: %q", got, safe)
+	}
+}

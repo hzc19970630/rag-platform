@@ -246,6 +246,13 @@ func (s *Service) Create(ctx context.Context, principal authz.Principal, input C
 		if err != nil {
 			return models.KnowledgeBase{}, fmt.Errorf("encode preset chunking defaults: %w", err)
 		}
+		nextRetrieval, err := retrieval.ParseOverride(string(retrievalConfig))
+		if err != nil {
+			return models.KnowledgeBase{}, err
+		}
+		if _, err := s.checkRetrievalQualityGate(ctx, principal.TenantID, "", "{}", nextRetrieval); err != nil {
+			return models.KnowledgeBase{}, err
+		}
 		knowledgeBase.RetrievalConfig = string(retrievalConfig)
 		knowledgeBase.ChunkingConfig = string(chunkingConfig)
 		knowledgeBase.PresetName = manifest.Name
@@ -824,27 +831,37 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, id stri
 	if _, err := s.authorizedScope(ctx, principal, id, "delete"); err != nil {
 		return err
 	}
-	if s.legalHold != nil {
-		held, holdID, caseNumber, err := s.legalHold.CheckKnowledgeBaseHold(ctx, principal.TenantID, id)
-		if err != nil {
-			return err
-		}
-		if held {
-			s.legalHold.RecordBlockedKBDeletion(ctx, principal, id, holdID, caseNumber)
-			return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, holdID, caseNumber)
-		}
-	}
-	var abortUploads func(context.Context) error
+	var (
+		abortUploads func(context.Context) error
+		blockedHold  bool
+		blockedID    string
+		blockedCase  string
+	)
 	// The tenant lock is the same one uploads take, so an in-flight upload
 	// either commits before the delete (and is cascaded) or starts after it and
 	// fails authorization cleanly instead of hitting a foreign-key error.
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		abortUploads = nil
+		blockedHold = false
+		blockedID = ""
+		blockedCase = ""
 		if err := persistence.LockTenantXact(tx, principal.TenantID); err != nil {
 			return err
 		}
 		if err := persistence.LockKnowledgeBaseXact(tx, principal.TenantID, id); err != nil {
 			return err
+		}
+		if s.legalHold != nil {
+			held, holdID, caseNumber, err := s.legalHold.CheckKnowledgeBaseHold(tenantdb.WithTx(ctx, tx), principal.TenantID, id)
+			if err != nil {
+				return err
+			}
+			if held {
+				blockedHold = true
+				blockedID = holdID
+				blockedCase = caseNumber
+				return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, holdID, caseNumber)
+			}
 		}
 		if s.uploads != nil {
 			abortFn, err := s.uploads.CollectKnowledgeBaseUploadsTx(ctx, tx, principal.TenantID, id)
@@ -878,6 +895,9 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, id stri
 		return nil
 	})
 	if err != nil {
+		if blockedHold && s.legalHold != nil {
+			s.legalHold.RecordBlockedKBDeletion(ctx, principal, id, blockedID, blockedCase)
+		}
 		return err
 	}
 	bumpErr := s.authz.BumpRevision(ctx, principal.TenantID)

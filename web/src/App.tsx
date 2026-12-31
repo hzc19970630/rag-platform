@@ -185,7 +185,10 @@ export function App() {
   useEffect(() => registerAuthExpiredHandler(() => {
     if (queryClient.getQueryData(queryKeys.me) === undefined) return;
     queryClient.removeQueries({
-      predicate: (query) => query.queryKey[0] !== "auth",
+      predicate: (query) => {
+        const [root, sub] = query.queryKey;
+        return root !== "auth" || (sub !== "me" && sub !== "config");
+      },
     });
     void queryClient.resetQueries({ queryKey: queryKeys.me });
   }), []);

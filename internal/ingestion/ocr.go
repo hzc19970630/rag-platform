@@ -16,6 +16,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/hzc19970630/rag-platform/internal/platform/token"
 	"gorm.io/gorm"
 )
 
@@ -30,8 +31,9 @@ const (
 	visionModeDescribe      = "describe"
 	visionModeLayout        = "layout"
 
-	ocrMaxAttempts = 2
-	ocrRetryDelay  = 200 * time.Millisecond
+	ocrMaxAttempts          = 2
+	ocrRetryDelay           = 200 * time.Millisecond
+	ocrEstimatedImageTokens = 256
 )
 
 const (
@@ -473,9 +475,19 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		}
 		return OCRTranscript{SkipReason: OCRSkipError}, lastErr
 	}
+	promptTokens := response.PromptTokens
+	completionTokens := response.CompletionTokens
+	isOfflineOCR := modelregistry.IsOfflineOCRModel(usedModel)
+	if !isOfflineOCR && promptTokens <= 0 && completionTokens <= 0 {
+		promptTokens = token.Estimate(instruction + "\n" + query)
+		if len(page.Content) > 0 {
+			promptTokens += ocrEstimatedImageTokens
+		}
+		completionTokens = token.Estimate(response.Text)
+	}
 	if t.governance != nil {
 		provider := ""
-		if modelregistry.IsOfflineOCRModel(usedModel) {
+		if isOfflineOCR {
 			provider = "offline"
 		}
 		if recordErr := t.governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
@@ -484,8 +496,8 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 			Operation:        "ocr",
 			Model:            usedModel,
 			Provider:         provider,
-			PromptTokens:     response.PromptTokens,
-			CompletionTokens: response.CompletionTokens,
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
 			FallbackUsed:     usedModel != primaryModel && !offlineEquivalent(usedModel, primaryModel) || plan.PreFlightFrom != "",
 			PrimaryModel:     primaryModel,
 			RequestID:        ocrReqID,
@@ -497,7 +509,7 @@ func (t *visionOCRTranscriber) transcribe(ctx context.Context, tenantID, content
 		}
 	}
 	text := sanitizeOCRText(response.Text)
-	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, usedModel, usedPromptVersion, text, response.PromptTokens, response.CompletionTokens, opts.OverwriteCache); storeErr != nil {
+	if storeErr := t.store(ctx, tenantID, cacheHash, cachePage, usedModel, usedPromptVersion, text, promptTokens, completionTokens, opts.OverwriteCache); storeErr != nil {
 		if opts.OverwriteCache {
 			return OCRTranscript{}, fmt.Errorf("store retried ocr cache: %w", storeErr)
 		}

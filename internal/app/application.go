@@ -521,6 +521,8 @@ func openInfraDeps(startupCtx context.Context, cfg config.Config, recorder metri
 		return nil, fmt.Errorf("initialize identity: %w", err)
 	}
 	identityService.SetSecretCipher(credentialCipher)
+	identityService.SetMFARecoveryPeppers(cfg.Auth.MFARecoveryPepper, cfg.Auth.MFARecoveryPreviousPeppers)
+	complianceService.SetMFAFallbackDecryptor(identityService.DecryptMFAFallbackSecret)
 	if pubsubClient != nil {
 		identityService.SetRedisClient(pubsubClient)
 	}

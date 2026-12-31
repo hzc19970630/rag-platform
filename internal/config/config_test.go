@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 )
 
 func lookupFrom(env map[string]string) Lookup {
@@ -1335,14 +1337,92 @@ func TestLocalAdminConfigLoadAndValidation(t *testing.T) {
 		t.Fatalf("expected min length error, got: %v", err)
 	}
 
-	// adminctl component validates DB + enforce RLS admin URL.
+	// adminctl component validates DB, enforce RLS admin URL, compliance settings,
+	// and fails closed in production when AUDIT_HMAC_KEY is not set.
+	adminNoAuditKey := productionAPIEnv()
+	if err := LoadFrom(lookupFrom(adminNoAuditKey)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "AUDIT_HMAC_KEY") {
+		t.Fatalf("production adminctl without AUDIT_HMAC_KEY must fail closed, got: %v", err)
+	}
 	adminEnv := productionAPIEnv()
+	adminEnv["AUDIT_HMAC_KEY"] = "prod-adminctl-audit-hmac-secret-2026"
 	if err := LoadFrom(lookupFrom(adminEnv)).Validate("adminctl"); err != nil {
-		t.Fatalf("valid adminctl config rejected: %v", err)
+		t.Fatalf("valid adminctl config with AUDIT_HMAC_KEY rejected: %v", err)
+	}
+	// Production adminctl rejects repository-default AUDIT_HMAC_KEY and invalid compliance settings.
+	adminDefaultHMAC := productionAPIEnv()
+	adminDefaultHMAC["AUDIT_HMAC_KEY"] = "change-me-local-only"
+	if err := LoadFrom(lookupFrom(adminDefaultHMAC)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "AUDIT_HMAC_KEY") {
+		t.Fatalf("production adminctl with default AUDIT_HMAC_KEY must fail, got: %v", err)
+	}
+	// Production adminctl must NOT allow CRYPTO_SM2_PRIVATE_KEY alone to bypass AUDIT_HMAC_KEY
+	// (under either standard or sm profile), because per-row audit sealing requires AUDIT_HMAC_KEY.
+	_, sm2PrivHex, sm2PubHex, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair: %v", err)
+	}
+	for _, profile := range []string{"standard", "sm"} {
+		adminSM2Only := productionAPIEnv()
+		adminSM2Only["CRYPTO_PROFILE"] = profile
+		adminSM2Only["CRYPTO_SM2_PRIVATE_KEY"] = sm2PrivHex
+		adminSM2Only["CRYPTO_SM2_PUBLIC_KEY"] = sm2PubHex
+		if err := LoadFrom(lookupFrom(adminSM2Only)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "AUDIT_HMAC_KEY") {
+			t.Fatalf("production adminctl (%s profile) with only CRYPTO_SM2_PRIVATE_KEY must require AUDIT_HMAC_KEY, got: %v", profile, err)
+		}
+	}
+	// Production adminctl with SM profile + valid SM2 key + AUDIT_HMAC_KEY passes.
+	adminSMWithHMAC := productionAPIEnv()
+	adminSMWithHMAC["CRYPTO_PROFILE"] = "sm"
+	adminSMWithHMAC["CRYPTO_SM2_PRIVATE_KEY"] = sm2PrivHex
+	adminSMWithHMAC["CRYPTO_SM2_PUBLIC_KEY"] = sm2PubHex
+	adminSMWithHMAC["AUDIT_HMAC_KEY"] = "prod-adminctl-sm3-hmac-secret-2026"
+	if err := LoadFrom(lookupFrom(adminSMWithHMAC)).Validate("adminctl"); err != nil {
+		t.Fatalf("valid SM production adminctl config with AUDIT_HMAC_KEY rejected: %v", err)
+	}
+	// Development adminctl still passes without AUDIT_HMAC_KEY.
+	devAdmin := map[string]string{
+		"APP_ENV":      "development",
+		"DATABASE_URL": "postgres://user:pass@localhost:5432/rag",
+	}
+	if err := LoadFrom(lookupFrom(devAdmin)).Validate("adminctl"); err != nil {
+		t.Fatalf("development adminctl config rejected: %v", err)
 	}
 	delete(adminEnv, "ADMIN_DATABASE_URL")
 	if err := LoadFrom(lookupFrom(adminEnv)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "ADMIN_DATABASE_URL") {
 		t.Fatalf("expected ADMIN_DATABASE_URL error for adminctl in enforce mode, got: %v", err)
+	}
+}
+
+func TestMFARecoveryPepperConfigLoadAndValidation(t *testing.T) {
+	def := LoadFrom(lookupFrom(map[string]string{}))
+	if def.Auth.MFARecoveryPepper != "" || len(def.Auth.MFARecoveryPreviousPeppers) != 0 {
+		t.Fatalf("MFA recovery peppers must default to empty for backwards compatibility: %+v", def.Auth)
+	}
+
+	env := productionAPIEnv()
+	env["MFA_RECOVERY_PEPPER"] = "prod-mfa-recovery-pepper-v2"
+	env["MFA_RECOVERY_PREVIOUS_PEPPERS"] = "prod-mfa-recovery-pepper-v1, prod-legacy-pepper"
+	cfg := LoadFrom(lookupFrom(env))
+	if cfg.Auth.MFARecoveryPepper != "prod-mfa-recovery-pepper-v2" {
+		t.Fatalf("MFARecoveryPepper = %q", cfg.Auth.MFARecoveryPepper)
+	}
+	if len(cfg.Auth.MFARecoveryPreviousPeppers) != 2 ||
+		cfg.Auth.MFARecoveryPreviousPeppers[0] != "prod-mfa-recovery-pepper-v1" ||
+		cfg.Auth.MFARecoveryPreviousPeppers[1] != "prod-legacy-pepper" {
+		t.Fatalf("MFARecoveryPreviousPeppers = %#v", cfg.Auth.MFARecoveryPreviousPeppers)
+	}
+	if err := cfg.Validate("api"); err != nil {
+		t.Fatalf("valid MFA recovery pepper production config rejected: %v", err)
+	}
+
+	badActive := productionAPIEnv()
+	badActive["MFA_RECOVERY_PEPPER"] = "local-api-key-pepper-change-me"
+	if err := LoadFrom(lookupFrom(badActive)).Validate("api"); err == nil || !strings.Contains(err.Error(), "MFA_RECOVERY_PEPPER") {
+		t.Fatalf("expected repository default MFA_RECOVERY_PEPPER rejection, got %v", err)
+	}
+	badPrev := productionAPIEnv()
+	badPrev["MFA_RECOVERY_PREVIOUS_PEPPERS"] = "ok-old-pepper,change-me-local-only"
+	if err := LoadFrom(lookupFrom(badPrev)).Validate("api"); err == nil || !strings.Contains(err.Error(), "MFA_RECOVERY_PREVIOUS_PEPPERS") {
+		t.Fatalf("expected repository default MFA_RECOVERY_PREVIOUS_PEPPERS rejection, got %v", err)
 	}
 }
 

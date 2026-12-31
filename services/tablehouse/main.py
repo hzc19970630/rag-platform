@@ -53,6 +53,7 @@ SQL_MAX_CTES = max(1, _env_int("TABLEHOUSE_SQL_MAX_CTES", 6))
 SQL_MAX_SET_OPS = max(0, _env_int("TABLEHOUSE_SQL_MAX_SET_OPS", 4))
 SQL_MAX_GROUPING_SETS = max(1, _env_int("TABLEHOUSE_SQL_MAX_GROUPING_SETS", 8))
 SQL_MAX_SUBQUERIES = max(0, _env_int("TABLEHOUSE_SQL_MAX_SUBQUERIES", 1))
+SQL_MAX_WINDOW_EXPRS = max(1, _env_int("TABLEHOUSE_SQL_MAX_WINDOW_EXPRS", 8))
 SQL_MAX_STRING_AMP_OPS = max(1, _env_int("TABLEHOUSE_SQL_MAX_STRING_AMP_OPS", 64))
 SQL_MAX_CONCAT_ARGS = max(2, _env_int("TABLEHOUSE_SQL_MAX_CONCAT_ARGS", 128))
 SQL_MAX_CONCAT_REPEATS = max(1, _env_int("TABLEHOUSE_SQL_MAX_CONCAT_REPEATS", 2))
@@ -239,10 +240,28 @@ SQL_ALLOWED_FUNCS = frozenset({
     "lead",
     "first_value",
     "last_value",
-    "nth_value",
-    "percent_rank",
-    "cume_dist",
     "if",
+})
+
+# Strict allowlist for DuckDB WINDOW expressions (`class == "WINDOW"`).
+# Window aggregates such as STRING_AGG(...) OVER (), LIST(...) OVER (),
+# ARRAY_AGG(...) OVER (), JSON_GROUP_ARRAY(...) OVER (), HISTOGRAM(...) OVER (),
+# and BITSTRING_AGG(...) OVER () produce class="WINDOW" / type="WINDOW_AGGREGATE"
+# AST nodes rather than class="FUNCTION", so they must be explicitly allowlisted.
+SQL_ALLOWED_WINDOW_FUNCS = frozenset({
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
 })
 
 _PARSER_LOCK = threading.Lock()
@@ -263,16 +282,23 @@ def _s3_default_metadata(env=None):
     if mode == "sm4":
         # Application-level chunked SM4-GCM envelopes apply to Go-managed S3
         # objects; PyArrow/DuckDB Parquet range scans rely on bucket-level SM4
-        # SSE-KMS (when S3_SSE_KMS_KEY_ID is provided) or fall back explicitly
-        # to AES256 SSE-S3 so Parquet parts are never silently written unencrypted.
+        # SSE-KMS (S3_SSE_KMS_KEY_ID). In non-dev environments, fail closed
+        # instead of silently downgrading Parquet files to AES256 SSE-S3.
         key_id = (source.get("S3_SSE_KMS_KEY_ID") or "").strip()
         if key_id:
             return {
                 "x-amz-server-side-encryption": "aws:kms",
                 "x-amz-server-side-encryption-aws-kms-key-id": key_id,
             }
+        app_env = (source.get("APP_ENV") or "development").strip().lower()
+        if not _is_dev_or_test(app_env):
+            raise ValueError(
+                f"S3_SSE_MODE=sm4 requires S3_SSE_KMS_KEY_ID when APP_ENV={app_env!r}; "
+                "refusing to downgrade Parquet encryption to AES256 SSE-S3"
+            )
         _LOGGER.warning(
-            "S3_SSE_MODE=sm4 set without S3_SSE_KMS_KEY_ID; falling back to AES256 SSE-S3 for Parquet objects"
+            "S3_SSE_MODE=sm4 set without S3_SSE_KMS_KEY_ID in %s; falling back to AES256 SSE-S3 for Parquet objects",
+            app_env,
         )
         return {"x-amz-server-side-encryption": "AES256"}
     return None
@@ -289,13 +315,18 @@ def _build_s3_kwargs(env=None):
     source = os.environ if env is None else env
     app_env = (source.get("APP_ENV") or "development").strip().lower()
     is_non_dev = not _is_dev_or_test(app_env)
-    explicit_wi = (source.get("S3_USE_WORKLOAD_IDENTITY") or "").strip().lower() in ("1", "true", "yes", "on")
-    workload_identity = (
-        explicit_wi
-        or bool((source.get("AWS_WEB_IDENTITY_TOKEN_FILE") or "").strip())
-        or bool((source.get("AWS_ROLE_ARN") or "").strip())
+    raw_wi = (source.get("S3_USE_WORKLOAD_IDENTITY") or "").strip().lower()
+    explicit_wi = raw_wi in ("1", "true", "yes", "on")
+    explicit_wi_off = raw_wi in ("0", "false", "no", "off")
+    aws_wi_env = (
+        bool((source.get("AWS_WEB_IDENTITY_TOKEN_FILE") or "").strip())
         or bool((source.get("AWS_CONTAINER_CREDENTIALS_FULL_URI") or "").strip())
         or bool((source.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") or "").strip())
+    )
+    use_wi_creds = explicit_wi or (aws_wi_env and not explicit_wi_off)
+    workload_identity = (
+        use_wi_creds
+        or (bool((source.get("AWS_ROLE_ARN") or "").strip()) and not explicit_wi_off)
         or (
             bool((source.get("AWS_ACCESS_KEY_ID") or "").strip())
             and bool((source.get("AWS_SECRET_ACCESS_KEY") or "").strip())
@@ -303,7 +334,7 @@ def _build_s3_kwargs(env=None):
     )
     access_key = ""
     secret_key = ""
-    if not explicit_wi:
+    if not use_wi_creds:
         access_key = (source.get("S3_ACCESS_KEY") or source.get("MINIO_ROOT_USER") or "").strip()
         secret_key = (source.get("S3_SECRET_KEY") or source.get("MINIO_ROOT_PASSWORD") or "").strip()
     if not access_key and not secret_key and not is_non_dev and not workload_identity:
@@ -368,12 +399,20 @@ def _is_production():
     return not _is_dev_or_test(APP_ENV)
 
 
-def _validate_startup_config():
+def _validate_startup_config(env=None):
+    source = os.environ if env is None else env
     if _is_production():
         if not AUTH_TOKEN:
             raise SystemExit(f"TABLEHOUSE_AUTH_TOKEN is required when APP_ENV={APP_ENV!r}")
         if AUTH_TOKEN.strip().lower() in _REPO_DEFAULT_AUTH_TOKENS:
             raise SystemExit(f"TABLEHOUSE_AUTH_TOKEN must not use a repository default placeholder when APP_ENV={APP_ENV!r}")
+        sse_mode = (source.get("S3_SSE_MODE") or "none").strip().lower()
+        kms_key_id = (source.get("S3_SSE_KMS_KEY_ID") or "").strip()
+        if sse_mode == "sm4" and not kms_key_id:
+            raise SystemExit(
+                f"S3_SSE_MODE=sm4 requires S3_SSE_KMS_KEY_ID when APP_ENV={APP_ENV!r}; "
+                "refusing to downgrade Parquet encryption to AES256 SSE-S3"
+            )
 
 
 @app.middleware("http")
@@ -1512,6 +1551,7 @@ def _validate_string_amp_function(
             raise RequestError(400, "chained string amplification across CTEs is not allowed")
     if fn_name in ("concat", "concat_ws", "||"):
         args = _flatten_pipe_concat(node) if fn_name == "||" else children
+        sep_to_count = None
         if fn_name == "concat_ws":
             if not args:
                 raise RequestError(400, "concat_ws requires a separator argument")
@@ -1531,29 +1571,38 @@ def _validate_string_amp_function(
                     or len(arg_list) > SQL_MAX_CONCAT_REPEATS + 1
                 ):
                     raise RequestError(400, "amplified non-constant concat_ws separator is not allowed")
+                sep_to_count = sep
         else:
             arg_list = args
         if len(arg_list) > SQL_MAX_CONCAT_ARGS:
             raise RequestError(400, f"at most {SQL_MAX_CONCAT_ARGS} arguments are allowed in {fn_name}")
         # Allow legitimate wide concat_ws(' ', c1, c2, ..., cN) over distinct
         # columns (Go TableQA keyword search) while blocking exponential
-        # self-concatenation bombs like concat(x, x, x, x) or wrapper bypasses
-        # like concat(x, lower(x), upper(x), trim(x)).
+        # self-concatenation bombs like concat(x, x, x, x), wrapper bypasses
+        # like concat(x, lower(x), upper(x), trim(x)), and separator reuse
+        # bombs like concat_ws(a, a, a).
         seen_counts = {}
         col_counts = {}
-        for arg in arg_list:
-            fp = _expr_fingerprint(arg)
+
+        def _account_expr(expr_node, weight=1):
+            fp = _expr_fingerprint(expr_node)
             if fp is not None:
-                seen_counts[fp] = seen_counts.get(fp, 0) + 1
+                seen_counts[fp] = seen_counts.get(fp, 0) + weight
                 if seen_counts[fp] > SQL_MAX_CONCAT_REPEATS:
                     raise RequestError(400, f"repeated arguments in {fn_name} are not allowed")
             arg_refs = []
-            _collect_column_refs(arg, arg_refs)
+            _collect_column_refs(expr_node, arg_refs)
             for ref in arg_refs:
                 col_key = ref[-1]
-                col_counts[col_key] = col_counts.get(col_key, 0) + 1
+                col_counts[col_key] = col_counts.get(col_key, 0) + weight
                 if col_counts[col_key] > SQL_MAX_CONCAT_REPEATS:
                     raise RequestError(400, f"repeated column references in {fn_name} are not allowed")
+
+        if sep_to_count is not None:
+            sep_weight = max(1, len(arg_list) - 1)
+            _account_expr(sep_to_count, weight=sep_weight)
+        for arg in arg_list:
+            _account_expr(arg, weight=1)
     elif fn_name in ("replace", "regexp_replace"):
         if len(children) < 3:
             raise RequestError(400, f"{fn_name} requires pattern and replacement literals")
@@ -1734,6 +1783,7 @@ def _validate_ast_node(
             "set_ops": 0,
             "subqueries": 0,
             "str_amp_ops": 0,
+            "window_exprs": 0,
             "table_refs": {},
         }
     if scope_aliases is None:
@@ -2002,6 +2052,17 @@ def _validate_ast_node(
         fn = node.get("function") if isinstance(node.get("function"), dict) else {}
         fn_name = str(fn.get("function_name") or "").strip().lower() or "table_function"
         raise RequestError(400, f"disallowed table function: {fn_name}")
+    elif node.get("class") == "WINDOW":
+        fn_catalog = str(node.get("catalog") or "").strip().lower()
+        fn_schema = str(node.get("schema") or "").strip().lower()
+        fn_name = str(node.get("function_name") or "").strip().lower()
+        if fn_catalog or (fn_schema and fn_schema != "main"):
+            raise RequestError(400, f"disallowed window function schema: {fn_schema or fn_catalog}.{fn_name}")
+        if fn_name not in SQL_ALLOWED_WINDOW_FUNCS:
+            raise RequestError(400, f"disallowed window function: {fn_name}")
+        state["window_exprs"] += 1
+        if state["window_exprs"] > SQL_MAX_WINDOW_EXPRS:
+            raise RequestError(400, f"at most {SQL_MAX_WINDOW_EXPRS} window expressions are allowed")
     elif node_type == "FUNCTION" and node.get("class") == "FUNCTION":
         fn_catalog = str(node.get("catalog") or "").strip().lower()
         fn_schema = str(node.get("schema") or "").strip().lower()

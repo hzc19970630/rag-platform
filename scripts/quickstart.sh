@@ -54,9 +54,7 @@ echo "running migrations..."
 "${compose[@]}" run --rm --no-deps --build migrate
 
 echo "configuring RLS runtime roles..."
-RAG_APP_DB_PASSWORD="${RAG_APP_DB_PASSWORD:-change-me-app}" \
-  RAG_MAINTENANCE_DB_PASSWORD="${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}" \
-  ./scripts/m13_setup_rls_roles.sh
+./scripts/m13_setup_rls_roles.sh
 
 echo "running seed..."
 "${compose[@]}" run --rm --no-deps --build seed

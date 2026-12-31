@@ -541,3 +541,77 @@ func TestCancelAnswerConcurrentRaceAndCancelLocalHook(t *testing.T) {
 		t.Fatal("CancelLocal did not cancel subCtx and mark explicitCancel")
 	}
 }
+
+func TestCancelAsyncJobAtomicSingleTransactionRollsBackOnEventInsertFailure(t *testing.T) {
+	service, db, _, publisher := newAsyncFixture(t, "The answer is 42 [1].")
+	ctx := context.Background()
+	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "session"}
+	conv, err := service.CreateConversation(ctx, principal, CreateConversationInput{KnowledgeBaseID: "kb-a", Title: "atomic-cancel"})
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+	if _, err := service.PrepareAnswer(ctx, principal, AskInput{
+		ConversationID: conv.ID, Query: "What is the answer?", RequestID: "req-atomic-cancel",
+	}); err != nil {
+		t.Fatalf("PrepareAnswer: %v", err)
+	}
+	task := publisher.tasks[0]
+
+	// Inject a SQLite trigger that aborts inserting terminal stream_events to simulate
+	// a DB/crash failure between updating answer_jobs and writing terminal events.
+	if err := db.Exec(`
+		CREATE TRIGGER fail_cancel_event_insert
+		BEFORE INSERT ON stream_events
+		WHEN NEW.request_id = 'req-atomic-cancel' AND NEW.event_type = 'complete'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated crash before terminal complete event');
+		END;
+	`).Error; err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	if _, err := service.CancelAnswer(ctx, principal, "req-atomic-cancel"); err == nil {
+		t.Fatal("expected CancelAnswer to fail when terminal stream_events insert fails")
+	}
+
+	// Because CancelIfOwnedOrRunningWithTerminalEvents runs in ONE transaction,
+	// answer_jobs MUST roll back to QUEUED (never stranded as CANCELLED without EventComplete).
+	var job models.AnswerJob
+	if err := db.First(&job, "id = ?", task.JobID).Error; err != nil {
+		t.Fatalf("load job after rollback: %v", err)
+	}
+	if job.Status != AnswerJobQueued {
+		t.Fatalf("job status after failed atomic cancel = %q, want %q (must roll back)", job.Status, AnswerJobQueued)
+	}
+	var cancelEvents int64
+	if err := db.Model(&models.StreamEvent{}).
+		Where("request_id = ? AND event_type IN ?", "req-atomic-cancel", []string{EventError, EventComplete}).
+		Count(&cancelEvents).Error; err != nil {
+		t.Fatalf("count events after rollback: %v", err)
+	}
+	if cancelEvents != 0 {
+		t.Fatalf("expected 0 partial terminal events after rollback, got %d", cancelEvents)
+	}
+
+	// Drop trigger and retry CancelAnswer -> succeeds atomically with status=CANCELLED + both terminal events.
+	if err := db.Exec(`DROP TRIGGER fail_cancel_event_insert`).Error; err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	res, err := service.CancelAnswer(ctx, principal, "req-atomic-cancel")
+	if err != nil {
+		t.Fatalf("CancelAnswer retry after recovery: %v", err)
+	}
+	if res.Status != status.Cancelled || res.AlreadyTerminal {
+		t.Fatalf("unexpected retry cancel result: %+v", res)
+	}
+	if err := db.First(&job, "id = ?", task.JobID).Error; err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if job.Status != AnswerJobCancelled {
+		t.Fatalf("job status after retry = %q, want CANCELLED", job.Status)
+	}
+	events, err := service.ReplayEvents(ctx, principal, "req-atomic-cancel", 0)
+	if err != nil || len(events) < 2 || events[len(events)-2].Type != EventError || events[len(events)-1].Type != EventComplete {
+		t.Fatalf("expected atomic EventError + EventComplete, got events=%+v err=%v", events, err)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
 	"sync"
@@ -82,12 +83,14 @@ type mfaFailureEntry struct {
 }
 
 type mfaChallengeStore struct {
-	mu         sync.Mutex
-	redis      MFARedisClient
-	consumed   map[string]time.Time
-	failures   map[string]mfaFailureEntry
-	lastSweep  time.Time
-	maxEntries int
+	mu                      sync.Mutex
+	redis                   MFARedisClient
+	consumed                map[string]time.Time
+	failures                map[string]mfaFailureEntry
+	lastSweep               time.Time
+	maxEntries              int
+	recoveryPepper          string
+	recoveryPreviousPeppers []string
 }
 
 func newMFAChallengeStore() *mfaChallengeStore {
@@ -148,11 +151,11 @@ func (c *mfaChallengeStore) isAtCapacity(now time.Time) bool {
 	if c.redis != nil || c.maxEntries <= 0 {
 		return false
 	}
-	if len(c.consumed) < c.maxEntries {
+	if len(c.consumed) < c.maxEntries && len(c.failures) < c.maxEntries {
 		return false
 	}
 	c.pruneExpiredLocked(now)
-	return len(c.consumed) >= c.maxEntries
+	return len(c.consumed) >= c.maxEntries || len(c.failures) >= c.maxEntries
 }
 
 func (c *mfaChallengeStore) isConsumed(ctx context.Context, jti string, now time.Time) (bool, error) {
@@ -341,6 +344,43 @@ func (s *Service) SetSecretCipher(c SecretCipher) {
 	s.secretCipher = c
 }
 
+// SetMFARecoveryPeppers configures dedicated MFA recovery code peppers
+// decoupled from API_KEY_PEPPER. Passing an empty active pepper preserves
+// backwards-compatible fallback to API_KEY_PEPPER (and then the active JWT
+// signing key). Previous peppers are accepted for verification during rotation.
+func (s *Service) SetMFARecoveryPeppers(active string, previous []string) {
+	if s == nil {
+		return
+	}
+	if s.mfaChallenges == nil {
+		s.mfaChallenges = newMFAChallengeStore()
+	}
+	cleanedPrev := make([]string, 0, len(previous))
+	for _, raw := range previous {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			cleanedPrev = append(cleanedPrev, trimmed)
+		}
+	}
+	s.mfaChallenges.mu.Lock()
+	s.mfaChallenges.recoveryPepper = strings.TrimSpace(active)
+	s.mfaChallenges.recoveryPreviousPeppers = cleanedPrev
+	s.mfaChallenges.mu.Unlock()
+}
+
+// DecryptMFAFallbackSecret decrypts legacy pre-KMS fallback MFA secret
+// envelopes ("mfa-fallback-v1:" / "mfa-fallback-v2:") using the service's
+// signing-key-derived fallback cipher. Intended for wiring into
+// compliance.Service.SetMFAFallbackDecryptor during KMS credential rotation.
+func (s *Service) DecryptMFAFallbackSecret(ctx context.Context, ciphertext string) ([]byte, error) {
+	if s == nil || s.fallbackCipher == nil {
+		return nil, fmt.Errorf("fallback mfa cipher is not configured")
+	}
+	if !isFallbackMFACiphertext(ciphertext) {
+		return nil, fmt.Errorf("unsupported fallback mfa ciphertext prefix")
+	}
+	return s.fallbackCipher.DecryptContext(ctx, ciphertext)
+}
+
 func (s *Service) activeSecretCipher() (SecretCipher, error) {
 	if s == nil {
 		return nil, fmt.Errorf("identity service is nil")
@@ -436,6 +476,14 @@ func (s *Service) mfaSetupRequired(authSource string, mfaEnabled bool) bool {
 }
 
 func (s *Service) recoveryCodePepper() []byte {
+	if s != nil && s.mfaChallenges != nil {
+		s.mfaChallenges.mu.Lock()
+		explicit := s.mfaChallenges.recoveryPepper
+		s.mfaChallenges.mu.Unlock()
+		if explicit != "" {
+			return []byte(explicit)
+		}
+	}
 	if s != nil && strings.TrimSpace(s.cfg.APIKeyPepper) != "" {
 		return []byte(s.cfg.APIKeyPepper)
 	}
@@ -445,6 +493,72 @@ func (s *Service) recoveryCodePepper() []byte {
 		}
 	}
 	return []byte("rag-platform-mfa-recovery-pepper")
+}
+
+func (s *Service) recoveryCodeVerificationPeppers() [][]byte {
+	active := s.recoveryCodePepper()
+	var previous []string
+	if s != nil && s.mfaChallenges != nil {
+		s.mfaChallenges.mu.Lock()
+		if len(s.mfaChallenges.recoveryPreviousPeppers) > 0 {
+			previous = append([]string(nil), s.mfaChallenges.recoveryPreviousPeppers...)
+		}
+		s.mfaChallenges.mu.Unlock()
+	}
+	out := make([][]byte, 0, 1+len(previous))
+	seen := make(map[string]struct{}, 1+len(previous))
+	if len(active) > 0 {
+		out = append(out, active)
+		seen[string(active)] = struct{}{}
+	}
+	for _, prev := range previous {
+		if prev == "" {
+			continue
+		}
+		if _, dup := seen[prev]; dup {
+			continue
+		}
+		seen[prev] = struct{}{}
+		out = append(out, []byte(prev))
+	}
+	return out
+}
+
+func consumeRecoveryCodeWithPeppers(entries []recoveryCodeEntry, candidate string, peppers [][]byte) ([]recoveryCodeEntry, bool) {
+	var matchedRemaining []recoveryCodeEntry
+	matched := false
+	for _, pepper := range peppers {
+		if len(pepper) == 0 {
+			continue
+		}
+		remaining, ok := consumeRecoveryCode(entries, candidate, pepper)
+		if ok && !matched {
+			matchedRemaining = remaining
+			matched = true
+		}
+	}
+	if !matched {
+		return entries, false
+	}
+	return matchedRemaining, true
+}
+
+func (s *Service) scimUserDeactivatedTx(tx *gorm.DB, tenantID, userID string) (bool, error) {
+	if tx == nil || tenantID == "" || userID == "" {
+		return false, nil
+	}
+	if tx.Dialector.Name() != "postgres" && !s.hasSCIMUsersTable.Load() && !tx.Migrator().HasTable(&models.SCIMUser{}) {
+		return false, nil
+	}
+	var row models.SCIMUser
+	err := tx.Where("tenant_id = ? AND user_id = ?", tenantID, userID).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check scim user active state: %w", err)
+	}
+	return !row.Active, nil
 }
 
 func (s *Service) recordMFAAudit(tx *gorm.DB, tenantID, actorID, action string, allowed bool, reason, requestID, ipAddress, userAgent string) error {
@@ -825,7 +939,7 @@ func (s *Service) DisableMFA(ctx context.Context, principal authz.Principal, raw
 			if parseErr != nil {
 				return parseErr
 			}
-			if _, ok := consumeRecoveryCode(entries, code, s.recoveryCodePepper()); ok {
+			if _, ok := consumeRecoveryCodeWithPeppers(entries, code, s.recoveryCodeVerificationPeppers()); ok {
 				factor = "recovery_code"
 			}
 		}
@@ -1077,12 +1191,46 @@ func (s *Service) VerifyMFAChallenge(ctx context.Context, rawChallenge, rawCode,
 		if liveAuthSource == "" {
 			liveAuthSource = models.AuthSourceExternal
 		}
+		if liveAuthSource == models.AuthSourceLocal && !s.LocalAdminEnabled() {
+			staleChallenge = true
+			return apperror.ErrUnauthenticated
+		}
 		if !live.MFAEnabled || challengeInvalidatedByUserState(claims, liveAuthSource, live.PasswordUpdatedAt, live.MFAEnrolledAt) {
 			staleChallenge = true
 			return apperror.ErrUnauthenticated
 		}
 		if live.MFATOTPSecretCipher != user.MFATOTPSecretCipher {
+			return fmt.Errorf("%w: MFA secret changed concurrently; please retry", apperror.ErrConflict)
+		}
+
+		// Recheck challenge consumption/burn state and authorization membership
+		// inside the FOR UPDATE transaction to close concurrent TOCTOU windows.
+		consumedNow, recheckErr := s.mfaChallenges.isConsumed(ctx, claims.TokenID, now)
+		if recheckErr != nil {
+			return recheckErr
+		}
+		if consumedNow {
 			return apperror.ErrUnauthenticated
+		}
+		var liveMembership models.Membership
+		if err := tx.First(&liveMembership, "tenant_id = ? AND user_id = ?", claims.TenantID, user.ID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				staleChallenge = true
+				return apperror.ErrForbidden
+			}
+			return fmt.Errorf("reload membership for mfa verify: %w", err)
+		}
+		if liveAuthSource == models.AuthSourceLocal && liveMembership.Role != "owner" && liveMembership.Role != "admin" {
+			staleChallenge = true
+			return apperror.ErrForbidden
+		}
+		deactivatedNow, err := s.scimUserDeactivatedTx(tx, liveMembership.TenantID, user.ID)
+		if err != nil {
+			return err
+		}
+		if deactivatedNow {
+			staleChallenge = true
+			return apperror.ErrForbidden
 		}
 
 		factor := ""
@@ -1106,7 +1254,7 @@ func (s *Service) VerifyMFAChallenge(ctx context.Context, rawChallenge, rawCode,
 			if parseErr != nil {
 				return parseErr
 			}
-			remaining, ok := consumeRecoveryCode(entries, code, s.recoveryCodePepper())
+			remaining, ok := consumeRecoveryCodeWithPeppers(entries, code, s.recoveryCodeVerificationPeppers())
 			if !ok {
 				verifyFailed = true
 				return apperror.ErrUnauthenticated
@@ -1181,7 +1329,12 @@ func (s *Service) VerifyMFAChallenge(ctx context.Context, rawChallenge, rawCode,
 			_ = s.mfaChallenges.burn(ctx, claims.TokenID, claims.ExpiresAt, now)
 		}
 		if verifyFailed {
-			burned, _ := s.mfaChallenges.recordFailure(ctx, claims.TokenID, claims.ExpiresAt, now)
+			burned, recordErr := s.mfaChallenges.recordFailure(ctx, claims.TokenID, claims.ExpiresAt, now)
+			if recordErr != nil {
+				slog.Warn("mfa_challenge_record_failure_failed", "tenant_id", membership.TenantID, "user_id", user.ID, "error", recordErr)
+				_ = s.recordMFAAudit(s.db.WithContext(ctx), membership.TenantID, user.ID, "mfa_verify", false, "failure_tracking_error", "", ipAddress, userAgent)
+				return SessionResult{}, fmt.Errorf("record mfa challenge failure: %w", recordErr)
+			}
 			reason := "invalid_code"
 			if burned {
 				reason = "challenge_exhausted"

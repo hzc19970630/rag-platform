@@ -8,6 +8,7 @@ import {
   apiBlob,
   createUploadSession,
   devHeaders,
+  downloadDocument,
   fetchDocumentPageImage,
   getUploadSession,
   isSafeInlinePreviewMime,
@@ -617,17 +618,22 @@ describe("api client", () => {
     expect(events[1].data).toMatchObject({ code: "rate_limit_error", message: "too fast" });
   });
 
-  it("does not refresh, retry, or trigger authExpiredHandler on 401 from password/dev/MFA auth endpoints (including query strings)", async () => {
+  it("does not refresh, retry, or trigger authExpiredHandler on 401 from auth and credential-confirmation endpoints (including query strings)", async () => {
     const onExpired = vi.fn();
     const unregister = registerAuthExpiredHandler(onExpired);
     const noRefreshPaths = [
+      "/auth/refresh",
+      "/auth/ldap/login",
+      "/auth/local/login",
       "/auth/local/change-password",
       "/auth/dev-login",
+      "/auth/logout",
       "/auth/mfa/verify",
+      "/auth/mfa/verify?foo=1",
       "/auth/mfa/confirm",
       "/auth/mfa/disable",
       "/auth/mfa/recovery-codes/regenerate",
-      "/auth/local/change-password?foo=1",
+      "/auth/local/change-password?from=force",
     ];
     try {
       for (const path of noRefreshPaths) {
@@ -636,11 +642,103 @@ describe("api client", () => {
 
         await expect(api(path, { method: "POST" })).rejects.toBeInstanceOf(ApiError);
         expect(fetchMock).toHaveBeenCalledTimes(1);
-        expect(String(fetchMock.mock.calls[0][0])).not.toContain("/auth/refresh");
+        if (path !== "/auth/refresh") {
+          expect(String(fetchMock.mock.calls[0][0])).not.toContain("/auth/refresh");
+        }
         expect(onExpired).not.toHaveBeenCalled();
       }
     } finally {
       unregister();
     }
+  });
+
+  it("forwards AbortSignal in downloadDocument and skips triggering download when aborted mid-flight", async () => {
+    const controller = new AbortController();
+    let resolveBlob!: (blob: Blob) => void;
+    let blobRequested = false;
+    const fakeResponse = {
+      ok: true,
+      status: 200,
+      blob: () => {
+        blobRequested = true;
+        return new Promise<Blob>((resolve) => {
+          resolveBlob = resolve;
+        });
+      },
+    } as unknown as Response;
+    const fetchMock = vi.fn().mockResolvedValueOnce(fakeResponse);
+    vi.stubGlobal("fetch", fetchMock);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+    const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:aborted");
+
+    try {
+      const pending = downloadDocument("doc-1", "report.pdf", controller.signal);
+      await vi.waitFor(() => expect(blobRequested).toBe(true));
+      const sentSignal = (fetchMock.mock.calls[0][1] as RequestInit).signal;
+      expect(sentSignal).toBeInstanceOf(AbortSignal);
+      expect(sentSignal?.aborted).toBe(false);
+
+      controller.abort();
+      expect(sentSignal?.aborted).toBe(true);
+
+      resolveBlob(new Blob(["pdf"]));
+      await pending;
+      expect(clickSpy).not.toHaveBeenCalled();
+      expect(createUrlSpy).not.toHaveBeenCalled();
+    } finally {
+      clickSpy.mockRestore();
+      createUrlSpy.mockRestore();
+    }
+  });
+
+  it("validates Content-Type is text/event-stream in streamPost and streamGet, localizes message, preserves technical detail, and cancels non-SSE bodies", async () => {
+    const expectedLocalizedMessage = i18n.t("errors.codes.invalid_content_type");
+    for (const badContentType of ["text/html; charset=utf-8", "application/json", "", "text/event-stream, text/html"]) {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("<html>proxy login</html>"));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const headers = badContentType ? { "Content-Type": badContentType } : undefined;
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response(body, { status: 200, headers })));
+
+      const expectedDetail = badContentType
+        ? `expected text/event-stream, got ${badContentType}`
+        : "expected text/event-stream, got empty Content-Type";
+      await expect(
+        streamPost("/sessions/s1/messages", { query: "hi" }, () => undefined),
+      ).rejects.toMatchObject({
+        status: 200,
+        code: "invalid_content_type",
+        message: expectedLocalizedMessage,
+        detail: expectedDetail,
+      });
+      expect(cancelled).toBe(true);
+    }
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
+      new Response('{"error":"proxy"}', { status: 200, headers: { "Content-Type": "application/json" } }),
+    ));
+    await expect(streamGet("/requests/r1/events", () => undefined)).rejects.toMatchObject({
+      status: 200,
+      code: "invalid_content_type",
+      message: expectedLocalizedMessage,
+      detail: "expected text/event-stream, got application/json",
+    });
+
+    // Case-insensitive text/event-stream with parameters succeeds.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(
+      new Response('event: complete\ndata: {"sequence":1,"type":"complete","data":{"status":"COMPLETED"}}\n\n', {
+        status: 200,
+        headers: { "Content-Type": "TEXT/EVENT-STREAM; charset=utf-8" },
+      }),
+    ));
+    const events: StreamEvent[] = [];
+    await streamGet("/requests/r1/events", (ev) => events.push(ev));
+    expect(events).toHaveLength(1);
   });
 });

@@ -210,3 +210,50 @@ func TestCSRFSchemeEnforcementAndGlobalSecurityHeaders(t *testing.T) {
 		t.Fatalf("firstForwardedProto(ftp, https) = %q, want empty", got)
 	}
 }
+
+func TestMFAChallengeCookieRejectsCrossOriginWrite(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	cfg := config.Config{
+		AppEnv:       "production",
+		WebPublicURL: "https://app.example.com",
+	}
+	cfg.Auth.CookieName = "rag_session"
+	cfg.Auth.CookieSecure = true
+
+	router := NewRouter(cfg)
+	router.POST("/api/v1/auth/mfa/verify", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	cases := []struct {
+		name    string
+		origin  string
+		referer string
+		want    int
+	}{
+		{"sibling origin rejected", "https://sibling.example.com", "", http.StatusForbidden},
+		{"cross-site origin rejected", "https://evil.example", "", http.StatusForbidden},
+		{"cross-site referer rejected", "", "https://evil.example/login", http.StatusForbidden},
+		{"opaque origin rejected", "null", "", http.StatusForbidden},
+		{"http scheme downgrade rejected", "http://app.example.com", "", http.StatusForbidden},
+		{"same-origin allowed", "https://api.example.com", "", http.StatusNoContent},
+		{"configured web origin allowed", "https://app.example.com", "", http.StatusNoContent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "https://api.example.com/api/v1/auth/mfa/verify", nil)
+			req.Host = "api.example.com"
+			req.TLS = &tls.ConnectionState{}
+			req.AddCookie(&http.Cookie{Name: mfaChallengeCookie, Value: "challenge-jwt"})
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.referer != "" {
+				req.Header.Set("Referer", tc.referer)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("Origin=%q Referer=%q got %d, want %d: %s", tc.origin, tc.referer, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}

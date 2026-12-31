@@ -16,6 +16,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/identity"
 	"github.com/hzc19970630/rag-platform/internal/platform/cryptoagile"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -50,6 +51,10 @@ func main() {
 	cfg := config.Load()
 	if err := cfg.Validate("adminctl"); err != nil {
 		fmt.Fprintf(os.Stderr, "adminctl: configuration invalid: %v\n", err)
+		os.Exit(1)
+	}
+	if err := tenantdb.ConfigureRLSMode(cfg.TenantRLSMode); err != nil {
+		fmt.Fprintf(os.Stderr, "adminctl: rls mode configuration failed: %v\n", err)
 		os.Exit(1)
 	}
 	if err := configureAuditCrypto(cfg.Compliance); err != nil {

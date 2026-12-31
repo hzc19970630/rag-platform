@@ -865,3 +865,58 @@ func TestSetFolderACLSendsContractUserIDAndLoadIdentityHonors60sTTL(t *testing.T
 		t.Fatalf("expected /me refresh after 60s TTL, calls=%d tools=%v", meCalls, id3.AllowedMCPTools)
 	}
 }
+
+func TestStreamEventsFollowsWHATWGSingleLeadingSpaceStripping(t *testing.T) {
+	// Direct WHATWG EventSource field-value tests: strip at most ONE leading U+0020 space,
+	// preserving extra leading spaces, trailing spaces, and leading tabs.
+	for _, tc := range []struct {
+		line   string
+		want   string
+		wantOK bool
+	}{
+		{"data: hello", "hello", true},
+		{"data:   hello  ", "  hello  ", true},
+		{"data:hello ", "hello ", true},
+		{"data:\thello", "\thello", true},
+		{"data:", "", true},
+		{"data: ", "", true},
+		{"data:  ", " ", true},
+		{"data", "", true},
+		{"event: answer", "", false},
+	} {
+		got, ok := parseSSEDataLine(tc.line)
+		if ok != tc.wantOK || got != tc.want {
+			t.Fatalf("parseSSEDataLine(%q) = (%q, %v), want (%q, %v)", tc.line, got, ok, tc.want, tc.wantOK)
+		}
+	}
+
+	// End-to-end multi-line SSE stream with indented JSON and no-space data: line.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w,
+			"event: answer\n"+
+				"data: {\"request_id\":\"req-sse\",\"sequence\":1,\"type\":\"answer\",\n"+
+				"data:   \"data\":{\"content\":\"  spaced  \",\"status\":\"COMPLETED\"}}\n\n"+
+				"data:{\"request_id\":\"req-sse\",\"sequence\":2,\"type\":\"complete\",\"data\":{\"status\":\"COMPLETED\"}}\n\n",
+		)
+	}))
+	defer srv.Close()
+
+	client := newAPIClient(srv.URL+"/api/v1", "test-key", 5*time.Second)
+	var events []streamEvent
+	if err := client.streamEvents(context.Background(), http.MethodGet, "/events", nil, func(ev streamEvent) error {
+		events = append(events, ev)
+		return nil
+	}); err != nil {
+		t.Fatalf("streamEvents: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want 2: %+v", len(events), events)
+	}
+	if got := events[0].Data["content"]; got != "  spaced  " {
+		t.Fatalf("SSE content = %q, want %q", got, "  spaced  ")
+	}
+	if events[1].Type != "complete" || events[1].Sequence != 2 {
+		t.Fatalf("no-space data: event = %+v", events[1])
+	}
+}

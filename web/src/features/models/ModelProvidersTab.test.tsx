@@ -6,13 +6,14 @@ import i18n from "../../i18n";
 import {
   buildProviderRequest,
   deploymentCatalog,
+  draftFrom,
   ModelProvidersTab,
   visionModelCandidates,
   visionSelectionKey,
   visionUpdatePayloadFromKey,
   type Draft,
 } from "./ModelProvidersTab";
-import type { ModelCatalogEntry } from "../../api/types";
+import type { ModelCatalogEntry, ModelProvider } from "../../api/types";
 
 function catalogEntry(overrides: Partial<ModelCatalogEntry> = {}): ModelCatalogEntry {
   return {
@@ -39,6 +40,7 @@ function draft(overrides: Partial<Draft> = {}): Draft {
     apiKey: "",
     apiKeySet: true,
     healthUrl: "",
+    rerankProtocol: "",
     enabled: true,
     models: [{ model: "chat-a", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false }],
     ...overrides,
@@ -88,6 +90,36 @@ describe("buildProviderRequest", () => {
       models: [{ model: "rerank-a", displayName: "", capability: "rerank", version: "", dimension: 768, enabled: true, supportsTools: true, supportsVision: false }],
     }));
     expect(payload.models[0].dimension).toBe(0);
+    expect("rerank_protocol" in payload).toBe(false);
+  });
+
+  it("round-trips rerankProtocol from provider draft into PATCH request payload", () => {
+    const provider: ModelProvider = {
+      id: "prov-rerank",
+      name: "DashScope Rerank",
+      kind: "openai_compatible",
+      baseUrl: "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+      apiKeySet: true,
+      healthUrl: "",
+      rerankProtocol: "dashscope",
+      enabled: true,
+      createdAt: "2026-12-30T00:00:00Z",
+      updatedAt: "2026-12-30T00:00:00Z",
+      models: [
+        catalogEntry({
+          id: "m-rerank",
+          providerId: "prov-rerank",
+          provider: "DashScope Rerank",
+          model: "gte-rerank-v2",
+          capability: "rerank",
+          source: "provider",
+        }),
+      ],
+    };
+    const loadedDraft = draftFrom(provider);
+    expect(loadedDraft.rerankProtocol).toBe("dashscope");
+    const payload = buildProviderRequest(loadedDraft);
+    expect(payload.rerank_protocol).toBe("dashscope");
   });
 });
 
@@ -296,5 +328,72 @@ describe("ModelProvidersTab vision card", () => {
     );
 
     expect(await screen.findByText(i18n.t("admin.modelProviders.visionSourceOffline", { model: "offline:tesseract" }))).toBeInTheDocument();
+  });
+
+  it("preserves rerank_protocol in PATCH body when editing a rerank provider in the drawer", async () => {
+    const patchBodies: Array<Record<string, unknown>> = [];
+    const provider: ModelProvider = {
+      id: "prov-ds",
+      name: "DashScope Reranker",
+      kind: "openai_compatible",
+      baseUrl: "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank",
+      apiKeySet: true,
+      healthUrl: "",
+      rerankProtocol: "dashscope",
+      enabled: true,
+      createdAt: "2026-12-30T00:00:00Z",
+      updatedAt: "2026-12-30T00:00:00Z",
+      models: [
+        catalogEntry({
+          id: "m-ds",
+          providerId: "prov-ds",
+          provider: "DashScope Reranker",
+          model: "gte-rerank-v2",
+          capability: "rerank",
+          source: "provider",
+        }),
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/models/providers") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify({ items: [provider] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/providers/prov-ds") && init?.method === "PATCH") {
+        patchBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+        return new Response(JSON.stringify(provider), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/catalog")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.endsWith("/models/vision")) {
+        return new Response(JSON.stringify({
+          mode: "inherit", model: "", effectiveModel: "", effectiveSource: "none", deploymentModel: "",
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 404 });
+    }));
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <ModelProvidersTab active />
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+
+    const editBtn = await screen.findByRole("button", { name: new RegExp(i18n.t("admin.modelProviders.edit")) });
+    fireEvent.click(editBtn);
+
+    expect(await screen.findByLabelText(i18n.t("admin.modelProviders.rerankProtocol"))).toBeInTheDocument();
+    const saveButtons = screen.getAllByRole("button", { name: /保\s*存|Save/ });
+    // Drawer save button is the last Save button (vision card Save button is first).
+    fireEvent.click(saveButtons[saveButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(patchBodies).toHaveLength(1);
+    });
+    expect(patchBodies[0].rerank_protocol).toBe("dashscope");
   });
 });

@@ -273,4 +273,30 @@ describe("MarkdownAnswer", () => {
     fireEvent.click(citeButtons[0]);
     expect(onOpen).toHaveBeenCalledWith(citation1);
   });
+
+  it("renders pathological unmatched bracket/paren and citation prefixes in linear time without backtracking", () => {
+    const cases = [
+      "[".repeat(20000) + "](",
+      "[a](b".repeat(5000),
+      "[".repeat(20000) + "](https://example.com/ok)",
+      "[1".repeat(10000) + " 【2".repeat(5000) + " [1]",
+    ];
+
+    for (const payload of cases) {
+      const start = performance.now();
+      const { container, unmount } = render(
+        <MarkdownAnswer content={payload} citations={[citation1]} onOpen={vi.fn()} />,
+      );
+      const elapsedMs = performance.now() - start;
+      expect(elapsedMs).toBeLessThan(1000);
+      if (payload.includes("https://example.com/ok")) {
+        const link = container.querySelector("a.md-link");
+        expect(link).toHaveAttribute("href", "https://example.com/ok");
+      }
+      if (payload.endsWith(" [1]")) {
+        expect(screen.getByRole("button", { name: /^\[1\]$/ })).toBeInTheDocument();
+      }
+      unmount();
+    }
+  });
 });

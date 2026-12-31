@@ -2125,16 +2125,17 @@ type ModelCatalog struct {
 }
 
 type ModelProvider struct {
-	ID        string              `json:"id"`
-	Name      string              `json:"name"`
-	Kind      string              `json:"kind"`
-	BaseURL   string              `json:"baseUrl"`
-	APIKeySet bool                `json:"apiKeySet"`
-	HealthURL string              `json:"healthUrl"`
-	Enabled   bool                `json:"enabled"`
-	CreatedAt time.Time           `json:"createdAt"`
-	UpdatedAt time.Time           `json:"updatedAt"`
-	Models    []ModelCatalogEntry `json:"models"`
+	ID             string              `json:"id"`
+	Name           string              `json:"name"`
+	Kind           string              `json:"kind"`
+	BaseURL        string              `json:"baseUrl"`
+	APIKeySet      bool                `json:"apiKeySet"`
+	HealthURL      string              `json:"healthUrl"`
+	RerankProtocol string              `json:"rerankProtocol,omitempty"`
+	Enabled        bool                `json:"enabled"`
+	CreatedAt      time.Time           `json:"createdAt"`
+	UpdatedAt      time.Time           `json:"updatedAt"`
+	Models         []ModelCatalogEntry `json:"models"`
 }
 
 type ModelProviderList struct {
@@ -2157,13 +2158,14 @@ type ModelCatalogEntryRequest struct {
 // ModelProviderUpsertRequest is a whole-provider write: Models replaces the
 // entry list, and an absent api_key keeps the stored credential.
 type ModelProviderUpsertRequest struct {
-	Name      string                     `json:"name" binding:"required"`
-	Kind      string                     `json:"kind" binding:"required"`
-	BaseURL   string                     `json:"base_url" binding:"required"`
-	APIKey    *string                    `json:"api_key"`
-	HealthURL string                     `json:"health_url"`
-	Enabled   *bool                      `json:"enabled"`
-	Models    []ModelCatalogEntryRequest `json:"models"`
+	Name           string                     `json:"name" binding:"required"`
+	Kind           string                     `json:"kind" binding:"required"`
+	BaseURL        string                     `json:"base_url" binding:"required"`
+	APIKey         *string                    `json:"api_key"`
+	HealthURL      string                     `json:"health_url"`
+	RerankProtocol string                     `json:"rerank_protocol,omitempty"`
+	Enabled        *bool                      `json:"enabled"`
+	Models         []ModelCatalogEntryRequest `json:"models"`
 }
 
 type ModelProviderTestResult struct {

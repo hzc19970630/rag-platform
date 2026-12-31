@@ -433,7 +433,10 @@ export type ModelCatalog = Omit<DeepRequired<Schemas["ModelCatalog"]>, "items"> 
   items: ModelCatalogEntry[];
 };
 
-export type ModelProvider = Omit<DeepRequired<Schemas["ModelProvider"]>, "models"> & {
+export type ModelProvider = Omit<
+  WithOptional<DeepRequired<Schemas["ModelProvider"]>, "rerankProtocol">,
+  "models"
+> & {
   models: ModelCatalogEntry[];
 };
 

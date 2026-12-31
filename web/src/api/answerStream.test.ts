@@ -606,4 +606,51 @@ describe("streamAnswer", () => {
     expect(err).toBeInstanceOf(ApiError);
     expect((err as ApiError).status).toBe(404);
   });
+
+  it("fails fast without retrying when POST or reconnect replay returns non-SSE Content-Type (invalid_content_type)", async () => {
+    // 1) Initial POST returns 200 text/html (e.g. proxy login page) -> throws immediately without reconnect.
+    const postHtmlFetch = vi.fn().mockResolvedValueOnce(
+      new Response("<html><body>Sign in</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+    );
+    vi.stubGlobal("fetch", postHtmlFetch);
+
+    await expect(
+      streamAnswer({
+        conversationId: "conv-1",
+        query: "question",
+        requestId: "req-html-post",
+        signal: new AbortController().signal,
+        reconnectDelaysMs: [0, 0, 0, 0, 0],
+        onEvent: () => undefined,
+      }),
+    ).rejects.toMatchObject({ status: 200, code: "invalid_content_type" });
+    expect(postHtmlFetch).toHaveBeenCalledTimes(1);
+
+    // 2) Initial POST emits one event then ends; reconnect GET returns 200 text/html -> fails fast on first replay.
+    const replayHtmlFetch = vi
+      .fn()
+      .mockResolvedValueOnce(sseResponse([eventBlock(1, "status", { state: "RETRIEVING" })]))
+      .mockResolvedValueOnce(
+        new Response("<html><body>Proxy Error</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        }),
+      );
+    vi.stubGlobal("fetch", replayHtmlFetch);
+
+    await expect(
+      streamAnswer({
+        conversationId: "conv-1",
+        query: "question",
+        requestId: "req-html-replay",
+        signal: new AbortController().signal,
+        reconnectDelaysMs: [0, 0, 0, 0, 0],
+        onEvent: () => undefined,
+      }),
+    ).rejects.toMatchObject({ status: 200, code: "invalid_content_type" });
+    expect(replayHtmlFetch).toHaveBeenCalledTimes(2);
+  });
 });

@@ -36,6 +36,7 @@ export type Draft = {
   apiKey: string;
   apiKeySet: boolean;
   healthUrl: string;
+  rerankProtocol: string;
   enabled: boolean;
   models: DraftModel[];
 };
@@ -43,14 +44,15 @@ export type Draft = {
 function emptyDraft(): Draft {
   return {
     name: "", kind: "openai_compatible", baseUrl: "", apiKey: "", apiKeySet: false,
-    healthUrl: "", enabled: true, models: [{ model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0 }],
+    healthUrl: "", rerankProtocol: "", enabled: true, models: [{ model: "", displayName: "", capability: "chat", version: "", dimension: 0, enabled: true, supportsTools: true, supportsVision: false, inputCostPerMillionUsd: 0, outputCostPerMillionUsd: 0 }],
   };
 }
 
-function draftFrom(provider: ModelProvider): Draft {
+export function draftFrom(provider: ModelProvider): Draft {
   return {
     name: provider.name, kind: provider.kind === "ollama" ? "ollama" : "openai_compatible",
     baseUrl: provider.baseUrl, apiKey: "", apiKeySet: provider.apiKeySet, healthUrl: provider.healthUrl,
+    rerankProtocol: provider.rerankProtocol ?? "",
     enabled: provider.enabled,
     models: provider.models.map((entry) => ({
       model: entry.model, displayName: entry.displayName,
@@ -67,12 +69,14 @@ function draftFrom(provider: ModelProvider): Draft {
 // buildProviderRequest keeps the wire shape in one testable place: a blank key
 // means "keep the stored one", and only embedding entries carry a dimension.
 export function buildProviderRequest(draft: Draft): ModelProviderUpsertRequest {
+  const rerankProtocol = draft.rerankProtocol.trim();
   return {
     name: draft.name.trim(),
     kind: draft.kind,
     base_url: draft.baseUrl.trim(),
     api_key: draft.apiKey === "" ? undefined : draft.apiKey,
     health_url: draft.healthUrl.trim(),
+    ...(rerankProtocol ? { rerank_protocol: rerankProtocol } : {}),
     enabled: draft.enabled,
     models: draft.models
       .filter((entry) => entry.model.trim() !== "")
@@ -615,6 +619,26 @@ export function ModelProvidersTab({ active = true }: { active?: boolean } = {}) 
             <Typography.Text strong>{t("admin.modelProviders.healthUrl")}</Typography.Text>
             <Input value={draft.healthUrl} onChange={(event) => patchDraft({ healthUrl: event.target.value })} />
           </label>
+          {(draft.models.some((entry) => entry.capability === "rerank") || Boolean(draft.rerankProtocol)) && (
+            <label>
+              <Typography.Text strong>{t("admin.modelProviders.rerankProtocol")}</Typography.Text>
+              <Select
+                aria-label={t("admin.modelProviders.rerankProtocol")}
+                value={draft.rerankProtocol || "auto"}
+                style={{ width: "100%" }}
+                onChange={(value) => patchDraft({ rerankProtocol: value })}
+                options={[
+                  { value: "auto", label: t("admin.modelProviders.rerankProtocols.auto") },
+                  { value: "standard", label: t("admin.modelProviders.rerankProtocols.standard") },
+                  { value: "dashscope", label: t("admin.modelProviders.rerankProtocols.dashscope") },
+                  { value: "cohere_v2", label: t("admin.modelProviders.rerankProtocols.cohere_v2") },
+                  { value: "cohere_v1", label: t("admin.modelProviders.rerankProtocols.cohere_v1") },
+                  { value: "tei", label: t("admin.modelProviders.rerankProtocols.tei") },
+                ]}
+              />
+              <Typography.Text type="secondary">{t("admin.modelProviders.rerankProtocolHint")}</Typography.Text>
+            </label>
+          )}
           <Flex align="center" gap={8}>
             <Switch checked={draft.enabled} onChange={(checked) => patchDraft({ enabled: checked })} />
             <Typography.Text>{t("admin.modelProviders.enabled")}</Typography.Text>

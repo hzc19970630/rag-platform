@@ -374,6 +374,7 @@ func TestAdapterCacheKeyDistinguishesEndpointCapabilitiesAndCredentials(t *testi
 		{"BaseURL", func(r *modelregistry.ProviderRoute) { r.BaseURL = "https://b.example/v1" }},
 		{"HealthURL", func(r *modelregistry.ProviderRoute) { r.HealthURL = "https://b.example/health" }},
 		{"Kind", func(r *modelregistry.ProviderRoute) { r.Kind = modelregistry.ProviderKindOllama }},
+		{"RerankProtocol", func(r *modelregistry.ProviderRoute) { r.RerankProtocol = rerank.ProtocolTEI }},
 		{"SupportsTools", func(r *modelregistry.ProviderRoute) { r.SupportsTools = false }},
 		{"SupportsVision", func(r *modelregistry.ProviderRoute) { r.SupportsVision = true }},
 		{"APIKey", func(r *modelregistry.ProviderRoute) { r.APIKey = "sk-2" }},
@@ -665,5 +666,105 @@ func TestNewRerankerWiresProtocolFromConfigAndEnv(t *testing.T) {
 	}
 	if len(seenKeys) != 2 || seenKeys[0] != "texts" || seenKeys[1] != "texts" {
 		t.Fatalf("expected TEI texts payload in both calls, got %#v", seenKeys)
+	}
+}
+
+func TestRoutingRerankerPassesRerankProtocolAndHandlesReranksHealthURL(t *testing.T) {
+	var seenKeys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, ok := body["texts"]; ok {
+			seenKeys = append(seenKeys, "texts")
+		} else if _, ok := body["input"]; ok {
+			seenKeys = append(seenKeys, "input")
+		} else {
+			seenKeys = append(seenKeys, "documents")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `[{"index":0,"score":0.91}]`)
+	}))
+	defer server.Close()
+
+	routes := staticRoutes{
+		"tenant-tei-rerank": {
+			ProviderID:     "p-tei",
+			Kind:           modelregistry.ProviderKindOpenAICompatible,
+			BaseURL:        server.URL + "/rerank",
+			Model:          "tenant-tei-rerank",
+			Capability:     model.CapabilityRerank,
+			RerankProtocol: rerank.ProtocolTEI,
+			UpdatedAt:      time.Now(),
+		},
+	}
+	routed := newRoutingReranker(retrieval.NoopReranker{}, routes, 5*time.Second)
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-1")
+	scored, err := routed.(retrieval.ModelReranker).RerankWithModel(ctx, "tenant-tei-rerank", "q", []retrieval.Candidate{
+		{ChunkID: "c1", Content: "doc"},
+	})
+	if err != nil {
+		t.Fatalf("RerankWithModel TEI protocol: %v", err)
+	}
+	if len(scored) != 1 || scored[0].RerankScore == nil || *scored[0].RerankScore != 0.91 {
+		t.Fatalf("unexpected scored: %+v", scored)
+	}
+	if len(seenKeys) != 1 || seenKeys[0] != "texts" {
+		t.Fatalf("routingReranker did not pass RerankProtocol=tei to RemoteReranker, payloads=%v", seenKeys)
+	}
+	if got := defaultProviderHealthURL(modelregistry.ProviderRoute{
+		Kind: modelregistry.ProviderKindOpenAICompatible, Capability: model.CapabilityRerank,
+		BaseURL: "https://dashscope.aliyuncs.com/compatible-api/v1/reranks",
+	}); got != "https://dashscope.aliyuncs.com/compatible-api/v1/health" {
+		t.Fatalf("reranks health URL = %q", got)
+	}
+}
+
+type zeroUsageEmbedder struct{}
+
+func (zeroUsageEmbedder) Dimension() int { return 3 }
+func (zeroUsageEmbedder) Name() string   { return "remote-embed" }
+func (zeroUsageEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{0.1, 0.2, 0.3}
+	}
+	return out, nil
+}
+func (zeroUsageEmbedder) EmbedWithUsage(ctx context.Context, texts []string) ([][]float32, int, error) {
+	vecs, err := (zeroUsageEmbedder{}).Embed(ctx, texts)
+	return vecs, 0, err
+}
+
+type spyEmbedBudgetGovernance struct {
+	recorded []modelregistry.UsageRecordInput
+	released []string
+}
+
+func (s *spyEmbedBudgetGovernance) CheckBudget(_ context.Context, _, _, _, reqID, _ string) (modelregistry.BudgetCheckResult, error) {
+	return modelregistry.BudgetCheckResult{Status: modelregistry.BudgetStatusOK, ReservationID: reqID}, nil
+}
+func (s *spyEmbedBudgetGovernance) RecordUsage(_ context.Context, in modelregistry.UsageRecordInput) error {
+	s.recorded = append(s.recorded, in)
+	return nil
+}
+func (s *spyEmbedBudgetGovernance) ReleaseBudgetReservation(_ context.Context, _, _, reqID string) {
+	s.released = append(s.released, reqID)
+}
+
+func TestMeteredEmbedderFallsBackToTokenEstimateWhenProviderReturnsZeroUsage(t *testing.T) {
+	gov := &spyEmbedBudgetGovernance{}
+	metered := &meteredEmbedder{
+		inner:      zeroUsageEmbedder{},
+		governance: gov,
+		tenantID:   "tenant-1",
+		kbID:       "kb-1",
+		modelName:  "remote-embed",
+	}
+	vecs, err := metered.Embed(context.Background(), []string{"Enterprise RAG architecture overview", "Budget governance policy"})
+	if err != nil || len(vecs) != 2 {
+		t.Fatalf("Embed = (%d vecs, %v)", len(vecs), err)
+	}
+	if len(gov.recorded) != 1 || gov.recorded[0].PromptTokens <= 0 {
+		t.Fatalf("expected positive fallback token estimate when provider reports 0 usage, got %+v", gov.recorded)
 	}
 }

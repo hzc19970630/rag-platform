@@ -41,10 +41,10 @@ func TestChunkExpanderEnforcesFolderScope(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	ddl := []string{
-		`CREATE TABLE documents (id TEXT PRIMARY KEY, knowledge_base_id TEXT, folder_id TEXT, latest_version_id TEXT, deleted_at TEXT)`,
+		`CREATE TABLE documents (id TEXT PRIMARY KEY, knowledge_base_id TEXT, folder_id TEXT, latest_version_id TEXT, status TEXT NOT NULL DEFAULT 'EVIDENCE_READY', deleted_at TEXT)`,
 		`CREATE TABLE document_versions (id TEXT PRIMARY KEY, document_id TEXT)`,
 		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT, knowledge_base_id TEXT, document_version_id TEXT, parent_id TEXT, ordinal INTEGER, content TEXT, content_hash TEXT, heading_path TEXT, page_number INTEGER, source_path TEXT, status TEXT, current_revision INTEGER NOT NULL DEFAULT 1)`,
-		`INSERT INTO documents VALUES ('d-allowed', 'kb-a', 'fld-1', 'dv-allowed', NULL), ('d-denied', 'kb-a', 'fld-2', 'dv-denied', NULL)`,
+		`INSERT INTO documents (id, knowledge_base_id, folder_id, latest_version_id, status, deleted_at) VALUES ('d-allowed', 'kb-a', 'fld-1', 'dv-allowed', '` + status.EvidenceReady + `', NULL), ('d-denied', 'kb-a', 'fld-2', 'dv-denied', '` + status.EvidenceReady + `', NULL)`,
 		`INSERT INTO document_versions VALUES ('dv-allowed', 'd-allowed'), ('dv-denied', 'd-denied')`,
 		`INSERT INTO chunks (id, tenant_id, knowledge_base_id, document_version_id, parent_id, ordinal, content, content_hash, heading_path, page_number, source_path, status) VALUES
 			('p-allowed', 't1', 'kb-a', 'dv-allowed', NULL, 0, 'allowed parent', 'hp1', 'H', 1, 'a.md', '` + status.Parent + `'),

@@ -2,7 +2,7 @@
 # Fails when a container image reference is not pinned by digest. The digest is
 # the multi-arch index digest, so the same pin works on amd64 and arm64.
 # Pass --strict-no-agpl to additionally fail on AGPL-licensed image references
-# (paradedb/paradedb, pgsty/minio, minio/minio, minio/mc, bitnami/minio).
+# (paradedb/paradedb, pgsty/minio, minio/minio, minio/mc, bitnami/minio, grafana/grafana).
 set -euo pipefail
 
 strict_no_agpl=0
@@ -83,7 +83,9 @@ reject_agpl_image() {
     pgsty/minio:*|pgsty/minio@*|*/pgsty/minio:*|*/pgsty/minio@*|\
     minio/minio:*|minio/minio@*|*/minio/minio:*|*/minio/minio@*|\
     minio/mc:*|minio/mc@*|*/minio/mc:*|*/minio/mc@*|\
-    bitnami/minio:*|bitnami/minio@*|*/bitnami/minio:*|*/bitnami/minio@*)
+    bitnami/minio:*|bitnami/minio@*|*/bitnami/minio:*|*/bitnami/minio@*|\
+    grafana/grafana:*|grafana/grafana@*|*/grafana/grafana:*|*/grafana/grafana@*|\
+    grafana/grafana-oss:*|grafana/grafana-oss@*|*/grafana/grafana-oss:*|*/grafana/grafana-oss@*)
       printf 'AGPL license policy violation in %s: %s (--strict-no-agpl)\n' "$source" "$reference" >&2
       failures=1
       ;;

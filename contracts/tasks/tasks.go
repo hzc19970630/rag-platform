@@ -92,11 +92,11 @@ func (t Projection) QueueID() string {
 // task id, which makes redelivery idempotent without colliding on a
 // client-supplied request id.
 type Answer struct {
-	SchemaVersion   string `json:"schema_version"`
-	JobID           string `json:"job_id"`
-	TenantID        string `json:"tenant_id"`
-	SubjectID       string `json:"subject_id"`
-	ConversationID  string `json:"conversation_id"`
+	SchemaVersion   string   `json:"schema_version"`
+	JobID           string   `json:"job_id"`
+	TenantID        string   `json:"tenant_id"`
+	SubjectID       string   `json:"subject_id"`
+	ConversationID  string   `json:"conversation_id"`
 	RequestID       string   `json:"request_id"`
 	SessionOverride string   `json:"session_override,omitempty"`
 	TagIDs          []string `json:"tag_ids,omitempty"`

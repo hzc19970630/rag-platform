@@ -21,8 +21,8 @@ func ModelProvider(provider modelregistry.Provider) httpapi.ModelProvider {
 	}
 	return httpapi.ModelProvider{
 		ID: provider.ID, Name: provider.Name, Kind: provider.Kind, BaseURL: provider.BaseURL,
-		APIKeySet: provider.APIKeySet, HealthURL: provider.HealthURL, Enabled: provider.Enabled,
-		CreatedAt: provider.CreatedAt, UpdatedAt: provider.UpdatedAt, Models: models,
+		APIKeySet: provider.APIKeySet, HealthURL: provider.HealthURL, RerankProtocol: provider.RerankProtocol,
+		Enabled: provider.Enabled, CreatedAt: provider.CreatedAt, UpdatedAt: provider.UpdatedAt, Models: models,
 	}
 }
 
@@ -64,7 +64,7 @@ func ModelProviderInput(input httpapi.ModelProviderUpsertRequest) modelregistry.
 	}
 	return modelregistry.ProviderInput{
 		Name: input.Name, Kind: input.Kind, BaseURL: input.BaseURL, APIKey: input.APIKey,
-		HealthURL: input.HealthURL, Enabled: input.Enabled, Models: entries,
+		HealthURL: input.HealthURL, RerankProtocol: input.RerankProtocol, Enabled: input.Enabled, Models: entries,
 	}
 }
 

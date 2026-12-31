@@ -685,7 +685,7 @@ func buildOpenAIErrorResponseFromSpec(spec domainErrorSpec, err error) contract.
 		errType = "conflict_error"
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
-	case http.StatusRequestTimeout:
+	case http.StatusRequestTimeout, 499:
 		errType = "request_cancelled"
 	case http.StatusGatewayTimeout:
 		errType = "timeout_error"

@@ -11,7 +11,7 @@ Chart 按无状态与最小权限边界部署以下组件：
 | `api` | `8080`（HTTP/SSE）、`9091`（`/metrics`） | `startup`/`liveness`: `/healthz`；`readiness`: `/readyz` | UID `10001`、只读根文件系统、drop `ALL`、`preStop` 优雅摘流；`METRICS_ADDR=$(POD_IP):9091` |
 | `worker` | `8081`（探针）、`9091`（`/metrics`） | `startup`/`liveness`: `/healthz`；`readiness`: `/readyz` | UID `10001`、只读根文件系统、drop `ALL`、`WORKER_HEALTH_ADDR=$(POD_IP):8081` |
 | `docreader` | `50051`（gRPC）、`8080`（探针） | `startup`/`liveness`: `/healthz`；`readiness`: `/readyz` | UID `10001`、只读根文件系统、内存 `emptyDir` `/spool`；**零 Secret 注入、NetworkPolicy `egress: []` 零出站** |
-| `tablehouse` | `8088`（HTTP） | `startup`/`liveness`/`readiness`: `/healthz` | UID `10002`、只读根文件系统；仅注入 `S3_ACCESS_KEY`/`S3_SECRET_KEY`（无 DB/LLM 凭据） |
+| `tablehouse` | `8088`（HTTP） | `startup`/`liveness`: `/healthz`；`readiness`: `/readyz` | UID `10002`、只读根文件系统；仅注入 `S3_ACCESS_KEY`/`S3_SECRET_KEY`（开启 AWS Workload Identity 时省略）与 `TABLEHOUSE_AUTH_TOKEN`（无 DB/LLM 凭据） |
 | `web`（可选） | `8080`（Nginx SPA + `/api/` SSE 代理） | `liveness`/`readiness`: `/healthz` | `nginx-unprivileged` UID `101`、只读根文件系统、仅允许出站到 `api:8080` |
 
 关键生产护栏（`helm template` / `helm install` 渲染期 fail-fast）：
@@ -27,15 +27,20 @@ Chart 按无状态与最小权限边界部署以下组件：
 ```bash
 kubectl create namespace rag-platform
 
+# 注：APP_ENV=production 强制要求 JWT_SIGNING_KEYS（"kid:secret,..."，每个密钥 >=32 字节；
+# 生产拒绝单键 JWT_SIGNING_KEY）以及 app.tablehouse.enabled=true 时的 TABLEHOUSE_AUTH_TOKEN。
 kubectl create secret generic rag-platform-secrets -n rag-platform \
   --from-literal=DATABASE_URL='postgres://rag_app:<app-pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
   --from-literal=MAINTENANCE_DATABASE_URL='postgres://rag_maintenance:<maint-pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
   --from-literal=ADMIN_DATABASE_URL='postgres://rag_platform:<admin-pw>@pg-primary:5432,pg-standby:5432/rag_platform?sslmode=require&target_session_attrs=read-write' \
   --from-literal=S3_ACCESS_KEY='<s3-access-key>' \
   --from-literal=S3_SECRET_KEY='<s3-secret-key>' \
-  --from-literal=CONNECTOR_ENCRYPTION_KEY='<32-byte-base64-key>' \
-  --from-literal=JWT_SIGNING_KEY='<64-char-random-secret>' \
+  --from-literal=CONNECTOR_ENCRYPTION_KEYS='v1:<32-byte-base64-key>' \
+  --from-literal=CONNECTOR_ENCRYPTION_ACTIVE_KID='v1' \
+  --from-literal=JWT_SIGNING_KEYS='prod-v1:<64-char-random-secret>' \
+  --from-literal=JWT_ACTIVE_KID='prod-v1' \
   --from-literal=API_KEY_PEPPER='<64-char-random-secret>' \
+  --from-literal=TABLEHOUSE_AUTH_TOKEN='<64-char-random-secret>' \
   --from-literal=OIDC_CLIENT_SECRET='<oidc-client-secret>' \
   --from-literal=CHAT_API_KEY='<llm-api-key>' \
   --from-literal=EMBEDDING_API_KEY='<embedding-api-key>'

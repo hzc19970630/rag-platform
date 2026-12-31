@@ -128,6 +128,14 @@ type cancellableAnswerJobStore interface {
 	CancelNonTerminal(ctx context.Context, jobID, tenantID string, now time.Time) (bool, error)
 }
 
+// atomicCancelAnswerJobStore is an optional extension on AnswerJobStore that
+// transitions a non-terminal job to CANCELLED and appends both terminal
+// stream_events (EventError + EventComplete) inside a single database
+// transaction so a process crash can never strand SSE clients until tail_timeout.
+type atomicCancelAnswerJobStore interface {
+	CancelIfOwnedOrRunningWithTerminalEvents(ctx context.Context, jobID, tenantID, code, message string, now time.Time) (bool, error)
+}
+
 func newClaimToken(jobID string) (string, error) {
 	buf := make([]byte, 12)
 	if _, err := rand.Read(buf); err != nil {
@@ -434,12 +442,12 @@ type sweptTerminalRow struct {
 	NextSequence int
 }
 
-func buildTerminalFailStreamEvents(row sweptTerminalRow, code, message string, now time.Time) ([]models.StreamEvent, error) {
+func buildTerminalStreamEvents(row sweptTerminalRow, answerStatus, code, message string, now time.Time) ([]models.StreamEvent, error) {
 	errPayload, err := json.Marshal(map[string]any{"code": code, "message": message})
 	if err != nil {
 		return nil, fmt.Errorf("marshal terminal error event: %w", err)
 	}
-	completePayload, err := json.Marshal(map[string]any{"status": AnswerFailed, "code": code})
+	completePayload, err := json.Marshal(map[string]any{"status": answerStatus, "code": code})
 	if err != nil {
 		return nil, fmt.Errorf("marshal terminal complete event: %w", err)
 	}
@@ -466,6 +474,50 @@ func buildTerminalFailStreamEvents(row sweptTerminalRow, code, message string, n
 			CreatedAt: now,
 		},
 	}, nil
+}
+
+func buildTerminalFailStreamEvents(row sweptTerminalRow, code, message string, now time.Time) ([]models.StreamEvent, error) {
+	return buildTerminalStreamEvents(row, AnswerFailed, code, message, now)
+}
+
+// CancelIfOwnedOrRunningWithTerminalEvents atomically transitions a non-terminal
+// (QUEUED/PENDING/RUNNING) answer job to CANCELLED, clears lease ownership,
+// reserves 2 sequence numbers, and inserts both terminal stream_events
+// (EventError + EventComplete) in ONE single tenant transaction.
+func (s *PostgresAnswerJobStore) CancelIfOwnedOrRunningWithTerminalEvents(ctx context.Context, jobID, tenantID, code, message string, now time.Time) (bool, error) {
+	updated := false
+	err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		var row sweptTerminalRow
+		if err := tx.Raw(`
+			UPDATE answer_jobs
+			SET status = ?, error_code = ?, lease_owner = '', lease_until = NULL,
+			    next_sequence = next_sequence + 2, updated_at = ?
+			WHERE id = ? AND tenant_id = ?
+			  AND status NOT IN (?, ?, ?, ?)
+			RETURNING id, tenant_id, user_id, request_id, next_sequence`,
+			AnswerJobCancelled, code, now,
+			jobID, tenantID,
+			AnswerJobCompleted, AnswerJobFailed, AnswerJobCancelled, AnswerTimedOut,
+		).Scan(&row).Error; err != nil {
+			return fmt.Errorf("cancel answer job %s: %w", jobID, err)
+		}
+		if row.ID == "" {
+			return nil
+		}
+		events, err := buildTerminalStreamEvents(row, AnswerCancelled, code, message, now)
+		if err != nil {
+			return err
+		}
+		if err := tx.Create(&events).Error; err != nil {
+			return fmt.Errorf("insert cancelled answer terminal events %s: %w", jobID, err)
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return updated, nil
 }
 
 // SweepStaleWithTerminalEvents atomically locks expired RUNNING answer jobs,

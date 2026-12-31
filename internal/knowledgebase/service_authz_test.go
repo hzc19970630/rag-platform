@@ -12,6 +12,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -254,29 +255,55 @@ func TestDeleteKnowledgeBase(t *testing.T) {
 }
 
 type stubKBLegalHold struct {
-	held     bool
-	recorded int
+	db                *gorm.DB
+	held              bool
+	recorded          int
+	checkHadTx        bool
+	recordHadTx       bool
+	recordWriteFailed error
 }
 
-func (s *stubKBLegalHold) CheckKnowledgeBaseHold(_ context.Context, _, _ string) (bool, string, string, error) {
+func (s *stubKBLegalHold) CheckKnowledgeBaseHold(ctx context.Context, _, _ string) (bool, string, string, error) {
+	s.checkHadTx = tenantdb.TxFrom(ctx) != nil
 	return s.held, "lh-kb", "CASE-KB-1", nil
 }
 
-func (s *stubKBLegalHold) RecordBlockedKBDeletion(_ context.Context, _ authz.Principal, _, _, _ string) {
+func (s *stubKBLegalHold) RecordBlockedKBDeletion(ctx context.Context, principal authz.Principal, kbID, holdID, caseNumber string) {
 	s.recorded++
+	s.recordHadTx = tenantdb.TxFrom(ctx) != nil
+	if s.db != nil {
+		// Write on the 1-connection SQLite handle to prove RecordBlockedKBDeletion
+		// runs AFTER InTx finishes (zero connection-pool self-deadlock!).
+		s.recordWriteFailed = s.db.WithContext(ctx).Create(&models.AuditLog{
+			TenantID: principal.TenantID, ActorID: principal.SubjectID, Action: "delete_blocked_legal_hold",
+			ResourceType: "knowledge_base", ResourceID: kbID, Allowed: false,
+			Reason: "hold=" + holdID + ";case=" + caseNumber,
+		}).Error
+	}
 }
 
 func TestDeleteKnowledgeBaseBlockedByLegalHold(t *testing.T) {
 	service, db := newKBFixture(t)
 	ctx := context.Background()
-	checker := &stubKBLegalHold{held: true}
+	checker := &stubKBLegalHold{db: db, held: true}
 	service.SetLegalHoldChecker(checker)
 
 	if err := service.Delete(ctx, ownerA(), "kb-a"); !errors.Is(err, apperror.ErrLegalHoldActive) {
 		t.Fatalf("Delete under hold = %v, want ErrLegalHoldActive", err)
 	}
-	if checker.recorded != 1 {
-		t.Fatalf("expected 1 blocked audit recorded, got %d", checker.recorded)
+	if !checker.checkHadTx {
+		t.Fatal("CheckKnowledgeBaseHold must run INSIDE tenantdb.InTx (after LockKnowledgeBaseXact) via tenantdb.WithTx")
+	}
+	if checker.recordHadTx {
+		t.Fatal("RecordBlockedKBDeletion must run AFTER tenantdb.InTx returns to avoid pool self-deadlock")
+	}
+	if checker.recorded != 1 || checker.recordWriteFailed != nil {
+		t.Fatalf("expected 1 blocked audit recorded cleanly, got count=%d writeErr=%v", checker.recorded, checker.recordWriteFailed)
+	}
+	var auditCount int64
+	db.Model(&models.AuditLog{}).Where("tenant_id = ? AND action = ?", "tenant-a", "delete_blocked_legal_hold").Count(&auditCount)
+	if auditCount != 1 {
+		t.Fatalf("expected blocked deletion audit persisted outside rolled-back tx, got %d", auditCount)
 	}
 	var count int64
 	if err := db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb-a").Count(&count).Error; err != nil || count != 1 {

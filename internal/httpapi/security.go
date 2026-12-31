@@ -39,7 +39,7 @@ func securityHeadersMiddleware() gin.HandlerFunc {
 // not CSRF-able because browsers never attach those credentials automatically.
 func csrfProtection(cfg config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if isSafeMethod(c.Request.Method) || !hasSessionCookie(c, cfg) || requestOriginAllowed(c, cfg) {
+		if isSafeMethod(c.Request.Method) || !(hasSessionCookie(c, cfg) || hasMFAChallengeCookie(c)) || requestOriginAllowed(c, cfg) {
 			c.Next()
 			return
 		}
@@ -63,6 +63,11 @@ func hasSessionCookie(c *gin.Context, cfg config.Config) bool {
 	}
 	value, err := c.Cookie(name)
 	return err == nil && value != ""
+}
+
+func hasMFAChallengeCookie(c *gin.Context) bool {
+	value, err := c.Cookie(mfaChallengeCookie)
+	return err == nil && strings.TrimSpace(value) != ""
 }
 
 // requestOriginAllowed compares the Origin header, falling back to Referer,

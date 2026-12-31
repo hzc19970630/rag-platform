@@ -64,7 +64,15 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 			return fmt.Errorf("load source object: %w", err)
 		}
 	}
-	source := SourceObject{SchemaVersion: SchemaSourceObject, Envelope: Envelope{SchemaVersion: SchemaSourceObject, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID, DocumentID: version.DocumentID, DocumentVersionID: version.ID, ContentHash: version.ContentHash}, ObjectKey: version.SourceObjectKey, Filename: filenameFromKey(version.SourceObjectKey), MimeType: w.mimeForFilename(version.SourceObjectKey), SizeBytes: version.SizeBytes}
+	sourceFilename := strings.TrimSpace(version.Filename)
+	if sourceFilename == "" {
+		sourceFilename = filenameFromKey(version.SourceObjectKey)
+	}
+	sourceMime := strings.TrimSpace(version.MimeType)
+	if sourceMime == "" {
+		sourceMime = w.mimeForFilename(sourceFilename)
+	}
+	source := SourceObject{SchemaVersion: SchemaSourceObject, Envelope: Envelope{SchemaVersion: SchemaSourceObject, TenantID: version.TenantID, KnowledgeBaseID: version.KnowledgeBaseID, DocumentID: version.DocumentID, DocumentVersionID: version.ID, ContentHash: version.ContentHash}, ObjectKey: version.SourceObjectKey, Filename: sourceFilename, MimeType: sourceMime, SizeBytes: version.SizeBytes}
 	parseStarted := time.Now()
 	var result ParseResult
 	materialized := map[string]TableMaterializeResult{}
@@ -170,6 +178,9 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 	}
 	w.recordParseMetrics(source, result, err, time.Since(parseStarted))
 	if err != nil {
+		if apperror.IsTerminal(err) {
+			return err
+		}
 		return fmt.Errorf("parser_error: %w", err)
 	}
 	slog.Info("document_parsed", "document_version_id", version.ID, "parser_version", result.ParserVersion,
@@ -231,11 +242,16 @@ func (w *PipelineWorker) parse(ctx context.Context, task Task) error {
 	})
 }
 
-// rowForwarder sends parser row batches to the columnar store. A rejected
-// sheet is recorded and skipped without failing the document; a transport
-// failure returns an error so the parse stage retries and clears the copy.
+// rowForwarder sends parser row batches to the columnar store. When ingest DLP
+// is active, non-empty header and row cells are screened/masked before
+// persistence and any DLP block clears already-written batches for the version
+// before failing terminally (returning a retryable error if cleanup fails so
+// blocked Parquet data is never stranded). A rejected sheet is recorded and
+// skipped without failing the document; a transport failure returns an error
+// so the parse stage retries and clears the copy.
 func (w *PipelineWorker) rowForwarder(ctx context.Context, target TableMaterializeTarget, results map[string]TableMaterializeResult) func(TableRowBatch) error {
 	failed := map[string]bool{}
+	wroteAny := false
 	return func(batch TableRowBatch) error {
 		sheet := batch.Sheet
 		if sheet == "" {
@@ -244,6 +260,85 @@ func (w *PipelineWorker) rowForwarder(ctx context.Context, target TableMateriali
 		if failed[sheet] {
 			return nil
 		}
+		if w.dlp != nil && (len(batch.Rows) > 0 || len(batch.Header) > 0) {
+			type cellPos struct {
+				isHeader bool
+				row      int
+				col      int
+			}
+			var (
+				positions []cellPos
+				rawCells  []string
+			)
+			for cIdx, col := range batch.Header {
+				if strings.TrimSpace(col) == "" {
+					continue
+				}
+				positions = append(positions, cellPos{isHeader: true, col: cIdx})
+				rawCells = append(rawCells, col)
+			}
+			for rIdx, row := range batch.Rows {
+				for cIdx, cell := range row {
+					if strings.TrimSpace(cell) == "" {
+						continue
+					}
+					positions = append(positions, cellPos{row: rIdx, col: cIdx})
+					rawCells = append(rawCells, cell)
+				}
+			}
+			if len(rawCells) > 0 {
+				cleanedCells, _, dlpErr := w.dlp.ProcessIngestBlocks(ctx, target.TenantID, target.KnowledgeBaseID, "system", target.DocumentID, rawCells)
+				if dlpErr != nil {
+					if errors.Is(dlpErr, apperror.ErrDLPBlocked) {
+						if wroteAny && w.materializer != nil {
+							clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+							defer cancel()
+							if clearErr := w.materializer.ClearVersion(clearCtx, target); clearErr != nil {
+								slog.Warn("table_materialize_dlp_clear_failed",
+									"tenant_id", target.TenantID,
+									"document_id", target.DocumentID,
+									"document_version_id", target.VersionID,
+									"error", clearErr,
+								)
+								return fmt.Errorf("clear tablehouse after dlp block: %w", clearErr)
+							}
+						}
+						return apperror.Terminalf(apperror.CodeDLPBlocked, "%s", dlpErr.Error())
+					}
+					return fmt.Errorf("apply dlp on table rows: %w", dlpErr)
+				}
+				var (
+					maskedHeader []string
+					maskedRows   [][]string
+				)
+				for i, pos := range positions {
+					if i >= len(cleanedCells) {
+						break
+					}
+					if pos.isHeader {
+						if maskedHeader == nil {
+							maskedHeader = append([]string(nil), batch.Header...)
+						}
+						maskedHeader[pos.col] = cleanedCells[i]
+					} else {
+						if maskedRows == nil {
+							maskedRows = make([][]string, len(batch.Rows))
+							for rIdx, row := range batch.Rows {
+								maskedRows[rIdx] = append([]string(nil), row...)
+							}
+						}
+						maskedRows[pos.row][pos.col] = cleanedCells[i]
+					}
+				}
+				if maskedHeader != nil {
+					batch.Header = maskedHeader
+				}
+				if maskedRows != nil {
+					batch.Rows = maskedRows
+				}
+			}
+		}
+		wroteAny = true
 		started := time.Now()
 		result, err := w.materializer.WriteBatch(ctx, target, batch)
 		status := "ok"
@@ -297,28 +392,102 @@ func (w *PipelineWorker) normalize(ctx context.Context, task Task) error {
 			blocks = append(blocks, block)
 		}
 	}
-	if w.dlp != nil && len(blocks) > 0 {
-		rawTexts := make([]string, len(blocks))
+	if w.dlp != nil && (len(blocks) > 0 || len(normalized.Sheets) > 0) {
+		type dlpFieldKind uint8
+		const (
+			dlpBlockText dlpFieldKind = iota
+			dlpBlockTableHeader
+			dlpSheetHeader
+			dlpSheetSampleRow
+		)
+		type dlpFieldPos struct {
+			kind      dlpFieldKind
+			parentIdx int
+			itemIdx   int
+		}
+		var (
+			positions []dlpFieldPos
+			rawTexts  []string
+		)
 		for i := range blocks {
-			rawTexts[i] = blocks[i].Text
-		}
-		cleanedTexts, _, dlpErr := w.dlp.ProcessIngestBlocks(ctx, version.TenantID, version.KnowledgeBaseID, "system", version.DocumentID, rawTexts)
-		if dlpErr != nil {
-			if errors.Is(dlpErr, apperror.ErrDLPBlocked) {
-				return apperror.Terminalf(apperror.CodeDLPBlocked, "%s", dlpErr.Error())
-			}
-			return fmt.Errorf("apply dlp on ingest: %w", dlpErr)
-		}
-		filtered := blocks[:0]
-		for i, block := range blocks {
-			if i < len(cleanedTexts) {
-				block.Text = cleanedTexts[i]
-			}
-			if block.Text != "" {
-				filtered = append(filtered, block)
+			positions = append(positions, dlpFieldPos{kind: dlpBlockText, parentIdx: i})
+			rawTexts = append(rawTexts, blocks[i].Text)
+			if blocks[i].Table != nil {
+				for cIdx, col := range blocks[i].Table.Header {
+					if strings.TrimSpace(col) == "" {
+						continue
+					}
+					positions = append(positions, dlpFieldPos{kind: dlpBlockTableHeader, parentIdx: i, itemIdx: cIdx})
+					rawTexts = append(rawTexts, col)
+				}
 			}
 		}
-		blocks = filtered
+		for j := range normalized.Sheets {
+			for cIdx, col := range normalized.Sheets[j].Header {
+				if strings.TrimSpace(col) == "" {
+					continue
+				}
+				positions = append(positions, dlpFieldPos{kind: dlpSheetHeader, parentIdx: j, itemIdx: cIdx})
+				rawTexts = append(rawTexts, col)
+			}
+			for rIdx, sample := range normalized.Sheets[j].SampleRows {
+				if strings.TrimSpace(sample) == "" {
+					continue
+				}
+				positions = append(positions, dlpFieldPos{kind: dlpSheetSampleRow, parentIdx: j, itemIdx: rIdx})
+				rawTexts = append(rawTexts, sample)
+			}
+		}
+		if len(rawTexts) > 0 {
+			cleanedTexts, _, dlpErr := w.dlp.ProcessIngestBlocks(ctx, version.TenantID, version.KnowledgeBaseID, "system", version.DocumentID, rawTexts)
+			if dlpErr != nil {
+				if errors.Is(dlpErr, apperror.ErrDLPBlocked) {
+					if w.materializer != nil && len(normalized.Materialize) > 0 {
+						clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+						defer cancel()
+						target := TableMaterializeTarget{
+							TenantID:        version.TenantID,
+							KnowledgeBaseID: version.KnowledgeBaseID,
+							DocumentID:      version.DocumentID,
+							VersionID:       version.ID,
+						}
+						if clearErr := w.materializer.ClearVersion(clearCtx, target); clearErr != nil {
+							slog.Warn("normalize_dlp_tablehouse_clear_failed",
+								"tenant_id", version.TenantID,
+								"document_id", version.DocumentID,
+								"document_version_id", version.ID,
+								"error", clearErr,
+							)
+							return fmt.Errorf("clear tablehouse after dlp block: %w", clearErr)
+						}
+					}
+					return apperror.Terminalf(apperror.CodeDLPBlocked, "%s", dlpErr.Error())
+				}
+				return fmt.Errorf("apply dlp on ingest: %w", dlpErr)
+			}
+			for i, pos := range positions {
+				if i >= len(cleanedTexts) {
+					break
+				}
+				switch pos.kind {
+				case dlpBlockText:
+					blocks[pos.parentIdx].Text = cleanedTexts[i]
+				case dlpBlockTableHeader:
+					blocks[pos.parentIdx].Table.Header[pos.itemIdx] = cleanedTexts[i]
+				case dlpSheetHeader:
+					normalized.Sheets[pos.parentIdx].Header[pos.itemIdx] = cleanedTexts[i]
+				case dlpSheetSampleRow:
+					normalized.Sheets[pos.parentIdx].SampleRows[pos.itemIdx] = cleanedTexts[i]
+				}
+			}
+			filtered := blocks[:0]
+			for _, block := range blocks {
+				if block.Text != "" {
+					filtered = append(filtered, block)
+				}
+			}
+			blocks = filtered
+		}
 	}
 	if len(blocks) == 0 {
 		return apperror.Terminalf("empty_document", "normalized document has no text")

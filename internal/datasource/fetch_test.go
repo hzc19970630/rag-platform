@@ -368,3 +368,82 @@ func TestFetcherLimitersMapIsBounded(t *testing.T) {
 		t.Fatalf("Fetcher.limiters grew unbounded: len=%d, want <= 8", size)
 	}
 }
+
+func TestSSRFGuardFailsClosedIfAnyDNSRecordIsBlocked(t *testing.T) {
+	// Start a local listener so a naive loop that skips a blocked record would
+	// actually succeed in dialing the second valid record (proving the bypass).
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split listen addr: %v", err)
+	}
+
+	dialer := &net.Dialer{Timeout: time.Second}
+	ctx := context.Background()
+
+	// 1. allowPrivate=true MUST STILL fail closed if ANY DNS record is a cloud
+	//    metadata IP — regardless of whether it is first or second in the answer.
+	for _, tc := range []struct {
+		name string
+		ips  []net.IPAddr
+	}{
+		{"metadata_first", []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}, {IP: net.ParseIP("127.0.0.1")}}},
+		{"metadata_second", []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}, {IP: net.ParseIP("169.254.169.254")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := &ssrfGuard{
+				allowPrivate: true,
+				lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
+					return tc.ips, nil
+				},
+			}
+			conn, dialErr := guard.dialContext(dialer)(ctx, "tcp", net.JoinHostPort("dual-record.example", port))
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("%s unexpectedly dialed past a blocked metadata record", tc.name)
+			}
+			if dialErr == nil || !strings.Contains(dialErr.Error(), "metadata") {
+				t.Fatalf("%s err = %v, want cloud metadata security rejection", tc.name, dialErr)
+			}
+		})
+	}
+
+	// 2. allowPrivate=false MUST fail closed if ANY DNS record is private/reserved.
+	for _, tc := range []struct {
+		name string
+		ips  []net.IPAddr
+	}{
+		{"private_first", []net.IPAddr{{IP: net.ParseIP("10.0.0.1")}, {IP: net.ParseIP("93.184.216.34")}}},
+		{"private_second", []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}, {IP: net.ParseIP("10.0.0.1")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := &ssrfGuard{
+				allowPrivate: false,
+				lookupIP: func(context.Context, string) ([]net.IPAddr, error) {
+					return tc.ips, nil
+				},
+			}
+			conn, dialErr := guard.dialContext(dialer)(ctx, "tcp", net.JoinHostPort("mixed-private.example", port))
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("%s unexpectedly dialed past a private record", tc.name)
+			}
+			if dialErr == nil || !strings.Contains(dialErr.Error(), "private or reserved") {
+				t.Fatalf("%s err = %v, want private/reserved security rejection", tc.name, dialErr)
+			}
+		})
+	}
+}

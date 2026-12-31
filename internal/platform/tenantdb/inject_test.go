@@ -1058,3 +1058,71 @@ func TestInjectTenantWritePreservesErrMissingWhereClause(t *testing.T) {
 		}
 	})
 }
+
+func TestParseTableHeadCommentCommaBypassClosed(t *testing.T) {
+	cases := []struct {
+		raw       string
+		wantBase  string
+		wantAlias string
+		wantCat   string
+		wantQual  string
+	}{
+		{
+			raw:       `/* a, b */ chunks c`,
+			wantBase:  "chunks",
+			wantAlias: "c",
+			wantCat:   "chunks",
+			wantQual:  "c",
+		},
+		{
+			raw:       "-- a, b\nchunks c",
+			wantBase:  "chunks",
+			wantAlias: "c",
+			wantCat:   "chunks",
+			wantQual:  "c",
+		},
+		{
+			raw:       `/* outer /* inner, */ a, b */ ONLY (public . CHUNKS) AS c, documents d`,
+			wantBase:  "public.CHUNKS",
+			wantAlias: "c",
+			wantCat:   "chunks",
+			wantQual:  "c",
+		},
+		{
+			raw:       `chunks /* comment, with, commas */ c, documents d`,
+			wantBase:  "chunks",
+			wantAlias: "c",
+			wantCat:   "chunks",
+			wantQual:  "c",
+		},
+	}
+	for _, tc := range cases {
+		base, alias := parseTableHead(tc.raw)
+		if base != tc.wantBase || alias != tc.wantAlias {
+			t.Errorf("parseTableHead(%q) = (%q, %q), want (%q, %q)", tc.raw, base, alias, tc.wantBase, tc.wantAlias)
+		}
+		if got := catalogName(tc.raw); got != tc.wantCat {
+			t.Errorf("catalogName(%q) = %q, want %q", tc.raw, got, tc.wantCat)
+		}
+		if got := qualifier(tc.raw); got != tc.wantQual {
+			t.Errorf("qualifier(%q) = %q, want %q", tc.raw, got, tc.wantQual)
+		}
+	}
+
+	// End-to-end GORM query verification: leading comment containing comma must
+	// still match tenantTableSet and inject tenant_id scoping.
+	db := openInjectDB(t)
+	ctx := tenantContext("tenant-a")
+	for _, tableExpr := range []string{
+		"/* a, b */ chunks c",
+		"-- a, b\nchunks c",
+	} {
+		var rows []map[string]any
+		if err := db.WithContext(ctx).Table(tableExpr).Select("c.id, c.tenant_id").Find(&rows).Error; err != nil {
+			t.Fatalf("query %q: %v", tableExpr, err)
+		}
+		if len(rows) != 1 || rows[0]["id"] != "a-1" || rows[0]["tenant_id"] != "tenant-a" {
+			t.Fatalf("Table(%q) bypassed tenant_id injection: got %+v", tableExpr, rows)
+		}
+	}
+}

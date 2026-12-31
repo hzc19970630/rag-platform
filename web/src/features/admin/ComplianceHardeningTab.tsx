@@ -230,6 +230,7 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
   }
 
   async function saveEgressPolicy() {
+    if (!egressQuery.isSuccess || egressQuery.isError || savingEgress) return;
     setSavingEgress(true);
     try {
       const allowedHosts = egressHostsText
@@ -481,12 +482,22 @@ export function ComplianceHardeningTab({ active }: { active: boolean }) {
       <Card
         title={<Space><GlobalOutlined />{t("admin.compliance.egressTitle")}</Space>}
         extra={(
-          <Button size="small" shape="round" type="primary" icon={<SaveOutlined />} loading={savingEgress} onClick={() => void saveEgressPolicy()}>
+          <Button
+            size="small"
+            shape="round"
+            type="primary"
+            icon={<SaveOutlined />}
+            loading={savingEgress}
+            disabled={!egressQuery.isSuccess || egressQuery.isError || egressQuery.isLoading}
+            onClick={() => void saveEgressPolicy()}
+          >
             {t("common.save")}
           </Button>
         )}
       >
         <Typography.Paragraph type="secondary">{t("admin.compliance.egressDescription")}</Typography.Paragraph>
+        {egressQuery.isLoading && <LoadingBlock />}
+        {egressQuery.error && <QueryFallback error={egressQuery.error} retry={() => void egressQuery.refetch()} />}
         {egress && (
           <Flex vertical gap={12}>
             <Descriptions size="small" bordered column={{ xs: 1, md: 2 }}>

@@ -370,11 +370,14 @@ func (b *blockingInvalidationBus) Publish(ctx context.Context, _ string) error {
 }
 
 func TestDLPCrossReplicaPubSubInvalidationAndOutageIsolation(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s?mode=memory&cache=shared", t.Name())), &gorm.Config{
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s_%d?mode=memory&cache=shared", t.Name(), time.Now().UnixNano())), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
 	}
 	if err := db.AutoMigrate(
 		&models.Tenant{}, &models.User{}, &models.Membership{},
@@ -585,5 +588,276 @@ func TestUpsertPolicyPreservesCustomRulesWhenOmittedAndClearsWhenExplicitEmpty(t
 	res, err := svc.ApplyStage(ctx, "t-1", "", StageIngest, "customer ACCT-123456")
 	if err != nil || res.Blocked || res.Modified {
 		t.Fatalf("cleared custom rule still fired: res=%+v err=%v", res, err)
+	}
+}
+
+func startGatedDLPRedisPubSub(t *testing.T) (boundAddr string, dropSubscribers func(), setOutage func(bool), stop func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen fake redis: %v", err)
+	}
+	var mu sync.Mutex
+	outage := false
+	subs := map[string]map[*fakePubSubSub]struct{}{}
+	conns := map[net.Conn]struct{}{}
+	var wg sync.WaitGroup
+
+	dropSubscribers = func() {
+		mu.Lock()
+		var toClose []net.Conn
+		for _, set := range subs {
+			for s := range set {
+				toClose = append(toClose, s.conn)
+			}
+		}
+		mu.Unlock()
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+	}
+	setOutage = func(down bool) {
+		mu.Lock()
+		outage = down
+		var toClose []net.Conn
+		if down {
+			for c := range conns {
+				toClose = append(toClose, c)
+			}
+			clear(conns)
+			clear(subs)
+		}
+		mu.Unlock()
+		for _, c := range toClose {
+			_ = c.Close()
+		}
+	}
+	var stopOnce sync.Once
+	stop = func() {
+		stopOnce.Do(func() {
+			_ = ln.Close()
+			mu.Lock()
+			toClose := make([]net.Conn, 0, len(conns))
+			for c := range conns {
+				toClose = append(toClose, c)
+			}
+			clear(conns)
+			clear(subs)
+			mu.Unlock()
+			for _, c := range toClose {
+				_ = c.Close()
+			}
+			wg.Wait()
+		})
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			if outage {
+				mu.Unlock()
+				_ = conn.Close()
+				continue
+			}
+			conns[conn] = struct{}{}
+			mu.Unlock()
+			sub := &fakePubSubSub{conn: conn}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() {
+					mu.Lock()
+					delete(conns, conn)
+					for _, set := range subs {
+						delete(set, sub)
+					}
+					mu.Unlock()
+					_ = conn.Close()
+				}()
+				r := bufio.NewReader(conn)
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if !strings.HasPrefix(line, "*") {
+						continue
+					}
+					argc, err := strconv.Atoi(strings.TrimSpace(line[1:]))
+					if err != nil {
+						return
+					}
+					args := make([]string, 0, argc)
+					for i := 0; i < argc; i++ {
+						hdr, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						size, err := strconv.Atoi(strings.TrimSpace(hdr[1:]))
+						if err != nil {
+							return
+						}
+						buf := make([]byte, size+2)
+						if _, err := io.ReadFull(r, buf); err != nil {
+							return
+						}
+						args = append(args, string(buf[:size]))
+					}
+					if len(args) == 0 {
+						continue
+					}
+					switch strings.ToUpper(args[0]) {
+					case "HELLO":
+						sub.write("-ERR unknown command 'HELLO'\r\n")
+					case "PING":
+						sub.write("+PONG\r\n")
+					case "SUBSCRIBE":
+						for idx, ch := range args[1:] {
+							mu.Lock()
+							if subs[ch] == nil {
+								subs[ch] = map[*fakePubSubSub]struct{}{}
+							}
+							subs[ch][sub] = struct{}{}
+							mu.Unlock()
+							sub.write(fmt.Sprintf("*3\r\n$9\r\nsubscribe\r\n$%d\r\n%s\r\n:%d\r\n", len(ch), ch, idx+1))
+						}
+					case "PUBLISH":
+						if len(args) < 3 {
+							sub.write(":0\r\n")
+							continue
+						}
+						ch, payload := args[1], args[2]
+						mu.Lock()
+						targets := make([]*fakePubSubSub, 0, len(subs[ch]))
+						for target := range subs[ch] {
+							targets = append(targets, target)
+						}
+						mu.Unlock()
+						frame := fmt.Sprintf("*3\r\n$7\r\nmessage\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(ch), ch, len(payload), payload)
+						for _, target := range targets {
+							target.write(frame)
+						}
+						sub.write(fmt.Sprintf(":%d\r\n", len(targets)))
+					default:
+						sub.write("+OK\r\n")
+					}
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String(), dropSubscribers, setOutage, stop
+}
+
+func TestDLPPubSubReconnectEvictsCacheAndRecoversAfterOutage(t *testing.T) {
+	prevBase, prevMax := invalidationReconnectBaseDelay, invalidationReconnectMaxDelay
+	invalidationReconnectBaseDelay = 20 * time.Millisecond
+	invalidationReconnectMaxDelay = 100 * time.Millisecond
+	t.Cleanup(func() {
+		invalidationReconnectBaseDelay = prevBase
+		invalidationReconnectMaxDelay = prevMax
+	})
+
+	db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s_%d?mode=memory&cache=shared", t.Name(), time.Now().UnixNano())), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if sqlDB, err := db.DB(); err == nil {
+		t.Cleanup(func() { _ = sqlDB.Close() })
+	}
+	if err := db.AutoMigrate(&models.Tenant{}, &models.DLPPolicy{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	now := time.Now().UTC()
+	db.Create(&models.Tenant{ID: "t-dlp-reconn", Name: "DLP Reconnect", CreatedAt: now})
+
+	addr, dropSubs, setOutage, stopBroker := startGatedDLPRedisPubSub(t)
+	t.Cleanup(stopBroker)
+
+	subClient, err := NewRedisClient(context.Background(), RedisInvalidationOptions{Addr: addr})
+	if err != nil || subClient == nil {
+		t.Fatalf("NewRedisClient: %v", err)
+	}
+	defer subClient.Close()
+
+	svc := NewService(db, nil)
+	svc.SetInvalidationClient(subClient)
+
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	if err := svc.StartInvalidationSubscriber(subCtx); err != nil {
+		t.Fatalf("StartInvalidationSubscriber: %v", err)
+	}
+	defer svc.StopInvalidationSubscriber()
+
+	ctx := context.Background()
+
+	// 1. Prime cache: output DLP is initially disabled.
+	if active, err := svc.OutputDLPActive(ctx, "t-dlp-reconn", "kb-1"); err != nil || active {
+		t.Fatalf("initial OutputDLPActive = (%v, %v), want (false, nil)", active, err)
+	}
+
+	// 2. Enable output DLP directly in DB (simulating missed PUBLISH during network drop),
+	//    then forcibly drop subscriber connection so go-redis reconnects and emits *redis.Subscription.
+	if err := db.Create(&models.DLPPolicy{
+		ID: "dlp-reconn-1", TenantID: "t-dlp-reconn", KnowledgeBaseID: "",
+		Enabled: true, Mode: ModeMask, ApplyOnOutput: true, BuiltinRules: "[]", CustomRules: "[]",
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed dlp policy: %v", err)
+	}
+	dropSubs()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		active, err := svc.OutputDLPActive(ctx, "t-dlp-reconn", "kb-1")
+		if err != nil {
+			t.Fatalf("OutputDLPActive after reconnect: %v", err)
+		}
+		if active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("DLP cache was not evicted upon Pub/Sub *redis.Subscription reconnect event")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 3. Full broker outage & recovery through stable TCP gate (never releases OS port)
+	//    -> subscriber reconnects and processes PUBLISH.
+	setOutage(true)
+	time.Sleep(80 * time.Millisecond)
+	setOutage(false)
+
+	db.Model(&models.DLPPolicy{}).Where("id = ?", "dlp-reconn-1").Update("enabled", false)
+	pubClient, err := NewRedisClient(context.Background(), RedisInvalidationOptions{Addr: addr})
+	if err != nil {
+		t.Fatalf("pubClient after restart: %v", err)
+	}
+	defer pubClient.Close()
+	pubInv := NewRedisInvalidator(pubClient, InvalidationChannel)
+
+	deadline = time.Now().Add(4 * time.Second)
+	for {
+		_ = pubInv.Publish(context.Background(), "t-dlp-reconn")
+		active, err := svc.OutputDLPActive(ctx, "t-dlp-reconn", "kb-1")
+		if err != nil {
+			t.Fatalf("OutputDLPActive after broker restart: %v", err)
+		}
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("DLP subscriber failed to recover after broker outage and restart")
+		}
+		time.Sleep(40 * time.Millisecond)
 	}
 }

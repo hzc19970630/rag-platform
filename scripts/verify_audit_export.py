@@ -25,6 +25,7 @@ from gm_verify import (  # noqa: E402
 )
 
 GENESIS_HASH = "0" * 64
+KNOWN_HASH_ALGS = ("legacy", "sha256", "hmac-sha256", "sm3", "hmac-sm3")
 
 
 def canonical_payload(row: dict) -> bytes:
@@ -69,16 +70,27 @@ def verify_file(
     hmac_key: str,
     sm2_public_key: str,
     sig_version: str = "auto",
+    allow_legacy: bool = False,
+    allow_gaps: bool = False,
 ) -> int:
     alg_norm = digest_alg.strip().lower() or "sha256"
     if alg_norm not in ("sha256", "sm3"):
         print(f"FAIL: unsupported --digest-alg {digest_alg!r} (expected sha256 or sm3)", file=sys.stderr)
         return 1
 
+    sign_alg_norm = (sign_alg or "auto").strip().lower()
+    if not expected_sig.strip() and (expected_sig or sign_alg_norm != "auto" or sm2_public_key.strip()):
+        print(
+            "FAIL: --expected-signature is required when --sign-alg or --sm2-public-key is supplied",
+            file=sys.stderr,
+        )
+        return 1
+
     file_hasher = _new_file_hasher(alg_norm)
     checked = 0
     legacy = 0
     prev_by_tenant: dict[str, tuple[int, str]] = {}
+    seen_keyed_by_tenant: dict[str, bool] = {}
 
     with open(path, "rb") as fh:
         for line_no, raw in enumerate(fh, 1):
@@ -88,16 +100,79 @@ def verify_file(
                 continue
             row = json.loads(stripped.decode("utf-8"))
             seq = int(row.get("chainSeq", 0))
-            alg = str(row.get("hashAlg", "legacy")).lower()
-            if seq <= 0 or alg == "legacy":
+            alg = str(row.get("hashAlg") or "legacy").strip().lower()
+            tenant = str(row.get("tenantId", ""))
+
+            if alg not in KNOWN_HASH_ALGS:
+                print(f"FAIL line {line_no}: unsupported hashAlg {alg!r}", file=sys.stderr)
+                return 1
+
+            if seq < 0:
+                print(
+                    f"FAIL line {line_no}: invalid negative chainSeq={seq} for tenant={tenant}",
+                    file=sys.stderr,
+                )
+                return 1
+
+            if seq == 0:
+                if alg != "legacy":
+                    print(
+                        f"FAIL line {line_no}: unchained chainSeq=0 cannot use hashAlg={alg!r}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if tenant in prev_by_tenant:
+                    print(
+                        f"FAIL line {line_no}: mid-chain legacy/unchained entry "
+                        f"(seq={seq}, hashAlg={alg!r}) after chained seq={prev_by_tenant[tenant][0]} for tenant={tenant}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if not allow_legacy:
+                    print(
+                        f"FAIL line {line_no}: refusing legacy/unchained entry (seq={seq}, hashAlg={alg!r}) "
+                        f"(pass --allow-legacy to permit pre-chain historical prefix rows)",
+                        file=sys.stderr,
+                    )
+                    return 1
                 legacy += 1
                 continue
 
-            tenant = str(row.get("tenantId", ""))
+            if alg == "legacy":
+                print(
+                    f"FAIL line {line_no}: chained seq={seq} cannot use hashAlg='legacy'",
+                    file=sys.stderr,
+                )
+                return 1
+
+            if hmac_key and alg in ("sha256", "sm3"):
+                if not allow_legacy:
+                    print(
+                        f"FAIL line {line_no}: refusing unkeyed hashAlg={alg!r} at seq={seq} when --hmac-key is supplied "
+                        f"(pass --allow-legacy to permit pre-HMAC historical prefix rows)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if seen_keyed_by_tenant.get(tenant):
+                    print(
+                        f"FAIL line {line_no}: refusing downgrade to unkeyed hashAlg={alg!r} at seq={seq} "
+                        f"after HMAC-keyed row for tenant={tenant}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
             prev_hash = str(row.get("prevHash", ""))
             entry_hash = str(row.get("entryHash", ""))
 
-            if seq == 1 and prev_hash != GENESIS_HASH:
+            if tenant not in prev_by_tenant and seq != 1 and not allow_gaps:
+                print(
+                    f"FAIL line {line_no}: chain starts at chainSeq={seq} for tenant={tenant} "
+                    f"(expected chainSeq=1; head truncation detected; pass --allow-gaps for filtered exports)",
+                    file=sys.stderr,
+                )
+                return 1
+
+            if seq == 1 and not hmac.compare_digest(prev_hash, GENESIS_HASH):
                 print(
                     f"FAIL line {line_no}: seq=1 prevHash mismatch (got {prev_hash}, want {GENESIS_HASH})",
                     file=sys.stderr,
@@ -112,7 +187,15 @@ def verify_file(
                         file=sys.stderr,
                     )
                     return 1
-                if seq == last_seq + 1 and prev_hash != last_hash:
+                if seq != last_seq + 1:
+                    if not allow_gaps:
+                        print(
+                            f"FAIL line {line_no}: chainSeq gap {last_seq} -> {seq} for tenant={tenant} "
+                            f"(missing {seq - last_seq - 1} row(s); pass --allow-gaps for filtered exports)",
+                            file=sys.stderr,
+                        )
+                        return 1
+                elif not hmac.compare_digest(prev_hash, last_hash):
                     print(
                         f"FAIL line {line_no}: prevHash mismatch at seq={seq} (got {prev_hash}, want {last_hash})",
                         file=sys.stderr,
@@ -130,6 +213,7 @@ def verify_file(
                     )
                     return 1
                 computed = hmac.new(hmac_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+                seen_keyed_by_tenant[tenant] = True
             elif alg == "sm3":
                 computed = sm3_hexdigest(payload)
             elif alg == "hmac-sm3":
@@ -140,6 +224,7 @@ def verify_file(
                     )
                     return 1
                 computed = hmac_sm3_hexdigest(hmac_key.encode("utf-8"), payload)
+                seen_keyed_by_tenant[tenant] = True
             else:
                 print(f"FAIL line {line_no}: unsupported hashAlg {alg!r}", file=sys.stderr)
                 return 1
@@ -163,7 +248,7 @@ def verify_file(
         return 1
 
     matched_sig_version = ""
-    if expected_sig:
+    if expected_sig.strip():
         sig_ok, matched_sig_version, sig_err = verify_export_signature(
             expected_sig=expected_sig,
             sign_alg=sign_alg,
@@ -215,6 +300,16 @@ def main() -> int:
     )
     parser.add_argument("--hmac-key", default="", help="AUDIT_HMAC_KEY for hmac-sha256 or hmac-sm3")
     parser.add_argument("--sm2-public-key", default="", help="SM2 public key (hex or PEM) for sm2-sm3 verification")
+    parser.add_argument(
+        "--allow-legacy",
+        action="store_true",
+        help="Allow pre-chain legacy/unchained prefix rows and pre-HMAC unkeyed (sha256/sm3) prefix rows under --hmac-key",
+    )
+    parser.add_argument(
+        "--allow-gaps",
+        action="store_true",
+        help="Allow non-contiguous chainSeq gaps (e.g. filtered or retention-purged exports)",
+    )
     args = parser.parse_args()
     return verify_file(
         args.file,
@@ -226,6 +321,8 @@ def main() -> int:
         args.hmac_key,
         args.sm2_public_key,
         args.sig_version,
+        allow_legacy=args.allow_legacy,
+        allow_gaps=args.allow_gaps,
     )
 
 

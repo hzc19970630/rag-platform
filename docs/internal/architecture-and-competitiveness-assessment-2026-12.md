@@ -10,37 +10,40 @@
 >   - **最新紧急止血、P1 全量清零与 6.4/6.5 工程债清扫态（阶段 2A+ / 2A++ / 2A+++ · 累计经 11 轮独立对抗式 Code Review 复核闭环）**：
 >     - **阶段 2A+（6 项 P0 清零，`7d6b862` 已过 GitHub Actions 6/6 全绿）**：修复全部 6 项 P0 级阻断缺陷并经对抗 Code Review 清零 11 项高/中危发现。
 >     - **阶段 2A++（24 项 P1 全量清零，`59efc5e` + `a7af4a1` 已过 GitHub Actions Run `52948011796` 6/6 全绿）**：通过两波并行多智能体修复（共 **190 个文件**）+ **6 轮独立对抗式 Code Review**（拦截并修复 60+ 项深层边界缺陷），将第 6.3 节全部 24 项 P1 清零（注：P1-23 ③ 默认 Compose/Helm 切离 `paradedb`/`minio`/`mc` 保留至阶段 2B，已补齐全仓 Digest 锁定、MIT 统一与 `--strict-no-agpl` 门禁）。
->     - **阶段 2A+++（6.4 评测公信力剩余闭环 + 6.5 全部 16 项 P2 工程债与公开文档瑕疵全量清零）**：在 `a7af4a1` 基线上采用两波严格文件互斥多智能体修复（Wave 1 五路隔离工作树 + Wave 2 两路集成接线与真实认证 E2E）+ **4 路独立对抗式 Code Review**（拦截并 100% 清零 **37 项实锤缺陷**：`1 CRITICAL` + `12 HIGH` + `16 MEDIUM` + `8 LOW`，包括 GORM v1.31.2 `Update`/`Delete` 动词差异主键绕过、OIDC 绕过已绑定 TOTP、确认绑定未吊销预 MFA 会话、Redis 分布式挑战防重放与 Postgres `CAST(? AS jsonb)`、导出验签防降级、嵌套标签边界突破、列名挤占实体词、E2E 同秒 JWT 防抖等），全栈多环境实机核验 100% 全绿。
-> - **审计方法**：全库静态耦合/复杂度/冗余脚本度量 + 6 路并行源码审计（核心架构与控制面 / 入库·DocReader·TableHouse·连接器 / 检索·向量·对话·模型·投影 / 安全·多租户 RLS·AuthZ·合规 / Web 前端与 TS·Python SDK·OpenAPI / 部署·Helm·CI·供应链·脚本·评测）+ 所有新发现 P0 缺陷直接源码二次核验。
+>     - **阶段 2A+++（6.4 评测公信力剩余闭环 + 6.5 全部 16 项 P2 工程债与公开文档瑕疵全量清零，`3c085cb`）**：在 `a7af4a1` 基线上完成两波多智能体修复与 4 路对抗 Review。
+>   - **本轮独立 6 路 AI 架构师复核（`3c085cb` 实审纠偏）与 Phase 0 紧急排雷闭环（2026-12-31 · 迁移 `0071`）**：
+>     - **独立复审纠偏**：对 `HEAD 3c085cb`（实测 `418,951` 行）分派 6 路专职智能体（核心控制面 / 安全·RLS·MFA·合规 / 数据面·TableHouse·连接器 / AI 核心检索·对话·预算 / 前端·SDK·OpenAPI / 部署·供应链·评测）零盲区扫描并逐行源码交叉核验，推翻了阶段 `2A+++` 自评“健壮性 `9.0` / 零遗留”的过乐观口径：检出 **1 项事实性失实**（P1-18 宣称的 `llm/remote.go` `o1/o3/gpt-5` 与 `reasoning_content` 实为 0 实现）、**28 项新发现/新回归 P1 级缺陷**（含 DuckDB 1.1.3 实测复现的 TableHouse `WINDOW_AGGREGATE` 沙箱绕过、Ingest DLP 旁路 Parquet、`authz.FilterReadable` 过期目录/跨库放行、KMS 轮换遇 MFA 回退密文崩溃、`/auth/mfa/verify` CSRF、预算 `HGETALL` O(N²) 悬崖与流式 `usage=0` 绕过、影子 v2 损坏中文文件名、前端 `O(N²)` 与刷新死锁、Helm Ingress 漏 `/v1`、`verify_audit_export.py` 逐行降级与跳号跳过等），以及 `.HasTable()`（`61 → 80`）和超 120 行函数（`98 → 110`）的反向增长。
+>     - **Phase 0 紧急排雷闭环**：采用严格文件互斥的 **Wave 1 五路并行修复智能体 + Wave 2 共享装配与契约同步 + 5 路独立 Code Review 复审排雷**（涉及 166 个文件、新增迁移 `0071_phase0_hardening`），已完成本轮全部核心高危 P1 缺陷及 3 处 CI 失败项的代码修复与全栈多环境实机核验（Go 全量包单测 + `-race` 0 竞态 + 8 二进制构建、真机 PG17 `0001`–`0071` 升降级/17/17 RLS/live FTS、Valkey/Redis O(log N) Lua 预算、DuckDB 1.1.3 TableHouse 21/21、Python 验签/EvalKit 全绿、Web 45 文件/323 用例 + `tsc` + `e2e:typecheck` + `build`、TS/Py SDK 各 23/23、Helm 5 套 Profile + `kubeconform -strict` 100% 全绿）。
+> - **审计方法**：全库静态耦合/复杂度/冗余脚本度量 + 6 路并行源码审计 + 所有新发现高危缺陷主审源码二次核验 + 2026 年底主流开源竞品独立情报核验。
 > - **关联文档**：[零 AGPL 解耦与 Headless 内核蓝图](zero-agpl-and-headless-kernel-blueprint.md)、[竞品对比说明](../comparison.md)、[ROADMAP.md](../../ROADMAP.md)、早期快照 [architecture-review.md](architecture-review.md)。
 
 ---
 
 ## 一、执行摘要与六维校准评分卡
 
-### 1.1 项目最新工程规模画像（`HEAD 9e3b57b` 实测）
+### 1.1 项目最新工程规模画像（`HEAD 3c085cb` 实测，附 `9e3b57b` 对比）
 
-| 代码 / 资产类别 | 生产文件 / 行数 | 测试文件 / 行数 | 合计 / 关键特征 |
+| 代码 / 资产类别 | 生产文件 / 行数 (`3c085cb`) | 测试文件 / 行数 (`3c085cb`) | 合计与演进关键特征 |
 | :--- | ---: | ---: | :--- |
-| **Go 核心后端 & CLI** | 429 文件 / `136,036` 行 | 357 文件 / `99,105` 行 | **`235,141` 行**（测试占比 **`42.1%`**）；12 个 `cmd/` 二进制；22 个直接依赖；179 路径 / 232 OpenAPI 操作 |
-| **TypeScript / TSX（Web + TS SDK）** | 108 文件 / `54,793` 行 | 62 文件 / `11,878` 行 | **`66,671` 行**（含 `web/` 与 `sdk/typescript/` **两份逐字节重复**的 `12,913` 行 / `398,675` 字节 `generated.ts`） |
-| **Python（服务 + SDK + 插件 + 脚本）** | 58 文件 / `26,789` 行 | 18 文件 / `8,036` 行 | **`34,825` 行**（`docreader`、`tablehouse`、`sdk/python`、`examples/connector-plugins`、`scripts/`） |
-| **Shell / SQL / YAML 工程资产** | 244 文件 / `42,506` 行 | — | 69 个 `.sh`（`17,254` 行）+ 111 个 `.sql`（`3,784` 行，`0001`–`0067`，82 张活动表 / 76 张 RLS 表）+ 64 个 YAML（`21,468` 行，含 `13,589` 行 OpenAPI） |
-| **全库合计与供应链画像** | **839 生产文件 / `260,124` 行** | **437 测试文件 / `119,019` 行** | **总计 `379,143` 行**（较 `6aa09c1` 净增 ~6,000 行）；Go/Py/Web 运行时依赖无 AGPL/SSPL；5 个 GitHub Workflow 共 **92 处 `uses:`（12 个 Action）100% 锁定 40 位 Commit SHA**；但默认交付镜像仍含 AGPL，且 `packages/mcp-npm/package.json` 存在 `Apache-2.0` 协议元数据冲突 |
+| **Go 核心后端 & CLI** | 431 文件 / `146,344` 行 | 365 文件 / `116,959` 行 | **`263,303` 行**（较 `9e3b57b` `+28,162` 行，测试占比 **`44.4%`**）；12 个 `cmd/` 二进制；超 120 行函数 **`110` 个**（原 98）；生产 `.HasTable()` **`80` 处**（原 61）；**185 路径 / 238 OpenAPI 操作** |
+| **TypeScript / TSX（Web + TS SDK）** | 114 文件 / `56,930` 行 | 68 文件 / `14,011` 行 | **`70,941` 行**（含 `web/` 与 `sdk/typescript/` **两份逐字节重复**的 `13,220` 行 / `421 KB` `generated.ts`） |
+| **Python（服务 + SDK + 插件 + 脚本）** | 60 文件 / `30,983` 行 | 18 文件 / `10,135` 行 | **`41,118` 行**（`docreader`、`tablehouse` 单文件 `2,446L`、`sdk/python`、`examples/connector-plugins`、`scripts/`） |
+| **Shell / SQL / YAML 工程资产** | 250 文件 / `43,258` 行 | 2 文件 / `331` 行 | 69 个 `.sh`（`17,473` 行）+ 117+ 个 `.sql`（`4,127+` 行，`0001`–`0071`，76 张 RLS 表）+ 64 个 YAML（`21,989` 行，含 `13,847` 行 OpenAPI） |
+| **全库合计与供应链画像** | **855 生产文件 / `277,515` 行** | **453 测试文件 / `141,436` 行** | **总计 `418,951` 行**（较 `9e3b57b` 净增 **`+39,808` 行 / `+10.5%`**）；Go/Py/Web 运行时依赖无 AGPL/SSPL；5 个 GitHub Workflow 共 **`94 / 94` 处 `uses:`（12 个 Action）100% 锁定 40 位 Commit SHA**；`mcp-npm`/`mcp-python` 已统一 `MIT`；但默认交付栈仍含 **9 处 AGPL 镜像**（含 Grafana）+ **36+ 处 `mc` CLI** |
 
-### 1.2 六大评估维度校准评分卡（全周期演进对照）
+### 1.2 六大评估维度校准评分卡（全周期独立实测演进对照）
 
 > [!IMPORTANT]
-> **本轮独立深审与阶段 2A+/2A++/2A+++ 全量清零总结**：在 `HEAD 9e3b57b` 独立深审检出 6 项 P0、24 项 P1、5 项评测公信力根因与 16 项 P2 工程债后，团队依次完成 **阶段 2A+（6 P0 清零）**、**阶段 2A++（24 P1 清零）** 与 **阶段 2A+++（6.4 评测公信力闭环 + 6.5 全部 16 项 P2 清零 + 4 路独立对抗 Review 37 项实锤问题清零）**，在 Go（全仓 88+ 包 + 23 包 `-race`）、原生 PG17（`0001`–`0070` 升降级 + 76 表 FORCE RLS + 18/18 并发与 20 万行在线索引实测）、Redis 7 Lua、DuckDB 1.1.3（TableHouse 20/20）、DocReader + Tesseract 5.5 真实二进制语料 TEDS（`0.9524`）、EvalKit（151 项 + `realistic` 含 4 份二进制文件 `100/100`）、GM Verify（8/8）、TS SDK（22/22）、Web（309/309 + `e2e:typecheck`）与 5 套 Helm Profile 上全绿过门。下表客观呈现全周期校准得分（阶段 2B 默认零 AGPL 镜像栈切换与阶段 3 架构减法/OEM/HSM 尚未提前计分）：
+> **独立 6 路复核与 Phase 0 排雷后客观校准**：原阶段 `2A+++` 自评（健壮性 `9.0`、市场竞争力 `8.1`）经 `HEAD 3c085cb` 6 路全仓独立扫描被证实存在明显过乐观——除 1 项事实性失实（`llm/remote.go` 推理模型未适配）与 28 项高危 P1 缺陷外，补丁叠加亦使复杂度与冗余度小幅承压。经本轮 **Phase 0 紧急排雷与 5 路独立 Code Review 复审**（166 文件、迁移 `0071`、全栈实机核验 100% 全绿）后，上述 28 项高危 P1 均已修复闭环，**健壮性校准回升至 `8.6 / 10`**；仍未给到 `9.0+` 是因为 **阶段 2B（默认零 AGPL 镜像栈切换 + 外部真实 LLM 重跑 40 题 `realistic` + 真实非合成中英文扫描件 `b7a`）** 与 **阶段 3（架构减法、OpenSearch Outbox 耐久化、HSM/OFD/OEM 白标化）** 尚未交付，本表严守不提前计分原则。
 
-| 评估维度 | 初审 (`9246348`) | 首轮实证 (`6aa09c1`) | 独立复审 (`9e3b57b`) | 阶段 2A++ (P0+P1 清零) | **阶段 2A+++ (6.4+6.5 清零后)** | 核心优势与当前短板（经源码与实机复核） |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **1. 耦合度 (Coupling)** | 6.0 / 10 | 6.6 / 10 | 6.4 / 10 | 6.6 / 10 | **6.7 / 10** | ✅ `contracts/ports` + `contracts/authzscope` 零豁免；`configpreview` 收敛至 `QualityGate` 端口与 `knowledgebase`/`tenantconfig` 共享有效 `rerank_enabled` 判定；`identity` 通过 `SecretCipher`/`MFARedisClient` 端口解耦 KMS 与 Redis。<br>⚠️ 隐藏跨域 DB 表耦合（`provenance`/`accessreview`/`ingestion/inspector`）、`archtest/deps.go` 盲区与 `application.go` 巨石装配仍待阶段 3 收敛。 |
-| **2. 复杂度 (Complexity)** | 5.5 / 10 | 5.8 / 10 | 5.6 / 10 | 5.6 / 10 | **5.7 / 10** | ✅ 并发关键路径（`authz` 单事务快照+批量 Casbin 加载、`tenantdb` 动词精确防误删、统一合规 `v2` 签名原语、`outbox` 批状态与稳定日志节流）更清晰；但整体代码体量、`knowledgeprojection` 冻结存量与脚本收敛留待阶段 3 减法。 |
-| **3. 冗余度 (Redundancy)** | 5.0 / 10 | 5.6 / 10 | 5.5 / 10 | 5.7 / 10 | **5.9 / 10** | ✅ 消除 `configpreview`/`quality` 双份 7 日门禁 SQL、统一 `audit_chain`/`provenance`/`legalhold` 与 Python `gm_verify.py` 导出验签路径、补齐公开文档镜像数/SBOM/`connector-plugin/v2`/238 操作口径一致性。<br>⚠️ 双份 `generated.ts`、61 处 `HasTable()`、5 套 `RetrievalParams` 与 `useApiMutation` 低采纳率待阶段 3 清理。 |
-| **4. 扩展性 (Extensibility)** | 6.5 / 10 | 7.0 / 10 | 7.1 / 10 | 7.5 / 10 | **7.7 / 10** | ✅ 新增零外部依赖纯 Go RFC 6238 TOTP MFA（含加密落盘、KMS 轮换、Redis 分布式防重放、OIDC/LDAP/本地统一挑战、恢复码与 `adminctl reset-mfa`）、TableHouse 原生 AWS S3 + Workload Identity + 虚拟主机寻址、`evalkit`/`b7a` 多格式二进制语料与 Zhang-Shasha TEDS 框架。<br>⚠️ 仍缺原生 Anthropic/Bedrock/Vertex/Azure、GCP/Azure 工作负载身份、HSM/PKCS#11/SDF 硬件密码机、Preset 运行时段、OFD/EML、SDK 治理面覆盖与 Web 白标 OEM 化。 |
-| **5. 代码健壮性 (Robustness)** | 5.8 / 10 | 6.5 / 10 | 6.8 / 10 | 8.7 / 10 | **9.0 / 10** | ✅ **6 项 P0 + 24 项 P1 + 5 项 6.4 评测根因 + 16 项 6.5 P2 全部清零（累计 11 轮独立对抗 Code Review + 全栈实机核验）**：新增默认 `TENANT_RLS_MODE=enforce` 与 `0065` 一致、GORM v1.31.2 `Update`/`Delete` 动词级 `ErrMissingWhereClause` 防误删、`authz` 畸形消息隔离/单事务快照/14 处分批 `IN ?`/批量 Casbin/单调短期缓存、TOTP MFA 全链路与 `FOR UPDATE` 行锁防并发重放、`MustChangePassword` 放行 `/auth/logout`、合规 `v2` 防降级验签、Outbox 部分失败透传、嵌套边界标签防绕过、前端停止去重与 401 防误刷新、及 `DEV_AUTH_ENABLED=false` 真实认证/刷新/SSE 重连/ACL 拒访/合规页签 E2E。 |
-| **6. 市场竞争力 (Competitiveness)** | 6.2 / 10 | 7.1 / 10 | 7.2 / 10<br>*(ISV 7.9)* | 7.9 / 10<br>*(ISV 8.6)* | **8.1 / 10**<br>*(ISV/OEM 细分 **8.8**)* | ✅ 强监管治理 MIT 底座现已实现 **0 P0 / 0 阻断 P1 / 0 遗留 6.4·6.5 P2**，补齐破窗管理员 MFA、真实多格式二进制（PDF/扫描件/DOCX/XLSX）TEDS 实测报告与非 `DEV_AUTH` 生产级 Nginx E2E，并清理全部公开文档与个人路径瑕疵。<br>⚠️ 冲击 9.0+ 仍需完成 **阶段 2B（默认零 AGPL 镜像栈切换）** 与 **阶段 3（HSM/OFD/白标化/架构减法）**。 |
+| 评估维度 | 独立复审 (`9e3b57b`) | 阶段 2A+++ 旧自评 | **`3c085cb` 独立复核校准** | **Phase 0 排雷后校准** | 核心优势与当前短板（经源码与全栈实机复核） |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **1. 耦合度 (Coupling)** | 6.4 / 10 | ~~6.7 / 10~~ | 6.3 / 10 | **6.4 / 10** | ✅ `contracts/ports` + `authzscope` 零豁免；Phase 0 新增 `compliance.SetMFAFallbackDecryptor` 回调与 `OpenSearch.KnowledgeACLVersionFunc` 端口解耦。<br>⚠️ 42 包持 `*gorm.DB`、37 包引 `models`、`app` 扇出 `55`、`archtest` 6 处盲区与冻结 `knowledgeprojection`（仍锁 `knowledge_projection_states` 并在 Worker 轮询）留待阶段 3 减法。 |
+| **2. 复杂度 (Complexity)** | 5.6 / 10 | ~~5.7 / 10~~ | 5.3 / 10 | **5.3 / 10** | ✅ `RedisBudgetStore` 消除 `HGETALL` O(N²) 改用 ZSET+聚合计数、`MarkdownAnswer` 改 O(N) 栈索引与粘性正则。<br>⚠️ 全仓已达 41.9 万行，110 个超 120 行函数，`budgets.go`（2,534L）、`tablehouse/main.py`（2,446L）、`inject.go`（1,395L）、`mfa_service.go`（1,209L）、`registerAuthRoutes`（571L）与失效 AntD 6 分包（1.04MB）留待阶段 3 拆解。 |
+| **3. 冗余度 (Redundancy)** | 5.5 / 10 | ~~5.9 / 10~~ | 5.4 / 10 | **5.5 / 10** | ✅ Phase 0 统一 `tableqa` `€`/`£` 货币正则、`cmd/mcp` 第 6 套 SSE 解析与公开文档/Helm `web-configmap.yaml` Nginx 漂移。<br>⚠️ 生产 `.HasTable()` 反增至 **80 处**、`generated.ts` 重复 `2 × 13,220L`、`web/src/api/mfa.ts` 旁路手写 10 接口、`dlp`/`compliance` 280L 克隆、Python SDK 95% 克隆、`chunks.embedding` 死列双写与 115 脚本零公共库留待阶段 3 收敛。 |
+| **4. 扩展性 (Extensibility)** | 7.1 / 10 | ~~7.7 / 10~~ | 7.2 / 10 | **7.5 / 10** | ✅ Phase 0 真正落地 `o1/o3/o4-mini/gpt-5` (`max_completion_tokens`/省 `temperature`) + `reasoning_content`、租户 BYOM `rerank_protocol` 全链路、解耦 `MFA_RECOVERY_PEPPER` 轮换、Helm `docreader` `extraEnv`/`extraVolumes` 与 Ingress `/v1`。<br>⚠️ 仍缺原生 Anthropic/Bedrock/Vertex/Azure、向量库抽象（`halfvec` 4,000 维上限已显式校验）、Agentic RAG 多跳/流式工具、HSM/SDF/SAML 2.0、`.ofd`/`.eml`、Preset 8/10 运行时段、SDK 覆盖率（9.66%）与 Web 白标 OEM 化。 |
+| **5. 代码健壮性 (Robustness)** | 6.8 / 10 | ~~9.0 / 10~~ | 7.6 / 10 | **8.6 / 10** | ✅ Phase 0 闭环 `3c085cb` 实审检出的全部 28 项核心 P1（TableHouse `WINDOW_AGGREGATE` 沙箱、Ingest DLP Parquet 闭环、`authz.FilterReadable` 权威目录与 `!found` fail-closed、KMS MFA 回退轮换、`/auth/mfa/verify` CSRF、MFA 事务内重检、`dlp`/`compliance` 重连、预算 O(log N) Lua 与 `usage=0` 兜底、中文文件名保留、前端 `O(N)`/刷新/防呆、SDK 429、Helm/HA/验签脚本），89/89 Go 包 + 12 包 `-race` + PG17/Valkey/DuckDB/Web/SDK 全绿。<br>⚠️ 冲刺 9.0+ 仍需 OpenSearch Outbox 耐久同步、真实外部 LLM/扫描语料评测过门与 HA 无单点。 |
+| **6. 市场竞争力 (Competitiveness)** | 7.2 / 10<br>*(ISV 7.9)* | ~~8.1 / 10~~<br>*(ISV ~~8.8~~)* | 7.4 / 10<br>*(ISV 8.1)* | **7.9 / 10**<br>*(ISV/OEM **8.6**)* | ✅ 消除所有 POC 级安全/沙箱/部署/文档雷区，MIT 强监管治理知识内核（76 表 PG FORCE RLS + 哈希链审计 + PROV-O + Legal Hold + 国密 + 94/94 SHA/Cosign 供应链）壁垒扎实。<br>⚠️ 冲击 9.0+ 仍需完成 **阶段 2B（默认零 AGPL 栈 + 真实 LLM/真实扫描语料实测报告）** 与 **阶段 3（HSM/OFD/OEM 白标化/架构减法）**。 |
 
 ### 1.3 前版报告（`9e3b57b` 旧版）失实与自相矛盾项纠偏清单
 
@@ -60,7 +63,7 @@
 
 ---
 
-## 二、维度一：代码实现耦合度分析（Coupling — `6.4 / 10`）
+## 二、维度一：代码实现耦合度分析（Coupling — `6.4 / 10`，`3c085cb` 实审 `6.3` → Phase 0 后 `6.4`）
 
 ### 2.1 显著架构优势（经源码验证）
 - **核心端口依赖倒置零豁免锁死**：[internal/contracts/authzscope/scope.go](../../internal/contracts/authzscope/scope.go) 抽离后，`RuleContractsNoDomain`（[deps.go](../../internal/archtest/deps.go#L81-L87)）保持零特赦，底层向量/存储适配器不再传递耦合领域包。
@@ -106,7 +109,7 @@
 
 ---
 
-## 三、维度二：系统与代码复杂度分析（Complexity — `5.6 / 10`）
+## 三、维度二：系统与代码复杂度分析（Complexity — `5.3 / 10`，`9e3b57b` `5.6` → `3c085cb` 膨胀至 `5.3`）
 
 ### 3.1 优势
 - **文档与规范化基础较好**：`DESIGN.md`、`configschema` 参数目录、`internal/status` 枚举文档、OpenAPI 0 缺失 `operationId`。
@@ -131,17 +134,17 @@
 | [internal/embeddingmigration/service.go](../../internal/embeddingmigration/service.go) | **1,118** | 迁移状态机、HNSW 并发锁、分批 GC、审计与权限全塞单文件 |
 | [sdk/typescript/src/client.ts](../../sdk/typescript/src/client.ts) | **1,101** | DTO 重导出、25 方法、重试/Abort 传输、原生+OpenAI 双 SSE 解析、重连状态机与 1 处死代码 `stream()` |
 | [platform/search/opensearch.go](../../internal/platform/search/opensearch.go) / [retrieval/service.go](../../internal/retrieval/service.go) / [cmd/migrate/main.go](../../cmd/migrate/main.go) / [app/application.go](../../internal/app/application.go) | **1,096 / 1,084 / 1,047 / 1,002** | 各自承担超载编排职责（`migrate` 内嵌 500L 手写 PG SQL 词法器） |
-| 前端巨石组件：[MarkdownAnswer.tsx](../../web/src/components/MarkdownAnswer.tsx) / [ChatConversation.tsx](../../web/src/components/ChatConversation.tsx) / [KbDocumentsTab.tsx](../../web/src/features/documents/KbDocumentsTab.tsx) / [DocumentPage.tsx](../../web/src/pages/DocumentPage.tsx) / [ModelProvidersTab.tsx](../../web/src/features/models/ModelProvidersTab.tsx) / [LegalHoldsTab.tsx](../../web/src/features/admin/LegalHoldsTab.tsx) / [ComplianceHardeningTab.tsx](../../web/src/features/admin/ComplianceHardeningTab.tsx) | **522–881** | `LegalHoldsTab` 单个组件含 **25 个 `useState`** 混装 3 域；`ComplianceHardeningTab` 含 **20 个 `useState`** 混装 3 域；`KbDocumentsTab` 含 18 `useState` + 6 弹窗；`ChatConversation` 含 16 `useState` + 7 `useEffect`；`MarkdownAnswer` 881L 手写 CommonMark/GFM 解析器（在极端未闭合 `[` + `](` 下仍存 `O(N²)` 扫描） |
+| 前端巨石组件：[MarkdownAnswer.tsx](../../web/src/components/MarkdownAnswer.tsx) / [ChatConversation.tsx](../../web/src/components/ChatConversation.tsx) / [KbDocumentsTab.tsx](../../web/src/features/documents/KbDocumentsTab.tsx) / [DocumentPage.tsx](../../web/src/pages/DocumentPage.tsx) / [ModelProvidersTab.tsx](../../web/src/features/models/ModelProvidersTab.tsx) / [LegalHoldsTab.tsx](../../web/src/features/admin/LegalHoldsTab.tsx) / [ComplianceHardeningTab.tsx](../../web/src/features/admin/ComplianceHardeningTab.tsx) | **522–881** | `LegalHoldsTab` 单个组件含 **25 个 `useState`** 混装 3 域；`ComplianceHardeningTab` 含 **20 个 `useState`** 混装 3 域；`KbDocumentsTab` 含 18 `useState` + 6 弹窗；`ChatConversation` 含 16 `useState` + 7 `useEffect`；`MarkdownAnswer` 881L 手写 CommonMark/GFM 解析器（`9e3b57b` 极端未闭合 `[` + `](` 的 `O(N²)` 扫描已于 Phase 0 改为线性栈索引与 `/y` 粘性正则） |
 
 #### 2. 配置、状态机、运维面与前端打包的系统性复杂度
-- **配置面过载与校验不对称**：`.env.example` 含 **298 个唯一键**（826 行）；`internal/config` 读入 **258 个环境变量**（仍有 9 个 Go 变量如 `S3_USE_WORKLOAD_IDENTITY`、`CHUNK_STRATEGY` 缺失于 `.env.example`）；Helm `values.yaml` 有 **89 个 `.env.example` 变量（67 个 Go 配置项）无一等字段**，且 **`docreader-deployment.yaml` 甚至不支持 `extraEnv`/`extraEnvFrom`**；组件校验按角色割裂（`worker` 跳过 `Auth`/`Retrieval`/`Rerank`/`PromptTemplateDir`，直接引发 P1 生产默认密钥漏检；`api` 跳过 `Chunk.Validate`；`adminctl` 跳过 `Compliance`）。
+- **配置面过载与校验不对称**：`.env.example` 含 **298+ 个唯一键**（860 行）；`internal/config` 读入 **258+ 个环境变量**（`9e3b57b` 缺失的 `S3_USE_WORKLOAD_IDENTITY`、`CHUNK_STRATEGY`、`RERANK_PROTOCOL` 等已于阶段 2A++/Phase 0 补齐，Helm `docreader-deployment.yaml` 亦已于 Phase 0 补齐 `extraEnv`/`extraEnvFrom`/`extraVolumes`/`extraVolumeMounts` 及 schema 校验），但 Helm `values.yaml` 仍有数十个 Go 配置项无一等字段；组件校验按角色割裂（`worker` 生产密钥校验与 `adminctl` `Compliance.Validate` 已于阶段 2A++/Phase 0 补齐，`api` 仍跳过 `Chunk.Validate`）。
 - **9 + 3 套重叠的异步状态机**：[internal/status/status.go](../../internal/status/status.go#L94-L166) 声明 9 套重试/租约机制但 `Transitions` 仅用于文档/测试、未在运行时强制；此外 `datasource/worker.go`、`ingestion/uploads_complete.go`、`embeddingmigration/service.go` 另行手写 3 套私有租约/对账逻辑。
 - **二进制与脚本蔓延**：12 个 `cmd/` 二进制（5 个独立初始化配置/DB 的运维 CLI）；`scripts/` 达 **109 个文件 / 31,792 行**（70 活跃 18,157L + 39 归档 13,635L），`Makefile` 仍有 **37 个目标**（含顶层 `make acceptance`）指向 `scripts/archive/acceptance/`。
 - **失效的 AntD v5 分包配置**：[web/vite.config.ts](../../web/vite.config.ts#L16-L28) 仍按 `rc-tree`/`rc-table`/`rc-field-form` 切包，但项目已升级 `antd@6.6.8`（全量迁至 `@rc-component/*`），导致规则全部失效、`vendor-antd-table` 膨胀至 456 KB。
 
 ---
 
-## 四、维度三：冗余度分析（Redundancy — `5.5 / 10`）
+## 四、维度三：冗余度分析（Redundancy — `5.5 / 10`，`3c085cb` 实审 `5.4` → Phase 0 后 `5.5`）
 
 > **评估原则**：严格区分 **（A）有意识的纵深防御/容错架构冗余（加分项）** 与 **（B）浪费型代码/契约/配置重复（扣分项，且已多处诱发真实生产 Bug）**。
 
@@ -149,22 +152,22 @@
 1. **4 层多租户纵深隔离**：应用层 RBAC/目录/源文档 ACL + `tenantdb` ORM 作用域拦截 + PostgreSQL 76 表 `ENABLE+FORCE RLS` + CI `checktenancy` 静态门禁（加 API+Worker 对称 `rag_app`/`rag_maintenance` 双连接池）。
 2. **多通道检索与优雅降级**：向量 + 可插拔全文并行召回（单通道失败/panic 降级）、Rerank 熔断降级 RRF、外接 MinerU/Docling 失败回退本地 DocReader、离线 OCR `RapidOCR -> Tesseract 5`（预留 30% 超时预算自动回退）+ 隔离 Warm 子进程防 C++ 崩溃污染主进程、限流 Redis 故障降级本地内存。
 3. **模型与异步容错冗余**：KB 级 Chat / OCR 最多 5 级回退链（`turnOutputGuard` 锁死已吐字节后禁止中途切模型）、Transactional Outbox（`SKIP LOCKED`）+ 带心跳 `TaskInbox` 租约 + `Reconcile`、Valkey Sentinel 与 Helm HPA/PDB。
-- **但仍存在 6 处可用性/观测单点（SPOF）**：① `ha.compose.yml` 中 `docreader`/`tablehouse`/`api-lb`/`s3-lb` 均为单副本且共用单机 WAL 卷，手动切主需阻塞式 `REINDEX` BM25；② `ha.compose.yml` 设 `DATABASE_MAX_OPEN_CONNS=15` 却未调高 PG 默认 `max_connections=100`（2 API + 2 Worker 已占 **92/100** 连接）；③ 零 PostgreSQL 只读副本读写分离路由；④ Embedding 与 Rerank 无多上游回退链；⑤ 熔断器为进程内内存态（8 Pod HPA 下各自独立打爆故障上游）；⑥ Helm `bundledDependencies` 硬编码 `replicas: 1` + `emptyDir: {}`（重启即丢数据），且 `watchDBPool` 仅监控 API 主池，对 API 维护池与 Worker 双池完全失明。
+- **但仍存在 5 处可用性/观测单点（SPOF）**：① `ha.compose.yml` 中 `docreader`/`tablehouse`/`api-lb`/`s3-lb` 均为单副本且共用单机 WAL 卷，手动切主需阻塞式 `REINDEX` BM25（原 `ha.compose.yml` PG 默认 `max_connections=100` 连接打满隐患已于 Phase 0 上调至 `max_connections=300`）；② 零 PostgreSQL 只读副本读写分离路由；③ Embedding 与 Rerank 无多上游回退链；④ 熔断器为进程内内存态（8 Pod HPA 下各自独立打爆故障上游）；⑤ Helm `bundledDependencies` 硬编码 `replicas: 1` + `emptyDir: {}`（重启即丢数据），且 `watchDBPool` 仅监控 API 主池，对 API 维护池与 Worker 双池完全失明。
 
 ### 4.2 浪费型工程冗余（主要失分点与已触发故障）
 
 | 冗余类别 | 实测规模与精确落点 (`9e3b57b`) | 已暴露的工程与生产危害 |
 | :--- | :--- | :--- |
 | **1. 6–7 层 DTO 与契约镜像税** | `models/` → 领域模型 → `transport/views/`（**4,511L** 非测代码）→ `contracts/httpapi/`（**4,186L**）→ `openapi.yaml`（13,589L，但 **203/346 = 58.7%** Schema 缺 `required` 迫使前端再写 656L `types.ts` `DeepRequired` 包装）→ **`web/src/api/generated.ts` 与 `sdk/typescript/src/generated.ts` 两份逐字节相同的 `12,913L` 文件（`25,826L` 重复）** + `datasource/types.ts`（480L）；`RetrievalParams` 存在 **5 个实体结构体 + 2 个覆盖结构体** | 新增 1 个接口需改 7–9 个文件；`EmbeddingMigration.tsx` 甚至绕过 `generated.ts` 手写类型副本；Web 与 TS SDK 靠 `Makefile` `cp` + `cmp -s` 维持同步 |
-| **2. 61 处生产 `HasTable()` 探针 + 7 套表缓存** | 生产 Go 代码共 **61 处 `.HasTable(`**（含 `internal/identity` **26 处未缓存调用**，每次 OIDC/LDAP 登录与 SCIM 操作均直查 `information_schema`；`internal/ingestion` **22 次调用跨 17 行**全未缓存；`internal/authz` 并存 3 套查表逻辑且 `Purge` 每次未缓存查 3 次） | 仅为迁就 SQLite 单测缺失表结构，让生产 PG 高频热事务持续承担元数据查询税（且 `accessreview` 在 `hasTable=false` 时 fail-open） |
-| **3. 跨包基础设施复制粘贴与真实 Bug 复制** | ① [dlp/invalidation.go](../../internal/dlp/invalidation.go)（280L）与 [compliance/invalidation.go](../../internal/compliance/invalidation.go)（280L）**逐行克隆**，**同时继承两大生产 Bug**（`pubsub.Receive` 启动卡死 + Redis 瞬断后协程永久退出不再重连）；加 `authz/policy.go`、`ratelimit/redis.go`、`queue/asynq.go` 共 **5 处独立 Redis/Sentinel 构建器**（注：`cancel_pubsub.go` 注入 `UniversalClient` 且已修重连，非重复项）；<br>② **4 处 SSRF IP 拦截**（`egress.go`、`config.go`、`external_parser.go`、`datasource/fetch.go` + Python `common.py`）规则互异（`common.py` 缺 IP 固定致 DNS 重绑定，`fetch.go` 遇双记录不 fail-closed）；<br>③ **Python SDK `client.py` (932L) 与 `async_client.py` (712L)** 手工镜像全部 25 个公开方法与 SSE 解析；<br>④ **4 套检索 SQL 可见性/标签模板**（`expand.go` 已漂移漏 `d.status='EVIDENCE_READY'`）、**2 套 HNSW 索引管理器**（`index.go` 仍双写无人读取的旧 `chunks.embedding` 列，每次 N 条独立 `UPDATE`）、**2 份逐行相同的 `SortCandidates`**、**2 套手写 PG SQL 词法器**（`migrate` vs `tenancy`）、**2 套审计加密初始化**（`adminctl` vs `app`） | 漏洞修一漏三（本次即实测发现 4 套 SSRF、2 套 HNSW、4 套检索 SQL、2 份 PubSub 均已出现不同程度的安全与行为漂移） |
-| **4. 5 路 SSE 解析器语义分叉** | `web/src/api/{client,answerStream}.ts`、TS SDK 原生 & OpenAI、Python SDK Sync & Async 共 5 条流式路径 | Web 缺失 `Content-Type` 校验、用 `.trim()` 破坏 WHATWG 空格规则、吞掉坏 JSON、丢弃 `sequence=0`、死 404 恢复逻辑、泄漏旧 `postError`；Python 吞掉 EOF 截断且漏判带 `type` 字段的 OpenAI `event: error`；TS/Py OpenAI 流对未收到 `[DONE]` 的干净断流静默成功 |
-| **5. 4 份 Nginx 配置与 5 处配置默认值漂移** | ① `web/nginx.conf`、Helm `web-configmap.yaml`、`deploy/tls/nginx.conf`、`deploy/tls/gm/tengine-gm.conf` 四份并存，**后两份漏抄 `/v1/` 路由直接导致 TLS/国密下 OpenAI API 返回 `index.html`**；<br>② `.env.example` / `config.yaml` / `configschema` / 内置 Preset / Helm `values.yaml` 五处漂移（`vector_ef_search` 0 vs 40、`context_token_limit` 3000 vs 4000、`adjacent_expansion` 1/2 vs 0/0、切分 `900/120/0` vs `800/80/40`、**Worker 日志宣称 `token_aware` 但 `app/chunking.go` 默认落回 `NewRuneChunker`**） | 已从“代码不整洁”演变为真实线上功能故障与不可预测的检索/切分行为偏差 |
+| **2. 80 处生产 `HasTable()` 探针 + 7 套表缓存** | 生产 Go 代码在 `9e3b57b` 为 61 处、`3c085cb` 反增至 **80 处 `.HasTable(`**（含 `internal/identity` **26 处未缓存调用**，每次 OIDC/LDAP 登录与 SCIM 操作均直查 `information_schema`；`internal/ingestion` **22 次调用跨 17 行**全未缓存；`internal/authz` 并存 3 套查表逻辑且 `Purge` 每次未缓存查 3 次） | 仅为迁就 SQLite 单测缺失表结构，让生产 PG 高频热事务持续承担元数据查询税（且 `accessreview` 在 `hasTable=false` 时 fail-open） |
+| **3. 跨包基础设施复制粘贴与真实 Bug 复制** | ① [dlp/invalidation.go](../../internal/dlp/invalidation.go)（280L）与 [compliance/invalidation.go](../../internal/compliance/invalidation.go)（280L）**逐行克隆**（原启动卡死与断线退出 Bug 已于 Phase 0 双双切至 `ChannelWithSubscriptions()` 重连修复，克隆代码合并留待阶段 3）；加 `authz/policy.go`、`ratelimit/redis.go`、`queue/asynq.go` 共 **5 处独立 Redis/Sentinel 构建器**（注：`cancel_pubsub.go` 注入 `UniversalClient` 且已修重连，非重复项）；<br>② **4 处 SSRF IP 拦截**（`egress.go`、`config.go`、`external_parser.go`、`datasource/fetch.go` + Python `common.py`）规则互异（`common.py` 与 `fetch.go` 安全缺陷已于阶段 2A++/Phase 0 修复，实现收敛留待阶段 3）；<br>③ **Python SDK `client.py` (932L) 与 `async_client.py` (712L)** 手工镜像全部 25 个公开方法与 SSE 解析；<br>④ **4 套检索 SQL 可见性/标签模板**（`expand.go` 已于 Phase 0 补齐 `d.status='EVIDENCE_READY'`）、**2 套 HNSW 索引管理器**（`index.go` 仍双写无人读取的旧 `chunks.embedding` 列，每次 N 条独立 `UPDATE`）、**2 份逐行相同的 `SortCandidates`**、**2 套手写 PG SQL 词法器**（`migrate` vs `tenancy`）、**2 套审计加密初始化**（`adminctl` vs `app`） | 漏洞修一漏三（阶段 2A++/Phase 0 多次出现修补一处后需在相邻副本逐一补丁的维护摩擦） |
+| **4. 5 路 SSE 解析器架构分叉** | `web/src/api/{client,answerStream}.ts`、TS SDK 原生 & OpenAI、Python SDK Sync & Async 共 5 条流式路径（加 `cmd/mcp` 第 6 套） | 阶段 2A++/Phase 0 已逐一补齐 Web `Content-Type` 校验/WHATWG 空格/`sequence=0`、TS/Py `[DONE]` 截断与 `event: error`、`cmd/mcp` 空格规则，但多套并行维护仍具漂移风险，留待阶段 3 收敛 |
+| **5. 4 份 Nginx 配置与配置默认值漂移** | ① `web/nginx.conf`、Helm `web-configmap.yaml`、`deploy/tls/nginx.conf`、`deploy/tls/gm/tengine-gm.conf` 四份并存（阶段 2A++ 已补齐 TLS/国密 `/v1/` 路由，Phase 0 已修复 Helm `web-configmap.yaml` `X-Forwarded-Proto` 与 `600s` 发送超时，4 份模板合并留待阶段 3）；<br>② `.env.example` / `config.yaml` / `configschema` / 内置 Preset / Helm `values.yaml` 多处默认值漂移（`vector_ef_search` 0 vs 40、`context_token_limit` 3000 vs 4000、`adjacent_expansion` 1/2 vs 0/0、切分 `900/120/0` vs `800/80/40`；默认分块器已于阶段 2A++ 统一为 `token_aware`） | 多份模板并行导致每次代理或默认值演进都容易出现局部漏改与行为漂移 |
 | **6. 前端与运维脚本样板膨胀** | `web/` 中 [useApiMutation.ts](../../web/src/api/useApiMutation.ts) 仅被 **5 / 39 个变更 UI 文件（12.8%，10 处调用）**采纳，其余 25 文件手写 **80 处 `message/toast.error`** 与 135 个 `try` 块；**63 个 `.sh` 脚本零共享公共库**（`fail()` 复制 36 份、`step()` 34 份、`psql*()` 28 份、`docker compose` 48 份） | 高频 UI/脚本改动成本居高不下 |
 
 ---
 
-## 五、维度四：扩展性分析（Extensibility — `7.1 / 10`）
+## 五、维度四：扩展性分析（Extensibility — `7.5 / 10`，`3c085cb` 实审 `7.2` → Phase 0 后 `7.5`）
 
 ### 5.1 核心突破（优势）
 1. **零 AGPL 全文检索与迁移过滤打通**：`SEARCH_BACKEND=paradedb|postgres_fts|opensearch` 工厂（[factory.go](../../internal/platform/search/factory.go)）与 `cmd/migrate` 后端感知过滤已通过原生 `pgvector/pgvector:pg17` 空库实测，移除对 ParadeDB `pg_search` 扩展的硬依赖。
@@ -175,9 +178,9 @@
 
 | 扩展面 | 现状瓶颈（`9e3b57b` 源码核验） | 商业 / 工程影响 |
 | :--- | :--- | :--- |
-| **1. 模型协议单一且关键路径断裂** | [providers.go](../../internal/modelregistry/providers.go#L25-L33) 仅支持 `openai_compatible`/`ollama`；**无原生 Anthropic Messages、AWS Bedrock、Google Vertex AI、Azure OpenAI**（`normalizeEndpoint` [L769](../../internal/modelregistry/providers.go#L769) 显式拒绝 `?api-version=`）；[llm/remote.go](../../internal/platform/llm/remote.go#L730-L753) 强制发送 `temperature:0` + `max_tokens`（**不兼容 OpenAI o1/o3/gpt-5 推理模型**）且流式丢弃 `reasoning_content`；**`OCR_VISION_MODEL` 端到端断裂**（[app/chat.go](../../internal/app/chat.go#L20-L27) 与 `providers.go:179` 未设 `SupportsVision`，部署级视觉 OCR 恒报 `vision_unavailable`） | 客户接入主流云模型或推理模型必须额外部署 LiteLLM/One-API；环境变量配置的视觉 OCR 不可用 |
-| **2. Rerank 适配断裂且默认配置静默失效** | [app/routing.go](../../internal/app/routing.go#L314-L327) `newRoutingReranker` 在默认 `RERANK_SOURCE=none\|lexical` 下原样返回 `fallback`，**静默废除所有租户 BYOM Rerank 绑定**；且 [rerank/remote.go](../../internal/platform/rerank/remote.go#L110-L126) 硬编码 Cohere v1 `documents: [{"text":...}]` 与 `/health`，**不兼容 Cohere v2 / HuggingFace TEI / vLLM / SiliconFlow / DashScope** | 生产默认部署下租户级精排完全不生效，主流 Rerank 服务均无法直连 |
-| **3. 向量库硬编码与检索后端不对称** | 向量召回 100% 硬编码 pgvector `halfvec`（无 Qdrant/Milvus/OpenSearch k-NN 抽象；`providers.go:618` 未校验 `halfvec` HNSW 4,000 维上限）；三套全文后端存在**分数标度错配**（`postgres_fts` 0..1 vs 无界 BM25 致共用 `keyword_threshold` 失效）与**字段不对称**（OpenSearch 搜 `heading_path^1.5` 与 wiki `title^2.0`，PG 后端仅搜 `content`）；`RelationStore.Graph` 全量加载进 Go 内存阻断图库扩展 | 千万级向量扩容与切换零 AGPL 检索后端时阈值与召回质量难以平滑迁移 |
+| **1. 原生多云模型协议仍待扩展** | [providers.go](../../internal/modelregistry/providers.go#L25-L33) 仅支持 `openai_compatible`/`ollama`；**无原生 Anthropic Messages、AWS Bedrock、Google Vertex AI、Azure OpenAI**（`normalizeEndpoint` [L769](../../internal/modelregistry/providers.go#L769) 显式拒绝 `?api-version=`）；（注：OpenAI `o1/o3/o4-mini/gpt-5` 推理模型参数与 `reasoning_content`、`OCR_VISION_MODEL` 端到端链路已于阶段 2A++/Phase 0 闭环） | 客户接入 Anthropic / Bedrock / Vertex / Azure 原生接口仍需额外部署 LiteLLM/One-API |
+| **2. Rerank 多方言已落地，仍缺回退链与统一扩展口** | 阶段 2A++/Phase 0 已解除 `RERANK_SOURCE=none\|lexical` 对租户 BYOM Rerank 的屏蔽并支持 `standard`/`cohere_v2`/`cohere_v1`/`tei`/`dashscope` 协议（含租户级 `rerank_protocol` 全链路透传与前端选择器），但 Rerank 仍缺少类似 Chat 的多上游故障回退链 | 高可用多供应商精排容灾仍需阶段 3 补齐 |
+| **3. 向量库硬编码与检索后端不对称** | 向量召回 100% 硬编码 pgvector `halfvec`（无 Qdrant/Milvus/OpenSearch k-NN 抽象；`halfvec` HNSW 4,000 维上限已于 Phase 0 在 `vector/search.go` 显式校验）；三套全文后端存在**分数标度错配**（`postgres_fts` 0..1 vs 无界 BM25 致共用 `keyword_threshold` 失效）与**字段不对称**（OpenSearch 搜 `heading_path^1.5` 与 wiki `title^2.0`，PG 后端仅搜 `content`）；`RelationStore.Graph` 全量加载进 Go 内存阻断图库扩展 | 千万级向量扩容与切换零 AGPL 检索后端时阈值与召回质量难以平滑迁移 |
 | **4. 密码机、KMS 迁移与医疗 DLP 缺插件口** | [cryptoagile/sm2.go](../../internal/platform/cryptoagile/sm2.go#L20-L25) `SM2Signer` 是持有内存私钥的**具体结构体**，被 `app`/`persistence`/`secrets` 直接绑定，无 GM/T 0018 SDF / PKCS#11 / KMIP 抽象；[secrets/kms.go](../../internal/platform/secrets/kms.go) 为封闭 `switch` 且 `envelope_v3.go:76-78` 硬拒跨 KMS 供应商解密；[dlp/dlp.go](../../internal/dlp/dlp.go#L94-L103) 仅 RE2 正则（6 内置 + ≤32 自定义，且易被字母紧邻数字/全角/零宽字符绕过），无 NER / 词典 / PHI `Detector` 接口 | **卡死金融/政务密评三级（私钥不出硬件）**、跨云 KMS 迁移与医疗 HIPAA/PHI 实体脱敏 |
 | **5. Preset 行业包 8/10 配置段形同虚设** | [presets/preset.go](../../internal/presets/preset.go#L62-L66) 硬编码 3 行业、仅内置 1 个通用包；[knowledgebase/service.go](../../internal/knowledgebase/service.go#L194-L213) 仅消费 `Retrieval` 与 `Chunking`，其余 **8 个段**（`Formats`/`Terminology`/`Permissions`/`Masking`/`Compliance`/`Evaluation`/`Connectors`/`Questions`）均未在运行时生效 | “行业差异是数据而非分支”目前仅落地检索/切分参数模板 |
 | **6. MCP 与 SDK 生态摩擦大** | [mcpserver/server.go](../../internal/transport/mcpserver/server.go#L126-L150) 22 方法接口中 **18 个返 `any`**、1 个返 `[]map[string]any`，工具表封闭（`ListChanged: false`）；TS 与 Python SDK 均仅覆盖 **`23 / 232 (9.91%)`** OpenAPI 操作（13 个企业治理/运维 Tag 覆盖率 **0%**）；Python SDK 24/25 方法仍返裸 `dict[str, Any]`；TS SDK 仅 ESM 无 CJS 导出；双 SDK 均缺 `license`/`repository`/`publishConfig` 且 `release.yml` 未自动发布 npm/PyPI；无 Go SDK | ISV 集成治理控制面仍需手写大量裸 HTTP 客户端 |
@@ -187,7 +190,7 @@
 
 ---
 
-## 六、维度五：代码健壮性与安全可靠性深度审计（Robustness — `6.8 → 7.8 / 10`）
+## 六、维度五：代码健壮性与安全可靠性深度审计（Robustness — `3c085cb` 复核 `7.6` → Phase 0 排雷后 `8.6 / 10`）
 
 ### 6.1 经本轮源码逐行复核确认“真正扎实闭环”的阶段 1 / 2A 成果
 以下防御与修复经本轮直接读码确认实现稳健，应予明确肯定：
@@ -321,9 +324,51 @@
 | **TypeScript SDK & Web 前端** | `sdk/typescript` (`test` + `typecheck` + `build`)；`web` (`tsc --noEmit` + `e2e:typecheck` + `vitest run`)；`make openapi-ts-check` | **TS SDK 22/22 + 构建全绿；Web 43/43 文件 / 309/309 用例 + 双 `tsconfig` + OpenAPI TS 同步全绿** |
 | **Helm、Compose 与供应链** | `./scripts/helm_lint.sh`、`./scripts/check_image_pins.sh`、`scripts/sync_version.py --check`、全部 Compose Overlay 渲染与个人路径扫描 | **Helm 5 Profile + 130+ Kubeconform 资源全绿；100% Digest 引脚；8 份版本 `0.17.0` 全一致；0 个人路径泄露** |
 
+### 6.6 `HEAD 3c085cb` 独立 6 路 AI 架构师复核纠偏与 Phase 0 紧急排雷闭环（✅ 已全栈实机验证）
+
+2026-12-31 对 `HEAD 3c085cb` 执行 6 路专职智能体全仓独立复核与主审源码逐行核验后，发现阶段 `2A++`/`2A+++` 存在 **1 项事实性失实**、**28 项新发现/新回归 P1 级缺陷**以及复杂度/冗余度反向增长（总行数 `379,143 → 418,951`，`.HasTable()` `61 → 80`，超 120 行 Go 函数 `98 → 110`）。团队随即启动 **Phase 0 紧急排雷**（Wave 1 五路文件互斥并行修复 + Wave 2 共享装配与 OpenAPI/TS 同步 + 5 路独立 Code Review 复审排雷，共修改/新增 166 个文件及迁移 [0071_phase0_hardening.sql](../../migrations/postgres/0071_phase0_hardening.sql)）：
+
+1. **✅ 安全、AuthZ、MFA 与合规止血（9 项闭环）**：
+   - [internal/authz/scope.go](../../internal/authz/scope.go)：`FilterReadable` 改为存在 DB `meta` 时始终采用权威 `meta.FolderID`，对 `ResourceAccessResolver` 已接线时的未解析（`!found`）`document`/`chunk` 在普通 KB 上也 fail-closed。
+   - [internal/compliance/service.go](../../internal/compliance/service.go) + [internal/app/application.go](../../internal/app/application.go)：新增 `SetMFAFallbackDecryptor` 并接线 `identityService.DecryptMFAFallbackSecret`，彻底修复遇 `mfa-fallback-v1:`/`v2:` 密文导致整租户 KMS 轮换崩溃。
+   - [internal/httpapi/security.go](../../internal/httpapi/security.go) + [auth.go](../../internal/httpapi/auth.go)：`csrfProtection` 覆盖 `rag_mfa_challenge` Cookie 防同站兄弟子域 CSRF；补齐登录/改密/刷新/禁 MFA 端点 `Cache-Control: no-store`。
+   - [internal/identity/mfa_service.go](../../internal/identity/mfa_service.go) + [local_admin.go](../../internal/identity/local_admin.go) + [internal/config/auth.go](../../internal/config/auth.go)：`VerifyMFAChallenge` 在 `FOR UPDATE` 事务内重检 `isConsumed`/成员角色/SCIM 停用、并发密钥轮换返 `409 Conflict`、`recordFailure` Redis 错误 fail-closed、`isAtCapacity` 封顶 `failures`；新增可独立轮换的 `MFA_RECOVERY_PEPPER` / `MFA_RECOVERY_PREVIOUS_PEPPERS`；`ResetLocalAdminMFA` 包入 `tenantdb.InTx` 兼容 `FORCE RLS`。
+   - [internal/dlp/invalidation.go](../../internal/dlp/invalidation.go) + [internal/compliance/invalidation.go](../../internal/compliance/invalidation.go)：切至 `ChannelWithSubscriptions()`，重连自动清缓存并加入退避重连循环。
+   - [internal/platform/tenantdb/inject.go](../../internal/platform/tenantdb/inject.go)：`parseTableHead` 先剥离 SQL 注释再按未引号逗号切割，封堵 `/* a, b */ chunks c` 词法绕过。
+   - [internal/quality/service.go](../../internal/quality/service.go) + [internal/knowledgebase/service.go](../../internal/knowledgebase/service.go)：租户级 7 日质量门禁严格过滤 `knowledge_base_id = ''`；`knowledgebase.Delete` 将 Legal Hold 校验迁入 `LockKnowledgeBaseXact` 锁内；Preset 建库启用 `rerank_enabled=true` 接入质量门禁。
+   - [internal/config/config.go](../../internal/config/config.go) + [cmd/adminctl/main.go](../../cmd/adminctl/main.go) + [cmd/edgeproxy/main.go](../../cmd/edgeproxy/main.go)：`Validate("adminctl")` 强制执行 `Compliance.Validate` 防生产无密钥审计行污染链；`adminctl` 绑定 `tenantdb.ConfigureRLSMode`；`edgeproxy` 互斥锁消除 `transportErr.err` 竞态。
+2. **✅ 数据面、TableHouse、Ingest DLP 与 OpenSearch 止血（5 项闭环）**：
+   - [services/tablehouse/main.py](../../services/tablehouse/main.py)：`_validate_ast_node` 增补 `class=="WINDOW"` 白名单校验（封堵 DuckDB `STRING_AGG`/`LIST`/`ARRAY_AGG`/`JSON_GROUP_ARRAY`/`HISTOGRAM`/`BITSTRING_AGG ... OVER ()` 与跨 Schema 绕过，并限窗函数数 `<=8`）、修正 `CONCAT_WS` 非常量分隔符计数、修正 AWS IRSA 静态密钥优先级及生产 `S3_SSE_MODE=sm4` 无 KMS fail-closed。
+   - [internal/ingestion/worker_parse.go](../../internal/ingestion/worker_parse.go)：`rowForwarder` 在写入 TableHouse Parquet 前实时执行 `ProcessIngestBlocks`（MASK 脱敏落盘，BLOCK 立即 `ClearVersion` 并终态失败），`StageNormalize` 遇 `ErrDLPBlocked` 同步清理 Parquet。
+   - [migrations/postgres/0071_phase0_hardening.sql](../../migrations/postgres/0071_phase0_hardening.sql) + [service_version.go](../../internal/ingestion/service_version.go) + [worker_embed.go](../../internal/ingestion/worker_embed.go) + [lifecycle_history.go](../../internal/ingestion/lifecycle_history.go) + [chunk_revisions.go](../../internal/ingestion/chunk_revisions.go)：在 `document_versions` 持久化原 UTF-8 `filename`/`mime_type`，消除零停机 v2 上传损坏中文/空格文件名；停止 `reparseForIndexMode` 提前覆写 `documents.index_mode`；`chunk_revisions` 加 `knowledge_bases FOR SHARE` 锁；`table_sql.go` 与 `ocr.go` 补齐 `usage=0` 的 `token.Estimate` 兜底。
+   - [internal/platform/search/opensearch.go](../../internal/platform/search/opensearch.go) + [internal/platform/evidenceindex/multi.go](../../internal/platform/evidenceindex/multi.go) + [internal/app/search.go](../../internal/app/search.go) + [internal/ingestion/folders.go](../../internal/ingestion/folders.go)：校验 `version_conflicts > 0`、支持非斜杠结尾目录路径、为 Wiki 搜索接线 `KnowledgeACLVersionFunc` 实时下推 `acl_version`、默认客户端接入 `egress.DefaultGuard()`、`MultiWriter` 增设写入后 ACL 版本并发重检重试与目录迁移退避重试（完全迁入 Outbox 耐久队列保留至阶段 3）。
+   - [internal/datasource/fetch.go](../../internal/datasource/fetch.go) + [worker.go](../../internal/datasource/worker.go) + [internal/tableqa/classify.go](../../internal/tableqa/classify.go)：DNS 解析任意保留/元数据 IP 即 fail-closed；增量同步继承 `PolicyBlockedItems`；`tableqa.ParseNumber` 补齐 `€`/`£`。
+3. **✅ AI 核心：推理模型、O(log N) Redis 预算、流式、注入防线与 FTS 止血（5 项闭环）**：
+   - [internal/platform/llm/remote.go](../../internal/platform/llm/remote.go) + [internal/contracts/model/model.go](../../internal/contracts/model/model.go)：真正落地 OpenAI `o1/o3/o4-mini/gpt-5`（`max_completion_tokens`、省略 `temperature`）、非流式/流式 `reasoning_content` 解析（`ChatResponse.ReasoningText`）与流式 EOF 无 `[DONE]`/`finish_reason` 截断拒收。
+   - [internal/platform/rerank/remote.go](../../internal/platform/rerank/remote.go) + [internal/modelregistry/providers.go](../../internal/modelregistry/providers.go) + [internal/app/routing.go](../../internal/app/routing.go) + [contracts/httpapi/types.go](../../contracts/httpapi/types.go)：修正 DashScope `/reranks` 路径拼接；全链路透传租户 BYOM `rerank_protocol`（DB `0071` → `modelregistry` → `routingReranker` → OpenAPI/TS）。
+   - [internal/modelregistry/budget_store.go](../../internal/modelregistry/budget_store.go) + [budgets.go](../../internal/modelregistry/budgets.go) + [internal/conversation/fallback.go](../../internal/conversation/fallback.go) + [internal/app/embedding_routing.go](../../internal/app/embedding_routing.go)：以 5 个 Cluster Hash-Tag 键 + ZSET 过期裁剪 + 聚合计数重构 Redis Lua 脚本，彻底消除 `HGETALL`+`cjson.decode` O(N²) 悬崖；拆分日/月独立水位修复 UTC 零点翻天误报；修复多副本 `budgetPolicyFlagsCache` 预留泄漏与空 `modelName` 早退；为主对话与 Embedding 补齐 `usage=0` 的 `token.Estimate` 兜底。
+   - [internal/httpapi/answerstream.go](../../internal/httpapi/answerstream.go) + [internal/conversation/cancel.go](../../internal/conversation/cancel.go) + [job_store.go](../../internal/conversation/job_store.go) + [citation.go](../../internal/conversation/citation.go) + [contracts/model/model.go](../../internal/contracts/model/model.go)：修复晚订阅 Pub/Sub 前缀失配丢内容；`CancelIfOwnedOrRunningWithTerminalEvents` 单事务原子取消；`NeutralizeDelimiterTags` 扩展至 `<question>`/`<section>`/`<task>` 与 Unicode/零宽空白；`injectionSuspected` 强制覆盖 `Score=0` 工具证据与 `HeadingPath`。
+   - [internal/platform/search/postgres_fts.go](../../internal/platform/search/postgres_fts.go) + [expand.go](../../internal/platform/search/expand.go) + [internal/toolruntime/runtime.go](../../internal/toolruntime/runtime.go) + [internal/platform/vector/search.go](../../internal/platform/vector/search.go) + [internal/httpapi/respond.go](../../internal/httpapi/respond.go) + [mcp_remote_backend.go](../../internal/httpapi/mcp_remote_backend.go) + [cmd/mcp/api.go](../../cmd/mcp/api.go)：修复混合双字+单字 CJK 与无空格中英查询；`expand.go` 与 `toolruntime` 补齐 `d.status='EVIDENCE_READY'`；`vector/search.go` 校验 `halfvec` `<=4000` 维、跳过 `0.7.x` 无效二次扫并去噪 underfill 指标；`context.Canceled → 499`、保留 MCP 语义错误码、修复 `cmd/mcp` WHATWG SSE 空格规则。
+4. **✅ 前端、TS/Python SDK、部署、离线验签与公开文档止血（10 项闭环）**：
+   - 前端：[MarkdownAnswer.tsx](../../web/src/components/MarkdownAnswer.tsx) 线性栈索引 + `/y` 粘性正则消除两处 `O(N²)`；[client.ts](../../web/src/api/client.ts) 保持 4 个凭据确认端点位于 `AUTH_NO_REFRESH_PATHS`（防止强制改密/MFA 绑定阶段触发 403 刷新或重复消耗限流/审计），并补齐 SSE `Content-Type` 本地化校验（`answerStream.ts` 对 `invalid_content_type` 零重试快速失败）与 `downloadDocument` `AbortSignal` 传递；[ModelProvidersTab.tsx](../../web/src/features/models/ModelProvidersTab.tsx) 透传并支持编辑 `rerank_protocol`；[App.tsx](../../web/src/App.tsx) 清理 MFA 状态缓存；Egress/Retention 保存按钮补预加载防呆及 `LegalHoldsTab` 渲染 `QueryFallback`；[ChatConversation.tsx](../../web/src/components/ChatConversation.tsx) 异常清理 `pendingUser`；[KnowledgeBasePage.tsx](../../web/src/pages/KnowledgeBasePage.tsx) 增补 `key={knowledgeBaseId}` 与 `KbDocumentsTab` `batchBusy` 竞态修复；TS/Py SDK 初始 POST 遇 `429` 零重放快速失败。
+   - 部署与验签：Helm `values*.yaml` 补 `/v1` Ingress 路径、`wait-db-migrate` 挂 CA 卷、`docreader-deployment.yaml` 补齐 `extraEnv`/`extraVolumes` 及 schema 校验、Helm `web-configmap.yaml` 保 `X-Forwarded-Proto` + `600s` 发送超时；`ha.compose.yml` 清除 `api`/`worker` `ADMIN_DATABASE_URL` 并调高 PG `max_connections=300`；`.env.example` 为 LDAP 过滤器加引号、`m13_setup_rls_roles.sh` 改用无 `source`/`eval` 逐行安全读取 `.env`（`quickstart.sh` / `Makefile` `dev-up` 直接调用，兼容 POSIX `dash` 且不覆写自定义密码），新增 `profiles: ["tools"]` `embedctl` 服务挂载 `backend`+`frontend` 网络支撑远程 `make embed-rebuild`；[verify_audit_export.py](../../scripts/verify_audit_export.py) 封堵 `--hmac-key` 逐行降级、头截断、未授权 legacy 行、负/非 legacy `seq=0` 与空签章绕过；[verify_provo_export.py](../../scripts/verify_provo_export.py) 改 64KiB 分块流式验签并拒绝空签章；`check_image_pins.sh --strict-no-agpl` 纳入 AGPL Grafana；同步修复 `docs/{kubernetes,releases,licensing,operations,comparison}.md`、`SECURITY.md`、`cnpg-cluster.yaml` 与 `.env.example`。
+
+#### Phase 0 紧急排雷全栈多环境回归核验矩阵（2026-12-31 实测）
+
+| 验证维度 | 执行环境与命令 | 实测结果 |
+| :--- | :--- | :--- |
+| **Go 静态与契约门禁** | `gofmt` / `go vet ./...` / `cmd/checkdeps` / `cmd/checktenancy` / `cmd/openapi -check` / `generated.ts` 逐字节比对 / 8 核心二进制 `go build` | **全部通过（OpenAPI 185 路径 / 238 操作 + `rerankProtocol` 同步）** |
+| **Go 全仓单测与并发 `-race`** | `go test -count=1 ./...` + `CGO_ENABLED=1 go test -race -count=1`（12 个核心并发包） | **89 / 89 含测包 100% 全绿；12 / 12 并发包 0 Race** |
+| **真机 PG17 + Valkey 8.1 集成** | PG17 `0001`–`0071` 升级 + `0071` `down -> up` + `-check` + `./tests/postgres/...` + `TestPostgresFTSSearcherLivePostgres17` + `TestRedisBudgetStore*`（Valkey 8.1） | **迁移/回滚全通；17/17 PG17 RLS 与并发测试、真机 FTS 与 Valkey O(log N) Lua 预算测试 100% 全绿** |
+| **TableHouse、脚本与评测** | `docker-compose-tablehouse:latest`（DuckDB 1.1.3）`test_tablehouse.py`；`scripts/test_*.py` | **TableHouse 21 / 21 全绿；Python 验签与 EvalKit 48 / 48 全绿** |
+| **Web 与 TS / Python SDK** | `web`（`vitest` + `tsc --noEmit` + `e2e:typecheck` + `npm run build`）；`sdk/typescript`（`npm test` + `typecheck` + `build`）；`sdk/python`（`pytest`） | **Web 45 文件 / 323 用例 + 构建全绿；TS SDK 23 / 23 全绿；Py SDK 23 / 23 全绿** |
+| **Helm、Compose 与镜像引脚** | `./scripts/helm_lint.sh`（5 Profile + `kubeconform -strict`）、`ha.compose.yml` 渲染、`./scripts/check_image_pins.sh`（含 `--strict-no-agpl` 验证检出 Grafana） | **全部通过** |
+
+> **诚实声明（尚未闭环项，明确归属阶段 2B / 阶段 3）**：① `tests/eval/realistic/baseline_measured_report.json` 仍为 12-30 旧版 36 题 `FAILED` 报告（待阶段 2B 接入真实外部 LLM 重跑 40 题刷新）；② `b7a_corpus` 4 份英文合成图（含图内手绘 `|` 管道符）尚不足以替代真实金融/医疗复杂扫描 PDF（待阶段 2B 补齐）；③ 原生 AWS S3 空 `S3_ENDPOINT=""` 端到端链路与 OpenSearch Outbox 耐久同步、9 处默认 AGPL 镜像 + 36 处 `mc` 清理、以及 80 处 `.HasTable()` / 巨石文件拆解 / 冻结 `knowledgeprojection` 开关 / OEM 白标化分别按计划推进于阶段 2B 与阶段 3。
+
 ---
 
-## 七、维度六：市场竞争力深度评估（AI 产品经理视角 · 2026 年底主流开源知识库对比 — `7.2 / 10`）
+## 七、维度六：市场竞争力深度评估（AI 产品经理视角 · 2026 年底主流开源知识库对比 — `7.9 / 10`，ISV/OEM 细分 `8.6`）
 
 ### 7.1 2026 年底主流开源知识库 / RAG 竞品格局全景对比
 
@@ -403,9 +448,9 @@
 ### 阶段 3：架构做减法、生态扩展口与 ISV OEM 定型（第 5–9 周）
 1. **坚决做架构减法（降复杂度与冗余）**：
    - 将已冻结的 `internal/knowledgeprojection`（18.3k 行）彻底解耦至真正可禁用/可裁剪的编译或运行边界（先解耦 `provenance` 对 `evidence_packages` 的隐性依赖；关闭时不启 Worker 轮询、不锁 `knowledge_projection_states`、不写冗余 `EvidencePackage` JSON）。
-   - 消灭生产热路径 **61 处 `HasTable()`**（改为启动期或 SQLite 测试构造期建全表）；抽离 `packages/api-types` 消除 `25.8k` 行重复 `generated.ts`；抽离共享 `internal/platform/redispubsub`（复用 `cancel_pubsub.go` 重连与握手超时）消灭 5 份 Sentinel 与 `dlp`/`compliance` 280L 克隆；收敛 4 套 SSRF、4 份 Nginx 模板、5 套 `RetrievalParams` 与 `postgres` 旧 `chunks.embedding` 死列双写；扩展 `archtest/deps.go` 封堵 `contracts/tasks`、`transport/views`、`retrieval/ports.go -> search`、`config -> retrieval`、`knowledgebase -> config` 全部盲区；拆分 `ingestion`/`tablehouse`/`budgets`/`LegalHoldsTab`/`ComplianceHardeningTab` 巨石模块；清理 `scripts/archive/` 并抽取统一 Shell 公共库；修复 `web/vite.config.ts` AntD 6 `@rc-component/*` 分包与 `useApiMutation` 覆盖率。
+   - 消灭生产热路径 **80 处 `HasTable()`**（改为启动期或 SQLite 测试构造期建全表）；抽离 `packages/api-types` 消除 `26.4k` 行重复 `generated.ts`；抽离共享 `internal/platform/redispubsub`（复用 `cancel_pubsub.go` 重连与握手超时）消灭 5 份 Sentinel 与 `dlp`/`compliance` 280L 克隆；收敛 4 套 SSRF、4 份 Nginx 模板、5 套 `RetrievalParams` 与 `postgres` 旧 `chunks.embedding` 死列双写；扩展 `archtest/deps.go` 封堵 `contracts/tasks`、`transport/views`、`retrieval/ports.go -> search`、`config -> retrieval`、`knowledgebase -> config` 全部盲区；拆分 `ingestion`/`tablehouse`/`budgets`/`LegalHoldsTab`/`ComplianceHardeningTab` 巨石模块；清理 `scripts/archive/` 并抽取统一 Shell 公共库；修复 `web/vite.config.ts` AntD 6 `@rc-component/*` 分包与 `useApiMutation` 覆盖率。
 2. **打通 ISV/OEM 商业化最后 4 个扩展口**：
-   - **多方言模型/Rerank 工厂**：支持原生 Anthropic Messages / Azure OpenAI（`?api-version=` & `api-key`）/ AWS Bedrock / OpenAI 推理模型参数适配，以及 Cohere v2 / HuggingFace TEI / vLLM / SiliconFlow / DashScope Rerank，并将剩余 6 处模型路径全量纳入预算计费。
+   - **原生多云模型工厂与高可用回退**：支持原生 Anthropic Messages / Azure OpenAI（`?api-version=` & `api-key`）/ AWS Bedrock / Google Vertex AI，并补齐 Embedding 与 Rerank 的多上游回退链（注：OpenAI `o1/o3/o4-mini/gpt-5` 推理模型、Cohere v2 / TEI / vLLM / SiliconFlow / DashScope Rerank 与全路径预算计费已于阶段 2A++/Phase 0 落地）。
    - **硬件密码机、医疗 DLP 与政务/金融格式**：将 `SM2Signer` 抽象为可对接 PKCS#11 / GM/T 0018 SDF 的 `Signer` 接口并支持跨 KMS 双活解密；抽象 `dlp.Detector` 支持词典/NER/HIPAA PHI（增加 NFKC 与零宽字符归一化）；补齐 `.ofd` 与 `.eml/.msg` 解析；补齐 GCP/Azure 云工作负载身份。
    - **白标 OEM 与 SDK 完备化**：Web 抽离运行时 `BrandConfig` / 清理个人仓库链接与 117 处硬编码色值 / 支持 Vite `base` + Router `basename` 子路径部署 + Helm 可配置 iframe `frame-ancestors`；合并 Python SDK Sync/Async 核心并补齐类型模型、扩大 TS/Py SDK 至治理控制面核心操作（目标 ≥50% 关键端点）、补全元数据并打通 Release 自动发布 npm/PyPI；拆分 `mcpserver.Backend` 消灭 18 处 `any`；让 Preset 行业包脱敏/术语/权限/评估配置真正运行时生效。
    - **大租户压测与信创联合验证（`B11`）**：在已完成 `authz/policy_store.go` 规模化重构与非 `DEV_AUTH` 真实认证 E2E 的基础上，联合 1–3 家种子 ISV 完成 1 万用户 / 10 万文档压测及 openGauss/KingbaseES 实机验证后正式冻结 `v1.0`。

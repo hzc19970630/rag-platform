@@ -1223,3 +1223,158 @@ func TestBuildFTSScoreAndMatchForDialectScoresAllGINBigramsNonZero(t *testing.T)
 		t.Fatalf("matchExpr placeholder count (%d) != len(matchArgs) (%d)", got, len(matchArgs))
 	}
 }
+
+func TestPostgresFTSPreservesOneCharCJKAndUnspacedMixedLatinTokens(t *testing.T) {
+	// 1. Mixed 2-char + 1-char CJK query ("预算 税") keeps 1-char "税" in scoreParts
+	//    while keeping WHERE strictly GIN-indexed (no unindexed 1-char LIKE OR'd into WHERE).
+	latin, cjkTerms, mixedLatin := extractFTSTermsWithMixed("预算 税")
+	if len(latin) != 0 || len(mixedLatin) != 0 {
+		t.Fatalf("unexpected latin/mixed for '预算 税': latin=%v mixed=%v", latin, mixedLatin)
+	}
+	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatchForDialectWithMixed("c.content", latin, cjkTerms, mixedLatin, true)
+	if matchExpr != "rag_cjk_bigrams(c.content) && ARRAY[?]::text[]" {
+		t.Fatalf("expected pure bigram GIN predicate for '预算 税', got: %s", matchExpr)
+	}
+	if strings.Contains(matchExpr, "LIKE") {
+		t.Fatalf("1-char CJK LIKE must not be OR'd into GIN WHERE: %s", matchExpr)
+	}
+	wantArgs := []any{"预算"}
+	if !reflect.DeepEqual(matchArgs, wantArgs) {
+		t.Fatalf("mixed 2-char + 1-char matchArgs = %v, want %v", matchArgs, wantArgs)
+	}
+	hasTaxInScore := false
+	for _, a := range scoreArgs {
+		if a == "%税%" {
+			hasTaxInScore = true
+			break
+		}
+	}
+	if !hasTaxInScore {
+		t.Fatalf("expected 1-char CJK term '税' retained in scoreArgs, got %v", scoreArgs)
+	}
+	if strings.Count(scoreExpr, "?") != len(scoreArgs) || strings.Count(matchExpr, "?") != len(matchArgs) {
+		t.Fatalf("placeholder mismatch: score(%d/%d) match(%d/%d)",
+			strings.Count(scoreExpr, "?"), len(scoreArgs), strings.Count(matchExpr, "?"), len(matchArgs))
+	}
+
+	// 2. Unspaced mixed Latin+CJK token ("PostgreSQL数据库", >=3-char Latin) emits
+	//    pg_trgm-indexable LIKE substring match alongside to_tsvector and CJK bigrams.
+	latin2, cjk2, mixedLatin2 := extractFTSTermsWithMixed("PostgreSQL数据库")
+	if !reflect.DeepEqual(latin2, []string{"postgresql"}) || !reflect.DeepEqual(mixedLatin2, []string{"postgresql"}) {
+		t.Fatalf("extractFTSTermsWithMixed('PostgreSQL数据库') = latin:%v mixed:%v", latin2, mixedLatin2)
+	}
+	score2, scoreArgs2, match2, matchArgs2 := buildFTSScoreAndMatchForDialectWithMixed("c.content", latin2, cjk2, mixedLatin2, true)
+	for _, must := range []string{
+		"to_tsvector('simple', c.content) @@ to_tsquery('simple', ?)",
+		`lower(c.content) LIKE ? ESCAPE '\'`,
+		"rag_cjk_bigrams(c.content) && ARRAY[?,?]::text[]",
+	} {
+		if !strings.Contains(match2, must) {
+			t.Fatalf("unspaced mixed PG WHERE missing %q:\n%s", must, match2)
+		}
+	}
+	wantArgs2 := []any{"postgresql", "%postgresql%", "数据", "据库"}
+	if !reflect.DeepEqual(matchArgs2, wantArgs2) {
+		t.Fatalf("unspaced mixed matchArgs = %v, want %v", matchArgs2, wantArgs2)
+	}
+	if strings.Count(score2, "?") != len(scoreArgs2) || strings.Count(match2, "?") != len(matchArgs2) {
+		t.Fatalf("unspaced mixed placeholder mismatch: score(%d/%d) match(%d/%d)",
+			strings.Count(score2, "?"), len(scoreArgs2), strings.Count(match2, "?"), len(matchArgs2))
+	}
+
+	// 3. End-to-end SearchKeyword on mock PG emits the >=3-char LIKE pattern for unspaced mixed query.
+	chunkCols := []string{
+		"chunk_id", "chunk_revision", "document_id", "document_version_id",
+		"knowledge_base_id", "parent_id", "ordinal", "content", "content_hash",
+		"heading_path", "page_number", "source_path", "score",
+	}
+	db, spy := openMockPostgresDB(t, chunkCols, nil)
+	if _, err := NewPostgresFTSSearcher(db).SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"}, Query: "PostgreSQL数据库", TopK: 5,
+	}); err != nil {
+		t.Fatalf("SearchKeyword unspaced mixed: %v", err)
+	}
+	qs := spy.queries()
+	if len(qs) != 1 || !strings.Contains(qs[0].sql, `lower(c.content) LIKE`) {
+		t.Fatalf("expected LIKE pattern in PG SearchKeyword SQL, got: %+v", qs)
+	}
+	foundLikeArg := false
+	for _, a := range qs[0].args {
+		if a == "%postgresql%" {
+			foundLikeArg = true
+			break
+		}
+	}
+	if !foundLikeArg {
+		t.Fatalf("expected %%postgresql%% arg in PG SearchKeyword args, got %v", qs[0].args)
+	}
+}
+
+func TestPostgresFTSBigramGINExcludesShortLikePredicatesFromWhere(t *testing.T) {
+	cases := []struct {
+		query         string
+		wantMatch     string
+		wantMatchArgs []any
+		wantScoreArg  string
+	}{
+		{
+			query:         "Q1预算",
+			wantMatch:     "to_tsvector('simple', c.content) @@ to_tsquery('simple', ?) OR rag_cjk_bigrams(c.content) && ARRAY[?]::text[]",
+			wantMatchArgs: []any{"q1", "预算"},
+			wantScoreArg:  "%q1%",
+		},
+		{
+			query:         "V2接口",
+			wantMatch:     "to_tsvector('simple', c.content) @@ to_tsquery('simple', ?) OR rag_cjk_bigrams(c.content) && ARRAY[?]::text[]",
+			wantMatchArgs: []any{"v2", "接口"},
+			wantScoreArg:  "%v2%",
+		},
+		{
+			query:         "新的架构设计",
+			wantMatch:     "rag_cjk_bigrams(c.content) && ARRAY[?,?,?]::text[]",
+			wantMatchArgs: []any{"架构", "构设", "设计"},
+			wantScoreArg:  "%新%",
+		},
+		{
+			query:         "PostgreSQL 税",
+			wantMatch:     "to_tsvector('simple', c.content) @@ to_tsquery('simple', ?)",
+			wantMatchArgs: []any{"postgresql"},
+			wantScoreArg:  "%税%",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.query, func(t *testing.T) {
+			latin, cjkTerms, mixedLatin := extractFTSTermsWithMixed(tc.query)
+			scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatchForDialectWithMixed("c.content", latin, cjkTerms, mixedLatin, true)
+			if strings.Contains(matchExpr, "LIKE") {
+				t.Fatalf("query %q emitted unindexed <3-char LIKE in GIN WHERE: %s (args=%v)", tc.query, matchExpr, matchArgs)
+			}
+			if matchExpr != tc.wantMatch {
+				t.Fatalf("query %q matchExpr = %q, want %q", tc.query, matchExpr, tc.wantMatch)
+			}
+			if !reflect.DeepEqual(matchArgs, tc.wantMatchArgs) {
+				t.Fatalf("query %q matchArgs = %v, want %v", tc.query, matchArgs, tc.wantMatchArgs)
+			}
+			foundScore := false
+			for _, a := range scoreArgs {
+				if a == tc.wantScoreArg {
+					foundScore = true
+					break
+				}
+			}
+			if !foundScore {
+				t.Fatalf("query %q missing %q in scoreArgs %v", tc.query, tc.wantScoreArg, scoreArgs)
+			}
+			if strings.Count(scoreExpr, "?") != len(scoreArgs) || strings.Count(matchExpr, "?") != len(matchArgs) {
+				t.Fatalf("query %q placeholder mismatch: score(%d/%d) match(%d/%d)",
+					tc.query, strings.Count(scoreExpr, "?"), len(scoreArgs), strings.Count(matchExpr, "?"), len(matchArgs))
+			}
+		})
+	}
+
+	// Fallback when ONLY <3-char mixed Latin token is supplied directly with no other predicates.
+	_, _, fbMatch, fbArgs := buildFTSScoreAndMatchForDialectWithMixed("c.content", nil, nil, []string{"q1"}, true)
+	if fbMatch != `lower(c.content) LIKE ? ESCAPE '\'` || !reflect.DeepEqual(fbArgs, []any{"%q1%"}) {
+		t.Fatalf("pure <3-char mixedLatin fallback = (%q, %v), want LIKE %%q1%%", fbMatch, fbArgs)
+	}
+}

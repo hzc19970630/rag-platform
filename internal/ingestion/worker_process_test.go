@@ -45,18 +45,37 @@ func (r *rowStreamingReader) ParseBlocksStreamRows(_ context.Context, _ SourceOb
 
 type recordingMaterializer struct {
 	cleared      []TableMaterializeTarget
+	clearErr     error
+	clearErrs    []error
 	batches      map[string]int
+	written      []TableRowBatch
 	transportErr map[string]error
 	sheetErr     map[string]string
 }
 
 func (m *recordingMaterializer) ClearVersion(_ context.Context, target TableMaterializeTarget) error {
 	m.cleared = append(m.cleared, target)
-	return nil
+	if len(m.clearErrs) > 0 {
+		err := m.clearErrs[0]
+		m.clearErrs = m.clearErrs[1:]
+		return err
+	}
+	return m.clearErr
 }
 
 func (m *recordingMaterializer) WriteBatch(_ context.Context, target TableMaterializeTarget, batch TableRowBatch) (TableMaterializeResult, error) {
 	m.batches[batch.Sheet]++
+	copiedBatch := batch
+	if len(batch.Header) > 0 {
+		copiedBatch.Header = append([]string(nil), batch.Header...)
+	}
+	if len(batch.Rows) > 0 {
+		copiedBatch.Rows = make([][]string, len(batch.Rows))
+		for i, row := range batch.Rows {
+			copiedBatch.Rows[i] = append([]string(nil), row...)
+		}
+	}
+	m.written = append(m.written, copiedBatch)
 	if err := m.transportErr[batch.Sheet]; err != nil {
 		return TableMaterializeResult{}, err
 	}
@@ -134,6 +153,474 @@ func TestRowForwarderPropagatesTransportErrors(t *testing.T) {
 	if err := worker.rowForwarder(context.Background(), TableMaterializeTarget{}, map[string]TableMaterializeResult{})(TableRowBatch{Sheet: "Sheet1"}); err == nil {
 		t.Fatalf("transport error must abort the parse stage")
 	}
+}
+
+func TestParseAndNormalizeEnforceDLPOnTablehouseParquet(t *testing.T) {
+	// 1. DLP MASK masks PII inside both table header and row cells in a single
+	//    DLP batch BEFORE calling materializer.WriteBatch, without mutating
+	//    caller-owned header/row slices.
+	t.Run("mask_header_and_rows_before_write_batch", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		origHeader := []string{"name", "phone_13812345678", ""}
+		origRows := [][]string{
+			{"Alice", "13812345678", ""},
+			{"Bob", "safe-value", "   "},
+		}
+		reader := &rowStreamingReader{
+			result: ParseResult{
+				Title: "Contacts", ParserVersion: "v1",
+				Blocks: []DocumentBlock{{Kind: "table", Text: "name | phone_13812345678\nAlice | 13812345678", Table: &TableMeta{Sheet: "Contacts", Header: []string{"name", "phone_13812345678", "note"}, RowStart: 2, RowEnd: 3, ColumnCount: 3}}},
+			},
+			batches: []TableRowBatch{
+				{Sheet: "Contacts", Header: origHeader, ColumnTypes: []string{"string", "string", "string"}, ParsedRows: 2, SheetDone: true, Rows: origRows},
+			},
+		}
+		materializer := &recordingMaterializer{batches: map[string]int{}}
+		dlpStub := &stubChunkDLPProcessor{maskSource: "13812345678", maskTarget: "138****5678"}
+		worker.reader = reader
+		worker.SetTableMaterializer(materializer)
+		worker.SetParseTransport(1024, time.Second)
+		worker.SetDLPProcessor(dlpStub)
+
+		if err := runStage(t, worker, db, StageParse); err != nil {
+			t.Fatalf("parse stage with DLP mask: %v", err)
+		}
+		if dlpStub.callCount != 1 {
+			t.Fatalf("DLP ProcessIngestBlocks calls = %d, want 1 (header + rows in single batch)", dlpStub.callCount)
+		}
+		if len(materializer.written) != 1 {
+			t.Fatalf("written batches = %d, want 1", len(materializer.written))
+		}
+		gotHeader := materializer.written[0].Header
+		if gotHeader[0] != "name" || gotHeader[1] != "phone_138****5678" || gotHeader[2] != "" {
+			t.Fatalf("written header = %v, want masked header phone_138****5678", gotHeader)
+		}
+		if origHeader[1] != "phone_13812345678" {
+			t.Fatalf("rowForwarder mutated caller-owned header slice in place")
+		}
+		gotRow := materializer.written[0].Rows[0]
+		if gotRow[0] != "Alice" || gotRow[1] != "138****5678" || gotRow[2] != "" {
+			t.Fatalf("written row = %v, want masked phone 138****5678", gotRow)
+		}
+		if origRows[0][1] != "13812345678" {
+			t.Fatalf("rowForwarder mutated caller-owned row slice in place")
+		}
+	})
+
+	// 1b. DLP MASK also masks PII in batch.Header on empty-rows SheetDone batches.
+	t.Run("mask_header_on_empty_rows_sheet_done_batch", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		origHeader := []string{"owner_13812345678", "qty"}
+		reader := &rowStreamingReader{
+			result: ParseResult{
+				Title: "EmptySheet", ParserVersion: "v1",
+				Blocks: []DocumentBlock{{Kind: "table", Text: "owner | qty"}},
+			},
+			batches: []TableRowBatch{
+				{Sheet: "EmptySheet", Header: origHeader, ColumnTypes: []string{"string", "int"}, ParsedRows: 0, SheetDone: true, Rows: nil},
+			},
+		}
+		materializer := &recordingMaterializer{batches: map[string]int{}}
+		worker.reader = reader
+		worker.SetTableMaterializer(materializer)
+		worker.SetParseTransport(1024, time.Second)
+		worker.SetDLPProcessor(&stubChunkDLPProcessor{maskSource: "13812345678", maskTarget: "138****5678"})
+
+		if err := runStage(t, worker, db, StageParse); err != nil {
+			t.Fatalf("parse stage with empty-rows header mask: %v", err)
+		}
+		if len(materializer.written) != 1 {
+			t.Fatalf("written batches = %d, want 1", len(materializer.written))
+		}
+		if got := materializer.written[0].Header; len(got) != 2 || got[0] != "owner_138****5678" || got[1] != "qty" {
+			t.Fatalf("written empty-rows header = %v, want masked owner_138****5678", got)
+		}
+		if origHeader[0] != "owner_13812345678" {
+			t.Fatalf("rowForwarder mutated caller-owned empty-rows header slice in place")
+		}
+	})
+
+	// 2. DLP BLOCK in rowForwarder immediately stops forwarding, clears already-written
+	//    Parquet batches via ClearVersion, and fails StageParse terminally with CodeDLPBlocked.
+	t.Run("block_rows_clears_version_and_fails_terminally", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		reader := &rowStreamingReader{
+			result: ParseResult{
+				Title: "Contacts", ParserVersion: "v1",
+				Blocks: []DocumentBlock{{Kind: "table", Text: "name | phone\nAlice | ok"}},
+			},
+			batches: []TableRowBatch{
+				{Sheet: "Contacts", Header: []string{"name", "phone"}, ColumnTypes: []string{"string", "string"}, ParsedRows: 1, Rows: [][]string{{"Alice", "ok"}}},
+				{Sheet: "Contacts", Header: []string{"name", "phone"}, ColumnTypes: []string{"string", "string"}, ParsedRows: 2, SheetDone: true, Rows: [][]string{{"Bob", "13812345678"}}},
+			},
+		}
+		materializer := &recordingMaterializer{batches: map[string]int{}}
+		worker.reader = reader
+		worker.SetTableMaterializer(materializer)
+		worker.SetParseTransport(1024, time.Second)
+		worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+		expectTerminalStageFailure(t, worker, db, StageParse, apperror.CodeDLPBlocked)
+		// Initial ClearVersion at parse start + ClearVersion on DLP block = 2 calls.
+		if len(materializer.cleared) != 2 {
+			t.Fatalf("ClearVersion calls = %d, want 2 (initial + DLP block cleanup)", len(materializer.cleared))
+		}
+		// Batch 1 was written before batch 2 triggered block; batch 2 must never be written.
+		if len(materializer.written) != 1 {
+			t.Fatalf("written batches = %d, want 1 (blocked batch must not be written)", len(materializer.written))
+		}
+	})
+
+	// 2b. DLP BLOCK on batch 1 header (with rows) skips redundant ClearVersion
+	//     because no WriteBatch occurred yet; DLP BLOCK on a subsequent
+	//     empty-rows SheetDone header clears previously written batches.
+	t.Run("block_header_with_rows_and_empty_rows_sheet_done", func(t *testing.T) {
+		t.Run("first_batch_header_skips_redundant_clear", func(t *testing.T) {
+			worker, db, _, _, _ := newWorkerFixture(t)
+			reader := &rowStreamingReader{
+				result: ParseResult{
+					Title: "Contacts", ParserVersion: "v1",
+					Blocks: []DocumentBlock{{Kind: "table", Text: "name | phone\nAlice | ok"}},
+				},
+				batches: []TableRowBatch{
+					{Sheet: "Contacts", Header: []string{"name", "phone_13812345678"}, ColumnTypes: []string{"string", "string"}, ParsedRows: 1, SheetDone: true, Rows: [][]string{{"Alice", "ok"}}},
+				},
+			}
+			materializer := &recordingMaterializer{batches: map[string]int{}}
+			worker.reader = reader
+			worker.SetTableMaterializer(materializer)
+			worker.SetParseTransport(1024, time.Second)
+			worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+			expectTerminalStageFailure(t, worker, db, StageParse, apperror.CodeDLPBlocked)
+			// Only the initial ClearVersion at parse start ran; no WriteBatch occurred.
+			if len(materializer.cleared) != 1 {
+				t.Fatalf("ClearVersion calls = %d, want 1 (no extra clear when nothing was written)", len(materializer.cleared))
+			}
+			if len(materializer.written) != 0 {
+				t.Fatalf("written batches = %d, want 0", len(materializer.written))
+			}
+		})
+
+		t.Run("empty_rows_sheet_done_header_clears_prior_batches", func(t *testing.T) {
+			worker, db, _, _, _ := newWorkerFixture(t)
+			reader := &rowStreamingReader{
+				result: ParseResult{
+					Title: "Contacts", ParserVersion: "v1",
+					Blocks: []DocumentBlock{{Kind: "table", Text: "name | phone\nAlice | ok"}},
+				},
+				batches: []TableRowBatch{
+					{Sheet: "Contacts", Header: []string{"name", "phone"}, ColumnTypes: []string{"string", "string"}, ParsedRows: 1, Rows: [][]string{{"Alice", "ok"}}},
+					{Sheet: "Contacts", Header: []string{"name", "phone_13812345678"}, ColumnTypes: []string{"string", "string"}, ParsedRows: 1, SheetDone: true, Rows: nil},
+				},
+			}
+			materializer := &recordingMaterializer{batches: map[string]int{}}
+			worker.reader = reader
+			worker.SetTableMaterializer(materializer)
+			worker.SetParseTransport(1024, time.Second)
+			worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+			expectTerminalStageFailure(t, worker, db, StageParse, apperror.CodeDLPBlocked)
+			if len(materializer.cleared) != 2 {
+				t.Fatalf("ClearVersion calls = %d, want 2 (initial + DLP block cleanup)", len(materializer.cleared))
+			}
+			if len(materializer.written) != 1 {
+				t.Fatalf("written batches = %d, want 1", len(materializer.written))
+			}
+		})
+	})
+
+	// 2c. If ClearVersion fails after a DLP block in rowForwarder, StageParse
+	//     MUST return a retryable (non-terminal) error so blocked Parquet files
+	//     are never stranded permanently.
+	t.Run("row_forwarder_clear_version_failure_returns_retryable_error", func(t *testing.T) {
+		worker, db, _, _, _ := newWorkerFixture(t)
+		reader := &rowStreamingReader{
+			result: ParseResult{
+				Title: "Contacts", ParserVersion: "v1",
+				Blocks: []DocumentBlock{{Kind: "table", Text: "name | phone\nAlice | ok"}},
+			},
+			batches: []TableRowBatch{
+				{Sheet: "Contacts", Header: []string{"name", "phone"}, ColumnTypes: []string{"string", "string"}, ParsedRows: 1, Rows: [][]string{{"Alice", "ok"}}},
+				{Sheet: "Contacts", Header: []string{"name", "phone"}, ColumnTypes: []string{"string", "string"}, ParsedRows: 2, SheetDone: true, Rows: [][]string{{"Bob", "13812345678"}}},
+			},
+		}
+		// Initial parse-start clear succeeds; post-DLP-block clear fails transiently.
+		materializer := &recordingMaterializer{
+			batches:   map[string]int{},
+			clearErrs: []error{nil, errors.New("tablehouse timeout")},
+		}
+		worker.reader = reader
+		worker.SetTableMaterializer(materializer)
+		worker.SetParseTransport(1024, time.Second)
+		worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+		err := worker.Process(context.Background(), workerTaskForStage(t, db, StageParse))
+		if err == nil || !strings.Contains(err.Error(), "clear tablehouse after dlp block") {
+			t.Fatalf("StageParse Process = %v, want retryable clear tablehouse after dlp block error", err)
+		}
+		if apperror.IsTerminal(err) {
+			t.Fatalf("ClearVersion failure on DLP block must NOT be terminal: %v", err)
+		}
+		var inbox models.TaskInbox
+		if err := db.First(&inbox, "idempotency_key = ?", "run-1:"+StageParse).Error; err != nil {
+			t.Fatalf("load inbox: %v", err)
+		}
+		if inbox.ProcessedAt != nil {
+			t.Fatalf("retryable ClearVersion failure must not permanently finish inbox: processed_at=%v", inbox.ProcessedAt)
+		}
+
+		// Once TableHouse recovers, retrying StageParse clears Parquet and settles terminally.
+		if err := db.Model(&models.TaskInbox{}).Where("idempotency_key = ?", "run-1:"+StageParse).
+			Updates(map[string]any{"lease_owner": "", "lease_until": nil}).Error; err != nil {
+			t.Fatalf("clear lease for retry: %v", err)
+		}
+		expectTerminalStageFailure(t, worker, db, StageParse, apperror.CodeDLPBlocked)
+	})
+
+	// 3. DLP BLOCK in StageNormalize clears Parquet batches materialized during
+	//    parse when normalized.Materialize is non-empty, skips ClearVersion on
+	//    non-tabular documents, and returns a retryable error if ClearVersion fails.
+	t.Run("normalize_dlp_block_clears_materialized_version", func(t *testing.T) {
+		worker, db, objects, _, _ := newWorkerFixture(t)
+		normKey := normalizedKeyFor(models.DocumentVersion{TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", ID: "ver-1"})
+		payload, err := json.Marshal(NormalizedDocument{
+			SchemaVersion: SchemaNormalizedDocument,
+			Blocks:        []DocumentBlock{{Text: "prose paragraph containing 13812345678"}},
+			Materialize: map[string]TableMaterializeResult{
+				"Contacts": {Status: MaterializeStatusReady, Rows: 1},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal normalized: %v", err)
+		}
+		objects.data[normKey] = payload
+		if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+			"status": StatusParsed, "normalized_key": normKey,
+		}).Error; err != nil {
+			t.Fatalf("seed parsed version: %v", err)
+		}
+		materializer := &recordingMaterializer{batches: map[string]int{}}
+		worker.SetTableMaterializer(materializer)
+		worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+		expectTerminalStageFailure(t, worker, db, StageNormalize, apperror.CodeDLPBlocked)
+		if len(materializer.cleared) != 1 || materializer.cleared[0].VersionID != "ver-1" {
+			t.Fatalf("expected ClearVersion for ver-1 on StageNormalize DLP block, got %+v", materializer.cleared)
+		}
+	})
+
+	t.Run("normalize_dlp_block_skips_clear_when_non_tabular", func(t *testing.T) {
+		worker, db, objects, _, _ := newWorkerFixture(t)
+		normKey := normalizedKeyFor(models.DocumentVersion{TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", ID: "ver-1"})
+		payload, err := json.Marshal(NormalizedDocument{
+			SchemaVersion: SchemaNormalizedDocument,
+			Blocks:        []DocumentBlock{{Text: "prose paragraph containing 13812345678"}},
+		})
+		if err != nil {
+			t.Fatalf("marshal normalized: %v", err)
+		}
+		objects.data[normKey] = payload
+		if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+			"status": StatusParsed, "normalized_key": normKey,
+		}).Error; err != nil {
+			t.Fatalf("seed parsed version: %v", err)
+		}
+		materializer := &recordingMaterializer{batches: map[string]int{}, clearErr: errors.New("should not be called")}
+		worker.SetTableMaterializer(materializer)
+		worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+		expectTerminalStageFailure(t, worker, db, StageNormalize, apperror.CodeDLPBlocked)
+		if len(materializer.cleared) != 0 {
+			t.Fatalf("non-tabular normalize DLP block must skip ClearVersion, got %+v", materializer.cleared)
+		}
+	})
+
+	t.Run("normalize_clear_version_failure_returns_retryable_error", func(t *testing.T) {
+		worker, db, objects, _, _ := newWorkerFixture(t)
+		normKey := normalizedKeyFor(models.DocumentVersion{TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", ID: "ver-1"})
+		payload, err := json.Marshal(NormalizedDocument{
+			SchemaVersion: SchemaNormalizedDocument,
+			Blocks:        []DocumentBlock{{Text: "prose paragraph containing 13812345678"}},
+			Materialize: map[string]TableMaterializeResult{
+				"Contacts": {Status: MaterializeStatusReady, Rows: 1},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal normalized: %v", err)
+		}
+		objects.data[normKey] = payload
+		if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+			"status": StatusParsed, "normalized_key": normKey,
+		}).Error; err != nil {
+			t.Fatalf("seed parsed version: %v", err)
+		}
+		materializer := &recordingMaterializer{
+			batches:  map[string]int{},
+			clearErr: errors.New("s3 delete failed"),
+		}
+		worker.SetTableMaterializer(materializer)
+		worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+		if err := db.Model(&models.PipelineRun{}).Where("id = ?", "run-1").Update("status", StatusForStage(StageNormalize)).Error; err != nil {
+			t.Fatalf("set pipeline status: %v", err)
+		}
+		err = worker.Process(context.Background(), workerTaskForStage(t, db, StageNormalize))
+		if err == nil || !strings.Contains(err.Error(), "clear tablehouse after dlp block") {
+			t.Fatalf("StageNormalize Process = %v, want retryable clear tablehouse after dlp block error", err)
+		}
+		if apperror.IsTerminal(err) {
+			t.Fatalf("normalize ClearVersion failure must NOT be terminal: %v", err)
+		}
+		var inbox models.TaskInbox
+		if err := db.First(&inbox, "idempotency_key = ?", "run-1:"+StageNormalize).Error; err != nil {
+			t.Fatalf("load inbox: %v", err)
+		}
+		if inbox.ProcessedAt != nil {
+			t.Fatalf("retryable normalize ClearVersion failure must not permanently finish inbox: processed_at=%v", inbox.ProcessedAt)
+		}
+
+		// Once ClearVersion recovers, retrying StageNormalize clears Parquet and settles terminally.
+		materializer.clearErr = nil
+		if err := db.Model(&models.TaskInbox{}).Where("idempotency_key = ?", "run-1:"+StageNormalize).
+			Updates(map[string]any{"lease_owner": "", "lease_until": nil}).Error; err != nil {
+			t.Fatalf("clear lease for retry: %v", err)
+		}
+		expectTerminalStageFailure(t, worker, db, StageNormalize, apperror.CodeDLPBlocked)
+		if len(materializer.cleared) != 2 {
+			t.Fatalf("ClearVersion calls after retry = %d, want 2", len(materializer.cleared))
+		}
+	})
+
+	// 4. DLP MASK in StageNormalize masks PII across blocks[].Text,
+	//    blocks[].Table.Header, normalized.Sheets[].Header, and
+	//    normalized.Sheets[].SampleRows before persisting normalized.json.
+	t.Run("normalize_masks_sheet_header_sample_rows_and_block_table_header", func(t *testing.T) {
+		worker, db, objects, _, _ := newWorkerFixture(t)
+		normKey := normalizedKeyFor(models.DocumentVersion{TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", ID: "ver-1"})
+		payload, err := json.Marshal(NormalizedDocument{
+			SchemaVersion: SchemaNormalizedDocument,
+			Sheets: []SheetMeta{
+				{
+					Name:       "Contacts",
+					Header:     []string{"name", "phone_13812345678", ""},
+					SampleRows: []string{"Alice | 13812345678", "Bob | ok"},
+				},
+			},
+			Blocks: []DocumentBlock{
+				{
+					Kind: "table",
+					Text: "name | phone_13812345678\nAlice | 13812345678",
+					Table: &TableMeta{
+						Sheet:  "Contacts",
+						Header: []string{"name", "phone_13812345678", ""},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal normalized: %v", err)
+		}
+		objects.data[normKey] = payload
+		if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+			"status": StatusParsed, "normalized_key": normKey,
+		}).Error; err != nil {
+			t.Fatalf("seed parsed version: %v", err)
+		}
+		dlpStub := &stubChunkDLPProcessor{maskSource: "13812345678", maskTarget: "138****5678"}
+		worker.SetDLPProcessor(dlpStub)
+
+		if err := runStage(t, worker, db, StageNormalize); err != nil {
+			t.Fatalf("StageNormalize mask: %v", err)
+		}
+		if dlpStub.callCount != 1 {
+			t.Fatalf("DLP calls = %d, want 1 combined call", dlpStub.callCount)
+		}
+		rawSaved := string(objects.data[normKey])
+		if strings.Contains(rawSaved, "13812345678") {
+			t.Fatalf("unmasked PII leaked into normalized.json: %s", rawSaved)
+		}
+		var saved NormalizedDocument
+		if err := json.Unmarshal(objects.data[normKey], &saved); err != nil {
+			t.Fatalf("unmarshal saved normalized: %v", err)
+		}
+		if got := saved.Sheets[0].Header; len(got) != 3 || got[1] != "phone_138****5678" {
+			t.Fatalf("saved Sheets[0].Header = %v", got)
+		}
+		if got := saved.Sheets[0].SampleRows; len(got) != 2 || got[0] != "Alice | 138****5678" || got[1] != "Bob | ok" {
+			t.Fatalf("saved Sheets[0].SampleRows = %v", got)
+		}
+		if got := saved.Blocks[0].Table.Header; len(got) != 3 || got[1] != "phone_138****5678" {
+			t.Fatalf("saved Blocks[0].Table.Header = %v", got)
+		}
+		if !strings.Contains(saved.Blocks[0].Text, "138****5678") {
+			t.Fatalf("saved Blocks[0].Text = %q, want masked phone", saved.Blocks[0].Text)
+		}
+	})
+
+	// 5. DLP BLOCK in StageNormalize blocks PII occurring ONLY in
+	//    Sheets[].Header, Sheets[].SampleRows, or Blocks[].Table.Header.
+	t.Run("normalize_blocks_pii_in_table_metadata_fields", func(t *testing.T) {
+		cases := []struct {
+			name string
+			doc  NormalizedDocument
+		}{
+			{
+				name: "sheets_header",
+				doc: NormalizedDocument{
+					SchemaVersion: SchemaNormalizedDocument,
+					Blocks:        []DocumentBlock{{Kind: "table", Text: "safe text"}},
+					Sheets:        []SheetMeta{{Name: "S1", Header: []string{"name", "phone_13812345678"}}},
+					Materialize:   map[string]TableMaterializeResult{"S1": {Status: MaterializeStatusReady, Rows: 1}},
+				},
+			},
+			{
+				name: "sheets_sample_rows",
+				doc: NormalizedDocument{
+					SchemaVersion: SchemaNormalizedDocument,
+					Blocks:        []DocumentBlock{{Kind: "table", Text: "safe text"}},
+					Sheets:        []SheetMeta{{Name: "S1", Header: []string{"name", "phone"}, SampleRows: []string{"Alice | 13812345678"}}},
+					Materialize:   map[string]TableMaterializeResult{"S1": {Status: MaterializeStatusReady, Rows: 1}},
+				},
+			},
+			{
+				name: "block_table_header",
+				doc: NormalizedDocument{
+					SchemaVersion: SchemaNormalizedDocument,
+					Blocks: []DocumentBlock{{
+						Kind:  "table",
+						Text:  "safe text",
+						Table: &TableMeta{Sheet: "S1", Header: []string{"name", "phone_13812345678"}},
+					}},
+					Materialize: map[string]TableMaterializeResult{"S1": {Status: MaterializeStatusReady, Rows: 1}},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				worker, db, objects, _, _ := newWorkerFixture(t)
+				normKey := normalizedKeyFor(models.DocumentVersion{TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentID: "doc-a", ID: "ver-1"})
+				payload, err := json.Marshal(tc.doc)
+				if err != nil {
+					t.Fatalf("marshal normalized: %v", err)
+				}
+				objects.data[normKey] = payload
+				if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+					"status": StatusParsed, "normalized_key": normKey,
+				}).Error; err != nil {
+					t.Fatalf("seed parsed version: %v", err)
+				}
+				materializer := &recordingMaterializer{batches: map[string]int{}}
+				worker.SetTableMaterializer(materializer)
+				worker.SetDLPProcessor(&stubChunkDLPProcessor{block: true, maskSource: "13812345678"})
+
+				expectTerminalStageFailure(t, worker, db, StageNormalize, apperror.CodeDLPBlocked)
+				if len(materializer.cleared) != 1 || materializer.cleared[0].VersionID != "ver-1" {
+					t.Fatalf("%s: expected ClearVersion for ver-1, got %+v", tc.name, materializer.cleared)
+				}
+			})
+		}
+	})
 }
 
 type recordingIndexWriter struct {

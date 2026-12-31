@@ -715,13 +715,13 @@ func TestRemoteChatterHonorsTemperatureAndMaxTokens(t *testing.T) {
 	if len(received) != 3 {
 		t.Fatalf("received %d requests, want 3", len(received))
 	}
-	if received[0].Temperature != 0.35 || received[0].MaxTokens != 2048 {
+	if received[0].Temperature == nil || *received[0].Temperature != 0.35 || received[0].MaxTokens != 2048 {
 		t.Fatalf("req[0] = temp:%v maxTokens:%d, want 0.35 / 2048", received[0].Temperature, received[0].MaxTokens)
 	}
-	if received[1].Temperature != 0.7 || received[1].MaxTokens != 512 {
+	if received[1].Temperature == nil || *received[1].Temperature != 0.7 || received[1].MaxTokens != 512 {
 		t.Fatalf("req[1] = temp:%v maxTokens:%d, want 0.7 / 512", received[1].Temperature, received[1].MaxTokens)
 	}
-	if received[2].Temperature != 1.15 {
+	if received[2].Temperature == nil || *received[2].Temperature != 1.15 {
 		t.Fatalf("req[2] = temp:%v, want 1.15 (request.Temperature overrides context)", received[2].Temperature)
 	}
 }

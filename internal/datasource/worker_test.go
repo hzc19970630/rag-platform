@@ -403,3 +403,122 @@ func TestRetryDelayHonorsRetryAfterWithCap(t *testing.T) {
 		t.Fatalf("invalid retry-after must fall back to backoff: %v", got)
 	}
 }
+
+func TestWorkerIncrementalSyncCarriesForwardPolicyBlockedItems(t *testing.T) {
+	ctx := context.Background()
+	db, svc, authorizer := setupD4TestEnv(t)
+	if err := db.AutoMigrate(
+		&models.Chunk{}, &models.ChunkRevision{}, &models.ChunkEmbedding{},
+		&models.EmbeddingMigration{}, &models.TableAsset{},
+		&models.EvidencePackage{}, &models.TaskInbox{},
+	); err != nil {
+		t.Fatalf("migrate ingestion tables: %v", err)
+	}
+
+	var (
+		currentManifest Manifest
+		heldBody        = "held content v1"
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(currentManifest)
+		case "/files/held.md":
+			_, _ = w.Write([]byte(heldBody))
+		case "/files/other.md":
+			_, _ = w.Write([]byte("other incremental content"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	owner := authz.Principal{SubjectID: "u-owner", TenantID: "t1", CredentialType: "session"}
+	created, err := svc.Connectors().Create(ctx, owner, "kb1", CreateConnectorInput{
+		Name:   "inc-policy-carry-conn",
+		Type:   TypeHTTPManifest,
+		Config: ConnectorConfig{ManifestURL: server.URL + "/manifest.json", MaxItemsPerRun: 100},
+	})
+	if err != nil {
+		t.Fatalf("create connector: %v", err)
+	}
+
+	cipher, err := secrets.NewCipher("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	if err != nil {
+		t.Fatalf("new cipher: %v", err)
+	}
+	ingester := ingestion.NewService(db, authorizer, &dsObjects{data: map[string][]byte{}}, nil, 1<<20, 30, ingestion.Quota{})
+	holdGuard := &stubHoldGuard{held: map[string]ingestion.LegalHoldMatch{}}
+	ingester.SetLegalHoldGuard(holdGuard)
+	worker := NewWorker(db, cipher, NewFetcher(FetchOptions{AllowPrivateNetworks: true}), ingester)
+	worker.SetAuthorizer(authorizer)
+
+	seedRun := func(runID string) SyncTask {
+		t.Helper()
+		if err := db.Create(&models.SyncRun{
+			ID: runID, TenantID: "t1", ConnectorID: created.ID, KnowledgeBaseID: "kb1",
+			Mode: ModeManual, Status: StatusPending, Cursor: "{}",
+		}).Error; err != nil {
+			t.Fatalf("seed run %s: %v", runID, err)
+		}
+		return SyncTask{TenantID: "t1", ConnectorID: created.ID, SyncRunID: runID}
+	}
+
+	// Run 1: initial full sync ingests ext-held v1.
+	currentManifest = Manifest{
+		Items: []ManifestItem{{ExternalID: "ext-held", URL: "/files/held.md", Path: "held.md", Version: "v1"}},
+	}
+	if err := worker.Process(ctx, seedRun("run-inc-pb-1")); err != nil {
+		t.Fatalf("run 1: %v", err)
+	}
+
+	// Activate legal hold on ext-held and publish v2 -> Run 2 records PolicyBlockedItems["ext-held"].
+	docID := stableDocumentID(created.ID, "ext-held")
+	holdGuard.held[docID] = ingestion.LegalHoldMatch{HoldID: "hold-inc-1", CaseNumber: "CASE-INC-1"}
+	heldBody = "held content v2 (blocked by legal hold)"
+	currentManifest = Manifest{
+		Items: []ManifestItem{{ExternalID: "ext-held", URL: "/files/held.md", Path: "held.md", Version: "v2"}},
+	}
+	if err := worker.Process(ctx, seedRun("run-inc-pb-2")); err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	r2 := loadRun(t, db, "run-inc-pb-2")
+	fp := decodeCursor(r2.Cursor).PolicyBlockedItems["ext-held"]
+	if r2.ItemsFailed != 1 || fp == "" {
+		t.Fatalf("run 2 expected 1 failure and recorded fingerprint, got failed=%d cursor=%+v", r2.ItemsFailed, decodeCursor(r2.Cursor))
+	}
+
+	// Run 3: incremental sync slice touching only ext-other (does NOT include ext-held).
+	// It MUST carry forward PolicyBlockedItems["ext-held"]!
+	currentManifest = Manifest{
+		SyncMode:   SyncModeIncremental,
+		NextCursor: "inc-cursor-3",
+		Items:      []ManifestItem{{ExternalID: "ext-other", URL: "/files/other.md", Path: "other.md", Version: "v1"}},
+	}
+	if err := worker.Process(ctx, seedRun("run-inc-pb-3")); err != nil {
+		t.Fatalf("run 3: %v", err)
+	}
+	r3 := loadRun(t, db, "run-inc-pb-3")
+	c3 := decodeCursor(r3.Cursor)
+	if r3.Status != StatusSucceeded || c3.PolicyBlockedItems["ext-held"] != fp {
+		t.Fatalf("incremental run 3 dropped PolicyBlockedItems: status=%s cursor=%+v want fp=%q", r3.Status, c3, fp)
+	}
+
+	// Run 4: subsequent full sync sees ext-held v2 again -> must recognize it as already-known
+	// policy-blocked (skipped=1, failed=0, StatusSucceeded) rather than re-escalating!
+	currentManifest = Manifest{
+		Items: []ManifestItem{
+			{ExternalID: "ext-held", URL: "/files/held.md", Path: "held.md", Version: "v2"},
+			{ExternalID: "ext-other", URL: "/files/other.md", Path: "other.md", Version: "v1"},
+		},
+	}
+	if err := worker.Process(ctx, seedRun("run-inc-pb-4")); err != nil {
+		t.Fatalf("run 4: %v", err)
+	}
+	r4 := loadRun(t, db, "run-inc-pb-4")
+	if r4.Status != StatusSucceeded || r4.ItemsFailed != 0 || r4.ItemsSkipped != 2 {
+		t.Fatalf("run 4 re-escalated carried-forward policy-blocked item: status=%s failed=%d skipped=%d",
+			r4.Status, r4.ItemsFailed, r4.ItemsSkipped)
+	}
+}

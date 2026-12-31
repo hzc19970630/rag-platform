@@ -359,6 +359,10 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 	if s.scopeStore == nil {
 		hasAccessResolver = false
 	}
+	folderResolver, hasFolderResolver := s.scopeStore.(ResourceFolderResolver)
+	if s.scopeStore == nil || hasAccessResolver {
+		hasFolderResolver = false
+	}
 	for _, ref := range refs {
 		if ref.TenantID != scope.TenantID {
 			continue
@@ -370,8 +374,11 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 		_, folderRestricted := scope.FolderScopes[ref.KnowledgeBaseID]
 		// Always collect chunk/document IDs when ResourceAccessResolver is
 		// available so cross-KB ownership (documents.knowledge_base_id ==
-		// ref.KnowledgeBaseID) is verified even on unrestricted KBs.
-		if !hasAccessResolver && !kbSourceRestricted && (!folderRestricted || ref.FolderID != "") {
+		// ref.KnowledgeBaseID), active document existence, and authoritative
+		// folder_id are verified even on unrestricted KBs. Also collect when
+		// folderRestricted with ResourceFolderResolver so authoritative DB
+		// folder_id overrides any stale caller-supplied ref.FolderID.
+		if !hasAccessResolver && !kbSourceRestricted && (!folderRestricted || !hasFolderResolver) {
 			continue
 		}
 		switch ref.ResourceType {
@@ -404,9 +411,9 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 			if err != nil {
 				return nil, err
 			}
-		} else if resolver, ok := s.scopeStore.(ResourceFolderResolver); ok && s.scopeStore != nil {
+		} else if hasFolderResolver {
 			var err error
-			chunkFolders, documentFolders, err = resolver.ResolveResourceFolders(ctx, scope.TenantID, chunkIDs, documentIDs)
+			chunkFolders, documentFolders, err = folderResolver.ResolveResourceFolders(ctx, scope.TenantID, chunkIDs, documentIDs)
 			if err != nil {
 				return nil, err
 			}
@@ -424,6 +431,18 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 			return ResourceAccessMeta{}, false
 		}
 	}
+	lookupFolder := func(ref ResourceRef) (string, bool) {
+		switch ref.ResourceType {
+		case "chunk":
+			folderID, ok := chunkFolders[ref.ResourceID]
+			return folderID, ok
+		case "document":
+			folderID, ok := documentFolders[ref.ResourceID]
+			return folderID, ok
+		default:
+			return "", false
+		}
+	}
 	result := make([]ResourceRef, 0, len(refs))
 	for _, ref := range refs {
 		if ref.TenantID != scope.TenantID {
@@ -436,6 +455,12 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 		// Reject cross-KB forgery whenever the backing document belongs to a
 		// different knowledge base than the caller-supplied ref.KnowledgeBaseID.
 		if found && meta.KnowledgeBaseID != "" && meta.KnowledgeBaseID != ref.KnowledgeBaseID {
+			continue
+		}
+		// Fail closed whenever a backing ResourceAccessResolver is configured
+		// and a chunk/document ref cannot be resolved (soft-deleted, superseded,
+		// nonexistent, or forged cross-tenant/cross-KB ID), even on plain KBs.
+		if hasAccessResolver && (ref.ResourceType == "chunk" || ref.ResourceType == "document") && !found {
 			continue
 		}
 		kbSourceRestricted := !scope.BypassSourceACL && (scope.SourceACLRestrictedKBs[ref.KnowledgeBaseID] || scope.SourceACLOnlyKBs[ref.KnowledgeBaseID])
@@ -461,11 +486,8 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 				continue
 			}
 			if _, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; restricted {
-				folderID := ref.FolderID
-				if folderID == "" {
-					folderID = meta.FolderID
-				}
-				if !folderAllowed(ref.KnowledgeBaseID, folderID) {
+				// Always prefer authoritative DB meta.FolderID over caller-supplied ref.FolderID.
+				if !folderAllowed(ref.KnowledgeBaseID, meta.FolderID) {
 					continue
 				}
 			}
@@ -473,18 +495,19 @@ func (s *Service) FilterReadable(ctx context.Context, scope AuthorizationScope, 
 			continue
 		}
 		if _, restricted := scope.FolderScopes[ref.KnowledgeBaseID]; restricted {
-			folderID := ref.FolderID
-			if folderID == "" {
-				if found {
-					folderID = meta.FolderID
-				} else {
-					switch ref.ResourceType {
-					case "chunk":
-						folderID = chunkFolders[ref.ResourceID]
-					case "document":
-						folderID = documentFolders[ref.ResourceID]
-					}
+			var folderID string
+			if found {
+				// Always prefer authoritative DB meta.FolderID over caller-supplied ref.FolderID
+				// (including empty string when a document moved to KB root).
+				folderID = meta.FolderID
+			} else if hasFolderResolver && (ref.ResourceType == "chunk" || ref.ResourceType == "document") {
+				dbFolderID, ok := lookupFolder(ref)
+				if !ok {
+					continue
 				}
+				folderID = dbFolderID
+			} else {
+				folderID = ref.FolderID
 			}
 			if !folderAllowed(ref.KnowledgeBaseID, folderID) {
 				continue

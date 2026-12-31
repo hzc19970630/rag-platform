@@ -346,7 +346,9 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
       setStates([]);
     } catch (cause) {
       if (!isActive()) return;
+      setPendingUser("");
       setStreamed(undefined);
+      setStates([]);
       setStreamError({
         message: cause instanceof Error ? cause.message : t("chat.failed"),
         baselineMessageId,

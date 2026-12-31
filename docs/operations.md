@@ -115,7 +115,7 @@ RTO_TARGET_SECONDS=3600 RPO_TARGET_SECONDS=900 ./scripts/m13_pitr_drill.sh \
 1. 用 `pg_dump --format=custom --no-owner --no-privileges` 导出当前开发库。
 2. 启动一个一次性 `paradedb/paradedb:v0.22.6-pg17` 容器（随机容器名，不映射宿主机端口），等待镜像完成 initdb 的“初始化→重启”两阶段。
 3. 过滤掉目标镜像已内置的 `paradedb` schema 与 `pg_search`/`vector` 扩展条目后 `pg_restore --exit-on-error`。
-4. 对比全部 42 张 public 表的行数、`schema_migrations` 的版本与校验和、`authorization_revisions`、`kb-dev` 及其 owner 成员关系。
+4. 对比全部 82 张应用表（含 `schema_migrations` 共 83 张 public 表）的行数、`schema_migrations` 的版本与校验和、`authorization_revisions`、`kb-dev` 及其 owner 成员关系。
 5. 对比 `chunks` 的全部索引定义，确认 `chunks_bm25_idx` 与 `chunks_vector_idx*`（`halfvec(1024)` HNSW，当前实现为版本化名 `chunks_vector_idx_<dim>_v<N>`）随备份恢复。
 6. 结束时删除一次性容器和临时文件；源栈只读。
 
@@ -338,7 +338,7 @@ API 进程还会写入两类容量 gauge，用来把 M13 D6/D7/D9 的触发条�
 
 `deploy/observability/` 提供可直接部署的 Prometheus、Alertmanager、Grafana 配置：
 
-- `prometheus.yml`：抓取 `api:9090` 与 `worker:9091`；`alerts.yml`：可用性、5xx、P95、解析失败、队列积压、队列停滞、outbox、inbox 过期租约、投影滞后、模型错误、检索质量回归与 MCP 工具异常/鉴权拒绝/超时共 15 条规则，另有 4 条容量触发规则（SSE tail 并发、图快照规模、连接池占用、连接池等待），合计 19 条；`alertmanager.yml`：`severity=page` 走值班 webhook、`severity=ticket` 走工单 webhook（URL 由部署方替换）。
+- `prometheus.yml`：抓取 `api:9090` 与 `worker:9091`；`alerts.yml`：可用性/流水线/模型与 MCP（可用性、5xx、P95、解析失败、队列积压、队列停滞、队列重试、outbox、inbox 过期租约、投影滞后、模型错误、模型预算预警/硬上限阻断/降级链、检索质量回归与 MCP 工具异常/鉴权拒绝/超时）共 18 条规则，另有 4 条容量触发规则（SSE tail 并发、图快照规模、连接池占用、连接池等待）与 3 条合规告警规则（审计链篡改、模型出站白名单阻断、DLP 阻断尖峰），合计 25 条；`alertmanager.yml`：`severity=page` 走值班 webhook、`severity=ticket` 走工单 webhook（URL 由部署方替换）。
 - `grafana/`：数据源、dashboard provider 与 `RAG Platform Overview` 面板（5xx、P95、队列、outbox、inbox、投影滞后、解析失败、模型错误）。
 - 本地或 POC 可叠加 `deploy/docker-compose/observability.compose.yml`：为 api/worker 打开 metrics 监听器，并启动 Prometheus `:9092`、Alertmanager `:9093`、Grafana `:3000`。该 overlay 不是生产清单；生产必须把 `METRICS_ADDR` 绑定到回环/私网地址，并替换 Grafana 默认密码与 webhook。
 - `make observability-check`（CI `observability` job）校验 Prometheus 配置、规则、告警单元测试、Compose overlay 与面板 JSON，不需要运行栈。

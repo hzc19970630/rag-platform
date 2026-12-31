@@ -21,7 +21,7 @@ tmp_dir="$(mktemp -d)"
 worker_was_running=0
 cleanup() {
   if [[ "$worker_was_running" == "1" ]]; then
-    "${compose[@]}" start worker >/dev/null 2>&1 || true
+    "${compose[@]}" up -d --no-deps --no-build --no-recreate worker >/dev/null 2>&1 || true
   fi
   rm -rf "$tmp_dir"
 }
@@ -108,7 +108,7 @@ for _ in $(seq 1 30); do
   [[ "$queued" == "1" ]] && break
   sleep 1
 done
-"${compose[@]}" start worker >/dev/null
+"${compose[@]}" up -d --no-deps --no-build --no-recreate worker >/dev/null
 wait "$curl_pid"
 assert_terminal_stream "$tmp_dir/stream-b.log" "worker-down answer"
 if ! grep -q '^event: complete$' "$tmp_dir/stream-b.log"; then

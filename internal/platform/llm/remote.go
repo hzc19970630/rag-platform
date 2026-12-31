@@ -317,12 +317,13 @@ type chatToolCall struct {
 }
 
 type chatMessage struct {
-	Role         string                `json:"role"`
-	Content      string                `json:"content,omitempty"`
-	ToolCalls    []chatToolCall        `json:"tool_calls,omitempty"`
-	ToolCallID   string                `json:"tool_call_id,omitempty"`
-	Name         string                `json:"name,omitempty"`
-	FunctionCall *chatToolCallFunction `json:"function_call,omitempty"`
+	Role             string                `json:"role"`
+	Content          string                `json:"content,omitempty"`
+	ReasoningContent string                `json:"reasoning_content,omitempty"`
+	ToolCalls        []chatToolCall        `json:"tool_calls,omitempty"`
+	ToolCallID       string                `json:"tool_call_id,omitempty"`
+	Name             string                `json:"name,omitempty"`
+	FunctionCall     *chatToolCallFunction `json:"function_call,omitempty"`
 }
 
 // chatRequestMessage is the outbound shape: Content is a plain string, or a
@@ -350,23 +351,27 @@ type chatStreamOptions struct {
 }
 
 type chatRequest struct {
-	Model         string               `json:"model"`
-	Messages      []chatRequestMessage `json:"messages"`
-	Tools         []chatTool           `json:"tools,omitempty"`
-	ToolChoice    string               `json:"tool_choice,omitempty"`
-	MaxTokens     int                  `json:"max_tokens,omitempty"`
-	Temperature   float64              `json:"temperature"`
-	Stream        bool                 `json:"stream,omitempty"`
-	StreamOptions *chatStreamOptions   `json:"stream_options,omitempty"`
+	Model               string               `json:"model"`
+	Messages            []chatRequestMessage `json:"messages"`
+	Tools               []chatTool           `json:"tools,omitempty"`
+	ToolChoice          string               `json:"tool_choice,omitempty"`
+	MaxTokens           int                  `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                  `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64             `json:"temperature,omitempty"`
+	Stream              bool                 `json:"stream,omitempty"`
+	StreamOptions       *chatStreamOptions   `json:"stream_options,omitempty"`
+}
+
+type chatStreamDelta struct {
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
 type chatStreamChunk struct {
 	Model   string `json:"model"`
 	Choices []struct {
-		Delta struct {
-			Content string `json:"content"`
-		} `json:"delta"`
-		FinishReason string `json:"finish_reason"`
+		Delta        chatStreamDelta `json:"delta"`
+		FinishReason string          `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
 		PromptTokens     int `json:"prompt_tokens"`
@@ -375,6 +380,34 @@ type chatStreamChunk struct {
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error"`
+}
+
+// isReasoningModel reports whether modelName identifies an OpenAI reasoning
+// series model (o1, o1-*, o3, o3-*, o4-mini*, gpt-5*) that requires
+// max_completion_tokens and rejects non-default temperature parameters.
+// Optional provider prefixes (e.g. "openai/o3-mini") and version suffixes
+// (e.g. "gpt-5@2025-08-07") are stripped before matching.
+func isReasoningModel(modelName string) bool {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	if idx := strings.LastIndex(name, "/"); idx >= 0 {
+		name = name[idx+1:]
+	}
+	if idx := strings.Index(name, "@"); idx >= 0 {
+		name = name[:idx]
+	}
+	name = strings.TrimSpace(name)
+	switch {
+	case name == "o1" || strings.HasPrefix(name, "o1-"):
+		return true
+	case name == "o3" || strings.HasPrefix(name, "o3-"):
+		return true
+	case strings.HasPrefix(name, "o4-mini"):
+		return true
+	case strings.HasPrefix(name, "gpt-5"):
+		return true
+	default:
+		return false
+	}
 }
 
 type chatResponse struct {
@@ -598,11 +631,14 @@ func (c *RemoteChatter) streamCompleteOnce(ctx context.Context, request model.Ch
 		}
 
 		var textBuilder strings.Builder
+		var reasoningBuilder strings.Builder
 		responseModel := modelName
 		promptTokens := 0
 		completionTokens := 0
 		emittedAny := false
 		sawStreamEvent := false
+		sawDone := false
+		sawFinishReason := false
 
 		scanner := bufio.NewScanner(io.LimitReader(httpResponse.Body, 32<<20))
 		scanner.Buffer(make([]byte, 64<<10), 4<<20)
@@ -620,6 +656,7 @@ func (c *RemoteChatter) streamCompleteOnce(ctx context.Context, request model.Ch
 			}
 			if payload == "[DONE]" {
 				sawStreamEvent = true
+				sawDone = true
 				break
 			}
 			var chunk chatStreamChunk
@@ -638,7 +675,14 @@ func (c *RemoteChatter) streamCompleteOnce(ctx context.Context, request model.Ch
 			}
 			if len(chunk.Choices) > 0 {
 				sawStreamEvent = true
-				if delta := chunk.Choices[0].Delta.Content; delta != "" {
+				choice := chunk.Choices[0]
+				if strings.TrimSpace(choice.FinishReason) != "" {
+					sawFinishReason = true
+				}
+				if choice.Delta.ReasoningContent != "" {
+					reasoningBuilder.WriteString(choice.Delta.ReasoningContent)
+				}
+				if delta := choice.Delta.Content; delta != "" {
 					textBuilder.WriteString(delta)
 					emittedAny = true
 					if onDelta != nil {
@@ -662,9 +706,17 @@ func (c *RemoteChatter) streamCompleteOnce(ctx context.Context, request model.Ch
 		if !sawStreamEvent {
 			return resilience.Retryable(fmt.Errorf("chat provider returned empty stream"))
 		}
+		if !sawDone && !sawFinishReason {
+			truncErr := fmt.Errorf("chat stream truncated before completion (unexpected EOF without finish_reason or [DONE])")
+			if !emittedAny {
+				return resilience.Retryable(truncErr)
+			}
+			return truncErr
+		}
 
 		response = model.ChatResponse{
 			Text:             textBuilder.String(),
+			ReasoningText:    reasoningBuilder.String(),
 			Model:            responseModel,
 			PromptTokens:     promptTokens,
 			CompletionTokens: completionTokens,
@@ -763,12 +815,19 @@ func (c *RemoteChatter) marshalChatRequest(ctx context.Context, request model.Ch
 		temperature = *request.Temperature
 	}
 	reqPayload := chatRequest{
-		Model:       modelName,
-		Messages:    messages,
-		Tools:       tools,
-		ToolChoice:  toolChoice,
-		MaxTokens:   maxTokens,
-		Temperature: temperature,
+		Model:      modelName,
+		Messages:   messages,
+		Tools:      tools,
+		ToolChoice: toolChoice,
+	}
+	if isReasoningModel(modelName) {
+		reqPayload.MaxCompletionTokens = maxTokens
+		// OpenAI reasoning models reject explicit non-default temperature and
+		// legacy max_tokens; leave Temperature nil so it is omitted from JSON.
+	} else {
+		reqPayload.MaxTokens = maxTokens
+		temp := temperature
+		reqPayload.Temperature = &temp
 	}
 	if stream {
 		reqPayload.Stream = true
@@ -815,6 +874,7 @@ func decodeChatJSON(raw []byte, fallbackModel string) (model.ChatResponse, error
 	}
 	return model.ChatResponse{
 		Text:             choice.Message.Content,
+		ReasoningText:    choice.Message.ReasoningContent,
 		ToolCalls:        calls,
 		Model:            responseModel,
 		PromptTokens:     decoded.Usage.PromptTokens,

@@ -176,6 +176,8 @@ func (s *Service) RequireRecentEval(ctx context.Context, tenantID, knowledgeBase
 	query := tenantdb.MustScoped(tenantdb.FromContext(ctx, s.db), tenantID).Model(&models.RetrievalEvalRun{})
 	if knowledgeBaseID != "" {
 		query = query.Where("knowledge_base_id = '' OR knowledge_base_id = ?", knowledgeBaseID)
+	} else {
+		query = query.Where("knowledge_base_id = ''")
 	}
 	var latest models.RetrievalEvalRun
 	err := query.Order("created_at DESC, id DESC").Limit(1).Take(&latest).Error

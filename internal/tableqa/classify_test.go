@@ -123,11 +123,16 @@ func TestTokensPreserveHyphenatedIdentifiersAndOrderBeforeCJK(t *testing.T) {
 
 func TestParseNumber(t *testing.T) {
 	cases := map[string]float64{
-		"1,234.5": 1234.5,
-		"￥2,000":  2000,
-		"(300)":   -300,
-		"12%":     12,
-		" 42 元":   42,
+		"1,234.5":   1234.5,
+		"￥2,000":    2000,
+		"€1,234.50": 1234.5,
+		"£500":      500,
+		"(€250.25)": -250.25,
+		"-£99.5":    -99.5,
+		"€ 100":     100,
+		"(300)":     -300,
+		"12%":       12,
+		" 42 元":     42,
 	}
 	for raw, want := range cases {
 		value, ok := ParseNumber(raw)

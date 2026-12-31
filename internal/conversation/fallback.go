@@ -11,6 +11,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
+	"github.com/hzc19970630/rag-platform/internal/platform/token"
 )
 
 // ChatFallbackResolver is the optional B41 extension on ChatModelResolver that
@@ -188,7 +189,7 @@ func (s *Service) recordFallbackSuppressed(reason string) {
 	}
 }
 
-func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal, knowledgeBaseID, requestID, usedModel, primaryModel string, fallbackUsed, keepReservation bool, response model.ChatResponse) {
+func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal, knowledgeBaseID, requestID, usedModel, primaryModel string, fallbackUsed, keepReservation bool, request model.ChatRequest, response model.ChatResponse) {
 	if s.models == nil {
 		return
 	}
@@ -203,13 +204,19 @@ func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal
 	if modelName == "" {
 		modelName = s.chatName()
 	}
+	promptTokens := response.PromptTokens
+	completionTokens := response.CompletionTokens
+	if promptTokens <= 0 && completionTokens <= 0 {
+		promptTokens = estimateChatRequestTokens(request)
+		completionTokens = estimateChatResponseTokens(response)
+	}
 	if err := gov.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
 		TenantID:         principal.TenantID,
 		KnowledgeBaseID:  knowledgeBaseID,
 		Operation:        "chat",
 		Model:            modelName,
-		PromptTokens:     response.PromptTokens,
-		CompletionTokens: response.CompletionTokens,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
 		FallbackUsed:     fallbackUsed,
 		PrimaryModel:     primaryModel,
 		RequestID:        requestID,
@@ -218,6 +225,51 @@ func (s *Service) recordChatUsage(ctx context.Context, principal authz.Principal
 	}); err != nil {
 		slog.Warn("chat_usage_record_failed", "tenant_id", principal.TenantID, "model", modelName, "error", err)
 	}
+}
+
+func estimateChatRequestTokens(req model.ChatRequest) int {
+	total := 0
+	if strings.TrimSpace(req.SystemInstruction) != "" {
+		total += token.Estimate(req.SystemInstruction)
+	}
+	for _, turn := range req.History {
+		if turn.Content != "" {
+			total += token.Estimate(turn.Content)
+		}
+		for _, tc := range turn.ToolCalls {
+			total += token.Estimate(tc.Name) + token.Estimate(tc.Arguments)
+		}
+	}
+	if strings.TrimSpace(req.ContextTemplate) != "" {
+		total += token.Estimate(model.ApplyContextTemplate(req.ContextTemplate, req.Query, req.Evidence))
+	} else {
+		if req.Query != "" {
+			total += token.Estimate(req.Query)
+		}
+		for _, item := range req.Evidence {
+			if item.HeadingPath != "" {
+				total += token.Estimate(item.HeadingPath)
+			}
+			if item.Text != "" {
+				total += token.Estimate(item.Text)
+			}
+		}
+	}
+	return total
+}
+
+func estimateChatResponseTokens(resp model.ChatResponse) int {
+	total := 0
+	if resp.Text != "" {
+		total += token.Estimate(resp.Text)
+	}
+	if resp.ReasoningText != "" {
+		total += token.Estimate(resp.ReasoningText)
+	}
+	for _, tc := range resp.ToolCalls {
+		total += token.Estimate(tc.Name) + token.Estimate(tc.Arguments)
+	}
+	return total
 }
 
 type chatCallContext struct {
@@ -313,7 +365,7 @@ func (s *Service) completeWithFallbackStream(ctx context.Context, call chatCallC
 				response.Model = usedModel
 			}
 			fallbackUsed := call.preFlightFallback || idx > 0 || (call.primaryModel != "" && usedModel != call.primaryModel)
-			s.recordChatUsage(ctx, call.principal, call.knowledgeBaseID, call.requestID, usedModel, call.primaryModel, fallbackUsed, call.keepReservation, response)
+			s.recordChatUsage(ctx, call.principal, call.knowledgeBaseID, call.requestID, usedModel, call.primaryModel, fallbackUsed, call.keepReservation, attemptReq, response)
 			return response, usedModel, nil
 		}
 

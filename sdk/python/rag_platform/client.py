@@ -353,7 +353,7 @@ class RagClient:
         except Exception as err:
             if isinstance(err, (httpx.ConnectError, httpx.InvalidURL, httpx.UnsupportedProtocol)):
                 raise
-            if _is_terminal_stream_api_error(err):
+            if _is_terminal_stream_api_error(err, initial_post=(last_sequence == 0)):
                 raise
             post_error = err
 
@@ -776,9 +776,11 @@ def _strip_single_leading_space(value: str) -> str:
     return value[1:] if value.startswith(" ") else value
 
 
-def _is_terminal_stream_api_error(err: Exception) -> bool:
+def _is_terminal_stream_api_error(err: Exception, *, initial_post: bool = False) -> bool:
     if not isinstance(err, RagApiError):
         return False
+    if err.status == 429 and initial_post:
+        return True
     if err.status in (408, 429, 502, 503, 504):
         return False
     if err.status < 500:

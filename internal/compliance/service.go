@@ -129,8 +129,9 @@ type Service struct {
 	sm2PublicKeyFingerprint string
 	metrics                 metrics.Recorder
 
-	mu          sync.RWMutex
-	egressCache map[string]cachedEgress
+	mu                   sync.RWMutex
+	egressCache          map[string]cachedEgress
+	mfaFallbackDecryptor func(ctx context.Context, ciphertext string) ([]byte, error)
 
 	invalidationMu     sync.RWMutex
 	invalidationBus    InvalidationBus
@@ -188,6 +189,31 @@ func NewService(opts Options) *Service {
 }
 
 func (s *Service) DLP() *dlp.Service { return s.dlp }
+
+// SetMFAFallbackDecryptor registers an optional decryptor for legacy pre-KMS
+// fallback MFA secret envelopes ("mfa-fallback-v1:" / "mfa-fallback-v2:") so
+// RotateCredentials can migrate them into the active KMS/keyring cipher.
+func (s *Service) SetMFAFallbackDecryptor(fn func(ctx context.Context, ciphertext string) ([]byte, error)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.mfaFallbackDecryptor = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) decryptMFASecretForRotation(ctx context.Context, ciphertext string) ([]byte, error) {
+	if strings.HasPrefix(ciphertext, "mfa-fallback-v") {
+		s.mu.RLock()
+		decryptor := s.mfaFallbackDecryptor
+		s.mu.RUnlock()
+		if decryptor == nil {
+			return nil, fmt.Errorf("fallback mfa decryptor is not configured")
+		}
+		return decryptor(ctx, ciphertext)
+	}
+	return s.cipher.DecryptContext(ctx, ciphertext)
+}
 
 func (s *Service) requireRole(ctx context.Context, principal authz.Principal, ownerOnly bool) error {
 	if ownerOnly {
@@ -392,7 +418,7 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 			if !s.cipher.NeedsRotation(user.MFATOTPSecretCipher) {
 				report.SkippedAlreadyFresh++
 			} else {
-				plain, err := s.cipher.DecryptContext(ctx, user.MFATOTPSecretCipher)
+				plain, err := s.decryptMFASecretForRotation(ctx, user.MFATOTPSecretCipher)
 				if err != nil {
 					return RotationReport{}, fmt.Errorf("decrypt user mfa secret %s: %w", user.ID, err)
 				}
@@ -412,7 +438,7 @@ func (s *Service) RotateCredentials(ctx context.Context, principal authz.Princip
 			if !s.cipher.NeedsRotation(user.MFATOTPPendingCipher) {
 				report.SkippedAlreadyFresh++
 			} else {
-				plain, err := s.cipher.DecryptContext(ctx, user.MFATOTPPendingCipher)
+				plain, err := s.decryptMFASecretForRotation(ctx, user.MFATOTPPendingCipher)
 				if err != nil {
 					return RotationReport{}, fmt.Errorf("decrypt user pending mfa secret %s: %w", user.ID, err)
 				}

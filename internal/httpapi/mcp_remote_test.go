@@ -1182,3 +1182,49 @@ func TestMCPAskPropagatesUpstreamErrorsAcrossAllThreePaths(t *testing.T) {
 		}
 	})
 }
+
+func TestRespondContextCanceledAndMCPErrorEventStatusClassification(t *testing.T) {
+	// 1. context.Canceled maps cleanly to HTTP 499 request_cancelled (never 500 internal_error).
+	spec := classifyDomainError(context.Canceled)
+	if !spec.matched || spec.status != 499 || spec.code != "request_cancelled" {
+		t.Fatalf("classifyDomainError(context.Canceled) = %+v, want status=499 code=request_cancelled", spec)
+	}
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/canceled", func(c *gin.Context) { writeError(c, context.Canceled) })
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/canceled", nil))
+	if rec.Code != 499 || !strings.Contains(rec.Body.String(), `"request_cancelled"`) {
+		t.Fatalf("writeError(context.Canceled) = status %d body=%s, want 499 request_cancelled", rec.Code, rec.Body.String())
+	}
+	sseErr := sseErrorData(context.Canceled)
+	if sseErr["code"] != "request_cancelled" {
+		t.Fatalf("sseErrorData(context.Canceled) = %+v, want code=request_cancelled", sseErr)
+	}
+
+	// 2. mcpErrorEventStatusError preserves granular HTTP statuses instead of collapsing to 500.
+	cases := []struct {
+		code       string
+		wantStatus int
+		wantCode   string
+	}{
+		{apperror.CodeDLPBlocked, http.StatusUnprocessableEntity, apperror.CodeDLPBlocked},
+		{apperror.CodeRateLimited, http.StatusTooManyRequests, apperror.CodeRateLimited},
+		{apperror.CodeNotFound, http.StatusNotFound, apperror.CodeNotFound},
+		{apperror.CodeInvalidRequest, http.StatusBadRequest, apperror.CodeInvalidRequest},
+		{apperror.CodeQuotaExceeded, http.StatusTooManyRequests, apperror.CodeQuotaExceeded},
+		{conversation.CodeForbidden, http.StatusForbidden, apperror.CodeForbidden},
+		{conversation.CodeCancelled, http.StatusRequestTimeout, "request_cancelled"},
+		{conversation.CodeClientDisconnected, http.StatusRequestTimeout, "request_cancelled"},
+		{"request_cancelled", http.StatusRequestTimeout, "request_cancelled"},
+	}
+	for _, tc := range cases {
+		se := mcpErrorEventStatusError(tc.code)
+		if se == nil || se.Status != tc.wantStatus || se.Code != tc.wantCode {
+			t.Fatalf("mcpErrorEventStatusError(%q) = %+v, want (%d, %q)", tc.code, se, tc.wantStatus, tc.wantCode)
+		}
+		if tc.code == apperror.CodeNotFound && !errors.Is(se, mcpserver.ErrNotFound) {
+			t.Fatalf("mcpErrorEventStatusError(not_found) must wrap mcpserver.ErrNotFound: %+v", se)
+		}
+	}
+}

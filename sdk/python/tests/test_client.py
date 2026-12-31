@@ -1000,3 +1000,100 @@ def test_p1_20_openai_truncation_event_error_override_and_replay_retry_cap(
         assert async_replay_calls == 5
 
     asyncio.run(run_async())
+
+
+def test_ask_stream_429_on_initial_post_fails_immediately_with_zero_events_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+
+    sync_paths: list[str] = []
+
+    def rate_limited_post(request: httpx.Request) -> httpx.Response:
+        sync_paths.append(request.url.path)
+        return httpx.Response(
+            429,
+            json={"error": "rate_limited", "message": "slow down"},
+            headers={"retry-after": "10"},
+        )
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(rate_limited_post)) as api:
+        with pytest.raises(RagApiError) as err:
+            list(api.ask_stream("hello", session_id="s1", request_id="req-429-sync"))
+        assert err.value.status == 429
+        assert err.value.code == "rate_limited"
+        assert err.value.retry_after == 10.0
+
+    assert sync_paths == ["/api/v1/sessions/s1/messages"]
+
+    # Confirm 429 during /events replay AFTER last_sequence > 0 still recovers.
+    sync_replay_attempts = 0
+
+    def sync_replay_429(request: httpx.Request) -> httpx.Response:
+        nonlocal sync_replay_attempts
+        if request.url.path.endswith("/sessions/s1/messages"):
+            body = b'event: delta\ndata: {"request_id":"req-429-rec","sequence":1,"type":"delta","data":{"delta":"ok"}}\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+        sync_replay_attempts += 1
+        if sync_replay_attempts == 1:
+            return httpx.Response(429, json={"error": "rate_limited"})
+        body = b'event: complete\ndata: {"request_id":"req-429-rec","sequence":2,"type":"complete","data":{"status":"COMPLETED"}}\n\n'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    with RagClient("http://test/api/v1", "test-key", transport=httpx.MockTransport(sync_replay_429)) as api:
+        res = api.ask("hello", session_id="s1", request_id="req-429-rec")
+        assert res.content == "ok"
+        assert res.status == "COMPLETED"
+    assert sync_replay_attempts == 2
+
+    # Async parity.
+    async def run_async() -> None:
+        async def noop_sleep(_: float) -> None:
+            return None
+
+        monkeypatch.setattr(asyncio, "sleep", noop_sleep)
+
+        async_paths: list[str] = []
+
+        def async_rate_limited_post(request: httpx.Request) -> httpx.Response:
+            async_paths.append(request.url.path)
+            return httpx.Response(
+                429,
+                json={"error": "rate_limited", "message": "slow down"},
+                headers={"retry-after": "10"},
+            )
+
+        async with AsyncRagClient(
+            "http://test/api/v1", "test-key", transport=httpx.MockTransport(async_rate_limited_post)
+        ) as api:
+            with pytest.raises(RagApiError) as aerr:
+                async for _ in api.ask_stream("hello", session_id="s1", request_id="req-429-async"):
+                    pass
+            assert aerr.value.status == 429
+            assert aerr.value.code == "rate_limited"
+            assert aerr.value.retry_after == 10.0
+
+        assert async_paths == ["/api/v1/sessions/s1/messages"]
+
+        async_replay_attempts = 0
+
+        def async_replay_429(request: httpx.Request) -> httpx.Response:
+            nonlocal async_replay_attempts
+            if request.url.path.endswith("/sessions/s1/messages"):
+                body = b'event: delta\ndata: {"request_id":"req-429-arec","sequence":1,"type":"delta","data":{"delta":"ok"}}\n\n'
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+            async_replay_attempts += 1
+            if async_replay_attempts == 1:
+                return httpx.Response(429, json={"error": "rate_limited"})
+            body = b'event: complete\ndata: {"request_id":"req-429-arec","sequence":2,"type":"complete","data":{"status":"COMPLETED"}}\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+        async with AsyncRagClient(
+            "http://test/api/v1", "test-key", transport=httpx.MockTransport(async_replay_429)
+        ) as api:
+            ares = await api.ask("hello", session_id="s1", request_id="req-429-arec")
+            assert ares.content == "ok"
+            assert ares.status == "COMPLETED"
+        assert async_replay_attempts == 2
+
+    asyncio.run(run_async())

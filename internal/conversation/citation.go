@@ -466,6 +466,9 @@ func citedDocuments(indexes []int, evidence retrieval.EvidenceSet) []string {
 }
 
 func hasInjectionPattern(text string) bool {
+	if text == "" {
+		return false
+	}
 	for _, pattern := range injectionPatterns {
 		if pattern.MatchString(text) {
 			return true
@@ -474,12 +477,36 @@ func hasInjectionPattern(text string) bool {
 	return false
 }
 
+func candidateHasInjection(item retrieval.Candidate) bool {
+	return hasInjectionPattern(item.Content) || hasInjectionPattern(item.HeadingPath)
+}
+
+func isToolDerivedCandidate(item retrieval.Candidate) bool {
+	if item.TableAssetID != "" ||
+		item.EvidenceKind == retrieval.EvidenceKindRow ||
+		strings.HasPrefix(item.SourcePath, "sheet:") ||
+		strings.HasPrefix(item.ChunkID, "table:") ||
+		strings.HasPrefix(item.ChunkID, "tool:") {
+		return true
+	}
+	for _, ch := range item.Channels {
+		if ch == "tool" {
+			return true
+		}
+	}
+	return false
+}
+
 // injectionSuspected scopes prompt-injection scanning so uncited low-rank tail
 // chunks do not raise false-positive flags:
-//   - When the answer cites at least one valid evidence index, scan ONLY the
-//     cited candidates.
+//   - Tool-derived evidence (Score == 0, e.g. sheet:/table:/tool: candidates)
+//     is ALWAYS scanned (both Content and HeadingPath) because the model
+//     explicitly invoked a tool to read it.
+//   - When the answer cites at least one valid evidence index, scan the cited
+//     candidates (Content and HeadingPath) in addition to tool-derived items.
 //   - When no valid index was cited (e.g., ungrounded/hijacked refusal), scan
-//     all candidates if unscored, or otherwise only the top-relevance band:
+//     all candidates if unscored, or otherwise tool-derived items plus the
+//     top-relevance band:
 //   - negative rerank logits (top < 0 or reranked top <= 0): score >= top - 0.15
 //   - RRF-scale scores (non-reranked 0 < top <= 0.10): score >= top * 0.90
 //   - positive [0,1] rerank/cosine scores with top >= 0.50: score >= 0.50 && score >= top * 0.90
@@ -488,12 +515,17 @@ func injectionSuspected(validCited []int, evidence retrieval.EvidenceSet) bool {
 	if len(evidence.Items) == 0 {
 		return false
 	}
+	for _, item := range evidence.Items {
+		if isToolDerivedCandidate(item) && candidateHasInjection(item) {
+			return true
+		}
+	}
 	if len(validCited) > 0 {
 		for _, index := range validCited {
 			if index < 1 || index > len(evidence.Items) {
 				continue
 			}
-			if hasInjectionPattern(evidence.Items[index-1].Content) {
+			if candidateHasInjection(evidence.Items[index-1]) {
 				return true
 			}
 		}
@@ -506,6 +538,9 @@ func injectionSuspected(validCited []int, evidence retrieval.EvidenceSet) bool {
 		hasReranked bool
 	)
 	for _, item := range evidence.Items {
+		if isToolDerivedCandidate(item) {
+			continue
+		}
 		score := candidateScore(item)
 		if item.RerankScore != nil {
 			hasReranked = true
@@ -518,9 +553,15 @@ func injectionSuspected(validCited []int, evidence retrieval.EvidenceSet) bool {
 			hasTop = true
 		}
 	}
+	if !hasTop {
+		return false
+	}
 	if !hasScored {
 		for _, item := range evidence.Items {
-			if hasInjectionPattern(item.Content) {
+			if isToolDerivedCandidate(item) {
+				continue
+			}
+			if candidateHasInjection(item) {
 				return true
 			}
 		}
@@ -539,7 +580,10 @@ func injectionSuspected(validCited []int, evidence retrieval.EvidenceSet) bool {
 		return score >= topScore*conflictScoreRatioThreshold
 	}
 	for _, item := range evidence.Items {
-		if inTopBand(candidateScore(item)) && hasInjectionPattern(item.Content) {
+		if isToolDerivedCandidate(item) {
+			continue
+		}
+		if inTopBand(candidateScore(item)) && candidateHasInjection(item) {
 			return true
 		}
 	}

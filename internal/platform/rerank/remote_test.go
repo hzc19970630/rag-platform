@@ -507,5 +507,15 @@ func TestRemoteRerankerMultiProtocolEndpointsEncodersDecodersAndAutoLatch(t *tes
 		if got := resolveRerankEndpoint("https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank", ProtocolDashScope); got != "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank" {
 			t.Fatalf("complete dashscope endpoint = %q", got)
 		}
+		// Plural /reranks suffix (DashScope compatible-api/v1/reranks) must NOT append /rerank.
+		if got := detectRerankProtocol("https://dashscope.aliyuncs.com/compatible-api/v1/reranks", ProtocolAuto); got != ProtocolStandard {
+			t.Fatalf("compatible-api /reranks must detect standard, got %q", got)
+		}
+		if got := resolveRerankEndpoint("https://dashscope.aliyuncs.com/compatible-api/v1/reranks", ProtocolStandard); got != "https://dashscope.aliyuncs.com/compatible-api/v1/reranks" {
+			t.Fatalf("/reranks endpoint was mangled: %q", got)
+		}
+		if got := resolveRerankHealthURL("https://dashscope.aliyuncs.com/compatible-api/v1/reranks", ""); got != "https://dashscope.aliyuncs.com/compatible-api/v1/health" {
+			t.Fatalf("safe health URL for /reranks = %q", got)
+		}
 	})
 }

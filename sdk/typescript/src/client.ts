@@ -437,7 +437,7 @@ export class RagClient {
     } catch (err) {
       if (input.signal?.aborted) throw err;
       if (lastSequence === 0 && isNonReachableFetchError(err)) throw err;
-      if (isTerminalStreamApiError(err)) throw err;
+      if (isTerminalStreamApiError(err, { initialPost: lastSequence === 0 })) throw err;
       postError = err;
     }
 
@@ -978,8 +978,9 @@ function isNonReachableFetchError(err: unknown, visited = new WeakSet<object>())
   return false;
 }
 
-function isTerminalStreamApiError(err: unknown): boolean {
+function isTerminalStreamApiError(err: unknown, options?: { initialPost?: boolean }): boolean {
   if (!(err instanceof RagApiError)) return false;
+  if (err.status === 429 && options?.initialPost) return true;
   if (err.status === 408 || err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504) {
     return false;
   }

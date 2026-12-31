@@ -104,6 +104,9 @@ func (p *Publisher) Run(ctx context.Context) {
 			for ctx.Err() == nil {
 				outcome, err := p.publishBatchOutcome(ctx)
 				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
 					now := time.Now()
 					errKey := outcome.errorKey
 					if errKey == "" {

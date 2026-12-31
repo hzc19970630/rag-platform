@@ -409,6 +409,8 @@ func stopToken(token string) bool {
 	return false
 }
 
+var numberCellReplacer = strings.NewReplacer(",", "", "，", "", " ", "", "￥", "", "¥", "", "$", "", "€", "", "£", "", "元", "")
+
 // ParseNumber parses a table cell into a number, tolerating thousands
 // separators, currency symbols and a trailing percent sign.
 func ParseNumber(raw string) (float64, bool) {
@@ -422,8 +424,7 @@ func ParseNumber(raw string) (float64, bool) {
 		text = strings.TrimSpace(text[1 : len(text)-1])
 	}
 	text = strings.TrimSuffix(text, "%")
-	replacer := strings.NewReplacer(",", "", "，", "", " ", "", "￥", "", "¥", "", "$", "", "元", "")
-	text = replacer.Replace(text)
+	text = numberCellReplacer.Replace(text)
 	if text == "" {
 		return 0, false
 	}

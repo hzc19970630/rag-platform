@@ -847,7 +847,10 @@ test("P1-19: Node 20.0-20.2 fallback (AbortSignal.any=undefined) preserves calle
     const slowBodyFetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
       const body = new ReadableStream<Uint8Array>({
         start(ctrl) {
+          // Simulate an open socket keeping the event loop alive while AbortSignal.timeout fires.
+          const keepAlive = setTimeout(() => {}, 5_000);
           init?.signal?.addEventListener("abort", () => {
+            clearTimeout(keepAlive);
             ctrl.error(init.signal?.reason ?? new Error("body_timeout"));
           });
         },
@@ -1021,5 +1024,75 @@ test("P1-20: OpenAI EOF truncation, event: error priority, replay maxRetries=0 c
       }
     }, (err: unknown) => err === nonReachable);
     assert.equal(calls, 1);
+  }
+});
+
+test("askStream treats HTTP 429 on initial POST (lastSequence === 0) as terminal with 0 /events calls", async () => {
+  const seenUrls: string[] = [];
+  const rateLimitedPostFetch = ((input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    seenUrls.push(url);
+    return Promise.resolve(
+      Response.json(
+        { error: "rate_limited", message: "too many requests" },
+        { status: 429, headers: { "retry-after": "10" } },
+      ),
+    );
+  }) as unknown as typeof fetch;
+
+  await assert.rejects(async () => {
+    for await (const _ of client(rateLimitedPostFetch).askStream({
+      sessionId: "s1",
+      question: "hello",
+      requestId: "req-429-init",
+    })) {
+      // drain
+    }
+  }, (err: unknown) =>
+    err instanceof RagApiError &&
+    err.status === 429 &&
+    err.code === "rate_limited" &&
+    err.retryAfter === 10,
+  );
+  assert.equal(seenUrls.length, 1);
+  assert.ok(seenUrls[0]?.endsWith("/sessions/s1/messages"));
+  assert.equal(seenUrls.some((u) => u.includes("/events")), false);
+
+  // Confirm HTTP 429 on /events replay AFTER lastSequence > 0 still retries and recovers.
+  let replayAttempts = 0;
+  const replay429Fetch = ((input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/sessions/s1/messages")) {
+      return Promise.resolve(
+        chunkedSseResponse([
+          'event: delta\ndata: {"request_id":"req-429-replay","sequence":1,"type":"delta","data":{"delta":"part1"}}\n\n',
+        ]),
+      );
+    }
+    replayAttempts += 1;
+    if (replayAttempts === 1) {
+      return Promise.resolve(Response.json({ error: "rate_limited" }, { status: 429 }));
+    }
+    return Promise.resolve(
+      chunkedSseResponse([
+        'event: complete\ndata: {"request_id":"req-429-replay","sequence":2,"type":"complete","data":{"status":"COMPLETED"}}\n\n',
+      ]),
+    );
+  }) as unknown as typeof fetch;
+
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, _ms?: number, ...args: unknown[]) =>
+    originalSetTimeout(cb, 0, ...args)) as typeof setTimeout;
+  try {
+    const res = await client(replay429Fetch).ask({
+      sessionId: "s1",
+      question: "hello",
+      requestId: "req-429-replay",
+    });
+    assert.equal(res.content, "part1");
+    assert.equal(res.status, "COMPLETED");
+    assert.equal(replayAttempts, 2);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
   }
 });

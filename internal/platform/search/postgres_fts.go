@@ -88,7 +88,7 @@ LIMIT ?`
 const postgresFTSTagFilter = "\n  AND (SELECT count(*) FROM document_tags dt WHERE dt.document_id = d.id AND dt.tenant_id = ? AND dt.tag_id IN ?) = ?"
 
 func (s *PostgresFTSSearcher) SearchKeyword(ctx context.Context, request ports.RecallRequest) ([]ports.Hit, error) {
-	latinTerms, cjkTerms := extractFTSTerms(request.Query)
+	latinTerms, cjkTerms, mixedLatinTerms := extractFTSTermsWithMixed(request.Query)
 	kbIDs := uniqueNonEmptyStrings(request.KnowledgeBaseIDs)
 	if (len(latinTerms) == 0 && len(cjkTerms) == 0) || request.TopK <= 0 || len(kbIDs) == 0 {
 		return nil, nil
@@ -104,7 +104,7 @@ func (s *PostgresFTSSearcher) SearchKeyword(ctx context.Context, request ports.R
 		return nil, nil
 	}
 
-	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatchForDialect("c.content", latinTerms, cjkTerms, s.isPostgres())
+	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatchForDialectWithMixed("c.content", latinTerms, cjkTerms, mixedLatinTerms, s.isPostgres())
 
 	var extraFilters strings.Builder
 	args := make([]any, 0, len(scoreArgs)+len(matchArgs)+len(folderArgs)+8)
@@ -173,7 +173,7 @@ func (s *PostgresFTSSearcher) SearchKeyword(ctx context.Context, request ports.R
 // SearchKnowledgeKeyword runs standard PostgreSQL/openGauss/KingbaseES FTS and
 // CJK recall over published Knowledge Index records inside tenantdb.InTx.
 func (s *PostgresFTSSearcher) SearchKnowledgeKeyword(ctx context.Context, tenantID, kbID, query string, limit int) ([]KnowledgeKeywordHit, error) {
-	latinTerms, cjkTerms := extractFTSTerms(query)
+	latinTerms, cjkTerms, mixedLatinTerms := extractFTSTermsWithMixed(query)
 	if (len(latinTerms) == 0 && len(cjkTerms) == 0) || strings.TrimSpace(kbID) == "" || limit <= 0 {
 		return nil, nil
 	}
@@ -184,7 +184,7 @@ func (s *PostgresFTSSearcher) SearchKnowledgeKeyword(ctx context.Context, tenant
 		return nil, fmt.Errorf("knowledge postgres_fts recall: database is not configured")
 	}
 
-	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatchForDialect("k.content", latinTerms, cjkTerms, s.isPostgres())
+	scoreExpr, scoreArgs, matchExpr, matchArgs := buildFTSScoreAndMatchForDialectWithMixed("k.content", latinTerms, cjkTerms, mixedLatinTerms, s.isPostgres())
 
 	args := make([]any, 0, len(scoreArgs)+len(matchArgs)+5)
 	args = append(args, scoreArgs...)
@@ -273,15 +273,28 @@ func splitCJKStopwords(segment string) []string {
 // the entire query are emitted first so trailing short words (e.g. "预算") are
 // never starved by n-gram expansion of earlier long runs.
 func extractFTSTerms(query string) (latinTerms, cjkTerms []string) {
+	latinTerms, cjkTerms, _ = extractFTSTermsWithMixed(query)
+	return latinTerms, cjkTerms
+}
+
+func extractFTSTermsWithMixed(query string) (latinTerms, cjkTerms, mixedLatinTerms []string) {
 	seen := make(map[string]bool)
+	seenMixedLatin := make(map[string]bool)
 	total := 0
 
-	addLatin := func(term string) bool {
+	addLatin := func(term string, fromMixed bool) bool {
 		if total >= maxBM25QueryTerms {
 			return false
 		}
 		clean := sanitizeTSQueryLexeme(term)
-		if clean == "" || bm25Reserved[clean] || bm25Stopwords[clean] || seen[clean] {
+		if clean == "" || bm25Reserved[clean] || bm25Stopwords[clean] {
+			return true
+		}
+		if fromMixed && !seenMixedLatin[clean] {
+			seenMixedLatin[clean] = true
+			mixedLatinTerms = append(mixedLatinTerms, clean)
+		}
+		if seen[clean] {
 			return true
 		}
 		seen[clean] = true
@@ -310,17 +323,19 @@ func extractFTSTerms(query string) (latinTerms, cjkTerms []string) {
 		}
 		lowered := strings.ToLower(token)
 		if !cjk.Contains(lowered) {
-			if !addLatin(lowered) {
+			if !addLatin(lowered, false) {
 				break
 			}
 			continue
 		}
-		for _, segment := range splitScriptRuns(lowered) {
+		segments := splitScriptRuns(lowered)
+		isMixedToken := len(segments) > 1
+		for _, segment := range segments {
 			if total >= maxBM25QueryTerms {
 				break
 			}
 			if !cjk.Contains(segment) {
-				if !addLatin(segment) {
+				if !addLatin(segment, isMixedToken) {
 					break
 				}
 				continue
@@ -369,7 +384,7 @@ func extractFTSTerms(query string) (latinTerms, cjkTerms []string) {
 			}
 		}
 	}
-	return latinTerms, cjkTerms
+	return latinTerms, cjkTerms, mixedLatinTerms
 }
 
 // cjkTrigrams returns every 3-rune sliding window over value. PostgreSQL
@@ -426,8 +441,9 @@ func sanitizeTSQueryLexeme(term string) string {
 }
 
 const (
-	maxPostgresFTSCJKTerms    = 16
-	maxPostgresFTSBigramArray = 32
+	maxPostgresFTSCJKTerms        = 16
+	maxPostgresFTSBigramArray     = 32
+	maxPostgresFTSMixedLatinTerms = 8
 )
 
 // spreadSelect picks up to quota evenly distributed entries from items while
@@ -645,6 +661,10 @@ func buildFTSScoreAndMatch(contentCol string, latinTerms, cjkTerms []string) (sc
 }
 
 func buildFTSScoreAndMatchForDialect(contentCol string, latinTerms, cjkTerms []string, useBigramGIN bool) (scoreExpr string, scoreArgs []any, matchExpr string, matchArgs []any) {
+	return buildFTSScoreAndMatchForDialectWithMixed(contentCol, latinTerms, cjkTerms, nil, useBigramGIN)
+}
+
+func buildFTSScoreAndMatchForDialectWithMixed(contentCol string, latinTerms, cjkTerms, mixedLatinTerms []string, useBigramGIN bool) (scoreExpr string, scoreArgs []any, matchExpr string, matchArgs []any) {
 	scoreCJK := boundFTSCJKTerms(cjkTerms, maxPostgresFTSCJKTerms)
 	var (
 		scoreParts []string
@@ -657,6 +677,36 @@ func buildFTSScoreAndMatchForDialect(contentCol string, latinTerms, cjkTerms []s
 
 		matchParts = append(matchParts, fmt.Sprintf("to_tsvector('simple', %s) @@ to_tsquery('simple', ?)", contentCol))
 		matchArgs = append(matchArgs, tsQuery)
+	}
+
+	// Unspaced mixed Latin+CJK tokens (e.g. "PostgreSQL数据库") may appear
+	// adjacent to CJK characters in indexed documents where PostgreSQL's
+	// 'simple' tokenizer keeps the entire run as one lexeme. Add bounded LIKE
+	// substring predicates (indexed by pg_trgm for >=3-char terms) alongside
+	// to_tsvector and CJK bigrams so the Latin token matches and scores cleanly.
+	// On PostgreSQL (useBigramGIN=true), <3-char Latin terms yield 0 pg_trgm
+	// trigrams and would defeat all GIN indexes if OR'd into WHERE; keep them
+	// in scoreParts only (falling back to WHERE only if no other predicate exists).
+	var fallbackMixedLatin []string
+	if len(mixedLatinTerms) > 0 {
+		capped := mixedLatinTerms
+		if len(capped) > maxPostgresFTSMixedLatinTerms {
+			capped = capped[:maxPostgresFTSMixedLatinTerms]
+		}
+		mixedScoreParts := make([]string, 0, len(capped))
+		for _, term := range capped {
+			pattern := escapeLikeContains(term)
+			mixedScoreParts = append(mixedScoreParts, fmt.Sprintf(`CASE WHEN lower(%s) LIKE ? ESCAPE '\' THEN 1.0 ELSE 0.0 END`, contentCol))
+			scoreArgs = append(scoreArgs, pattern)
+
+			if !useBigramGIN || utf8.RuneCountInString(term) >= 3 {
+				matchParts = append(matchParts, fmt.Sprintf(`lower(%s) LIKE ? ESCAPE '\'`, contentCol))
+				matchArgs = append(matchArgs, pattern)
+			} else {
+				fallbackMixedLatin = append(fallbackMixedLatin, pattern)
+			}
+		}
+		scoreParts = append(scoreParts, fmt.Sprintf("((%s) / %.1f)", strings.Join(mixedScoreParts, " + "), float64(len(capped))))
 	}
 
 	if len(scoreCJK) > 0 {
@@ -700,8 +750,9 @@ func buildFTSScoreAndMatchForDialect(contentCol string, latinTerms, cjkTerms []s
 				for _, bg := range bigrams {
 					scoreArgs = append(scoreArgs, bg)
 				}
-			} else {
-				// Strictly 1-character CJK query with 0 bigrams falls back to LIKE.
+			} else if len(matchParts) == 0 {
+				// Strictly 1-character CJK query with 0 bigrams and no other
+				// GIN-indexable predicates falls back to LIKE.
 				for _, term := range scoreCJK {
 					matchParts = append(matchParts, fmt.Sprintf(`lower(%s) LIKE ? ESCAPE '\'`, contentCol))
 					matchArgs = append(matchArgs, escapeLikeContains(term))
@@ -714,6 +765,13 @@ func buildFTSScoreAndMatchForDialect(contentCol string, latinTerms, cjkTerms []s
 			}
 		}
 		scoreParts = append(scoreParts, fmt.Sprintf("((%s) / %.1f)", strings.Join(cjkCaseParts, " + "), totalWeight))
+	}
+
+	if len(matchParts) == 0 && len(fallbackMixedLatin) > 0 {
+		for _, pattern := range fallbackMixedLatin {
+			matchParts = append(matchParts, fmt.Sprintf(`lower(%s) LIKE ? ESCAPE '\'`, contentCol))
+			matchArgs = append(matchArgs, pattern)
+		}
 	}
 
 	if len(scoreParts) == 1 {

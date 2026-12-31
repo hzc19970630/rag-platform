@@ -136,6 +136,7 @@ type ImagePart struct {
 // return both; callers decide whether to run another tool round.
 type ChatResponse struct {
 	Text             string
+	ReasoningText    string
 	ToolCalls        []ToolCall
 	Model            string
 	PromptTokens     int
@@ -143,17 +144,27 @@ type ChatResponse struct {
 }
 
 // delimiterTagPattern matches prompt-template structural delimiter tags such as
-// <evidence>, </evidence>, <user_question>, and </user_question> (case-
-// insensitively, including optional whitespace or attributes) so untrusted
-// document chunks cannot break out of the <evidence> container.
+// <evidence>, </evidence>, <user_question>, </user_question>, <question>,
+// <section>, and <task> (case-insensitively, including ASCII/Unicode whitespace,
+// vertical tabs, zero-width format characters, or attributes) so untrusted
+// document or tool content cannot break out of prompt containers.
 var (
-	delimiterTagPattern  = regexp.MustCompile(`(?i)<\s*/?\s*(?:evidence|user_question)(?:[\s/][^>]*)?>`)
+	delimiterTagPattern = regexp.MustCompile(`(?i)<[\s\x0b\p{Zs}\x{200B}\x{200C}\x{200D}\x{2060}\x{FEFF}]*/?[\s\x0b\p{Zs}\x{200B}\x{200C}\x{200D}\x{2060}\x{FEFF}]*(?:evidence|user_question|question|section|task)(?:(?:[\s\x0b\p{Zs}\x{200B}\x{200C}\x{200D}\x{2060}\x{FEFF}]|/)[^>]*)?>`)
+	anyInnerTagPattern  = regexp.MustCompile(`<[^<>]*>`)
+	zeroWidthStripper   = strings.NewReplacer(
+		"\u200B", "",
+		"\u200C", "",
+		"\u200D", "",
+		"\u2060", "",
+		"\uFEFF", "",
+	)
 	angleBracketReplacer = strings.NewReplacer("<", "&lt;", ">", "&gt;")
 )
 
 // NeutralizeDelimiterTags escapes prompt-template structural delimiter tags
-// (<evidence>, </evidence>, <user_question>, </user_question>, case-insensitively
-// with optional whitespace or attributes) so untrusted document or tool output
+// (<evidence>, <user_question>, <question>, <section>, <task>, opening/closing/
+// self-closing, case-insensitively with optional ASCII/Unicode whitespace,
+// zero-width characters, or attributes) so untrusted document or tool output
 // cannot break out of prompt containers.
 func NeutralizeDelimiterTags(text string) string {
 	return neutralizeDelimiterTags(text)
@@ -163,7 +174,24 @@ func neutralizeDelimiterTags(text string) string {
 	if !strings.ContainsAny(text, "<>") {
 		return text
 	}
-	return delimiterTagPattern.ReplaceAllStringFunc(text, angleBracketReplacer.Replace)
+	hasZeroWidth := strings.ContainsAny(text, "\u200B\u200C\u200D\u2060\uFEFF")
+	current := text
+	for i := 0; i < 4; i++ {
+		next := delimiterTagPattern.ReplaceAllStringFunc(current, angleBracketReplacer.Replace)
+		if hasZeroWidth && strings.ContainsAny(next, "<>") {
+			next = anyInnerTagPattern.ReplaceAllStringFunc(next, func(tag string) string {
+				if delimiterTagPattern.MatchString(zeroWidthStripper.Replace(tag)) {
+					return angleBracketReplacer.Replace(tag)
+				}
+				return tag
+			})
+		}
+		if next == current {
+			break
+		}
+		current = next
+	}
+	return current
 }
 
 // RenderContext formats the evidence block list for a model prompt. Each block

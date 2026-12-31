@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/status"
 )
@@ -43,6 +46,13 @@ var openSearchIndexNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`
 // fails closed whenever no caller principals are present.
 type OpenSearchAllowedDocumentsFunc func(ctx context.Context, tenantID string, kbIDs []string, subjectID string, departmentIDs, groupIDs []string) ([]string, error)
 
+// OpenSearchKnowledgeACLVersionFunc optionally resolves the current
+// knowledge_bases.acl_version so SearchKnowledgeKeyword pushes down an exact
+// `acl_version` filter into OpenSearch bool.filter. The boolean reports whether
+// the knowledge base exists for tenantID; when false (missing or deleted KB),
+// SearchKnowledgeKeyword fails closed without querying OpenSearch.
+type OpenSearchKnowledgeACLVersionFunc func(ctx context.Context, tenantID, kbID string) (aclVersion int64, found bool, err error)
+
 // OpenSearchOptions configures OpenSearchSearcher for OpenSearch 2.x/3.x and
 // Elasticsearch 8.x REST JSON APIs.
 type OpenSearchOptions struct {
@@ -57,6 +67,10 @@ type OpenSearchOptions struct {
 	// AllowedDocumentIDsFunc optionally supplies live D4 allowed document IDs
 	// for source_acl_enforced filtering.
 	AllowedDocumentIDsFunc OpenSearchAllowedDocumentsFunc
+	// KnowledgeACLVersionFunc optionally supplies the active knowledge base
+	// acl_version so SearchKnowledgeKeyword filters out stale ACL versions in
+	// OpenSearch before returning hits.
+	KnowledgeACLVersionFunc OpenSearchKnowledgeACLVersionFunc
 }
 
 // IndexableChunk is the denormalized chunk document mirrored into OpenSearch.
@@ -100,16 +114,151 @@ type IndexableKnowledgeRecord struct {
 // OpenSearchSearcher implements keyword search and indexing against OpenSearch
 // 2.x/3.x and Elasticsearch 8.x REST endpoints.
 type OpenSearchSearcher struct {
-	endpoints              []string
-	chunksIndex            string
-	knowledgeIndex         string
-	username               string
-	password               string
-	apiKey                 string
-	client                 *http.Client
-	guard                  *resilience.Guard
-	allowedDocumentIDsFunc OpenSearchAllowedDocumentsFunc
-	nextEndpoint           atomic.Uint64
+	endpoints               []string
+	chunksIndex             string
+	knowledgeIndex          string
+	username                string
+	password                string
+	apiKey                  string
+	client                  *http.Client
+	guard                   *resilience.Guard
+	allowedDocumentIDsFunc  OpenSearchAllowedDocumentsFunc
+	knowledgeACLVersionFunc OpenSearchKnowledgeACLVersionFunc
+	nextEndpoint            atomic.Uint64
+}
+
+func defaultOpenSearchHTTPClient(timeout time.Duration) *http.Client {
+	if defaultGuard := egress.DefaultGuard(); defaultGuard != nil {
+		return defaultGuard.HTTPClient(timeout)
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.Proxy = nil
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid opensearch dial target %q", apperror.ErrEgressDenied, address)
+		}
+		if parsedIP, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if parsedIP.Zone() != "" {
+				return nil, fmt.Errorf("%w: opensearch target must not contain an IPv6 zone identifier", apperror.ErrEgressDenied)
+			}
+			cleanIP := parsedIP.WithZone("").Unmap()
+			if isOpenSearchMetadataIP(cleanIP) {
+				return nil, fmt.Errorf("%w: opensearch target resolves to cloud metadata address", apperror.ErrEgressDenied)
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(cleanIP.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("resolve opensearch host %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("resolve opensearch host %q: no addresses", host)
+		}
+		cleaned := make([]netip.Addr, 0, len(ips))
+		for _, ip := range ips {
+			if ip.Zone() != "" {
+				return nil, fmt.Errorf("%w: opensearch host %q resolves to an IPv6 address with zone identifier", apperror.ErrEgressDenied, host)
+			}
+			cleanIP := ip.WithZone("").Unmap()
+			if isOpenSearchMetadataIP(cleanIP) {
+				return nil, fmt.Errorf("%w: opensearch host %q resolves to cloud metadata address", apperror.ErrEgressDenied, host)
+			}
+			cleaned = append(cleaned, cleanIP)
+		}
+		var lastErr error
+		for _, ip := range cleaned {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+}
+
+var (
+	openSearchMetadataPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("100.100.100.200/32"),
+		netip.MustParsePrefix("fd00:ec2::254/128"),
+	}
+	openSearchNAT64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	openSearchNAT64LocalUse  = netip.MustParsePrefix("64:ff9b:1::/48")
+	openSearchSixToFour      = netip.MustParsePrefix("2002::/16")
+	openSearchTeredo         = netip.MustParsePrefix("2001:0000::/32")
+)
+
+func isOpenSearchMetadataIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.WithZone("").Unmap()
+	for _, prefix := range openSearchMetadataPrefixes {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	if addr.Is6() {
+		raw := addr.As16()
+		if openSearchNAT64WellKnown.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{raw[12], raw[13], raw[14], raw[15]})
+			for _, prefix := range openSearchMetadataPrefixes {
+				if prefix.Contains(embedded) {
+					return true
+				}
+			}
+		}
+		if openSearchNAT64LocalUse.Contains(addr) {
+			for _, octets := range [][4]byte{
+				{raw[12], raw[13], raw[14], raw[15]},
+				{raw[9], raw[10], raw[11], raw[12]},
+				{raw[7], raw[9], raw[10], raw[11]},
+				{raw[6], raw[7], raw[9], raw[10]},
+			} {
+				embedded := netip.AddrFrom4(octets)
+				for _, prefix := range openSearchMetadataPrefixes {
+					if prefix.Contains(embedded) {
+						return true
+					}
+				}
+			}
+		}
+		if openSearchSixToFour.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{raw[2], raw[3], raw[4], raw[5]})
+			for _, prefix := range openSearchMetadataPrefixes {
+				if prefix.Contains(embedded) {
+					return true
+				}
+			}
+		}
+		if openSearchTeredo.Contains(addr) {
+			embedded := netip.AddrFrom4([4]byte{^raw[12], ^raw[13], ^raw[14], ^raw[15]})
+			for _, prefix := range openSearchMetadataPrefixes {
+				if prefix.Contains(embedded) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func NewOpenSearchSearcher(opts OpenSearchOptions) (*OpenSearchSearcher, error) {
@@ -139,7 +288,7 @@ func NewOpenSearchSearcher(opts OpenSearchOptions) (*OpenSearchSearcher, error) 
 	}
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: timeout}
+		httpClient = defaultOpenSearchHTTPClient(timeout)
 	}
 	guard := opts.Guard
 	if guard == nil {
@@ -148,15 +297,16 @@ func NewOpenSearchSearcher(opts OpenSearchOptions) (*OpenSearchSearcher, error) 
 		guard = resilience.New(cfg)
 	}
 	return &OpenSearchSearcher{
-		endpoints:              endpoints,
-		chunksIndex:            chunksIndex,
-		knowledgeIndex:         knowledgeIndex,
-		username:               strings.TrimSpace(opts.Username),
-		password:               opts.Password,
-		apiKey:                 strings.TrimSpace(opts.APIKey),
-		client:                 httpClient,
-		guard:                  guard,
-		allowedDocumentIDsFunc: opts.AllowedDocumentIDsFunc,
+		endpoints:               endpoints,
+		chunksIndex:             chunksIndex,
+		knowledgeIndex:          knowledgeIndex,
+		username:                strings.TrimSpace(opts.Username),
+		password:                opts.Password,
+		apiKey:                  strings.TrimSpace(opts.APIKey),
+		client:                  httpClient,
+		guard:                   guard,
+		allowedDocumentIDsFunc:  opts.AllowedDocumentIDsFunc,
+		knowledgeACLVersionFunc: opts.KnowledgeACLVersionFunc,
 	}, nil
 }
 
@@ -604,6 +754,9 @@ func callerPrincipalTokens(subjectID string, deptIDs, groupIDs []string) []strin
 }
 
 // SearchKnowledgeKeyword executes BM25 recall against `<prefix>_knowledge`.
+// When KnowledgeACLVersionFunc is configured, it resolves the active KB
+// acl_version (failing closed on error) and pushes down an `acl_version` term
+// filter into OpenSearch bool.filter.
 func (s *OpenSearchSearcher) SearchKnowledgeKeyword(ctx context.Context, tenantID, kbID, query string, limit int) ([]KnowledgeKeywordHit, error) {
 	terms := ExtractSearchTerms(query)
 	kbID = strings.TrimSpace(kbID)
@@ -613,6 +766,43 @@ func (s *OpenSearchSearcher) SearchKnowledgeKeyword(ctx context.Context, tenantI
 	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
 		return nil, fmt.Errorf("knowledge opensearch recall: tenant id is required")
+	}
+	if s.knowledgeACLVersionFunc != nil {
+		resolved, found, err := s.knowledgeACLVersionFunc(ctx, tenantID, kbID)
+		if err != nil {
+			return nil, fmt.Errorf("knowledge opensearch resolve acl version: %w", err)
+		}
+		if !found || resolved <= 0 {
+			return nil, nil
+		}
+		return s.SearchKnowledgeKeywordWithACLVersion(ctx, tenantID, kbID, query, limit, resolved)
+	}
+	return s.SearchKnowledgeKeywordWithACLVersion(ctx, tenantID, kbID, query, limit, 0)
+}
+
+// SearchKnowledgeKeywordWithACLVersion executes BM25 recall against
+// `<prefix>_knowledge` and pushes down an `acl_version` filter when
+// aclVersion > 0 so stale knowledge records are excluded inside OpenSearch.
+func (s *OpenSearchSearcher) SearchKnowledgeKeywordWithACLVersion(ctx context.Context, tenantID, kbID, query string, limit int, aclVersion int64) ([]KnowledgeKeywordHit, error) {
+	terms := ExtractSearchTerms(query)
+	kbID = strings.TrimSpace(kbID)
+	if len(terms) == 0 || kbID == "" || limit <= 0 {
+		return nil, nil
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	if tenantID == "" {
+		return nil, fmt.Errorf("knowledge opensearch recall: tenant id is required")
+	}
+
+	filters := []map[string]any{
+		{"term": map[string]any{"tenant_id": tenantID}},
+		{"term": map[string]any{"knowledge_base_id": kbID}},
+		{"term": map[string]any{"status": status.Active}},
+	}
+	if aclVersion > 0 {
+		filters = append(filters, map[string]any{
+			"term": map[string]any{"acl_version": aclVersion},
+		})
 	}
 
 	body := map[string]any{
@@ -629,11 +819,7 @@ func (s *OpenSearchSearcher) SearchKnowledgeKeyword(ctx context.Context, tenantI
 						},
 					},
 				},
-				"filter": []map[string]any{
-					{"term": map[string]any{"tenant_id": tenantID}},
-					{"term": map[string]any{"knowledge_base_id": kbID}},
-					{"term": map[string]any{"status": status.Active}},
-				},
+				"filter": filters,
 			},
 		},
 	}
@@ -941,22 +1127,34 @@ func (s *OpenSearchSearcher) UpdateFolderPathPrefix(ctx context.Context, tenantI
 	if oldPrefix == newPrefix {
 		return nil
 	}
+	oldTrimmed := strings.TrimSuffix(oldPrefix, "/")
+	newTrimmed := strings.TrimSuffix(newPrefix, "/")
 	payload, err := json.Marshal(map[string]any{
 		"query": map[string]any{
 			"bool": map[string]any{
 				"filter": []map[string]any{
 					{"term": map[string]any{"tenant_id": tenantID}},
 					{"term": map[string]any{"knowledge_base_id": knowledgeBaseID}},
-					{"prefix": map[string]any{"folder_path": oldPrefix}},
+					{
+						"bool": map[string]any{
+							"should": []map[string]any{
+								{"term": map[string]any{"folder_path": oldTrimmed}},
+								{"prefix": map[string]any{"folder_path": oldPrefix}},
+							},
+							"minimum_should_match": 1,
+						},
+					},
 				},
 			},
 		},
 		"script": map[string]any{
 			"lang":   "painless",
-			"source": "if (ctx._source.folder_path != null && ctx._source.folder_path.startsWith(params.old_prefix)) { ctx._source.folder_path = params.new_prefix + ctx._source.folder_path.substring(params.old_prefix.length()); } else { ctx.op = 'noop'; }",
+			"source": "if (ctx._source.folder_path != null && ctx._source.folder_path.startsWith(params.old_prefix)) { ctx._source.folder_path = params.new_prefix + ctx._source.folder_path.substring(params.old_prefix.length()); } else if (ctx._source.folder_path != null && ctx._source.folder_path.equals(params.old_exact)) { ctx._source.folder_path = params.new_exact; } else { ctx.op = 'noop'; }",
 			"params": map[string]any{
 				"old_prefix": oldPrefix,
 				"new_prefix": newPrefix,
+				"old_exact":  oldTrimmed,
+				"new_exact":  newTrimmed,
 			},
 		},
 	})
@@ -973,6 +1171,9 @@ func (s *OpenSearchSearcher) UpdateFolderPathPrefix(ctx context.Context, tenantI
 	var parsed openSearchUpdateByQueryResponse
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
 		return fmt.Errorf("decode opensearch update_by_query response: %w", err)
+	}
+	if parsed.VersionConflicts > 0 {
+		return fmt.Errorf("opensearch update folder path prefix had %d version conflict(s)", parsed.VersionConflicts)
 	}
 	if len(parsed.Failures) > 0 {
 		return fmt.Errorf("opensearch update folder path prefix had %d failure(s)", len(parsed.Failures))
@@ -1206,6 +1407,7 @@ type openSearchDeleteByQueryResponse struct {
 }
 
 type openSearchUpdateByQueryResponse struct {
-	Updated  int64             `json:"updated"`
-	Failures []json.RawMessage `json:"failures"`
+	Updated          int64             `json:"updated"`
+	VersionConflicts int64             `json:"version_conflicts"`
+	Failures         []json.RawMessage `json:"failures"`
 }

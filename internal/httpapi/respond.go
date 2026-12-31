@@ -185,6 +185,17 @@ func classifyDomainError(err error) domainErrorSpec {
 			scimDetail: "request timeout",
 			matched:    true,
 		}
+	case errors.Is(err, context.Canceled):
+		// The client closed the connection or explicitly cancelled the request.
+		// Map cleanly to HTTP 499 (Client Closed Request) instead of 500
+		// internal_error so client disconnects do not pollute server 5xx SLOs.
+		return domainErrorSpec{
+			status:     499,
+			code:       "request_cancelled",
+			message:    "request was cancelled",
+			scimDetail: "request was cancelled",
+			matched:    true,
+		}
 	case errors.As(err, &validation):
 		return domainErrorSpec{
 			status:     http.StatusBadRequest,

@@ -462,3 +462,91 @@ func TestMultiWriterMaintenanceDBUnscopedFallbackAndUpdateFolderPathPrefix(t *te
 		t.Fatalf("loaded %d revisions (tail=%d), want %d (tail=%d)", len(revs), revs["chunk-batch-0549"], manyChunks, (549%5)+1)
 	}
 }
+
+type hookExternalSink struct {
+	spyExternalSink
+	onIndex func(call int, chunks []search.IndexableChunk)
+}
+
+func (s *hookExternalSink) IndexChunks(ctx context.Context, chunks []search.IndexableChunk) error {
+	if err := s.spyExternalSink.IndexChunks(ctx, chunks); err != nil {
+		return err
+	}
+	if s.onIndex != nil {
+		s.onIndex(len(s.indexed), chunks)
+	}
+	return nil
+}
+
+func TestMultiWriterIndexVersionGuardsConcurrentACLRevocationAndRollback(t *testing.T) {
+	// 1. Concurrent ACL revocation / source_acl_enforced flip / acl_version bump
+	//    during IndexChunks triggers a bounded refresh so stale ACLs never win.
+	t.Run("acl_revocation_during_index_chunks_triggers_refresh", func(t *testing.T) {
+		db := openFullMultiDB(t)
+		if err := db.AutoMigrate(&models.KnowledgeBase{}); err != nil {
+			t.Fatalf("migrate knowledge_bases: %v", err)
+		}
+		seedMultiVersion(t, db)
+		now := time.Now().UTC()
+		if err := db.Create(&models.KnowledgeBase{
+			ID: "kb-1", TenantID: "t1", OwnerID: "u1", Name: "KB 1", ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed kb: %v", err)
+		}
+		// Start with source_acl_enforced=false (open within KB).
+		if err := db.Model(&models.Document{}).Where("id = ?", "doc-1").Update("source_acl_enforced", false).Error; err != nil {
+			t.Fatalf("set initial source_acl_enforced=false: %v", err)
+		}
+
+		sink := &hookExternalSink{
+			onIndex: func(call int, _ []search.IndexableChunk) {
+				if call == 1 {
+					// Simulate concurrent ACL revocation + enforcement + KB acl_version bump while HTTP bulk is in flight!
+					_ = db.Model(&models.Document{}).Where("id = ?", "doc-1").Update("source_acl_enforced", true).Error
+					_ = db.Exec(`DELETE FROM document_source_acls WHERE document_id = 'doc-1' AND principal_id = 'u1'`).Error
+					_ = db.Model(&models.KnowledgeBase{}).Where("id = ?", "kb-1").Update("acl_version", 2).Error
+				}
+			},
+		}
+		mw := NewMultiWriter(New(db), sink)
+		ctx := tenantdb.WithTenant(context.Background(), "t1")
+
+		if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
+			t.Fatalf("IndexVersion with concurrent ACL revocation: %v", err)
+		}
+		if len(sink.indexed) != 2 {
+			t.Fatalf("expected 2 IndexChunks calls (stale + refreshed), got %d", len(sink.indexed))
+		}
+		if sink.indexed[0][0].SourceACLEnforced {
+			t.Fatalf("first call should reflect pre-revocation snapshot")
+		}
+		final := sink.indexed[1][0]
+		if !final.SourceACLEnforced || !reflect.DeepEqual(final.AllowedPrincipals, []string{"group:g-sec"}) {
+			t.Fatalf("refreshed chunk did not carry revoked ACLs: enforced=%t principals=%v", final.SourceACLEnforced, final.AllowedPrincipals)
+		}
+	})
+
+	// 2. Concurrent version rollback / deletion during IndexChunks deletes the
+	//    stale just-written version so it cannot linger in OpenSearch.
+	t.Run("rollback_during_index_chunks_deletes_stale_version", func(t *testing.T) {
+		db := openFullMultiDB(t)
+		seedMultiVersion(t, db)
+
+		sink := &hookExternalSink{
+			onIndex: func(call int, _ []search.IndexableChunk) {
+				if call == 1 {
+					_ = db.Model(&models.Document{}).Where("id = ?", "doc-1").Update("latest_version_id", "ver-other").Error
+				}
+			},
+		}
+		mw := NewMultiWriter(New(db), sink)
+		ctx := tenantdb.WithTenant(context.Background(), "t1")
+
+		if err := mw.IndexVersion(ctx, "ver-1"); err != nil {
+			t.Fatalf("IndexVersion with concurrent rollback: %v", err)
+		}
+		if len(sink.deleted) != 1 || sink.deleted[0] != [2]string{"t1", "ver-1"} {
+			t.Fatalf("expected stale ver-1 to be deleted after concurrent rollback, got %+v", sink.deleted)
+		}
+	})
+}

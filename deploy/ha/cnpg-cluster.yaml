@@ -1,13 +1,26 @@
 # Production High-Availability PostgreSQL Reference Manifest (CloudNativePG)
 #
 # Prerequisites:
-#   1. CloudNativePG Operator >= 1.24 installed in the cluster.
-#   2. Create required Kubernetes Secrets in namespace `rag-platform` before applying:
+#   1. CloudNativePG Operator >= 1.24 installed in the cluster (>= 1.27 + K8s >= 1.33
+#      if using OCI Image Volume `spec.postgresql.extensions` for pgvector below).
+#   2. Supply the `pgvector` (`vector`) extension before applying — the stock
+#      `ghcr.io/cloudnative-pg/postgresql:17.6-system-trixie` base image below includes
+#      `barman-cloud` and contrib (`pg_trgm`) but does NOT bundle `pgvector`, so
+#      `CREATE EXTENSION IF NOT EXISTS vector;` in `postInitApplicationSQL` requires
+#      ONE of:
+#        a) CNPG >= 1.27 + K8s >= 1.33 Image Volume extension: uncomment
+#           `spec.postgresql.extensions` below and pin the pgvector extension image
+#           by `@sha256:` digest.
+#        b) Any CNPG >= 1.24 cluster: build an internal image from the pinned
+#           `ghcr.io/cloudnative-pg/postgresql:17.6-system-trixie@sha256:...` base
+#           installing `postgresql-17-pgvector` (preserving `barman-cloud`), push
+#           to your internal registry, and set `spec.imageName` to its `@sha256:` digest.
+#   3. Create required Kubernetes Secrets in namespace `rag-platform` before applying:
 #        - rag-platform-pg-owner       (kubernetes.io/basic-auth: username=rag_platform, password=...)
 #        - rag-platform-pg-app         (kubernetes.io/basic-auth: username=rag_app, password=...)
 #        - rag-platform-pg-maintenance (kubernetes.io/basic-auth: username=rag_maintenance, password=...)
 #        - rag-platform-pg-backup-s3   (ACCESS_KEY_ID, ACCESS_SECRET_KEY)
-#   3. Configure RAG Platform with SEARCH_BACKEND=postgres_fts (zero-AGPL, 100% WAL-replicated GIN
+#   4. Configure RAG Platform with SEARCH_BACKEND=postgres_fts (zero-AGPL, 100% WAL-replicated GIN
 #      indexes) or SEARCH_BACKEND=opensearch (external search cluster) for zero-REINDEX automatic
 #      failover. ParadeDB pg_search BM25 custom index segments are NOT WAL-replicated across physical
 #      standbys and require REINDEX after promotion (see docs/ha-postgresql.md and docs/search-backends.md).
@@ -28,8 +41,11 @@ metadata:
 spec:
   instances: 3
 
-  # Use a PostgreSQL 17 image that bundles pgvector (`vector`) and contrib (`pg_trgm`).
-  # Replace with your internal air-gapped registry digest in production.
+  # Pinned CloudNativePG PostgreSQL 17 base image (includes barman-cloud + contrib `pg_trgm`,
+  # but does NOT bundle `pgvector`). To satisfy `CREATE EXTENSION IF NOT EXISTS vector;`
+  # below, either uncomment `spec.postgresql.extensions` (CNPG >= 1.27 + K8s >= 1.33) or
+  # replace `imageName` with your internal `@sha256:`-pinned image built on this base with
+  # `apt-get install -y postgresql-17-pgvector`.
   # Standard PG 17 + pgvector + pg_trgm works seamlessly with SEARCH_BACKEND=postgres_fts
   # or SEARCH_BACKEND=opensearch and guarantees unattended zero-REINDEX failover.
   imageName: ghcr.io/cloudnative-pg/postgresql:17.6-system-trixie@sha256:6ae4a22c14bdc66e5feaafd38d12c3956fabf9ce9582189e6aa4ee767d981d1b
@@ -46,6 +62,12 @@ spec:
   # availability if both standbys are simultaneously unavailable; or omit the
   # `synchronous` block entirely for asynchronous replication with lowest latency.
   postgresql:
+    # Option A (CNPG >= 1.27 + K8s >= 1.33 Image Volume extension): uncomment and pin
+    # the pgvector extension image digest for your PostgreSQL 17 Debian release:
+    # extensions:
+    #   - name: pgvector
+    #     image:
+    #       reference: ghcr.io/cloudnative-pg/pgvector:<ver>-17-trixie@sha256:<digest>
     synchronous:
       method: any
       number: 1

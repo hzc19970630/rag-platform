@@ -56,15 +56,21 @@ func TestIndexEstimateAndModeSwitch(t *testing.T) {
 	if _, err := service.SetIndexMode(ctx, principal, "doc-a", "bogus"); err == nil {
 		t.Fatalf("unsupported mode must fail")
 	}
-	if _, err := service.SetIndexMode(ctx, principal, "doc-a", IndexModeStandard); err != nil {
+	switched, err := service.SetIndexMode(ctx, principal, "doc-a", IndexModeStandard)
+	if err != nil {
 		t.Fatalf("switch mode: %v", err)
+	}
+	if switched.Version.IndexMode != IndexModeStandard {
+		t.Fatalf("candidate version index mode = %s, want %s", switched.Version.IndexMode, IndexModeStandard)
 	}
 	var document models.Document
 	if err := db.First(&document, "id = ?", "doc-a").Error; err != nil {
 		t.Fatalf("reload document: %v", err)
 	}
-	if document.IndexMode != IndexModeStandard {
-		t.Fatalf("document index mode = %s", document.IndexMode)
+	// While doc-a is live (EVIDENCE_READY), SetIndexMode must not eagerly
+	// overwrite documents.index_mode before StageIndex cuts over.
+	if document.IndexMode == IndexModeStandard {
+		t.Fatalf("document index mode was overwritten prematurely before cutover: %s", document.IndexMode)
 	}
 }
 

@@ -1088,8 +1088,81 @@ func remainingPendingCaps(policy models.ModelBudgetPolicy, dTokens, mTokens int6
 	return maxPendingTokens, maxPendingCostUSD
 }
 
-func hardCapWindowStartMS(policy models.ModelBudgetPolicy, dayStart, monthStart time.Time) int64 {
-	if policy.MonthlyTokenLimit > 0 || policy.MonthlyCostLimitUSD > 0 {
+type policyWindowCaps struct {
+	dailyMaxTokens     int64
+	dailyMaxCostUSD    float64
+	dailyWindowStartMS int64
+
+	monthlyMaxTokens     int64
+	monthlyMaxCostUSD    float64
+	monthlyWindowStartMS int64
+}
+
+func remainingPolicyWindowCaps(policy models.ModelBudgetPolicy, dTokens, mTokens int64, dCost, mCost float64, dayStart, monthStart time.Time) policyWindowCaps {
+	caps := policyWindowCaps{
+		dailyMaxTokens:    -1,
+		dailyMaxCostUSD:   -1,
+		monthlyMaxTokens:  -1,
+		monthlyMaxCostUSD: -1,
+	}
+	if policy.DailyTokenLimit > 0 {
+		rem := policy.DailyTokenLimit - dTokens
+		if rem < 0 {
+			rem = 0
+		}
+		caps.dailyMaxTokens = rem
+		caps.dailyWindowStartMS = dayStart.UTC().UnixMilli()
+	}
+	if policy.DailyCostLimitUSD > 0 {
+		rem := roundUSD(policy.DailyCostLimitUSD - dCost)
+		if rem < 0 {
+			rem = 0
+		}
+		caps.dailyMaxCostUSD = rem
+		caps.dailyWindowStartMS = dayStart.UTC().UnixMilli()
+	}
+	if policy.MonthlyTokenLimit > 0 {
+		rem := policy.MonthlyTokenLimit - mTokens
+		if rem < 0 {
+			rem = 0
+		}
+		caps.monthlyMaxTokens = rem
+		caps.monthlyWindowStartMS = monthStart.UTC().UnixMilli()
+	}
+	if policy.MonthlyCostLimitUSD > 0 {
+		rem := roundUSD(policy.MonthlyCostLimitUSD - mCost)
+		if rem < 0 {
+			rem = 0
+		}
+		caps.monthlyMaxCostUSD = rem
+		caps.monthlyWindowStartMS = monthStart.UTC().UnixMilli()
+	}
+	return caps
+}
+
+// hardCapWindowStartMS returns the UTC millisecond start of the binding budget
+// window for single-window callers. When a daily cap is configured and is as
+// tight as or tighter than any monthly cap, dayStart is returned so a commit
+// watermark from 23:59:59 UTC yesterday never consumes today's daily allowance
+// right after UTC midnight rollover.
+func hardCapWindowStartMS(policy models.ModelBudgetPolicy, dTokens, mTokens int64, dCost, mCost float64, dayStart, monthStart time.Time) int64 {
+	caps := remainingPolicyWindowCaps(policy, dTokens, mTokens, dCost, mCost, dayStart, monthStart)
+	hasDaily := caps.dailyWindowStartMS > 0
+	hasMonthly := caps.monthlyWindowStartMS > 0
+	if !hasMonthly {
+		return dayStart.UTC().UnixMilli()
+	}
+	if !hasDaily {
+		return monthStart.UTC().UnixMilli()
+	}
+	monthlyTighter := false
+	if caps.monthlyMaxTokens >= 0 && (caps.dailyMaxTokens < 0 || caps.monthlyMaxTokens < caps.dailyMaxTokens) {
+		monthlyTighter = true
+	}
+	if caps.monthlyMaxCostUSD >= 0 && (caps.dailyMaxCostUSD < 0 || caps.monthlyMaxCostUSD < caps.dailyMaxCostUSD) {
+		monthlyTighter = true
+	}
+	if monthlyTighter {
 		return monthStart.UTC().UnixMilli()
 	}
 	return dayStart.UTC().UnixMilli()
@@ -1120,20 +1193,27 @@ func (r *Registry) reserveWithAtomicStore(
 
 	if snap.tenantPolicy != nil && snap.tenantResAmt.active() {
 		maxTok, maxCost := remainingPendingCaps(*snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost)
+		winCaps := remainingPolicyWindowCaps(*snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, dayStart, monthStart)
 		sCtx, cancel := budgetStoreCallContext(ctx)
 		res, tryErr := store.TryReserve(sCtx, AtomicReserveRequest{
-			TenantID:          tenantID,
-			KnowledgeBaseID:   "",
-			RequestID:         reqID,
-			Operation:         op,
-			ReserveTokens:     snap.tenantResAmt.tokens,
-			ReserveCostUSD:    snap.tenantResAmt.costUSD,
-			MaxPendingTokens:  maxTok,
-			MaxPendingCostUSD: maxCost,
-			DBMaxEventID:      usage.TenantMaxEventID,
-			WindowStartMS:     hardCapWindowStartMS(*snap.tenantPolicy, dayStart, monthStart),
-			TTL:               ttl,
-			Now:               now,
+			TenantID:                 tenantID,
+			KnowledgeBaseID:          "",
+			RequestID:                reqID,
+			Operation:                op,
+			ReserveTokens:            snap.tenantResAmt.tokens,
+			ReserveCostUSD:           snap.tenantResAmt.costUSD,
+			MaxPendingTokens:         maxTok,
+			MaxPendingCostUSD:        maxCost,
+			DailyMaxPendingTokens:    winCaps.dailyMaxTokens,
+			DailyMaxPendingCostUSD:   winCaps.dailyMaxCostUSD,
+			DailyWindowStartMS:       winCaps.dailyWindowStartMS,
+			MonthlyMaxPendingTokens:  winCaps.monthlyMaxTokens,
+			MonthlyMaxPendingCostUSD: winCaps.monthlyMaxCostUSD,
+			MonthlyWindowStartMS:     winCaps.monthlyWindowStartMS,
+			DBMaxEventID:             usage.TenantMaxEventID,
+			WindowStartMS:            hardCapWindowStartMS(*snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, dayStart, monthStart),
+			TTL:                      ttl,
+			Now:                      now,
 		})
 		cancel()
 		if tryErr != nil {
@@ -1143,19 +1223,19 @@ func (r *Registry) reserveWithAtomicStore(
 		}
 		r.noteBudgetStoreSuccess()
 		if !res.Admitted {
-			_, scopeAlerts := evaluatePolicyWithPending(*snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, res.PendingTokens, res.PendingCost)
-			alerts = append(alerts, scopeAlerts...)
-			for idx := range scopeAlerts {
-				if scopeAlerts[idx].Level == BudgetStatusExceeded {
-					c := scopeAlerts[idx]
-					blockedAlert = &c
-					break
-				}
+			dailyPendTok, dailyPendCost := res.PendingTokens, res.PendingCost
+			monthlyPendTok, monthlyPendCost := res.PendingTokens, res.PendingCost
+			if res.HasWindowPending {
+				dailyPendTok, dailyPendCost = res.DailyPendingTokens, res.DailyPendingCost
+				monthlyPendTok, monthlyPendCost = res.MonthlyPendingTokens, res.MonthlyPendingCost
 			}
+			_, scopeAlerts := evaluatePolicyWithWindowPending(*snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, dailyPendTok, dailyPendCost, monthlyPendTok, monthlyPendCost)
+			alerts = append(alerts, scopeAlerts...)
+			blockedAlert = selectAtomicBlockedAlert(scopeAlerts, res.DeniedWindow)
 			if blockedAlert == nil {
 				// Fail closed whenever the atomic store denies admission even
 				// if policy thresholds changed concurrently or rounded near a boundary.
-				blockedAlert = synthesizeAtomicDeniedAlert("tenant", "", *snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, res.PendingTokens, res.PendingCost)
+				blockedAlert = synthesizeAtomicDeniedAlert("tenant", "", *snap.tenantPolicy, usage.TenantDailyTokens, usage.TenantMonthlyTokens, usage.TenantDailyCost, usage.TenantMonthlyCost, dailyPendTok, dailyPendCost, monthlyPendTok, monthlyPendCost, res.DeniedWindow)
 				alerts = append(alerts, *blockedAlert)
 			}
 			return alerts, blockedAlert, true
@@ -1165,20 +1245,27 @@ func (r *Registry) reserveWithAtomicStore(
 
 	if snap.kbPolicy != nil && snap.kbResAmt.active() && kbID != "" {
 		maxTok, maxCost := remainingPendingCaps(*snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost)
+		winCaps := remainingPolicyWindowCaps(*snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, dayStart, monthStart)
 		sCtx, cancel := budgetStoreCallContext(ctx)
 		res, tryErr := store.TryReserve(sCtx, AtomicReserveRequest{
-			TenantID:          tenantID,
-			KnowledgeBaseID:   kbID,
-			RequestID:         reqID,
-			Operation:         op,
-			ReserveTokens:     snap.kbResAmt.tokens,
-			ReserveCostUSD:    snap.kbResAmt.costUSD,
-			MaxPendingTokens:  maxTok,
-			MaxPendingCostUSD: maxCost,
-			DBMaxEventID:      usage.KBMaxEventID,
-			WindowStartMS:     hardCapWindowStartMS(*snap.kbPolicy, dayStart, monthStart),
-			TTL:               ttl,
-			Now:               now,
+			TenantID:                 tenantID,
+			KnowledgeBaseID:          kbID,
+			RequestID:                reqID,
+			Operation:                op,
+			ReserveTokens:            snap.kbResAmt.tokens,
+			ReserveCostUSD:           snap.kbResAmt.costUSD,
+			MaxPendingTokens:         maxTok,
+			MaxPendingCostUSD:        maxCost,
+			DailyMaxPendingTokens:    winCaps.dailyMaxTokens,
+			DailyMaxPendingCostUSD:   winCaps.dailyMaxCostUSD,
+			DailyWindowStartMS:       winCaps.dailyWindowStartMS,
+			MonthlyMaxPendingTokens:  winCaps.monthlyMaxTokens,
+			MonthlyMaxPendingCostUSD: winCaps.monthlyMaxCostUSD,
+			MonthlyWindowStartMS:     winCaps.monthlyWindowStartMS,
+			DBMaxEventID:             usage.KBMaxEventID,
+			WindowStartMS:            hardCapWindowStartMS(*snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, dayStart, monthStart),
+			TTL:                      ttl,
+			Now:                      now,
 		})
 		cancel()
 		if tryErr != nil {
@@ -1194,17 +1281,17 @@ func (r *Registry) reserveWithAtomicStore(
 			if reservedTenant {
 				r.rollbackTenantStoreReservation(ctx, store, tenantID, kbID, reqID)
 			}
-			_, scopeAlerts := evaluatePolicyWithPending(*snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, res.PendingTokens, res.PendingCost)
-			alerts = append(alerts, scopeAlerts...)
-			for idx := range scopeAlerts {
-				if scopeAlerts[idx].Level == BudgetStatusExceeded {
-					c := scopeAlerts[idx]
-					blockedAlert = &c
-					break
-				}
+			dailyPendTok, dailyPendCost := res.PendingTokens, res.PendingCost
+			monthlyPendTok, monthlyPendCost := res.PendingTokens, res.PendingCost
+			if res.HasWindowPending {
+				dailyPendTok, dailyPendCost = res.DailyPendingTokens, res.DailyPendingCost
+				monthlyPendTok, monthlyPendCost = res.MonthlyPendingTokens, res.MonthlyPendingCost
 			}
+			_, scopeAlerts := evaluatePolicyWithWindowPending(*snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, dailyPendTok, dailyPendCost, monthlyPendTok, monthlyPendCost)
+			alerts = append(alerts, scopeAlerts...)
+			blockedAlert = selectAtomicBlockedAlert(scopeAlerts, res.DeniedWindow)
 			if blockedAlert == nil {
-				blockedAlert = synthesizeAtomicDeniedAlert("knowledge_base", kbID, *snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, res.PendingTokens, res.PendingCost)
+				blockedAlert = synthesizeAtomicDeniedAlert("knowledge_base", kbID, *snap.kbPolicy, usage.KBDailyTokens, usage.KBMonthlyTokens, usage.KBDailyCost, usage.KBMonthlyCost, dailyPendTok, dailyPendCost, monthlyPendTok, monthlyPendCost, res.DeniedWindow)
 				alerts = append(alerts, *blockedAlert)
 			}
 			return alerts, blockedAlert, true
@@ -1220,8 +1307,17 @@ func (r *Registry) reserveWithAtomicStore(
 // threshold was just crossed.
 func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) error {
 	tenantID := strings.TrimSpace(input.TenantID)
+	kbID := strings.TrimSpace(input.KnowledgeBaseID)
+	reqID := strings.TrimSpace(input.RequestID)
 	modelName := strings.TrimSpace(input.Model)
-	if tenantID == "" || modelName == "" {
+	if tenantID == "" {
+		return nil
+	}
+	if modelName == "" {
+		// Never leak an active in-flight reservation when a caller omits Model.
+		if !input.KeepReservation && reqID != "" {
+			r.ReleaseBudgetReservation(ctx, tenantID, kbID, reqID)
+		}
 		return nil
 	}
 	promptTokens := input.PromptTokens
@@ -1244,6 +1340,9 @@ func (r *Registry) RecordUsage(ctx context.Context, input UsageRecordInput) erro
 	}
 
 	if r.db == nil || !r.hasTable(r.db, &models.ModelUsageEvent{}, "model_usage_events") {
+		if !input.KeepReservation && reqID != "" {
+			r.ReleaseBudgetReservation(ctx, tenantID, kbID, reqID)
+		}
 		return nil
 	}
 	createdAt := input.CreatedAt
@@ -2052,20 +2151,39 @@ func (r *Registry) commitOrReleaseStoreBudget(
 	}
 	reqID := strings.TrimSpace(requestID)
 	tenantFlags, kbFlags, flagsLoaded := r.loadBudgetPolicyFlags(ctx, tenantID, kbID, now)
-	if flagsLoaded && !tenantFlags.hasHardCap && !kbFlags.hasHardCap {
-		// Neither tenant nor KB scope has an active hard-cap policy, so no
-		// reservation or commit watermark is needed in Redis.
-		return
-	}
 	if r.budgetStoreInBackoff(now) {
 		if r.metrics != nil {
 			r.metrics.Inc("model_budget_store_fallback_total", metrics.Labels("operation", "commit_backoff"))
 		}
 		return
 	}
+	releaseOneScope := func(scopeKB, scopeLabel string) {
+		if keepReservation || reqID == "" || r.budgetStoreInBackoff(now) {
+			return
+		}
+		sCtx, cancel := budgetStoreCallContext(ctx)
+		err := store.Release(sCtx, tenantID, scopeKB, reqID)
+		cancel()
+		if err != nil {
+			r.noteBudgetStoreFailure(now, "release")
+			slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "scope", scopeLabel, "knowledge_base_id", scopeKB, "error", err)
+		} else {
+			r.noteBudgetStoreSuccess()
+		}
+	}
 	if !flagsLoaded {
 		// Policy lookup transiently failed: best-effort release of any active
 		// reservation without writing new watermark fields.
+		if !keepReservation && reqID != "" {
+			r.releaseStoreBudgetReservation(ctx, tenantID, kbID, reqID, now)
+		}
+		return
+	}
+	if !tenantFlags.hasHardCap && !kbFlags.hasHardCap {
+		// Even if our local budgetPolicyFlagsCache says hasHardCap=false, another
+		// replica may have added a hard cap and reserved reqID within the 30s
+		// cache TTL. Always release reqID (O(1) no-op if absent) so multi-replica
+		// reservations can never leak, while skipping unnecessary commit watermarks.
 		if !keepReservation && reqID != "" {
 			r.releaseStoreBudgetReservation(ctx, tenantID, kbID, reqID, now)
 		}
@@ -2095,34 +2213,22 @@ func (r *Registry) commitOrReleaseStoreBudget(
 		}
 		if tenantFlags.hasHardCap {
 			commitOne("", "tenant")
+		} else {
+			releaseOneScope("", "tenant")
 		}
-		if kbID != "" && kbFlags.hasHardCap && !r.budgetStoreInBackoff(now) {
-			commitOne(kbID, "knowledge_base")
+		if kbID != "" && !r.budgetStoreInBackoff(now) {
+			if kbFlags.hasHardCap {
+				commitOne(kbID, "knowledge_base")
+			} else {
+				releaseOneScope(kbID, "knowledge_base")
+			}
 		}
 		return
 	}
 	if !keepReservation && reqID != "" {
-		if tenantFlags.hasHardCap {
-			sCtx, cancel := budgetStoreCallContext(ctx)
-			err := store.Release(sCtx, tenantID, "", reqID)
-			cancel()
-			if err != nil {
-				r.noteBudgetStoreFailure(now, "release")
-				slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "scope", "tenant", "error", err)
-				return
-			}
-			r.noteBudgetStoreSuccess()
-		}
-		if kbID != "" && kbFlags.hasHardCap && !r.budgetStoreInBackoff(now) {
-			sCtx, cancel := budgetStoreCallContext(ctx)
-			err := store.Release(sCtx, tenantID, kbID, reqID)
-			cancel()
-			if err != nil {
-				r.noteBudgetStoreFailure(now, "release")
-				slog.Warn("budget_reservation_store_release_failed", "tenant_id", tenantID, "knowledge_base_id", kbID, "error", err)
-			} else {
-				r.noteBudgetStoreSuccess()
-			}
+		releaseOneScope("", "tenant")
+		if kbID != "" && !r.budgetStoreInBackoff(now) {
+			releaseOneScope(kbID, "knowledge_base")
 		}
 	}
 }
@@ -2323,6 +2429,10 @@ func evaluatePolicy(policy models.ModelBudgetPolicy, dailyTokens, monthlyTokens 
 }
 
 func evaluatePolicyWithPending(policy models.ModelBudgetPolicy, dailyTokens, monthlyTokens int64, dailyCost, monthlyCost float64, pendingTokens int64, pendingCost float64) (string, []BudgetAlert) {
+	return evaluatePolicyWithWindowPending(policy, dailyTokens, monthlyTokens, dailyCost, monthlyCost, pendingTokens, pendingCost, pendingTokens, pendingCost)
+}
+
+func evaluatePolicyWithWindowPending(policy models.ModelBudgetPolicy, dailyTokens, monthlyTokens int64, dailyCost, monthlyCost float64, dailyPendingTokens int64, dailyPendingCost float64, monthlyPendingTokens int64, monthlyPendingCost float64) (string, []BudgetAlert) {
 	scope := "tenant"
 	if policy.KnowledgeBaseID != "" {
 		scope = "knowledge_base"
@@ -2362,10 +2472,10 @@ func evaluatePolicyWithPending(policy models.ModelBudgetPolicy, dailyTokens, mon
 		}
 	}
 
-	check("daily", "tokens", float64(dailyTokens), float64(pendingTokens), float64(policy.DailyTokenWarn), float64(policy.DailyTokenLimit))
-	check("monthly", "tokens", float64(monthlyTokens), float64(pendingTokens), float64(policy.MonthlyTokenWarn), float64(policy.MonthlyTokenLimit))
-	check("daily", "cost", roundUSD(dailyCost), roundUSD(pendingCost), policy.DailyCostWarnUSD, policy.DailyCostLimitUSD)
-	check("monthly", "cost", roundUSD(monthlyCost), roundUSD(pendingCost), policy.MonthlyCostWarnUSD, policy.MonthlyCostLimitUSD)
+	check("daily", "tokens", float64(dailyTokens), float64(dailyPendingTokens), float64(policy.DailyTokenWarn), float64(policy.DailyTokenLimit))
+	check("monthly", "tokens", float64(monthlyTokens), float64(monthlyPendingTokens), float64(policy.MonthlyTokenWarn), float64(policy.MonthlyTokenLimit))
+	check("daily", "cost", roundUSD(dailyCost), roundUSD(dailyPendingCost), policy.DailyCostWarnUSD, policy.DailyCostLimitUSD)
+	check("monthly", "cost", roundUSD(monthlyCost), roundUSD(monthlyPendingCost), policy.MonthlyCostWarnUSD, policy.MonthlyCostLimitUSD)
 	return status, alerts
 }
 
@@ -2520,15 +2630,49 @@ func roundUSD(value float64) float64 {
 	return math.Round(value*1_000_000) / 1_000_000
 }
 
-func synthesizeAtomicDeniedAlert(scope, kbID string, policy models.ModelBudgetPolicy, dTokens, mTokens int64, dCost, mCost float64, pendTokens int64, pendCost float64) *BudgetAlert {
+func selectAtomicBlockedAlert(scopeAlerts []BudgetAlert, deniedWindow string) *BudgetAlert {
+	if deniedWindow != "" {
+		for idx := range scopeAlerts {
+			if scopeAlerts[idx].Level == BudgetStatusExceeded && scopeAlerts[idx].Window == deniedWindow {
+				c := scopeAlerts[idx]
+				return &c
+			}
+		}
+	}
+	for idx := range scopeAlerts {
+		if scopeAlerts[idx].Level == BudgetStatusExceeded {
+			c := scopeAlerts[idx]
+			return &c
+		}
+	}
+	return nil
+}
+
+func synthesizeAtomicDeniedAlert(scope, kbID string, policy models.ModelBudgetPolicy, dTokens, mTokens int64, dCost, mCost float64, dailyPendTokens int64, dailyPendCost float64, monthlyPendTokens int64, monthlyPendCost float64, deniedWindow string) *BudgetAlert {
+	if deniedWindow == "monthly" {
+		if policy.MonthlyCostLimitUSD > 0 {
+			return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "monthly", Metric: "cost", Level: BudgetStatusExceeded, Current: roundUSD(mCost + monthlyPendCost), Threshold: roundUSD(policy.MonthlyCostLimitUSD)}
+		}
+		if policy.MonthlyTokenLimit > 0 {
+			return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "monthly", Metric: "tokens", Level: BudgetStatusExceeded, Current: float64(mTokens + monthlyPendTokens), Threshold: float64(policy.MonthlyTokenLimit)}
+		}
+	}
+	if deniedWindow == "daily" {
+		if policy.DailyCostLimitUSD > 0 {
+			return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "daily", Metric: "cost", Level: BudgetStatusExceeded, Current: roundUSD(dCost + dailyPendCost), Threshold: roundUSD(policy.DailyCostLimitUSD)}
+		}
+		if policy.DailyTokenLimit > 0 {
+			return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "daily", Metric: "tokens", Level: BudgetStatusExceeded, Current: float64(dTokens + dailyPendTokens), Threshold: float64(policy.DailyTokenLimit)}
+		}
+	}
 	switch {
 	case policy.DailyCostLimitUSD > 0:
-		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "daily", Metric: "cost", Level: BudgetStatusExceeded, Current: roundUSD(dCost + pendCost), Threshold: roundUSD(policy.DailyCostLimitUSD)}
+		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "daily", Metric: "cost", Level: BudgetStatusExceeded, Current: roundUSD(dCost + dailyPendCost), Threshold: roundUSD(policy.DailyCostLimitUSD)}
 	case policy.MonthlyCostLimitUSD > 0:
-		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "monthly", Metric: "cost", Level: BudgetStatusExceeded, Current: roundUSD(mCost + pendCost), Threshold: roundUSD(policy.MonthlyCostLimitUSD)}
+		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "monthly", Metric: "cost", Level: BudgetStatusExceeded, Current: roundUSD(mCost + monthlyPendCost), Threshold: roundUSD(policy.MonthlyCostLimitUSD)}
 	case policy.DailyTokenLimit > 0:
-		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "daily", Metric: "tokens", Level: BudgetStatusExceeded, Current: float64(dTokens + pendTokens), Threshold: float64(policy.DailyTokenLimit)}
+		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "daily", Metric: "tokens", Level: BudgetStatusExceeded, Current: float64(dTokens + dailyPendTokens), Threshold: float64(policy.DailyTokenLimit)}
 	default:
-		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "monthly", Metric: "tokens", Level: BudgetStatusExceeded, Current: float64(mTokens + pendTokens), Threshold: float64(policy.MonthlyTokenLimit)}
+		return &BudgetAlert{Scope: scope, KnowledgeBaseID: kbID, Window: "monthly", Metric: "tokens", Level: BudgetStatusExceeded, Current: float64(mTokens + monthlyPendTokens), Threshold: float64(policy.MonthlyTokenLimit)}
 	}
 }

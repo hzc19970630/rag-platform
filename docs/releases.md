@@ -134,7 +134,7 @@ docker compose --env-file .env "${BASE_ARGS[@]}" pull
 docker compose --env-file .env "${BASE_ARGS[@]}" run --rm --no-deps migrate
 # Embedding migration: copy existing vectors into chunk_embeddings before the new API reads them.
 docker compose --env-file .env "${BASE_ARGS[@]}" run --rm --no-deps \
-  --entrypoint embedctl api backfill-embeddings
+  --entrypoint /usr/local/bin/embedctl migrate backfill-embeddings
 docker compose --env-file .env "${BASE_ARGS[@]}" up -d --no-build docreader tablehouse
 docker compose --env-file .env "${BASE_ARGS[@]}" up -d --no-build worker api web
 ```

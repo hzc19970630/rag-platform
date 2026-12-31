@@ -14,24 +14,48 @@ case "$env_file" in
   /*|./*) ;;
   *) env_file="./$env_file" ;;
 esac
-if [[ -f "$env_file" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  . "$env_file"
-  set +a
+
+# Safely read a single key from a dotenv file without sourcing or eval so
+# unquoted metacharacters like `(`, `)`, `;`, or `$` never execute or fail.
+read_env_var() {
+  local file="$1" key="$2" raw="" line val
+  [[ -f "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$line" || "$line" == \#* ]] && continue
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="${line#export}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    if [[ "$line" == "${key}="* ]]; then
+      raw="${line#*=}"
+    fi
+  done < "$file"
+  val="$raw"
+  if [[ ${#val} -ge 2 && "$val" == \"*\" ]]; then
+    val="${val#\"}"
+    val="${val%\"}"
+  elif [[ ${#val} -ge 2 && "$val" == \'*\' ]]; then
+    val="${val#\'}"
+    val="${val%\'}"
+  fi
+  printf '%s' "$val"
+}
+
+app_env="${APP_ENV:-}"
+if [[ -z "$app_env" ]]; then
+  app_env="$(read_env_var "$env_file" APP_ENV)"
 fi
 
-if [[ -n "$caller_rag_app_db_password" ]]; then
-  RAG_APP_DB_PASSWORD="$caller_rag_app_db_password"
-fi
-if [[ -n "$caller_rag_maintenance_db_password" ]]; then
-  RAG_MAINTENANCE_DB_PASSWORD="$caller_rag_maintenance_db_password"
-fi
-if [[ -n "$caller_postgres_user" ]]; then
-  POSTGRES_USER="$caller_postgres_user"
-fi
-if [[ -n "$caller_postgres_db" ]]; then
-  POSTGRES_DB="$caller_postgres_db"
+RAG_APP_DB_PASSWORD="${caller_rag_app_db_password:-$(read_env_var "$env_file" RAG_APP_DB_PASSWORD)}"
+RAG_MAINTENANCE_DB_PASSWORD="${caller_rag_maintenance_db_password:-$(read_env_var "$env_file" RAG_MAINTENANCE_DB_PASSWORD)}"
+POSTGRES_USER="${caller_postgres_user:-$(read_env_var "$env_file" POSTGRES_USER)}"
+POSTGRES_DB="${caller_postgres_db:-$(read_env_var "$env_file" POSTGRES_DB)}"
+
+if [[ "$app_env" != "production" ]]; then
+  RAG_APP_DB_PASSWORD="${RAG_APP_DB_PASSWORD:-change-me-app}"
+  RAG_MAINTENANCE_DB_PASSWORD="${RAG_MAINTENANCE_DB_PASSWORD:-change-me-maintenance}"
 fi
 
 if [[ -z "${RAG_APP_DB_PASSWORD:-}" ]]; then

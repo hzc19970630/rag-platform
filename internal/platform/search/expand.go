@@ -47,6 +47,7 @@ WHERE c.tenant_id = ?
   AND c.knowledge_base_id IN ?
   AND c.status IN (?, ?)
   AND c.id IN ?
+  AND d.status = ?
   AND d.deleted_at IS NULL
   AND d.latest_version_id = dv.id`
 
@@ -60,6 +61,7 @@ WHERE c.tenant_id = ?
   AND c.status = ?
   AND c.parent_id IS NOT NULL
   AND c.ordinal IN ?
+  AND d.status = ?
   AND d.deleted_at IS NULL
   AND d.latest_version_id = dv.id
 ORDER BY c.ordinal`
@@ -113,7 +115,7 @@ func (e *ChunkExpander) appendParents(ctx context.Context, request ports.RecallR
 		return nil
 	}
 	query := parentChunksQuery
-	args := []any{request.TenantID, request.KnowledgeBaseIDs, status.Parent, status.EvidenceReady, parentIDs}
+	args := []any{request.TenantID, request.KnowledgeBaseIDs, status.Parent, status.EvidenceReady, parentIDs, status.EvidenceReady}
 	if folderClause != "" {
 		query += "\n  AND " + folderClause
 		args = append(args, folderArgs...)
@@ -143,6 +145,7 @@ WHERE c.tenant_id = ?
   AND (`
 
 const neighbourChunksBatchQuerySuffix = `)
+  AND d.status = ?
   AND d.deleted_at IS NULL
   AND d.latest_version_id = dv.id`
 
@@ -222,6 +225,7 @@ func (e *ChunkExpander) appendNeighbours(ctx context.Context, request ports.Reca
 			q.WriteString(neighbourChunksBatchQueryPrefix)
 			q.WriteString(strings.Join(clauses, " OR "))
 			q.WriteString(neighbourChunksBatchQuerySuffix)
+			args = append(args, status.EvidenceReady)
 			if folderClause != "" {
 				q.WriteString("\n  AND ")
 				q.WriteString(folderClause)

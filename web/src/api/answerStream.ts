@@ -105,7 +105,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
     );
   } catch (cause) {
     if (options.signal.aborted) throw cause;
-    if (isClientError(cause)) throw cause;
+    if (isNonRetryableError(cause)) throw cause;
     // Before any event has arrived, only attempt replay if the failure could
     // have occurred after the backend persisted the request (network drop or
     // proxy/unstructured 5xx). A structured API 5xx response means the handler
@@ -145,7 +145,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
       ) {
         throw postError;
       }
-      if (isClientError(cause)) throw cause;
+      if (isNonRetryableError(cause)) throw cause;
       lastError = cause;
     }
     if (notFoundDuringPostRecovery) throw postError;
@@ -165,8 +165,9 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   throw new Error(friendlyStreamIncompleteMessage());
 }
 
-function isClientError(cause: unknown): boolean {
-  return cause instanceof ApiError && cause.status >= 400 && cause.status < 500;
+function isNonRetryableError(cause: unknown): boolean {
+  if (!(cause instanceof ApiError)) return false;
+  return (cause.status >= 400 && cause.status < 500) || cause.code === "invalid_content_type";
 }
 
 function couldHavePersisted(cause: unknown): boolean {

@@ -3,6 +3,7 @@ package dlp
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -15,6 +16,11 @@ const (
 	InvalidationChannel = "rag:dlp:invalidate"
 
 	invalidationPublishTimeout = 200 * time.Millisecond
+)
+
+var (
+	invalidationReconnectBaseDelay = 100 * time.Millisecond
+	invalidationReconnectMaxDelay  = 5 * time.Second
 )
 
 // InvalidationBus broadcasts per-tenant cache invalidations to peer replicas.
@@ -218,23 +224,78 @@ func (s *Service) StartInvalidationSubscriber(ctx context.Context) error {
 
 	go func() {
 		defer close(done)
-		defer func() { _ = pubsub.Close() }()
-		ch := pubsub.Channel()
+		current := pubsub
+		backoff := invalidationReconnectBaseDelay
 		for {
+			if current != nil {
+				ch := current.ChannelWithSubscriptions()
+				closed := false
+				for !closed {
+					select {
+					case <-subCtx.Done():
+						_ = current.Close()
+						return
+					case raw, ok := <-ch:
+						if !ok {
+							closed = true
+							break
+						}
+						switch ev := raw.(type) {
+						case *redis.Message:
+							if tid := strings.TrimSpace(ev.Payload); tid != "" {
+								s.invalidate(tid)
+							}
+						case *redis.Subscription:
+							// Evict all cached DLP policies on reconnect so
+							// mutations broadcast during disconnection cannot linger.
+							s.invalidateAll()
+						}
+					}
+				}
+				_ = current.Close()
+				current = nil
+			}
+			if subCtx.Err() != nil {
+				return
+			}
+			s.invalidateAll()
+			slog.Warn("dlp_invalidation_pubsub_reconnecting", "channel", InvalidationChannel, "backoff", backoff.String())
+			timer := time.NewTimer(backoff)
 			select {
 			case <-subCtx.Done():
+				timer.Stop()
 				return
-			case msg, ok := <-ch:
-				if !ok {
-					return
-				}
-				if tid := strings.TrimSpace(msg.Payload); tid != "" {
-					s.invalidate(tid)
-				}
+			case <-timer.C:
 			}
+			next := client.Subscribe(subCtx, InvalidationChannel)
+			hCtx, hCancel := context.WithTimeout(subCtx, 5*time.Second)
+			_, subErr := next.Receive(hCtx)
+			hCancel()
+			if subErr != nil {
+				_ = next.Close()
+				if backoff < invalidationReconnectMaxDelay {
+					backoff *= 2
+					if backoff > invalidationReconnectMaxDelay {
+						backoff = invalidationReconnectMaxDelay
+					}
+				}
+				continue
+			}
+			s.invalidateAll()
+			backoff = invalidationReconnectBaseDelay
+			current = next
 		}
 	}()
 	return nil
+}
+
+func (s *Service) invalidateAll() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	clear(s.cache)
+	s.mu.Unlock()
 }
 
 // StopInvalidationSubscriber cancels any running Pub/Sub subscriber and waits

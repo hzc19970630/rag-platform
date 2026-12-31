@@ -14,6 +14,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/hzc19970630/rag-platform/internal/status"
 )
 
 type Runtime struct {
@@ -71,8 +72,8 @@ func (r *Runtime) Enabled(ctx context.Context, scope authz.AuthorizationScope, k
 				return nil
 			}
 		}
-		existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.tenant_id = ? AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id"
-		existsArgs := []any{scope.TenantID}
+		existsSQL := "EXISTS (SELECT 1 FROM documents d WHERE d.id = table_assets.document_id AND d.tenant_id = ? AND d.status = ? AND d.deleted_at IS NULL AND d.latest_version_id = table_assets.document_version_id"
+		existsArgs := []any{scope.TenantID, status.EvidenceReady}
 		if docClause != "" {
 			existsSQL += " AND " + docClause
 			existsArgs = append(existsArgs, docArgs...)

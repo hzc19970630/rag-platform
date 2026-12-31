@@ -855,3 +855,32 @@ func TestOpenAIChatCompletionsUpstreamErrorPropagationAndSanitization(t *testing
 		t.Fatalf("post-start SSE error must not emit fake fallback text or finish_reason=stop: %q", postBody)
 	}
 }
+
+func TestOpenAIContextCanceledReturns499RequestCancelled(t *testing.T) {
+	spec := classifyDomainError(context.Canceled)
+	if spec.status != 499 || spec.code != "request_cancelled" {
+		t.Fatalf("classifyDomainError(context.Canceled) = %+v, want status=499 code=request_cancelled", spec)
+	}
+	resp := buildOpenAIErrorResponseFromSpec(spec, context.Canceled)
+	if resp.Error.Type != "request_cancelled" || resp.Error.Code != "request_cancelled" || resp.Error.Message != "request was cancelled" {
+		t.Fatalf("buildOpenAIErrorResponseFromSpec(499) = %+v, want type=request_cancelled code=request_cancelled", resp)
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/v1/canceled", func(c *gin.Context) {
+		writeOpenAIError(c, context.Canceled)
+	})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/canceled", nil))
+	if rec.Code != 499 {
+		t.Fatalf("writeOpenAIError(context.Canceled) status = %d, want 499; body=%s", rec.Code, rec.Body.String())
+	}
+	var wire contract.OpenAIErrorResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		t.Fatalf("decode 499 OpenAI error response: %v (body=%s)", err, rec.Body.String())
+	}
+	if wire.Error.Type != "request_cancelled" || wire.Error.Code != "request_cancelled" {
+		t.Fatalf("writeOpenAIError(context.Canceled) body = %+v, want type=request_cancelled code=request_cancelled", wire)
+	}
+}

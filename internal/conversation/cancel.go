@@ -278,10 +278,24 @@ func (s *Service) cancelAsyncJob(ctx context.Context, canceller cancellableAnswe
 	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), terminalPersistTimeout)
 	defer cancelWrite()
 
-	// Transition the DB row to CANCELLED and clear lease_owner BEFORE signaling
-	// local/remote workers so an awakened worker cannot race ahead and write
-	// FAILED or COMPLETED over the cancellation.
-	transitioned, err := canceller.CancelNonTerminal(writeCtx, job.ID, job.TenantID, time.Now())
+	// Transition the DB row to CANCELLED, clear lease_owner, and persist both
+	// terminal events (EventError + EventComplete) atomically in a SINGLE
+	// transaction BEFORE signaling local/remote workers so a crash between
+	// status update and event emission can never strand SSE clients for 180s.
+	const cancelMsg = "answer generation was cancelled"
+	var (
+		transitioned  bool
+		eventsEmitted bool
+		err           error
+	)
+	if atomicCanceller, ok := canceller.(atomicCancelAnswerJobStore); ok {
+		transitioned, err = atomicCanceller.CancelIfOwnedOrRunningWithTerminalEvents(
+			writeCtx, job.ID, job.TenantID, CodeCancelled, cancelMsg, time.Now(),
+		)
+		eventsEmitted = transitioned
+	} else {
+		transitioned, err = canceller.CancelNonTerminal(writeCtx, job.ID, job.TenantID, time.Now())
+	}
 	if err != nil {
 		return CancelAnswerResult{}, err
 	}
@@ -301,18 +315,20 @@ func (s *Service) cancelAsyncJob(ctx context.Context, canceller cancellableAnswe
 		}, nil
 	}
 
-	emit := s.jobEvents(writeCtx, &job, nil)
-	if err := emit(EventError, map[string]any{
-		"code":    CodeCancelled,
-		"message": "answer generation was cancelled",
-	}); err != nil {
-		slog.Warn("answer_cancel_emit_error_failed", "job_id", job.ID, "tenant_id", job.TenantID, "error", err)
-	}
-	if err := emit(EventComplete, map[string]any{
-		"status": AnswerCancelled,
-		"code":   CodeCancelled,
-	}); err != nil {
-		slog.Warn("answer_cancel_emit_complete_failed", "job_id", job.ID, "tenant_id", job.TenantID, "error", err)
+	if !eventsEmitted {
+		emit := s.jobEvents(writeCtx, &job, nil)
+		if err := emit(EventError, map[string]any{
+			"code":    CodeCancelled,
+			"message": cancelMsg,
+		}); err != nil {
+			slog.Warn("answer_cancel_emit_error_failed", "job_id", job.ID, "tenant_id", job.TenantID, "error", err)
+		}
+		if err := emit(EventComplete, map[string]any{
+			"status": AnswerCancelled,
+			"code":   CodeCancelled,
+		}); err != nil {
+			slog.Warn("answer_cancel_emit_complete_failed", "job_id", job.ID, "tenant_id", job.TenantID, "error", err)
+		}
 	}
 	return CancelAnswerResult{
 		RequestID:       job.RequestID,

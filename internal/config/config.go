@@ -223,16 +223,18 @@ func LoadFrom(lookup Lookup) Config {
 		PublicBaseURL:        strings.TrimRight(publicBaseURL, "/"),
 		TrustedProxies:       listValue(lookup, "HTTP_TRUSTED_PROXIES", nil),
 		Auth: AuthConfig{
-			SessionTTLSeconds:   int(reader.positive("AUTH_SESSION_TTL_SECONDS", 43200)),
-			JWTIssuer:           value(lookup, "JWT_ISSUER", "rag-platform"),
-			JWTAudience:         value(lookup, "JWT_AUDIENCE", "rag-platform-api"),
-			SigningKeys:         signingKeys,
-			SigningKeysExplicit: signingKeysExplicit,
-			ActiveKeyID:         activeKeyID,
-			CookieName:          value(lookup, "AUTH_COOKIE_NAME", "rag_session"),
-			CookieSecure:        reader.boolean("AUTH_COOKIE_SECURE", profileBoolDefault(profile, "AUTH_COOKIE_SECURE", appEnv == "production")),
-			DevAuthEnabled:      reader.boolean("DEV_AUTH_ENABLED", profileBoolDefault(profile, "DEV_AUTH_ENABLED", appEnv != "production")),
-			APIKeyPepper:        value(lookup, "API_KEY_PEPPER", "local-api-key-pepper-change-me"),
+			SessionTTLSeconds:          int(reader.positive("AUTH_SESSION_TTL_SECONDS", 43200)),
+			JWTIssuer:                  value(lookup, "JWT_ISSUER", "rag-platform"),
+			JWTAudience:                value(lookup, "JWT_AUDIENCE", "rag-platform-api"),
+			SigningKeys:                signingKeys,
+			SigningKeysExplicit:        signingKeysExplicit,
+			ActiveKeyID:                activeKeyID,
+			CookieName:                 value(lookup, "AUTH_COOKIE_NAME", "rag_session"),
+			CookieSecure:               reader.boolean("AUTH_COOKIE_SECURE", profileBoolDefault(profile, "AUTH_COOKIE_SECURE", appEnv == "production")),
+			DevAuthEnabled:             reader.boolean("DEV_AUTH_ENABLED", profileBoolDefault(profile, "DEV_AUTH_ENABLED", appEnv != "production")),
+			APIKeyPepper:               value(lookup, "API_KEY_PEPPER", "local-api-key-pepper-change-me"),
+			MFARecoveryPepper:          strings.TrimSpace(value(lookup, "MFA_RECOVERY_PEPPER", "")),
+			MFARecoveryPreviousPeppers: splitValue(lookup, "MFA_RECOVERY_PREVIOUS_PEPPERS", nil),
 			MFA: MFAConfig{
 				Issuer:              strings.TrimSpace(value(lookup, "AUTH_MFA_ISSUER", "RAG Platform")),
 				ChallengeTTLSeconds: int(reader.positive("AUTH_MFA_CHALLENGE_TTL_SECONDS", 300)),
@@ -837,7 +839,16 @@ func (c Config) validateComponentSubsystems(component string) error {
 	case "embedctl":
 		return c.Embedding.Validate(c.AppEnv)
 	case "adminctl":
-		return c.Auth.validateLocalAdmin()
+		if err := c.Auth.validateLocalAdmin(); err != nil {
+			return err
+		}
+		if err := c.Compliance.Validate(c.AppEnv, ChatConfig{}, EmbeddingConfig{}, RerankConfig{}); err != nil {
+			return err
+		}
+		if c.AppEnv == "production" && strings.TrimSpace(c.Compliance.AuditHMACKey) == "" {
+			return fmt.Errorf("AUDIT_HMAC_KEY is required for adminctl in production")
+		}
+		return nil
 	}
 	return nil
 }

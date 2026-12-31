@@ -4147,6 +4147,8 @@ components:
           type: array
         name:
           type: string
+        rerankProtocol:
+          type: string
         updatedAt:
           format: date-time
           type: string
@@ -4185,6 +4187,8 @@ components:
             $ref: '#/components/schemas/ModelCatalogEntryRequest'
           type: array
         name:
+          type: string
+        rerank_protocol:
           type: string
       required:
         - base_url

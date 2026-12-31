@@ -603,6 +603,22 @@ type streamEvent struct {
 	Data      map[string]any `json:"data"`
 }
 
+func parseSSEDataLine(line string) (string, bool) {
+	if strings.HasPrefix(line, "data:") {
+		// Per WHATWG SSE spec, strip at most one single leading U+0020 space
+		// after "data:" rather than trimming all whitespace.
+		value := strings.TrimPrefix(line, "data:")
+		if strings.HasPrefix(value, " ") {
+			value = value[1:]
+		}
+		return value, true
+	}
+	if line == "data" {
+		return "", true
+	}
+	return "", false
+}
+
 func (c *apiClient) streamEvents(ctx context.Context, method, path string, in any, handle func(streamEvent) error) error {
 	resp, err := c.request(ctx, method, path, in, "text/event-stream")
 	if err != nil {
@@ -616,7 +632,7 @@ func (c *apiClient) streamEvents(ctx context.Context, method, path string, in an
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var data []string
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := strings.TrimSuffix(scanner.Text(), "\r")
 		if line == "" {
 			if len(data) == 0 {
 				continue
@@ -632,8 +648,8 @@ func (c *apiClient) streamEvents(ctx context.Context, method, path string, in an
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		if value, ok := parseSSEDataLine(line); ok {
+			data = append(data, value)
 		}
 	}
 	if err := scanner.Err(); err != nil {

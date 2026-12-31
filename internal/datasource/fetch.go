@@ -582,6 +582,7 @@ func checkEgressURL(ctx context.Context, rawURL string, allowPrivate bool) error
 // private one.
 type ssrfGuard struct {
 	allowPrivate bool
+	lookupIP     func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 var connectorMetadataPrefixes = []netip.Prefix{
@@ -678,23 +679,30 @@ func (g *ssrfGuard) dialContext(dialer *net.Dialer) func(context.Context, string
 		if err != nil {
 			return nil, fmt.Errorf("%w: remote address is invalid", errSecurityRejected)
 		}
-		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		lookup := g.lookupIP
+		if lookup == nil {
+			lookup = net.DefaultResolver.LookupIPAddr
+		}
+		addresses, err := lookup(ctx, host)
 		if err != nil {
 			return nil, fmt.Errorf("resolve remote host: %w", err)
 		}
 		if len(addresses) == 0 {
 			return nil, fmt.Errorf("resolve remote host: no addresses")
 		}
-		var lastErr error
+		// Fail closed if ANY resolved A/AAAA record points to a cloud metadata
+		// or disallowed private/reserved address before dialing any candidate
+		// (matches egress.Guard, external_parser.go, and Python common.py).
 		for _, candidate := range addresses {
 			if isConnectorMetadataIP(candidate.IP) {
-				lastErr = fmt.Errorf("%w: remote host resolves to a blocked cloud metadata address", errSecurityRejected)
-				continue
+				return nil, fmt.Errorf("%w: remote host resolves to a blocked cloud metadata address", errSecurityRejected)
 			}
 			if !g.allowPrivate && blockedIP(candidate.IP) {
-				lastErr = fmt.Errorf("%w: remote host resolves to a private or reserved address", errSecurityRejected)
-				continue
+				return nil, fmt.Errorf("%w: remote host resolves to a private or reserved address", errSecurityRejected)
 			}
+		}
+		var lastErr error
+		for _, candidate := range addresses {
 			connection, err := dialer.DialContext(ctx, network, net.JoinHostPort(candidate.IP.String(), port))
 			if err == nil {
 				return connection, nil

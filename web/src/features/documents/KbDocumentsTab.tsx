@@ -26,7 +26,7 @@ import {
   type TableColumnsType,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { api, downloadDocument, jsonInit, uploadDocument } from "../../api/client";
@@ -97,6 +97,7 @@ export function KbDocumentsTab({
   const [folderDialog, setFolderDialog] = useState<{ mode: "rename" | "move"; folder: Folder }>();
   const [folderName, setFolderName] = useState("");
   const [folderParent, setFolderParent] = useState("");
+  const [folderSaving, setFolderSaving] = useState(false);
   const [aclFolder, setAclFolder] = useState<Folder>();
   const [tagManagerOpen, setTagManagerOpen] = useState(false);
   const [tagName, setTagName] = useState("");
@@ -111,6 +112,17 @@ export function KbDocumentsTab({
   const faqUploadRef = useRef<HTMLInputElement>(null);
   const replaceRef = useRef<HTMLInputElement>(null);
   const replaceTarget = useRef("");
+  const mountedRef = useRef(true);
+  const downloadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      downloadAbortRef.current?.abort();
+      downloadAbortRef.current = null;
+    };
+  }, []);
   const folders = useFolders(knowledgeBaseId).data ?? EMPTY_FOLDERS;
   const tags = useTags(knowledgeBaseId).data ?? EMPTY_TAGS;
   const folderId = folderKey === FOLDER_ALL ? "" : folderKey === FOLDER_ROOT ? "root" : folderKey;
@@ -194,6 +206,9 @@ export function KbDocumentsTab({
   }
 
   async function downloadFolderDocuments(selectedFolders: Folder[]) {
+    downloadAbortRef.current?.abort();
+    const controller = new AbortController();
+    downloadAbortRef.current = controller;
     setBatchBusy("download");
     let downloaded = 0;
     try {
@@ -203,9 +218,14 @@ export function KbDocumentsTab({
       for (const folder of selectedFolders) {
         let cursor = "";
         do {
+          if (!mountedRef.current || controller.signal.aborted) return;
           const params = new URLSearchParams({ limit: "50", folder_id: folder.id });
           if (cursor) params.set("cursor", cursor);
-          const page = await api<DocumentPage>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents?${params.toString()}`);
+          const page = await api<DocumentPage>(
+            `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents?${params.toString()}`,
+            { signal: controller.signal },
+          );
+          if (!mountedRef.current || controller.signal.aborted) return;
           for (const item of page.items) {
             files.set(item.document.id, item.document.filename);
           }
@@ -213,16 +233,35 @@ export function KbDocumentsTab({
         } while (cursor);
       }
       for (const [documentId, filename] of files) {
-        await downloadDocument(documentId, filename);
+        if (!mountedRef.current || controller.signal.aborted) return;
+        await downloadDocument(documentId, filename, controller.signal);
         downloaded += 1;
+        if (!mountedRef.current || controller.signal.aborted) return;
         // Browsers rate-limit bursts of programmatic downloads.
-        await new Promise((resolve) => window.setTimeout(resolve, 250));
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(() => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, 250);
+          const onAbort = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+        });
       }
+      if (!mountedRef.current || controller.signal.aborted) return;
       message.success(t("folder.downloadDone", { count: downloaded }));
     } catch (cause) {
+      if (!mountedRef.current || controller.signal.aborted) return;
       message.error(cause instanceof Error ? cause.message : t("folder.downloadFailed"));
     } finally {
-      setBatchBusy("");
+      if (downloadAbortRef.current === controller) {
+        downloadAbortRef.current = null;
+        if (mountedRef.current) {
+          setBatchBusy((current) => (current === "download" ? "" : current));
+        }
+      }
     }
   }
 
@@ -254,12 +293,15 @@ export function KbDocumentsTab({
   }
 
   async function saveFolder() {
-    if (!folderDialog) return;
+    if (!folderDialog || folderSaving) return;
+    const trimmedName = folderName.trim();
+    if (folderDialog.mode === "rename" && !trimmedName) return;
+    setFolderSaving(true);
     try {
       if (folderDialog.mode === "rename") {
         const body = folderParent !== (folderDialog.folder.parentId ?? "")
-          ? { name: folderName, parentId: folderParent }
-          : { name: folderName };
+          ? { name: trimmedName, parentId: folderParent }
+          : { name: trimmedName };
         await api(`/folders/${encodeURIComponent(folderDialog.folder.id)}`, jsonInit(body, "PATCH"));
       } else {
         await api(`/folders/${encodeURIComponent(folderDialog.folder.id)}`, jsonInit({ parentId: folderParent }, "PATCH"));
@@ -269,6 +311,8 @@ export function KbDocumentsTab({
       await refresh();
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("folder.saveFailed"));
+    } finally {
+      setFolderSaving(false);
     }
   }
 
@@ -415,6 +459,7 @@ export function KbDocumentsTab({
       onOk: async () => {
         try {
           await api(`/documents/${encodeURIComponent(item.document.id)}`, { method: "DELETE" });
+          setSelected((current) => current.filter((id) => id !== item.document.id));
           message.success(t("document.deleted", { name: item.document.filename }));
           await refresh();
           await queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeBase(knowledgeBaseId) });
@@ -659,7 +704,11 @@ export function KbDocumentsTab({
       <Modal
         open={Boolean(folderDialog)}
         title={folderDialog?.mode === "rename" ? t("folder.rename") : t("folder.move")}
-        onCancel={() => setFolderDialog(undefined)}
+        confirmLoading={folderSaving}
+        okButtonProps={{ disabled: folderSaving || (folderDialog?.mode === "rename" && !folderName.trim()) }}
+        onCancel={() => {
+          if (!folderSaving) setFolderDialog(undefined);
+        }}
         onOk={() => void saveFolder()}
         okText={t("common.save")}
         cancelText={t("common.cancel")}

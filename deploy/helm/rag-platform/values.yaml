@@ -124,10 +124,13 @@ app:
     bucket: "rag-platform"
     useTls: true
     forcePathStyle: true
-    # Enable for cloud workload identity (AWS IRSA, GCP Workload Identity,
-    # Azure Managed Identity) via serviceAccount.annotations; omits static
+    # Enable for AWS Workload Identity (IRSA / ECS task role / EC2 IMDS) via
+    # serviceAccount.annotations (e.g. eks.amazonaws.com/role-arn); omits static
     # S3_ACCESS_KEY / S3_SECRET_KEY secretKeyRefs and enables ServiceAccount
     # token mounting on api, worker, and tablehouse pods.
+    # Note: AWS SigV4 credential chain only (GCP Workload Identity and Azure
+    # Managed Identity are not supported; use HMAC/static keys or an
+    # S3-compatible gateway for GCS/Azure Blob).
     useWorkloadIdentity: false
 
   chat:
@@ -491,6 +494,12 @@ docreader:
     targetCPUUtilizationPercentage: 75
     targetMemoryUtilizationPercentage: 80
   podAnnotations: {}
+  # Additional non-secret environment variables/mounts for docreader (e.g. custom
+  # tessdata or fonts). Do NOT inject DB/S3/LLM secrets into docreader.
+  extraEnv: []
+  extraEnvFrom: []
+  extraVolumes: []
+  extraVolumeMounts: []
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -651,6 +660,9 @@ ingress:
         - path: /api
           pathType: Prefix
           service: api
+        - path: /v1
+          pathType: Prefix
+          service: api
         - path: /healthz
           pathType: Exact
           service: api
@@ -671,7 +683,8 @@ networkPolicy:
   # NOTE: docreader ALWAYS denies all egress regardless of this setting.
   allowExternalEgress: true
   # Opt-in: allow egress to 169.254.169.254/32 when app.s3.useWorkloadIdentity=true
-  # on GCP GKE Workload Identity or Azure Managed Identity (keep false for AWS IRSA).
+  # on AWS EC2 IMDS (keep false for AWS IRSA, which uses projected ServiceAccount
+  # tokens and AWS STS endpoints without querying IMDS).
   allowImdsForWorkloadIdentity: false
   # Optional explicit CIDR rules for external PostgreSQL/Valkey/S3 when tightening egress.
   tablehouseExternalEgressCidrs: []

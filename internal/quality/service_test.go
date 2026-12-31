@@ -297,3 +297,48 @@ func TestEvalRunRefusalRateHigherIsBetterAndRejectsNonFiniteMetrics(t *testing.T
 		t.Fatal("expected Inf metric to be rejected")
 	}
 }
+
+func TestRequireRecentEvalTenantWideIgnoresSingleKBEvals(t *testing.T) {
+	db := openQualityDB(t)
+	service := NewService(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 1. A passed single-KB eval MUST NOT bypass a tenant-wide check (knowledgeBaseID == "").
+	if err := db.Create(&models.RetrievalEvalRun{
+		ID: "eval-kb1-pass", TenantID: "tenant-1", KnowledgeBaseID: "kb-1", Kind: "m3",
+		Status: EvalStatusPassed, Metrics: `{"documentHitRate":0.95}`, Report: `{}`, CreatedAt: now.Add(-2 * time.Minute),
+	}).Error; err != nil {
+		t.Fatalf("seed kb-1 passed eval: %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", ""); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("single-KB passed eval bypassed tenant-wide RequireRecentEval: got %v, want ErrConflict", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-1"); err != nil {
+		t.Fatalf("kb-1 eval must still satisfy kb-1 check: %v", err)
+	}
+
+	// 2. A newer failed/regressed single-KB eval MUST NOT DoS a tenant-wide check
+	//    when a recent tenant-wide passed eval exists.
+	if err := db.Create(&models.RetrievalEvalRun{
+		ID: "eval-tenant-pass", TenantID: "tenant-1", KnowledgeBaseID: "", Kind: "m3",
+		Status: EvalStatusPassed, Metrics: `{"documentHitRate":0.92}`, Report: `{}`, CreatedAt: now.Add(-time.Minute),
+	}).Error; err != nil {
+		t.Fatalf("seed tenant-wide passed eval: %v", err)
+	}
+	if err := db.Create(&models.RetrievalEvalRun{
+		ID: "eval-kb1-fail", TenantID: "tenant-1", KnowledgeBaseID: "kb-1", Kind: "m3",
+		Status: EvalStatusFailed, Metrics: `{"documentHitRate":0.30}`, Report: `{}`, CreatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kb-1 failed eval: %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", ""); err != nil {
+		t.Fatalf("single-KB failed eval DoSed tenant-wide RequireRecentEval: %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-1"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("kb-1 check must still fail on newer kb-1 failure, got %v", err)
+	}
+	if err := service.RequireRecentEval(ctx, "tenant-1", "kb-2"); err != nil {
+		t.Fatalf("kb-2 check must still pass via tenant-wide eval, got %v", err)
+	}
+}

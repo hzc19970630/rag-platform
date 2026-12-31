@@ -802,4 +802,47 @@ func TestRunThrottlesRepeatedWarningsAcrossChangingEventIDsAndFlushFailurePublis
 			t.Fatalf("publishBatch returned published=%d, want 0 when flushPublished fails", pubCount)
 		}
 	})
+
+	t.Run("Run suppresses shutdown warning when context cancellation interrupts claimBatch", func(t *testing.T) {
+		handler := newSignalLogHandler("outbox_publish_failed")
+		prev := slog.Default()
+		slog.SetDefault(slog.New(handler))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		publisher, db := testPublisher(t, 2, func(_ context.Context, _ testTask) error {
+			return nil
+		})
+		publisher.options.Interval = 5 * time.Millisecond
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var once sync.Once
+		const cbName = "test:cancel_during_claim"
+		if err := db.Callback().Query().Before("gorm:query").Register(cbName, func(tx *gorm.DB) {
+			once.Do(func() {
+				cancel()
+				_ = tx.AddError(errors.New("interrupted (9)"))
+			})
+		}); err != nil {
+			t.Fatalf("register callback: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Callback().Query().Remove(cbName) })
+
+		runDone := make(chan struct{})
+		go func() {
+			publisher.Run(ctx)
+			close(runDone)
+		}()
+
+		select {
+		case <-runDone:
+		case <-time.After(2 * time.Second):
+			cancel()
+			<-runDone
+			t.Fatal("timed out waiting for publisher.Run to exit after cancellation")
+		}
+
+		if logged := handler.String(); strings.Contains(logged, `"msg":"outbox_publish_failed"`) {
+			t.Fatalf("expected no outbox_publish_failed warning on shutdown cancellation, got:\n%s", logged)
+		}
+	})
 }

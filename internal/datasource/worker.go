@@ -885,6 +885,26 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			}
 		}
 		exec.state.LegalHeldExternalIDs = sortedStringSet(stillHeld)
+		// Carry forward known policy-blocked items not present or explicitly
+		// deleted in this incremental/truncated slice so subsequent syncs do
+		// not lose track of previously blocked items and re-escalate them.
+		for id, fp := range exec.knownPolicyBlocked {
+			if _, reappeared := present[id]; reappeared {
+				continue
+			}
+			if _, deleted := explicitDeletes[id]; deleted {
+				continue
+			}
+			if m := mappings[id]; m != nil && m.Status == ItemTombstoned {
+				continue
+			}
+			if exec.state.PolicyBlockedItems == nil {
+				exec.state.PolicyBlockedItems = map[string]string{}
+			}
+			if _, exists := exec.state.PolicyBlockedItems[id]; !exists {
+				exec.state.PolicyBlockedItems[id] = fp
+			}
+		}
 		slog.Warn("datasource worker skipping implicit tombstone reconciliation",
 			"tenant_id", exec.connector.TenantID,
 			"connector_id", exec.connector.ID,

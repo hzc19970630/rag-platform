@@ -834,18 +834,41 @@ class TablehouseStatelessTests(unittest.TestCase):
         # 1. Dead _endpoint_override function is removed.
         self.assertFalse(hasattr(worker, "_endpoint_override"))
 
-        # 2. S3_SSE_MODE=sm4 without KMS key explicitly falls back to AES256 SSE-S3 (never unencrypted None).
+        # 2. S3_SSE_MODE=sm4 without KMS key falls back to AES256 SSE-S3 ONLY in dev/test,
+        #    and fails closed in production/staging so Parquet encryption is never downgraded.
         with self.assertLogs("tablehouse", level="WARNING") as cm:
-            sm4_no_kms = worker._build_s3_kwargs({
-                "APP_ENV": "production",
+            sm4_dev_no_kms = worker._build_s3_kwargs({
+                "APP_ENV": "development",
                 "S3_ENDPOINT": "https://s3.example.com",
                 "S3_SSE_MODE": "sm4",
             })
         self.assertEqual(
-            sm4_no_kms.get("default_metadata"),
+            sm4_dev_no_kms.get("default_metadata"),
             {"x-amz-server-side-encryption": "AES256"},
         )
         self.assertTrue(any("AES256" in line for line in cm.output))
+
+        for non_dev_env in ("production", "staging"):
+            with self.assertRaises(ValueError, msg=non_dev_env) as sm4_err:
+                worker._build_s3_kwargs({
+                    "APP_ENV": non_dev_env,
+                    "S3_ENDPOINT": "https://s3.example.com",
+                    "S3_SSE_MODE": "sm4",
+                })
+            self.assertIn("S3_SSE_KMS_KEY_ID", str(sm4_err.exception))
+
+        prev_env, prev_token = worker.APP_ENV, worker.AUTH_TOKEN
+        try:
+            worker.APP_ENV = "production"
+            worker.AUTH_TOKEN = "prod-strong-token"
+            with self.assertRaises(SystemExit) as startup_sm4:
+                worker._validate_startup_config({"S3_SSE_MODE": "sm4"})
+            self.assertIn("S3_SSE_KMS_KEY_ID", str(startup_sm4.exception))
+            # With KMS key configured, production startup validation passes.
+            worker._validate_startup_config({"S3_SSE_MODE": "sm4", "S3_SSE_KMS_KEY_ID": "kms-sm4-key-01"})
+        finally:
+            worker.APP_ENV = prev_env
+            worker.AUTH_TOKEN = prev_token
 
         # S3_SSE_MODE=sm4 WITH KMS key uses aws:kms + key ID.
         sm4_kms = worker._build_s3_kwargs({
@@ -1587,6 +1610,129 @@ class TablehouseStatelessTests(unittest.TestCase):
         })
         self.assertEqual(kw_static["access_key"], "explicit-key")
         self.assertEqual(kw_static["secret_key"], "explicit-secret")
+
+    def test_phase0_window_ast_sandbox_concat_ws_and_aws_irsa_edge_cases(self):
+        worker = load_tablehouse(self.tmp.name)
+        worker._materialize_batch({
+            **self.target,
+            "header": ["dept", "amount"],
+            "column_types": ["string", "float"],
+            "row_start": 2,
+            "rows": [["Eng", "100"], ["Eng", "200"], ["Sales", "300"]],
+            "parsed_rows": 3,
+            "sheet_done": True,
+        })
+
+        # 1. WINDOW_AGGREGATE / non-allowlisted window functions and qualified
+        #    catalog/schema window functions MUST be rejected with 400.
+        blocked_window_queries = [
+            "SELECT STRING_AGG(dept, ',') OVER () FROM t",
+            "SELECT GROUP_CONCAT(dept) OVER () FROM t",
+            "SELECT LIST(dept) OVER () FROM t",
+            "SELECT ARRAY_AGG(dept) OVER () FROM t",
+            "SELECT JSON_GROUP_ARRAY(dept) OVER () FROM t",
+            "SELECT HISTOGRAM(dept) OVER () FROM t",
+            "SELECT BITSTRING_AGG(dept) OVER () FROM t",
+            "SELECT SYSTEM.MAIN.STRING_AGG(dept, ',') OVER () FROM t",
+            "SELECT SYSTEM.MAIN.SUM(TRY_CAST(amount AS DOUBLE)) OVER () FROM t",
+            "SELECT NTH_VALUE(dept, 1) OVER (ORDER BY dept) FROM t",
+            "SELECT PERCENT_RANK() OVER (ORDER BY dept) FROM t",
+            "SELECT CUME_DIST() OVER (ORDER BY dept) FROM t",
+            # Exceeds SQL_MAX_WINDOW_EXPRS (default 8 -> 9 window expressions blocked).
+            (
+                "SELECT "
+                + ", ".join(f"ROW_NUMBER() OVER (ORDER BY dept) AS r{i}" for i in range(9))
+                + " FROM t"
+            ),
+        ]
+        for sql in blocked_window_queries:
+            with self.assertRaises(worker.RequestError, msg=f"window sandbox must block: {sql}") as ctx:
+                worker._run_sql({**self.target, "sql": sql})
+            self.assertEqual(ctx.exception.status, 400, sql)
+        for stale_window_fn in ("nth_value", "percent_rank", "cume_dist"):
+            self.assertNotIn(stale_window_fn, worker.SQL_ALLOWED_FUNCS)
+            self.assertNotIn(stale_window_fn, worker.SQL_ALLOWED_WINDOW_FUNCS)
+
+        # 2. Allowlisted window functions (within cap) execute cleanly against real DuckDB.
+        allowed_res = worker._run_sql({
+            **self.target,
+            "sql": (
+                "SELECT dept, "
+                "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY TRY_CAST(amount AS DOUBLE)) AS rn, "
+                "RANK() OVER (PARTITION BY dept ORDER BY TRY_CAST(amount AS DOUBLE)) AS rk, "
+                "DENSE_RANK() OVER (ORDER BY dept) AS drk, "
+                "SUM(TRY_CAST(amount AS DOUBLE)) OVER (PARTITION BY dept) AS dept_sum, "
+                "AVG(TRY_CAST(amount AS DOUBLE)) OVER (PARTITION BY dept) AS dept_avg, "
+                "MIN(TRY_CAST(amount AS DOUBLE)) OVER (PARTITION BY dept) AS dept_min, "
+                "MAX(TRY_CAST(amount AS DOUBLE)) OVER (PARTITION BY dept) AS dept_max, "
+                "COUNT(*) OVER (PARTITION BY dept) AS dept_cnt "
+                "FROM t ORDER BY dept, rn"
+            ),
+        })
+        self.assertEqual(len(allowed_res["rows"]), 3)
+        self.assertEqual(allowed_res["rows"][0][:2], ["Eng", 1])
+        self.assertEqual(allowed_res["rows"][0][4], 300.0)
+
+        lead_lag_res = worker._run_sql({
+            **self.target,
+            "sql": (
+                "SELECT dept, "
+                "NTILE(2) OVER (ORDER BY dept) AS bucket, "
+                "LAG(dept) OVER (ORDER BY dept) AS prev_dept, "
+                "LEAD(dept) OVER (ORDER BY dept) AS next_dept, "
+                "FIRST_VALUE(dept) OVER (ORDER BY dept) AS first_dept, "
+                "LAST_VALUE(dept) OVER (ORDER BY dept) AS last_dept "
+                "FROM t ORDER BY dept LIMIT 1"
+            ),
+        })
+        self.assertEqual(len(lead_lag_res["rows"]), 1)
+
+        # 3. CONCAT_WS separator accounting catches CONCAT_WS(a, a, a) and variants.
+        for bad_concat_ws in (
+            "SELECT CONCAT_WS(dept, dept, dept) FROM t",
+            "SELECT CONCAT_WS(dept, lower(dept), upper(dept)) FROM t",
+            "SELECT CONCAT_WS(dept, dept, amount, 'z') FROM t",
+        ):
+            with self.assertRaises(worker.RequestError, msg=f"concat_ws must block: {bad_concat_ws}") as ctx:
+                worker._run_sql({**self.target, "sql": bad_concat_ws})
+            self.assertEqual(ctx.exception.status, 400, bad_concat_ws)
+
+        ok_concat_ws = worker._run_sql({
+            **self.target,
+            "sql": "SELECT CONCAT_WS(',', dept, amount) FROM t ORDER BY dept, amount LIMIT 1",
+        })
+        self.assertEqual(ok_concat_ws["rows"], [["Eng,100"]])
+
+        # 4. AWS Workload Identity env vars ignore lingering static MINIO_ROOT_USER / S3_ACCESS_KEY
+        #    unless S3_USE_WORKLOAD_IDENTITY is explicitly set to false.
+        for wi_var, wi_val in (
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/eks.amazonaws.com/serviceaccount/token"),
+            ("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/credentials/abc"),
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.2/v2/creds"),
+        ):
+            kw = worker._build_s3_kwargs({
+                "APP_ENV": "production",
+                wi_var: wi_val,
+                "MINIO_ROOT_USER": "stale-minio-user",
+                "MINIO_ROOT_PASSWORD": "stale-minio-password",
+                "S3_ACCESS_KEY": "stale-static-key",
+                "S3_SECRET_KEY": "stale-static-secret",
+                "AWS_REGION": "us-east-1",
+            })
+            self.assertNotIn("access_key", kw, wi_var)
+            self.assertNotIn("secret_key", kw, wi_var)
+
+            # Explicit S3_USE_WORKLOAD_IDENTITY=false opts out and keeps static keys.
+            kw_optout = worker._build_s3_kwargs({
+                "APP_ENV": "production",
+                wi_var: wi_val,
+                "S3_USE_WORKLOAD_IDENTITY": "false",
+                "S3_ACCESS_KEY": "explicit-key",
+                "S3_SECRET_KEY": "explicit-secret",
+                "S3_ENDPOINT": "minio.internal:9000",
+            })
+            self.assertEqual(kw_optout["access_key"], "explicit-key", wi_var)
+            self.assertEqual(kw_optout["secret_key"], "explicit-secret", wi_var)
 
 
 if __name__ == "__main__":

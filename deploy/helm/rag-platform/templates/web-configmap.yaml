@@ -23,6 +23,11 @@ metadata:
     {{- include "rag-platform.componentLabels" (dict "root" . "component" "web") | nindent 4 }}
 data:
   default.conf: |
+    map $http_x_forwarded_proto $proxy_x_forwarded_proto {
+        default $http_x_forwarded_proto;
+        ''      $scheme;
+    }
+
     server {
         listen {{ .Values.web.port }};
         server_name _;
@@ -70,11 +75,12 @@ data:
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
             proxy_buffering off;
             proxy_cache off;
             gzip off;
             proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
         }
 
         location /v1/ {
@@ -84,11 +90,12 @@ data:
             proxy_set_header Host $http_host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Proto $proxy_x_forwarded_proto;
             proxy_buffering off;
             proxy_cache off;
             gzip off;
             proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
         }
 
         location /healthz {

@@ -387,6 +387,8 @@ type DocumentVersion struct {
 	SizeBytes       int64  `gorm:"not null" json:"sizeBytes"`
 	SourceObjectKey string `gorm:"size:1024;not null" json:"-"`
 	NormalizedKey   string `gorm:"size:1024" json:"-"`
+	Filename        string `gorm:"column:filename;type:text;not null;default:''" json:"filename,omitempty"`
+	MimeType        string `gorm:"column:mime_type;type:text;not null;default:''" json:"mimeType,omitempty"`
 	Status          string `gorm:"size:32;not null" json:"status"`
 	ACLVersion      int64  `gorm:"not null" json:"aclVersion"`
 	IndexMode       string `gorm:"size:16;not null;default:''" json:"indexMode"`
@@ -837,16 +839,17 @@ func (AnswerJob) TableName() string { return "answer_jobs" }
 // the encrypted credential; the service layer never returns it and never logs
 // it. Kind selects the wire dialect (OpenAI-compatible or Ollama).
 type ModelProvider struct {
-	ID           string    `gorm:"primaryKey;size:64" json:"id"`
-	TenantID     string    `gorm:"size:64;not null;index" json:"tenantId"`
-	Name         string    `gorm:"size:128;not null" json:"name"`
-	Kind         string    `gorm:"size:32;not null" json:"kind"`
-	BaseURL      string    `gorm:"column:base_url;size:512;not null" json:"baseUrl"`
-	APIKeyCipher string    `gorm:"column:api_key_cipher;type:text;not null;default:''" json:"-"`
-	HealthURL    string    `gorm:"column:health_url;size:512;not null;default:''" json:"healthUrl"`
-	Enabled      bool      `gorm:"not null;default:true" json:"enabled"`
-	CreatedAt    time.Time `gorm:"not null" json:"createdAt"`
-	UpdatedAt    time.Time `gorm:"not null" json:"updatedAt"`
+	ID             string    `gorm:"primaryKey;size:64" json:"id"`
+	TenantID       string    `gorm:"size:64;not null;index" json:"tenantId"`
+	Name           string    `gorm:"size:128;not null" json:"name"`
+	Kind           string    `gorm:"size:32;not null" json:"kind"`
+	BaseURL        string    `gorm:"column:base_url;size:512;not null" json:"baseUrl"`
+	APIKeyCipher   string    `gorm:"column:api_key_cipher;type:text;not null;default:''" json:"-"`
+	HealthURL      string    `gorm:"column:health_url;size:512;not null;default:''" json:"healthUrl"`
+	RerankProtocol string    `gorm:"column:rerank_protocol;size:32;not null;default:''" json:"rerankProtocol,omitempty"`
+	Enabled        bool      `gorm:"not null;default:true" json:"enabled"`
+	CreatedAt      time.Time `gorm:"not null" json:"createdAt"`
+	UpdatedAt      time.Time `gorm:"not null" json:"updatedAt"`
 }
 
 func (ModelProvider) TableName() string { return "model_providers" }

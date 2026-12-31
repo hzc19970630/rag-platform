@@ -594,7 +594,7 @@ func mcpErrorEventStatusError(code string) *mcpserver.StatusError {
 			Code:    spec.code,
 			Message: fmt.Sprintf("rag api %d %s: %s", spec.status, spec.code, spec.message),
 		}
-	case conversation.CodeCancelled, conversation.CodeClientDisconnected:
+	case conversation.CodeCancelled, conversation.CodeClientDisconnected, "request_cancelled":
 		spec, _ := classifyAnswerFailure(conversation.AnswerCancelled, code)
 		return &mcpserver.StatusError{
 			Status:  spec.status,
@@ -606,6 +606,31 @@ func mcpErrorEventStatusError(code string) *mcpserver.StatusError {
 			Status:  http.StatusForbidden,
 			Code:    apperror.CodeForbidden,
 			Message: "rag api 403 forbidden: access denied",
+		}
+	case apperror.CodeDLPBlocked:
+		return &mcpserver.StatusError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    apperror.CodeDLPBlocked,
+			Message: "rag api 422 dlp_policy_blocked: content blocked by DLP policy",
+		}
+	case apperror.CodeRateLimited:
+		return &mcpserver.StatusError{
+			Status:  http.StatusTooManyRequests,
+			Code:    apperror.CodeRateLimited,
+			Message: "rag api 429 rate_limited: rate limit exceeded",
+		}
+	case apperror.CodeNotFound:
+		return &mcpserver.StatusError{
+			Status:  http.StatusNotFound,
+			Code:    apperror.CodeNotFound,
+			Message: "rag api 404 not_found: resource not found",
+			Err:     mcpserver.ErrNotFound,
+		}
+	case apperror.CodeInvalidRequest:
+		return &mcpserver.StatusError{
+			Status:  http.StatusBadRequest,
+			Code:    apperror.CodeInvalidRequest,
+			Message: "rag api 400 invalid_request: invalid request",
 		}
 	default:
 		spec, _ := classifyAnswerFailure(conversation.AnswerFailed, code)

@@ -118,7 +118,7 @@ func resolveRerankEndpoint(baseURL, protocol string) string {
 	}
 	if protocol == ProtocolDashScope {
 		switch {
-		case strings.HasSuffix(path, "/text-rerank/text-rerank") || strings.HasSuffix(path, "/rerank"):
+		case strings.HasSuffix(path, "/text-rerank/text-rerank") || strings.HasSuffix(path, "/rerank") || strings.HasSuffix(path, "/reranks"):
 			return trimmed
 		case strings.HasSuffix(path, "/services/rerank/text-rerank"):
 			return trimmed + "/text-rerank"
@@ -134,7 +134,7 @@ func resolveRerankEndpoint(baseURL, protocol string) string {
 			return trimmed + "/services/rerank/text-rerank/text-rerank"
 		}
 	}
-	if strings.HasSuffix(path, "/rerank") {
+	if strings.HasSuffix(path, "/rerank") || strings.HasSuffix(path, "/reranks") {
 		return trimmed
 	}
 	return trimmed + "/rerank"
@@ -148,6 +148,8 @@ func resolveRerankHealthURL(baseURL, explicitHealthURL string) string {
 	lower := strings.ToLower(trimmed)
 	if idx := strings.Index(lower, "/services/rerank/text-rerank"); idx >= 0 {
 		trimmed = strings.TrimRight(trimmed[:idx], "/")
+	} else if strings.HasSuffix(lower, "/reranks") {
+		trimmed = strings.TrimRight(trimmed[:len(trimmed)-len("/reranks")], "/")
 	} else if strings.HasSuffix(lower, "/rerank") {
 		trimmed = strings.TrimRight(trimmed[:len(trimmed)-len("/rerank")], "/")
 	}

@@ -60,11 +60,11 @@ The defaults are designed for local development. Before exposing a deployment:
 
 - Set `APP_ENV=production`; startup rejects development identity and placeholder
   credentials in this mode.
-- Set `DEV_AUTH_ENABLED=false` and configure OIDC or LDAP/AD (keep `LOCAL_ADMIN_LOGIN_ENABLED=false` unless break-glass bootstrap via `adminctl` is explicitly required for an offline site without an IdP, and disable it immediately once IdP login is active).
+- Set `DEV_AUTH_ENABLED=false` and configure OIDC or LDAP/AD (keep `LOCAL_ADMIN_LOGIN_ENABLED=false` unless break-glass bootstrap via `adminctl` is explicitly required for an offline site without an IdP; whenever enabled, set `LOCAL_ADMIN_MFA_REQUIRED=true` to require TOTP MFA on local break-glass admins and disable local login immediately once IdP login is active).
 - Replace every `change-me-*` and `replace-*` value in `.env`; use managed secrets.
 - Put PostgreSQL, Valkey (Redis-compatible), MinIO, `tablehouse`, and metrics listeners on private networks.
 - Use TLS at the ingress (or the optional `deploy/tls/gm/` GM/T 0024 dual-certificate gateway for SM deployments) and set `AUTH_COOKIE_SECURE=true`.
-- Evaluate `TENANT_RLS_MODE=enforce` for strong tenant isolation (76 protected tables: 72 tenant + 4 child).
+- Keep `TENANT_RLS_MODE=enforce` (now the default across Compose, Helm, and production profiles) for strong PostgreSQL row-level tenant isolation (76 protected tables: 72 tenant + 4 child) with least-privilege `rag_app` / `rag_maintenance` / `rag_platform` role separation.
 - For external `connector-plugin/v2` plugins (backward-compatible with `v1`), register manifests strictly via read-only `CONNECTOR_PLUGIN_DIR` or `CONNECTOR_PLUGINS_JSON`, inject auth and HMAC signing secrets only via `authSecretEnv` / `signingSecretEnv` (`CONNECTOR_PLUGIN_SECRET_` prefix), enable `requireTls` and HMAC-SHA256 verification (`X-Rag-Plugin-Timestamp` / `X-Rag-Plugin-Signature`), and prefer `aclMode=source_item_acl` for restricted sources so unmapped external principals fail closed.
 - Enable backups/PITR and object-storage versioning; see
   [docs/operations.md](docs/operations.md).

@@ -410,7 +410,8 @@ func (r *routingReranker) adapter(route modelregistry.ProviderRoute) (*rerank.Re
 	}
 	adapter, err := rerank.NewRemoteReranker(rerank.RemoteRerankerOptions{
 		BaseURL: route.BaseURL, APIKey: route.APIKey, Model: route.Model,
-		Timeout: timeout, HealthURL: route.HealthURL,
+		Protocol: route.RerankProtocol,
+		Timeout:  timeout, HealthURL: route.HealthURL,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build rerank adapter for provider %q: %w", route.ProviderID, err)
@@ -418,17 +419,18 @@ func (r *routingReranker) adapter(route modelregistry.ProviderRoute) (*rerank.Re
 	return r.cache.put(key, adapter), nil
 }
 
-// adapterCacheKey ties an adapter to the provider revision, endpoint, model,
-// capabilities, and credential fingerprint so catalog edits (or synthetic routes
-// sharing an UpdatedAt) never serve stale remote adapters.
+// adapterCacheKey ties an adapter to the provider revision, endpoint, protocol,
+// model, capabilities, and credential fingerprint so catalog edits (or synthetic
+// routes sharing an UpdatedAt) never serve stale remote adapters.
 func adapterCacheKey(route modelregistry.ProviderRoute) string {
 	keyHash := sha256.Sum256([]byte(route.APIKey))
-	return fmt.Sprintf("%s@%s|%s|%s|%s|%s|tools=%t|vision=%t|key=%s",
+	return fmt.Sprintf("%s@%s|%s|%s|%s|%s|%s|tools=%t|vision=%t|key=%s",
 		route.ProviderID,
 		route.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		route.Kind,
 		route.BaseURL,
 		route.HealthURL,
+		route.RerankProtocol,
 		route.Model,
 		route.SupportsTools,
 		route.SupportsVision,
@@ -455,6 +457,8 @@ func defaultProviderHealthURL(route modelregistry.ProviderRoute) string {
 		lower := strings.ToLower(baseURL)
 		if idx := strings.Index(lower, "/services/rerank/text-rerank"); idx >= 0 {
 			baseURL = strings.TrimRight(baseURL[:idx], "/")
+		} else if strings.HasSuffix(lower, "/reranks") {
+			baseURL = strings.TrimRight(baseURL[:len(baseURL)-len("/reranks")], "/")
 		} else if strings.HasSuffix(lower, "/rerank") {
 			baseURL = strings.TrimRight(baseURL[:len(baseURL)-len("/rerank")], "/")
 		}

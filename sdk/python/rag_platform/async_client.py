@@ -323,7 +323,7 @@ class AsyncRagClient:
         except Exception as err:
             if isinstance(err, (httpx.ConnectError, httpx.InvalidURL, httpx.UnsupportedProtocol)):
                 raise
-            if _is_terminal_stream_api_error(err):
+            if _is_terminal_stream_api_error(err, initial_post=(last_sequence == 0)):
                 raise
             post_error = err
 

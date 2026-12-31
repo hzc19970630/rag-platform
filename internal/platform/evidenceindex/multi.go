@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -212,47 +213,81 @@ func (w *MultiWriter) IndexVersion(ctx context.Context, versionID string) error 
 		return nil
 	}
 
-	indexable := make([]search.IndexableChunk, 0, len(rows))
-	for _, row := range rows {
-		rev := row.CurrentRevision
-		if rev <= 0 {
-			rev = 1
+	buildIndexable := func(current versionIndexMetadata) []search.IndexableChunk {
+		out := make([]search.IndexableChunk, 0, len(rows))
+		for _, row := range rows {
+			rev := row.CurrentRevision
+			if rev <= 0 {
+				rev = 1
+			}
+			out = append(out, search.IndexableChunk{
+				ChunkID:           row.ID,
+				ChunkRevision:     rev,
+				TenantID:          current.tenantID,
+				KnowledgeBaseID:   current.knowledgeBaseID,
+				DocumentID:        current.documentID,
+				DocumentVersionID: versionID,
+				ParentID:          row.ParentID,
+				Ordinal:           row.Ordinal,
+				Content:           row.Content,
+				ContentHash:       row.ContentHash,
+				HeadingPath:       row.HeadingPath,
+				PageNumber:        row.PageNumber,
+				SourcePath:        row.SourcePath,
+				Status:            status.EvidenceReady,
+				FolderID:          current.folderID,
+				FolderPath:        current.folderPath,
+				TagIDs:            append([]string(nil), current.tagIDs...),
+				SourceACLEnforced: current.sourceACLEnforced,
+				AllowedPrincipals: append([]string(nil), current.allowedPrincipals...),
+			})
 		}
-		indexable = append(indexable, search.IndexableChunk{
-			ChunkID:           row.ID,
-			ChunkRevision:     rev,
-			TenantID:          meta.tenantID,
-			KnowledgeBaseID:   meta.knowledgeBaseID,
-			DocumentID:        meta.documentID,
-			DocumentVersionID: versionID,
-			ParentID:          row.ParentID,
-			Ordinal:           row.Ordinal,
-			Content:           row.Content,
-			ContentHash:       row.ContentHash,
-			HeadingPath:       row.HeadingPath,
-			PageNumber:        row.PageNumber,
-			SourcePath:        row.SourcePath,
-			Status:            status.EvidenceReady,
-			FolderID:          meta.folderID,
-			FolderPath:        meta.folderPath,
-			TagIDs:            append([]string(nil), meta.tagIDs...),
-			SourceACLEnforced: meta.sourceACLEnforced,
-			AllowedPrincipals: append([]string(nil), meta.allowedPrincipals...),
-		})
+		return out
 	}
-	if err := w.external.IndexChunks(ctx, indexable); err != nil {
-		return err
+
+	// Guard against concurrent ACL revocations, folder/tag changes, or version
+	// rollbacks that commit while w.external.IndexChunks is in flight over HTTP.
+	// Re-verify metadata after indexing and refresh with bounded retries so a
+	// stale snapshot never overwrites a newer revocation in OpenSearch.
+	const maxACLRefreshRetries = 2
+	currentMeta := meta
+	for attempt := 0; ; attempt++ {
+		if err := w.external.IndexChunks(ctx, buildIndexable(currentMeta)); err != nil {
+			return err
+		}
+		stillLatest, err := w.isDocumentLatestVersion(ctx, currentMeta.tenantID, currentMeta.documentID, versionID)
+		if err != nil {
+			return fmt.Errorf("recheck latest version after publish %s: %w", versionID, err)
+		}
+		if !stillLatest {
+			if delErr := w.external.DeleteDocumentVersion(ctx, currentMeta.tenantID, versionID); delErr != nil {
+				return fmt.Errorf("delete superseded external version %s after concurrent cutover: %w", versionID, delErr)
+			}
+			return nil
+		}
+		freshMeta, _, err := w.loadVersionMetadata(tenantCtx, versionID, nil)
+		if err != nil {
+			return fmt.Errorf("reload metadata after publish version %s: %w", versionID, err)
+		}
+		if !versionIndexMetadataChanged(currentMeta, freshMeta) {
+			currentMeta = freshMeta
+			break
+		}
+		if attempt >= maxACLRefreshRetries {
+			return fmt.Errorf("external index metadata changed concurrently during publish of version %s after %d refresh(es)", versionID, maxACLRefreshRetries)
+		}
+		currentMeta = freshMeta
 	}
 	// Remove any prior superseded versions of the same document from the
 	// external index after the new version is indexed so keyword recall never
 	// returns stale chunks (PostgreSQL joins d.latest_version_id, whereas
 	// external indexes filter on chunk status alone).
-	priorVersions, err := w.loadSupersededVersionIDs(ctx, meta.tenantID, meta.documentID, versionID)
+	priorVersions, err := w.loadSupersededVersionIDs(ctx, currentMeta.tenantID, currentMeta.documentID, versionID)
 	if err != nil {
-		return fmt.Errorf("load superseded versions for document %s: %w", meta.documentID, err)
+		return fmt.Errorf("load superseded versions for document %s: %w", currentMeta.documentID, err)
 	}
 	for _, oldVersionID := range priorVersions {
-		if err := w.external.DeleteDocumentVersion(ctx, meta.tenantID, oldVersionID); err != nil {
+		if err := w.external.DeleteDocumentVersion(ctx, currentMeta.tenantID, oldVersionID); err != nil {
 			return fmt.Errorf("delete superseded external version %s: %w", oldVersionID, err)
 		}
 	}
@@ -299,11 +334,23 @@ type versionIndexMetadata struct {
 	knowledgeBaseID   string
 	documentID        string
 	versionStatus     string
+	aclVersion        int64
+	kbACLVersion      int64
 	folderID          string
 	folderPath        string
 	tagIDs            []string
 	sourceACLEnforced bool
 	allowedPrincipals []string
+}
+
+func versionIndexMetadataChanged(before, after versionIndexMetadata) bool {
+	return before.aclVersion != after.aclVersion ||
+		before.kbACLVersion != after.kbACLVersion ||
+		before.sourceACLEnforced != after.sourceACLEnforced ||
+		before.folderID != after.folderID ||
+		before.folderPath != after.folderPath ||
+		!slices.Equal(before.allowedPrincipals, after.allowedPrincipals) ||
+		!slices.Equal(before.tagIDs, after.tagIDs)
 }
 
 func (w *MultiWriter) resolveTenantID(ctx context.Context, versionID string) (string, error) {
@@ -361,10 +408,23 @@ func (w *MultiWriter) loadVersionMetadata(ctx context.Context, versionID string,
 		knowledgeBaseID: version.KnowledgeBaseID,
 		documentID:      version.DocumentID,
 		versionStatus:   version.Status,
+		aclVersion:      version.ACLVersion,
 	}
 	revisions := make(map[string]int, len(chunkIDs))
 
 	err := tenantdb.InTx(ctx, w.pg.db, version.TenantID, func(tx *gorm.DB) error {
+		if version.KnowledgeBaseID != "" && w.hasTable(tx, "knowledge_bases") {
+			var kb models.KnowledgeBase
+			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.KnowledgeBase{}).
+				Select("acl_version").
+				Where("id = ?", version.KnowledgeBaseID).
+				First(&kb).Error; err == nil {
+				meta.kbACLVersion = kb.ACLVersion
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("load knowledge base %s: %w", version.KnowledgeBaseID, err)
+			}
+		}
+
 		if w.hasTable(tx, "documents") {
 			var doc models.Document
 			if err := tenantdb.MustScoped(tx, version.TenantID).Model(&models.Document{}).

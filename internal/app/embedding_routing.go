@@ -149,6 +149,11 @@ func (m *meteredEmbedder) Embed(ctx context.Context, texts []string) ([][]float3
 	)
 	if reporter, ok := m.inner.(usageReportingEmbedder); ok {
 		vectors, promptTokens, err = reporter.EmbedWithUsage(ctx, texts)
+		if err == nil && promptTokens <= 0 {
+			for _, text := range texts {
+				promptTokens += token.Estimate(text)
+			}
+		}
 	} else {
 		vectors, err = m.inner.Embed(ctx, texts)
 		if err == nil {

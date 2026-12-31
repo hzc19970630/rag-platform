@@ -27,6 +27,8 @@ const (
 	defaultHNSWEFSearch = 40
 	// maxHNSWEFSearch is pgvector's hard upper bound for hnsw.ef_search (1..1000).
 	maxHNSWEFSearch = 1000
+	// maxHalfvecDimension is pgvector's hard upper bound for halfvec HNSW indexes.
+	maxHalfvecDimension = 4000
 )
 
 // Searcher runs cosine recall against the chunks HNSW index. The index is
@@ -269,6 +271,9 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	if dimension <= 0 {
 		return nil, fmt.Errorf("query embedding is empty")
 	}
+	if dimension > maxHalfvecDimension {
+		return nil, fmt.Errorf("query embedding dimension %d exceeds halfvec limit %d", dimension, maxHalfvecDimension)
+	}
 	kbIDs := dedupeVectorStrings(request.KnowledgeBaseIDs)
 	if request.TopK <= 0 || len(kbIDs) == 0 {
 		return nil, nil
@@ -420,13 +425,18 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 	// candidates were superseded/soft-deleted, detected via the sentinel row's
 	// ann_rows), run one joined iterative scan in a separate transaction so a
 	// fallback error cannot poison the primary transaction. Empty KBs (annRows
-	// == 0) and threshold-pruned scans skip the fallback cleanly.
-	if !hasSelectiveFilter && useIterativeScan && rawRows < request.TopK && !thresholdPruned && annRows >= limit {
+	// == 0), threshold-pruned scans, and pgvector < 0.8 instances where
+	// hnsw.iterative_scan is unsupported skip the fallback cleanly.
+	if !hasSelectiveFilter && useIterativeScan && !s.iterativeScanUnsupported.Load() && rawRows < request.TopK && !thresholdPruned && annRows >= limit {
 		fallbackQuery, fallbackArgs := buildFilteredQuery(limit)
-		var fallbackHits []ports.Hit
+		var (
+			fallbackHits            []ports.Hit
+			fallbackRawRows         int
+			fallbackThresholdPruned bool
+		)
 		fbErr := tenantdb.InTx(ctx, s.db, request.TenantID, func(tx *gorm.DB) error {
 			var scanErr error
-			fallbackHits, _, _, _, scanErr = runScan(tx, fallbackQuery, fallbackArgs, true, limit)
+			fallbackHits, _, fallbackRawRows, fallbackThresholdPruned, scanErr = runScan(tx, fallbackQuery, fallbackArgs, true, limit)
 			return scanErr
 		})
 		if fbErr != nil {
@@ -439,13 +449,20 @@ func (s *Searcher) SearchVector(ctx context.Context, request ports.RecallRequest
 			)
 		} else if len(fallbackHits) > len(hits) {
 			hits = fallbackHits
+			rawRows = fallbackRawRows
+			thresholdPruned = fallbackThresholdPruned
+		} else if len(fallbackHits) == len(hits) && (fallbackRawRows > rawRows || (fallbackThresholdPruned && fallbackRawRows >= request.TopK)) {
+			rawRows = fallbackRawRows
+			thresholdPruned = fallbackThresholdPruned
 		}
 	}
 
 	// An underfilled scan is the symptom of a tenant filter applied after the
 	// ANN candidate list was chosen. Keep the signal visible instead of
-	// silently returning fewer rows than the caller asked for.
-	if len(hits) < request.TopK {
+	// silently returning fewer rows than the caller asked for — unless the full
+	// candidate pool satisfied TopK and rows were simply pruned by the caller's
+	// similarity threshold.
+	if len(hits) < request.TopK && !(thresholdPruned && rawRows >= request.TopK) {
 		if s.metrics != nil {
 			s.metrics.Inc("vector_recall_underfill_total", metrics.Labels(
 				"ef_search", strconv.Itoa(efSearch),

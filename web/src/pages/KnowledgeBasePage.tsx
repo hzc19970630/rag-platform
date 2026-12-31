@@ -87,6 +87,7 @@ export function KnowledgeBasePage() {
       label: t("knowledgeBase.tabs.documents"),
       children: (
         <KbDocumentsTab
+          key={knowledgeBaseId}
           knowledgeBaseId={knowledgeBaseId}
           knowledgeBaseName={kb.name}
           ownerId={kb.ownerId}

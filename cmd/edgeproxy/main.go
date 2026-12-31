@@ -73,8 +73,35 @@ type dialErrorKey struct{}
 type bodyReadKey struct{}
 
 type transportErr struct {
+	mu    sync.Mutex
 	err   error
 	retry bool
+}
+
+func (t *transportErr) setDialErr(err error) {
+	t.mu.Lock()
+	t.err = err
+	t.mu.Unlock()
+}
+
+func (t *transportErr) dialErr() error {
+	t.mu.Lock()
+	err := t.err
+	t.mu.Unlock()
+	return err
+}
+
+func (t *transportErr) setRetry(retry bool) {
+	t.mu.Lock()
+	t.retry = retry
+	t.mu.Unlock()
+}
+
+func (t *transportErr) shouldRetry() bool {
+	t.mu.Lock()
+	retry := t.retry
+	t.mu.Unlock()
+	return retry
 }
 
 type readTrackingBody struct {
@@ -174,7 +201,7 @@ func newBalancerWithOptions(opts balancerOptions) (*balancer, error) {
 				conn, err := dialer.DialContext(ctx, network, addr)
 				if err != nil {
 					if marker, ok := ctx.Value(dialErrorKey{}).(*transportErr); ok && marker != nil {
-						marker.err = err
+						marker.setDialErr(err)
 					}
 					return nil, err
 				}
@@ -211,11 +238,11 @@ func newBalancerWithOptions(opts balancerOptions) (*balancer, error) {
 					u.transport.CloseIdleConnections()
 				}
 				u.recordFailure(b.logger, b.unhealthyThreshold, err.Error())
-				if marker, ok := r.Context().Value(dialErrorKey{}).(*transportErr); ok && marker != nil && marker.err != nil {
+				if marker, ok := r.Context().Value(dialErrorKey{}).(*transportErr); ok && marker != nil && marker.dialErr() != nil {
 					if tracker, hasTracker := r.Context().Value(bodyReadKey{}).(*readTrackingBody); !hasTracker || tracker == nil || !tracker.consumed.Load() {
 						// Pre-write TCP dial failed before headers or body left the proxy;
 						// defer writing a response so handler() can fail over cleanly.
-						marker.retry = true
+						marker.setRetry(true)
 						return
 					}
 				}
@@ -373,7 +400,7 @@ func (b *balancer) handler() http.Handler {
 				attemptReq.Body = io.NopCloser(tracker)
 			}
 			target.proxy.ServeHTTP(w, attemptReq)
-			if marker.retry {
+			if marker.shouldRetry() {
 				continue
 			}
 			return

@@ -191,3 +191,67 @@ func TestUpdateProviderRejectsCapabilityChangeWhileBound(t *testing.T) {
 		t.Fatalf("expected conflict changing a bound capability, got %v", err)
 	}
 }
+
+func TestProviderRerankProtocolValidationPersistenceAndRouting(t *testing.T) {
+	db := openRegistryTestDB(t)
+	var probedRoute ProviderRoute
+	registry := newTestRegistry(t, db, Options{
+		Cipher: fakeCipher{},
+		ProbeProvider: func(_ context.Context, route ProviderRoute) error {
+			probedRoute = route
+			return nil
+		},
+	})
+	ctx := context.Background()
+
+	// Invalid rerank protocol is rejected cleanly.
+	bad := providerInput("bad-rerank", CatalogEntryInput{Model: "r1", Capability: string(model.CapabilityRerank)})
+	bad.RerankProtocol = "invalid_proto"
+	if _, err := registry.CreateProvider(ctx, "tenant-1", Actor{ID: "admin"}, bad); err == nil {
+		t.Fatal("expected invalid rerank protocol to be rejected")
+	}
+
+	// Valid protocol is normalized, persisted, surfaced in Provider view, returned in ProviderRoute, and passed to ProbeProvider via routeFor.
+	valid := providerInput("dashscope-rerank", CatalogEntryInput{Model: "gte-rerank", Capability: string(model.CapabilityRerank)})
+	valid.RerankProtocol = " DashScope "
+	created, err := registry.CreateProvider(ctx, "tenant-1", Actor{ID: "admin"}, valid)
+	if err != nil {
+		t.Fatalf("CreateProvider with rerankProtocol: %v", err)
+	}
+	if created.RerankProtocol != "dashscope" {
+		t.Fatalf("created RerankProtocol = %q, want dashscope", created.RerankProtocol)
+	}
+	route, err := registry.ProviderForModel(ctx, "tenant-1", "gte-rerank")
+	if err != nil {
+		t.Fatalf("ProviderForModel: %v", err)
+	}
+	if route.RerankProtocol != "dashscope" {
+		t.Fatalf("route.RerankProtocol = %q, want dashscope", route.RerankProtocol)
+	}
+	if _, err := registry.TestProvider(ctx, "tenant-1", Actor{ID: "admin"}, created.ID); err != nil {
+		t.Fatalf("TestProvider: %v", err)
+	}
+	if probedRoute.RerankProtocol != "dashscope" {
+		t.Fatalf("probedRoute.RerankProtocol = %q, want dashscope", probedRoute.RerankProtocol)
+	}
+
+	// UpdateProvider updates RerankProtocol cleanly.
+	valid.RerankProtocol = "tei"
+	updated, err := registry.UpdateProvider(ctx, "tenant-1", Actor{ID: "admin"}, created.ID, valid)
+	if err != nil {
+		t.Fatalf("UpdateProvider with rerankProtocol: %v", err)
+	}
+	if updated.RerankProtocol != "tei" {
+		t.Fatalf("updated RerankProtocol = %q, want tei", updated.RerankProtocol)
+	}
+	route2, err := registry.ProviderForModel(ctx, "tenant-1", "gte-rerank")
+	if err != nil || route2.RerankProtocol != "tei" {
+		t.Fatalf("route2 = (%+v, %v), want tei", route2, err)
+	}
+	if _, err := registry.TestProvider(ctx, "tenant-1", Actor{ID: "admin"}, created.ID); err != nil {
+		t.Fatalf("TestProvider after update: %v", err)
+	}
+	if probedRoute.RerankProtocol != "tei" {
+		t.Fatalf("probedRoute.RerankProtocol after update = %q, want tei", probedRoute.RerankProtocol)
+	}
+}

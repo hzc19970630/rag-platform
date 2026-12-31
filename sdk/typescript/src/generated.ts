@@ -5133,6 +5133,7 @@ export interface components {
             kind?: string;
             models?: components["schemas"]["ModelCatalogEntry"][];
             name?: string;
+            rerankProtocol?: string;
             /** Format: date-time */
             updatedAt?: string;
         };
@@ -5153,6 +5154,7 @@ export interface components {
             kind: string;
             models?: components["schemas"]["ModelCatalogEntryRequest"][];
             name: string;
+            rerank_protocol?: string;
         };
         ModelUsageByModel: {
             dailyCostUsd?: number;

@@ -19,17 +19,19 @@ type AuthConfig struct {
 	// SigningKeysExplicit records whether JWT_SIGNING_KEYS was provided. The
 	// development fallback below is rejected in production, where a single
 	// shared default key must never sign sessions.
-	SigningKeysExplicit bool
-	ActiveKeyID         string
-	CookieName          string
-	CookieSecure        bool
-	DevAuthEnabled      bool
-	APIKeyPepper        string
-	MFA                 MFAConfig
-	OIDC                OIDCConfig
-	LDAP                LDAPConfig
-	SCIM                SCIMConfig
-	LocalAdmin          LocalAdminConfig
+	SigningKeysExplicit        bool
+	ActiveKeyID                string
+	CookieName                 string
+	CookieSecure               bool
+	DevAuthEnabled             bool
+	APIKeyPepper               string
+	MFARecoveryPepper          string
+	MFARecoveryPreviousPeppers []string
+	MFA                        MFAConfig
+	OIDC                       OIDCConfig
+	LDAP                       LDAPConfig
+	SCIM                       SCIMConfig
+	LocalAdmin                 LocalAdminConfig
 }
 
 // MFAConfig controls RFC 6238 TOTP multi-factor authentication parameters.
@@ -247,6 +249,14 @@ func (a AuthConfig) validateMFA() error {
 func (a AuthConfig) validateProduction() error {
 	if isRepositoryDefaultSecret(a.APIKeyPepper) {
 		return fmt.Errorf("API_KEY_PEPPER must not use a repository default value in production")
+	}
+	if strings.TrimSpace(a.MFARecoveryPepper) != "" && isRepositoryDefaultSecret(a.MFARecoveryPepper) {
+		return fmt.Errorf("MFA_RECOVERY_PEPPER must not use a repository default value in production")
+	}
+	for _, prev := range a.MFARecoveryPreviousPeppers {
+		if strings.TrimSpace(prev) != "" && isRepositoryDefaultSecret(prev) {
+			return fmt.Errorf("MFA_RECOVERY_PREVIOUS_PEPPERS must not use a repository default value in production")
+		}
 	}
 	if !a.OIDC.Enabled && !a.LDAP.Enabled && !a.LocalAdmin.Enabled {
 		return fmt.Errorf("OIDC_ENABLED, LDAP_ENABLED or LOCAL_ADMIN_LOGIN_ENABLED must be true in production")

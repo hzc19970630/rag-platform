@@ -6,10 +6,13 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
@@ -20,9 +23,11 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/secrets"
+	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func TestTOTP_RFC6238AppendixBVectors(t *testing.T) {
@@ -481,6 +486,7 @@ type fakeMFARedis struct {
 	entries map[string]fakeMFARedisEntry
 	nowFunc func() time.Time
 	failErr error
+	incrErr error
 }
 
 func newFakeMFARedis(nowFunc func() time.Time) *fakeMFARedis {
@@ -576,6 +582,9 @@ func (r *fakeMFARedis) Incr(_ context.Context, key string) *redis.IntCmd {
 	defer r.mu.Unlock()
 	if r.failErr != nil {
 		return redis.NewIntResult(0, r.failErr)
+	}
+	if r.incrErr != nil {
+		return redis.NewIntResult(0, r.incrErr)
 	}
 	var next int64 = 1
 	var expiry time.Time
@@ -1227,12 +1236,12 @@ func TestMFARowLockingStaleSecretGuardAndPostgresJSONBCAS(t *testing.T) {
 	var originalCipher string
 	db.Model(&models.User{}).Select("mfa_totp_secret_cipher").Where("id = ?", boot.UserID).Scan(&originalCipher)
 
-	// VerifyMFAChallenge rejects when secret ciphertext mutated between read and tx.
+	// VerifyMFAChallenge rejects with ErrConflict when secret ciphertext mutated between read and tx.
 	chal, _ := svc.LoginLocal(ctx, "toctou@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
 	now = now.Add(30 * time.Second)
 	mutateOnDecrypt = true
-	if _, err := svc.VerifyMFAChallenge(ctx, chal.MFAChallengeToken, generateTOTPCode(secBytes, now.Unix()/30), "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrUnauthenticated) {
-		t.Fatalf("VerifyMFAChallenge with stale secret = %v, want ErrUnauthenticated", err)
+	if _, err := svc.VerifyMFAChallenge(ctx, chal.MFAChallengeToken, generateTOTPCode(secBytes, now.Unix()/30), "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrConflict) {
+		t.Fatalf("VerifyMFAChallenge with stale secret = %v, want ErrConflict", err)
 	}
 	// Restore ciphertext and verify RegenerateMFARecoveryCodes and DisableMFA reject stale secret with ErrConflict.
 	db.Model(&models.User{}).Where("id = ?", boot.UserID).Update("mfa_totp_secret_cipher", originalCipher)
@@ -1289,5 +1298,587 @@ func TestResetLocalAdminMFAAuditsAllTenantsWithGuardTenantReason(t *testing.T) {
 		if audit.Reason != wantReason {
 			t.Fatalf("audit reason in %s = %q, want %q", tid, audit.Reason, wantReason)
 		}
+	}
+}
+
+func TestVerifyMFAChallengeFailureCapacityTOCTOUAndRecordFailureFailClosed(t *testing.T) {
+	ctx := context.Background()
+	db := openLocalAdminTestDB(t)
+	boot, err := BootstrapLocalAdmin(ctx, db, BootstrapLocalAdminInput{
+		TenantID: "t-hard", TenantName: "Hard Org", Email: "hard@bank.test", Password: "InitPassword#2026!",
+	})
+	if err != nil {
+		t.Fatalf("BootstrapLocalAdmin: %v", err)
+	}
+
+	rawKey := make([]byte, 32)
+	_, _ = rand.Read(rawKey)
+	baseCipher, _ := secrets.NewCipher(base64.StdEncoding.EncodeToString(rawKey))
+	var onDecryptAction func()
+	hookCipher := &hookSecretCipher{
+		inner: baseCipher,
+		onDecrypt: func() {
+			if onDecryptAction != nil {
+				fn := onDecryptAction
+				onDecryptAction = nil
+				fn()
+			}
+		},
+	}
+
+	now := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
+	svc, err := NewService(db, AuthOptions{
+		SessionTTLSeconds: 3600,
+		JWTIssuer:         "rag-platform",
+		JWTAudience:       "rag-platform-api",
+		SigningKeys:       []string{"k1:local-admin-test-signing-key-32-chars-minimum"},
+		ActiveKeyID:       "k1",
+		APIKeyPepper:      "mfa-test-pepper",
+		LocalAdmin:        LocalAdminOptions{Enabled: true, RateLimitPerMinute: 30, PasswordMinLength: 12},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	svc.SetClock(func() time.Time { return now })
+	svc.SetSecretCipher(hookCipher)
+
+	login1, err := svc.LoginLocal(ctx, "hard@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("LoginLocal: %v", err)
+	}
+	setup, err := svc.BeginMFASetup(ctx, login1.Principal)
+	if err != nil {
+		t.Fatalf("BeginMFASetup: %v", err)
+	}
+	secBytes, _ := decodeTOTPSecret(setup.Secret)
+	confirmed, err := svc.ConfirmMFASetup(ctx, login1.Principal, generateTOTPCode(secBytes, now.Unix()/30))
+	if err != nil {
+		t.Fatalf("ConfirmMFASetup: %v", err)
+	}
+
+	// 1. Failure-map capacity cap in isAtCapacity bounds len(c.failures) alongside len(c.consumed).
+	memStore := &mfaChallengeStore{
+		consumed:   make(map[string]time.Time),
+		failures:   make(map[string]mfaFailureEntry),
+		maxEntries: 2,
+	}
+	_, _ = memStore.recordFailure(ctx, "f-1", now.Add(5*time.Minute), now)
+	_, _ = memStore.recordFailure(ctx, "f-2", now.Add(5*time.Minute), now)
+	if !memStore.isAtCapacity(now) {
+		t.Fatal("isAtCapacity must return true when len(c.failures) reaches maxEntries")
+	}
+	origStore := svc.mfaChallenges
+	svc.mfaChallenges = memStore
+	if _, err := svc.LoginLocal(ctx, "hard@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrRateLimited) {
+		t.Fatalf("beginMFAChallenge with full failures map = %v, want ErrRateLimited", err)
+	}
+	svc.mfaChallenges = origStore
+
+	// 2. Concurrent challenge consumption rechecked inside FOR UPDATE tx before consuming recovery code.
+	chalRace, err := svc.LoginLocal(ctx, "hard@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("chalRace: %v", err)
+	}
+	claimsRace, _ := svc.signer.verifyMFAChallenge(chalRace.MFAChallengeToken)
+	onDecryptAction = func() {
+		_, _ = svc.mfaChallenges.tryConsume(ctx, claimsRace.TokenID, claimsRace.ExpiresAt, now)
+	}
+	if _, err := svc.VerifyMFAChallenge(ctx, chalRace.MFAChallengeToken, confirmed.RecoveryCodes[0], "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrUnauthenticated) {
+		t.Fatalf("VerifyMFAChallenge when jti consumed before tx = %v, want ErrUnauthenticated", err)
+	}
+	// Because isConsumed was rechecked inside the tx before consuming recovery codes, recovery code[0] must remain unconsumed!
+	statusAfterRace, err := svc.GetMFAStatus(ctx, login1.Principal)
+	if err != nil || statusAfterRace.RecoveryCodesRemaining != 10 {
+		t.Fatalf("concurrently burned challenge must not consume recovery code: remaining=%d err=%v", statusAfterRace.RecoveryCodesRemaining, err)
+	}
+
+	// 3. Membership role demotion & SCIM deactivation TOCTOU inside FOR UPDATE tx return ErrForbidden and burn challenge.
+	chalDemote, err := svc.LoginLocal(ctx, "hard@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("chalDemote: %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	onDecryptAction = func() {
+		_ = db.Model(&models.Membership{}).Where("tenant_id = ? AND user_id = ?", "t-hard", boot.UserID).Update("role", "viewer").Error
+	}
+	if _, err := svc.VerifyMFAChallenge(ctx, chalDemote.MFAChallengeToken, generateTOTPCode(secBytes, now.Unix()/30), "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("VerifyMFAChallenge after concurrent local-admin demotion = %v, want ErrForbidden", err)
+	}
+	if !svc.IsMFAChallengeTerminal(ctx, chalDemote.MFAChallengeToken) {
+		t.Fatal("challenge must be burned after membership demotion TOCTOU")
+	}
+	// Restore owner role, then test SCIM deactivation TOCTOU.
+	db.Model(&models.Membership{}).Where("tenant_id = ? AND user_id = ?", "t-hard", boot.UserID).Update("role", "owner")
+	chalSCIM, err := svc.LoginLocal(ctx, "hard@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("chalSCIM: %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	onDecryptAction = func() {
+		_ = db.Create(&models.SCIMUser{
+			TenantID: "t-hard", UserID: boot.UserID, UserName: "hard@bank.test", Email: "hard@bank.test", Active: false,
+		}).Error
+	}
+	if _, err := svc.VerifyMFAChallenge(ctx, chalSCIM.MFAChallengeToken, generateTOTPCode(secBytes, now.Unix()/30), "ua", "127.0.0.1"); !errors.Is(err, apperror.ErrForbidden) {
+		t.Fatalf("VerifyMFAChallenge after concurrent SCIM deactivation = %v, want ErrForbidden", err)
+	}
+	db.Where("user_id = ?", boot.UserID).Delete(&models.SCIMUser{})
+
+	// 4. recordFailure Redis outage must NOT be silently discarded (fails closed with non-Unauthenticated error).
+	fakeRedis := newFakeMFARedis(func() time.Time { return now })
+	svc.SetRedisClient(fakeRedis)
+	chalFailTrack, err := svc.LoginLocal(ctx, "hard@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("chalFailTrack: %v", err)
+	}
+	fakeRedis.incrErr = errors.New("redis incr timeout")
+	_, verifyErr := svc.VerifyMFAChallenge(ctx, chalFailTrack.MFAChallengeToken, "000000", "ua", "127.0.0.1")
+	if verifyErr == nil || errors.Is(verifyErr, apperror.ErrUnauthenticated) || !strings.Contains(verifyErr.Error(), "record mfa challenge failure") {
+		t.Fatalf("recordFailure Redis outage = %v, want wrapped failure-tracking error (not silent ErrUnauthenticated)", verifyErr)
+	}
+	fakeRedis.incrErr = nil
+}
+
+func TestMFARecoveryPepperRotationAndDecryptMFAFallbackSecret(t *testing.T) {
+	ctx := context.Background()
+	db := openLocalAdminTestDB(t)
+	if _, err := BootstrapLocalAdmin(ctx, db, BootstrapLocalAdminInput{
+		TenantID: "t-pep", TenantName: "Pepper Org", Email: "pep@bank.test", Password: "InitPassword#2026!",
+	}); err != nil {
+		t.Fatalf("BootstrapLocalAdmin: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second).Add(time.Minute)
+	svc, err := NewService(db, AuthOptions{
+		SessionTTLSeconds: 3600,
+		JWTIssuer:         "rag-platform",
+		JWTAudience:       "rag-platform-api",
+		SigningKeys:       []string{"k1:first-signing-key-32-chars-minimum"},
+		ActiveKeyID:       "k1",
+		APIKeyPepper:      "legacy-api-pepper",
+		LocalAdmin:        LocalAdminOptions{Enabled: true, RateLimitPerMinute: 30, PasswordMinLength: 12},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	svc.SetClock(func() time.Time { return now })
+
+	// Enroll with fallback cipher & default legacy API_KEY_PEPPER.
+	login1, err := svc.LoginLocal(ctx, "pep@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("LoginLocal: %v", err)
+	}
+	setup, err := svc.BeginMFASetup(ctx, login1.Principal)
+	if err != nil {
+		t.Fatalf("BeginMFASetup: %v", err)
+	}
+	secBytes, _ := decodeTOTPSecret(setup.Secret)
+	confirmed, err := svc.ConfirmMFASetup(ctx, login1.Principal, generateTOTPCode(secBytes, now.Unix()/30))
+	if err != nil {
+		t.Fatalf("ConfirmMFASetup: %v", err)
+	}
+
+	// Capture fallback v2 ciphertext and craft legacy v1 ciphertext, then attach KMS cipher
+	// and verify exported DecryptMFAFallbackSecret decrypts both while rejecting non-fallback envelopes.
+	var stored models.User
+	db.First(&stored, "email = ?", "pep@bank.test")
+	if !strings.HasPrefix(stored.MFATOTPSecretCipher, mfaFallbackCipherV2Prefix) {
+		t.Fatalf("expected fallback v2 ciphertext, got %q", stored.MFATOTPSecretCipher)
+	}
+	fbCipher := svc.fallbackCipher.(*fallbackMFACipher)
+	nonce := make([]byte, fbCipher.aeads["k1"].NonceSize())
+	_, _ = rand.Read(nonce)
+	v1Ciphertext := mfaFallbackCipherV1Prefix + base64.RawStdEncoding.EncodeToString(fbCipher.aeads["k1"].Seal(nonce, nonce, secBytes, nil))
+
+	rawKey := make([]byte, 32)
+	_, _ = rand.Read(rawKey)
+	kmsCipher, _ := secrets.NewCipher(base64.StdEncoding.EncodeToString(rawKey))
+	svc.SetSecretCipher(kmsCipher)
+
+	gotV2, err := svc.DecryptMFAFallbackSecret(ctx, stored.MFATOTPSecretCipher)
+	if err != nil || string(gotV2) != string(secBytes) {
+		t.Fatalf("DecryptMFAFallbackSecret(v2) = (%q, %v)", gotV2, err)
+	}
+	gotV1, err := svc.DecryptMFAFallbackSecret(ctx, v1Ciphertext)
+	if err != nil || string(gotV1) != string(secBytes) {
+		t.Fatalf("DecryptMFAFallbackSecret(v1) = (%q, %v)", gotV1, err)
+	}
+	kmsCT, _ := kmsCipher.EncryptContext(ctx, secBytes)
+	if _, err := svc.DecryptMFAFallbackSecret(ctx, kmsCT); err == nil {
+		t.Fatal("DecryptMFAFallbackSecret must reject non-fallback KMS ciphertext")
+	}
+
+	// Rotate to dedicated MFA_RECOVERY_PEPPER while keeping legacy-api-pepper in previous peppers.
+	svc.SetMFARecoveryPeppers("mfa-pepper-v2", []string{"legacy-api-pepper"})
+
+	// Recovery code[0] hashed under legacy-api-pepper MUST still succeed during rotation window.
+	chal1, err := svc.LoginLocal(ctx, "pep@bank.test", "InitPassword#2026!", "", "ua", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("chal1: %v", err)
+	}
+	verified1, err := svc.VerifyMFAChallenge(ctx, chal1.MFAChallengeToken, confirmed.RecoveryCodes[0], "ua", "127.0.0.1")
+	if err != nil || verified1.Token == "" {
+		t.Fatalf("VerifyMFAChallenge with rotated previous pepper = (%+v, %v)", verified1, err)
+	}
+
+	// Regenerating codes hashes under active "mfa-pepper-v2".
+	now = now.Add(30 * time.Second)
+	regen, err := svc.RegenerateMFARecoveryCodes(ctx, verified1.Principal, generateTOTPCode(secBytes, now.Unix()/30))
+	if err != nil || len(regen.RecoveryCodes) != 10 {
+		t.Fatalf("RegenerateMFARecoveryCodes = (%+v, %v)", regen, err)
+	}
+
+	// Retire legacy-api-pepper and rotate active to mfa-pepper-v3 (keeping mfa-pepper-v2 as previous).
+	svc.SetMFARecoveryPeppers("mfa-pepper-v3", []string{"mfa-pepper-v2"})
+
+	// Code from regen (hashed with mfa-pepper-v2) works on DisableMFA!
+	status, err := svc.DisableMFA(ctx, verified1.Principal, regen.RecoveryCodes[0], "InitPassword#2026!")
+	if err != nil || status.Enabled {
+		t.Fatalf("DisableMFA with previous mfa-pepper-v2 recovery code = (%+v, %v)", status, err)
+	}
+}
+
+type fakeForceRLSMFARec struct {
+	mu                      sync.Mutex
+	tenants                 []string
+	memberships             []models.Membership
+	existingUserEmails      map[string]models.User
+	setConfigIDs            []string
+	membershipQueryTenants  []string
+	sessionRevokeTenants    []string
+	apiKeyRevokeTenants     []string
+	auditInsertTenants      []string
+	membershipInsertTenants []string
+	authRevInsertTenants    []string
+	unscopedMembershipReads int
+	queries                 []string
+}
+
+func (r *fakeForceRLSMFARec) resetRecorded() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setConfigIDs = nil
+	r.membershipQueryTenants = nil
+	r.sessionRevokeTenants = nil
+	r.apiKeyRevokeTenants = nil
+	r.auditInsertTenants = nil
+	r.membershipInsertTenants = nil
+	r.authRevInsertTenants = nil
+	r.unscopedMembershipReads = 0
+	r.queries = nil
+}
+
+type fakeForceRLSMFAConnector struct{ rec *fakeForceRLSMFARec }
+
+func (c *fakeForceRLSMFAConnector) Connect(context.Context) (driver.Conn, error) {
+	return &fakeForceRLSMFAConn{rec: c.rec}, nil
+}
+func (c *fakeForceRLSMFAConnector) Driver() driver.Driver { return &fakeForceRLSMFADriver{rec: c.rec} }
+
+type fakeForceRLSMFADriver struct{ rec *fakeForceRLSMFARec }
+
+func (d *fakeForceRLSMFADriver) Open(string) (driver.Conn, error) {
+	return &fakeForceRLSMFAConn{rec: d.rec}, nil
+}
+
+type fakeForceRLSMFAConn struct {
+	rec             *fakeForceRLSMFARec
+	currentTenantID string
+}
+
+func (c *fakeForceRLSMFAConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *fakeForceRLSMFAConn) Close() error                        { return nil }
+func (c *fakeForceRLSMFAConn) Begin() (driver.Tx, error) {
+	c.currentTenantID = ""
+	return &fakeForceRLSMFATx{conn: c}, nil
+}
+func (c *fakeForceRLSMFAConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	c.currentTenantID = ""
+	return &fakeForceRLSMFATx{conn: c}, nil
+}
+
+func (c *fakeForceRLSMFAConn) enforceRLSWrite(query string) error {
+	for _, tc := range []struct {
+		pattern string
+		record  func(tid string)
+	}{
+		{`UPDATE "auth_sessions"`, func(tid string) { c.rec.sessionRevokeTenants = append(c.rec.sessionRevokeTenants, tid) }},
+		{`UPDATE "api_keys"`, func(tid string) { c.rec.apiKeyRevokeTenants = append(c.rec.apiKeyRevokeTenants, tid) }},
+		{`INSERT INTO "audit_logs"`, func(tid string) { c.rec.auditInsertTenants = append(c.rec.auditInsertTenants, tid) }},
+		{`INSERT INTO "memberships"`, func(tid string) { c.rec.membershipInsertTenants = append(c.rec.membershipInsertTenants, tid) }},
+		{`INSERT INTO "authorization_revisions"`, func(tid string) { c.rec.authRevInsertTenants = append(c.rec.authRevInsertTenants, tid) }},
+	} {
+		if strings.Contains(query, tc.pattern) {
+			if c.currentTenantID == "" {
+				return fmt.Errorf("ERROR: new row violates row-level security policy (%s without app.tenant_id)", tc.pattern)
+			}
+			tc.record(c.currentTenantID)
+			return nil
+		}
+	}
+	return nil
+}
+
+func (c *fakeForceRLSMFAConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	c.rec.queries = append(c.rec.queries, query)
+	if strings.Contains(query, "set_config('app.tenant_id'") {
+		var tid string
+		if len(args) > 0 {
+			tid, _ = args[0].Value.(string)
+		} else if _, rest, ok := strings.Cut(query, "set_config('app.tenant_id', '"); ok {
+			if extracted, _, ok := strings.Cut(rest, "'"); ok {
+				tid = extracted
+			}
+		}
+		if tid != "" {
+			c.currentTenantID = tid
+			c.rec.setConfigIDs = append(c.rec.setConfigIDs, tid)
+		}
+		return driver.RowsAffected(1), nil
+	}
+	if err := c.enforceRLSWrite(query); err != nil {
+		return nil, err
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func fakeHasNamedArg(args []driver.NamedValue, want string) bool {
+	for _, arg := range args {
+		if s, ok := arg.Value.(string); ok && s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *fakeForceRLSMFAConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.rec.mu.Lock()
+	defer c.rec.mu.Unlock()
+	c.rec.queries = append(c.rec.queries, query)
+	if err := c.enforceRLSWrite(query); err != nil {
+		return nil, err
+	}
+	if strings.Contains(query, `FROM "tenants"`) {
+		// Non-RLS global table: visible even when app.tenant_id is unset.
+		if strings.Contains(query, "WHERE id =") {
+			for _, tid := range c.rec.tenants {
+				if fakeHasNamedArg(args, tid) || strings.Contains(query, "'"+tid+"'") {
+					return &fakeForceRLSMFARows{
+						cols: []string{"id", "name"},
+						rows: [][]driver.Value{{tid, tid}},
+					}, nil
+				}
+			}
+			return &fakeForceRLSMFARows{cols: []string{"id", "name"}}, nil
+		}
+		rows := make([][]driver.Value, 0, len(c.rec.tenants))
+		for _, tid := range c.rec.tenants {
+			rows = append(rows, []driver.Value{tid})
+		}
+		return &fakeForceRLSMFARows{cols: []string{"id"}, rows: rows}, nil
+	}
+	if strings.Contains(query, `FROM "users"`) {
+		var rows [][]driver.Value
+		for email, u := range c.rec.existingUserEmails {
+			if fakeHasNamedArg(args, email) || fakeHasNamedArg(args, u.ID) ||
+				strings.Contains(query, "'"+email+"'") || strings.Contains(query, "'"+u.ID+"'") ||
+				(!strings.Contains(query, "LOWER(email) =") && !strings.Contains(query, "WHERE id =")) {
+				rows = append(rows, []driver.Value{u.ID, u.Email, u.DisplayName, u.AuthSource})
+			}
+		}
+		return &fakeForceRLSMFARows{
+			cols: []string{"id", "email", "display_name", "auth_source"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(query, `FROM "memberships"`) {
+		// Strict FORCE ROW LEVEL SECURITY enforcement: when app.tenant_id is
+		// unset, PostgreSQL returns 0 rows; when set, only rows matching
+		// current_setting('app.tenant_id') are visible.
+		if c.currentTenantID == "" {
+			c.rec.unscopedMembershipReads++
+			return &fakeForceRLSMFARows{cols: []string{"tenant_id", "user_id", "role"}}, nil
+		}
+		c.rec.membershipQueryTenants = append(c.rec.membershipQueryTenants, c.currentTenantID)
+		var rows [][]driver.Value
+		for _, m := range c.rec.memberships {
+			if m.TenantID == c.currentTenantID {
+				rows = append(rows, []driver.Value{m.TenantID, m.UserID, m.Role})
+			}
+		}
+		return &fakeForceRLSMFARows{
+			cols: []string{"tenant_id", "user_id", "role"},
+			rows: rows,
+		}, nil
+	}
+	if strings.Contains(query, "INSERT INTO") {
+		return &fakeForceRLSMFARows{cols: []string{"id"}, rows: [][]driver.Value{{int64(1)}}}, nil
+	}
+	return &fakeForceRLSMFARows{cols: []string{"id"}}, nil
+}
+
+type fakeForceRLSMFATx struct {
+	conn *fakeForceRLSMFAConn
+}
+
+func (t *fakeForceRLSMFATx) Commit() error {
+	if t.conn != nil {
+		t.conn.currentTenantID = ""
+	}
+	return nil
+}
+
+func (t *fakeForceRLSMFATx) Rollback() error {
+	if t.conn != nil {
+		t.conn.currentTenantID = ""
+	}
+	return nil
+}
+
+type fakeForceRLSMFARows struct {
+	cols []string
+	rows [][]driver.Value
+	idx  int
+}
+
+func (r *fakeForceRLSMFARows) Columns() []string { return r.cols }
+func (r *fakeForceRLSMFARows) Close() error      { return nil }
+func (r *fakeForceRLSMFARows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestResetLocalAdminMFAUsesTenantInTxUnderForceRLS(t *testing.T) {
+	prevMode := tenantdb.CurrentRLSMode()
+	if err := tenantdb.ConfigureRLSMode("enforce"); err != nil {
+		t.Fatalf("ConfigureRLSMode(enforce): %v", err)
+	}
+	t.Cleanup(func() { _ = tenantdb.ConfigureRLSMode(string(prevMode)) })
+
+	rec := &fakeForceRLSMFARec{
+		tenants: []string{"tenant-alpha", "tenant-beta", "tenant-gamma"},
+		memberships: []models.Membership{
+			{TenantID: "tenant-alpha", UserID: "usr-1", Role: "owner"},
+			{TenantID: "tenant-beta", UserID: "usr-1", Role: "admin"},
+		},
+		existingUserEmails: map[string]models.User{
+			"rls@bank.test": {ID: "usr-1", Email: "rls@bank.test", DisplayName: "Admin", AuthSource: models.AuthSourceLocal},
+		},
+	}
+	sqlDB := sql.OpenDB(&fakeForceRLSMFAConnector{rec: rec})
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		Conn:                 sqlDB,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{
+		DisableAutomaticPing: true,
+		Logger:               gormlogger.Default.LogMode(gormlogger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open fake pg: %v", err)
+	}
+
+	// 1. ResetLocalAdminMFA without tenantFilter: enumerates tenants, queries
+	//    memberships per tenant with app.tenant_id set, revokes sessions & audits
+	//    only the user's actual tenants (tenant-alpha, tenant-beta).
+	info, err := ResetLocalAdminMFA(context.Background(), db, "rls@bank.test", "")
+	if err != nil {
+		t.Fatalf("ResetLocalAdminMFA(no filter) under enforce RLS: %v", err)
+	}
+	if info.MFAEnabled || len(info.Memberships) != 2 {
+		t.Fatalf("unexpected LocalAdminInfo (no filter): %+v", info)
+	}
+	if rec.unscopedMembershipReads != 0 {
+		t.Fatalf("memberships queried without app.tenant_id: %d times", rec.unscopedMembershipReads)
+	}
+	if strings.Join(rec.membershipQueryTenants, ",") != "tenant-alpha,tenant-beta,tenant-gamma" {
+		t.Fatalf("membership query tenants = %v, want [tenant-alpha tenant-beta tenant-gamma]", rec.membershipQueryTenants)
+	}
+	if strings.Join(rec.sessionRevokeTenants, ",") != "tenant-alpha,tenant-beta" {
+		t.Fatalf("session revoke tenants = %v, want [tenant-alpha tenant-beta]", rec.sessionRevokeTenants)
+	}
+	if strings.Join(rec.auditInsertTenants, ",") != "tenant-alpha,tenant-beta" {
+		t.Fatalf("audit insert tenants = %v, want [tenant-alpha tenant-beta]", rec.auditInsertTenants)
+	}
+
+	// 2. ResetLocalAdminMFA with matching tenantFilter: checks tenantFilter inside
+	//    tenantdb.InTx first, then loads remaining tenants and revokes/audits all.
+	rec.resetRecorded()
+	infoFiltered, err := ResetLocalAdminMFA(context.Background(), db, "rls@bank.test", "tenant-alpha")
+	if err != nil {
+		t.Fatalf("ResetLocalAdminMFA(tenant-alpha) under enforce RLS: %v", err)
+	}
+	if infoFiltered.MFAEnabled || len(infoFiltered.Memberships) != 2 {
+		t.Fatalf("unexpected LocalAdminInfo (tenant-alpha): %+v", infoFiltered)
+	}
+	if rec.unscopedMembershipReads != 0 {
+		t.Fatalf("memberships queried without app.tenant_id: %d times", rec.unscopedMembershipReads)
+	}
+	if len(rec.membershipQueryTenants) == 0 || rec.membershipQueryTenants[0] != "tenant-alpha" {
+		t.Fatalf("expected tenantFilter query first under InTx, got %v", rec.membershipQueryTenants)
+	}
+	if strings.Join(rec.sessionRevokeTenants, ",") != "tenant-alpha,tenant-beta" || strings.Join(rec.auditInsertTenants, ",") != "tenant-alpha,tenant-beta" {
+		t.Fatalf("filtered reset revoke=%v audit=%v, want [tenant-alpha tenant-beta]", rec.sessionRevokeTenants, rec.auditInsertTenants)
+	}
+
+	// 3. ResetLocalAdminMFA with non-member tenantFilter: fails fast with ErrNotFound
+	//    after checking only tenant-gamma under InTx (no session revokes or audits).
+	rec.resetRecorded()
+	if _, err := ResetLocalAdminMFA(context.Background(), db, "rls@bank.test", "tenant-gamma"); !errors.Is(err, apperror.ErrNotFound) {
+		t.Fatalf("ResetLocalAdminMFA(tenant-gamma) = %v, want ErrNotFound", err)
+	}
+	if rec.unscopedMembershipReads != 0 || strings.Join(rec.membershipQueryTenants, ",") != "tenant-gamma" {
+		t.Fatalf("non-member tenantFilter queries = %v (unscoped=%d), want [tenant-gamma]", rec.membershipQueryTenants, rec.unscopedMembershipReads)
+	}
+	if len(rec.sessionRevokeTenants) != 0 || len(rec.auditInsertTenants) != 0 {
+		t.Fatalf("failed tenantFilter must not revoke sessions or write audits: revokes=%v audits=%v", rec.sessionRevokeTenants, rec.auditInsertTenants)
+	}
+
+	// 4. Sibling adminctl ops (BootstrapLocalAdmin, ResetLocalAdminPassword, ListLocalAdmins)
+	//    all wrap RLS-protected tables in tenantdb.InTx under FORCE ROW LEVEL SECURITY.
+	rec.resetRecorded()
+	bootRes, err := BootstrapLocalAdmin(context.Background(), db, BootstrapLocalAdminInput{
+		TenantID: "tenant-delta", TenantName: "Delta Org", UserID: "usr-delta",
+		Email: "delta@bank.test", Password: "InitPassword#2026!",
+	})
+	if err != nil {
+		t.Fatalf("BootstrapLocalAdmin under enforce RLS: %v", err)
+	}
+	if bootRes.TenantID != "tenant-delta" ||
+		strings.Join(rec.membershipInsertTenants, ",") != "tenant-delta" ||
+		strings.Join(rec.authRevInsertTenants, ",") != "tenant-delta" ||
+		strings.Join(rec.auditInsertTenants, ",") != "tenant-delta" {
+		t.Fatalf("BootstrapLocalAdmin RLS inserts = memberships:%v authRev:%v audit:%v", rec.membershipInsertTenants, rec.authRevInsertTenants, rec.auditInsertTenants)
+	}
+
+	rec.resetRecorded()
+	pwInfo, err := ResetLocalAdminPassword(context.Background(), db, "rls@bank.test", "RotatedStrong#2027!", 12)
+	if err != nil {
+		t.Fatalf("ResetLocalAdminPassword under enforce RLS: %v", err)
+	}
+	if len(pwInfo.Memberships) != 2 || rec.unscopedMembershipReads != 0 {
+		t.Fatalf("ResetLocalAdminPassword info=%+v unscoped=%d", pwInfo, rec.unscopedMembershipReads)
+	}
+	if strings.Join(rec.apiKeyRevokeTenants, ",") != "tenant-alpha,tenant-beta,tenant-gamma" ||
+		strings.Join(rec.sessionRevokeTenants, ",") != "tenant-alpha,tenant-beta" ||
+		strings.Join(rec.auditInsertTenants, ",") != "tenant-alpha,tenant-beta" {
+		t.Fatalf("ResetLocalAdminPassword RLS writes = apiKeys:%v sessions:%v audits:%v", rec.apiKeyRevokeTenants, rec.sessionRevokeTenants, rec.auditInsertTenants)
+	}
+
+	rec.resetRecorded()
+	listed, err := ListLocalAdmins(context.Background(), db)
+	if err != nil {
+		t.Fatalf("ListLocalAdmins under enforce RLS: %v", err)
+	}
+	if len(listed) != 1 || len(listed[0].Memberships) != 2 || rec.unscopedMembershipReads != 0 {
+		t.Fatalf("ListLocalAdmins under enforce RLS = %+v (unscoped=%d)", listed, rec.unscopedMembershipReads)
 	}
 }

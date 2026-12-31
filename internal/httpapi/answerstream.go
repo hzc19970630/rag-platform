@@ -59,6 +59,9 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 		stopLive           func()
 		receivedLiveDeltas bool
 		emittedDBDeltas    bool
+		reconciledLive     bool
+		dbEmittedLen       int
+		lastDeltaEvent     conversation.Event
 		streamedLiveText   strings.Builder
 		dbDeltaText        strings.Builder
 	)
@@ -100,6 +103,50 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 		}
 		return true
 	}
+	emitDBDeltaChunk := func(ev conversation.Event, delta string) error {
+		if delta == "" {
+			return nil
+		}
+		return stream.emit(conversation.Event{
+			EventID:   ev.EventID,
+			RequestID: ev.RequestID,
+			Sequence:  ev.Sequence,
+			Type:      conversation.EventDelta,
+			Data:      map[string]any{"delta": delta},
+		})
+	}
+	flushUnreconciledDBDeltas := func() bool {
+		if !receivedLiveDeltas || reconciledLive || dbDeltaText.Len() == 0 {
+			return true
+		}
+		dbAll := dbDeltaText.String()
+		liveAll := streamedLiveText.String()
+		reconciledLive = true
+		emittedDBDeltas = true
+		if idx := strings.Index(dbAll, liveAll); idx >= 0 {
+			matchedEnd := idx + len(liveAll)
+			dbEmittedLen = len(dbAll)
+			if matchedEnd < len(dbAll) {
+				if err := emitDBDeltaChunk(lastDeltaEvent, dbAll[matchedEnd:]); err != nil {
+					return false
+				}
+			}
+			return true
+		}
+		if strings.HasPrefix(liveAll, dbAll) {
+			dbEmittedLen = len(dbAll)
+			return true
+		}
+		// If a suffix of dbAll matches a prefix of liveAll, live Pub/Sub
+		// already delivered from that overlap onward; otherwise emit dbAll so
+		// diverged/non-overlapping durable deltas are never silently dropped.
+		if hasSuffixPrefixOverlap(dbAll, liveAll) {
+			dbEmittedLen = len(dbAll)
+			return true
+		}
+		dbEmittedLen = len(dbAll)
+		return emitDBDeltaChunk(lastDeltaEvent, dbAll) == nil
+	}
 	deadline := time.Now().Add(tailTimeout)
 	for {
 		if ctx.Err() != nil {
@@ -123,30 +170,64 @@ func tailAnswerStream(ctx context.Context, service *conversation.Service, princi
 				}
 				chunk, _ := event.Data["delta"].(string)
 				dbDeltaText.WriteString(chunk)
+				lastDeltaEvent = event
 				if receivedLiveDeltas {
 					dbAll := dbDeltaText.String()
-					liveAll := streamedLiveText.String()
-					if strings.HasPrefix(dbAll, liveAll) && len(dbAll) > len(liveAll) {
-						suffix := dbAll[len(liveAll):]
-						suffixEvent := conversation.Event{
-							EventID:   event.EventID,
-							RequestID: event.RequestID,
-							Sequence:  event.Sequence,
-							Type:      conversation.EventDelta,
-							Data:      map[string]any{"delta": suffix},
+					if reconciledLive {
+						if len(dbAll) > dbEmittedLen {
+							suffix := dbAll[dbEmittedLen:]
+							if err := emitDBDeltaChunk(event, suffix); err != nil {
+								return
+							}
+							streamedLiveText.WriteString(suffix)
+							dbEmittedLen = len(dbAll)
 						}
-						if err := stream.emit(suffixEvent); err != nil {
-							return
-						}
-						streamedLiveText.WriteString(suffix)
 						emittedDBDeltas = true
+						after = event.Sequence
+						continue
+					}
+					liveAll := streamedLiveText.String()
+					switch {
+					case strings.HasPrefix(dbAll, liveAll):
+						if len(dbAll) > len(liveAll) {
+							reconciledLive = true
+							emittedDBDeltas = true
+							suffix := dbAll[len(liveAll):]
+							if err := emitDBDeltaChunk(event, suffix); err != nil {
+								return
+							}
+							streamedLiveText.WriteString(suffix)
+							dbEmittedLen = len(dbAll)
+						}
+					case strings.HasPrefix(liveAll, dbAll):
+						// DB delta replay is still catching up to the live stream.
+					default:
+						// Pub/Sub late-subscribe missed a prefix of dbAll:
+						// locate liveAll inside dbAll and switch to DB deltas
+						// only once dbAll actually pulls ahead of liveAll.
+						if idx := strings.Index(dbAll, liveAll); idx >= 0 {
+							matchedEnd := idx + len(liveAll)
+							if len(dbAll) > matchedEnd {
+								reconciledLive = true
+								emittedDBDeltas = true
+								suffix := dbAll[matchedEnd:]
+								if err := emitDBDeltaChunk(event, suffix); err != nil {
+									return
+								}
+								streamedLiveText.WriteString(suffix)
+								dbEmittedLen = len(dbAll)
+							}
+						}
 					}
 					after = event.Sequence
 					continue
 				}
 				emittedDBDeltas = true
-			} else if event.Type == conversation.EventAnswer || event.Type == conversation.EventComplete {
+			} else if event.Type == conversation.EventAnswer || event.Type == conversation.EventComplete || event.Type == conversation.EventError {
 				if !drainLiveDeltas() {
+					return
+				}
+				if !flushUnreconciledDBDeltas() {
 					return
 				}
 			}
@@ -234,4 +315,57 @@ func evidenceIDs(result conversation.AnswerResult) []string {
 // handler's answer_completed log without needing the result value.
 func logAnswerStream(logger *slog.Logger, requestID string, started time.Time) {
 	logger.Info("answer_stream_finished", "request_id", requestID, "duration_ms", time.Since(started).Milliseconds())
+}
+
+const minSuffixPrefixOverlapRunes = 8
+
+// hasSuffixPrefixOverlap reports whether a meaningful suffix of a equals a
+// prefix of b on valid UTF-8 rune boundaries using linear-time KMP prefix
+// matching. Requires at least minSuffixPrefixOverlapRunes runes of overlap (or
+// exact full containment when either string is shorter) so single-character
+// coincidences between disjoint attempts never drop durable DB deltas.
+func hasSuffixPrefixOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	ra := []rune(a)
+	rb := []rune(b)
+	maxLen := len(ra)
+	if len(rb) < maxLen {
+		maxLen = len(rb)
+	}
+	if maxLen == 0 {
+		return false
+	}
+	pat := rb[:maxLen]
+	txt := ra[len(ra)-maxLen:]
+
+	pi := make([]int, maxLen)
+	for i, j := 1, 0; i < maxLen; i++ {
+		for j > 0 && pat[i] != pat[j] {
+			j = pi[j-1]
+		}
+		if pat[i] == pat[j] {
+			j++
+		}
+		pi[i] = j
+	}
+
+	j := 0
+	for i := 0; i < maxLen; i++ {
+		for j > 0 && txt[i] != pat[j] {
+			j = pi[j-1]
+		}
+		if txt[i] == pat[j] {
+			j++
+		}
+	}
+	if j == 0 {
+		return false
+	}
+	if j < minSuffixPrefixOverlapRunes && j < len(ra) && j < len(rb) {
+		return false
+	}
+	overlap := string(pat[:j])
+	return strings.HasSuffix(a, overlap) && strings.HasPrefix(b, overlap)
 }

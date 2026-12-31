@@ -32,6 +32,16 @@ var providerKinds = map[string]struct{}{
 	ProviderKindOllama:           {},
 }
 
+var validRerankProtocols = map[string]struct{}{
+	"":          {},
+	"auto":      {},
+	"standard":  {},
+	"cohere_v2": {},
+	"cohere_v1": {},
+	"tei":       {},
+	"dashscope": {},
+}
+
 // SecretCipher protects stored provider API keys. It is the same keyring the
 // connector credentials use; the registry never sees the key material.
 type SecretCipher interface {
@@ -51,16 +61,17 @@ type Actor struct {
 // Provider is the tenant-visible view of a provider. The API key is never part
 // of it; APIKeySet only reports whether one is stored.
 type Provider struct {
-	ID        string         `json:"id"`
-	Name      string         `json:"name"`
-	Kind      string         `json:"kind"`
-	BaseURL   string         `json:"baseUrl"`
-	APIKeySet bool           `json:"apiKeySet"`
-	HealthURL string         `json:"healthUrl"`
-	Enabled   bool           `json:"enabled"`
-	CreatedAt time.Time      `json:"createdAt"`
-	UpdatedAt time.Time      `json:"updatedAt"`
-	Models    []CatalogEntry `json:"models"`
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	Kind           string         `json:"kind"`
+	BaseURL        string         `json:"baseUrl"`
+	APIKeySet      bool           `json:"apiKeySet"`
+	HealthURL      string         `json:"healthUrl"`
+	RerankProtocol string         `json:"rerankProtocol,omitempty"`
+	Enabled        bool           `json:"enabled"`
+	CreatedAt      time.Time      `json:"createdAt"`
+	UpdatedAt      time.Time      `json:"updatedAt"`
+	Models         []CatalogEntry `json:"models"`
 }
 
 // CatalogEntry is one routable model. Capability and dimension are validated
@@ -82,15 +93,16 @@ type CatalogEntry struct {
 // ProviderRoute is the resolved connection for one model. APIKey is decrypted
 // only for the composition root, which builds the adapter per provider.
 type ProviderRoute struct {
-	ProviderID string
-	Kind       string
-	BaseURL    string
-	APIKey     string
-	HealthURL  string
-	Model      string
-	Version    string
-	Dimension  int
-	Capability model.Capability
+	ProviderID     string
+	Kind           string
+	BaseURL        string
+	APIKey         string
+	HealthURL      string
+	RerankProtocol string
+	Model          string
+	Version        string
+	Dimension      int
+	Capability     model.Capability
 	// SupportsTools is true only for chat entries that accept function schemas.
 	SupportsTools bool
 	// SupportsVision is true only for chat entries that accept image parts.
@@ -103,13 +115,14 @@ type ProviderRoute struct {
 // ProviderInput is the whole-provider write shape. Models replace the entry
 // list; a nil APIKey keeps the stored credential, an empty string clears it.
 type ProviderInput struct {
-	Name      string
-	Kind      string
-	BaseURL   string
-	APIKey    *string
-	HealthURL string
-	Enabled   *bool
-	Models    []CatalogEntryInput
+	Name           string
+	Kind           string
+	BaseURL        string
+	APIKey         *string
+	HealthURL      string
+	RerankProtocol string
+	Enabled        *bool
+	Models         []CatalogEntryInput
 }
 
 type CatalogEntryInput struct {
@@ -260,8 +273,8 @@ func (r *Registry) CreateProvider(ctx context.Context, tenantID string, actor Ac
 	}
 	row := models.ModelProvider{
 		ID: id, TenantID: tenantID, Name: normalized.Name, Kind: normalized.Kind,
-		BaseURL: normalized.BaseURL, HealthURL: normalized.HealthURL, Enabled: enabled,
-		CreatedAt: r.now().UTC(), UpdatedAt: r.now().UTC(),
+		BaseURL: normalized.BaseURL, HealthURL: normalized.HealthURL, RerankProtocol: normalized.RerankProtocol,
+		Enabled: enabled, CreatedAt: r.now().UTC(), UpdatedAt: r.now().UTC(),
 	}
 	if keyCipher != nil {
 		row.APIKeyCipher = *keyCipher
@@ -318,6 +331,7 @@ func (r *Registry) UpdateProvider(ctx context.Context, tenantID string, actor Ac
 	current.Kind = normalized.Kind
 	current.BaseURL = normalized.BaseURL
 	current.HealthURL = normalized.HealthURL
+	current.RerankProtocol = normalized.RerankProtocol
 	current.Enabled = enabled
 	current.UpdatedAt = now
 	if keyCipher != nil {
@@ -517,6 +531,10 @@ func (r *Registry) normalizeProviderInput(ctx context.Context, tenantID string, 
 	normalized.Kind = strings.ToLower(strings.TrimSpace(input.Kind))
 	if _, ok := providerKinds[normalized.Kind]; !ok {
 		return ProviderInput{}, false, nil, nil, apperror.Invalidf("unsupported provider kind %q", input.Kind)
+	}
+	normalized.RerankProtocol = strings.ToLower(strings.TrimSpace(input.RerankProtocol))
+	if _, ok := validRerankProtocols[normalized.RerankProtocol]; !ok {
+		return ProviderInput{}, false, nil, nil, apperror.Invalidf("unsupported rerank protocol %q", input.RerankProtocol)
 	}
 	baseURL, err := normalizeEndpoint(input.BaseURL)
 	if err != nil {
@@ -725,7 +743,8 @@ func providerView(row models.ModelProvider, entries []CatalogEntry) Provider {
 	return Provider{
 		ID: row.ID, Name: row.Name, Kind: row.Kind, BaseURL: row.BaseURL,
 		APIKeySet: strings.TrimSpace(row.APIKeyCipher) != "", HealthURL: row.HealthURL,
-		Enabled: row.Enabled, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, Models: entries,
+		RerankProtocol: row.RerankProtocol, Enabled: row.Enabled, CreatedAt: row.CreatedAt,
+		UpdatedAt: row.UpdatedAt, Models: entries,
 	}
 }
 

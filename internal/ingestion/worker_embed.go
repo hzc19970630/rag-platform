@@ -349,7 +349,14 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 		if strings.TrimSpace(version.IndexMode) != "" {
 			docUpdates["index_mode"] = version.IndexMode
 		}
-		if hasPriorLatest && version.SourceObjectKey != "" && version.SourceObjectKey != priorLatest.SourceObjectKey {
+		if strings.TrimSpace(version.Filename) != "" {
+			docUpdates["filename"] = version.Filename
+			if strings.TrimSpace(version.MimeType) != "" {
+				docUpdates["mime_type"] = version.MimeType
+			} else if newMime := w.mimeForFilename(version.Filename); newMime != "" {
+				docUpdates["mime_type"] = newMime
+			}
+		} else if hasPriorLatest && version.SourceObjectKey != "" && version.SourceObjectKey != priorLatest.SourceObjectKey {
 			newName := filenameFromKey(version.SourceObjectKey)
 			oldName := filenameFromKey(priorLatest.SourceObjectKey)
 			if newName != "" && newName != oldName {

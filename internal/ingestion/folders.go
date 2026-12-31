@@ -27,6 +27,11 @@ const (
 	folderIndexRefreshTimeout     = 2 * time.Minute
 )
 
+var (
+	folderPrefixUpdateMaxAttempts = 3
+	folderPrefixUpdateBaseBackoff = 25 * time.Millisecond
+)
+
 type folderPathPrefixUpdater interface {
 	UpdateFolderPathPrefix(ctx context.Context, tenantID, knowledgeBaseID, oldPrefix, newPrefix string) error
 }
@@ -272,17 +277,39 @@ func (s *Service) refreshMovedFolderIndex(ctx context.Context, tenantID, knowled
 		return
 	}
 	if updater, ok := s.index.(folderPathPrefixUpdater); ok {
-		if err := updater.UpdateFolderPathPrefix(tenantdb.WithTenant(ctx, tenantID), tenantID, knowledgeBaseID, oldPath, newPath); err == nil {
-			return
-		} else {
-			slog.Warn("folder_move_prefix_index_update_failed_falling_back",
-				"tenant_id", tenantID,
-				"knowledge_base_id", knowledgeBaseID,
-				"old_path", oldPath,
-				"new_path", newPath,
-				"error", err,
-			)
+		updateCtx := tenantdb.WithTenant(ctx, tenantID)
+		maxAttempts := max(1, folderPrefixUpdateMaxAttempts)
+		attempts := 0
+		var lastErr error
+	retryLoop:
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			attempts = attempt
+			if err := updater.UpdateFolderPathPrefix(updateCtx, tenantID, knowledgeBaseID, oldPath, newPath); err == nil {
+				return
+			} else {
+				lastErr = err
+			}
+			if attempt < maxAttempts {
+				backoff := folderPrefixUpdateBaseBackoff << (attempt - 1)
+				if backoff > 0 {
+					timer := time.NewTimer(backoff)
+					select {
+					case <-updateCtx.Done():
+						timer.Stop()
+						break retryLoop
+					case <-timer.C:
+					}
+				}
+			}
 		}
+		slog.Warn("folder_move_prefix_index_update_failed_falling_back",
+			"tenant_id", tenantID,
+			"knowledge_base_id", knowledgeBaseID,
+			"old_path", oldPath,
+			"new_path", newPath,
+			"attempts", attempts,
+			"error", lastErr,
+		)
 	}
 	db := tenantdb.FromContext(ctx, s.db)
 	var folderIDs []string

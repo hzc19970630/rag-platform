@@ -153,20 +153,20 @@ func TestSyncAndAsyncStreamingNeverPersistRejectedOrUnauthorizedDeltas(t *testin
 			if err := db.Create(&models.KnowledgeBaseMember{KnowledgeBaseID: "kb-a", UserID: "user-b", Role: "viewer"}).Error; err != nil {
 				t.Fatalf("seed kb member: %v", err)
 			}
-			if err := db.Create(&models.Document{
+			if err := db.Save(&models.Document{
 				ID: "doc-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: "user-a",
 				Filename: "secret.md", MimeType: "text/markdown", Status: "EVIDENCE_READY",
 				LatestVersionID: "ver-1", SourceACLEnforced: true,
 			}).Error; err != nil {
 				t.Fatalf("seed doc: %v", err)
 			}
-			if err := db.Create(&models.DocumentVersion{
+			if err := db.Save(&models.DocumentVersion{
 				ID: "ver-1", DocumentID: "doc-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
 				Version: 1, ContentHash: "h1", SourceObjectKey: "obj/1", Status: "EVIDENCE_READY",
 			}).Error; err != nil {
 				t.Fatalf("seed doc version: %v", err)
 			}
-			if err := db.Create(&models.Chunk{
+			if err := db.Save(&models.Chunk{
 				ID: "chunk-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", DocumentVersionID: "ver-1",
 				Ordinal: 1, Content: "The answer is 42.", ContentHash: "hc1", Status: "EVIDENCE_READY",
 			}).Error; err != nil {

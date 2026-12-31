@@ -379,3 +379,56 @@ func TestAdminctlResetMFAAndStatusMFAEnabled(t *testing.T) {
 		t.Fatalf("expected mfa_enabled=false in status output after reset, got %q", out.String())
 	}
 }
+
+func TestAdminctlProductionValidationRequiresAuditKey(t *testing.T) {
+	baseEnv := map[string]string{
+		"APP_ENV":            "production",
+		"TENANT_RLS_MODE":    "enforce",
+		"DATABASE_URL":       "postgres://rag_app:app-secret@localhost:5432/rag",
+		"ADMIN_DATABASE_URL": "postgres://rag_platform:owner-secret@localhost:5432/rag",
+	}
+	lookup := func(env map[string]string) config.Lookup {
+		return func(key string) (string, bool) {
+			v, ok := env[key]
+			return v, ok
+		}
+	}
+	if err := config.LoadFrom(lookup(baseEnv)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "AUDIT_HMAC_KEY") {
+		t.Fatalf("production adminctl without audit key must fail closed, got %v", err)
+	}
+	// CRYPTO_SM2_PRIVATE_KEY alone must NOT bypass AUDIT_HMAC_KEY in production.
+	_, sm2PrivHex, sm2PubHex, err := cryptoagile.GenerateSM2KeyPair()
+	if err != nil {
+		t.Fatalf("GenerateSM2KeyPair: %v", err)
+	}
+	for _, profile := range []string{"standard", "sm"} {
+		sm2Only := map[string]string{}
+		for k, v := range baseEnv {
+			sm2Only[k] = v
+		}
+		sm2Only["CRYPTO_PROFILE"] = profile
+		sm2Only["CRYPTO_SM2_PRIVATE_KEY"] = sm2PrivHex
+		sm2Only["CRYPTO_SM2_PUBLIC_KEY"] = sm2PubHex
+		if err := config.LoadFrom(lookup(sm2Only)).Validate("adminctl"); err == nil || !strings.Contains(err.Error(), "AUDIT_HMAC_KEY") {
+			t.Fatalf("production adminctl (%s) with only CRYPTO_SM2_PRIVATE_KEY must fail closed, got %v", profile, err)
+		}
+	}
+	withHMAC := map[string]string{}
+	for k, v := range baseEnv {
+		withHMAC[k] = v
+	}
+	withHMAC["AUDIT_HMAC_KEY"] = "prod-audit-hmac-secret-2026"
+	if err := config.LoadFrom(lookup(withHMAC)).Validate("adminctl"); err != nil {
+		t.Fatalf("production adminctl with AUDIT_HMAC_KEY rejected: %v", err)
+	}
+	withSMAndHMAC := map[string]string{}
+	for k, v := range withHMAC {
+		withSMAndHMAC[k] = v
+	}
+	withSMAndHMAC["CRYPTO_PROFILE"] = "sm"
+	withSMAndHMAC["CRYPTO_SM2_PRIVATE_KEY"] = sm2PrivHex
+	withSMAndHMAC["CRYPTO_SM2_PUBLIC_KEY"] = sm2PubHex
+	if err := config.LoadFrom(lookup(withSMAndHMAC)).Validate("adminctl"); err != nil {
+		t.Fatalf("production adminctl (sm) with SM2 + AUDIT_HMAC_KEY rejected: %v", err)
+	}
+}

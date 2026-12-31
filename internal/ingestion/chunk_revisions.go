@@ -414,6 +414,24 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 	)
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		blockedHold = nil
+		// Lock knowledge_bases FOR SHARE before locking documents/versions/chunks
+		// (matching global lock order: knowledge_bases -> documents -> document_versions
+		// -> chunks) so concurrent embedding migration cutovers cannot swap the KB
+		// binding between validation and vector persistence.
+		if modelName != "" {
+			kbQuery := tenantdb.MustScoped(tx, principal.TenantID).Select("embedding_model, embedding_dimension")
+			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
+				kbQuery = kbQuery.Clauses(clause.Locking{Strength: "SHARE"})
+			}
+			var kb models.KnowledgeBase
+			if err := kbQuery.First(&kb, "id = ?", target.document.KnowledgeBaseID).Error; err != nil {
+				if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return fmt.Errorf("lock knowledge base embedding binding: %w", err)
+				}
+			} else if s.embeddings != nil && ((kb.EmbeddingModel != "" && kb.EmbeddingModel != modelName) || (kb.EmbeddingDimension > 0 && len(vector) > 0 && kb.EmbeddingDimension != len(vector))) {
+				return fmt.Errorf("%w: knowledge base embedding model changed concurrently", apperror.ErrConflict)
+			}
+		}
 		doc, lockErr := lockDocumentForUpdate(tx, principal.TenantID, target.document.ID)
 		if lockErr != nil {
 			if errors.Is(lockErr, gorm.ErrRecordNotFound) {
@@ -447,12 +465,6 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 		}
 		if !writable {
 			return apperror.ErrNotReady
-		}
-		if modelName != "" && s.embeddings != nil {
-			var kb models.KnowledgeBase
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Select("embedding_model").First(&kb, "id = ?", doc.KnowledgeBaseID).Error; err == nil && kb.EmbeddingModel != "" && kb.EmbeddingModel != modelName {
-				return fmt.Errorf("%w: knowledge base embedding model changed concurrently", apperror.ErrConflict)
-			}
 		}
 		chunkQuery := tenantdb.MustScoped(tx, principal.TenantID)
 		if tx.Dialector.Name() == "postgres" {

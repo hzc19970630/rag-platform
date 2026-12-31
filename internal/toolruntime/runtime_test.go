@@ -10,6 +10,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/agenttools/builtin"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
+	"github.com/hzc19970630/rag-platform/internal/status"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -33,7 +34,7 @@ func TestRuntimeEnabledEnforcesFolderScopesForAutoTableQA(t *testing.T) {
 	fldAllowed := "fld-allowed"
 	if err := db.Create(&models.Document{
 		ID: "doc-1", TenantID: "t1", KnowledgeBaseID: "kb-auto", OwnerID: "u1",
-		Filename: "budget.xlsx", MimeType: "text/csv", LatestVersionID: "ver-1", FolderID: fldAllowed,
+		Filename: "budget.xlsx", MimeType: "text/csv", Status: status.EvidenceReady, LatestVersionID: "ver-1", FolderID: fldAllowed,
 		CreatedAt: now, UpdatedAt: now,
 	}).Error; err != nil {
 		t.Fatalf("seed doc: %v", err)
@@ -118,7 +119,7 @@ func TestRuntimeEnabledEnforcesSourceACLForAutoTableQA(t *testing.T) {
 	}
 	if err := db.Create(&models.Document{
 		ID: "doc-acl", TenantID: "t1", KnowledgeBaseID: "kb-acl", OwnerID: "u1",
-		Filename: "restricted-budget.xlsx", MimeType: "text/csv", LatestVersionID: "ver-1",
+		Filename: "restricted-budget.xlsx", MimeType: "text/csv", Status: status.EvidenceReady, LatestVersionID: "ver-1",
 		SourceACLEnforced: true, CreatedAt: now, UpdatedAt: now,
 	}).Error; err != nil {
 		t.Fatalf("seed doc: %v", err)
@@ -176,5 +177,48 @@ func TestRuntimeEnabledEnforcesSourceACLForAutoTableQA(t *testing.T) {
 	}
 	if !rt.Enabled(ctx, adminScope, "kb-acl") {
 		t.Fatal("admin with BypassSourceACL should enable auto table tools")
+	}
+}
+
+func TestRuntimeEnabledIgnoresQuarantinedAndArchivedDocumentTableAssets(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.KnowledgeBase{}, &models.Document{}, &models.TableAsset{}); err != nil {
+		t.Fatalf("migrate tables: %v", err)
+	}
+	now := time.Now().UTC()
+	if err := db.Create(&models.KnowledgeBase{
+		ID: "kb-q", TenantID: "t1", OwnerID: "u1", Name: "Quarantine KB", ACLVersion: 1, TableQAEnabled: "auto", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed kb: %v", err)
+	}
+	for _, doc := range []models.Document{
+		{ID: "doc-quar", TenantID: "t1", KnowledgeBaseID: "kb-q", OwnerID: "u1", Filename: "q.xlsx", Status: "QUARANTINED", LatestVersionID: "v-quar", CreatedAt: now, UpdatedAt: now},
+		{ID: "doc-arch", TenantID: "t1", KnowledgeBaseID: "kb-q", OwnerID: "u1", Filename: "a.xlsx", Status: "ARCHIVED", LatestVersionID: "v-arch", CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := db.Create(&doc).Error; err != nil {
+			t.Fatalf("seed doc %s: %v", doc.ID, err)
+		}
+		if err := db.Create(&models.TableAsset{
+			ID: "tbl-" + doc.ID, TenantID: "t1", KnowledgeBaseID: "kb-q", DocumentID: doc.ID, DocumentVersionID: doc.LatestVersionID,
+			Sheet: "Sheet1", Header: `["a"]`, RowCount: 1, ColumnCount: 1, MaterializeStatus: "READY", CreatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed asset %s: %v", doc.ID, err)
+		}
+	}
+
+	reg := agenttools.NewRegistry()
+	if err := reg.Register(agenttools.Tool{
+		Spec:    builtin.Specs()[0],
+		Version: "v1",
+		Execute: func(context.Context, agenttools.Call) (agenttools.Result, error) { return agenttools.Result{}, nil },
+	}); err != nil {
+		t.Fatalf("register tool: %v", err)
+	}
+	rt := New(db, reg, true)
+	if rt.Enabled(context.Background(), authz.AuthorizationScope{TenantID: "t1"}, "kb-q") {
+		t.Fatal("quarantined/archived documents must NOT enable auto table tools")
 	}
 }

@@ -185,6 +185,7 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
   }
 
   async function saveRetentionPolicy() {
+    if (!policies.isSuccess || policies.isError || savingPolicy) return;
     setSavingPolicy(true);
     try {
       await api("/retention-policies", jsonInit({
@@ -300,7 +301,14 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
       key: "actions",
       width: 160,
       render: (_, row) => row.status === "RELEASED" ? null : (
-        <Button size="small" icon={<UnlockOutlined />} onClick={() => setReleaseTarget(row)}>
+        <Button
+          size="small"
+          icon={<UnlockOutlined />}
+          onClick={() => {
+            setReleaseReason("");
+            setReleaseTarget(row);
+          }}
+        >
           {row.status === "RELEASE_PENDING" ? t("admin.legalHolds.approveRelease") : t("admin.legalHolds.release")}
         </Button>
       ),
@@ -398,77 +406,92 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
 
       <Card
         title={t("admin.legalHolds.retentionTitle")}
-        extra={<Button size="small" shape="round" type="primary" loading={savingPolicy} onClick={() => void saveRetentionPolicy()}>{t("admin.legalHolds.savePolicy")}</Button>}
+        extra={(
+          <Button
+            size="small"
+            shape="round"
+            type="primary"
+            loading={savingPolicy}
+            disabled={!policies.isSuccess || policies.isError || policies.isLoading}
+            onClick={() => void saveRetentionPolicy()}
+          >
+            {t("admin.legalHolds.savePolicy")}
+          </Button>
+        )}
       >
         <Typography.Paragraph type="secondary">{t("admin.legalHolds.retentionDescription")}</Typography.Paragraph>
-        <Flex gap={16} wrap>
-          <label className="field-label" style={{ minWidth: 220 }}>
-            {t("admin.legalHolds.retentionScopeLabel")}
-            <Select
-              value={policyKbId}
-              style={{ width: "100%" }}
-              options={[
-                { value: "", label: t("admin.legalHolds.retentionTenantDefault") },
-                ...kbOptions,
-              ]}
-              onChange={(nextKbId) => {
-                policyDirtyRef.current = false;
-                setPolicyKbId(nextKbId);
-              }}
-            />
-          </label>
-          <label className="field-label" style={{ minWidth: 200 }}>
-            {t("admin.legalHolds.retentionDaysLabel")}
-            <InputNumber
-              style={{ width: "100%" }}
-              min={0}
-              max={36500}
-              value={retentionDays}
-              onChange={(v) => {
-                policyDirtyRef.current = true;
-                setRetentionDays(typeof v === "number" ? v : 0);
-              }}
-            />
-          </label>
-          <label className="field-label" style={{ minWidth: 200 }}>
-            {t("admin.legalHolds.autoExpireDaysLabel")}
-            <InputNumber
-              style={{ width: "100%" }}
-              min={0}
-              max={36500}
-              value={autoExpireDays}
-              onChange={(v) => {
-                policyDirtyRef.current = true;
-                setAutoExpireDays(typeof v === "number" ? v : 0);
-              }}
-            />
-          </label>
-          <label className="field-label" style={{ minWidth: 260 }}>
-            {t("admin.legalHolds.expiryActionLabel")}
-            <Select
-              value={expiryAction}
-              style={{ width: "100%" }}
-              options={[
-                { value: "delete", label: t("admin.legalHolds.expiryDelete") },
-                { value: "keep_metadata_only", label: t("admin.legalHolds.expiryKeepMetadata") },
-              ]}
-              onChange={(v) => {
-                policyDirtyRef.current = true;
-                setExpiryAction(v);
-              }}
-            />
-          </label>
-          <Flex align="center" gap={8} style={{ paddingTop: 22 }}>
-            <Switch
-              checked={policyDualControl}
-              onChange={(checked) => {
-                policyDirtyRef.current = true;
-                setPolicyDualControl(checked);
-              }}
-            />
-            <Typography.Text>{t("admin.legalHolds.dualControlLabel")}</Typography.Text>
+        {policies.isLoading && <LoadingBlock />}
+        {policies.error && <QueryFallback error={policies.error} retry={() => void policies.refetch()} />}
+        {policies.data && (
+          <Flex gap={16} wrap>
+            <label className="field-label" style={{ minWidth: 220 }}>
+              {t("admin.legalHolds.retentionScopeLabel")}
+              <Select
+                value={policyKbId}
+                style={{ width: "100%" }}
+                options={[
+                  { value: "", label: t("admin.legalHolds.retentionTenantDefault") },
+                  ...kbOptions,
+                ]}
+                onChange={(nextKbId) => {
+                  policyDirtyRef.current = false;
+                  setPolicyKbId(nextKbId);
+                }}
+              />
+            </label>
+            <label className="field-label" style={{ minWidth: 200 }}>
+              {t("admin.legalHolds.retentionDaysLabel")}
+              <InputNumber
+                style={{ width: "100%" }}
+                min={0}
+                max={36500}
+                value={retentionDays}
+                onChange={(v) => {
+                  policyDirtyRef.current = true;
+                  setRetentionDays(typeof v === "number" ? v : 0);
+                }}
+              />
+            </label>
+            <label className="field-label" style={{ minWidth: 200 }}>
+              {t("admin.legalHolds.autoExpireDaysLabel")}
+              <InputNumber
+                style={{ width: "100%" }}
+                min={0}
+                max={36500}
+                value={autoExpireDays}
+                onChange={(v) => {
+                  policyDirtyRef.current = true;
+                  setAutoExpireDays(typeof v === "number" ? v : 0);
+                }}
+              />
+            </label>
+            <label className="field-label" style={{ minWidth: 260 }}>
+              {t("admin.legalHolds.expiryActionLabel")}
+              <Select
+                value={expiryAction}
+                style={{ width: "100%" }}
+                options={[
+                  { value: "delete", label: t("admin.legalHolds.expiryDelete") },
+                  { value: "keep_metadata_only", label: t("admin.legalHolds.expiryKeepMetadata") },
+                ]}
+                onChange={(v) => {
+                  policyDirtyRef.current = true;
+                  setExpiryAction(v);
+                }}
+              />
+            </label>
+            <Flex align="center" gap={8} style={{ paddingTop: 22 }}>
+              <Switch
+                checked={policyDualControl}
+                onChange={(checked) => {
+                  policyDirtyRef.current = true;
+                  setPolicyDualControl(checked);
+                }}
+              />
+              <Typography.Text>{t("admin.legalHolds.dualControlLabel")}</Typography.Text>
+            </Flex>
           </Flex>
-        </Flex>
+        )}
       </Card>
 
       <Card
@@ -513,7 +536,10 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
               value={scopeType}
               style={{ width: "100%" }}
               options={LEGAL_HOLD_SCOPE_VALUES.map((val) => ({ value: val, label: legalHoldScopeLabel(t, val) }))}
-              onChange={(val) => setScopeType(val)}
+              onChange={(val) => {
+                setScopeType(val);
+                setScopeId("");
+              }}
             />
           </label>
           {scopeType !== "tenant" && (
@@ -556,7 +582,10 @@ export function LegalHoldsTab({ active }: { active: boolean }) {
         okText={releaseTarget?.status === "RELEASE_PENDING" ? t("admin.legalHolds.approveRelease") : t("admin.legalHolds.release")}
         cancelText={t("common.cancel")}
         confirmLoading={releasing}
-        onCancel={() => setReleaseTarget(null)}
+        onCancel={() => {
+          setReleaseTarget(null);
+          setReleaseReason("");
+        }}
         onOk={() => void releaseHold()}
         okButtonProps={{ danger: true, disabled: !releaseReason.trim() }}
       >

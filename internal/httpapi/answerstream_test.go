@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -702,5 +703,383 @@ func TestTailAnswerStreamRequeuedAttemptSkipsAttempt1StaleTerminalEvents(t *test
 		if !strings.Contains(body, want) {
 			t.Fatalf("requeued tail missing Attempt 2 event %q: %q", want, body)
 		}
+	}
+}
+
+func TestTailAnswerStreamReconcilesLateSubscribeMissedPrefixAndDisjointDeltas(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("late subscribe missed prefix emits remaining trailing delta after overlap", func(t *testing.T) {
+		db, service := tailFixture(t)
+		addr, stopBroker := startFakeLiveDeltaRedis(t)
+		defer stopBroker()
+
+		pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+		defer pubClient.Close()
+		subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+		defer subClient.Close()
+		service.SetCancelClient(subClient)
+
+		if err := db.Create(&models.StreamEvent{
+			RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a",
+			Sequence: 1, EventType: conversation.EventStatus, Payload: `{"state":"GENERATING"}`,
+		}).Error; err != nil {
+			t.Fatalf("seed status: %v", err)
+		}
+
+		recorder := newLockedRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		stream := newSSEStream(c)
+		cfg := config.Config{Answer: config.AnswerConfig{PollIntervalMS: 20, TailTimeoutSec: 5}}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tailAnswerStream(context.Background(), service, authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "req-tail", 0, true, cfg, stream, nil)
+			stream.finish()
+		}()
+
+		// Simulate late Pub/Sub subscription that missed "Hello ", received ONLY "world ",
+		// and missed the trailing "[1].".
+		deltaChannel := "rag:answer:delta:tenant-a:req-tail"
+		published := false
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			n, err := pubClient.Publish(context.Background(), deltaChannel, `{"delta":"world "}`).Result()
+			if err == nil && n > 0 {
+				published = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !published {
+			t.Fatal("tailAnswerStream did not subscribe to live delta channel")
+		}
+		waitLive := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitLive) {
+			if strings.Contains(recorder.String(), `"delta":"world "`) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// DB persists full deltas: "Hello ", "world ", "[1].".
+		dbEvents := []models.StreamEvent{
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 2, EventType: conversation.EventDelta, Payload: `{"delta":"Hello "}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 3, EventType: conversation.EventDelta, Payload: `{"delta":"world "}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 4, EventType: conversation.EventDelta, Payload: `{"delta":"[1]."}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 5, EventType: conversation.EventAnswer, Payload: `{"content":"Hello world [1]."}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 6, EventType: conversation.EventComplete, Payload: `{"status":"COMPLETED"}`},
+		}
+		if err := db.Create(&dbEvents).Error; err != nil {
+			t.Fatalf("seed db events: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("tailAnswerStream did not finish")
+		}
+
+		body := recorder.String()
+		if !strings.Contains(body, `"delta":"[1]."`) {
+			t.Fatalf("late-subscribe dropped trailing delta [1].: %q", body)
+		}
+		if strings.Count(body, `"delta":"world "`) != 1 {
+			t.Fatalf("world delta duplicated: %q", body)
+		}
+		if strings.Contains(body, `"delta":"Hello "`) {
+			t.Fatalf("missed prefix must not be appended out-of-order after live middle chunk: %q", body)
+		}
+	})
+
+	t.Run("disjoint live delta flushes durable DB deltas before EventAnswer", func(t *testing.T) {
+		db, service := tailFixture(t)
+		addr, stopBroker := startFakeLiveDeltaRedis(t)
+		defer stopBroker()
+
+		pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+		defer pubClient.Close()
+		subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+		defer subClient.Close()
+		service.SetCancelClient(subClient)
+
+		if err := db.Create(&models.StreamEvent{
+			RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a",
+			Sequence: 1, EventType: conversation.EventStatus, Payload: `{"state":"GENERATING"}`,
+		}).Error; err != nil {
+			t.Fatalf("seed status: %v", err)
+		}
+
+		recorder := newLockedRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		stream := newSSEStream(c)
+		cfg := config.Config{Answer: config.AnswerConfig{PollIntervalMS: 20, TailTimeoutSec: 5}}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tailAnswerStream(context.Background(), service, authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "req-tail", 0, true, cfg, stream, nil)
+			stream.finish()
+		}()
+
+		deltaChannel := "rag:answer:delta:tenant-a:req-tail"
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			n, err := pubClient.Publish(context.Background(), deltaChannel, `{"delta":"provisional-attempt-1"}`).Result()
+			if err == nil && n > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		waitLive := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitLive) {
+			if strings.Contains(recorder.String(), "provisional-attempt-1") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		dbEvents := []models.StreamEvent{
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 2, EventType: conversation.EventDelta, Payload: `{"delta":"Authoritative final [1]."}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 3, EventType: conversation.EventAnswer, Payload: `{"content":"Authoritative final [1]."}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 4, EventType: conversation.EventComplete, Payload: `{"status":"COMPLETED"}`},
+		}
+		if err := db.Create(&dbEvents).Error; err != nil {
+			t.Fatalf("seed db events: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("tailAnswerStream did not finish")
+		}
+
+		body := recorder.String()
+		if !strings.Contains(body, `"delta":"Authoritative final [1]."`) {
+			t.Fatalf("disjoint DB delta was silently dropped: %q", body)
+		}
+	})
+
+	t.Run("disjoint DB delta sharing 1-byte suffix-prefix coincidence is not dropped", func(t *testing.T) {
+		db, service := tailFixture(t)
+		addr, stopBroker := startFakeLiveDeltaRedis(t)
+		defer stopBroker()
+
+		pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+		defer pubClient.Close()
+		subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+		defer subClient.Close()
+		service.SetCancelClient(subClient)
+
+		if err := db.Create(&models.StreamEvent{
+			RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a",
+			Sequence: 1, EventType: conversation.EventStatus, Payload: `{"state":"GENERATING"}`,
+		}).Error; err != nil {
+			t.Fatalf("seed status: %v", err)
+		}
+
+		recorder := newLockedRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		stream := newSSEStream(c)
+		cfg := config.Config{Answer: config.AnswerConfig{PollIntervalMS: 20, TailTimeoutSec: 5}}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tailAnswerStream(context.Background(), service, authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "req-tail", 0, true, cfg, stream, nil)
+			stream.finish()
+		}()
+
+		deltaChannel := "rag:answer:delta:tenant-a:req-tail"
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			n, err := pubClient.Publish(context.Background(), deltaChannel, `{"delta":"provisional-attempt-1"}`).Result()
+			if err == nil && n > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		waitLive := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitLive) {
+			if strings.Contains(recorder.String(), "provisional-attempt-1") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// "The answer is top" ends with 'p' and "provisional-attempt-1" starts with 'p'.
+		// A 1-byte coincidence must NEVER suppress the authoritative DB delta.
+		dbEvents := []models.StreamEvent{
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 2, EventType: conversation.EventDelta, Payload: `{"delta":"The answer is top"}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 3, EventType: conversation.EventAnswer, Payload: `{"content":"The answer is top"}`},
+			{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 4, EventType: conversation.EventComplete, Payload: `{"status":"COMPLETED"}`},
+		}
+		if err := db.Create(&dbEvents).Error; err != nil {
+			t.Fatalf("seed db events: %v", err)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("tailAnswerStream did not finish")
+		}
+
+		body := recorder.String()
+		if !strings.Contains(body, `"delta":"The answer is top"`) {
+			t.Fatalf("disjoint DB delta with 1-byte suffix/prefix coincidence was dropped: %q", body)
+		}
+	})
+}
+
+func extractSSEDeltas(t *testing.T, body string) []string {
+	t.Helper()
+	var deltas []string
+	for _, block := range strings.Split(body, "\n\n") {
+		var evType, dataLine string
+		for _, line := range strings.Split(block, "\n") {
+			if strings.HasPrefix(line, "event: ") {
+				evType = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+			} else if strings.HasPrefix(line, "data: ") {
+				dataLine = strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			}
+		}
+		if evType != conversation.EventDelta || dataLine == "" {
+			continue
+		}
+		var envelope struct {
+			Data struct {
+				Delta string `json:"delta"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(dataLine), &envelope); err != nil {
+			t.Fatalf("unmarshal delta payload %q: %v", dataLine, err)
+		}
+		deltas = append(deltas, envelope.Data.Delta)
+	}
+	return deltas
+}
+
+func TestTailAnswerStreamInterleavedLiveAndDBCatchUpNoDuplication(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, service := tailFixture(t)
+	addr, stopBroker := startFakeLiveDeltaRedis(t)
+	defer stopBroker()
+
+	pubClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer pubClient.Close()
+	subClient := redis.NewUniversalClient(&redis.UniversalOptions{Addrs: []string{addr}})
+	defer subClient.Close()
+	service.SetCancelClient(subClient)
+
+	if err := db.Create(&models.StreamEvent{
+		RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a",
+		Sequence: 1, EventType: conversation.EventStatus, Payload: `{"state":"GENERATING"}`,
+	}).Error; err != nil {
+		t.Fatalf("seed status: %v", err)
+	}
+
+	recorder := newLockedRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	stream := newSSEStream(c)
+	cfg := config.Config{Answer: config.AnswerConfig{PollIntervalMS: 10, TailTimeoutSec: 5}}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tailAnswerStream(context.Background(), service, authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"}, "req-tail", 0, true, cfg, stream, nil)
+		stream.finish()
+	}()
+
+	waitFor := func(substr, desc string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(recorder.String(), substr) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s (%q); body=%q", desc, substr, recorder.String())
+	}
+
+	// Step 1: Publish live chunk 1 over Redis and wait for it to stream.
+	deltaChannel := "rag:answer:delta:tenant-a:req-tail"
+	publishedFirst := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		n, err := pubClient.Publish(context.Background(), deltaChannel, `{"delta":"Chunk1 "}`).Result()
+		if err == nil && n > 0 {
+			publishedFirst = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !publishedFirst {
+		t.Fatal("tailAnswerStream did not subscribe to Redis live delta channel")
+	}
+	waitFor(`"delta":"Chunk1 "`, "live chunk 1")
+
+	// Step 2: Persist DB chunk 1 + a thinking marker so we can deterministically
+	// observe that DB chunk 1 has been polled (len(dbAll) == len(liveAll)).
+	if err := db.Create(&[]models.StreamEvent{
+		{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 2, EventType: conversation.EventDelta, Payload: `{"delta":"Chunk1 "}`},
+		{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 3, EventType: conversation.EventThinking, Payload: `{"injectionSuspected":false}`},
+	}).Error; err != nil {
+		t.Fatalf("seed db chunk 1: %v", err)
+	}
+	waitFor("id: req-tail:3", "DB poll after chunk 1")
+
+	// Step 3: Publish live chunk 2 over Redis and wait for it to stream live.
+	if err := pubClient.Publish(context.Background(), deltaChannel, `{"delta":"Chunk2 [1]."}`).Err(); err != nil {
+		t.Fatalf("publish live chunk 2: %v", err)
+	}
+	waitFor(`"delta":"Chunk2 [1]."`, "live chunk 2")
+
+	// Step 4: Persist DB chunk 2 + EventAnswer + EventComplete.
+	if err := db.Create(&[]models.StreamEvent{
+		{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 4, EventType: conversation.EventDelta, Payload: `{"delta":"Chunk2 [1]."}`},
+		{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 5, EventType: conversation.EventAnswer, Payload: `{"content":"Chunk1 Chunk2 [1]."}`},
+		{RequestID: "req-tail", TenantID: "tenant-a", UserID: "user-a", Sequence: 6, EventType: conversation.EventComplete, Payload: `{"status":"COMPLETED"}`},
+	}).Error; err != nil {
+		t.Fatalf("seed db chunk 2 + terminal events: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tailAnswerStream did not finish")
+	}
+
+	deltas := extractSSEDeltas(t, recorder.String())
+	if len(deltas) != 2 || deltas[0] != "Chunk1 " || deltas[1] != "Chunk2 [1]." {
+		t.Fatalf("interleaved live/DB catch-up emitted wrong deltas %#v, want [\"Chunk1 \", \"Chunk2 [1].\"]; body=%q", deltas, recorder.String())
+	}
+}
+
+func TestHasSuffixPrefixOverlapKMPAndUTF8Boundaries(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		{"empty_a", "", "provisional", false},
+		{"empty_b", "answer", "", false},
+		{"single_byte_coincidence_p", "The answer is top", "provisional-attempt-1", false},
+		{"short_partial_non_containment", "abcd", "cdef", false},
+		{"seven_runes_below_threshold", "prefix 1234567", "1234567 suffix", false},
+		{"eight_runes_meets_threshold", "prefix 12345678", "12345678 suffix", true},
+		{"exact_containment_short_a", "short", "short tail", true},
+		{"exact_containment_short_b", "head short", "short", true},
+		{"exact_equality_short", "hi", "hi", true},
+		{"utf8_cjk_seven_runes_below_threshold", "前缀一二三四五六七", "一二三四五六七后缀", false},
+		{"utf8_cjk_eight_runes_meets_threshold", "前缀一二三四五六七八", "一二三四五六七八后缀", true},
+		{"invalid_utf8_bytes_do_not_false_match", "abc\xfe\xfe\xfe\xfe\xfe\xfe\xfe\xfe", "\xff\xff\xff\xff\xff\xff\xff\xffdef", false},
+		{"large_disjoint_linear_time", strings.Repeat("a", 20000) + "b", "c" + strings.Repeat("a", 20000), false},
+		{"large_overlap_linear_time", strings.Repeat("a", 20000) + "bcdefghij", "bcdefghij" + strings.Repeat("z", 20000), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasSuffixPrefixOverlap(tc.a, tc.b); got != tc.want {
+				t.Fatalf("hasSuffixPrefixOverlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
 	}
 }

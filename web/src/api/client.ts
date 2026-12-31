@@ -1,3 +1,4 @@
+import i18n from "../i18n";
 import {
   apiErrorDetail,
   friendlyApiMessage,
@@ -105,6 +106,11 @@ function notifyAuthExpired(): void {
   }
 }
 
+// Auth/credential-confirmation endpoints whose 401 represents an invalid
+// password/TOTP/recovery code or an unauthenticated session lifecycle call,
+// so they must never trigger /auth/refresh (which would fail 403 during forced
+// password change / MFA setup, double-submit wrong credentials against rate
+// limits and audit logs, or invoke notifyAuthExpired()).
 const AUTH_NO_REFRESH_PATHS = new Set([
   "/auth/refresh",
   "/auth/ldap/login",
@@ -532,11 +538,12 @@ export function fetchDocumentPageImage(documentId: string, page: number, signal?
 
 // downloadDocument saves the original file instead of opening a tab. The preview
 // endpoint already enforces document permissions, so this adds no new surface.
-export function downloadDocument(documentId: string, filename: string): Promise<void> {
-  return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS }, async (timedInit) => {
+export function downloadDocument(documentId: string, filename: string, signal?: AbortSignal): Promise<void> {
+  return withDeadline({ timeoutMs: LONG_REQUEST_TIMEOUT_MS, signal }, async (timedInit) => {
     const response = await request(`/documents/${encodeURIComponent(documentId)}/preview`, timedInit);
     if (!response.ok) throw await toApiError(response);
     const blob = await response.blob();
+    if (signal?.aborted) return;
     const safeBlob = blob.slice(0, blob.size, "application/octet-stream");
     const url = URL.createObjectURL(safeBlob);
     const anchor = document.createElement("a");
@@ -707,12 +714,26 @@ async function readChunkWithIdleTimeout(
   }
 }
 
+function friendlyInvalidContentTypeMessage(): string {
+  const key = "errors.codes.invalid_content_type";
+  const translated = i18n.t(key);
+  return translated && translated !== key ? translated : friendlyApiMessage("invalid_content_type", "");
+}
+
 async function consumeSSE(
   response: Response,
   onEvent: (event: StreamEvent) => void,
   signal?: AbortSignal,
   idleTimeoutMs = SSE_IDLE_TIMEOUT_MS,
 ): Promise<void> {
+  const contentType = response.headers?.get("Content-Type") ?? "";
+  if (normalizeMimeType(contentType) !== "text/event-stream") {
+    await response.body?.cancel?.().catch(() => undefined);
+    const detail = contentType
+      ? `expected text/event-stream, got ${contentType}`
+      : "expected text/event-stream, got empty Content-Type";
+    throw new ApiError(response.status, friendlyInvalidContentTypeMessage(), "invalid_content_type", detail);
+  }
   const reader = response.body?.getReader();
   if (!reader) throw new Error(friendlyStreamUnsupportedMessage());
   const decoder = new TextDecoder();

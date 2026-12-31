@@ -139,6 +139,7 @@ func buildKeywordSearchers(cfg config.SearchConfig, db *gorm.DB, guard *egress.G
 	searchCfg := buildSearchBackendConfig(cfg, guard)
 	if searchCfg.Backend == search.BackendOpenSearch && db != nil {
 		searchCfg.OpenSearch.AllowedDocumentIDsFunc = newOpenSearchAllowedDocumentsFunc(db)
+		searchCfg.OpenSearch.KnowledgeACLVersionFunc = newOpenSearchKnowledgeACLVersionFunc(db)
 	}
 	keywordSearcher, err := search.NewKeywordSearcher(searchCfg, db)
 	if err != nil {
@@ -231,5 +232,40 @@ WHERE dsa.tenant_id = ?
 			return nil, fmt.Errorf("resolve opensearch allowed documents: %w", err)
 		}
 		return docIDs, nil
+	}
+}
+
+// newOpenSearchKnowledgeACLVersionFunc resolves the live knowledge_bases.acl_version
+// from PostgreSQL so OpenSearch wiki keyword search never returns stale ACL documents
+// or queries OpenSearch for missing/deleted knowledge bases.
+func newOpenSearchKnowledgeACLVersionFunc(db *gorm.DB) search.OpenSearchKnowledgeACLVersionFunc {
+	if db == nil {
+		return nil
+	}
+	return func(ctx context.Context, tenantID, kbID string) (int64, bool, error) {
+		tenantID = strings.TrimSpace(tenantID)
+		kbID = strings.TrimSpace(kbID)
+		if tenantID == "" || kbID == "" {
+			return 0, false, nil
+		}
+		var aclVersion int64
+		var found bool
+		if err := tenantdb.InTx(ctx, db, tenantID, func(tx *gorm.DB) error {
+			res := tx.Raw(
+				`SELECT COALESCE(acl_version, 0) FROM knowledge_bases WHERE tenant_id = ? AND id = ? LIMIT 1`,
+				tenantID, kbID,
+			).Scan(&aclVersion)
+			if res.Error != nil {
+				return res.Error
+			}
+			found = res.RowsAffected > 0
+			return nil
+		}); err != nil {
+			return 0, false, fmt.Errorf("resolve opensearch knowledge acl version: %w", err)
+		}
+		if !found {
+			return 0, false, nil
+		}
+		return aclVersion, true, nil
 	}
 }

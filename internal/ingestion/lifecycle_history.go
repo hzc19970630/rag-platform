@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
+	"github.com/hzc19970630/rag-platform/internal/contracts/formats"
 	"github.com/hzc19970630/rag-platform/internal/platform/observability"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
@@ -153,7 +155,15 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	stageKey := pipelineID + ":" + StageParse
 	pipeline := models.PipelineRun{ID: pipelineID, PipelineType: PipelineTypeEvidence, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, DocumentID: document.ID, DocumentVersionID: versionID, RequestID: "reparse:" + versionID, TraceID: "reparse:" + versionID, IdempotencyKey: idempotencyKey, Status: StatusStored}
 	stage := models.StageRun{PipelineRunID: pipelineID, Stage: StageParse, Status: StagePending, IdempotencyKey: stageKey}
-	version := models.DocumentVersion{ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, ContentHash: hash, SizeBytes: sizeBytes, SourceObjectKey: objectKey, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion, IndexMode: indexMode}
+	versionFilename := current.Filename
+	if versionFilename == "" {
+		versionFilename = document.Filename
+	}
+	versionMime := current.MimeType
+	if versionMime == "" {
+		versionMime = document.MimeType
+	}
+	version := models.DocumentVersion{ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID, ContentHash: hash, SizeBytes: sizeBytes, SourceObjectKey: objectKey, Filename: versionFilename, MimeType: versionMime, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion, IndexMode: indexMode}
 	var reused *models.PipelineRun
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
 		if err := lockTenantQuota(tx, principal.TenantID); err != nil {
@@ -248,10 +258,6 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 			if err := tx.Model(&models.Document{}).Where("tenant_id = ? AND id = ?", principal.TenantID, document.ID).Updates(docUpdates).Error; err != nil {
 				return err
 			}
-		} else if indexMode != "" {
-			if err := tx.Model(&models.Document{}).Where("tenant_id = ? AND id = ?", principal.TenantID, document.ID).Update("index_mode", indexMode).Error; err != nil {
-				return err
-			}
 		}
 		if err := tx.Create(&pipeline).Error; err != nil {
 			return err
@@ -338,9 +344,18 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 		IdempotencyKey: "rebuild:" + document.ID + ":" + versionID + ":" + pipelineID, Status: StatusStored,
 	}
 	stage := models.StageRun{PipelineRunID: pipelineID, Stage: StageParse, Status: StagePending, IdempotencyKey: stageKey}
+	rebuildFilename := current.Filename
+	if rebuildFilename == "" {
+		rebuildFilename = document.Filename
+	}
+	rebuildMime := current.MimeType
+	if rebuildMime == "" {
+		rebuildMime = document.MimeType
+	}
 	version := models.DocumentVersion{
 		ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID,
 		ContentHash: current.ContentHash, SizeBytes: current.SizeBytes, SourceObjectKey: current.SourceObjectKey,
+		Filename: rebuildFilename, MimeType: rebuildMime,
 		Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion, IndexMode: current.IndexMode,
 	}
 	var reused *models.PipelineRun
@@ -514,11 +529,6 @@ func resolveReparseTarget(db *gorm.DB, tenantID, documentID string, baseSeed []s
 // superseded version keeps its chunks and package; only their status changed, so
 // activation flips them back instead of re-embedding content. A new version
 // would be a reparse, not a rollback.
-
-// ActivateVersion rolls the document back to an already processed version. A
-// superseded version keeps its chunks and package; only their status changed, so
-// activation flips them back instead of re-embedding content. A new version
-// would be a reparse, not a rollback.
 func (s *Service) ActivateVersion(ctx context.Context, principal authz.Principal, documentID, versionID string) (DocumentView, error) {
 	if err := requireSessionPrincipal(principal); err != nil {
 		return DocumentView{}, err
@@ -581,7 +591,25 @@ func (s *Service) ActivateVersion(ctx context.Context, principal authz.Principal
 		if err := cancelOtherPipelines(tx, principal.TenantID, document.ID, target.ID); err != nil {
 			return err
 		}
-		return tx.Model(&models.Document{}).Where("tenant_id = ? AND id = ?", principal.TenantID, document.ID).Updates(map[string]any{"status": StatusEvidenceReady, "latest_version_id": target.ID, "updated_at": time.Now()}).Error
+		docUpdates := map[string]any{
+			"status":            StatusEvidenceReady,
+			"latest_version_id": target.ID,
+			"updated_at":        time.Now(),
+		}
+		if strings.TrimSpace(target.IndexMode) != "" {
+			docUpdates["index_mode"] = target.IndexMode
+		}
+		if strings.TrimSpace(target.Filename) != "" {
+			docUpdates["filename"] = target.Filename
+		}
+		if strings.TrimSpace(target.MimeType) != "" {
+			docUpdates["mime_type"] = target.MimeType
+		} else if strings.TrimSpace(target.Filename) != "" {
+			if inferredMime := s.mimeForFilename(target.Filename); inferredMime != "" {
+				docUpdates["mime_type"] = inferredMime
+			}
+		}
+		return tx.Model(&models.Document{}).Where("tenant_id = ? AND id = ?", principal.TenantID, document.ID).Updates(docUpdates).Error
 	})
 	if err != nil {
 		return DocumentView{}, fmt.Errorf("activate document version: %w", err)
@@ -591,6 +619,14 @@ func (s *Service) ActivateVersion(ctx context.Context, principal authz.Principal
 		return DocumentView{}, err
 	}
 	return s.Get(ctx, principal, document.ID)
+}
+
+func (s *Service) mimeForFilename(value string) string {
+	registry := s.formats
+	if registry == nil {
+		registry = formats.Default()
+	}
+	return registry.MIMEForFilename(value)
 }
 
 // Delete is a soft delete with a retention window. Versions, chunks and the

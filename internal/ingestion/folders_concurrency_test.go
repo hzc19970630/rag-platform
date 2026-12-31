@@ -138,6 +138,7 @@ type folderPrefixSpyIndex struct {
 	mu            sync.Mutex
 	prefixCalls   [][4]string
 	prefixErr     error
+	prefixErrs    []error
 	indexedVers   []string
 	inFlight      atomic.Int32
 	maxInFlight   atomic.Int32
@@ -189,7 +190,13 @@ func (f *folderPrefixSpyIndex) IndexVersion(ctx context.Context, versionID strin
 func (f *folderPrefixSpyIndex) UpdateFolderPathPrefix(_ context.Context, tenantID, kbID, oldPrefix, newPrefix string) error {
 	f.mu.Lock()
 	f.prefixCalls = append(f.prefixCalls, [4]string{tenantID, kbID, oldPrefix, newPrefix})
-	err := f.prefixErr
+	var err error
+	if len(f.prefixErrs) > 0 {
+		err = f.prefixErrs[0]
+		f.prefixErrs = f.prefixErrs[1:]
+	} else {
+		err = f.prefixErr
+	}
 	f.mu.Unlock()
 	return err
 }
@@ -426,5 +433,55 @@ func TestUpdateFolderBackgroundRefreshDetachesRequestTransaction(t *testing.T) {
 	spy.mu.Unlock()
 	if tenantHits != docTotal {
 		t.Fatalf("expected %d background calls with tenant-a, got %d", docTotal, tenantHits)
+	}
+}
+
+func TestUpdateFolderRetriesTransientPrefixUpdateBeforeFallback(t *testing.T) {
+	origBackoff := folderPrefixUpdateBaseBackoff
+	folderPrefixUpdateBaseBackoff = time.Millisecond
+	t.Cleanup(func() { folderPrefixUpdateBaseBackoff = origBackoff })
+
+	service, principal := newPreviewFixture(t)
+	ctx := context.Background()
+	owner := principal()
+	now := time.Now().UTC()
+
+	src, err := service.CreateFolder(ctx, owner, "kb-a", "RetrySrc", "")
+	if err != nil {
+		t.Fatalf("create RetrySrc: %v", err)
+	}
+	dst, err := service.CreateFolder(ctx, owner, "kb-a", "RetryDst", "")
+	if err != nil {
+		t.Fatalf("create RetryDst: %v", err)
+	}
+	if err := service.db.Create(&models.Document{
+		ID: "doc-retry-1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a", OwnerID: owner.SubjectID,
+		FolderID: src.ID, Filename: "doc.txt", MimeType: "text/plain",
+		Status: StatusEvidenceReady, LatestVersionID: "ver-retry-1", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed doc: %v", err)
+	}
+
+	spy := &folderPrefixSpyIndex{
+		prefixErrs: []error{
+			errors.New("opensearch update folder path prefix had 2 version conflict(s)"),
+			nil,
+		},
+	}
+	service.SetIndexWriter(spy)
+
+	moved, err := service.UpdateFolder(ctx, owner, src.ID, FolderUpdate{ParentID: &dst.ID})
+	if err != nil {
+		t.Fatalf("UpdateFolder with transient conflict: %v", err)
+	}
+	spy.mu.Lock()
+	calls := len(spy.prefixCalls)
+	lastCall := spy.prefixCalls[calls-1]
+	spy.mu.Unlock()
+	if calls != 2 || lastCall != [4]string{"tenant-a", "kb-a", src.Path, moved.Path} {
+		t.Fatalf("expected 2 prefix update attempts with retry recovery, got calls=%d last=%v", calls, lastCall)
+	}
+	if spy.indexedCount.Load() != 0 {
+		t.Fatalf("expected 0 per-doc fallback IndexVersion calls after retry recovery, got %d", spy.indexedCount.Load())
 	}
 }

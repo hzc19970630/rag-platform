@@ -3,6 +3,7 @@ package modelregistry
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -1248,4 +1249,330 @@ func TestMultiTurnKeepReservationDoesNotSelfBlockInLocalAndFallbackModes(t *test
 			t.Fatalf("different requestID should be blocked on non-atomic store, got %v", err)
 		}
 	})
+}
+
+func TestStaleBudgetPolicyFlagsCacheAndEmptyModelStillReleaseReservation(t *testing.T) {
+	db := openB41TestDB(t)
+	now := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	shared := &memAtomicSharedBudgetStore{memSharedBudgetStore: newMemSharedBudgetStore()}
+
+	newReplica := func() *Registry {
+		r, err := New(db, Options{
+			Models:      []Model{{Name: "deploy-chat", Provider: "local", Capabilities: []model.Capability{model.CapabilityChat}}},
+			Defaults:    map[model.Capability]string{model.CapabilityChat: "deploy-chat"},
+			Now:         func() time.Time { return now },
+			BudgetStore: shared,
+		})
+		if err != nil {
+			t.Fatalf("new replica: %v", err)
+		}
+		return r
+	}
+	replicaA := newReplica()
+	replicaB := newReplica()
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-a")
+
+	// 1. Replica B records usage while NO hard cap exists -> warms local
+	//    budgetPolicyFlagsCache with hasHardCap=false (TTL 30s).
+	if err := replicaB.RecordUsage(ctx, UsageRecordInput{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1", Operation: "chat",
+		Model: "deploy-chat", PromptTokens: 10, CompletionTokens: 5, RequestID: "req-warm",
+	}); err != nil {
+		t.Fatalf("warm Replica B cache: %v", err)
+	}
+
+	// 2. Replica A creates a KB hard cap (invalidates only Replica A's cache,
+	//    NOT Replica B's!) and reserves req-cross-replica in Redis.
+	enabled := true
+	if _, err := replicaA.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin-a"}, BudgetPolicyInput{
+		KnowledgeBaseID: "kb-a1", DailyTokenLimit: 400, Enabled: &enabled,
+	}); err != nil {
+		t.Fatalf("Replica A upsert hard cap: %v", err)
+	}
+	if _, err := replicaA.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-cross-replica", "u1"); err != nil {
+		t.Fatalf("Replica A CheckBudget: %v", err)
+	}
+	if pend, _, _ := shared.PendingUsage(ctx, "tenant-a", "kb-a1", now); pend != 100 {
+		t.Fatalf("expected 100 pending before RecordUsage, got %d", pend)
+	}
+
+	// 3. Replica B (whose local cache STILL holds hasHardCap=false!) calls RecordUsage
+	//    with req-cross-replica -> MUST release the reservation in Redis!
+	if err := replicaB.RecordUsage(ctx, UsageRecordInput{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1", Operation: "chat",
+		Model: "deploy-chat", PromptTokens: 20, CompletionTokens: 10, RequestID: "req-cross-replica",
+	}); err != nil {
+		t.Fatalf("Replica B RecordUsage: %v", err)
+	}
+	if pend, _, _ := shared.PendingUsage(ctx, "tenant-a", "kb-a1", now); pend != 0 {
+		t.Fatalf("stale budgetPolicyFlagsCache leaked reservation on Replica B: pending=%d, want 0", pend)
+	}
+
+	// 4. RecordUsage with empty Model == "" MUST still release requestID instead of returning early.
+	if _, err := replicaA.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-empty-model", "u1"); err != nil {
+		t.Fatalf("CheckBudget req-empty-model: %v", err)
+	}
+	if err := replicaA.RecordUsage(ctx, UsageRecordInput{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1", Operation: "chat",
+		Model: "", PromptTokens: 10, RequestID: "req-empty-model",
+	}); err != nil {
+		t.Fatalf("RecordUsage empty model: %v", err)
+	}
+	if pend, _, _ := shared.PendingUsage(ctx, "tenant-a", "kb-a1", now); pend != 0 {
+		t.Fatalf("empty model RecordUsage leaked reservation: pending=%d, want 0", pend)
+	}
+}
+
+func TestBudgetRolloverWithBothDailyAndMonthlyCapsIgnoresYesterdayForDailyCap(t *testing.T) {
+	db := openB41TestDB(t)
+	now := time.Date(2026, 6, 15, 23, 59, 55, 0, time.UTC)
+	shared := &memAtomicSharedBudgetStore{memSharedBudgetStore: newMemSharedBudgetStore()}
+
+	reg, err := New(db, Options{
+		Models:      []Model{{Name: "chat-a", Provider: "remote", Capabilities: []model.Capability{model.CapabilityChat}}},
+		Defaults:    map[model.Capability]string{model.CapabilityChat: "chat-a"},
+		Now:         func() time.Time { return now },
+		BudgetStore: shared,
+	})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-a")
+	enabled := true
+
+	// Policy has BOTH daily (1000) and monthly (100000) hard caps!
+	if _, err := reg.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin"}, BudgetPolicyInput{
+		KnowledgeBaseID:   "kb-a1",
+		DailyTokenLimit:   1000,
+		MonthlyTokenLimit: 100000,
+		Enabled:           &enabled,
+	}); err != nil {
+		t.Fatalf("upsert dual-window policy: %v", err)
+	}
+
+	// Simulate an uncommitted watermark from 23:59:55 UTC yesterday (1000 tokens, eventID 500 > DBMaxEventID=0).
+	if err := shared.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1",
+		EventID: 500, Tokens: 1000, CommitTTL: 30 * time.Second,
+		CreatedAt: now, Now: now,
+	}); err != nil {
+		t.Fatalf("CommitUsage pre-midnight: %v", err)
+	}
+
+	// At 00:00:05 UTC next day (within 30s TTL!), daily cap rolled over (remaining 1000),
+	// monthly remaining is 100000. Yesterday's 23:59:55 UTC watermark MUST NOT consume
+	// today's daily budget!
+	now = time.Date(2026, 6, 16, 0, 0, 5, 0, time.UTC)
+	if _, err := reg.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-new-day", "u1"); err != nil {
+		t.Fatalf("daily+monthly policy falsely blocked at 00:00:05 UTC due to yesterday's watermark: %v", err)
+	}
+	reg.ReleaseBudgetReservation(ctx, "tenant-a", "kb-a1", "req-new-day")
+
+	// Conversely, when the MONTHLY cap IS the tight constraint (9500 used earlier this month
+	// out of 10000 monthly limit -> 500 monthly remaining < 1000 daily remaining), yesterday's
+	// uncommitted 600-token watermark from the same month MUST still block!
+	if _, err := reg.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin"}, BudgetPolicyInput{
+		KnowledgeBaseID:   "kb-a2",
+		DailyTokenLimit:   1000,
+		MonthlyTokenLimit: 10000,
+		Enabled:           &enabled,
+	}); err != nil {
+		t.Fatalf("upsert tight-monthly policy: %v", err)
+	}
+	if err := db.Create(&models.ModelUsageEvent{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a2", Operation: "chat", Model: "chat-a",
+		PromptTokens: 9500, CompletionTokens: 0, TotalTokens: 9500,
+		CreatedAt: time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC),
+	}).Error; err != nil {
+		t.Fatalf("seed monthly usage: %v", err)
+	}
+	yesterday := time.Date(2026, 6, 15, 23, 59, 55, 0, time.UTC)
+	if err := shared.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a2",
+		EventID: 99999, Tokens: 600, CommitTTL: 30 * time.Second,
+		CreatedAt: yesterday, Now: yesterday,
+	}); err != nil {
+		t.Fatalf("CommitUsage tight-monthly pre-midnight: %v", err)
+	}
+	if _, err := reg.CheckBudget(ctx, "tenant-a", "kb-a2", "chat", "req-monthly-block", "u1"); !errors.Is(err, apperror.ErrQuotaExceeded) {
+		t.Fatalf("expected monthly cap breach (9500 + 600 >= 10000) to block, got %v", err)
+	}
+}
+
+func TestRedisBudgetStoreLuaScriptsAvoidHGETALLAndColocateClusterKeys(t *testing.T) {
+	// Verify NONE of the hot-path Lua scripts use O(N) HGETALL scans.
+	scripts := map[string]string{
+		"pending":    redisPendingBudgetLua,
+		"reserve":    redisReserveBudgetLua,
+		"release":    redisReleaseBudgetLua,
+		"tryReserve": redisTryReserveBudgetLua,
+		"commit":     redisCommitBudgetLua,
+	}
+	for name, src := range scripts {
+		if strings.Contains(strings.ToUpper(src), "HGETALL") {
+			t.Fatalf("Lua script %q still contains O(N) HGETALL scan", name)
+		}
+	}
+
+	// Verify all 5 companion keys share an identical Redis Cluster {hash_tag}.
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+	defer client.Close()
+	store := NewRedisBudgetStore(client, "rag:budget")
+	keys := store.reservationKeys("tenant-x", "kb-y")
+	if len(keys) != 5 {
+		t.Fatalf("expected 5 companion keys, got %d", len(keys))
+	}
+	const wantTag = "{tenant-x:kb-y}"
+	for _, k := range keys {
+		if !strings.Contains(k, wantTag) {
+			t.Fatalf("companion key %q missing cluster hash tag %q", k, wantTag)
+		}
+	}
+
+	// High-cardinality live Redis Lua test when TEST_REDIS_ADDR is provided.
+	addr := strings.TrimSpace(os.Getenv("TEST_REDIS_ADDR"))
+	if addr == "" {
+		return
+	}
+	liveClient := redis.NewClient(&redis.Options{Addr: addr})
+	t.Cleanup(func() { _ = liveClient.Close() })
+	ctx := context.Background()
+	liveStore := NewRedisBudgetStore(liveClient, "test:highcard:"+t.Name())
+	_ = liveStore.Clear(ctx, "t-hc", "kb-hc")
+	t.Cleanup(func() { _ = liveStore.Clear(ctx, "t-hc", "kb-hc") })
+
+	baseNow := time.Date(2026, 6, 16, 0, 0, 5, 0, time.UTC)
+	dayStartMS := time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC).UnixMilli()
+	monthStartMS := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+
+	// Insert 300 active reservations and 300 committed watermarks, verifying O(1) aggregate accuracy.
+	for i := 1; i <= 300; i++ {
+		res, err := liveStore.TryReserve(ctx, AtomicReserveRequest{
+			TenantID: "t-hc", KnowledgeBaseID: "kb-hc",
+			RequestID: fmt.Sprintf("req-%d", i), Operation: "chat",
+			ReserveTokens: 10, ReserveCostUSD: 0.001,
+			DailyMaxPendingTokens: 100000, DailyMaxPendingCostUSD: 100, DailyWindowStartMS: dayStartMS,
+			MonthlyMaxPendingTokens: 1000000, MonthlyMaxPendingCostUSD: 1000, MonthlyWindowStartMS: monthStartMS,
+			DBMaxEventID: int64(i - 1), TTL: 2 * time.Minute, Now: baseNow,
+		})
+		if err != nil || !res.Admitted {
+			t.Fatalf("high-cardinality TryReserve %d = (%+v, %v)", i, res, err)
+		}
+		if err := liveStore.CommitUsage(ctx, AtomicCommitRequest{
+			TenantID: "t-hc", KnowledgeBaseID: "kb-hc",
+			RequestID: "", EventID: int64(i), Tokens: 5, CostUSD: 0.0005,
+			KeepReservation: true, CommitTTL: 30 * time.Second,
+			CreatedAt: baseNow, Now: baseNow,
+		}); err != nil {
+			t.Fatalf("high-cardinality CommitUsage %d: %v", i, err)
+		}
+	}
+	pendTok, pendCost, err := liveStore.PendingUsage(ctx, "t-hc", "kb-hc", baseNow)
+	if err != nil || pendTok != 3000 || pendCost < 0.299 || pendCost > 0.301 {
+		t.Fatalf("PendingUsage(300 active) = (%d, %v, %v), want (3000, 0.3, nil)", pendTok, pendCost, err)
+	}
+	// Dual-window UTC midnight rollover check directly on live Redis Lua:
+	// pre-midnight event 301 (5000 tokens) must NOT block daily cap (remaining 4000),
+	// because 3000 active < 4000 daily and 3000+5000 < 1000000 monthly.
+	yesterday := time.Date(2026, 6, 15, 23, 59, 55, 0, time.UTC)
+	if err := liveStore.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "t-hc", KnowledgeBaseID: "kb-hc",
+		EventID: 301, Tokens: 5000, CostUSD: 0.5,
+		KeepReservation: true, CommitTTL: 30 * time.Second,
+		CreatedAt: yesterday, Now: baseNow,
+	}); err != nil {
+		t.Fatalf("pre-midnight CommitUsage: %v", err)
+	}
+	resRoll, err := liveStore.TryReserve(ctx, AtomicReserveRequest{
+		TenantID: "t-hc", KnowledgeBaseID: "kb-hc",
+		RequestID: "req-after-midnight", Operation: "chat",
+		ReserveTokens: 10, ReserveCostUSD: 0.001,
+		DailyMaxPendingTokens: 4000, DailyMaxPendingCostUSD: 100, DailyWindowStartMS: dayStartMS,
+		MonthlyMaxPendingTokens: 1000000, MonthlyMaxPendingCostUSD: 1000, MonthlyWindowStartMS: monthStartMS,
+		DBMaxEventID: 300, TTL: 2 * time.Minute, Now: baseNow,
+	})
+	if err != nil || !resRoll.Admitted {
+		t.Fatalf("live Redis dual-window rollover failed: (%+v, %v)", resRoll, err)
+	}
+	// Advance clock past TTL -> all 301 reservations expire and PendingUsage returns 0.
+	afterTTL := baseNow.Add(3 * time.Minute)
+	pendTok, pendCost, err = liveStore.PendingUsage(ctx, "t-hc", "kb-hc", afterTTL)
+	if err != nil || pendTok != 0 || pendCost != 0 {
+		t.Fatalf("PendingUsage after TTL = (%d, %v, %v), want (0, 0, nil)", pendTok, pendCost, err)
+	}
+
+	// Namespace collision regression on live Redis Lua: requestId="committed:1" alongside eventID=1.
+	_ = liveStore.Clear(ctx, "t-ns", "kb-ns")
+	t.Cleanup(func() { _ = liveStore.Clear(ctx, "t-ns", "kb-ns") })
+	if err := liveStore.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "t-ns", KnowledgeBaseID: "kb-ns",
+		EventID: 1, Tokens: 400, CostUSD: 0.4,
+		CommitTTL: 30 * time.Second, CreatedAt: baseNow, Now: baseNow,
+	}); err != nil {
+		t.Fatalf("live CommitUsage(eventID=1): %v", err)
+	}
+	resNS, err := liveStore.TryReserve(ctx, AtomicReserveRequest{
+		TenantID: "t-ns", KnowledgeBaseID: "kb-ns",
+		RequestID: "committed:1", Operation: "chat",
+		ReserveTokens: 100, ReserveCostUSD: 0.1,
+		MaxPendingTokens: 1000, MaxPendingCostUSD: -1,
+		DBMaxEventID: 0, TTL: 2 * time.Minute, Now: baseNow,
+	})
+	if err != nil || !resNS.Admitted || resNS.PendingTokens != 500 {
+		t.Fatalf("live TryReserve(requestId=committed:1) = (%+v, %v), want admitted pending=500", resNS, err)
+	}
+	if err := liveStore.Release(ctx, "t-ns", "kb-ns", "committed:1"); err != nil {
+		t.Fatalf("live Release(committed:1): %v", err)
+	}
+	// Active pending must be 0 (no aggKey leak) and committed:1 watermark must remain untouched.
+	if pendTok, pendCost, err := liveStore.PendingUsage(ctx, "t-ns", "kb-ns", baseNow); err != nil || pendTok != 0 || pendCost != 0 {
+		t.Fatalf("live PendingUsage after release(committed:1) = (%d, %v, %v), want (0, 0, nil)", pendTok, pendCost, err)
+	}
+	rawWM, err := liveClient.HGet(ctx, liveStore.reservationKey("t-ns", "kb-ns"), "committed:1").Result()
+	if err != nil || !strings.HasPrefix(rawWM, "c:400:") {
+		t.Fatalf("committed:1 watermark corrupted: raw=%q err=%v", rawWM, err)
+	}
+	// Direct invocation of release/commit Lua with raw "committed:1" must NOT delete the committed watermark.
+	if err := redisReleaseBudgetScript.Run(ctx, liveClient, liveStore.reservationKeys("t-ns", "kb-ns")[:3], "committed:1").Err(); err != nil {
+		t.Fatalf("direct release Lua: %v", err)
+	}
+	if rawAfter, err := liveClient.HGet(ctx, liveStore.reservationKey("t-ns", "kb-ns"), "committed:1").Result(); err != nil || rawAfter != rawWM {
+		t.Fatalf("direct release Lua deleted committed:1 watermark: after=%q err=%v", rawAfter, err)
+	}
+	if err := redisCommitBudgetScript.Run(ctx, liveClient, liveStore.reservationKeys("t-ns", "kb-ns"), "committed:1", 0, "", "", "0", "0", 0, baseNow.UTC().UnixMilli()).Err(); err != nil {
+		t.Fatalf("direct commit Lua: %v", err)
+	}
+	if rawAfter, err := liveClient.HGet(ctx, liveStore.reservationKey("t-ns", "kb-ns"), "committed:1").Result(); err != nil || rawAfter != rawWM {
+		t.Fatalf("direct commit Lua deleted committed:1 watermark: after=%q err=%v", rawAfter, err)
+	}
+	// Dual-window midnight monthly-only breach on live Redis Lua returns per-window pending and DeniedWindow="monthly".
+	_ = liveStore.Clear(ctx, "t-dw", "kb-dw")
+	t.Cleanup(func() { _ = liveStore.Clear(ctx, "t-dw", "kb-dw") })
+	if err := liveStore.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "t-dw", KnowledgeBaseID: "kb-dw",
+		EventID: 10, Tokens: 600, CommitTTL: 30 * time.Second,
+		CreatedAt: yesterday, Now: baseNow,
+	}); err != nil {
+		t.Fatalf("live CommitUsage pre-midnight: %v", err)
+	}
+	dwDenied, err := liveStore.TryReserve(ctx, AtomicReserveRequest{
+		TenantID: "t-dw", KnowledgeBaseID: "kb-dw", RequestID: "req-dw",
+		ReserveTokens:         50,
+		DailyMaxPendingTokens: 500, DailyMaxPendingCostUSD: -1, DailyWindowStartMS: dayStartMS,
+		MonthlyMaxPendingTokens: 500, MonthlyMaxPendingCostUSD: -1, MonthlyWindowStartMS: monthStartMS,
+		DBMaxEventID: 0, TTL: 2 * time.Minute, Now: baseNow,
+	})
+	if err != nil || dwDenied.Admitted || !dwDenied.HasWindowPending || dwDenied.DeniedWindow != "monthly" || dwDenied.DailyPendingTokens != 0 || dwDenied.MonthlyPendingTokens != 600 {
+		t.Fatalf("live dual-window monthly breach = (%+v, %v), want denied monthly (daily=0, monthly=600)", dwDenied, err)
+	}
+	// Zero-value single-window daily-only TryReserve on live Redis Lua is admitted.
+	dwZero, err := liveStore.TryReserve(ctx, AtomicReserveRequest{
+		TenantID: "t-dw", KnowledgeBaseID: "kb-dw", RequestID: "req-dw-daily",
+		ReserveTokens:         50,
+		DailyMaxPendingTokens: 500, DailyMaxPendingCostUSD: -1, DailyWindowStartMS: dayStartMS,
+		DBMaxEventID: 0, TTL: 2 * time.Minute, Now: baseNow,
+	})
+	if err != nil || !dwZero.Admitted {
+		t.Fatalf("live zero-value single-window TryReserve = (%+v, %v), want admitted", dwZero, err)
+	}
 }

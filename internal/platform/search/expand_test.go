@@ -47,7 +47,7 @@ func TestChunkExpanderSQLiteIntegration(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	ddl := []string{
-		`CREATE TABLE documents (id TEXT PRIMARY KEY, latest_version_id TEXT, deleted_at TEXT)`,
+		`CREATE TABLE documents (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'EVIDENCE_READY', latest_version_id TEXT, deleted_at TEXT)`,
 		`CREATE TABLE document_versions (id TEXT PRIMARY KEY, document_id TEXT)`,
 		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT, knowledge_base_id TEXT, document_version_id TEXT, parent_id TEXT, ordinal INTEGER, content TEXT, content_hash TEXT, heading_path TEXT, page_number INTEGER, source_path TEXT, status TEXT, current_revision INTEGER NOT NULL DEFAULT 1)`,
 	}
@@ -66,7 +66,7 @@ func TestChunkExpanderSQLiteIntegration(t *testing.T) {
 
 	// Missing parent/neighbour rows test error branch when table dropped, after checking populated graph first.
 	seeds := []string{
-		`INSERT INTO documents VALUES ('d1', 'dv1', NULL), ('d2', 'dv2', NULL), ('d_del', 'dv_del', '2026-01-01')`,
+		`INSERT INTO documents (id, status, latest_version_id, deleted_at) VALUES ('d1', 'EVIDENCE_READY', 'dv1', NULL), ('d2', 'EVIDENCE_READY', 'dv2', NULL), ('d_del', 'EVIDENCE_READY', 'dv_del', '2026-01-01')`,
 		`INSERT INTO document_versions VALUES ('dv1', 'd1'), ('dv1_old', 'd1'), ('dv2', 'd2'), ('dv_del', 'd_del')`,
 		`INSERT INTO chunks (id, tenant_id, knowledge_base_id, document_version_id, parent_id, ordinal, content, content_hash, heading_path, page_number, source_path, status) VALUES
 			('p1', 't1', 'kb1', 'dv1', NULL, 0, 'parent section', 'h-p1', 'H1', 1, 'doc.md', '` + status.Parent + `'),
@@ -137,10 +137,10 @@ func TestChunkExpanderSkipsNeighboursForFAQChunks(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	for _, stmt := range []string{
-		`CREATE TABLE documents (id TEXT PRIMARY KEY, latest_version_id TEXT, deleted_at TEXT)`,
+		`CREATE TABLE documents (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'EVIDENCE_READY', latest_version_id TEXT, deleted_at TEXT)`,
 		`CREATE TABLE document_versions (id TEXT PRIMARY KEY, document_id TEXT)`,
 		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT, knowledge_base_id TEXT, document_version_id TEXT, parent_id TEXT, ordinal INTEGER, content TEXT, content_hash TEXT, heading_path TEXT, page_number INTEGER, source_path TEXT, status TEXT, current_revision INTEGER NOT NULL DEFAULT 1)`,
-		`INSERT INTO documents VALUES ('d-faq', 'dv-faq', NULL)`,
+		`INSERT INTO documents (id, status, latest_version_id, deleted_at) VALUES ('d-faq', 'EVIDENCE_READY', 'dv-faq', NULL)`,
 		`INSERT INTO document_versions VALUES ('dv-faq', 'd-faq')`,
 		`INSERT INTO chunks (id, tenant_id, knowledge_base_id, document_version_id, parent_id, ordinal, content, content_hash, heading_path, page_number, source_path, status) VALUES
 			('p-faq-1', 't1', 'kb1', 'dv-faq', NULL, 0, '问题：Q1\n答案：A1', 'hp1', 'Q1', 0, 'faq:pair:1', '` + status.Parent + `'),
@@ -293,5 +293,47 @@ func TestChunkExpanderBatchesMultipleDocumentVersionsIntoSingleQueryAndTx(t *tes
 	}
 	if strings.Count(queries[0].sql, "c.document_version_id =") != 3 {
 		t.Fatalf("expected 3 batched version predicates in single query:\n%s", queries[0].sql)
+	}
+}
+
+func TestChunkExpanderExcludesQuarantinedAndArchivedDocuments(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE documents (id TEXT PRIMARY KEY, status TEXT NOT NULL, latest_version_id TEXT, deleted_at TEXT)`,
+		`CREATE TABLE document_versions (id TEXT PRIMARY KEY, document_id TEXT)`,
+		`CREATE TABLE chunks (id TEXT PRIMARY KEY, tenant_id TEXT, knowledge_base_id TEXT, document_version_id TEXT, parent_id TEXT, ordinal INTEGER, content TEXT, content_hash TEXT, heading_path TEXT, page_number INTEGER, source_path TEXT, status TEXT, current_revision INTEGER NOT NULL DEFAULT 1)`,
+		`INSERT INTO documents VALUES
+			('d-quar', 'QUARANTINED', 'dv-quar', NULL),
+			('d-arch', 'ARCHIVED', 'dv-arch', NULL)`,
+		`INSERT INTO document_versions VALUES ('dv-quar', 'd-quar'), ('dv-arch', 'd-arch')`,
+		`INSERT INTO chunks (id, tenant_id, knowledge_base_id, document_version_id, parent_id, ordinal, content, content_hash, heading_path, page_number, source_path, status) VALUES
+			('p-quar', 't1', 'kb1', 'dv-quar', NULL, 0, 'quarantined parent', 'h1', 'H', 1, 'q.md', '` + status.Parent + `'),
+			('c-quar-1', 't1', 'kb1', 'dv-quar', 'p-quar', 1, 'quarantined neighbour', 'h2', 'H', 1, 'q.md', '` + status.EvidenceReady + `'),
+			('c-quar-2', 't1', 'kb1', 'dv-quar', 'p-quar', 2, 'quarantined anchor', 'h3', 'H', 1, 'q.md', '` + status.EvidenceReady + `'),
+			('p-arch', 't1', 'kb1', 'dv-arch', NULL, 0, 'archived parent', 'h4', 'H', 1, 'a.md', '` + status.Parent + `'),
+			('c-arch-1', 't1', 'kb1', 'dv-arch', 'p-arch', 1, 'archived neighbour', 'h5', 'H', 1, 'a.md', '` + status.EvidenceReady + `'),
+			('c-arch-2', 't1', 'kb1', 'dv-arch', 'p-arch', 2, 'archived anchor', 'h6', 'H', 1, 'a.md', '` + status.EvidenceReady + `')`,
+	} {
+		if err := db.Exec(stmt).Error; err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+
+	expander := NewChunkExpander(db)
+	selected := []ports.Candidate{
+		{ChunkID: "c-quar-2", DocumentID: "d-quar", DocumentVersionID: "dv-quar", KnowledgeBaseID: "kb1", ParentID: "p-quar", Ordinal: 2, Score: 0.9},
+		{ChunkID: "c-arch-2", DocumentID: "d-arch", DocumentVersionID: "dv-arch", KnowledgeBaseID: "kb1", ParentID: "p-arch", Ordinal: 2, Score: 0.8},
+	}
+	out, err := expander.Expand(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb1"},
+	}, selected, ports.ExpansionOptions{PerSide: 1, MaxTotal: 10, ScoreFactor: 0.5})
+	if err != nil {
+		t.Fatalf("Expand: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("quarantined/archived parents or neighbours leaked during Expand: got %d items (%+v)", len(out), out)
 	}
 }

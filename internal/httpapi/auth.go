@@ -163,6 +163,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.Redirect(http.StatusFound, redirectTarget)
 	})
 	auth.POST("/ldap/login", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
 		if !deps.Identity.LDAPEnabled() {
 			writeError(c, apperror.ErrNotFound)
 			return
@@ -202,6 +203,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.JSON(http.StatusOK, views.DevLogin(result))
 	})
 	auth.POST("/local/login", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
 		if !deps.Identity.LocalAdminEnabled() {
 			writeError(c, apperror.ErrNotFound)
 			return
@@ -242,6 +244,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 	})
 	auth.POST("/local/change-password",
 		func(c *gin.Context) {
+			c.Header("Cache-Control", "no-store")
 			if !deps.Identity.LocalAdminEnabled() {
 				writeError(c, apperror.ErrNotFound)
 				return
@@ -301,6 +304,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.JSON(http.StatusOK, views.DevLogin(result))
 	})
 	auth.POST("/refresh", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
 		ip := clientIP(c)
 		if allowed, retryAfter := localAuthLimiter.AllowWithLimit("auth_refresh:ip:"+ip, authEndpointLimit); !allowed {
 			logger.Warn("auth_refresh_rate_limited", "ip", ip)
@@ -443,6 +447,7 @@ func registerAuthRoutes(api, protected *gin.RouterGroup, cfg config.Config, deps
 		c.JSON(http.StatusOK, views.MFAConfirm(confirmed))
 	})
 	protectedMFA.POST("/disable", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
 		if !requireSessionCredential(c) {
 			return
 		}

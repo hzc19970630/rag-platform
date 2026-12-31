@@ -334,3 +334,43 @@ func TestVisionOCRBudgetExceededFiltersTrailingVLMsOut(t *testing.T) {
 		t.Fatalf("expected offline recognizer tried once, got %d", offline.calls)
 	}
 }
+
+func TestVisionOCREstimatesTokensWhenProviderReportsZeroUsage(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&models.OcrCache{}); err != nil {
+		t.Fatalf("automigrate: %v", err)
+	}
+
+	chatter := &scriptedOCRChatter{
+		handle: func(req model.ChatRequest) (model.ChatResponse, error) {
+			return model.ChatResponse{Text: "Invoice #2026-001 Total $4,500", Model: req.Model, PromptTokens: 0, CompletionTokens: 0}, nil
+		},
+	}
+	gov := &fakeOCRGovernance{}
+	transcriber := NewVisionOCRTranscriber(VisionOCRTranscriberOptions{
+		DB:      db,
+		Chatter: chatter,
+		ChainResolver: func(context.Context, string, string) (modelregistry.VisionRoutePlan, error) {
+			return modelregistry.VisionRoutePlan{Primary: "vlm-zero-usage", Candidates: []string{"vlm-zero-usage"}}, nil
+		},
+		Governance: gov,
+	})
+
+	res := transcriber.Transcribe(context.Background(), "tenant-a", "hash-zero-usage", OCRPage{
+		KnowledgeBaseID: "kb-1", PageNumber: 1, MimeType: "image/jpeg", Content: []byte("fake-jpeg-bytes"),
+	})
+	if res.SkipReason != "" || res.Text == "" {
+		t.Fatalf("unexpected transcript: %+v", res)
+	}
+	if len(gov.usage) != 1 {
+		t.Fatalf("expected 1 usage record, got %+v", gov.usage)
+	}
+	if gov.usage[0].PromptTokens < ocrEstimatedImageTokens || gov.usage[0].CompletionTokens <= 0 {
+		t.Fatalf("expected estimated non-zero VLM usage when provider returns 0, got %+v", gov.usage[0])
+	}
+}

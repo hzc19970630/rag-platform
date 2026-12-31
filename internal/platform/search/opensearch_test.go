@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/apperror"
 	"github.com/hzc19970630/rag-platform/internal/authz"
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
+	"github.com/hzc19970630/rag-platform/internal/platform/egress"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
 	"github.com/hzc19970630/rag-platform/internal/status"
 )
@@ -908,5 +910,197 @@ func TestOpenSearchDeleteKnowledgeBaseAndUpdateFolderPathPrefix(t *testing.T) {
 	}
 	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/a/", "/b/"); err == nil || !strings.Contains(err.Error(), "failure") {
 		t.Fatalf("UpdateFolderPathPrefix with failures = %v, want error", err)
+	}
+
+	// 6. Non-zero version_conflicts in _update_by_query response MUST return an error
+	//    instead of silently ignoring partial folder-move updates.
+	mu.Lock()
+	respCode = http.StatusOK
+	respBody = `{"updated":2,"version_conflicts":1,"failures":[]}`
+	mu.Unlock()
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/a/", "/b/"); err == nil || !strings.Contains(err.Error(), "version conflict") {
+		t.Fatalf("UpdateFolderPathPrefix with version_conflicts = %v, want error", err)
+	}
+
+	// 7. UpdateFolderPathPrefix matches BOTH exact non-trailing-slash folder_path
+	//    ("/old/sub") AND slash-bounded subtree ("/old/sub/...").
+	mu.Lock()
+	respCode = http.StatusOK
+	respBody = `{"updated":3,"version_conflicts":0,"failures":[]}`
+	requests = nil
+	mu.Unlock()
+	if err := searcher.UpdateFolderPathPrefix(ctx, "t-1", "kb-1", "/old/sub/", "/new/sub/"); err != nil {
+		t.Fatalf("UpdateFolderPathPrefix exact+prefix: %v", err)
+	}
+	for _, needle := range []string{
+		`{"term":{"folder_path":"/old/sub"}}`,
+		`{"prefix":{"folder_path":"/old/sub/"}}`,
+		`"old_exact":"/old/sub"`,
+		`"new_exact":"/new/sub"`,
+	} {
+		if !strings.Contains(requests[0].body, needle) {
+			t.Fatalf("UpdateFolderPathPrefix missing non-trailing-slash match %s:\n%s", needle, requests[0].body)
+		}
+	}
+}
+
+func TestOpenSearchKnowledgeACLVersionFilterAndDefaultEgressGuard(t *testing.T) {
+	var lastKnowledgeBody string
+	var knowledgeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		knowledgeCalls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		lastKnowledgeBody = string(raw)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":{"hits":[]}}`))
+	}))
+	defer srv.Close()
+
+	// 1. SearchKnowledgeKeyword pushes down acl_version when KnowledgeACLVersionFunc finds KB with version > 0.
+	searcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		KnowledgeACLVersionFunc: func(_ context.Context, tenantID, kbID string) (int64, bool, error) {
+			if tenantID != "t1" || kbID != "kb-1" {
+				t.Fatalf("unexpected acl version lookup args: %s/%s", tenantID, kbID)
+			}
+			return 7, true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher: %v", err)
+	}
+	if _, err := searcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb-1", "runbook", 5); err != nil {
+		t.Fatalf("SearchKnowledgeKeyword: %v", err)
+	}
+	if !strings.Contains(lastKnowledgeBody, `{"term":{"acl_version":7}}`) {
+		t.Fatalf("SearchKnowledgeKeyword missing acl_version filter:\n%s", lastKnowledgeBody)
+	}
+
+	// Missing/deleted KB (found == false) or non-positive acl_version MUST fail closed
+	// with 0 hits and NEVER issue a request to OpenSearch without acl_version.
+	callsBefore := knowledgeCalls.Load()
+	missingKBSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		KnowledgeACLVersionFunc: func(context.Context, string, string) (int64, bool, error) {
+			return 0, false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher missingKB: %v", err)
+	}
+	if hits, err := missingKBSearcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb-deleted", "runbook", 5); err != nil || len(hits) != 0 {
+		t.Fatalf("missing KB search = (%+v, %v), want (nil, nil)", hits, err)
+	}
+	zeroVerSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		KnowledgeACLVersionFunc: func(context.Context, string, string) (int64, bool, error) {
+			return 0, true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher zeroVer: %v", err)
+	}
+	if hits, err := zeroVerSearcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb-zero", "runbook", 5); err != nil || len(hits) != 0 {
+		t.Fatalf("zero acl_version search = (%+v, %v), want (nil, nil)", hits, err)
+	}
+	if knowledgeCalls.Load() != callsBefore {
+		t.Fatalf("missing/zero-version KB must not query OpenSearch, saw %d extra call(s)", knowledgeCalls.Load()-callsBefore)
+	}
+
+	// Resolver error fails closed.
+	errSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		KnowledgeACLVersionFunc: func(context.Context, string, string) (int64, bool, error) {
+			return 0, false, errors.New("kb acl version lookup failed")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher errSearcher: %v", err)
+	}
+	if _, err := errSearcher.SearchKnowledgeKeyword(context.Background(), "t1", "kb-1", "runbook", 5); err == nil || !strings.Contains(err.Error(), "acl version") {
+		t.Fatalf("expected fail-closed acl version error, got %v", err)
+	}
+
+	// 2. When HTTPClient == nil, NewOpenSearchSearcher enforces egress.DefaultGuard().
+	prevGuard := egress.DefaultGuard()
+	t.Cleanup(func() { egress.SetDefaultGuard(prevGuard) })
+
+	policy, err := egress.NewPolicy(egress.Config{
+		Mode:           egress.ModeEnforce,
+		Allowlist:      []string{"search.allowed.example"},
+		DenyPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("NewPolicy: %v", err)
+	}
+	egress.SetDefaultGuard(egress.NewGuard(policy, nil, nil))
+
+	guardedSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+		Endpoints: []string{srv.URL},
+		Guard:     resilience.New(resilience.Config{MaxAttempts: 1}),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenSearchSearcher guarded: %v", err)
+	}
+	if _, err := guardedSearcher.SearchKeyword(context.Background(), ports.RecallRequest{
+		TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+		Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+	}); !errors.Is(err, apperror.ErrEgressDenied) {
+		t.Fatalf("expected default egress guard to deny loopback endpoint, got %v", err)
+	}
+
+	// 3. Even with egress.DefaultGuard() == nil, fallback HTTPClient blocks cloud metadata IPs
+	//    including IPv6 zone-ID bypass attempts.
+	egress.SetDefaultGuard(nil)
+	for _, endpoint := range []string{
+		"http://169.254.169.254",
+		"http://[fd00:ec2::254%25eth0]",
+		"http://[::ffff:169.254.169.254%25eth0]",
+	} {
+		metaSearcher, err := NewOpenSearchSearcher(OpenSearchOptions{
+			Endpoints: []string{endpoint},
+			Guard:     resilience.New(resilience.Config{MaxAttempts: 1}),
+		})
+		if err != nil {
+			t.Fatalf("NewOpenSearchSearcher(%s): %v", endpoint, err)
+		}
+		if _, err := metaSearcher.SearchKeyword(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, Query: "alpha", TopK: 5,
+			Scope: authz.AuthorizationScope{TenantID: "t1", BypassSourceACL: true},
+		}); !errors.Is(err, apperror.ErrEgressDenied) {
+			t.Fatalf("expected fallback client to block %s, got %v", endpoint, err)
+		}
+	}
+}
+
+func TestIsOpenSearchMetadataIPRejectsIPv6ZoneID(t *testing.T) {
+	blocked := []string{
+		"169.254.169.254",
+		"100.100.100.200",
+		"fd00:ec2::254",
+		"::ffff:169.254.169.254",
+		"fd00:ec2::254%eth0",
+		"::ffff:169.254.169.254%eth0",
+		"fe80::1%eth0",
+		"2001:db8::1%eth0",
+		"64:ff9b::169.254.169.254",
+	}
+	for _, raw := range blocked {
+		addr := netip.MustParseAddr(raw)
+		if !isOpenSearchMetadataIP(addr) {
+			t.Fatalf("isOpenSearchMetadataIP(%q) = false, want true", raw)
+		}
+	}
+	allowed := []string{
+		"127.0.0.1",
+		"10.0.0.5",
+		"::1",
+		"2001:db8::1",
+	}
+	for _, raw := range allowed {
+		addr := netip.MustParseAddr(raw)
+		if isOpenSearchMetadataIP(addr) {
+			t.Fatalf("isOpenSearchMetadataIP(%q) = true, want false", raw)
+		}
 	}
 }

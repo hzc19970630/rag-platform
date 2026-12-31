@@ -13,6 +13,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/contracts/model"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/tenantdb"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestMultiRoundRecordUsageNeverEvictsAnotherUsersReservation(t *testing.T) {
@@ -376,22 +377,99 @@ func (m *memAtomicSharedBudgetStore) TryReserve(_ context.Context, req AtomicRes
 		activeTok += item.tokens
 		activeCost += item.costUSD
 	}
+	dualWindow := req.DailyWindowStartMS > 0 || req.MonthlyWindowStartMS > 0
+	var (
+		dailyCommitTok    int64
+		dailyCommitCost   float64
+		monthlyCommitTok  int64
+		monthlyCommitCost float64
+	)
 	if m.committed != nil {
 		for field, cw := range m.committed[key] {
 			if !cw.expiresAt.After(req.Now) {
 				delete(m.committed[key], field)
 				continue
 			}
-			if cw.eventID > req.DBMaxEventID && (req.WindowStartMS <= 0 || cw.createdAtMS <= 0 || cw.createdAtMS >= req.WindowStartMS) {
-				activeTok += cw.tokens
-				activeCost += cw.costUSD
+			if cw.eventID > req.DBMaxEventID {
+				if dualWindow {
+					if req.DailyWindowStartMS > 0 && (cw.createdAtMS <= 0 || cw.createdAtMS >= req.DailyWindowStartMS) {
+						dailyCommitTok += cw.tokens
+						dailyCommitCost += cw.costUSD
+					}
+					if req.MonthlyWindowStartMS > 0 && (cw.createdAtMS <= 0 || cw.createdAtMS >= req.MonthlyWindowStartMS) {
+						monthlyCommitTok += cw.tokens
+						monthlyCommitCost += cw.costUSD
+					}
+				} else if req.WindowStartMS <= 0 || cw.createdAtMS <= 0 || cw.createdAtMS >= req.WindowStartMS {
+					dailyCommitTok += cw.tokens
+					dailyCommitCost += cw.costUSD
+				}
 			}
 		}
 	}
-	activeCost = roundUSD(activeCost)
-	if (req.MaxPendingTokens >= 0 && activeTok >= req.MaxPendingTokens) ||
-		(req.MaxPendingCostUSD >= 0 && activeCost >= roundUSD(req.MaxPendingCostUSD)) {
-		return AtomicReserveResult{Admitted: false, PendingTokens: activeTok, PendingCost: activeCost}, nil
+	dailyTok := activeTok + dailyCommitTok
+	dailyCost := roundUSD(activeCost + dailyCommitCost)
+	monthlyTok := activeTok + monthlyCommitTok
+	monthlyCost := roundUSD(activeCost + monthlyCommitCost)
+
+	if dualWindow {
+		dailyMaxTok := int64(-1)
+		dailyMaxCost := float64(-1)
+		if req.DailyWindowStartMS > 0 {
+			dailyMaxTok = req.DailyMaxPendingTokens
+			dailyMaxCost = req.DailyMaxPendingCostUSD
+		}
+		monthlyMaxTok := int64(-1)
+		monthlyMaxCost := float64(-1)
+		if req.MonthlyWindowStartMS > 0 {
+			monthlyMaxTok = req.MonthlyMaxPendingTokens
+			monthlyMaxCost = req.MonthlyMaxPendingCostUSD
+		}
+		if (dailyMaxTok >= 0 && dailyTok >= dailyMaxTok) ||
+			(dailyMaxCost >= 0 && dailyCost >= roundUSD(dailyMaxCost)) {
+			return AtomicReserveResult{
+				Admitted:             false,
+				PendingTokens:        dailyTok,
+				PendingCost:          dailyCost,
+				HasWindowPending:     true,
+				DeniedWindow:         "daily",
+				DailyPendingTokens:   dailyTok,
+				DailyPendingCost:     dailyCost,
+				MonthlyPendingTokens: monthlyTok,
+				MonthlyPendingCost:   monthlyCost,
+			}, nil
+		}
+		if (monthlyMaxTok >= 0 && monthlyTok >= monthlyMaxTok) ||
+			(monthlyMaxCost >= 0 && monthlyCost >= roundUSD(monthlyMaxCost)) {
+			return AtomicReserveResult{
+				Admitted:             false,
+				PendingTokens:        monthlyTok,
+				PendingCost:          monthlyCost,
+				HasWindowPending:     true,
+				DeniedWindow:         "monthly",
+				DailyPendingTokens:   dailyTok,
+				DailyPendingCost:     dailyCost,
+				MonthlyPendingTokens: monthlyTok,
+				MonthlyPendingCost:   monthlyCost,
+			}, nil
+		}
+	} else {
+		if (req.MaxPendingTokens >= 0 && dailyTok >= req.MaxPendingTokens) ||
+			(req.MaxPendingCostUSD >= 0 && dailyCost >= roundUSD(req.MaxPendingCostUSD)) {
+			return AtomicReserveResult{
+				Admitted:             false,
+				PendingTokens:        dailyTok,
+				PendingCost:          dailyCost,
+				DailyPendingTokens:   dailyTok,
+				DailyPendingCost:     dailyCost,
+				MonthlyPendingTokens: dailyTok,
+				MonthlyPendingCost:   dailyCost,
+			}, nil
+		}
+	}
+	retTok, retCost := dailyTok, dailyCost
+	if dualWindow && req.DailyWindowStartMS <= 0 && req.MonthlyWindowStartMS > 0 {
+		retTok, retCost = monthlyTok, monthlyCost
 	}
 	if req.RequestID != "" && (req.ReserveTokens > 0 || req.ReserveCostUSD > 0) {
 		if m.reservations[key] == nil {
@@ -404,13 +482,39 @@ func (m *memAtomicSharedBudgetStore) TryReserve(_ context.Context, req AtomicRes
 			costUSD:   roundUSD(req.ReserveCostUSD),
 			expiresAt: req.Now.Add(req.TTL),
 		}
+		outDailyTok := dailyTok + req.ReserveTokens
+		outDailyCost := roundUSD(dailyCost + req.ReserveCostUSD)
+		outMonthlyTok := monthlyTok + req.ReserveTokens
+		outMonthlyCost := roundUSD(monthlyCost + req.ReserveCostUSD)
+		if !dualWindow {
+			outMonthlyTok = outDailyTok
+			outMonthlyCost = outDailyCost
+		}
 		return AtomicReserveResult{
-			Admitted:      true,
-			PendingTokens: activeTok + req.ReserveTokens,
-			PendingCost:   roundUSD(activeCost + req.ReserveCostUSD),
+			Admitted:             true,
+			PendingTokens:        retTok + req.ReserveTokens,
+			PendingCost:          roundUSD(retCost + req.ReserveCostUSD),
+			HasWindowPending:     dualWindow,
+			DailyPendingTokens:   outDailyTok,
+			DailyPendingCost:     outDailyCost,
+			MonthlyPendingTokens: outMonthlyTok,
+			MonthlyPendingCost:   outMonthlyCost,
 		}, nil
 	}
-	return AtomicReserveResult{Admitted: true, PendingTokens: activeTok, PendingCost: activeCost}, nil
+	outMonthlyTok, outMonthlyCost := monthlyTok, monthlyCost
+	if !dualWindow {
+		outMonthlyTok, outMonthlyCost = dailyTok, dailyCost
+	}
+	return AtomicReserveResult{
+		Admitted:             true,
+		PendingTokens:        retTok,
+		PendingCost:          retCost,
+		HasWindowPending:     dualWindow,
+		DailyPendingTokens:   dailyTok,
+		DailyPendingCost:     dailyCost,
+		MonthlyPendingTokens: outMonthlyTok,
+		MonthlyPendingCost:   outMonthlyCost,
+	}, nil
 }
 
 func (m *memAtomicSharedBudgetStore) CommitUsage(_ context.Context, req AtomicCommitRequest) error {
@@ -557,5 +661,327 @@ func TestAtomicCostBudgetHandlesIEEE754RoundingFailClosed(t *testing.T) {
 	}
 	if _, err := reg.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-new", "u1"); !errors.Is(err, apperror.ErrQuotaExceeded) {
 		t.Fatalf("0.01 + 0.09 against 0.10 cost limit MUST return ErrQuotaExceeded, got %v", err)
+	}
+}
+
+type labeledMetricEvent struct {
+	name   string
+	labels map[string]string
+}
+
+type labeledMetricsRecorder struct {
+	mu     sync.Mutex
+	events []labeledMetricEvent
+}
+
+func (m *labeledMetricsRecorder) Inc(name string, labels map[string]string) {
+	cp := make(map[string]string, len(labels))
+	for k, v := range labels {
+		cp[k] = v
+	}
+	m.mu.Lock()
+	m.events = append(m.events, labeledMetricEvent{name: name, labels: cp})
+	m.mu.Unlock()
+}
+
+func (m *labeledMetricsRecorder) Observe(string, time.Duration, map[string]string) {}
+
+func TestAtomicBudgetDualWindowMidnightMonthlyBreachAttribution(t *testing.T) {
+	db := openB41TestDB(t)
+	now := time.Date(2026, 6, 16, 0, 0, 5, 0, time.UTC)
+	shared := &memAtomicSharedBudgetStore{memSharedBudgetStore: newMemSharedBudgetStore()}
+	metricsSpy := &labeledMetricsRecorder{}
+
+	reg, err := New(db, Options{
+		Models:      []Model{{Name: "deploy-chat", Provider: "local", Capabilities: []model.Capability{model.CapabilityChat}}},
+		Defaults:    map[model.Capability]string{model.CapabilityChat: "deploy-chat"},
+		Now:         func() time.Time { return now },
+		Metrics:     metricsSpy,
+		BudgetStore: shared,
+	})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+
+	ctx := tenantdb.WithTenant(context.Background(), "tenant-a")
+	enabled := true
+	// Both daily (500) and monthly (10000) hard caps enabled.
+	// At 00:00:05 UTC, daily DB usage = 0, monthly DB usage = 9500.
+	// A pre-midnight watermark of 600 tokens from 23:59:55 UTC yesterday breaches
+	// ONLY the monthly limit (9500 + 600 >= 10000), NOT the daily limit (0 < 500)!
+	if _, err := reg.UpsertBudgetPolicy(ctx, "tenant-a", Actor{ID: "admin-a"}, BudgetPolicyInput{
+		KnowledgeBaseID:   "kb-a1",
+		DailyTokenLimit:   500,
+		MonthlyTokenLimit: 10000,
+		Enabled:           &enabled,
+	}); err != nil {
+		t.Fatalf("upsert policy: %v", err)
+	}
+	if err := db.Create(&models.ModelUsageEvent{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1", Operation: "chat", Model: "deploy-chat",
+		PromptTokens: 9500, CompletionTokens: 0, TotalTokens: 9500,
+		CreatedAt: time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC),
+	}).Error; err != nil {
+		t.Fatalf("seed monthly usage: %v", err)
+	}
+	yesterday := time.Date(2026, 6, 15, 23, 59, 55, 0, time.UTC)
+	if err := shared.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "tenant-a", KnowledgeBaseID: "kb-a1",
+		EventID: 99999, Tokens: 600, CommitTTL: 30 * time.Second,
+		CreatedAt: yesterday, Now: yesterday,
+	}); err != nil {
+		t.Fatalf("seed pre-midnight watermark: %v", err)
+	}
+
+	res, err := reg.CheckBudget(ctx, "tenant-a", "kb-a1", "chat", "req-midnight-monthly", "u1")
+	if !errors.Is(err, apperror.ErrQuotaExceeded) {
+		t.Fatalf("expected ErrQuotaExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "monthly") || strings.Contains(err.Error(), "daily") {
+		t.Fatalf("expected monthly breach attribution, got error %q", err.Error())
+	}
+	var foundMonthly bool
+	for _, a := range res.Alerts {
+		if a.Level == BudgetStatusExceeded {
+			if a.Window == "daily" {
+				t.Fatalf("monthly-only midnight breach must NOT emit daily exceeded alert: %+v", res.Alerts)
+			}
+			if a.Window == "monthly" && a.Metric == "tokens" && a.Current == 10100 && a.Threshold == 10000 {
+				foundMonthly = true
+			}
+		}
+	}
+	if !foundMonthly {
+		t.Fatalf("expected monthly tokens exceeded alert (10100 >= 10000), got %+v", res.Alerts)
+	}
+
+	var metricMatched bool
+	metricsSpy.mu.Lock()
+	for _, ev := range metricsSpy.events {
+		if ev.name == "model_budget_blocked_total" {
+			if ev.labels["window"] != "monthly" {
+				t.Fatalf("blocked metric window = %q, want monthly (labels=%v)", ev.labels["window"], ev.labels)
+			}
+			metricMatched = true
+		}
+	}
+	metricsSpy.mu.Unlock()
+	if !metricMatched {
+		t.Fatalf("expected model_budget_blocked_total metric with window=monthly")
+	}
+
+	var audit models.AuditLog
+	if err := db.Where("tenant_id = ? AND action = ?", "tenant-a", AuditActionModelBudgetBlocked).Order("id DESC").Take(&audit).Error; err != nil {
+		t.Fatalf("load blocked audit: %v", err)
+	}
+	if !strings.Contains(audit.Reason, "window=monthly") {
+		t.Fatalf("blocked audit reason = %q, want window=monthly", audit.Reason)
+	}
+}
+
+type captureEvalHook struct {
+	mu   sync.Mutex
+	cmds [][]any
+}
+
+func (h *captureEvalHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *captureEvalHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *captureEvalHook) ProcessHook(_ redis.ProcessHook) redis.ProcessHook {
+	return func(_ context.Context, cmd redis.Cmder) error {
+		args := append([]any(nil), cmd.Args()...)
+		h.mu.Lock()
+		h.cmds = append(h.cmds, args)
+		h.mu.Unlock()
+		switch c := cmd.(type) {
+		case *redis.Cmd:
+			// Return an 8-element admitted reply for TryReserve or int 1 for other scripts.
+			if len(args) >= 2 && strings.EqualFold(fmt.Sprint(args[0]), "evalsha") && len(args) > 15 {
+				c.SetVal([]any{int64(1), int64(50), int64(0), int64(50), int64(0), int64(50), int64(0), int64(0)})
+			} else {
+				c.SetVal(int64(1))
+			}
+		}
+		return nil
+	}
+}
+
+func TestAtomicBudgetTryReserveZeroValueSingleWindowAndNamespaceIsolation(t *testing.T) {
+	now := time.Date(2026, 6, 16, 10, 0, 0, 0, time.UTC)
+	dayStartMS := time.Date(2026, 6, 16, 0, 0, 0, 0, time.UTC).UnixMilli()
+	monthStartMS := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	ctx := context.Background()
+
+	// 1. In-memory store: daily-only caller with zero-value Monthly* fields MUST be admitted.
+	mem := &memAtomicSharedBudgetStore{memSharedBudgetStore: newMemSharedBudgetStore()}
+	dailyRes, err := mem.TryReserve(ctx, AtomicReserveRequest{
+		TenantID:               "t1",
+		KnowledgeBaseID:        "kb1",
+		RequestID:              "req-daily-only",
+		ReserveTokens:          50,
+		DailyMaxPendingTokens:  500,
+		DailyMaxPendingCostUSD: -1,
+		DailyWindowStartMS:     dayStartMS,
+		TTL:                    2 * time.Minute,
+		Now:                    now,
+	})
+	if err != nil || !dailyRes.Admitted || dailyRes.PendingTokens != 50 {
+		t.Fatalf("daily-only TryReserve with zero-value monthly fields denied: (%+v, %v)", dailyRes, err)
+	}
+
+	// Monthly-only caller with zero-value Daily* fields MUST be admitted.
+	monthlyRes, err := mem.TryReserve(ctx, AtomicReserveRequest{
+		TenantID:                 "t1",
+		KnowledgeBaseID:          "kb2",
+		RequestID:                "req-monthly-only",
+		ReserveTokens:            50,
+		MonthlyMaxPendingTokens:  500,
+		MonthlyMaxPendingCostUSD: -1,
+		MonthlyWindowStartMS:     monthStartMS,
+		TTL:                      2 * time.Minute,
+		Now:                      now,
+	})
+	if err != nil || !monthlyRes.Admitted || monthlyRes.PendingTokens != 50 {
+		t.Fatalf("monthly-only TryReserve with zero-value daily fields denied: (%+v, %v)", monthlyRes, err)
+	}
+
+	// 2. RequestID == "committed:1" alongside committed EventID == 1 in mem store:
+	//    zero watermark corruption and zero pending balance leak.
+	if err := mem.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "t1", KnowledgeBaseID: "kb-ns",
+		EventID: 1, Tokens: 400, CommitTTL: 30 * time.Second,
+		CreatedAt: now, Now: now,
+	}); err != nil {
+		t.Fatalf("seed committed:1 watermark: %v", err)
+	}
+	nsRes, err := mem.TryReserve(ctx, AtomicReserveRequest{
+		TenantID:          "t1",
+		KnowledgeBaseID:   "kb-ns",
+		RequestID:         "committed:1",
+		ReserveTokens:     100,
+		MaxPendingTokens:  1000,
+		MaxPendingCostUSD: -1,
+		DBMaxEventID:      0,
+		TTL:               2 * time.Minute,
+		Now:               now,
+	})
+	if err != nil || !nsRes.Admitted || nsRes.PendingTokens != 500 {
+		t.Fatalf("TryReserve(requestId='committed:1') alongside eventID=1 = (%+v, %v), want admitted pending=500", nsRes, err)
+	}
+	if err := mem.Release(ctx, "t1", "kb-ns", "committed:1"); err != nil {
+		t.Fatalf("Release('committed:1'): %v", err)
+	}
+	if pendTok, _, _ := mem.PendingUsage(ctx, "t1", "kb-ns", now); pendTok != 0 {
+		t.Fatalf("expected 0 active pending after releasing 'committed:1', got %d", pendTok)
+	}
+	// Committed watermark eventID=1 MUST remain intact (stale reader DBMaxEventID=0 sees 400 >= 400 and denies).
+	checkWM, err := mem.TryReserve(ctx, AtomicReserveRequest{
+		TenantID:          "t1",
+		KnowledgeBaseID:   "kb-ns",
+		RequestID:         "req-check",
+		ReserveTokens:     10,
+		MaxPendingTokens:  400,
+		MaxPendingCostUSD: -1,
+		DBMaxEventID:      0,
+		TTL:               2 * time.Minute,
+		Now:               now,
+	})
+	if err != nil || checkWM.Admitted || checkWM.PendingTokens != 400 {
+		t.Fatalf("committed:1 watermark was corrupted after releasing requestId='committed:1': (%+v, %v)", checkWM, err)
+	}
+
+	// 3. RedisBudgetStore Go-level verification via command capture hook:
+	//    - Active reservation fields are namespaced with "req:" across TryReserve, CommitUsage, Reserve, Release.
+	//    - Zero-value inactive windows in dual-window TryReserve pass -1 caps to Lua.
+	//    - Lua scripts guard HDEL resKey with parse_reservation(raw).
+	hook := &captureEvalHook{}
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+	t.Cleanup(func() { _ = client.Close() })
+	client.AddHook(hook)
+	store := NewRedisBudgetStore(client, "test:ns")
+
+	if _, err := store.TryReserve(ctx, AtomicReserveRequest{
+		TenantID:               "t1",
+		KnowledgeBaseID:        "kb1",
+		RequestID:              "committed:1",
+		ReserveTokens:          50,
+		DailyMaxPendingTokens:  500,
+		DailyMaxPendingCostUSD: -1,
+		DailyWindowStartMS:     dayStartMS,
+		TTL:                    2 * time.Minute,
+		Now:                    now,
+	}); err != nil {
+		t.Fatalf("RedisBudgetStore.TryReserve(daily-only): %v", err)
+	}
+	if _, err := store.TryReserve(ctx, AtomicReserveRequest{
+		TenantID:                 "t1",
+		KnowledgeBaseID:          "kb1",
+		RequestID:                "committed:1",
+		ReserveTokens:            50,
+		MonthlyMaxPendingTokens:  500,
+		MonthlyMaxPendingCostUSD: -1,
+		MonthlyWindowStartMS:     monthStartMS,
+		TTL:                      2 * time.Minute,
+		Now:                      now,
+	}); err != nil {
+		t.Fatalf("RedisBudgetStore.TryReserve(monthly-only): %v", err)
+	}
+	if err := store.CommitUsage(ctx, AtomicCommitRequest{
+		TenantID: "t1", KnowledgeBaseID: "kb1",
+		RequestID: "committed:1", EventID: 1, Tokens: 100,
+		CommitTTL: 30 * time.Second, CreatedAt: now, Now: now,
+	}); err != nil {
+		t.Fatalf("RedisBudgetStore.CommitUsage: %v", err)
+	}
+	if err := store.Reserve(ctx, "t1", "kb1", "committed:1", "chat", 50, 0.01, time.Minute, now); err != nil {
+		t.Fatalf("RedisBudgetStore.Reserve: %v", err)
+	}
+	if err := store.Release(ctx, "t1", "kb1", "committed:1"); err != nil {
+		t.Fatalf("RedisBudgetStore.Release: %v", err)
+	}
+
+	hook.mu.Lock()
+	cmds := append([][]any(nil), hook.cmds...)
+	hook.mu.Unlock()
+	if len(cmds) != 5 {
+		t.Fatalf("expected 5 captured Redis script calls, got %d", len(cmds))
+	}
+	// evalsha <sha> <numkeys> <keys...> <ARGV[1]...>
+	// 5-key scripts (TryReserve, CommitUsage): ARGV[1] is at index 8.
+	// 3-key scripts (Reserve, Release): ARGV[1] is at index 6.
+	if got := fmt.Sprint(cmds[0][8]); got != "req:committed:1" {
+		t.Fatalf("TryReserve(daily-only) ARGV[1] = %q, want req:committed:1", got)
+	}
+	// Daily-only TryReserve must pass monthlyMaxTok=-1 (ARGV[11]=idx 18) and monthlyMaxCostMicros=-1 (ARGV[12]=idx 19).
+	if cmds[0][18] != int64(-1) || cmds[0][19] != int64(-1) {
+		t.Fatalf("daily-only TryReserve must force monthly caps to -1, got tok=%v cost=%v", cmds[0][18], cmds[0][19])
+	}
+	// Monthly-only TryReserve must pass dailyMaxTok=-1 (ARGV[8]=idx 15) and dailyMaxCostMicros=-1 (ARGV[9]=idx 16).
+	if got := fmt.Sprint(cmds[1][8]); got != "req:committed:1" {
+		t.Fatalf("TryReserve(monthly-only) ARGV[1] = %q, want req:committed:1", got)
+	}
+	if cmds[1][15] != int64(-1) || cmds[1][16] != int64(-1) {
+		t.Fatalf("monthly-only TryReserve must force daily caps to -1, got tok=%v cost=%v", cmds[1][15], cmds[1][16])
+	}
+	// CommitUsage: ARGV[1] (reqID) == "req:committed:1" while ARGV[3] (commitField) == "committed:1".
+	if gotReq, gotCommit := fmt.Sprint(cmds[2][8]), fmt.Sprint(cmds[2][10]); gotReq != "req:committed:1" || gotCommit != "committed:1" {
+		t.Fatalf("CommitUsage fields = (req=%q, commit=%q), want (req:committed:1, committed:1)", gotReq, gotCommit)
+	}
+	// Reserve & Release (3 keys -> ARGV[1] at index 6).
+	if got := fmt.Sprint(cmds[3][6]); got != "req:committed:1" {
+		t.Fatalf("Reserve ARGV[1] = %q, want req:committed:1", got)
+	}
+	if got := fmt.Sprint(cmds[4][6]); got != "req:committed:1" {
+		t.Fatalf("Release ARGV[1] = %q, want req:committed:1", got)
+	}
+
+	// Verify Lua scripts guard HDEL behind parse_reservation(raw) so direct calls never delete "c:..." entries.
+	for name, src := range map[string]string{"release": redisReleaseBudgetLua, "commit": redisCommitBudgetLua} {
+		parseIdx := strings.Index(src, "parse_reservation(raw)")
+		hdelIdx := strings.Index(src, `redis.call("HDEL", resKey, reqID)`)
+		if parseIdx < 0 || hdelIdx < 0 || hdelIdx < parseIdx {
+			t.Fatalf("%s Lua script must guard HDEL resKey reqID behind parse_reservation(raw)", name)
+		}
 	}
 }

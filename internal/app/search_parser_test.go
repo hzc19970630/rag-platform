@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -94,7 +96,18 @@ func TestBuildKeywordSearchersBackends(t *testing.T) {
 	})
 
 	t.Run("opensearch wires MultiWriter, shared client, and egress guard", func(t *testing.T) {
+		if err := db.Exec(`CREATE TABLE IF NOT EXISTS knowledge_bases (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, acl_version INTEGER NOT NULL DEFAULT 0)`).Error; err != nil {
+			t.Fatalf("create knowledge_bases table: %v", err)
+		}
+		if err := db.Exec(`INSERT OR REPLACE INTO knowledge_bases (id, tenant_id, acl_version) VALUES ('kb-1', 'tenant-1', 7)`).Error; err != nil {
+			t.Fatalf("seed knowledge_bases row: %v", err)
+		}
+		var lastReqBody string
+		var reqCount int
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount++
+			raw, _ := io.ReadAll(r.Body)
+			lastReqBody = string(raw)
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"hits": map[string]any{
@@ -156,6 +169,37 @@ func TestBuildKeywordSearchersBackends(t *testing.T) {
 		}
 		if len(hits) != 1 || hits[0].PageID != "page-1" || hits[0].VersionID != "ver-1" || hits[0].Title != "Policy" {
 			t.Fatalf("unexpected knowledge hits: %+v", hits)
+		}
+		if !strings.Contains(lastReqBody, `"acl_version":7`) {
+			t.Fatalf("expected OpenSearch knowledge request to push down acl_version=7, got %s", lastReqBody)
+		}
+		if reqCount != 1 {
+			t.Fatalf("expected 1 OpenSearch request for existing KB, got %d", reqCount)
+		}
+
+		// Missing KB, cross-tenant KB, and deleted KB MUST fail closed with 0 hits
+		// and NEVER query OpenSearch without an acl_version filter.
+		missingHits, err := wiring.knowledge.SearchKnowledgeKeyword(context.Background(), "tenant-1", "kb-missing", "retention", 5)
+		if err != nil || len(missingHits) != 0 {
+			t.Fatalf("missing KB search = (%+v, %v), want (0 hits, nil)", missingHits, err)
+		}
+		wrongTenantHits, err := wiring.knowledge.SearchKnowledgeKeyword(context.Background(), "tenant-other", "kb-1", "retention", 5)
+		if err != nil || len(wrongTenantHits) != 0 {
+			t.Fatalf("wrong-tenant KB search = (%+v, %v), want (0 hits, nil)", wrongTenantHits, err)
+		}
+		if err := db.Exec(`DELETE FROM knowledge_bases WHERE id = 'kb-1' AND tenant_id = 'tenant-1'`).Error; err != nil {
+			t.Fatalf("delete knowledge_bases row: %v", err)
+		}
+		deletedHits, err := wiring.knowledge.SearchKnowledgeKeyword(context.Background(), "tenant-1", "kb-1", "retention", 5)
+		if err != nil || len(deletedHits) != 0 {
+			t.Fatalf("deleted KB search = (%+v, %v), want (0 hits, nil)", deletedHits, err)
+		}
+		if reqCount != 1 {
+			t.Fatalf("missing/cross-tenant/deleted KB must never query OpenSearch, saw %d total requests", reqCount)
+		}
+		// Restore kb-1 for the deny egress test below.
+		if err := db.Exec(`INSERT INTO knowledge_bases (id, tenant_id, acl_version) VALUES ('kb-1', 'tenant-1', 7)`).Error; err != nil {
+			t.Fatalf("restore knowledge_bases row: %v", err)
 		}
 
 		// Verify egress guard enforcement blocks non-allowlisted OpenSearch requests.

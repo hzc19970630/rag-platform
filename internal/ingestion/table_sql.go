@@ -14,6 +14,7 @@ import (
 	"github.com/hzc19970630/rag-platform/internal/modelregistry"
 	"github.com/hzc19970630/rag-platform/internal/platform/persistence/models"
 	"github.com/hzc19970630/rag-platform/internal/platform/resilience"
+	"github.com/hzc19970630/rag-platform/internal/platform/token"
 	"github.com/hzc19970630/rag-platform/internal/tableqa"
 )
 
@@ -236,13 +237,19 @@ func (s *Service) askTableSQL(ctx context.Context, principal authz.Principal, kn
 		return s.tableAskSQLFallback(ctx, principal, knowledgeBaseID, input, asset, "model_error")
 	}
 	if s.tableSQL.Governance != nil {
+		promptTokens := response.PromptTokens
+		completionTokens := response.CompletionTokens
+		if promptTokens <= 0 && completionTokens <= 0 {
+			promptTokens = token.Estimate(systemPrompt + "\n" + question)
+			completionTokens = token.Estimate(response.Text)
+		}
 		if recordErr := s.tableSQL.Governance.RecordUsage(context.WithoutCancel(ctx), modelregistry.UsageRecordInput{
 			TenantID:         principal.TenantID,
 			KnowledgeBaseID:  knowledgeBaseID,
 			Operation:        "table_qa",
 			Model:            usedModel,
-			PromptTokens:     response.PromptTokens,
-			CompletionTokens: response.CompletionTokens,
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
 			FallbackUsed:     (primaryModel != "" && usedModel != primaryModel) || preFlightFrom != "",
 			PrimaryModel:     primaryModel,
 			RequestID:        reqID,

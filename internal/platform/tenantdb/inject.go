@@ -554,17 +554,22 @@ func tableName(explicit, fallback string) string {
 }
 
 // parseTableHead normalizes the primary table clause before any comma-join:
-// skips leading SQL comments, strips optional wrapping parens and PostgreSQL's
-// leading ONLY keyword, and collapses whitespace around dot separators so
-// "/*c*/ ONLY (public . CHUNKS) AS c, documents d" yields ("public.CHUNKS", "c").
+// strips SQL comments (-- and nested /* ... */) before splitting on an unquoted
+// comma, strips optional wrapping parens and PostgreSQL's leading ONLY keyword,
+// and collapses whitespace around dot separators so
+// "/* a, b */ ONLY (public . CHUNKS) AS c, documents d" yields ("public.CHUNKS", "c").
 func parseTableHead(table string) (baseName string, alias string) {
-	head, _, _ := strings.Cut(strings.TrimSpace(table), ",")
-	// Strip SQL comments only (preserve double-quoted identifiers such as "public"."CHUNKS").
+	trimmed := strings.TrimSpace(table)
+	// Strip SQL comments first and stop at the first comma outside comments
+	// and double-quoted identifiers so comments like "/* a, b */ chunks c" or
+	// "-- a, b\nchunks c" can never truncate the table name.
 	var b strings.Builder
-	for i := 0; i < len(head); {
-		if (head[i] == '-' && i+1 < len(head) && head[i+1] == '-') ||
-			(head[i] == '/' && i+1 < len(head) && head[i+1] == '*') {
-			next, _, ok := consumeSQLNonCode(head, i)
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); {
+		ch := trimmed[i]
+		if (ch == '-' && i+1 < len(trimmed) && trimmed[i+1] == '-') ||
+			(ch == '/' && i+1 < len(trimmed) && trimmed[i+1] == '*') {
+			next, _, ok := consumeSQLNonCode(trimmed, i)
 			if !ok {
 				break
 			}
@@ -572,7 +577,20 @@ func parseTableHead(table string) (baseName string, alias string) {
 			i = next
 			continue
 		}
-		b.WriteByte(head[i])
+		if ch == '"' {
+			next, _, ok := consumeSQLNonCode(trimmed, i)
+			if !ok {
+				b.WriteString(trimmed[i:])
+				break
+			}
+			b.WriteString(trimmed[i:next])
+			i = next
+			continue
+		}
+		if ch == ',' {
+			break
+		}
+		b.WriteByte(ch)
 		i++
 	}
 	cleaned := strings.TrimSpace(b.String())

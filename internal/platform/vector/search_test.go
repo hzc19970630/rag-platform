@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hzc19970630/rag-platform/internal/contracts/ports"
 	"gorm.io/driver/postgres"
@@ -518,6 +519,181 @@ func TestSearchVectorPgvector07FallbackBumpsAndClampsEFSearch(t *testing.T) {
 		}
 		if !foundEFBoost {
 			t.Fatalf("second query must still boost hnsw.ef_search to 200, got %v", secondExecs)
+		}
+	})
+}
+
+type spyVectorMetrics struct {
+	mu     sync.Mutex
+	counts map[string]int64
+}
+
+func (m *spyVectorMetrics) Inc(name string, _ map[string]string) {
+	m.mu.Lock()
+	if m.counts == nil {
+		m.counts = make(map[string]int64)
+	}
+	m.counts[name]++
+	m.mu.Unlock()
+}
+
+func (m *spyVectorMetrics) Observe(string, time.Duration, map[string]string) {}
+
+func (m *spyVectorMetrics) count(name string) int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.counts[name]
+}
+
+func TestSearchVectorDimensionCapSkipsFutileSecondScanAndSuppressesThresholdUnderfillMetric(t *testing.T) {
+	t.Run("rejects dimension exceeding pgvector halfvec 4000 limit", func(t *testing.T) {
+		state := &vectorMockState{}
+		searcher := NewSearcherWithMetrics(openVectorMockPostgresDB(t, state), nil)
+		oversized := make([]float32, maxHalfvecDimension+1)
+		if _, err := searcher.SearchVector(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, EmbeddingModel: "m1", TopK: 5,
+		}, oversized); err == nil || !strings.Contains(err.Error(), "exceeds halfvec limit") {
+			t.Fatalf("expected halfvec dimension limit error, got %v", err)
+		}
+	})
+
+	t.Run("skips futile 2nd HNSW fallback scan when iterativeScanUnsupported is true", func(t *testing.T) {
+		state := &vectorMockState{
+			execErr: func(sqlText string) error {
+				if strings.Contains(sqlText, "hnsw.iterative_scan") {
+					return fakeSQLStateErr{state: "42704", msg: `ERROR: unrecognized configuration parameter "hnsw.iterative_scan"`}
+				}
+				return nil
+			},
+			queryResults: [][][]driver.Value{
+				// Primary CTE saturates limit=20 with stale chunks (sentinel row ann_rows=20),
+				// but iterative_scan returned 42704 -> must NOT waste a 2nd scan!
+				{vectorHitRow("", 0.0, 20)},
+			},
+		}
+		searcher := NewSearcherWithMetrics(openVectorMockPostgresDB(t, state), nil)
+		hits, err := searcher.SearchVector(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, EmbeddingModel: "m1",
+			TopK: 5, Oversample: 4, IterativeScan: true,
+		}, []float32{0.1, 0.2, 0.3})
+		if err != nil {
+			t.Fatalf("SearchVector: %v", err)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("expected 0 hits, got %+v", hits)
+		}
+		_, queries := state.snapshot()
+		if len(queries) != 1 {
+			t.Fatalf("expected 1 query when iterativeScanUnsupported=true (skip futile 2nd scan), got %d", len(queries))
+		}
+	})
+
+	t.Run("does not increment vector_recall_underfill_total when full pool was threshold-pruned", func(t *testing.T) {
+		// TopK=3, DB returns 3 active rows (full candidate pool), 2 pruned by Threshold=0.70 -> 1 hit.
+		state := &vectorMockState{
+			queryResults: [][][]driver.Value{
+				{
+					vectorHitRow("c-1", 0.90, 12),
+					vectorHitRow("c-2", 0.50, 12),
+					vectorHitRow("c-3", 0.30, 12),
+				},
+			},
+		}
+		metricsSpy := &spyVectorMetrics{}
+		searcher := NewSearcherWithMetrics(openVectorMockPostgresDB(t, state), metricsSpy)
+		hits, err := searcher.SearchVector(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, EmbeddingModel: "m1",
+			TopK: 3, Oversample: 4, Threshold: 0.70, IterativeScan: true,
+		}, []float32{0.1, 0.2, 0.3})
+		if err != nil {
+			t.Fatalf("SearchVector: %v", err)
+		}
+		if len(hits) != 1 {
+			t.Fatalf("expected 1 hit above threshold, got %d", len(hits))
+		}
+		if got := metricsSpy.count("vector_recall_underfill_total"); got != 0 {
+			t.Fatalf("threshold-pruned full candidate pool must not increment underfill metric, got %d", got)
+		}
+
+		// Genuine underfill (only 1 raw row returned for TopK=3) MUST still increment underfill metric.
+		state2 := &vectorMockState{
+			queryResults: [][][]driver.Value{
+				{vectorHitRow("c-1", 0.90, 1)},
+			},
+		}
+		searcher2 := NewSearcherWithMetrics(openVectorMockPostgresDB(t, state2), metricsSpy)
+		if _, err := searcher2.SearchVector(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, EmbeddingModel: "m1",
+			TopK: 3, Oversample: 4, Threshold: 0.70, IterativeScan: true,
+		}, []float32{0.1, 0.2, 0.3}); err != nil {
+			t.Fatalf("SearchVector genuine underfill: %v", err)
+		}
+		if got := metricsSpy.count("vector_recall_underfill_total"); got != 1 {
+			t.Fatalf("genuine underfill must increment underfill metric to 1, got %d", got)
+		}
+	})
+
+	t.Run("equal-hit fallback with threshold-pruned full pool does not falsely increment underfill metric", func(t *testing.T) {
+		// TopK=3, Oversample=4 (limit=12), Threshold=0.70.
+		// Primary CTE saturates ann_rows=12 with stale rows + 1 active row above threshold (rawRows=1, thresholdPruned=false).
+		// Fallback joined scan finds 3 active rows (1 above threshold, 2 pruned below 0.70 -> len(fallbackHits)==len(hits)==1,
+		// fallbackRawRows=3 >= TopK, fallbackThresholdPruned=true). Underfill metric MUST stay 0!
+		state := &vectorMockState{
+			queryResults: [][][]driver.Value{
+				{
+					vectorHitRow("c-1", 0.90, 12),
+				},
+				{
+					vectorHitRow("c-1", 0.90, 0),
+					vectorHitRow("c-2", 0.50, 0),
+					vectorHitRow("c-3", 0.30, 0),
+				},
+			},
+		}
+		metricsSpy := &spyVectorMetrics{}
+		searcher := NewSearcherWithMetrics(openVectorMockPostgresDB(t, state), metricsSpy)
+		hits, err := searcher.SearchVector(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, EmbeddingModel: "m1",
+			TopK: 3, Oversample: 4, Threshold: 0.70, IterativeScan: true,
+		}, []float32{0.1, 0.2, 0.3})
+		if err != nil {
+			t.Fatalf("SearchVector equal-hit fallback: %v", err)
+		}
+		if len(hits) != 1 || hits[0].ChunkID != "c-1" {
+			t.Fatalf("expected 1 hit c-1, got %+v", hits)
+		}
+		_, queries := state.snapshot()
+		if len(queries) != 2 {
+			t.Fatalf("expected primary + fallback (2 queries), got %d", len(queries))
+		}
+		if got := metricsSpy.count("vector_recall_underfill_total"); got != 0 {
+			t.Fatalf("equal-hit fallback with threshold-pruned full pool must not increment underfill metric, got %d", got)
+		}
+
+		// Also verify 0-hit equal fallback (primary sentinel ann_rows=12, fallback finds 3 rows all below threshold).
+		stateZero := &vectorMockState{
+			queryResults: [][][]driver.Value{
+				{vectorHitRow("", 0.0, 12)},
+				{
+					vectorHitRow("c-a", 0.50, 0),
+					vectorHitRow("c-b", 0.40, 0),
+					vectorHitRow("c-c", 0.30, 0),
+				},
+			},
+		}
+		searcherZero := NewSearcherWithMetrics(openVectorMockPostgresDB(t, stateZero), metricsSpy)
+		zeroHits, err := searcherZero.SearchVector(context.Background(), ports.RecallRequest{
+			TenantID: "t1", KnowledgeBaseIDs: []string{"kb-1"}, EmbeddingModel: "m1",
+			TopK: 3, Oversample: 4, Threshold: 0.70, IterativeScan: true,
+		}, []float32{0.1, 0.2, 0.3})
+		if err != nil {
+			t.Fatalf("SearchVector 0-hit equal fallback: %v", err)
+		}
+		if len(zeroHits) != 0 {
+			t.Fatalf("expected 0 hits below threshold, got %+v", zeroHits)
+		}
+		if got := metricsSpy.count("vector_recall_underfill_total"); got != 0 {
+			t.Fatalf("0-hit equal fallback with threshold-pruned full pool must not increment underfill metric, got %d", got)
 		}
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -924,5 +925,321 @@ func TestUploadNewVersionKeepsPreviousVersionLiveUntilCutoverOrOnFailure(t *test
 	}
 	if v1.Status != StatusCancelled || v1.ErrorCode != "superseded" {
 		t.Fatalf("v1 not superseded after v3 cutover: status=%s code=%s", v1.Status, v1.ErrorCode)
+	}
+}
+
+func TestShadowUploadPreservesChineseAndSpaceFilenamesAcrossCutover(t *testing.T) {
+	service, db, objects := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+	now := time.Now().UTC()
+
+	// Seed initial EVIDENCE_READY document named report_v1.pdf.
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Updates(map[string]any{
+		"filename": "report_v1.pdf", "mime_type": "application/pdf",
+	}).Error; err != nil {
+		t.Fatalf("seed report_v1.pdf: %v", err)
+	}
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+		"filename": "report_v1.pdf", "mime_type": "application/pdf",
+		"source_object_key": "tenants/tenant-a/knowledge-bases/kb-a/documents/doc-a/versions/ver-1/source/report_v1.pdf",
+	}).Error; err != nil {
+		t.Fatalf("seed ver-1 filename: %v", err)
+	}
+
+	cutOver := func(t *testing.T, upload UploadResult, tag string) {
+		t.Helper()
+		pID := "p-" + tag
+		cID := "c-" + tag
+		if err := db.Create(&models.Chunk{
+			ID: pID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentVersionID: upload.Version.ID, Ordinal: 0, Content: "body " + tag,
+			ContentHash: "hp-" + tag, Status: StatusParent, CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed parent %s: %v", tag, err)
+		}
+		if err := db.Create(&models.Chunk{
+			ID: cID, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentVersionID: upload.Version.ID, ParentID: pID, Ordinal: 0, Content: "body " + tag,
+			ContentHash: "hc-" + tag, Status: StatusEmbedded, CreatedAt: now, UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("seed child %s: %v", tag, err)
+		}
+		worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
+		if err := worker.index(ctx, Task{
+			Stage: StageIndex,
+			Envelope: Envelope{
+				SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+				DocumentID: "doc-a", DocumentVersionID: upload.Version.ID, PipelineRunID: upload.Pipeline.ID,
+				IdempotencyKey: upload.Pipeline.ID + ":" + StageIndex,
+			},
+		}); err != nil {
+			t.Fatalf("StageIndex cutover %s: %v", tag, err)
+		}
+	}
+
+	cases := []struct {
+		tag      string
+		filename string
+		body     string
+	}{
+		{"cjk1", "2026年财报.pdf", "%PDF-1.4 cjk1"},
+		{"space", "Q3 Report.pdf", "%PDF-1.4 space"},
+		{"cjk2", "财务报告.pdf", "%PDF-1.4 cjk2"},
+		// Uploading a purely-CJK filename over another purely-CJK filename: both
+		// S3 object keys sanitize to `_.pdf`, yet documents.filename MUST update.
+		{"cjk3", "审计报告.pdf", "%PDF-1.4 cjk3"},
+	}
+
+	prevFilename := "report_v1.pdf"
+	for _, tc := range cases {
+		uploaded, err := service.Upload(ctx, principal, UploadInput{
+			KnowledgeBaseID: "kb-a", DocumentID: "doc-a",
+			Filename: tc.filename, MimeType: "application/pdf",
+			Content: []byte(tc.body),
+		})
+		if err != nil {
+			t.Fatalf("upload %s (%s): %v", tc.tag, tc.filename, err)
+		}
+		if uploaded.Version.Filename != tc.filename || uploaded.Version.MimeType != "application/pdf" {
+			t.Fatalf("%s version persisted filename=%q mime=%q, want %q / application/pdf",
+				tc.tag, uploaded.Version.Filename, uploaded.Version.MimeType, tc.filename)
+		}
+		// Before cutover, live document filename remains unchanged.
+		var beforeDoc models.Document
+		if err := db.First(&beforeDoc, "id = ?", "doc-a").Error; err != nil {
+			t.Fatalf("reload doc before %s cutover: %v", tc.tag, err)
+		}
+		if beforeDoc.Filename != prevFilename {
+			t.Fatalf("before %s cutover filename = %q, want live %q", tc.tag, beforeDoc.Filename, prevFilename)
+		}
+
+		cutOver(t, uploaded, tc.tag)
+
+		var afterDoc models.Document
+		if err := db.First(&afterDoc, "id = ?", "doc-a").Error; err != nil {
+			t.Fatalf("reload doc after %s cutover: %v", tc.tag, err)
+		}
+		if afterDoc.Filename != tc.filename || afterDoc.MimeType != "application/pdf" {
+			t.Fatalf("after %s cutover filename=%q mime=%q, want %q / application/pdf",
+				tc.tag, afterDoc.Filename, afterDoc.MimeType, tc.filename)
+		}
+		prevFilename = tc.filename
+	}
+}
+
+func TestReparseForIndexModeDoesNotMutateLiveDocumentBeforeCutover(t *testing.T) {
+	service, db, objects := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+	now := time.Now().UTC()
+
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Update("index_mode", IndexModeStandard).Error; err != nil {
+		t.Fatalf("seed document index_mode: %v", err)
+	}
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+		"index_mode": IndexModeStandard, "storage_mode": StorageModeFull,
+	}).Error; err != nil {
+		t.Fatalf("seed version index_mode: %v", err)
+	}
+
+	switched, err := service.SetIndexMode(ctx, principal, "doc-a", IndexModeDeep)
+	if err != nil {
+		t.Fatalf("SetIndexMode(deep): %v", err)
+	}
+	if switched.Version.IndexMode != IndexModeDeep {
+		t.Fatalf("candidate version index_mode = %q, want %q", switched.Version.IndexMode, IndexModeDeep)
+	}
+	var doc models.Document
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc: %v", err)
+	}
+	if doc.IndexMode != IndexModeStandard || doc.LatestVersionID != "ver-1" {
+		t.Fatalf("live doc index_mode mutated before cutover: index_mode=%q latest=%q", doc.IndexMode, doc.LatestVersionID)
+	}
+
+	// Simulate StageIndex cutover -> documents.index_mode now flips atomically to deep.
+	if err := db.Create(&models.Chunk{
+		ID: "im-p", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: switched.Version.ID, Ordinal: 0, Content: "deep table",
+		ContentHash: "h-im-p", Status: StatusParent, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed parent: %v", err)
+	}
+	if err := db.Create(&models.Chunk{
+		ID: "im-c", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: switched.Version.ID, ParentID: "im-p", Ordinal: 0, Content: "deep table",
+		ContentHash: "h-im-c", Status: StatusEmbedded, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed child: %v", err)
+	}
+	worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
+	if err := worker.index(ctx, Task{
+		Stage: StageIndex,
+		Envelope: Envelope{
+			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: switched.Version.ID, PipelineRunID: switched.Pipeline.ID,
+			IdempotencyKey: switched.Pipeline.ID + ":" + StageIndex,
+		},
+	}); err != nil {
+		t.Fatalf("StageIndex cutover: %v", err)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc after cutover: %v", err)
+	}
+	if doc.IndexMode != IndexModeDeep || doc.LatestVersionID != switched.Version.ID {
+		t.Fatalf("after cutover doc index_mode=%q latest=%q, want deep/%s", doc.IndexMode, doc.LatestVersionID, switched.Version.ID)
+	}
+}
+
+func TestActivateVersionRestoresFilenameMimeTypeAndIndexMode(t *testing.T) {
+	service, db, _ := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+	now := time.Now().UTC()
+
+	const docxMime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+	// v1 is a superseded .pdf version indexed in standard mode (with ready package).
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Updates(map[string]any{
+		"filename":   "report_v1.pdf",
+		"mime_type":  "application/pdf",
+		"index_mode": IndexModeStandard,
+		"status":     StatusCancelled,
+	}).Error; err != nil {
+		t.Fatalf("update ver-1: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-v1", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", ContentHash: "h-v1", ACLVersion: 1,
+		Status: StatusStale, PackageJSON: "{}", PublishedAt: &now, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed pkg-v1: %v", err)
+	}
+
+	// v2 is the current live .docx version indexed in deep mode.
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-2", DocumentID: "doc-a", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 2, ContentHash: "h-v2", SizeBytes: 64, SourceObjectKey: "source-key-v2",
+		Filename: "report_v2.docx", MimeType: docxMime, IndexMode: IndexModeDeep,
+		Status: StatusEvidenceReady, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed ver-2: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-v2", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-2", ContentHash: "h-v2", ACLVersion: 1,
+		Status: StatusEvidenceReady, PackageJSON: "{}", PublishedAt: &now, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed pkg-v2: %v", err)
+	}
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Updates(map[string]any{
+		"filename":          "report_v2.docx",
+		"mime_type":         docxMime,
+		"index_mode":        IndexModeDeep,
+		"latest_version_id": "ver-2",
+		"status":            StatusEvidenceReady,
+	}).Error; err != nil {
+		t.Fatalf("seed doc-a on v2: %v", err)
+	}
+
+	// Roll back from v2 (.docx, deep) -> v1 (.pdf, standard).
+	view, err := service.ActivateVersion(ctx, principal, "doc-a", "ver-1")
+	if err != nil {
+		t.Fatalf("ActivateVersion(ver-1): %v", err)
+	}
+	if view.Document.LatestVersionID != "ver-1" || view.Document.Filename != "report_v1.pdf" ||
+		view.Document.MimeType != "application/pdf" || view.Document.IndexMode != IndexModeStandard {
+		t.Fatalf("returned DocumentView after rollback = %+v, want ver-1 / report_v1.pdf / application/pdf / standard", view.Document)
+	}
+	var doc models.Document
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc-a: %v", err)
+	}
+	if doc.LatestVersionID != "ver-1" || doc.Filename != "report_v1.pdf" ||
+		doc.MimeType != "application/pdf" || doc.IndexMode != IndexModeStandard {
+		t.Fatalf("persisted doc after rollback = filename:%q mime:%q index_mode:%q latest:%q, want report_v1.pdf / application/pdf / standard / ver-1",
+			doc.Filename, doc.MimeType, doc.IndexMode, doc.LatestVersionID)
+	}
+
+	// Roll back to a version whose mime_type is blank -> mime_type is inferred from filename.
+	if err := db.Create(&models.DocumentVersion{
+		ID: "ver-3", DocumentID: "doc-a", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		Version: 3, ContentHash: "h-v3", SizeBytes: 32, SourceObjectKey: "source-key-v3",
+		Filename: "notes.md", MimeType: "", IndexMode: IndexModeLexical,
+		Status: StatusCancelled, ACLVersion: 1, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed ver-3: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-v3", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-3", ContentHash: "h-v3", ACLVersion: 1,
+		Status: StatusStale, PackageJSON: "{}", PublishedAt: &now, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed pkg-v3: %v", err)
+	}
+	if _, err := service.ActivateVersion(ctx, principal, "doc-a", "ver-3"); err != nil {
+		t.Fatalf("ActivateVersion(ver-3): %v", err)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc-a after ver-3: %v", err)
+	}
+	if doc.LatestVersionID != "ver-3" || doc.Filename != "notes.md" ||
+		doc.MimeType != "text/markdown" || doc.IndexMode != IndexModeLexical {
+		t.Fatalf("persisted doc after inferred-mime rollback = filename:%q mime:%q index_mode:%q latest:%q, want notes.md / text/markdown / lexical / ver-3",
+			doc.Filename, doc.MimeType, doc.IndexMode, doc.LatestVersionID)
+	}
+}
+
+type cancellingPrefixUpdaterIndex struct {
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (u *cancellingPrefixUpdaterIndex) WriteEmbeddings(context.Context, string, string, []EmbeddingRecord) error {
+	return nil
+}
+func (u *cancellingPrefixUpdaterIndex) IndexChunks(context.Context, string, []ChunkDocument) error {
+	return nil
+}
+func (u *cancellingPrefixUpdaterIndex) DeleteVersion(context.Context, string) error { return nil }
+func (u *cancellingPrefixUpdaterIndex) IndexVersion(context.Context, string) error  { return nil }
+func (u *cancellingPrefixUpdaterIndex) UpdateFolderPathPrefix(context.Context, string, string, string, string) error {
+	u.calls++
+	if u.cancel != nil {
+		u.cancel()
+	}
+	return errors.New("prefix update transient failure")
+}
+
+func TestRefreshMovedFolderIndexLogsActualAttemptsOnContextCancel(t *testing.T) {
+	service, _, _ := newReparseFixture(t)
+	prevMax := folderPrefixUpdateMaxAttempts
+	prevBackoff := folderPrefixUpdateBaseBackoff
+	folderPrefixUpdateMaxAttempts = 3
+	folderPrefixUpdateBaseBackoff = 50 * time.Millisecond
+	t.Cleanup(func() {
+		folderPrefixUpdateMaxAttempts = prevMax
+		folderPrefixUpdateBaseBackoff = prevBackoff
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	spy := &cancellingPrefixUpdaterIndex{cancel: cancel}
+	service.SetIndexWriter(spy)
+
+	var buf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	service.refreshMovedFolderIndex(ctx, "tenant-a", "kb-a", "/old/", "/new/")
+
+	if spy.calls != 1 {
+		t.Fatalf("UpdateFolderPathPrefix calls = %d, want 1", spy.calls)
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "attempts=1") {
+		t.Fatalf("expected warning log to report actual attempts=1, got: %s", logged)
 	}
 }

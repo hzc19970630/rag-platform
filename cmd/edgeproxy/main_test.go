@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -499,5 +500,49 @@ func TestConsecutiveErrorThresholdNoTopologyLeakAndEnvConfig(t *testing.T) {
 	invokeError()
 	if bal.upstreams[0].healthy.Load() {
 		t.Fatal("expected replica marked unhealthy on 3rd consecutive error")
+	}
+}
+
+func TestTransportErrConcurrentDialAndErrorHandlerNoRace(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	bal, err := newBalancer([]string{srv.URL}, "/readyz", time.Second, false, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("newBalancer: %v", err)
+	}
+
+	// Stress concurrent DialContext writes to marker.err against ErrorHandler reads
+	// and handler() retry checks under -race.
+	marker := &transportErr{}
+	ctx := context.WithValue(context.Background(), dialErrorKey{}, marker)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				marker.setDialErr(fmt.Errorf("dial error %d-%d", id, j))
+				_ = marker.dialErr()
+				_ = marker.shouldRetry()
+			}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/query", nil).WithContext(ctx)
+				rec := httptest.NewRecorder()
+				bal.upstreams[0].proxy.ErrorHandler(rec, req, fmt.Errorf("dial failed"))
+			}
+		}()
+	}
+	wg.Wait()
+	if !marker.shouldRetry() {
+		t.Fatal("expected retry=true after dial error with no consumed body")
 	}
 }

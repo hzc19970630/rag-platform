@@ -238,6 +238,7 @@ func TestAskTableSQLGroupByDateRangeAndPagination(t *testing.T) {
 type trackingTableSQLGovernance struct {
 	checkedReqIDs  []string
 	recordedReqIDs []string
+	recordedUsage  []modelregistry.UsageRecordInput
 	releasedReqIDs []string
 }
 
@@ -250,6 +251,7 @@ func (g *trackingTableSQLGovernance) CheckBudget(_ context.Context, _, _, _, req
 }
 func (g *trackingTableSQLGovernance) RecordUsage(_ context.Context, input modelregistry.UsageRecordInput) error {
 	g.recordedReqIDs = append(g.recordedReqIDs, input.RequestID)
+	g.recordedUsage = append(g.recordedUsage, input)
 	return nil
 }
 func (g *trackingTableSQLGovernance) RecordFallbackAudit(context.Context, string, string, string, string, string, string, string, string) {
@@ -330,5 +332,10 @@ func TestAskTableSQLSynthesizesRequestIDAndReleasesReservationOnFallback(t *test
 	}
 	if gov2.checkedReqIDs[0] == gov2.checkedReqIDs[1] {
 		t.Fatalf("two table_sql calls in the same turn collided on reqID %q", gov2.checkedReqIDs[0])
+	}
+	// scriptedChatter reports PromptTokens=0, CompletionTokens=0 -> fallback estimator
+	// must record positive prompt & completion token estimates so budgets cannot be bypassed.
+	if len(gov2.recordedUsage) != 2 || gov2.recordedUsage[0].PromptTokens <= 0 || gov2.recordedUsage[0].CompletionTokens <= 0 {
+		t.Fatalf("expected estimated non-zero usage when provider reports 0, got %+v", gov2.recordedUsage)
 	}
 }

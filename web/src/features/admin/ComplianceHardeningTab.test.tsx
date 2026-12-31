@@ -8,10 +8,14 @@ import { ComplianceHardeningTab } from "./ComplianceHardeningTab";
 
 const apiMock = vi.fn();
 
-vi.mock("../../api/client", () => ({
-  api: (...args: unknown[]) => apiMock(...args),
-  jsonInit: (body: unknown, method = "POST") => ({ method, body: JSON.stringify(body) }),
-}));
+vi.mock("../../api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../api/client")>();
+  return {
+    ...actual,
+    api: (...args: unknown[]) => apiMock(...args),
+    jsonInit: (body: unknown, method = "POST") => ({ method, body: JSON.stringify(body) }),
+  };
+});
 
 vi.mock("../../session", () => ({
   usePermissions: () => ({
@@ -25,13 +29,16 @@ vi.mock("../../session", () => ({
 
 function renderWithProviders(ui: React.ReactElement) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
-    <QueryClientProvider client={client}>
-      <I18nextProvider i18n={i18n}>
-        <AntdApp>{ui}</AntdApp>
-      </I18nextProvider>
-    </QueryClientProvider>,
-  );
+  return {
+    client,
+    ...render(
+      <QueryClientProvider client={client}>
+        <I18nextProvider i18n={i18n}>
+          <AntdApp>{ui}</AntdApp>
+        </I18nextProvider>
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 describe("B8 ComplianceHardeningTab", () => {
@@ -237,13 +244,37 @@ describe("B8 ComplianceHardeningTab", () => {
       return baseImpl(path);
     });
 
-    renderWithProviders(<ComplianceHardeningTab active />);
+    const { client } = renderWithProviders(<ComplianceHardeningTab active />);
     const saveButtons = await screen.findAllByRole("button", { name: new RegExp(i18n.t("common.save")) });
     expect(saveButtons[0]).toBeDisabled();
 
     rejectDlp(new Error("dlp load failed"));
     await waitFor(() => {
-      expect(saveButtons[0]).toBeDisabled();
+      expect(client.getQueryState(["compliance", "dlp-policies"])?.status).toBe("error");
     });
+    expect(saveButtons[0]).toBeDisabled();
+    expect(apiMock.mock.calls.some(([p, init]) => p === "/compliance/dlp-policies" && init?.method === "PUT")).toBe(false);
+  });
+
+  it("disables Egress Policy Save button while egressPolicy query is loading or errored", async () => {
+    const baseImpl = apiMock.getMockImplementation()!;
+    let rejectEgress!: (err: Error) => void;
+    apiMock.mockImplementation((path: string) => {
+      if (path === "/compliance/egress-policy") {
+        return new Promise((_, reject) => {
+          rejectEgress = reject;
+        });
+      }
+      return baseImpl(path);
+    });
+
+    renderWithProviders(<ComplianceHardeningTab active />);
+    const saveButtons = await screen.findAllByRole("button", { name: new RegExp(i18n.t("common.save")) });
+    expect(saveButtons[1]).toBeDisabled();
+
+    rejectEgress(new Error("egress load failed"));
+    expect(await screen.findByText("egress load failed")).toBeInTheDocument();
+    expect(saveButtons[1]).toBeDisabled();
+    expect(apiMock.mock.calls.some(([p, init]) => p === "/compliance/egress-policy" && init?.method === "PUT")).toBe(false);
   });
 });

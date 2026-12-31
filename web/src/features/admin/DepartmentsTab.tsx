@@ -289,7 +289,7 @@ export function DepartmentsTab({ active }: Props) {
       <Col xs={24} lg={14}>
         <Card
           size="small"
-          title={selectedDept ? t("admin.departments.membersTitle", { name: selectedDept.name }) : t("admin.departments.title")}
+          title={selectedDept ? t("admin.departments.membersTitle", { name: selectedDept.name }) : t("admin.departments.membersEmptyTitle")}
           extra={selectedDept && (
             <Space size={8}>
               <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(selectedDept)}>

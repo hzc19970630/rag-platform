@@ -53,6 +53,10 @@ spec:
               protocol: TCP
           # Zero secret injection: docreader parses untrusted user documents in a
           # read-only, zero-egress sandbox and never receives DB/S3/LLM credentials.
+          {{- with .Values.docreader.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: DOCREADER_GRPC_PORT
               value: {{ .Values.docreader.grpcPort | quote }}
@@ -98,6 +102,9 @@ spec:
               value: {{ .Values.app.docreader.maxTableBlocks | quote }}
             - name: DOCREADER_MAX_SHEET_BLOCKS
               value: {{ .Values.app.docreader.maxSheetBlocks | quote }}
+            {{- with .Values.docreader.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- if gt (int .Values.docreader.preStopSleepSeconds) 0 }}
           lifecycle:
             preStop:
@@ -133,6 +140,9 @@ spec:
               mountPath: /tmp
             - name: spool
               mountPath: /spool
+            {{- with .Values.docreader.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.docreader.resources | nindent 12 }}
       volumes:
@@ -144,6 +154,9 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ printf "%dMi" (int .Values.app.docreader.spoolMb) }}
+        {{- with .Values.docreader.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- with .Values.docreader.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

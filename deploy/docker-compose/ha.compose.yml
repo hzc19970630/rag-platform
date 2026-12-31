@@ -42,7 +42,10 @@ x-app-env: &app-env
   WEB_PUBLIC_URL: ${HA_WEB_PUBLIC_URL:-http://localhost:5173}
   DATABASE_URL: postgres://rag_app:${HA_APP_DB_PASSWORD:-ha-app-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
   MAINTENANCE_DATABASE_URL: postgres://rag_maintenance:${HA_MAINT_DB_PASSWORD:-ha-maint-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
-  ADMIN_DATABASE_URL: postgres://${HA_POSTGRES_USER:-rag_platform}:${HA_POSTGRES_PASSWORD:-ha-owner-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
+  # Least privilege (P2-1): never inject table-owner credentials into api/worker.
+  # migrate and seed explicitly set ADMIN_DATABASE_URL below.
+  ADMIN_DATABASE_URL: ""
+  POSTGRES_PASSWORD: ""
   DATABASE_MAX_OPEN_CONNS: "15"
   DATABASE_MAX_IDLE_CONNS: "5"
   DATABASE_CONN_MAX_LIFETIME_SECONDS: "60"
@@ -139,6 +142,8 @@ services:
     command:
       - postgres
       - -c
+      - max_connections=300
+      - -c
       - wal_level=replica
       - -c
       - max_wal_senders=10
@@ -178,6 +183,8 @@ services:
     entrypoint: ["/usr/local/bin/pg-standby-entrypoint.sh"]
     command:
       - postgres
+      - -c
+      - max_connections=300
       - -c
       - wal_level=replica
       - -c
@@ -443,6 +450,7 @@ services:
     entrypoint: ["/usr/local/bin/migrate"]
     environment:
       <<: *app-env
+      ADMIN_DATABASE_URL: postgres://${HA_POSTGRES_USER:-rag_platform}:${HA_POSTGRES_PASSWORD:-ha-owner-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
     depends_on:
       pg-primary:
         condition: service_healthy
@@ -461,6 +469,7 @@ services:
     entrypoint: ["/usr/local/bin/seed"]
     environment:
       <<: *app-env
+      ADMIN_DATABASE_URL: postgres://${HA_POSTGRES_USER:-rag_platform}:${HA_POSTGRES_PASSWORD:-ha-owner-secret}@pg-primary:5432,pg-standby:5432/${HA_POSTGRES_DB:-rag_ha}?sslmode=disable&target_session_attrs=read-write&connect_timeout=3
     depends_on:
       migrate:
         condition: service_completed_successfully

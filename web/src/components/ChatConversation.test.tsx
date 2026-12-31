@@ -1238,4 +1238,51 @@ describe("chat citation navigation", () => {
     });
     expect(screen.getAllByTestId("message-assistant")).toHaveLength(2);
   });
+
+  it("clears pendingUser when streaming throws an error so no phantom user bubble remains stranded", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-throw/messages") && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ error: "rate_limited", message: "too many requests" }),
+          { status: 429, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/sessions/conv-throw/messages")) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-throw",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Throw Cleanup Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "限流失败的问题" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId("message-user")).toBeNull();
+    });
+    expect(screen.queryByText("限流失败的问题")).toBeNull();
+  });
 });

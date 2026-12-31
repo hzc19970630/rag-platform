@@ -25,10 +25,11 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from gm_verify import sm3_digest, verify_export_signature  # noqa: E402
+from gm_verify import SM3Hasher, verify_export_signature  # noqa: E402
 
 PROV_NS = "http://www.w3.org/ns/prov#"
 XSD_NS = "http://www.w3.org/2001/XMLSchema#"
+HASH_CHUNK_SIZE = 65536
 
 REL_PREDS = {
     "wasGeneratedBy",
@@ -53,11 +54,37 @@ def parse_rfc3339(ts: str) -> None:
     datetime.fromisoformat(norm)
 
 
-def verify_jsonld(raw: bytes) -> tuple[int, int]:
-    try:
-        doc = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        fail(f"invalid JSON-LD syntax: {exc}")
+def compute_file_digest(file_path: str, digest_alg: str, chunk_size: int = HASH_CHUNK_SIZE) -> bytes:
+    """Compute SHA-256 or SM3 digest of file_path by streaming fixed-size chunks in O(1) memory."""
+    hasher = SM3Hasher() if digest_alg == "sm3" else hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.digest()
+
+
+def detect_format(file_path: str, requested_format: str) -> str:
+    if requested_format != "auto":
+        return requested_format
+    if file_path.endswith(".ttl"):
+        return "turtle"
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(4096)
+            if not chunk:
+                return "jsonld"
+            stripped = chunk.lstrip()
+            if stripped:
+                head = stripped + fh.read(7)
+                return "turtle" if head.startswith(b"@prefix") else "jsonld"
+
+
+def _verify_jsonld_doc(doc: object) -> tuple[int, int]:
+    if not isinstance(doc, dict):
+        fail("JSON-LD root must be a JSON object")
     ctx = doc.get("@context")
     if not isinstance(ctx, dict) or ctx.get("prov") != PROV_NS:
         fail(f"@context missing required W3C PROV-O namespace {PROV_NS}")
@@ -104,6 +131,23 @@ def verify_jsonld(raw: bytes) -> tuple[int, int]:
     return len(known_ids), edges
 
 
+def verify_jsonld(raw: bytes) -> tuple[int, int]:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        fail(f"invalid JSON-LD syntax: {exc}")
+    return _verify_jsonld_doc(doc)
+
+
+def verify_jsonld_file(file_path: str) -> tuple[int, int]:
+    try:
+        with open(file_path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except Exception as exc:
+        fail(f"invalid JSON-LD syntax: {exc}")
+    return _verify_jsonld_doc(doc)
+
+
 def verify_turtle(raw: bytes) -> tuple[int, int]:
     text = raw.decode("utf-8")
     if f"@prefix prov: <{PROV_NS}> ." not in text:
@@ -148,17 +192,22 @@ def main() -> None:
     parser.add_argument("--sm2-public-key", default="")
     args = parser.parse_args()
 
-    with open(args.file, "rb") as fh:
-        raw = fh.read()
+    if not args.expected_signature.strip() and (
+        args.expected_signature
+        or args.sign_alg.strip().lower() != "auto"
+        or args.hmac_key
+        or args.sm2_public_key.strip()
+    ):
+        fail("--expected-signature is required when --sign-alg, --hmac-key, or --sm2-public-key is supplied")
 
-    actual_digest_bytes = sm3_digest(raw) if args.digest_alg == "sm3" else hashlib.sha256(raw).digest()
+    actual_digest_bytes = compute_file_digest(args.file, args.digest_alg, chunk_size=HASH_CHUNK_SIZE)
     actual_digest = actual_digest_bytes.hex()
     want_digest = (args.expected_digest or args.expected_sha256).strip().lower()
     if want_digest and not hmac.compare_digest(actual_digest, want_digest):
         fail(f"{args.digest_alg.upper()} mismatch: got {actual_digest}, expected {want_digest}")
 
     matched_sig_version = ""
-    if args.expected_signature:
+    if args.expected_signature.strip():
         sig_ok, matched_sig_version, sig_err = verify_export_signature(
             expected_sig=args.expected_signature,
             sign_alg=args.sign_alg,
@@ -166,20 +215,20 @@ def main() -> None:
             hmac_key=args.hmac_key,
             sm2_public_key=args.sm2_public_key,
             sig_version=args.sig_version,
-            payload=raw,
+            file_path=args.file,
             digest_bytes=actual_digest_bytes,
+            chunk_size=HASH_CHUNK_SIZE,
         )
         if not sig_ok:
             fail(sig_err)
 
-    fmt = args.format
-    if fmt == "auto":
-        fmt = "turtle" if args.file.endswith(".ttl") or raw.lstrip().startswith(b"@prefix") else "jsonld"
+    fmt = detect_format(args.file, args.format)
 
     if fmt == "jsonld":
-        nodes, edges = verify_jsonld(raw)
+        nodes, edges = verify_jsonld_file(args.file)
     else:
-        nodes, edges = verify_turtle(raw)
+        with open(args.file, "rb") as fh:
+            nodes, edges = verify_turtle(fh.read())
 
     sig_suffix = f" sigVersion={matched_sig_version}" if matched_sig_version else ""
     print(

@@ -752,3 +752,46 @@ func TestTitleForConversationMetersBudgetAndFallsBackOnQuotaExceeded(t *testing.
 		}
 	})
 }
+
+func TestRecordChatUsageFallsBackToTokenEstimateWhenProviderOmitsUsage(t *testing.T) {
+	chatter := &scriptedStreamingChatter{
+		onStream: func(_ context.Context, req model.ChatRequest, onDelta func(string) error) (model.ChatResponse, error) {
+			_ = onDelta("Streamed grounded answer [1].")
+			// Simulate streaming provider omitting usage metadata (0 prompt, 0 completion).
+			return model.ChatResponse{
+				Text:             "Streamed grounded answer [1].",
+				ReasoningText:    "Checked source chunk [1] for accuracy.",
+				Model:            "stream-no-usage",
+				PromptTokens:     0,
+				CompletionTokens: 0,
+			}, nil
+		},
+	}
+	gov := &fakeGovernanceResolver{}
+	svc := NewService(Options{Chat: chatter, Models: gov})
+
+	_, _, err := svc.completeWithFallbackStream(context.Background(), chatCallContext{
+		parentCtx:       context.Background(),
+		principal:       authz.Principal{TenantID: "tenant-a", SubjectID: "user-a"},
+		knowledgeBaseID: "kb-1",
+		requestID:       "req-zero-usage",
+		primaryModel:    "stream-no-usage",
+		candidates:      []string{"stream-no-usage"},
+		guard:           &turnOutputGuard{},
+	}, model.ChatRequest{
+		SystemInstruction: "Answer strictly from evidence.",
+		ContextTemplate:   "<evidence>\n{{evidence}}\n</evidence>\n<user_question>{{query}}</user_question>",
+		Query:             "What is the retention policy?",
+		Evidence:          []model.EvidenceItem{{Index: 1, HeadingPath: "Compliance", Text: "Audit logs are retained for 365 days."}},
+	}, func(string) error { return nil })
+	if err != nil {
+		t.Fatalf("completeWithFallbackStream: %v", err)
+	}
+	if len(gov.recordedUsage) != 1 {
+		t.Fatalf("recordedUsage = %+v, want 1", gov.recordedUsage)
+	}
+	rec := gov.recordedUsage[0]
+	if rec.PromptTokens <= 0 || rec.CompletionTokens <= 0 {
+		t.Fatalf("expected positive fallback token estimates when provider omits usage, got prompt=%d completion=%d", rec.PromptTokens, rec.CompletionTokens)
+	}
+}

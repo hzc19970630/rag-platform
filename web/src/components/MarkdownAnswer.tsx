@@ -43,8 +43,8 @@ const OL_ITEM_RE = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
 const TABLE_ALIGN_CELL_RE = /^:?-+:?$/;
 const CITATION_ITEM_PATTERN = "\\d{1,3}(?:\\s*[-–—~]\\s*\\d{1,3})?";
 const CITATION_LIST_PATTERN = `${CITATION_ITEM_PATTERN}(?:\\s*[,，、]\\s*${CITATION_ITEM_PATTERN})*`;
-const CITATION_RE = new RegExp(`^\\[(${CITATION_LIST_PATTERN})\\]`);
-const FULL_WIDTH_CITATION_RE = new RegExp(`^【(${CITATION_LIST_PATTERN})】`);
+const CITATION_RE = new RegExp(`\\[(${CITATION_LIST_PATTERN})\\]`, "y");
+const FULL_WIDTH_CITATION_RE = new RegExp(`【(${CITATION_LIST_PATTERN})】`, "y");
 const CITATION_RANGE_RE = /^(\d{1,3})\s*[-–—~]\s*(\d{1,3})$/;
 const MAX_CITATION_RANGE_SPAN = 50;
 const WORD_BOUNDARY_BEFORE = /[\s([{"'“‘（【—–-]/;
@@ -409,43 +409,51 @@ function findMatchingDelimiter(text: string, start: number, delim: string): numb
   return -1;
 }
 
-function parseMarkdownLink(text: string, start: number): { label: string; url: string; end: number } | null {
-  if (text[start] !== "[") return null;
-  let bracketDepth = 0;
-  let labelEnd = -1;
-  for (let i = start; i < text.length; i += 1) {
-    if (text[i] === "\\") {
-      i += 1;
-      continue;
-    }
-    if (text[i] === "[") bracketDepth += 1;
-    else if (text[i] === "]") {
-      bracketDepth -= 1;
-      if (bracketDepth === 0) {
-        labelEnd = i;
-        break;
-      }
-    }
-  }
-  if (labelEnd < 0 || text[labelEnd + 1] !== "(") return null;
+type LinkIndex = {
+  closeBracket: Map<number, number>;
+  closeParen: Map<number, number>;
+};
 
-  let parenDepth = 0;
-  let urlEnd = -1;
-  for (let i = labelEnd + 1; i < text.length; i += 1) {
-    if (text[i] === "\\") {
+function buildLinkIndex(text: string): LinkIndex {
+  const closeBracket = new Map<number, number>();
+  const closeParen = new Map<number, number>();
+  const bracketStack: number[] = [];
+  const parenStack: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "\\") {
       i += 1;
       continue;
     }
-    if (text[i] === "(") parenDepth += 1;
-    else if (text[i] === ")") {
-      parenDepth -= 1;
-      if (parenDepth === 0) {
-        urlEnd = i;
-        break;
+    if (ch === "[") {
+      bracketStack.push(i);
+    } else if (ch === "]") {
+      const openIdx = bracketStack.pop();
+      if (openIdx !== undefined && text[i + 1] === "(") {
+        closeBracket.set(openIdx, i);
+      }
+    } else if (ch === "(") {
+      parenStack.push(i);
+    } else if (ch === ")") {
+      const openIdx = parenStack.pop();
+      if (openIdx !== undefined && openIdx > 0 && text[openIdx - 1] === "]") {
+        closeParen.set(openIdx, i);
       }
     }
   }
-  if (urlEnd < 0) return null;
+  return { closeBracket, closeParen };
+}
+
+function parseMarkdownLink(
+  text: string,
+  start: number,
+  index: LinkIndex,
+): { label: string; url: string; end: number } | null {
+  if (text[start] !== "[") return null;
+  const labelEnd = index.closeBracket.get(start);
+  if (labelEnd === undefined || text[labelEnd + 1] !== "(") return null;
+  const urlEnd = index.closeParen.get(labelEnd + 1);
+  if (urlEnd === undefined) return null;
 
   const label = text.slice(start + 1, labelEnd);
   let url = text.slice(labelEnd + 2, urlEnd).trim();
@@ -468,10 +476,22 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
   let keyCounter = 0;
   const nextKey = (prefix: string) => `${prefix}-${keyCounter++}`;
   // Per-line caches prevent O(N^2) rescans when streaming text contains many
-  // unmatched emphasis delimiters, backticks, or opening brackets.
+  // unmatched emphasis delimiters, backticks, or opening brackets/parentheses.
   const unmatchedDelims = new Set<string>();
   const unmatchedCodeTicks = new Set<number>();
-  let noLinkAhead = false;
+  let linkIndex: LinkIndex | null | undefined;
+
+  const getLinkIndex = (): LinkIndex | null => {
+    if (linkIndex === undefined) {
+      if (!text.includes("](")) {
+        linkIndex = null;
+      } else {
+        const built = buildLinkIndex(text);
+        linkIndex = built.closeBracket.size > 0 && built.closeParen.size > 0 ? built : null;
+      }
+    }
+    return linkIndex;
+  };
 
   const findClosing = (start: number, delim: string): number => {
     if (unmatchedDelims.has(delim)) return -1;
@@ -549,20 +569,23 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
     }
 
     // Image syntax ![alt](url): never load external/untrusted image URLs in answers; render alt text safely.
-    if (ch === "!" && text[i + 1] === "[" && !noLinkAhead) {
-      const img = parseMarkdownLink(text, i + 1);
-      if (img) {
-        flushPlain();
-        if (img.label) nodes.push(img.label);
-        i = img.end;
-        continue;
+    if (ch === "!" && text[i + 1] === "[") {
+      const idx = getLinkIndex();
+      if (idx) {
+        const img = parseMarkdownLink(text, i + 1, idx);
+        if (img) {
+          flushPlain();
+          if (img.label) nodes.push(img.label);
+          i = img.end;
+          continue;
+        }
       }
-      if (text.indexOf("](", i + 1) < 0) noLinkAhead = true;
     }
 
     // Full-width citation marker 【n】 / 【1, 2】 / 【1-3】
     if (ch === "【" && !ctx.insideLink) {
-      const consumed = tryRenderCitations(FULL_WIDTH_CITATION_RE.exec(text.slice(i)));
+      FULL_WIDTH_CITATION_RE.lastIndex = i;
+      const consumed = tryRenderCitations(FULL_WIDTH_CITATION_RE.exec(text));
       if (consumed > 0) {
         i += consumed;
         continue;
@@ -571,8 +594,9 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
 
     // Markdown link [label](url) OR citation marker [n] / [1, 2] / [1-3]
     if (ch === "[") {
-      if (!noLinkAhead) {
-        const link = parseMarkdownLink(text, i);
+      const idx = getLinkIndex();
+      if (idx) {
+        const link = parseMarkdownLink(text, i, idx);
         if (link) {
           flushPlain();
           const safeUrl = sanitizeHref(link.url);
@@ -595,11 +619,11 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
           i = link.end;
           continue;
         }
-        if (text.indexOf("](", i) < 0) noLinkAhead = true;
       }
 
       if (!ctx.insideLink) {
-        const consumed = tryRenderCitations(CITATION_RE.exec(text.slice(i)));
+        CITATION_RE.lastIndex = i;
+        const consumed = tryRenderCitations(CITATION_RE.exec(text));
         if (consumed > 0) {
           i += consumed;
           continue;

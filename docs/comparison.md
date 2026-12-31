@@ -215,7 +215,7 @@ live in [tests/eval](https://github.com/hzc19970630/rag-platform/tree/main/tests
 
 ```bash
 make eval-validate   # offline: dataset validation + harness tests
-make eval-suite      # m3 then m7 against a quickstart stack
+make eval-suite      # realistic suite by default (use python3 scripts/eval_suite.py --suite m3,m7 for legacy sets) against a quickstart stack
 make eval-public     # same run, redacted, reports in tests/eval/public
 ```
 
