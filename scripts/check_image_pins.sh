@@ -69,7 +69,7 @@ for dockerfile in Dockerfile Dockerfile.mcp services/*/Dockerfile web/Dockerfile
     [[ -n "$reference" ]] || continue
     [[ "$reference" == "scratch" ]] && continue
     require_digest "$dockerfile" "$reference"
-  done < <(sed -nE 's/^[[:space:]]*FROM[[:space:]]+([^[:space:]]+).*/\1/p' "$dockerfile")
+  done < <(sed -nE 's/^[[:space:]]*FROM[[:space:]]+(--platform=[^[:space:]]+[[:space:]]+)?([^[:space:]]+).*/\2/p' "$dockerfile")
 done
 
 while IFS= read -r reference; do

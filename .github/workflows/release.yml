@@ -48,18 +48,80 @@ jobs:
       - name: Tenancy static gate
         run: go run ./cmd/checktenancy
       - name: Go tests
-        run: go test ./...
+        run: go test -count=1 ./...
+      - name: Go race tests
+        run: go test -race ./internal/... ./cmd/...
       - name: Go vet
         run: go vet ./...
       - name: Go module checksums
         run: go mod verify
+      - name: Go vulnerability check
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1
+        with:
+          go-version-file: go.mod
+          go-package: ./...
+      - name: npm audit
+        run: node scripts/npm_audit_gate.mjs
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Image pin check
+        run: ./scripts/check_image_pins.sh
       - name: Web tests and build
         working-directory: web
         run: |
           npm ci
           npm run codegen:check
           npm test -- --passWithNoTests
+          npm run e2e:typecheck
           npm run build
+      - name: TypeScript SDK
+        working-directory: sdk/typescript
+        run: |
+          npm ci
+          npm run codegen:check
+          npm test
+          npm run typecheck
+          npm run build
+      - name: Python SDK tests
+        run: |
+          python -m pip install -r sdk/python/requirements-dev.txt
+          python -m pip install --no-deps -e sdk/python
+          python -c "import rag_platform; from pathlib import Path; assert (Path(rag_platform.__file__).parent / 'py.typed').is_file()"
+          cd sdk/python && pytest -q
+      - name: Python services, connector plugins, and script tests
+        run: |
+          set -euo pipefail
+          trap 'rm -rf /tmp/venv-docreader /tmp/venv-tablehouse /tmp/docreader-gen' EXIT
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim
+          python -m unittest discover -s examples/connector-plugins -p "test_*.py" -v
+          python -m unittest discover -s scripts -p "test_*.py" -v
+          python scripts/b7a_corpus_benchmark.py --self-test
+          python -m venv /tmp/venv-docreader
+          /tmp/venv-docreader/bin/pip install -q -r services/docreader/requirements.txt
+          mkdir -p /tmp/docreader-gen
+          /tmp/venv-docreader/bin/python -m grpc_tools.protoc \
+            -I contracts/proto/docreader/v1 \
+            --python_out=/tmp/docreader-gen \
+            --grpc_python_out=/tmp/docreader-gen \
+            contracts/proto/docreader/v1/docreader.proto
+          PYTHONPATH="/tmp/docreader-gen:$PWD/services/docreader" \
+            /tmp/venv-docreader/bin/python -m unittest discover -s services/docreader -p "test_*.py" -v
+          python -m venv /tmp/venv-tablehouse
+          /tmp/venv-tablehouse/bin/pip install -q -r services/tablehouse/requirements.txt
+          (cd services/tablehouse && /tmp/venv-tablehouse/bin/python -m unittest test_tablehouse.py -v)
+      - name: MCP wrapper tests (npx / uvx)
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o /tmp/rag-mcp-test ./cmd/mcp
+          RAG_MCP_TEST_BINARY=/tmp/rag-mcp-test node --test packages/mcp-npm/test/launcher.test.mjs
+          RAG_MCP_TEST_BINARY=/tmp/rag-mcp-test python -m unittest discover -s packages/mcp-python/tests -p "test_*.py" -v
+          rm -f /tmp/rag-mcp-test
       - name: Version sync check
         run: python3 scripts/sync_version.py --check --expected "${GITHUB_REF_NAME}"
       - name: Helm chart lint and schema validation
@@ -70,7 +132,7 @@ jobs:
   publish:
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: write
       packages: write
@@ -123,6 +185,8 @@ jobs:
           done
           ls -l rag-mcp-"${VERSION}"-*
 
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -131,25 +195,26 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build api image
+      - name: Build api image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile
+          platforms: linux/amd64
           load: true
           push: false
-          tags: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}
+          tags: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}-amd64
           build-args: |
             GOPROXY=${{ env.GO_PROXY }}
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.SHORT_SHA }}
             BUILD_DATE=${{ env.BUILD_DATE }}
 
-      - name: Trivy api image scan
+      - name: Trivy api image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}-amd64
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
@@ -158,28 +223,56 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}-amd64
           format: cyclonedx
           output: rag-platform-api-${{ env.VERSION }}.cdx.json
 
-      - name: Build docreader image
+      - name: Build api image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}-arm64
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Trivy api image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Clean local api scan images
+        run: docker rmi -f "${IMAGE_PREFIX}/api:${VERSION}-amd64" "${IMAGE_PREFIX}/api:${VERSION}-arm64" || true
+
+      - name: Build docreader image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/docreader/Dockerfile
+          platforms: linux/amd64
           load: true
           push: false
-          tags: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}
+          tags: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}-amd64
           build-args: |
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.SHORT_SHA }}
             BUILD_DATE=${{ env.BUILD_DATE }}
 
-      - name: Trivy docreader image scan
+      - name: Trivy docreader image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}-amd64
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
@@ -188,28 +281,55 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}-amd64
           format: cyclonedx
           output: rag-platform-docreader-${{ env.VERSION }}.cdx.json
 
-      - name: Build tablehouse image
+      - name: Build docreader image (linux/arm64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          file: services/tablehouse/Dockerfile
+          file: services/docreader/Dockerfile
+          platforms: linux/arm64
           load: true
           push: false
-          tags: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}
+          tags: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}-arm64
           build-args: |
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.SHORT_SHA }}
             BUILD_DATE=${{ env.BUILD_DATE }}
 
-      - name: Trivy tablehouse image scan
+      - name: Trivy docreader image scan (linux/arm64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Clean local docreader scan images
+        run: docker rmi -f "${IMAGE_PREFIX}/docreader:${VERSION}-amd64" "${IMAGE_PREFIX}/docreader:${VERSION}-arm64" || true
+
+      - name: Build tablehouse image (linux/amd64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/tablehouse/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}-amd64
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Trivy tablehouse image scan (linux/amd64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}-amd64
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
@@ -218,29 +338,56 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}-amd64
           format: cyclonedx
           output: rag-platform-tablehouse-${{ env.VERSION }}.cdx.json
 
-      - name: Build mcp image
+      - name: Build tablehouse image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/tablehouse/Dockerfile
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}-arm64
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Trivy tablehouse image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Clean local tablehouse scan images
+        run: docker rmi -f "${IMAGE_PREFIX}/tablehouse:${VERSION}-amd64" "${IMAGE_PREFIX}/tablehouse:${VERSION}-arm64" || true
+
+      - name: Build mcp image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile.mcp
+          platforms: linux/amd64
           load: true
           push: false
-          tags: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}
+          tags: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}-amd64
           build-args: |
             GOPROXY=${{ env.GO_PROXY }}
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.SHORT_SHA }}
             BUILD_DATE=${{ env.BUILD_DATE }}
 
-      - name: Trivy mcp image scan
+      - name: Trivy mcp image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}-amd64
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
@@ -249,29 +396,57 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}-amd64
           format: cyclonedx
           output: rag-platform-mcp-${{ env.VERSION }}.cdx.json
 
-      - name: Build web image
+      - name: Build mcp image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.mcp
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}-arm64
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Trivy mcp image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Clean local mcp scan images
+        run: docker rmi -f "${IMAGE_PREFIX}/mcp:${VERSION}-amd64" "${IMAGE_PREFIX}/mcp:${VERSION}-arm64" || true
+
+      - name: Build web image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: web
           file: web/Dockerfile.prod
+          platforms: linux/amd64
           load: true
           push: false
-          tags: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}
+          tags: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}-amd64
           build-args: |
             VITE_API_BASE_URL=/api/v1
             VERSION=${{ env.VERSION }}
             COMMIT=${{ env.SHORT_SHA }}
             BUILD_DATE=${{ env.BUILD_DATE }}
 
-      - name: Trivy web image scan
+      - name: Trivy web image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}-amd64
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
@@ -280,20 +455,151 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}
+          image-ref: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}-amd64
           format: cyclonedx
           output: rag-platform-web-${{ env.VERSION }}.cdx.json
 
-      - name: Publish images
+      - name: Build web image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: web
+          file: web/Dockerfile.prod
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}-arm64
+          build-args: |
+            VITE_API_BASE_URL=/api/v1
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Trivy web image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Clean local web scan images
+        run: docker rmi -f "${IMAGE_PREFIX}/web:${VERSION}-amd64" "${IMAGE_PREFIX}/web:${VERSION}-arm64" || true
+
+      - name: Push multi-arch api image (linux/amd64,linux/arm64)
+        id: push_api
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/api:${{ env.VERSION }}
+            ${{ env.IMAGE_PREFIX }}/api:sha-${{ env.SHORT_SHA }}
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Push multi-arch docreader image (linux/amd64,linux/arm64)
+        id: push_docreader
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/docreader/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/docreader:${{ env.VERSION }}
+            ${{ env.IMAGE_PREFIX }}/docreader:sha-${{ env.SHORT_SHA }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Push multi-arch tablehouse image (linux/amd64,linux/arm64)
+        id: push_tablehouse
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/tablehouse/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/tablehouse:${{ env.VERSION }}
+            ${{ env.IMAGE_PREFIX }}/tablehouse:sha-${{ env.SHORT_SHA }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Push multi-arch mcp image (linux/amd64,linux/arm64)
+        id: push_mcp
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.mcp
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/mcp:${{ env.VERSION }}
+            ${{ env.IMAGE_PREFIX }}/mcp:sha-${{ env.SHORT_SHA }}
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Push multi-arch web image (linux/amd64,linux/arm64)
+        id: push_web
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: web
+          file: web/Dockerfile.prod
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/web:${{ env.VERSION }}
+            ${{ env.IMAGE_PREFIX }}/web:sha-${{ env.SHORT_SHA }}
+          build-args: |
+            VITE_API_BASE_URL=/api/v1
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ env.BUILD_DATE }}
+
+      - name: Record and verify multi-arch manifest digests
+        env:
+          API_DIGEST: ${{ steps.push_api.outputs.digest }}
+          DOCREADER_DIGEST: ${{ steps.push_docreader.outputs.digest }}
+          TABLEHOUSE_DIGEST: ${{ steps.push_tablehouse.outputs.digest }}
+          MCP_DIGEST: ${{ steps.push_mcp.outputs.digest }}
+          WEB_DIGEST: ${{ steps.push_web.outputs.digest }}
         run: |
           set -euo pipefail
-          for image in api docreader tablehouse mcp web; do
-            docker tag "${IMAGE_PREFIX}/${image}:${VERSION}" "${IMAGE_PREFIX}/${image}:sha-${SHORT_SHA}"
-            docker push "${IMAGE_PREFIX}/${image}:${VERSION}"
-            docker push "${IMAGE_PREFIX}/${image}:sha-${SHORT_SHA}"
-            digest=$(docker buildx imagetools inspect "${IMAGE_PREFIX}/${image}:${VERSION}" --format '{{.Manifest.Digest}}')
+          for pair in \
+            "api:${API_DIGEST}" \
+            "docreader:${DOCREADER_DIGEST}" \
+            "tablehouse:${TABLEHOUSE_DIGEST}" \
+            "mcp:${MCP_DIGEST}" \
+            "web:${WEB_DIGEST}"; do
+            image="${pair%%:*}"
+            digest="${pair#*:}"
+            if [[ -z "${digest}" ]]; then
+              echo "missing pushed multi-arch digest for ${image}" >&2
+              exit 1
+            fi
+            inspect_out=$(docker buildx imagetools inspect "${IMAGE_PREFIX}/${image}@${digest}")
+            echo "${inspect_out}" | grep -q 'linux/amd64'
+            echo "${inspect_out}" | grep -q 'linux/arm64'
             echo "${image^^}_DIGEST=${digest}" >> "$GITHUB_ENV"
-            echo "${image}@${digest}"
+            echo "${image}@${digest} (linux/amd64, linux/arm64)"
           done
 
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
@@ -303,11 +609,11 @@ jobs:
       - name: Sign image digests
         run: |
           set -euo pipefail
-          cosign sign --yes "${IMAGE_PREFIX}/api@${API_DIGEST}"
-          cosign sign --yes "${IMAGE_PREFIX}/docreader@${DOCREADER_DIGEST}"
-          cosign sign --yes "${IMAGE_PREFIX}/tablehouse@${TABLEHOUSE_DIGEST}"
-          cosign sign --yes "${IMAGE_PREFIX}/mcp@${MCP_DIGEST}"
-          cosign sign --yes "${IMAGE_PREFIX}/web@${WEB_DIGEST}"
+          cosign sign --yes --recursive "${IMAGE_PREFIX}/api@${API_DIGEST}"
+          cosign sign --yes --recursive "${IMAGE_PREFIX}/docreader@${DOCREADER_DIGEST}"
+          cosign sign --yes --recursive "${IMAGE_PREFIX}/tablehouse@${TABLEHOUSE_DIGEST}"
+          cosign sign --yes --recursive "${IMAGE_PREFIX}/mcp@${MCP_DIGEST}"
+          cosign sign --yes --recursive "${IMAGE_PREFIX}/web@${WEB_DIGEST}"
 
       - name: Build web dist
         working-directory: web
@@ -324,6 +630,7 @@ jobs:
           commit=${SHORT_SHA}
           commit_full=${GITHUB_SHA}
           built_at=${BUILD_DATE}
+          platforms=linux/amd64,linux/arm64
           api=${IMAGE_PREFIX}/api:${VERSION}@${API_DIGEST}
           docreader=${IMAGE_PREFIX}/docreader:${VERSION}@${DOCREADER_DIGEST}
           tablehouse=${IMAGE_PREFIX}/tablehouse:${VERSION}@${TABLEHOUSE_DIGEST}

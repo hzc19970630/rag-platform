@@ -378,7 +378,7 @@ jobs:
 
   security:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -404,13 +404,16 @@ jobs:
           exit-code: '1'
       - name: Image pin check
         run: ./scripts/check_image_pins.sh
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Build api image
+      - name: Build api image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile
+          platforms: linux/amd64
           load: true
           push: false
           tags: rag-platform-api:ci
@@ -418,7 +421,7 @@ jobs:
             GOPROXY=${{ env.GO_PROXY }}
           cache-from: type=gha,scope=ci-api
           cache-to: type=gha,mode=max,scope=ci-api
-      - name: Trivy api image scan
+      - name: Trivy api image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
@@ -437,17 +440,43 @@ jobs:
         with:
           name: sbom-api
           path: sbom-api.cdx.json
-      - name: Build docreader image
+      - name: Build api image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: rag-platform-api:ci-arm64
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+          cache-from: type=gha,scope=ci-api-arm64
+          cache-to: type=gha,mode=max,scope=ci-api-arm64
+      - name: Verify api arm64 architecture and scan
+        run: test "$(docker image inspect --format '{{.Architecture}}' rag-platform-api:ci-arm64)" = "arm64"
+      - name: Trivy api image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: rag-platform-api:ci-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Clean api images
+        run: docker rmi -f rag-platform-api:ci rag-platform-api:ci-arm64 || true
+      - name: Build docreader image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/docreader/Dockerfile
+          platforms: linux/amd64
           load: true
           push: false
           tags: rag-platform-docreader:ci
           cache-from: type=gha,scope=ci-docreader
           cache-to: type=gha,mode=max,scope=ci-docreader
-      - name: Trivy docreader image scan
+      - name: Trivy docreader image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
@@ -455,17 +484,41 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
-      - name: Build tablehouse image
+      - name: Build docreader image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/docreader/Dockerfile
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: rag-platform-docreader:ci-arm64
+          cache-from: type=gha,scope=ci-docreader-arm64
+          cache-to: type=gha,mode=max,scope=ci-docreader-arm64
+      - name: Verify docreader arm64 architecture
+        run: test "$(docker image inspect --format '{{.Architecture}}' rag-platform-docreader:ci-arm64)" = "arm64"
+      - name: Trivy docreader image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: rag-platform-docreader:ci-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Clean docreader images
+        run: docker rmi -f rag-platform-docreader:ci rag-platform-docreader:ci-arm64 || true
+      - name: Build tablehouse image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: services/tablehouse/Dockerfile
+          platforms: linux/amd64
           load: true
           push: false
           tags: rag-platform-tablehouse:ci
           cache-from: type=gha,scope=ci-tablehouse
           cache-to: type=gha,mode=max,scope=ci-tablehouse
-      - name: Trivy tablehouse image scan
+      - name: Trivy tablehouse image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
@@ -473,11 +526,35 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
-      - name: Build mcp image
+      - name: Build tablehouse image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: services/tablehouse/Dockerfile
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: rag-platform-tablehouse:ci-arm64
+          cache-from: type=gha,scope=ci-tablehouse-arm64
+          cache-to: type=gha,mode=max,scope=ci-tablehouse-arm64
+      - name: Verify tablehouse arm64 architecture
+        run: test "$(docker image inspect --format '{{.Architecture}}' rag-platform-tablehouse:ci-arm64)" = "arm64"
+      - name: Trivy tablehouse image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: rag-platform-tablehouse:ci-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Clean tablehouse images
+        run: docker rmi -f rag-platform-tablehouse:ci rag-platform-tablehouse:ci-arm64 || true
+      - name: Build mcp image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile.mcp
+          platforms: linux/amd64
           load: true
           push: false
           tags: rag-platform-mcp:ci
@@ -485,7 +562,7 @@ jobs:
             GOPROXY=${{ env.GO_PROXY }}
           cache-from: type=gha,scope=ci-mcp
           cache-to: type=gha,mode=max,scope=ci-mcp
-      - name: Trivy mcp image scan
+      - name: Trivy mcp image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
@@ -493,17 +570,43 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
-      - name: Build web image
+      - name: Build mcp image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.mcp
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: rag-platform-mcp:ci-arm64
+          build-args: |
+            GOPROXY=${{ env.GO_PROXY }}
+          cache-from: type=gha,scope=ci-mcp-arm64
+          cache-to: type=gha,mode=max,scope=ci-mcp-arm64
+      - name: Verify mcp arm64 architecture
+        run: test "$(docker image inspect --format '{{.Architecture}}' rag-platform-mcp:ci-arm64)" = "arm64"
+      - name: Trivy mcp image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: rag-platform-mcp:ci-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Clean mcp images
+        run: docker rmi -f rag-platform-mcp:ci rag-platform-mcp:ci-arm64 || true
+      - name: Build web image (linux/amd64)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: web
           file: web/Dockerfile.prod
+          platforms: linux/amd64
           load: true
           push: false
           tags: rag-platform-web:ci
           cache-from: type=gha,scope=ci-web
           cache-to: type=gha,mode=max,scope=ci-web
-      - name: Trivy web image scan
+      - name: Trivy web image scan (linux/amd64)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
@@ -511,3 +614,26 @@ jobs:
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: '1'
+      - name: Build web image (linux/arm64)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: web
+          file: web/Dockerfile.prod
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: rag-platform-web:ci-arm64
+          cache-from: type=gha,scope=ci-web-arm64
+          cache-to: type=gha,mode=max,scope=ci-web-arm64
+      - name: Verify web arm64 architecture
+        run: test "$(docker image inspect --format '{{.Architecture}}' rag-platform-web:ci-arm64)" = "arm64"
+      - name: Trivy web image scan (linux/arm64)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: rag-platform-web:ci-arm64
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Clean web images
+        run: docker rmi -f rag-platform-web:ci rag-platform-web:ci-arm64 || true
