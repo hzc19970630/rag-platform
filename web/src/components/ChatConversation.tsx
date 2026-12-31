@@ -1,5 +1,7 @@
 import {
   AuditOutlined,
+  CheckOutlined,
+  CopyOutlined,
   DislikeOutlined,
   FileTextOutlined,
   LikeOutlined,
@@ -21,8 +23,9 @@ import {
   Typography,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState, type UIEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { useTranslation } from "react-i18next";
+import { copyTextToClipboard } from "../utils/clipboard";
 import { randomUUID } from "../utils/uuid";
 import { useNavigate } from "react-router-dom";
 import { streamAnswer, cancelAnswerRequest, type AnswerStreamPhase } from "../api/answerStream";
@@ -56,6 +59,19 @@ type StreamErrorState = {
   baselineMessageId: string;
 };
 
+type StoppedAnswerState = {
+  content: string;
+  citations: Citation[];
+  baselineMessageId: string;
+  historyLoaded: boolean;
+};
+
+type CitationDrawerState = {
+  title: string;
+  citations: Citation[];
+  activeIndex?: number;
+};
+
 type ChatRow =
   | { key: string; kind: "loading" }
   | { key: string; kind: "error"; error: unknown }
@@ -63,6 +79,7 @@ type ChatRow =
   | { key: string; kind: "message"; item: MessageView }
   | { key: string; kind: "pending"; content: string }
   | { key: string; kind: "asking" }
+  | { key: string; kind: "stopped"; answer: StoppedAnswerState }
   | { key: string; kind: "stream-error"; message: string };
 
 const noMessages: MessageView[] = [];
@@ -85,14 +102,19 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   const [states, setStates] = useState<string[]>([]);
   const [pendingUser, setPendingUser] = useState("");
   const [streamed, setStreamed] = useState<StreamedAnswer>();
+  const [stoppedAnswer, setStoppedAnswer] = useState<StoppedAnswerState | null>(null);
   const [toolCalls, setToolCalls] = useState<ToolCallView[]>([]);
   const [streamError, setStreamError] = useState<StreamErrorState | null>(null);
   const [streamPhase, setStreamPhase] = useState<AnswerStreamPhase>();
-  const [citationDrawer, setCitationDrawer] = useState<{ title: string; citations: Citation[] }>();
+  const [citationDrawer, setCitationDrawer] = useState<CitationDrawerState>();
   const [provenanceMessageId, setProvenanceMessageId] = useState<string | undefined>(undefined);
   const mounted = useRef(true);
   const activeStream = useRef<AbortController | null>(null);
   const activeRequestIdRef = useRef<string | null>(null);
+  const activeBaselineMessageIdRef = useRef("");
+  const activeHistoryLoadedRef = useRef(false);
+  const streamedRef = useRef<StreamedAnswer | undefined>(undefined);
+  streamedRef.current = streamed;
   const pinnedToBottomRef = useRef(true);
   const history = messages.data ?? noMessages;
 
@@ -100,8 +122,13 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     mounted.current = true;
     return () => {
       mounted.current = false;
-      activeStream.current?.abort();
+      const requestId = activeRequestIdRef.current;
       activeRequestIdRef.current = null;
+      activeStream.current?.abort();
+      activeStream.current = null;
+      if (requestId) {
+        void cancelAnswerRequest(requestId).catch(() => undefined);
+      }
     };
   }, []);
 
@@ -110,17 +137,25 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   }, [conversation.knowledgeBaseId]);
 
   useEffect(() => {
+    const requestId = activeRequestIdRef.current;
+    activeRequestIdRef.current = null;
+    activeBaselineMessageIdRef.current = "";
+    activeHistoryLoadedRef.current = false;
     activeStream.current?.abort();
     activeStream.current = null;
-    activeRequestIdRef.current = null;
+    if (requestId) {
+      void cancelAnswerRequest(requestId).catch(() => undefined);
+    }
     pinnedToBottomRef.current = true;
     setAsking(false);
     setPendingUser("");
     setStates([]);
     setStreamed(undefined);
+    setStoppedAnswer(null);
     setToolCalls([]);
     setStreamError(null);
     setStreamPhase(undefined);
+    setCitationDrawer(undefined);
   }, [conversation.id]);
 
   const streamErrorCoveredByHistory = useMemo(() => {
@@ -148,11 +183,48 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     }
   }, [streamErrorCoveredByHistory]);
 
+  const stoppedAnswerCoveredByHistory = useMemo(() => {
+    if (!stoppedAnswer) return false;
+    let newItems = history;
+    if (stoppedAnswer.baselineMessageId) {
+      const baseIndex = history.findIndex((item) => item.message.id === stoppedAnswer.baselineMessageId);
+      if (baseIndex < 0) return false;
+      newItems = history.slice(baseIndex + 1);
+    } else if (!stoppedAnswer.historyLoaded) {
+      return false;
+    }
+    return newItems.some(
+      (item) =>
+        item.message.role === "assistant" &&
+        item.message.status !== "CANCELLED" &&
+        item.message.errorCode !== "cancelled",
+    );
+  }, [history, stoppedAnswer]);
+
+  useEffect(() => {
+    if (stoppedAnswerCoveredByHistory) {
+      setStoppedAnswer(null);
+    }
+  }, [stoppedAnswerCoveredByHistory]);
+
   function stop() {
     const requestId = activeRequestIdRef.current;
     activeRequestIdRef.current = null;
+    activeBaselineMessageIdRef.current = "";
+    activeHistoryLoadedRef.current = false;
     activeStream.current?.abort();
     activeStream.current = null;
+    const partial = streamedRef.current;
+    if (partial && partial.content.trim().length > 0) {
+      setStoppedAnswer({
+        content: partial.content,
+        citations: partial.citations,
+        baselineMessageId: activeBaselineMessageIdRef.current,
+        historyLoaded: activeHistoryLoadedRef.current,
+      });
+    } else {
+      setStoppedAnswer(null);
+    }
     setAsking(false);
     setPendingUser("");
     setStates([]);
@@ -172,17 +244,21 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   async function send() {
     const query = question.trim();
     if (!query || asking) return;
+    const historyLoaded = !messages.isLoading && messages.data !== undefined;
     const baselineMessageId = history.length > 0 ? history[history.length - 1].message.id : "";
     const requestId = randomUUID();
     const controller = new AbortController();
     activeStream.current?.abort();
     activeStream.current = controller;
     activeRequestIdRef.current = requestId;
+    activeBaselineMessageIdRef.current = baselineMessageId;
+    activeHistoryLoadedRef.current = historyLoaded;
     pinnedToBottomRef.current = true;
     setQuestion("");
     setAsking(true);
     setStates([]);
     setStreamed(undefined);
+    setStoppedAnswer(null);
     setToolCalls([]);
     setStreamError(null);
     setPendingUser(query);
@@ -255,12 +331,12 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
         },
       });
       if (!isActive()) return;
-      setPendingUser("");
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.messages(conversation.id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.conversations }),
       ]);
       if (!isActive()) return;
+      setPendingUser("");
       setStreamed(undefined);
       setStates([]);
     } catch (cause) {
@@ -282,11 +358,34 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     }
   }
 
-  function openCitation(citation: Citation) {
+  const openCitationDocument = useCallback((citation: Citation) => {
     const rev = citation.chunkRevision && citation.chunkRevision > 0 ? `&revision=${encodeURIComponent(String(citation.chunkRevision))}` : "";
     const from = conversation.knowledgeBaseId ? `&from=${encodeURIComponent(conversation.knowledgeBaseId)}` : "";
-    navigate(`/documents/${citation.documentId}?chunk=${encodeURIComponent(citation.chunkId)}${rev}${from}`);
-  }
+    navigate(`/documents/${encodeURIComponent(citation.documentId)}?chunk=${encodeURIComponent(citation.chunkId)}${rev}${from}`);
+  }, [conversation.knowledgeBaseId, navigate]);
+
+  const drawerTitle = conversation.title || t("chat.untitled");
+
+  const openCitationDrawer = useCallback((citations: Citation[], activeIndex?: number) => {
+    setCitationDrawer({ title: drawerTitle, citations, activeIndex });
+  }, [drawerTitle]);
+
+  const openInlineCitation = useCallback((citation: Citation, allCitations: Citation[]) => {
+    const citations = allCitations.length > 0 ? allCitations : [citation];
+    openCitationDrawer(citations, citation.index);
+  }, [openCitationDrawer]);
+
+  const handleShowProvenance = useCallback((messageId: string) => {
+    setProvenanceMessageId(messageId);
+  }, []);
+
+  const openStreamedInlineCitation = useCallback((citation: Citation) => {
+    openInlineCitation(citation, streamedRef.current?.citations ?? [citation]);
+  }, [openInlineCitation]);
+
+  const openStoppedInlineCitation = useCallback((citation: Citation) => {
+    openInlineCitation(citation, stoppedAnswer?.citations ?? [citation]);
+  }, [openInlineCitation, stoppedAnswer?.citations]);
 
   function handleScrollCapture(event: UIEvent<HTMLDivElement>) {
     const target = event.target;
@@ -296,7 +395,7 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   }
 
   const streamedLengthBucket = streamed?.content ? Math.floor(streamed.content.length / 80) + 1 : 0;
-  const candidateScrollKey = `${history.length}:${pendingUser}:${asking}:${states.length}:${streamedLengthBucket}`;
+  const candidateScrollKey = `${history.length}:${pendingUser}:${asking}:${Boolean(stoppedAnswer)}:${states.length}:${streamedLengthBucket}`;
   const [autoScrollKey, setAutoScrollKey] = useState(candidateScrollKey);
   useEffect(() => {
     if (pinnedToBottomRef.current) {
@@ -308,13 +407,14 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
     const rows: ChatRow[] = [];
     if (messages.isLoading) rows.push({ key: "loading", kind: "loading" });
     if (messages.error) rows.push({ key: "error", kind: "error", error: messages.error });
-    if (!messages.isLoading && history.length === 0 && !pendingUser) rows.push({ key: "empty", kind: "empty" });
+    if (!messages.isLoading && history.length === 0 && !pendingUser && !stoppedAnswer) rows.push({ key: "empty", kind: "empty" });
     for (const item of history) rows.push({ key: `message:${item.message.id}`, kind: "message", item });
     if (pendingUser) rows.push({ key: "pending", kind: "pending", content: pendingUser });
     if (asking) rows.push({ key: "asking", kind: "asking" });
+    if (stoppedAnswer && !stoppedAnswerCoveredByHistory) rows.push({ key: "stopped", kind: "stopped", answer: stoppedAnswer });
     if (streamError && !streamErrorCoveredByHistory) rows.push({ key: "stream-error", kind: "stream-error", message: streamError.message });
     return rows;
-  }, [messages.isLoading, messages.error, history, pendingUser, asking, streamError, streamErrorCoveredByHistory]);
+  }, [messages.isLoading, messages.error, history, pendingUser, asking, stoppedAnswer, stoppedAnswerCoveredByHistory, streamError, streamErrorCoveredByHistory]);
 
   return (
     <div
@@ -337,9 +437,10 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
                 <MessageBubble
                   item={row.item}
                   conversationId={conversation.id}
-                  onOpenCitation={openCitation}
-                  onShowCitations={(citations) => setCitationDrawer({ title: conversation.title || t("chat.untitled"), citations })}
-                  onShowProvenance={(messageId) => setProvenanceMessageId(messageId)}
+                  onOpenCitation={openCitationDocument}
+                  onInspectCitation={openInlineCitation}
+                  onShowCitations={openCitationDrawer}
+                  onShowProvenance={handleShowProvenance}
                 />
               );
             case "pending":
@@ -377,10 +478,25 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
                       </Space>
                     )}
                     {streamed && (
-                      <AnswerText content={streamed.content} citations={streamed.citations} onOpen={openCitation} />
+                      <AnswerText content={streamed.content} citations={streamed.citations} onOpen={openStreamedInlineCitation} />
                     )}
                     {streamed && streamed.citations.length > 0 && (
-                      <CitationList citations={streamed.citations} onOpen={openCitation} />
+                      <CitationList citations={streamed.citations} onOpen={openCitationDocument} />
+                    )}
+                  </div>
+                </div>
+              );
+            case "stopped":
+              return (
+                <div className="message-row assistant" data-testid="message-stopped">
+                  <div className="chat-bubble assistant">
+                    <Flex justify="space-between" align="center" gap={8} className="chat-bubble-meta">
+                      <Tag color="orange">{t("chat.stopped")}</Tag>
+                      <CopyAnswerButton content={row.answer.content} />
+                    </Flex>
+                    <AnswerText content={row.answer.content} citations={row.answer.citations} onOpen={openStoppedInlineCitation} />
+                    {row.answer.citations.length > 0 && (
+                      <CitationList citations={row.answer.citations} onOpen={openCitationDocument} />
                     )}
                   </div>
                 </div>
@@ -453,26 +569,48 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
         onClose={() => setCitationDrawer(undefined)}
         title={t("chat.citations")}
         size={480}
+        data-testid="citation-drawer"
       >
         {citationDrawer && citationDrawer.citations.length === 0 && <Empty description={t("chat.noCitations")} />}
         {citationDrawer && citationDrawer.citations.length > 0 && (
           <ul className="citation-list" style={{ borderTop: 0, paddingTop: 0, marginTop: 0 }}>
-            {citationDrawer.citations.map((citation, idx) => (
-              <li key={`${citation.index}-${citation.chunkId || citation.documentId || "ref"}-${idx}`}>
-                <Flex vertical gap={6} className="citation-drawer-item">
-                  <Space size={8} wrap>
-                    <Tag>[{citation.index}]</Tag>
-                    <Button type="link" icon={<FileTextOutlined />} onClick={() => openCitation(citation)}>
-                      {citation.headingPath || t("document.citation")}
-                    </Button>
-                  </Space>
-                  <Typography.Text type="secondary">
-                    {t("document.position", { page: citation.pageNumber })}
-                  </Typography.Text>
-                  <Typography.Paragraph className="quote">{citation.quote}</Typography.Paragraph>
-                </Flex>
-              </li>
-            ))}
+            {citationDrawer.citations.map((citation, idx) => {
+              const isHighlighted = citationDrawer.activeIndex === citation.index;
+              return (
+                <li
+                  key={`${citation.index}-${citation.chunkId || citation.documentId || "ref"}-${idx}`}
+                  data-active-citation={isHighlighted ? "true" : undefined}
+                  style={isHighlighted ? { background: "var(--ant-color-primary-bg, rgba(22, 119, 255, 0.08))", borderRadius: 8, padding: 10 } : undefined}
+                >
+                  <Flex vertical gap={6} className="citation-drawer-item">
+                    <Flex justify="space-between" align="center" gap={8} wrap="wrap">
+                      <Space size={8} wrap>
+                        <Tag color={isHighlighted ? "blue" : undefined}>[{citation.index}]</Tag>
+                        <Button
+                          type="link"
+                          icon={<FileTextOutlined />}
+                          onClick={() => openCitationDocument(citation)}
+                        >
+                          {citation.headingPath || t("document.citation")}
+                        </Button>
+                      </Space>
+                      <Button
+                        size="small"
+                        type="link"
+                        data-testid="citation-drawer-open-doc"
+                        onClick={() => openCitationDocument(citation)}
+                      >
+                        {t("chat.openDocument")}
+                      </Button>
+                    </Flex>
+                    <Typography.Text type="secondary">
+                      {t("document.position", { page: citation.pageNumber })}
+                    </Typography.Text>
+                    <Typography.Paragraph className="quote">{citation.quote}</Typography.Paragraph>
+                  </Flex>
+                </li>
+              );
+            })}
           </ul>
         )}
       </Drawer>
@@ -485,24 +623,61 @@ export function ChatConversation(props: { conversation: Conversation; compact?: 
   );
 }
 
-function MessageBubble(props: {
+const CopyAnswerButton = memo(function CopyAnswerButton({ content }: { content: string }) {
+  const { t } = useTranslation();
+  const { message: toast } = App.useApp();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+
+  async function handleCopy() {
+    const ok = await copyTextToClipboard(content);
+    if (!ok) {
+      toast.error(t("chat.copyAnswerFailed"));
+      return;
+    }
+    setCopied(true);
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  }
+
+  return (
+    <Button
+      data-testid="message-copy-btn"
+      size="small"
+      type="text"
+      icon={copied ? <CheckOutlined /> : <CopyOutlined />}
+      onClick={() => void handleCopy()}
+      aria-label={copied ? t("chat.answerCopied") : t("chat.copyAnswer")}
+    >
+      {copied ? t("chat.answerCopied") : t("chat.copyAnswer")}
+    </Button>
+  );
+});
+
+const MessageBubble = memo(function MessageBubble(props: {
   item: MessageView;
   conversationId: string;
   onOpenCitation: (citation: Citation) => void;
-  onShowCitations: (citations: Citation[]) => void;
+  onInspectCitation: (citation: Citation, allCitations: Citation[]) => void;
+  onShowCitations: (citations: Citation[], activeIndex?: number) => void;
   onShowProvenance: (messageId: string) => void;
 }) {
-  const { item, conversationId, onOpenCitation, onShowCitations, onShowProvenance } = props;
+  const { item, conversationId, onOpenCitation, onInspectCitation, onShowCitations, onShowProvenance } = props;
   const { t } = useTranslation();
   const { message: toast } = App.useApp();
   const [rating, setRating] = useState("");
   const [ratingBusy, setRatingBusy] = useState(false);
   const isUser = item.message.role === "user";
+  const feedbackPath = `/sessions/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(item.message.id)}/feedback`;
 
   async function submitRating(kind: "helpful" | "unhelpful") {
     setRatingBusy(true);
     try {
-      await api(`/sessions/${conversationId}/messages/${item.message.id}/feedback`, jsonInit({ kind }));
+      await api(feedbackPath, jsonInit({ kind }));
       setRating(kind);
       toast.success(t("chat.feedbackThanks"));
     } catch {
@@ -512,16 +687,26 @@ function MessageBubble(props: {
     }
   }
 
-  function openCitation(citation: Citation) {
-    void api(`/sessions/${conversationId}/messages/${item.message.id}/feedback`, {
+  const recordCitationClick = useCallback((citation: Citation) => {
+    void api(feedbackPath, {
       ...jsonInit({
         kind: "citation_click",
         chunkId: citation.chunkId,
       }),
       keepalive: true,
     }).catch(() => undefined);
+  }, [feedbackPath]);
+
+  const openCitationDirect = useCallback((citation: Citation) => {
+    recordCitationClick(citation);
     onOpenCitation(citation);
-  }
+  }, [recordCitationClick, onOpenCitation]);
+
+  const inspectInlineCitation = useCallback((citation: Citation) => {
+    recordCitationClick(citation);
+    onInspectCitation(citation, item.citations);
+  }, [recordCitationClick, onInspectCitation, item.citations]);
+
   return (
     <div className={`message-row ${isUser ? "user" : "assistant"}`} data-testid={isUser ? "message-user" : "message-assistant"}>
       <div className={`chat-bubble ${isUser ? "user" : "assistant"}`}>
@@ -536,13 +721,13 @@ function MessageBubble(props: {
         </Flex>
         {isUser
           ? <Typography.Paragraph>{item.message.content}</Typography.Paragraph>
-          : <AnswerText content={item.message.content} citations={item.citations} onOpen={openCitation} />}
+          : <AnswerText content={item.message.content} citations={item.citations} onOpen={inspectInlineCitation} />}
         {item.message.errorCode && (
           <Alert type="error" showIcon title={answerFailureText(t, item.message.errorCode)} />
         )}
         {item.citations.length > 0 && (
           <>
-            <CitationList citations={item.citations} onOpen={openCitation} />
+            <CitationList citations={item.citations} onOpen={openCitationDirect} />
             <Button type="link" size="small" onClick={() => onShowCitations(item.citations)}>
               {t("chat.viewCitations", { count: item.citations.length })}
             </Button>
@@ -550,6 +735,7 @@ function MessageBubble(props: {
         )}
         {!isUser && item.message.status !== "FAILED" && (
           <Space size={4} wrap className="chat-feedback">
+            {item.message.content && <CopyAnswerButton content={item.message.content} />}
             <Typography.Text type="secondary" className="chat-feedback-prompt">{t("chat.feedbackPrompt")}</Typography.Text>
             <Button
               data-testid="message-feedback-helpful"
@@ -585,9 +771,9 @@ function MessageBubble(props: {
       </div>
     </div>
   );
-}
+});
 
-export function CitationList(props: { citations: Citation[]; onOpen: (citation: Citation) => void }) {
+export const CitationList = memo(function CitationList(props: { citations: Citation[]; onOpen: (citation: Citation) => void }) {
   const { t } = useTranslation();
   return (
     <ul className="citation-list" data-testid="citation-list">
@@ -604,10 +790,10 @@ export function CitationList(props: { citations: Citation[]; onOpen: (citation: 
       ))}
     </ul>
   );
-}
+});
 
-// Answer markers such as [1] and [1, 2] become the same navigation target as
-// the citation list, rendered inside safe Markdown without raw HTML injection.
-export function AnswerText(props: { content: string; citations: Citation[]; onOpen: (citation: Citation) => void }) {
+// Answer markers such as [1], [1, 2], [1-3], and 【1】 open the citation drawer or
+// navigation target, rendered inside safe Markdown without raw HTML injection.
+export const AnswerText = memo(function AnswerText(props: { content: string; citations: Citation[]; onOpen: (citation: Citation) => void }) {
   return <MarkdownAnswer content={props.content} citations={props.citations} onOpen={props.onOpen} />;
-}
+});

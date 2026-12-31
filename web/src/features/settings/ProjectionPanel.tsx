@@ -66,7 +66,7 @@ export function ProjectionPanel({ knowledgeBaseId, canWrite, embedded = false }:
         });
       });
       if (!confirmed) return;
-      const result = await api<{ started: number }>(`/knowledge-bases/${knowledgeBaseId}/${kind}/rebuild`, { method: "POST" });
+      const result = await api<{ started: number }>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/${encodeURIComponent(kind)}/rebuild`, { method: "POST" });
       if (result.started > 0) {
         message.success(t("projection.rebuildStarted"));
       } else {
@@ -84,7 +84,7 @@ export function ProjectionPanel({ knowledgeBaseId, canWrite, embedded = false }:
     if (!canWrite || busy) return;
     setBusy(run.id);
     try {
-      await api(`/${kind}/runs/${run.id}/retry`, { method: "POST" });
+      await api(`/${encodeURIComponent(kind)}/runs/${encodeURIComponent(run.id)}/retry`, { method: "POST" });
       message.success(t("projection.retryStarted"));
       await queryClient.invalidateQueries({ queryKey: queryKeys.projection(knowledgeBaseId) });
     } catch (cause) {
@@ -110,7 +110,7 @@ export function ProjectionPanel({ knowledgeBaseId, canWrite, embedded = false }:
         });
       });
       if (!confirmed) return;
-      await api(`/${kind}/runs/${run.id}/cancel`, { method: "POST" });
+      await api(`/${encodeURIComponent(kind)}/runs/${encodeURIComponent(run.id)}/cancel`, { method: "POST" });
       message.success(t("projection.cancelStarted"));
       await queryClient.invalidateQueries({ queryKey: queryKeys.projection(knowledgeBaseId) });
     } catch (cause) {

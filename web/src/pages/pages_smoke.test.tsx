@@ -2,10 +2,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App as AntdApp } from "antd";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { api } from "../api/client";
 import { SessionProvider } from "../session";
 import { configurationFixture, meWith } from "../test/fixtures";
+import { AdminPage } from "./AdminPage";
 import { DocumentPage } from "./DocumentPage";
 import { KnowledgeBasePage } from "./KnowledgeBasePage";
 import { KnowledgeBasesPage } from "./KnowledgeBasesPage";
@@ -646,5 +648,196 @@ describe("App routing", () => {
 
     view.unmount();
     expect(exportSignal?.aborted).toBe(true);
+  });
+
+  it("redirects immediately to /login when a mid-session API 401 fails refresh", async () => {
+    let sessionExpired = false;
+    stubFetch((url) => {
+      if (url.endsWith("/auth/refresh")) return { status: 401, body: { error: "expired" } };
+      if (url.endsWith("/auth/config")) return { body: { oidcEnabled: false, ldapEnabled: false, devAuthEnabled: true } };
+      if (url.endsWith("/me")) {
+        if (sessionExpired) return { status: 401, body: { error: "unauthenticated" } };
+        return { body: meWith(["knowledge_base:read"]) };
+      }
+      if (url.endsWith("/protected-action")) {
+        return { status: 401, body: { error: "unauthenticated" } };
+      }
+      return { body: pageData(url) };
+    });
+
+    window.history.pushState({}, "", "/knowledge-bases");
+    const view = render(<App />);
+    expect(await screen.findByText("Test KB")).toBeInTheDocument();
+
+    sessionExpired = true;
+    await expect(api("/protected-action")).rejects.toThrow();
+
+    expect((await screen.findAllByText(/登录|Login|sign in/i)).length).toBeGreaterThan(0);
+    view.unmount();
+  });
+
+  it("filters documents client-side by filename in KbDocumentsTab", async () => {
+    stubFetch((url) => {
+      if (url.includes("/knowledge-bases/kb-1/documents")) {
+        return {
+          body: {
+            items: [
+              {
+                document: {
+                  id: "doc-1", filename: "alpha-contract.pdf", mimeType: "application/pdf", status: "EVIDENCE_READY",
+                  latestVersionId: "ver-1", folderId: "", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+                },
+                version: { id: "ver-1", version: 1, sizeBytes: 10, status: "EVIDENCE_READY" },
+                contentReady: true,
+                previewable: true,
+                tags: [],
+              },
+              {
+                document: {
+                  id: "doc-2", filename: "beta-handbook.md", mimeType: "text/markdown", status: "EVIDENCE_READY",
+                  latestVersionId: "ver-2", folderId: "", createdAt: "2026-11-01T00:00:00Z", updatedAt: "2026-11-01T00:00:00Z",
+                },
+                version: { id: "ver-2", version: 1, sizeBytes: 20, status: "EVIDENCE_READY" },
+                contentReady: true,
+                previewable: true,
+                tags: [],
+              },
+            ],
+            nextCursor: "",
+            hasMore: false,
+          },
+        };
+      }
+      return { body: pageData(url) };
+    });
+
+    renderPage(<KnowledgeBasePage />, "/knowledge-bases/kb-1");
+    expect(await screen.findByText("alpha-contract.pdf")).toBeInTheDocument();
+    expect(screen.getByText("beta-handbook.md")).toBeInTheDocument();
+
+    const searchInput = screen.getByTestId("document-search-input");
+    fireEvent.change(searchInput, { target: { value: "handbook" } });
+    expect(screen.queryByText("alpha-contract.pdf")).toBeNull();
+    expect(screen.getByText("beta-handbook.md")).toBeInTheDocument();
+  });
+
+  it("syncs active tab to ?tab= in KnowledgeBasePage, AdminPage, and OpsPage", async () => {
+    function SearchProbe() {
+      const loc = useLocation();
+      return <span data-testid="search-probe">{loc.search}</span>;
+    }
+    stubFetch((url) => {
+      if (url.endsWith("/tenant")) {
+        return {
+          body: {
+            id: "t1", name: "Acme", knowledgeBases: 1, documents: 1, storageBytes: 10,
+            chatQuestionsToday: 0, members: { total: 1, owners: 1, admins: 0, members: 0, viewers: 0 },
+            createdAt: "2026-12-01T00:00:00Z",
+          },
+        };
+      }
+      if (url.endsWith("/tenant/members")) return { body: { items: [] } };
+      if (url.endsWith("/ops/quality")) return { body: { helpful: 0, unhelpful: 0, citationClicks: 0 } };
+      return { body: pageData(url) };
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const kbView = render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <SessionProvider value={meWith(["knowledge_base:read", "knowledge_base:manage_members", "tenant:admin"])}>
+            <MemoryRouter initialEntries={["/knowledge-bases/kb-1?tab=members"]}>
+              <Routes>
+                <Route path="/knowledge-bases/:knowledgeBaseId" element={<><KnowledgeBasePage /><SearchProbe /></>} />
+              </Routes>
+            </MemoryRouter>
+          </SessionProvider>
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(i18n.t("members.title"))).toBeInTheDocument();
+    expect(screen.getByTestId("search-probe").textContent).toBe("?tab=members");
+    kbView.unmount();
+
+    const adminView = render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <SessionProvider value={meWith(["knowledge_base:read", "tenant:admin"])}>
+            <MemoryRouter initialEntries={["/admin?tab=members"]}>
+              <Routes>
+                <Route path="/admin" element={<><AdminPage /><SearchProbe /></>} />
+              </Routes>
+            </MemoryRouter>
+          </SessionProvider>
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole("tab", { name: new RegExp(i18n.t("admin.tabs.members")), selected: true })).toBeInTheDocument();
+    expect(screen.getByTestId("search-probe").textContent).toBe("?tab=members");
+    adminView.unmount();
+
+    const opsView = render(
+      <QueryClientProvider client={client}>
+        <AntdApp>
+          <SessionProvider value={meWith(["knowledge_base:read", "tenant:admin"])}>
+            <MemoryRouter initialEntries={["/ops"]}>
+              <Routes>
+                <Route path="/ops" element={<><OpsPage /><SearchProbe /></>} />
+              </Routes>
+            </MemoryRouter>
+          </SessionProvider>
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("tab", { name: new RegExp(i18n.t("ops.deadLetters")) }));
+    await waitFor(() => expect(screen.getByTestId("search-probe").textContent).toBe("?tab=deadLetters"));
+    opsView.unmount();
+  });
+
+  it("keeps preset Select bound in rc-field-form after selecting a preset in KnowledgeBasesPage create modal", async () => {
+    const createdBodies: Array<Record<string, unknown>> = [];
+    stubFetch((url, init) => {
+      if (url.endsWith("/presets")) {
+        return {
+          body: {
+            items: [{
+              name: "general-enterprise",
+              version: "1.0.0",
+              displayName: "企业通用包",
+              description: "默认检索与分段配置",
+              vertical: "general",
+              source: "builtin",
+              formats: ["pdf", "markdown"],
+            }],
+          },
+        };
+      }
+      if (url.endsWith("/knowledge-bases") && init?.method === "POST") {
+        createdBodies.push(JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>);
+        return { body: { ...knowledgeBase, id: "kb-created" } };
+      }
+      return { body: pageData(url) };
+    });
+
+    renderPage(<KnowledgeBasesPage />, "/knowledge-bases");
+    fireEvent.click(await screen.findByTestId("kb-create-open"));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(screen.getByTestId("kb-name-input"), { target: { value: "Preset Bound KB" } });
+
+    const presetCombobox = dialog.querySelector('[data-testid="kb-preset-select"] input, [data-testid="kb-preset-select"] [role="combobox"]') as HTMLElement
+      ?? screen.getByTestId("kb-preset-select");
+    fireEvent.mouseDown(presetCombobox);
+    const option = await screen.findByText(/企业通用包/);
+    fireEvent.click(option);
+
+    expect(await screen.findByTestId("kb-preset-info")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /创\s*建/ }));
+
+    await waitFor(() => expect(createdBodies).toHaveLength(1));
+    expect(createdBodies[0]).toMatchObject({
+      name: "Preset Bound KB",
+      presetName: "general-enterprise",
+      presetVersion: "1.0.0",
+    });
   });
 });

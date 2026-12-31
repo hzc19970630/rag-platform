@@ -257,7 +257,7 @@ export function AppShell() {
   function selectKnowledgeBase(kbId: string) {
     setSearchOpen(false);
     setSearch("");
-    navigate(`/knowledge-bases/${kbId}`);
+    navigate(`/knowledge-bases/${encodeURIComponent(kbId)}`);
   }
 
   return (

@@ -46,7 +46,7 @@ export function PresetTab({ active = true }: { active?: boolean } = {}) {
   async function openEdit(row: PresetSummary) {
     setBusy(true);
     try {
-      const loaded = await api<PresetDetail>(`/presets/${row.name}/${row.version}`);
+      const loaded = await api<PresetDetail>(`/presets/${encodeURIComponent(row.name)}/${encodeURIComponent(row.version)}`);
       setEditing(row);
       setEditorText(JSON.stringify(loaded.manifest, null, 2));
       setEditorOpen(true);
@@ -62,7 +62,7 @@ export function PresetTab({ active = true }: { active?: boolean } = {}) {
     try {
       const manifest = JSON.parse(editorText) as Record<string, unknown>;
       if (editing) {
-        await api(`/presets/${editing.name}/${editing.version}`, jsonInit({ manifest }, "PUT"));
+        await api(`/presets/${encodeURIComponent(editing.name)}/${encodeURIComponent(editing.version)}`, jsonInit({ manifest }, "PUT"));
       } else {
         await api("/presets", jsonInit({ manifest }));
       }
@@ -79,7 +79,7 @@ export function PresetTab({ active = true }: { active?: boolean } = {}) {
   async function view(row: PresetSummary) {
     setBusy(true);
     try {
-      setDetail(await api<PresetDetail>(`/presets/${row.name}/${row.version}`));
+      setDetail(await api<PresetDetail>(`/presets/${encodeURIComponent(row.name)}/${encodeURIComponent(row.version)}`));
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("presets.loadFailed"));
     } finally {
@@ -91,7 +91,7 @@ export function PresetTab({ active = true }: { active?: boolean } = {}) {
     if (!cloneSource) return;
     setBusy(true);
     try {
-      await api(`/presets/${cloneSource.name}/${cloneSource.version}/clone`, jsonInit({ name: cloneName, version: cloneVersion }));
+      await api(`/presets/${encodeURIComponent(cloneSource.name)}/${encodeURIComponent(cloneSource.version)}/clone`, jsonInit({ name: cloneName, version: cloneVersion }));
       message.success(t("presets.cloned"));
       setCloneOpen(false);
       await reload();
@@ -105,7 +105,7 @@ export function PresetTab({ active = true }: { active?: boolean } = {}) {
   async function remove(row: PresetSummary) {
     setBusy(true);
     try {
-      await api(`/presets/${row.name}/${row.version}`, { method: "DELETE" });
+      await api(`/presets/${encodeURIComponent(row.name)}/${encodeURIComponent(row.version)}`, { method: "DELETE" });
       message.success(t("presets.deleted"));
       await reload();
     } catch (cause) {

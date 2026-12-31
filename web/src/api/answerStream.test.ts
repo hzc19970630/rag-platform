@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
 import { ApiError } from "./client";
-import { cancelAnswerRequest, streamAnswer, type AnswerStreamPhase } from "./answerStream";
+import { cancelAnswerRequest, jitterDelayMs, streamAnswer, type AnswerStreamPhase } from "./answerStream";
 import type { StreamEvent } from "./types";
 
 function eventBlock(sequence: number, type: string, data: Record<string, unknown>): string {
@@ -461,7 +462,7 @@ describe("streamAnswer", () => {
         reconnectDelaysMs: [0, 0],
         onEvent: () => undefined,
       }),
-    ).rejects.toThrow("answer stream ended before a terminal event");
+    ).rejects.toThrow(i18n.t("errors.streamIncomplete"));
     expect(stalledFetch).toHaveBeenCalledTimes(3);
 
     // 2) Infinite non-terminal stream -> bounded by maxTotalReconnects outer safety cap.
@@ -481,9 +482,48 @@ describe("streamAnswer", () => {
         maxTotalReconnects: 4,
         onEvent: () => undefined,
       }),
-    ).rejects.toThrow("answer stream ended before a terminal event");
+    ).rejects.toThrow(i18n.t("errors.streamIncomplete"));
     // 1 POST + 4 reconnect GETs
     expect(endlessFetch).toHaveBeenCalledTimes(5);
+  });
+
+  it("applies ±25% randomized jitter to reconnect backoff delays", () => {
+    expect(jitterDelayMs(0)).toBe(0);
+    expect(jitterDelayMs(-100)).toBe(0);
+    expect(jitterDelayMs(1000, () => 0)).toBe(750);
+    expect(jitterDelayMs(1000, () => 0.5)).toBe(1000);
+    expect(jitterDelayMs(1000, () => 1)).toBe(1250);
+    for (let i = 0; i < 20; i += 1) {
+      const value = jitterDelayMs(400);
+      expect(value).toBeGreaterThanOrEqual(300);
+      expect(value).toBeLessThanOrEqual(500);
+    }
+  });
+
+  it("reconnects via replay when the POST stream rejects with a status-0 idle timeout", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(0, "timed out", "stream_idle_timeout"))
+      .mockResolvedValueOnce(
+        sseResponse([
+          eventBlock(1, "answer", { content: "after idle timeout", status: "COMPLETED" }),
+          eventBlock(2, "complete", { status: "COMPLETED" }),
+        ]),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const events: StreamEvent[] = [];
+    await streamAnswer({
+      conversationId: "conv-1",
+      query: "question",
+      requestId: "req-idle",
+      signal: new AbortController().signal,
+      reconnectDelaysMs: [0],
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(events.map((e) => e.type)).toEqual(["answer", "complete"]);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("posts server-side cancel with URL-encoded requestId", async () => {

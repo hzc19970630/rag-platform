@@ -1,4 +1,10 @@
-import { apiErrorDetail, friendlyApiMessage, friendlyStatusMessage, friendlyTimeoutMessage } from "./errorMessages";
+import {
+  apiErrorDetail,
+  friendlyApiMessage,
+  friendlyStatusMessage,
+  friendlyStreamUnsupportedMessage,
+  friendlyTimeoutMessage,
+} from "./errorMessages";
 import type { DocumentView, StreamEvent } from "./types";
 import { randomUUID } from "../utils/uuid";
 
@@ -40,6 +46,7 @@ export const apiBase = resolveApiBase();
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const LONG_REQUEST_TIMEOUT_MS = 120_000;
 export const UPLOAD_TIMEOUT_MS = 5 * 60_000;
+export const SSE_IDLE_TIMEOUT_MS = 60_000;
 
 export type ApiInit = RequestInit & { timeoutMs?: number };
 
@@ -76,6 +83,34 @@ async function toApiError(response: Response): Promise<ApiError> {
 }
 
 let refreshPromise: Promise<boolean> | null = null;
+let authExpiredHandler: (() => void) | null = null;
+
+// registerAuthExpiredHandler lets the app shell react immediately when a 401
+// cannot be recovered via /auth/refresh (for example by clearing stale session
+// cache and redirecting to /login).
+export function registerAuthExpiredHandler(handler: (() => void) | null): () => void {
+  authExpiredHandler = handler;
+  return () => {
+    if (authExpiredHandler === handler) {
+      authExpiredHandler = null;
+    }
+  };
+}
+
+function notifyAuthExpired(): void {
+  try {
+    authExpiredHandler?.();
+  } catch {
+    // Never mask the original HTTP 401 response if a listener throws.
+  }
+}
+
+const AUTH_NO_REFRESH_PATHS = new Set([
+  "/auth/refresh",
+  "/auth/ldap/login",
+  "/auth/local/login",
+  "/auth/logout",
+]);
 
 // refreshSession is single-flight: a burst of 401s shares one refresh call and
 // the next request retries against the rotated cookie.
@@ -137,10 +172,11 @@ function withTimeout({ timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, ...init }: ApiIni
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   const response = await rawFetch(path, init);
-  if (response.status !== 401 || path === "/auth/refresh") {
+  if (response.status !== 401 || AUTH_NO_REFRESH_PATHS.has(path)) {
     return response;
   }
   if (!(await refreshSession())) {
+    notifyAuthExpired();
     return response;
   }
   return rawFetch(path, init);
@@ -404,6 +440,9 @@ export async function uploadSessionPart(
         await xhrPut(partUrl, blob, devHeaders(), onProgress, signal, { withCredentials: true });
         return;
       }
+      if (!refreshed) {
+        notifyAuthExpired();
+      }
     }
     throw cause;
   }
@@ -543,24 +582,103 @@ function drainSSEBuffer(buffer: string, onEvent: (event: StreamEvent) => void, f
 
 export type StreamOptions = {
   signal?: AbortSignal;
-  headers?: Record<string, string>;
+  headers?: HeadersInit;
+  idleTimeoutMs?: number;
 };
 
-async function consumeSSE(response: Response, onEvent: (event: StreamEvent) => void, signal?: AbortSignal): Promise<void> {
+function buildStreamHeaders(
+  callerHeaders: HeadersInit | undefined,
+  required: Record<string, string>,
+): Record<string, string> {
+  const normalized = new Headers(callerHeaders);
+  for (const [key, value] of Object.entries(required)) {
+    normalized.set(key, value);
+  }
+  const requiredLower = new Set(Object.keys(required).map((key) => key.toLowerCase()));
+  const merged: Record<string, string> = {};
+  if (callerHeaders instanceof Headers) {
+    normalized.forEach((value, key) => {
+      if (!requiredLower.has(key.toLowerCase())) {
+        merged[key] = value;
+      }
+    });
+  } else if (Array.isArray(callerHeaders)) {
+    const seen = new Set<string>();
+    for (const [key] of callerHeaders) {
+      const lower = key.toLowerCase();
+      if (requiredLower.has(lower) || seen.has(lower)) continue;
+      seen.add(lower);
+      const value = normalized.get(lower);
+      if (value !== null) merged[key] = value;
+    }
+  } else if (callerHeaders) {
+    const seen = new Set<string>();
+    for (const key of Object.keys(callerHeaders)) {
+      const lower = key.toLowerCase();
+      if (requiredLower.has(lower) || seen.has(lower)) continue;
+      seen.add(lower);
+      const value = normalized.get(lower);
+      if (value !== null) merged[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(required)) {
+    merged[key] = normalized.get(key) ?? value;
+  }
+  return merged;
+}
+
+async function readChunkWithIdleTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  idleTimeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array> | null> {
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+    return reader.read();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await new Promise<ReadableStreamReadResult<Uint8Array> | null>((resolve, reject) => {
+      if (signal?.aborted) {
+        resolve(null);
+        return;
+      }
+      timer = setTimeout(() => {
+        reject(new ApiError(0, friendlyTimeoutMessage(), "stream_idle_timeout"));
+      }, idleTimeoutMs);
+      onAbort = () => {
+        resolve(null);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      reader.read().then(resolve, reject);
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function consumeSSE(
+  response: Response,
+  onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal,
+  idleTimeoutMs = SSE_IDLE_TIMEOUT_MS,
+): Promise<void> {
   const reader = response.body?.getReader();
-  if (!reader) throw new Error("当前浏览器不支持流式响应");
+  if (!reader) throw new Error(friendlyStreamUnsupportedMessage());
   const decoder = new TextDecoder();
   let buffer = "";
   let finished = false;
   try {
     for (;;) {
       if (signal?.aborted) return;
-      const { done, value } = await reader.read();
-      if (done) {
+      const chunk = await readChunkWithIdleTimeout(reader, idleTimeoutMs, signal);
+      if (!chunk || signal?.aborted) return;
+      if (chunk.done) {
         finished = true;
         break;
       }
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(chunk.value, { stream: true });
       buffer = drainSSEBuffer(buffer, onEvent, false);
     }
     if (!signal?.aborted) {
@@ -587,12 +705,15 @@ export async function streamPost(
   // user-facing cancel, so a fixed client deadline would cut healthy generations.
   const response = await request(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    headers: buildStreamHeaders(options.headers, {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    }),
     body: JSON.stringify(body),
     signal: options.signal,
   });
   if (!response.ok) throw await toApiError(response);
-  await consumeSSE(response, onEvent, options.signal);
+  await consumeSSE(response, onEvent, options.signal, options.idleTimeoutMs);
 }
 
 export async function streamGet(
@@ -602,9 +723,11 @@ export async function streamGet(
 ): Promise<void> {
   const response = await request(path, {
     method: "GET",
-    headers: { Accept: "text/event-stream", ...options.headers },
+    headers: buildStreamHeaders(options.headers, {
+      Accept: "text/event-stream",
+    }),
     signal: options.signal,
   });
   if (!response.ok) throw await toApiError(response);
-  await consumeSSE(response, onEvent, options.signal);
+  await consumeSSE(response, onEvent, options.signal, options.idleTimeoutMs);
 }

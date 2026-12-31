@@ -166,4 +166,29 @@ describe("OcrReviewDrawer", () => {
     );
     expect(await screen.findByText("Recovered page 2 vision text")).toBeInTheDocument();
   });
+
+  it("does not trigger a redundant ocr-review invalidation double-fetch when opening", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
+    render(
+      <QueryClientProvider client={client}>
+        <App>
+          <OcrReviewDrawer
+            open
+            onClose={vi.fn()}
+            documentId="doc-1"
+            initialPage={1}
+            canWrite
+            onEditChunk={vi.fn()}
+            onShowRevisions={vi.fn()}
+          />
+        </App>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Page 1 cached OCR text")).toBeInTheDocument();
+    expect(invalidateSpy).not.toHaveBeenCalledWith({
+      queryKey: ["documents", "doc-1", "ocr-review"],
+    });
+  });
 });

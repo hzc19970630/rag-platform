@@ -44,6 +44,8 @@ export const zhCN = {
     fallback: "操作失败，请稍后重试。",
     requestFailed: "请求失败（{{status}}）。",
     timeout: "请求超时，请重试。",
+    streamUnsupported: "当前浏览器不支持流式响应。",
+    streamIncomplete: "回答流在完成前中断，请重试。",
     codes: {
       invalid_request: "输入内容不符合要求，请检查后重试。",
       unauthenticated: "登录状态已失效，请重新登录。",
@@ -507,6 +509,7 @@ export const zhCN = {
   },
   document: {
     status: "处理状态",
+    searchPlaceholder: "按文件名筛选",
     stages: "处理详情",
     versions: "版本历史",
     content: "已提取内容",
@@ -727,6 +730,11 @@ export const zhCN = {
     feedbackFailed: "反馈提交失败",
     copyCode: "复制代码",
     codeCopied: "已复制",
+    stopped: "已停止生成",
+    copyAnswer: "复制回答",
+    answerCopied: "已复制",
+    copyAnswerFailed: "复制失败，请手动选择复制。",
+    openDocument: "查看原文档",
   },
   settings: {
     title: "知识库设置",

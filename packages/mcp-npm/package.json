@@ -1,6 +1,6 @@
 {
   "name": "@rag-platform/mcp",
-  "version": "0.5.0",
+  "version": "0.17.0",
   "description": "npx launcher for the rag-mcp stdio Model Context Protocol binary",
   "type": "module",
   "bin": {

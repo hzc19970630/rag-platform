@@ -25,7 +25,7 @@ export function OpsDeadLettersTab({ active, onRefreshAll }: OpsDeadLettersTabPro
   async function act(letter: DeadLetter, action: "retry" | "discard") {
     setBusyLetter(letter.id);
     try {
-      await api(`/ops/dead-letters/${letter.id}/${action}`, { method: "POST" });
+      await api(`/ops/dead-letters/${encodeURIComponent(String(letter.id))}/${encodeURIComponent(action)}`, { method: "POST" });
       message.success(action === "retry" ? t("ops.retried") : t("ops.discarded"));
       await onRefreshAll();
     } catch (cause) {

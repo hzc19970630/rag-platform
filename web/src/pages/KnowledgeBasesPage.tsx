@@ -44,7 +44,6 @@ export function KnowledgeBasesPage() {
   const [wizardOpen, setWizardOpen] = useState(params.get("setup") === "1");
   const [creating, setCreating] = useState(false);
   const [presetInfo, setPresetInfo] = useState<import("../api/types").PresetSummary | null>(null);
-  const [presetValue, setPresetValue] = useState("");
   const [form] = Form.useForm<{ name: string; description?: string; preset?: string }>();
 
   const rows = useMemo(() => {
@@ -72,9 +71,8 @@ export function KnowledgeBasesPage() {
       setCreateOpen(false);
       form.resetFields();
       setPresetInfo(null);
-      setPresetValue("");
       await queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeBases });
-      if (created?.id) navigate(`/knowledge-bases/${created.id}`);
+      if (created?.id) navigate(`/knowledge-bases/${encodeURIComponent(created.id)}`);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("knowledgeBase.createFailed"));
     } finally {
@@ -91,7 +89,7 @@ export function KnowledgeBasesPage() {
       cancelText: t("common.cancel"),
       onOk: async () => {
         try {
-          await api(`/knowledge-bases/${kb.id}`, { method: "DELETE" });
+          await api(`/knowledge-bases/${encodeURIComponent(kb.id)}`, { method: "DELETE" });
           message.success(t("settings.deleted"));
           await queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeBases });
         } catch (cause) {
@@ -111,8 +109,8 @@ export function KnowledgeBasesPage() {
       ],
       onClick: ({ key, domEvent }: { key: string; domEvent: { stopPropagation: () => void } }) => {
         domEvent.stopPropagation();
-        if (key === "open") navigate(`/knowledge-bases/${kb.id}`);
-        if (key === "settings") navigate(`/knowledge-bases/${kb.id}?settings=1`);
+        if (key === "open") navigate(`/knowledge-bases/${encodeURIComponent(kb.id)}`);
+        if (key === "settings") navigate(`/knowledge-bases/${encodeURIComponent(kb.id)}?settings=1`);
         if (key === "chat") navigate(`/chat?kb=${encodeURIComponent(kb.id)}`);
         if (key === "delete") remove(kb);
       },
@@ -137,7 +135,7 @@ export function KnowledgeBasesPage() {
         aria-label={`${t("knowledgeBase.open")} · ${kb.name}`}
         onClick={(event) => {
           event.stopPropagation();
-          navigate(`/knowledge-bases/${kb.id}`);
+          navigate(`/knowledge-bases/${encodeURIComponent(kb.id)}`);
         }}
       >
         <span>{t("knowledgeBase.open")}</span>
@@ -238,7 +236,7 @@ export function KnowledgeBasesPage() {
               <Card
                 key={kb.id}
                 className="kb-card"
-                onClick={() => navigate(`/knowledge-bases/${kb.id}`)}
+                onClick={() => navigate(`/knowledge-bases/${encodeURIComponent(kb.id)}`)}
               >
                 <div className="kb-card-body">
                   <div className="kb-card-head">
@@ -276,7 +274,7 @@ export function KnowledgeBasesPage() {
               <div
                 key={kb.id}
                 className="kb-list-row"
-                onClick={() => navigate(`/knowledge-bases/${kb.id}`)}
+                onClick={() => navigate(`/knowledge-bases/${encodeURIComponent(kb.id)}`)}
               >
                 <div className="kb-list-identity">
                   <span className="kb-card-emblem" aria-hidden="true">{emblem}</span>
@@ -303,7 +301,7 @@ export function KnowledgeBasesPage() {
         okText={t("common.create")}
         cancelText={t("common.cancel")}
         confirmLoading={creating}
-        onCancel={() => { setCreateOpen(false); form.resetFields(); setPresetInfo(null); setPresetValue(""); }}
+        onCancel={() => { setCreateOpen(false); form.resetFields(); setPresetInfo(null); }}
         onOk={() => form.submit()}
         destroyOnHidden
       >
@@ -320,9 +318,7 @@ export function KnowledgeBasesPage() {
               allowClear
               placeholder={t("knowledgeBase.presetNone")}
               loading={presets.isLoading}
-              value={presetValue || undefined}
-              onChange={(value: string) => {
-                setPresetValue(value ?? "");
+              onChange={(value: string | undefined) => {
                 setPresetInfo((presets.data?.items ?? []).find((preset) => `${preset.name}@${preset.version}` === value) ?? null);
               }}
               options={(presets.data?.items ?? []).map((preset) => ({
@@ -330,17 +326,17 @@ export function KnowledgeBasesPage() {
                 label: `${preset.displayName} · ${preset.version}${preset.source === "tenant" ? ` · ${preset.name}` : ""}`,
               }))}
             />
-            {presetInfo ? (
-              <Alert
-                data-testid="kb-preset-info"
-                className="preset-info"
-                type="info"
-                showIcon
-                title={presetInfo.description || presetInfo.displayName}
-                description={`${t("knowledgeBase.presetFormats")}: ${presetInfo.formats.join(", ")}`}
-              />
-            ) : null}
           </Form.Item>
+          {presetInfo ? (
+            <Alert
+              data-testid="kb-preset-info"
+              className="preset-info"
+              type="info"
+              showIcon
+              title={presetInfo.description || presetInfo.displayName}
+              description={`${t("knowledgeBase.presetFormats")}: ${presetInfo.formats.join(", ")}`}
+            />
+          ) : null}
         </Form>
       </Modal>
       <SetupWizard open={wizardOpen} onClose={() => setWizardOpen(false)} />

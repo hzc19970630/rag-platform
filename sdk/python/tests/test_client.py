@@ -1,11 +1,12 @@
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
 
 from rag_platform import AsyncRagClient, RagApiError, RagClient
-from rag_platform.client import _iter_sse
+from rag_platform.client import _build_timeout, _iter_sse, _parse_retry_after_seconds
 
 SSE = (
     'event: answer\nid: req-1:1\n'
@@ -561,3 +562,173 @@ def test_async_client_retries_transient_get_errors() -> None:
 
     asyncio.run(run())
     assert attempts == 2
+
+
+def test_rag_api_error_exposes_request_trace_and_retry_after_and_split_timeouts() -> None:
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": "rate_limited", "message": "slow down"},
+            headers={
+                "x-request-id": "req-py-1",
+                "x-trace-id": "trace-py-9",
+                "retry-after": "15",
+            },
+        )
+
+    with RagClient(
+        "http://test/api/v1",
+        "test-key",
+        timeout=90.0,
+        max_retries=0,
+        transport=httpx.MockTransport(err_handler),
+    ) as api:
+        assert api._http.timeout == httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
+        with pytest.raises(RagApiError) as err:
+            api.search("hello", "kb1")
+        assert err.value.status == 429
+        assert err.value.code == "rate_limited"
+        assert err.value.request_id == "req-py-1"
+        assert err.value.trace_id == "trace-py-9"
+        assert err.value.retry_after == 15.0
+
+    async def check_async() -> None:
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            timeout=120.0,
+            max_retries=0,
+            transport=httpx.MockTransport(err_handler),
+        ) as api:
+            assert api._http.timeout == httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0)
+            with pytest.raises(RagApiError) as err:
+                await api.search("hello", "kb1")
+            assert err.value.request_id == "req-py-1"
+            assert err.value.trace_id == "trace-py-9"
+            assert err.value.retry_after == 15.0
+
+    asyncio.run(check_async())
+
+
+def test_retry_after_uncapped_on_error_rejects_non_finite_and_clamps_auto_retry_sleep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _parse_retry_after_seconds("120") == 120.0
+    assert _parse_retry_after_seconds("inf") is None
+    assert _parse_retry_after_seconds("-inf") is None
+    assert _parse_retry_after_seconds("nan") is None
+    assert _parse_retry_after_seconds("-5") is None
+
+    def large_retry_after_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": "rate_limited", "message": "back off"},
+            headers={"retry-after": "120"},
+        )
+
+    def inf_retry_after_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": "rate_limited", "message": "bad header"},
+            headers={"retry-after": "inf"},
+        )
+
+    with RagClient(
+        "http://test/api/v1",
+        "test-key",
+        max_retries=0,
+        transport=httpx.MockTransport(large_retry_after_handler),
+    ) as api:
+        with pytest.raises(RagApiError) as err:
+            api.search("hello", "kb1")
+        assert err.value.retry_after == 120.0
+
+    with RagClient(
+        "http://test/api/v1",
+        "test-key",
+        max_retries=0,
+        transport=httpx.MockTransport(inf_retry_after_handler),
+    ) as api:
+        with pytest.raises(RagApiError) as err:
+            api.search("hello", "kb1")
+        assert err.value.retry_after is None
+
+    sync_sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sync_sleeps.append)
+    sync_attempts = 0
+
+    def flaky_sync(request: httpx.Request) -> httpx.Response:
+        nonlocal sync_attempts
+        sync_attempts += 1
+        if sync_attempts == 1:
+            return httpx.Response(429, json={"error": "rate_limited"}, headers={"retry-after": "120"})
+        return httpx.Response(200, json={"items": [{"id": "kb-sync"}]})
+
+    with RagClient(
+        "http://test/api/v1",
+        "test-key",
+        max_retries=1,
+        transport=httpx.MockTransport(flaky_sync),
+    ) as api:
+        res = api.list_knowledge_bases()
+        assert res["items"][0]["id"] == "kb-sync"
+    assert sync_sleeps == [30.0]
+
+    async_sleeps: list[float] = []
+
+    async def fake_async_sleep(seconds: float) -> None:
+        async_sleeps.append(seconds)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_async_sleep)
+    async_attempts = 0
+
+    def flaky_async(request: httpx.Request) -> httpx.Response:
+        nonlocal async_attempts
+        async_attempts += 1
+        if async_attempts == 1:
+            return httpx.Response(429, json={"error": "rate_limited"}, headers={"retry-after": "120"})
+        return httpx.Response(200, json={"items": [{"id": "kb-async"}]})
+
+    async def run_async() -> None:
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            max_retries=1,
+            transport=httpx.MockTransport(flaky_async),
+        ) as api:
+            res = await api.list_knowledge_bases()
+            assert res["items"][0]["id"] == "kb-async"
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            max_retries=0,
+            transport=httpx.MockTransport(large_retry_after_handler),
+        ) as api:
+            with pytest.raises(RagApiError) as err:
+                await api.search("hello", "kb1")
+            assert err.value.retry_after == 120.0
+
+    asyncio.run(run_async())
+    assert async_sleeps == [30.0]
+
+
+def test_build_timeout_respects_small_caller_timeouts() -> None:
+    assert _build_timeout(2.0) == httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0)
+    assert _build_timeout(15.0) == httpx.Timeout(connect=10.0, read=15.0, write=15.0, pool=10.0)
+    assert _build_timeout(90.0) == httpx.Timeout(connect=10.0, read=90.0, write=30.0, pool=10.0)
+    custom = httpx.Timeout(connect=1.5, read=5.0, write=3.0, pool=2.5)
+    assert _build_timeout(custom) is custom
+
+    with RagClient("http://test/api/v1", "test-key", timeout=2.0, transport=httpx.MockTransport(handler)) as api:
+        assert api._http.timeout == httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0)
+
+    async def check_async_timeout() -> None:
+        async with AsyncRagClient(
+            "http://test/api/v1",
+            "test-key",
+            timeout=2.0,
+            transport=httpx.MockTransport(handler),
+        ) as api:
+            assert api._http.timeout == httpx.Timeout(connect=2.0, read=2.0, write=2.0, pool=2.0)
+
+    asyncio.run(check_async_timeout())

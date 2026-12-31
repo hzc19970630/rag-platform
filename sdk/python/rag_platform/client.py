@@ -23,11 +23,34 @@ _MAX_RETRY_DELAY_SECONDS = 30.0
 
 
 class RagApiError(Exception):
-    def __init__(self, status: int, code: str, message: str = "") -> None:
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str = "",
+        *,
+        request_id: str | None = None,
+        trace_id: str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         self.status = status
         self.code = code
         self.message = message
+        self.request_id = request_id
+        self.trace_id = trace_id
+        self.retry_after = retry_after
         super().__init__(f"{code}: {message}" if message else code)
+
+
+def _build_timeout(timeout: float | httpx.Timeout) -> httpx.Timeout:
+    if isinstance(timeout, httpx.Timeout):
+        return timeout
+    return httpx.Timeout(
+        connect=min(10.0, timeout),
+        read=timeout,
+        write=min(30.0, timeout),
+        pool=min(10.0, timeout),
+    )
 
 
 @dataclass
@@ -46,7 +69,7 @@ class RagClient:
         base_url: str,
         api_key: str,
         *,
-        timeout: float = 180.0,
+        timeout: float | httpx.Timeout = 180.0,
         max_retries: int = 2,
         retry_base_delay: float = 0.25,
         transport: httpx.BaseTransport | None = None,
@@ -55,7 +78,7 @@ class RagClient:
         self.api_key = api_key
         self._max_retries = max(0, int(max_retries))
         self._retry_base_delay = max(0.0, float(retry_base_delay))
-        self._http = httpx.Client(timeout=timeout, transport=transport)
+        self._http = httpx.Client(timeout=_build_timeout(timeout), transport=transport)
 
     def close(self) -> None:
         self._http.close()
@@ -514,7 +537,7 @@ class RagClient:
                 retry_after = _parse_retry_after_seconds(response.headers.get("retry-after"))
                 response.close()
                 wait = (
-                    retry_after
+                    min(retry_after, _MAX_RETRY_DELAY_SECONDS)
                     if retry_after is not None
                     else _compute_backoff_seconds(attempt, self._retry_base_delay)
                 )
@@ -556,7 +579,7 @@ class RagClient:
                         if retryable and response.status_code in _RETRYABLE_STATUSES and attempt < max_attempts - 1:
                             retry_after = _parse_retry_after_seconds(response.headers.get("retry-after"))
                             retry_wait = (
-                                retry_after
+                                min(retry_after, _MAX_RETRY_DELAY_SECONDS)
                                 if retry_after is not None
                                 else _compute_backoff_seconds(attempt, self._retry_base_delay)
                             )
@@ -629,7 +652,17 @@ class RagClient:
                     message = msg_val
         except ValueError:
             pass
-        raise RagApiError(response.status_code, code, message)
+        request_id = (response.headers.get("x-request-id") or "").strip() or None
+        trace_id = (response.headers.get("x-trace-id") or "").strip() or None
+        retry_after = _parse_retry_after_seconds(response.headers.get("retry-after"))
+        raise RagApiError(
+            response.status_code,
+            code,
+            message,
+            request_id=request_id,
+            trace_id=trace_id,
+            retry_after=retry_after,
+        )
 
 
 def _resolve_operation_url(base_url: str, path: str) -> str:
@@ -716,8 +749,8 @@ def _parse_retry_after_seconds(header: str | None) -> float | None:
         return None
     try:
         seconds = float(trimmed)
-        if seconds >= 0:
-            return min(seconds, _MAX_RETRY_DELAY_SECONDS)
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
         return None
     except ValueError:
         pass
@@ -730,7 +763,7 @@ def _parse_retry_after_seconds(header: str | None) -> float | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     delta = (dt - datetime.now(timezone.utc)).total_seconds()
-    return min(max(0.0, delta), _MAX_RETRY_DELAY_SECONDS)
+    return max(0.0, delta)
 
 
 def _compute_backoff_seconds(attempt: int, base_delay: float) -> float:

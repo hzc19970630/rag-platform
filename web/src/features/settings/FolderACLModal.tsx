@@ -106,7 +106,7 @@ export function FolderACLModal({ folder, knowledgeBaseId, ownerId, onClose, onCh
       const payload = principalType === "user"
         ? { user_id: principalId.trim(), principal_type: "user", principal_id: principalId.trim(), role }
         : { principal_type: principalType, principal_id: principalId.trim(), role };
-      await api(`/folders/${folder.id}/acl`, jsonInit(payload));
+      await api(`/folders/${encodeURIComponent(folder.id)}/acl`, jsonInit(payload));
       setPrincipalId("");
       message.success(t("folder.aclGranted"));
       await invalidate();
@@ -123,7 +123,7 @@ export function FolderACLModal({ folder, knowledgeBaseId, ownerId, onClose, onCh
     setError("");
     try {
       const qs = type !== "user" ? `?principalType=${encodeURIComponent(type)}` : "";
-      await api(`/folders/${folder.id}/acl/${encodeURIComponent(targetId)}${qs}`, { method: "DELETE" });
+      await api(`/folders/${encodeURIComponent(folder.id)}/acl/${encodeURIComponent(targetId)}${qs}`, { method: "DELETE" });
       message.success(t("folder.aclRemoved", { user: targetId }));
       await invalidate();
     } catch (cause) {

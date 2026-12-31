@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { App as AntdApp } from "antd";
 import { describe, expect, it, vi } from "vitest";
 import "../../i18n";
@@ -29,6 +29,37 @@ vi.mock("../../api/client", () => ({
             depth: 2,
             source: "manual",
             memberCount: 1,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-30T00:00:00Z",
+          },
+          {
+            id: "dept-eng",
+            name: "研发部",
+            path: "/eng",
+            depth: 1,
+            source: "manual",
+            memberCount: 0,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-30T00:00:00Z",
+          },
+          {
+            id: "dept-eng-sub",
+            parentId: "dept-eng",
+            name: "后端组",
+            path: "/eng/sub",
+            depth: 2,
+            source: "manual",
+            memberCount: 0,
+            createdAt: "2026-12-30T00:00:00Z",
+            updatedAt: "2026-12-30T00:00:00Z",
+          },
+          {
+            id: "dept-engineering",
+            name: "工程效能部",
+            path: "/engineering",
+            depth: 1,
+            source: "manual",
+            memberCount: 0,
             createdAt: "2026-12-30T00:00:00Z",
             updatedAt: "2026-12-30T00:00:00Z",
           },
@@ -75,5 +106,31 @@ describe("B6-d DepartmentsTab", () => {
       expect(screen.getByText("corp-risk")).toBeTruthy();
       expect(screen.getByText("张风控")).toBeTruthy();
     });
+  });
+
+  it("uses path boundary checks so editing /eng does not block /engineering as a parent", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <AntdApp>
+          <DepartmentsTab active />
+        </AntdApp>
+      </QueryClientProvider>,
+    );
+
+    const engNode = await screen.findByText("研发部");
+    fireEvent.click(engNode);
+    fireEvent.click(await screen.findByRole("button", { name: /编\s*辑/ }));
+
+    const dialog = await screen.findByRole("dialog");
+    const select = within(dialog).getByRole("combobox");
+    fireEvent.mouseDown(select);
+
+    await waitFor(() => {
+      expect(document.querySelector(".ant-select-dropdown")).toBeTruthy();
+    });
+    const dropdown = document.querySelector(".ant-select-dropdown") as HTMLElement;
+    expect(dropdown.textContent).toContain("工程效能部");
+    expect(dropdown.textContent).not.toContain("后端组");
   });
 });

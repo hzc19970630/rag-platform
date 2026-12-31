@@ -59,6 +59,14 @@ export function friendlyTimeoutMessage(): string {
   return lookup("errors.timeout") || "请求超时，请重试。";
 }
 
+export function friendlyStreamUnsupportedMessage(): string {
+  return lookup("errors.streamUnsupported") || "当前浏览器不支持流式响应。";
+}
+
+export function friendlyStreamIncompleteMessage(): string {
+  return lookup("errors.streamIncomplete") || "回答流在完成前中断，请重试。";
+}
+
 export function apiErrorDetail(code: string, rawMessage: string): string {
   return [code, rawMessage].filter(Boolean).join(": ");
 }

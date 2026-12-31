@@ -206,7 +206,7 @@ export function DocumentPage() {
   const canWrite = canWriteInFolder(data.document.knowledgeBaseId, data.document.folderId ?? "");
 
   function back() {
-    navigate(from ? `/knowledge-bases/${from}` : "/knowledge-bases");
+    navigate(from ? `/knowledge-bases/${encodeURIComponent(from)}` : "/knowledge-bases");
   }
 
   async function reparse() {
@@ -297,7 +297,7 @@ export function DocumentPage() {
       <PageHeader
         breadcrumbs={[
           { title: t("knowledgeBase.title"), to: "/knowledge-bases" },
-          ...(from ? [{ title: t("knowledgeBase.tabs.documents"), to: `/knowledge-bases/${from}` }] : []),
+          ...(from ? [{ title: t("knowledgeBase.tabs.documents"), to: `/knowledge-bases/${encodeURIComponent(from)}` }] : []),
           { title: data.document.filename },
         ]}
         title={data.document.filename}

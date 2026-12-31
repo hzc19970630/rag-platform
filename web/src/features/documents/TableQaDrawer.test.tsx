@@ -3,6 +3,7 @@ import { createEvent, fireEvent, render, screen, waitFor } from "@testing-librar
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../../api/client";
 import type { TableAskResult, TableAskSQLResult } from "../../api/types";
+import i18n from "../../i18n";
 import { TableQaDrawer } from "./TableQaDrawer";
 
 vi.mock("../../api/client", () => ({
@@ -148,5 +149,105 @@ describe("TableQaDrawer", () => {
     fireEvent(textarea, confirmedEnter);
     expect(confirmedEnter.defaultPrevented).toBe(true);
     await waitFor(() => expect(mocked).toHaveBeenCalledTimes(1));
+  });
+
+  it("aborts in-flight requests on unmount and resets state when knowledgeBaseId changes", async () => {
+    let activeSignal: AbortSignal | undefined;
+    mocked.mockImplementationOnce(((_path: string, init?: RequestInit) => {
+      activeSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    }) as never);
+
+    const view = render(
+      <App>
+        <TableQaDrawer open onClose={() => undefined} knowledgeBaseId="kb-a" />
+      </App>,
+    );
+    ask("未完成的提问");
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+    await waitFor(() => expect(activeSignal).toBeDefined());
+    expect(activeSignal?.aborted).toBe(false);
+
+    // Switching knowledgeBaseId aborts in-flight request and clears question/results.
+    view.rerender(
+      <App>
+        <TableQaDrawer open onClose={() => undefined} knowledgeBaseId="kb-b" />
+      </App>,
+    );
+    expect(activeSignal?.aborted).toBe(true);
+    expect((screen.getByPlaceholderText(/例如/) as HTMLTextAreaElement).value).toBe("");
+
+    // Unmounting also aborts an active request.
+    let secondSignal: AbortSignal | undefined;
+    mocked.mockImplementationOnce(((_path: string, init?: RequestInit) => {
+      secondSignal = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    }) as never);
+    ask("卸载中止测试");
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+    await waitFor(() => expect(secondSignal).toBeDefined());
+    view.unmount();
+    expect(secondSignal?.aborted).toBe(true);
+  });
+
+  it("shows cancelled toast only on explicit cancel and ignores stale aborts or errors after KB/asset reset", async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    mocked.mockImplementationOnce(((_path: string, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        rejectFirst = reject;
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    }) as never);
+
+    const view = render(
+      <App>
+        <TableQaDrawer open onClose={() => undefined} knowledgeBaseId="kb-a" />
+      </App>,
+    );
+    ask("切换知识库测试");
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+    await waitFor(() => expect(mocked).toHaveBeenCalledTimes(1));
+
+    // Switching knowledgeBaseId aborts in-flight request silently without cancelled toast.
+    view.rerender(
+      <App>
+        <TableQaDrawer open onClose={() => undefined} knowledgeBaseId="kb-b" />
+      </App>,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText(i18n.t("tableQa.cancelled"))).toBeNull();
+
+    // Non-abort rejection from a superseded epoch after initialAssetId change must not set error state.
+    mocked.mockImplementationOnce((() => new Promise((_resolve, reject) => {
+      rejectFirst = reject;
+    })) as never);
+    ask("旧请求迟到错误");
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+    await waitFor(() => expect(mocked).toHaveBeenCalledTimes(2));
+
+    view.rerender(
+      <App>
+        <TableQaDrawer open onClose={() => undefined} knowledgeBaseId="kb-b" initialAssetId="asset-2" />
+      </App>,
+    );
+    rejectFirst(new Error("stale backend error"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(screen.queryByText("stale backend error")).toBeNull();
+
+    // Explicit user click on Cancel button shows the cancelled toast.
+    mocked.mockImplementationOnce(((_path: string, init?: RequestInit) => {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    }) as never);
+    ask("手动取消测试");
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+    const cancelBtn = await screen.findByRole("button", { name: /取\s*消/ });
+    fireEvent.click(cancelBtn);
+    expect(await screen.findByText(i18n.t("tableQa.cancelled"))).toBeInTheDocument();
   });
 });

@@ -1,6 +1,6 @@
 {
   "name": "@rag-platform/sdk",
-  "version": "0.1.0",
+  "version": "0.17.0",
   "description": "Enterprise TypeScript SDK for the RAG Platform HTTP API",
   "type": "module",
   "main": "./dist/index.js",

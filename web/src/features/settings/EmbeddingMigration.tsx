@@ -63,11 +63,16 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
     [embeddingModels, currentModel, t],
   );
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      const current = await api<Migration | null>(`/knowledge-bases/${knowledgeBaseId}/embedding-migration`);
+      const current = await api<Migration | null>(
+        `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/embedding-migration`,
+        { signal },
+      );
+      if (signal?.aborted) return;
       setMigration(current);
     } catch (cause) {
+      if (signal?.aborted || (cause instanceof DOMException && cause.name === "AbortError")) return;
       if (cause instanceof ApiError && cause.status === 404) {
         setMigration(null);
         return;
@@ -77,15 +82,36 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
   }, [knowledgeBaseId, t]);
 
   useEffect(() => {
-    setError("");
-    void load();
-  }, [load]);
+    setDirectTarget(currentModel);
+  }, [currentModel]);
 
   useEffect(() => {
-    if (!migration || !activeStatuses.includes(migration.status)) return;
-    const timer = window.setInterval(() => void load(), 3000);
-    return () => window.clearInterval(timer);
-  }, [migration, load]);
+    const controller = new AbortController();
+    setError("");
+    void load(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [load]);
+
+  const isActiveMigration = Boolean(migration && activeStatuses.includes(migration.status));
+  useEffect(() => {
+    if (!isActiveMigration) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const poll = async () => {
+      if (controller.signal.aborted) return;
+      await load(controller.signal);
+      if (!controller.signal.aborted) {
+        timer = window.setTimeout(() => void poll(), 3000);
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 3000);
+    return () => {
+      controller.abort();
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [isActiveMigration, load]);
 
   async function run(action: () => Promise<Migration>, confirm?: { title: string; content: string }) {
     if (busy) return;
@@ -119,7 +145,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
     setBusy(true);
     setError("");
     try {
-      await api(`/knowledge-bases/${knowledgeBaseId}`, jsonInit({ embedding_model: directTarget }, "PATCH"));
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`, jsonInit({ embedding_model: directTarget }, "PATCH"));
       message.success(t("settings.saveSuccess"));
       onSaved();
     } catch (cause) {
@@ -199,7 +225,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
                       loading={busy}
                       disabled={!canWrite || busy}
                       onClick={() => void run(
-                        () => api(`/knowledge-bases/${knowledgeBaseId}/embedding-migration/${migration.id}/cancel`, jsonInit({})),
+                        () => api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/embedding-migration/${encodeURIComponent(migration.id)}/cancel`, jsonInit({})),
                         { title: t("models.migrationCancel"), content: t("models.migrationConfirmCancel") },
                       )}
                     >
@@ -212,7 +238,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
                       loading={busy}
                       disabled={!canWrite || busy}
                       onClick={() => void run(
-                        () => api(`/knowledge-bases/${knowledgeBaseId}/embedding-migration/${migration.id}/cutover`, jsonInit({})),
+                        () => api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/embedding-migration/${encodeURIComponent(migration.id)}/cutover`, jsonInit({})),
                         { title: t("models.migrationCutover"), content: t("models.migrationConfirmCutover") },
                       )}
                     >
@@ -225,7 +251,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
                         loading={busy}
                         disabled={!canWrite || busy}
                         onClick={() => void run(
-                          () => api(`/knowledge-bases/${knowledgeBaseId}/embedding-migration/${migration.id}/rollback`, jsonInit({})),
+                          () => api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/embedding-migration/${encodeURIComponent(migration.id)}/rollback`, jsonInit({})),
                           { title: t("models.migrationRollback"), content: t("models.migrationConfirmRollback") },
                         )}
                       >
@@ -236,7 +262,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
                         loading={busy}
                         disabled={!canWrite || busy}
                         onClick={() => void run(
-                          () => api(`/knowledge-bases/${knowledgeBaseId}/embedding-migration/${migration.id}/finalize`, jsonInit({})),
+                          () => api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/embedding-migration/${encodeURIComponent(migration.id)}/finalize`, jsonInit({})),
                           { title: t("models.migrationFinalize"), content: t("models.migrationConfirmFinalize") },
                         )}
                       >
@@ -265,7 +291,7 @@ export function EmbeddingMigration({ knowledgeBaseId, configuration, catalog, ca
                   loading={busy}
                   disabled={!canWrite || busy || !target}
                   onClick={() => void run(() => api(
-                    `/knowledge-bases/${knowledgeBaseId}/embedding-migration`,
+                    `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/embedding-migration`,
                     jsonInit({ targetModel: target }),
                   ))}
                 >

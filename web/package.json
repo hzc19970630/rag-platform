@@ -19,15 +19,12 @@
     "@ant-design/icons": "^6.3.4",
     "@tanstack/react-query": "^5.105.3",
     "@tanstack/react-virtual": "3.14.26",
-    "@vitejs/plugin-react": "6.1.2",
     "antd": "^6.6.8",
     "i18next": "^26.7.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-i18next": "^17.1.11",
     "react-router-dom": "^7.18.5",
-    "typescript": "5.9.3",
-    "vite": "8.4.5",
     "zustand": "^5.0.16"
   },
   "devDependencies": {
@@ -38,9 +35,12 @@
     "@types/node": "^24.19.2",
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
     "@vitest/coverage-v8": "5.0.3",
     "jsdom": "^29.1.1",
     "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3",
+    "vite": "8.4.5",
     "vitest": "5.0.3"
   }
 }

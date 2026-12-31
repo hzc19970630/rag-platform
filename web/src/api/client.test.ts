@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
 import {
   ApiError,
   DEFAULT_REQUEST_TIMEOUT_MS,
@@ -11,8 +12,10 @@ import {
   getUploadSession,
   isSafeInlinePreviewMime,
   openDocumentPreview,
+  registerAuthExpiredHandler,
   resolveApiBase,
   streamGet,
+  streamPost,
   uploadSessionPart,
   type UploadSession,
 } from "./client";
@@ -446,5 +449,138 @@ describe("api client", () => {
     expect(xhrCalls).toBe(2);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0][0])).toContain("/auth/refresh");
+  });
+
+  it("invokes registered auth-expired handler when 401 refresh fails and skips login/refresh endpoints", async () => {
+    const onExpired = vi.fn();
+    const unregister = registerAuthExpiredHandler(onExpired);
+    try {
+      const fetchMock = vi
+        .fn()
+        // 1) Normal API 401 + refresh 401 -> notifies handler
+        .mockResolvedValueOnce(jsonResponse({ error: "unauthenticated" }, 401))
+        .mockResolvedValueOnce(jsonResponse({ error: "expired" }, 401))
+        // 2) Normal API 401 + refresh 200 -> retries, does NOT notify
+        .mockResolvedValueOnce(jsonResponse({ error: "unauthenticated" }, 401))
+        .mockResolvedValueOnce(jsonResponse({ ok: true }, 200))
+        .mockResolvedValueOnce(jsonResponse({ ok: true }, 200))
+        // 3) Local login 401 -> does NOT refresh or notify
+        .mockResolvedValueOnce(jsonResponse({ error: "unauthenticated" }, 401));
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(api("/knowledge-bases")).rejects.toBeInstanceOf(ApiError);
+      expect(onExpired).toHaveBeenCalledTimes(1);
+
+      await expect(api("/knowledge-bases")).resolves.toEqual({ ok: true });
+      expect(onExpired).toHaveBeenCalledTimes(1);
+
+      await expect(api("/auth/local/login", { method: "POST" })).rejects.toBeInstanceOf(ApiError);
+      expect(onExpired).toHaveBeenCalledTimes(1);
+
+      unregister();
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ error: "unauthenticated" }, 401))
+        .mockResolvedValueOnce(jsonResponse({ error: "expired" }, 401));
+      await expect(api("/knowledge-bases")).rejects.toBeInstanceOf(ApiError);
+      expect(onExpired).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("forwards custom headers on streamPost and aborts stalled SSE streams on idle timeout", async () => {
+    const cancelSpy = vi.fn().mockResolvedValue(undefined);
+    const releaseLockSpy = vi.fn();
+    const hangingReader = {
+      read: vi.fn(() => new Promise<ReadableStreamReadResult<Uint8Array>>(() => undefined)),
+      cancel: cancelSpy,
+      releaseLock: releaseLockSpy,
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "text/event-stream" }),
+      body: { getReader: () => hangingReader },
+    } as unknown as Response);
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      streamPost(
+        "/sessions/s1/messages",
+        { query: "hi" },
+        () => undefined,
+        { headers: { "X-Request-Trace": "trace-123" }, idleTimeoutMs: 25 },
+      ),
+    ).rejects.toMatchObject({ status: 0, code: "stream_idle_timeout" });
+
+    const sentHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect(sentHeaders["X-Request-Trace"]).toBe("trace-123");
+    expect(sentHeaders.Accept).toBe("text/event-stream");
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    expect(releaseLockSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("throws a localized error when response.body streaming is unavailable", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "Content-Type": "text/event-stream" }),
+      body: null,
+    } as unknown as Response));
+
+    await expect(streamGet("/requests/req-no-body/events", () => undefined))
+      .rejects.toThrow(i18n.t("errors.streamUnsupported"));
+  });
+
+  it("enforces SSE protocol headers after caller headers in streamPost and streamGet regardless of casing", async () => {
+    const emptyStream = () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    }), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(emptyStream())
+      .mockResolvedValueOnce(emptyStream());
+    vi.stubGlobal("fetch", fetchMock);
+
+    await streamPost(
+      "/sessions/s1/messages",
+      { query: "hi" },
+      () => undefined,
+      {
+        headers: {
+          accept: "application/json",
+          "content-type": "text/plain",
+          "X-Custom-Trace": "t-1",
+        },
+      },
+    );
+
+    const postRawHeaders = (fetchMock.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
+    expect("accept" in postRawHeaders).toBe(false);
+    expect("content-type" in postRawHeaders).toBe(false);
+    expect(postRawHeaders.Accept).toBe("text/event-stream");
+    expect(postRawHeaders["Content-Type"]).toBe("application/json");
+    expect(postRawHeaders["X-Custom-Trace"]).toBe("t-1");
+    const postNormalized = new Headers(postRawHeaders);
+    expect(postNormalized.get("accept")).toBe("text/event-stream");
+    expect(postNormalized.get("content-type")).toBe("application/json");
+
+    await streamGet(
+      "/requests/req-2/events",
+      () => undefined,
+      {
+        headers: new Headers({
+          Accept: "application/xml",
+          "Last-Event-ID": "req-2:5",
+        }),
+      },
+    );
+
+    const getRawHeaders = (fetchMock.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
+    const getNormalized = new Headers(getRawHeaders);
+    expect(getNormalized.get("accept")).toBe("text/event-stream");
+    expect(getNormalized.get("last-event-id")).toBe("req-2:5");
   });
 });

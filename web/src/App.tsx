@@ -5,7 +5,7 @@ import zhCN from "antd/locale/zh_CN";
 import { lazy, useEffect, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
-import { ApiError } from "./api/client";
+import { ApiError, registerAuthExpiredHandler } from "./api/client";
 import { queryKeys, useMe } from "./api/hooks";
 import { AppShell } from "./components/AppShell";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -61,7 +61,7 @@ function ProtectedShell() {
       </div>
     );
   }
-  if (!me.data) return <Navigate to="/login" replace />;
+  if (!me.data) return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />;
   if (me.data.principal.mustChangePassword) {
     return (
       <ForcePasswordChangeView
@@ -169,6 +169,14 @@ export function App() {
     void i18n.changeLanguage(language);
     document.documentElement.lang = language;
   }, [language]);
+
+  useEffect(() => registerAuthExpiredHandler(() => {
+    if (queryClient.getQueryData(queryKeys.me) === undefined) return;
+    queryClient.removeQueries({
+      predicate: (query) => query.queryKey[0] !== "auth",
+    });
+    void queryClient.resetQueries({ queryKey: queryKeys.me });
+  }), []);
 
   return (
     <QueryClientProvider client={queryClient}>

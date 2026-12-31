@@ -51,6 +51,7 @@ export function useRemainingTableHeight(options: {
     setHost(node);
   }, []);
   const [maxHeight, setMaxHeight] = useState<number | undefined>(undefined);
+  const hasScrollY = maxHeight !== undefined;
 
   useLayoutEffect(() => {
     const measure = () => {
@@ -140,7 +141,7 @@ export function useRemainingTableHeight(options: {
       intersectionObserver?.disconnect();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host, active, minHeight, maxHeight, ...deps]);
+  }, [host, active, minHeight, hasScrollY, ...deps]);
 
   return { ref, maxHeight };
 }

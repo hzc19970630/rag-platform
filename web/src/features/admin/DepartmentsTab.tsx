@@ -226,11 +226,18 @@ export function DepartmentsTab({ active }: Props) {
   ];
 
   const parentOptions = useMemo(() => {
-    const blockedPrefix = editing ? editing.path : "";
+    const rawPath = editing?.path ?? "";
+    const blockedPrefix = rawPath ? (rawPath.endsWith("/") ? rawPath : `${rawPath}/`) : "";
     return [
       { value: "", label: t("admin.departments.rootOption") },
       ...deptList
-        .filter((d) => !editing || (d.id !== editing.id && !d.path.startsWith(blockedPrefix)))
+        .filter((d) => {
+          if (!editing) return true;
+          if (d.id === editing.id) return false;
+          if (!blockedPrefix) return true;
+          const candidatePath = d.path.endsWith("/") ? d.path : `${d.path}/`;
+          return !candidatePath.startsWith(blockedPrefix);
+        })
         .map((d) => ({ value: d.id, label: `${"  ".repeat(Math.max(0, d.depth - 1))}${d.name}` })),
     ];
   }, [deptList, editing, t]);

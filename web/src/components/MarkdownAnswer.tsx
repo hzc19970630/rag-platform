@@ -1,6 +1,6 @@
 import { CheckOutlined, CopyOutlined } from "@ant-design/icons";
 import { Button } from "antd";
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Citation } from "../api/types";
 import { copyTextToClipboard } from "../utils/clipboard";
@@ -41,9 +41,44 @@ const BLOCKQUOTE_RE = /^ {0,3}>\s?(.*)$/;
 const UL_ITEM_RE = /^(\s*)([-*+])\s+(.*)$/;
 const OL_ITEM_RE = /^(\s*)(\d{1,9})[.)]\s+(.*)$/;
 const TABLE_ALIGN_CELL_RE = /^:?-+:?$/;
-const CITATION_RE = /^\[(\d{1,3}(?:\s*[,，]\s*\d{1,3})*)\]/;
+const CITATION_ITEM_PATTERN = "\\d{1,3}(?:\\s*[-–—~]\\s*\\d{1,3})?";
+const CITATION_LIST_PATTERN = `${CITATION_ITEM_PATTERN}(?:\\s*[,，、]\\s*${CITATION_ITEM_PATTERN})*`;
+const CITATION_RE = new RegExp(`^\\[(${CITATION_LIST_PATTERN})\\]`);
+const FULL_WIDTH_CITATION_RE = new RegExp(`^【(${CITATION_LIST_PATTERN})】`);
+const CITATION_RANGE_RE = /^(\d{1,3})\s*[-–—~]\s*(\d{1,3})$/;
+const MAX_CITATION_RANGE_SPAN = 50;
 const WORD_BOUNDARY_BEFORE = /[\s([{"'“‘（【—–-]/;
 const WORD_BOUNDARY_AFTER = /[\s)\].,!?;:"'”’）】—–-]/;
+
+function expandCitationSpec(spec: string): number[] {
+  const result: number[] = [];
+  const seen = new Set<number>();
+  for (const rawPart of spec.split(/\s*[,，、]\s*/)) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const rangeMatch = CITATION_RANGE_RE.exec(part);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (end < start || end - start > MAX_CITATION_RANGE_SPAN) {
+        return [];
+      }
+      for (let num = start; num <= end; num += 1) {
+        if (!seen.has(num)) {
+          seen.add(num);
+          result.push(num);
+        }
+      }
+      continue;
+    }
+    const num = Number(part);
+    if (Number.isInteger(num) && !seen.has(num)) {
+      seen.add(num);
+      result.push(num);
+    }
+  }
+  return result;
+}
 
 export function sanitizeHref(raw: string): string | null {
   const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
@@ -432,12 +467,51 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
   let plain = "";
   let keyCounter = 0;
   const nextKey = (prefix: string) => `${prefix}-${keyCounter++}`;
+  // Per-line caches prevent O(N^2) rescans when streaming text contains many
+  // unmatched emphasis delimiters, backticks, or opening brackets.
+  const unmatchedDelims = new Set<string>();
+  const unmatchedCodeTicks = new Set<number>();
+  let noLinkAhead = false;
+
+  const findClosing = (start: number, delim: string): number => {
+    if (unmatchedDelims.has(delim)) return -1;
+    const found = findMatchingDelimiter(text, start, delim);
+    if (found < 0) unmatchedDelims.add(delim);
+    return found;
+  };
 
   const flushPlain = () => {
     if (plain) {
       nodes.push(plain);
       plain = "";
     }
+  };
+
+  const tryRenderCitations = (match: RegExpExecArray | null): number => {
+    if (!match) return 0;
+    const indices = expandCitationSpec(match[1]);
+    const hasAnyKnown = indices.some((num) => ctx.byIndex.has(num));
+    if (!hasAnyKnown) return 0;
+    flushPlain();
+    for (const num of indices) {
+      const citation = ctx.byIndex.get(num);
+      if (citation) {
+        nodes.push(
+          <Button
+            key={nextKey(`cite-${num}`)}
+            size="small"
+            className="citation-chip"
+            title={citation.headingPath || ctx.fallbackTitle}
+            onClick={() => ctx.onOpen(citation)}
+          >
+            {`[${num}]`}
+          </Button>,
+        );
+      } else {
+        nodes.push(`[${num}]`);
+      }
+    }
+    return match[0].length;
   };
 
   let i = 0;
@@ -456,7 +530,7 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
       let ticks = 1;
       while (i + ticks < text.length && text[i + ticks] === "`") ticks += 1;
       const delim = "`".repeat(ticks);
-      const closeIdx = text.indexOf(delim, i + ticks);
+      const closeIdx = unmatchedCodeTicks.has(ticks) ? -1 : text.indexOf(delim, i + ticks);
       if (closeIdx > i + ticks) {
         flushPlain();
         const codeContent = text.slice(i + ticks, closeIdx).replace(/^ (.*) $/, "$1");
@@ -468,13 +542,14 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
         i = closeIdx + ticks;
         continue;
       }
+      if (closeIdx < 0) unmatchedCodeTicks.add(ticks);
       plain += delim;
       i += ticks;
       continue;
     }
 
     // Image syntax ![alt](url): never load external/untrusted image URLs in answers; render alt text safely.
-    if (ch === "!" && text[i + 1] === "[") {
+    if (ch === "!" && text[i + 1] === "[" && !noLinkAhead) {
       const img = parseMarkdownLink(text, i + 1);
       if (img) {
         flushPlain();
@@ -482,69 +557,59 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
         i = img.end;
         continue;
       }
+      if (text.indexOf("](", i + 1) < 0) noLinkAhead = true;
     }
 
-    // Markdown link [label](url) OR citation marker [n] / [1, 2]
-    if (ch === "[") {
-      const link = parseMarkdownLink(text, i);
-      if (link) {
-        flushPlain();
-        const safeUrl = sanitizeHref(link.url);
-        if (safeUrl && !ctx.insideLink) {
-          nodes.push(
-            <a
-              key={nextKey("link")}
-              href={safeUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="md-link"
-            >
-              {renderInline(link.label || safeUrl, { ...ctx, insideLink: true }, depth + 1)}
-            </a>,
-          );
-        } else {
-          // Blocked unsafe scheme (javascript:, data:, vbscript:, etc.) or nested link: render safe text only.
-          nodes.push(...renderInline(link.label, ctx, depth + 1));
-        }
-        i = link.end;
+    // Full-width citation marker 【n】 / 【1, 2】 / 【1-3】
+    if (ch === "【" && !ctx.insideLink) {
+      const consumed = tryRenderCitations(FULL_WIDTH_CITATION_RE.exec(text.slice(i)));
+      if (consumed > 0) {
+        i += consumed;
         continue;
+      }
+    }
+
+    // Markdown link [label](url) OR citation marker [n] / [1, 2] / [1-3]
+    if (ch === "[") {
+      if (!noLinkAhead) {
+        const link = parseMarkdownLink(text, i);
+        if (link) {
+          flushPlain();
+          const safeUrl = sanitizeHref(link.url);
+          if (safeUrl && !ctx.insideLink) {
+            nodes.push(
+              <a
+                key={nextKey("link")}
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="md-link"
+              >
+                {renderInline(link.label || safeUrl, { ...ctx, insideLink: true }, depth + 1)}
+              </a>,
+            );
+          } else {
+            // Blocked unsafe scheme (javascript:, data:, vbscript:, etc.) or nested link: render safe text only.
+            nodes.push(...renderInline(link.label, ctx, depth + 1));
+          }
+          i = link.end;
+          continue;
+        }
+        if (text.indexOf("](", i) < 0) noLinkAhead = true;
       }
 
       if (!ctx.insideLink) {
-        const citeMatch = CITATION_RE.exec(text.slice(i));
-        if (citeMatch) {
-          const indices = citeMatch[1].split(/\s*[,，]\s*/).map(Number);
-          const hasAnyKnown = indices.some((num) => ctx.byIndex.has(num));
-          if (hasAnyKnown) {
-            flushPlain();
-            for (const num of indices) {
-              const citation = ctx.byIndex.get(num);
-              if (citation) {
-                nodes.push(
-                  <Button
-                    key={nextKey(`cite-${num}`)}
-                    size="small"
-                    className="citation-chip"
-                    title={citation.headingPath || ctx.fallbackTitle}
-                    onClick={() => ctx.onOpen(citation)}
-                  >
-                    {`[${num}]`}
-                  </Button>,
-                );
-              } else {
-                nodes.push(`[${num}]`);
-              }
-            }
-            i += citeMatch[0].length;
-            continue;
-          }
+        const consumed = tryRenderCitations(CITATION_RE.exec(text.slice(i)));
+        if (consumed > 0) {
+          i += consumed;
+          continue;
         }
       }
     }
 
     // Bold + Italic (***text***)
     if (text.startsWith("***", i) && i + 3 < text.length && !/\s/.test(text[i + 3])) {
-      const closeIdx = findMatchingDelimiter(text, i + 3, "***");
+      const closeIdx = findClosing(i + 3, "***");
       if (closeIdx > i + 3) {
         flushPlain();
         nodes.push(
@@ -559,7 +624,7 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
 
     // Bold (**text**)
     if (text.startsWith("**", i) && i + 2 < text.length && !/\s/.test(text[i + 2])) {
-      const closeIdx = findMatchingDelimiter(text, i + 2, "**");
+      const closeIdx = findClosing(i + 2, "**");
       if (closeIdx > i + 2) {
         flushPlain();
         nodes.push(
@@ -579,7 +644,7 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
       && !/\s/.test(text[i + 2])
       && (i === 0 || WORD_BOUNDARY_BEFORE.test(text[i - 1]))
     ) {
-      const closeIdx = findMatchingDelimiter(text, i + 2, "__");
+      const closeIdx = findClosing(i + 2, "__");
       if (closeIdx > i + 2 && (closeIdx + 2 >= text.length || WORD_BOUNDARY_AFTER.test(text[closeIdx + 2]))) {
         flushPlain();
         nodes.push(
@@ -594,7 +659,7 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
 
     // Strikethrough (~~text~~)
     if (text.startsWith("~~", i) && i + 2 < text.length && !/\s/.test(text[i + 2])) {
-      const closeIdx = findMatchingDelimiter(text, i + 2, "~~");
+      const closeIdx = findClosing(i + 2, "~~");
       if (closeIdx > i + 2) {
         flushPlain();
         nodes.push(
@@ -609,7 +674,7 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
 
     // Italic (*text*)
     if (ch === "*" && text[i + 1] !== "*" && i + 1 < text.length && !/\s/.test(text[i + 1])) {
-      const closeIdx = findMatchingDelimiter(text, i + 1, "*");
+      const closeIdx = findClosing(i + 1, "*");
       if (closeIdx > i + 1) {
         flushPlain();
         nodes.push(
@@ -630,7 +695,7 @@ function renderInline(text: string, ctx: InlineContext, depth = 0): ReactNode[] 
       && !/\s/.test(text[i + 1])
       && (i === 0 || WORD_BOUNDARY_BEFORE.test(text[i - 1]))
     ) {
-      const closeIdx = findMatchingDelimiter(text, i + 1, "_");
+      const closeIdx = findClosing(i + 1, "_");
       if (closeIdx > i + 1 && (closeIdx + 1 >= text.length || WORD_BOUNDARY_AFTER.test(text[closeIdx + 1]))) {
         flushPlain();
         nodes.push(
@@ -660,7 +725,7 @@ function renderLinesWithBreaks(lines: string[], ctx: InlineContext): ReactNode[]
   ));
 }
 
-function CodeBlock({ lang, code }: { lang: string; code: string }) {
+const CodeBlock = memo(function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -700,7 +765,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       </pre>
     </div>
   );
-}
+});
 
 function renderBlocks(blocks: MdBlock[], ctx: InlineContext, keyPrefix = "b"): ReactNode[] {
   return blocks.map((block, index) => {
@@ -785,10 +850,11 @@ function renderBlocks(blocks: MdBlock[], ctx: InlineContext, keyPrefix = "b"): R
 }
 
 // Renders assistant answers with safe Markdown (headings, tables, fenced code,
-// lists, blockquotes, inline formatting) and clickable [n] / [1, 2] citation chips.
+// lists, blockquotes, inline formatting) and clickable [n] / [1, 2] / [1-3] / 【1】 citation chips.
 // Strictly uses React elements with zero dangerouslySetInnerHTML / raw HTML injection.
-export function MarkdownAnswer({ content, citations, onOpen }: MarkdownAnswerProps) {
+export const MarkdownAnswer = memo(function MarkdownAnswer({ content, citations, onOpen }: MarkdownAnswerProps) {
   const { t } = useTranslation();
+  const fallbackTitle = t("chat.citationFallback");
   const byIndex = useMemo(() => {
     const map = new Map<number, Citation>();
     for (const citation of citations) {
@@ -798,15 +864,18 @@ export function MarkdownAnswer({ content, citations, onOpen }: MarkdownAnswerPro
   }, [citations]);
 
   const blocks = useMemo(() => parseBlocks(content), [content]);
-  const ctx: InlineContext = {
-    byIndex,
-    fallbackTitle: t("chat.citationFallback"),
-    onOpen,
-  };
+  const rendered = useMemo(() => {
+    const ctx: InlineContext = {
+      byIndex,
+      fallbackTitle,
+      onOpen,
+    };
+    return renderBlocks(blocks, ctx);
+  }, [blocks, byIndex, fallbackTitle, onOpen]);
 
   return (
     <div className="answer md-answer">
-      {renderBlocks(blocks, ctx)}
+      {rendered}
     </div>
   );
-}
+});

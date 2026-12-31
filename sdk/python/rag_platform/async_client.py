@@ -9,11 +9,13 @@ from typing import Any, AsyncIterator, Awaitable, BinaryIO, Callable
 import httpx
 
 from .client import (
+    _MAX_RETRY_DELAY_SECONDS,
     _RETRYABLE_METHODS,
     _RETRYABLE_STATUSES,
     AskResult,
     RagApiError,
     RagClient,
+    _build_timeout,
     _coerce_sequence,
     _compute_backoff_seconds,
     _decode_event,
@@ -33,7 +35,7 @@ class AsyncRagClient:
         base_url: str,
         api_key: str,
         *,
-        timeout: float = 180.0,
+        timeout: float | httpx.Timeout = 180.0,
         max_retries: int = 2,
         retry_base_delay: float = 0.25,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -42,7 +44,7 @@ class AsyncRagClient:
         self.api_key = api_key
         self._max_retries = max(0, int(max_retries))
         self._retry_base_delay = max(0.0, float(retry_base_delay))
-        self._http = httpx.AsyncClient(timeout=timeout, transport=transport)
+        self._http = httpx.AsyncClient(timeout=_build_timeout(timeout), transport=transport)
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -504,7 +506,7 @@ class AsyncRagClient:
                 retry_after = _parse_retry_after_seconds(response.headers.get("retry-after"))
                 await response.aclose()
                 wait = (
-                    retry_after
+                    min(retry_after, _MAX_RETRY_DELAY_SECONDS)
                     if retry_after is not None
                     else _compute_backoff_seconds(attempt, self._retry_base_delay)
                 )
@@ -546,7 +548,7 @@ class AsyncRagClient:
                         if retryable and response.status_code in _RETRYABLE_STATUSES and attempt < max_attempts - 1:
                             retry_after = _parse_retry_after_seconds(response.headers.get("retry-after"))
                             retry_wait = (
-                                retry_after
+                                min(retry_after, _MAX_RETRY_DELAY_SECONDS)
                                 if retry_after is not None
                                 else _compute_backoff_seconds(attempt, self._retry_base_delay)
                             )

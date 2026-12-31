@@ -44,6 +44,8 @@ export const enUS = {
     fallback: "Something went wrong. Please try again.",
     requestFailed: "Request failed ({{status}}).",
     timeout: "The request timed out. Try again.",
+    streamUnsupported: "Streaming responses are not supported in this browser.",
+    streamIncomplete: "The answer stream ended before completing. Please try again.",
     codes: {
       invalid_request: "Some input is not valid. Check it and try again.",
       unauthenticated: "Your session has expired. Sign in again.",
@@ -503,6 +505,7 @@ export const enUS = {
   },
   document: {
     status: "Processing status",
+    searchPlaceholder: "Filter by filename",
     stages: "Processing details",
     versions: "Version history",
     content: "Extracted content",
@@ -723,6 +726,11 @@ export const enUS = {
     feedbackFailed: "Could not submit feedback",
     copyCode: "Copy code",
     codeCopied: "Copied",
+    stopped: "Generation stopped",
+    copyAnswer: "Copy answer",
+    answerCopied: "Copied",
+    copyAnswerFailed: "Could not copy the answer. Select and copy it manually.",
+    openDocument: "Open document",
   },
   settings: {
     title: "Knowledge base settings",

@@ -60,7 +60,7 @@ export function SetupWizard({ open, onClose }: Props) {
   }
 
   function finishDocuments() {
-    if (created) navigate(`/knowledge-bases/${created.id}`);
+    if (created) navigate(`/knowledge-bases/${encodeURIComponent(created.id)}`);
     close();
   }
 

@@ -4,6 +4,7 @@ import { App } from "antd";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Citation, Conversation } from "../api/types";
+import * as clipboard from "../utils/clipboard";
 import { AnswerText, ChatConversation, CitationList } from "./ChatConversation";
 
 // jsdom has no layout, so the virtualizer would render an empty viewport.
@@ -614,5 +615,378 @@ describe("chat citation navigation", () => {
     streamController!.enqueue(sseFrame(4, "complete", { status: "REFUSED", code: "citation_rejected" }));
     streamController!.close();
     await waitFor(() => expect(screen.queryByTestId("message-streaming")).toBeNull());
+  });
+
+  it("cancels active server-side request on unmount and when switching conversation.id", async () => {
+    const cancelledIds: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/messages") && init?.method === "POST") {
+        return await new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        cancelledIds.push(url);
+        return new Response(JSON.stringify({ status: "CANCELLED" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const convA: Conversation = {
+      id: "conv-a",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Conv A",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+    const convB: Conversation = { ...convA, id: "conv-b", title: "Conv B" };
+
+    const view = render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={convA} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "会话切换测试" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+    await screen.findByTestId("chat-stop-btn");
+
+    // Switching conversation.id cancels the server request for conv-a.
+    view.rerender(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={convB} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(cancelledIds).toHaveLength(1));
+
+    // Start another stream in conv-b, then unmount -> also cancels on server.
+    const textareaB = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textareaB, { target: { value: "卸载测试" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+    await screen.findByTestId("chat-stop-btn");
+
+    view.unmount();
+    await waitFor(() => expect(cancelledIds).toHaveLength(2));
+  });
+
+  it("preserves partial streamed answer when stopped mid-stream and supports copying assistant answers", async () => {
+    const copySpy = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(true);
+    const encoder = new TextEncoder();
+    const sseFrame = (seq: number, type: string, data: Record<string, unknown>) =>
+      encoder.encode(`id: req-partial:${seq}\nevent: ${type}\ndata: ${JSON.stringify({ event_id: `req-partial:${seq}`, request_id: "req-partial", sequence: seq, type, data })}\n\n`);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-partial/messages") && init?.method === "POST") {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sseFrame(1, "delta", { delta: "已输出的一半内容" }));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        return new Response(JSON.stringify({ status: "CANCELLED" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-partial",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Partial Stop Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    const textarea = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "保留半截内容" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    expect(await screen.findByText("已输出的一半内容")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("chat-stop-btn"));
+
+    const stoppedBubble = await screen.findByTestId("message-stopped");
+    expect(stoppedBubble).toHaveTextContent("已输出的一半内容");
+    expect(stoppedBubble).toHaveTextContent("已停止生成");
+
+    fireEvent.click(screen.getByTestId("message-copy-btn"));
+    expect(copySpy).toHaveBeenCalledWith("已输出的一半内容");
+  });
+
+  it("opens the in-chat citation evidence drawer on inline [1] click and navigates to document from the drawer", async () => {
+    const copySpy = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(true);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-drawer/messages")) {
+        return new Response(JSON.stringify({
+          items: [{
+            message: {
+              id: "msg-1",
+              conversationId: "conv-drawer",
+              role: "assistant",
+              content: "结论见[1]",
+              status: "COMPLETED",
+              errorMessage: "",
+              createdAt: "2026-12-23T00:00:00Z",
+            },
+            citations: [{ ...citation, chunkRevision: 2 }],
+          }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-drawer",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Drawer Citation Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <Routes>
+              <Route path="/chat" element={<ChatConversation conversation={conversation} />} />
+              <Route path="/documents/:documentId" element={<LocationProbe />} />
+            </Routes>
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Copy answer button works on persisted assistant messages.
+    fireEvent.click(await screen.findByTestId("message-copy-btn"));
+    expect(copySpy).toHaveBeenCalledWith("结论见[1]");
+
+    // Clicking inline [1] opens the in-chat citation drawer without navigating away.
+    const inlineChip = await screen.findByRole("button", { name: /^\[1\]$/ });
+    fireEvent.click(inlineChip);
+    expect(screen.queryByTestId("nav-location")).toBeNull();
+    const openDocBtn = await screen.findByTestId("citation-drawer-open-doc");
+    fireEvent.click(openDocBtn);
+
+    const dest = await screen.findByTestId("nav-location");
+    expect(dest.textContent).toBe("/documents/doc-1?chunk=chunk-1&revision=2&from=kb-1");
+  });
+
+  it("keeps preserved partial stopped answer when refetched history only persists a CANCELLED tombstone", async () => {
+    const encoder = new TextEncoder();
+    const sseFrame = (seq: number, type: string, data: Record<string, unknown>) =>
+      encoder.encode(`id: req-tomb:${seq}\nevent: ${type}\ndata: ${JSON.stringify({ event_id: `req-tomb:${seq}`, request_id: "req-tomb", sequence: seq, type, data })}\n\n`);
+
+    let cancelledPersisted = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-tomb/messages") && init?.method === "POST") {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sseFrame(1, "delta", { delta: "同步取消前的部分输出" }));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        cancelledPersisted = true;
+        return new Response(JSON.stringify({ status: "CANCELLED" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/sessions/conv-tomb/messages")) {
+        const items = cancelledPersisted
+          ? [
+            {
+              message: {
+                id: "msg-u-cancel",
+                conversationId: "conv-tomb",
+                role: "user",
+                content: "取消测试",
+                status: "COMPLETED",
+                createdAt: "2026-12-23T00:00:00Z",
+              },
+              citations: [],
+            },
+            {
+              message: {
+                id: "msg-a-cancel",
+                conversationId: "conv-tomb",
+                role: "assistant",
+                content: "",
+                status: "CANCELLED",
+                errorCode: "cancelled",
+                createdAt: "2026-12-23T00:00:01Z",
+              },
+              citations: [],
+            },
+          ]
+          : [];
+        return new Response(JSON.stringify({ items }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-tomb",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Cancel Tombstone Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Wait for initial empty history fetch to complete before sending.
+    await screen.findByText("还没有消息，提出第一个问题。");
+    const textarea = screen.getByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "取消测试" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    expect(await screen.findByText("同步取消前的部分输出")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("chat-stop-btn"));
+
+    // Wait for refetched CANCELLED tombstone message to render in history.
+    await screen.findByTestId("message-assistant");
+    const stoppedBubble = screen.getByTestId("message-stopped");
+    expect(stoppedBubble).toHaveTextContent("同步取消前的部分输出");
+  });
+
+  it("does not wipe stopped partial answer with pre-existing history when sent before history finishes loading", async () => {
+    const encoder = new TextEncoder();
+    const sseFrame = (seq: number, type: string, data: Record<string, unknown>) =>
+      encoder.encode(`id: req-early:${seq}\nevent: ${type}\ndata: ${JSON.stringify({ event_id: `req-early:${seq}`, request_id: "req-early", sequence: seq, type, data })}\n\n`);
+
+    let resolveInitialHistory!: (response: Response) => void;
+    let initialResolved = false;
+    const preExistingHistory = {
+      items: [
+        {
+          message: {
+            id: "msg-old-user",
+            conversationId: "conv-early",
+            role: "user",
+            content: "历史问题",
+            status: "COMPLETED",
+            createdAt: "2026-12-22T00:00:00Z",
+          },
+          citations: [],
+        },
+        {
+          message: {
+            id: "msg-old-assistant",
+            conversationId: "conv-early",
+            role: "assistant",
+            content: "历史回答内容",
+            status: "COMPLETED",
+            createdAt: "2026-12-22T00:00:01Z",
+          },
+          citations: [],
+        },
+      ],
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/sessions/conv-early/messages") && init?.method === "POST") {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(sseFrame(1, "delta", { delta: "首屏加载中截断的草稿" }));
+          },
+        });
+        return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url.includes("/requests/") && url.endsWith("/cancel")) {
+        return new Response(JSON.stringify({ status: "CANCELLED" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (url.includes("/sessions/conv-early/messages")) {
+        if (!initialResolved) {
+          return await new Promise<Response>((resolve) => {
+            resolveInitialHistory = (resp) => {
+              initialResolved = true;
+              resolve(resp);
+            };
+          });
+        }
+        return new Response(JSON.stringify(preExistingHistory), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const conversation: Conversation = {
+      id: "conv-early",
+      knowledgeBaseId: "kb-1",
+      tenantId: "tenant-1",
+      userId: "user-1",
+      title: "Early Send Test",
+      createdAt: "2026-12-23T00:00:00Z",
+      updatedAt: "2026-12-23T00:00:00Z",
+    };
+
+    render(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <QueryClientProvider client={client}>
+          <App>
+            <ChatConversation conversation={conversation} />
+          </App>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    // Send immediately while initial messages query is still loading.
+    const textarea = await screen.findByRole("textbox", { name: "问题" });
+    fireEvent.change(textarea, { target: { value: "抢先提问" } });
+    fireEvent.click(screen.getByRole("button", { name: /提\s*问/ }));
+
+    expect(await screen.findByText("首屏加载中截断的草稿")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("chat-stop-btn"));
+    expect(await screen.findByTestId("message-stopped")).toHaveTextContent("首屏加载中截断的草稿");
+
+    // Now pre-existing conversation history finishes loading; it must NOT wipe stoppedAnswer.
+    resolveInitialHistory(
+      new Response(JSON.stringify(preExistingHistory), { status: 200, headers: { "Content-Type": "application/json" } }),
+    );
+    expect(await screen.findByText("历史回答内容")).toBeInTheDocument();
+    expect(screen.getByTestId("message-stopped")).toHaveTextContent("首屏加载中截断的草稿");
   });
 });

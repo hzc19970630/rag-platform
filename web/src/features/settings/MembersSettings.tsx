@@ -70,7 +70,7 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
     setBusy(true);
     setError("");
     try {
-      await api(`/knowledge-bases/${knowledgeBaseId}/members`, jsonInit({ user_id: trimmedUserId, role }));
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/members`, jsonInit({ user_id: trimmedUserId, role }));
       setUserId("");
       message.success(t("members.granted"));
       await invalidateMembershipQueries();
@@ -85,7 +85,7 @@ export function MembersSettings({ knowledgeBaseId, ownerId, canManage, onChanged
     setBusy(true);
     setError("");
     try {
-      await api(`/knowledge-bases/${knowledgeBaseId}/members/${encodeURIComponent(targetUserId)}`, { method: "DELETE" });
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/members/${encodeURIComponent(targetUserId)}`, { method: "DELETE" });
       message.success(successText);
       await invalidateMembershipQueries();
     } catch (cause) {

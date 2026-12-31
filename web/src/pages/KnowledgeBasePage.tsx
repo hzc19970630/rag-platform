@@ -36,7 +36,8 @@ export function KnowledgeBasePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const knowledgeBase = useKnowledgeBase(knowledgeBaseId);
   const configuration = useConfiguration(knowledgeBaseId, Boolean(knowledgeBaseId));
-  const [tab, setTab] = useState("documents");
+  const rawTab = searchParams.get("tab") ?? "";
+  const tab = rawTab === "members" || rawTab === "projection" || rawTab === "documents" ? rawTab : "documents";
   const { canWrite, canManage, canDelete, canChat, canAdmin } = usePermissions();
   const queryClient = useQueryClient();
   const settingsOpen = searchParams.get("settings") === "1";
@@ -47,6 +48,13 @@ export function KnowledgeBasePage() {
   if (knowledgeBase.error) return <QueryFallback error={knowledgeBase.error} retry={() => void knowledgeBase.refetch()} />;
   const kb = knowledgeBase.data;
   if (!kb) return null;
+
+  function handleTabChange(next: string) {
+    const params = new URLSearchParams(searchParams);
+    if (next === "documents") params.delete("tab");
+    else params.set("tab", next);
+    setSearchParams(params, { replace: true });
+  }
 
   function openSettings() {
     const next = new URLSearchParams(searchParams);
@@ -148,7 +156,7 @@ export function KnowledgeBasePage() {
       </div>
       {configuration.error && <Alert type="error" showIcon title={t("settings.configLoadFailed")} description={configuration.error instanceof Error ? configuration.error.message : undefined} className="settings-alert" />}
       <div className="kb-detail-body">
-        <Tabs activeKey={activeTab} onChange={setTab} items={tabItems} className="kb-tabs" />
+        <Tabs activeKey={activeTab} onChange={handleTabChange} items={tabItems} className="kb-tabs" />
         {canChat && (
           <KbChatSidebar
             knowledgeBaseId={knowledgeBaseId}

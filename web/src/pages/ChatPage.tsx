@@ -48,7 +48,7 @@ export function ChatPage() {
         if (cancelled) return;
         setSession(created);
         void queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
-        navigate(`/chat/${created.id}`, { replace: true });
+        navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
       })
       .catch((cause: unknown) => {
         if (!cancelled) message.error(cause instanceof Error ? cause.message : t("chat.createFailed"));
@@ -76,7 +76,7 @@ export function ChatPage() {
       const created = await createConversation(knowledgeBaseId);
       setSession(created);
       await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
-      navigate(`/chat/${created.id}`);
+      navigate(`/chat/${encodeURIComponent(created.id)}`);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("chat.createFailed"));
     } finally {
@@ -93,7 +93,7 @@ export function ChatPage() {
       setNewOpen(false);
       setNewKnowledgeBase("");
       await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
-      navigate(`/chat/${created.id}`);
+      navigate(`/chat/${encodeURIComponent(created.id)}`);
     } catch (cause) {
       message.error(cause instanceof Error ? cause.message : t("chat.createFailed"));
     } finally {
@@ -109,7 +109,7 @@ export function ChatPage() {
           grouped
           knowledgeBaseNames={knowledgeBaseNames}
           activeId={conversationId}
-          onSelect={(conversation) => navigate(`/chat/${conversation.id}`)}
+          onSelect={(conversation) => navigate(`/chat/${encodeURIComponent(conversation.id)}`)}
           onCreate={() => setNewOpen(true)}
           onCreateInGroup={(id) => void createInGroup(id)}
           loading={conversations.isLoading}
@@ -138,7 +138,7 @@ export function ChatPage() {
                 <Button
                   type="text"
                   icon={<ArrowLeftOutlined />}
-                  onClick={() => navigate(currentKnowledgeBaseId ? `/knowledge-bases/${currentKnowledgeBaseId}` : "/knowledge-bases")}
+                  onClick={() => navigate(currentKnowledgeBaseId ? `/knowledge-bases/${encodeURIComponent(currentKnowledgeBaseId)}` : "/knowledge-bases")}
                   aria-label={t("common.back")}
                 />
                 <MessageOutlined aria-hidden="true" />
@@ -149,7 +149,7 @@ export function ChatPage() {
               </div>
               <Typography.Text type="secondary" className="chat-main-header-time tabular-nums">{formatTime(current.updatedAt)}</Typography.Text>
             </header>
-            <ChatConversation conversation={current} />
+            <ChatConversation key={current.id} conversation={current} />
           </>
         )}
       </section>

@@ -120,7 +120,7 @@ export function KbChatSidebar({ knowledgeBaseId, open, wide, onClose }: KbChatSi
         {conversations.isLoading ? <LoadingBlock /> : conversations.error ? (
           <QueryFallback error={conversations.error} retry={() => void conversations.refetch()} />
         ) : activeConversation ? (
-          <ChatConversation conversation={activeConversation} compact />
+          <ChatConversation key={activeConversation.id} conversation={activeConversation} compact />
         ) : (
           <div className="kb-chat-empty">
             <EmptyState

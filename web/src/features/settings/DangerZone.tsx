@@ -40,7 +40,7 @@ export function DangerZone({ knowledgeBase, canDelete }: Props) {
     if (!confirmed) return;
     setDeleting(true);
     try {
-      await api(`/knowledge-bases/${knowledgeBase.id}`, { method: "DELETE" });
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBase.id)}`, { method: "DELETE" });
       await queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeBases });
       message.success(t("settings.deleted"));
       navigate("/knowledge-bases", { replace: true });

@@ -125,7 +125,7 @@ export function ModelSettings({ knowledgeBaseId, configuration, canWrite, onSave
         payload.ocr_fallback_models = ocrFallbacks;
       }
       await api(
-        `/knowledge-bases/${knowledgeBaseId}`,
+        `/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`,
         jsonInit(payload, "PATCH"),
       );
       await Promise.all([

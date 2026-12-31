@@ -1,38 +1,61 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ApiError,
   abortUploadSession,
   completeUploadSession,
   createUploadSession,
+  getUploadSession,
   refreshUploadPartURLs,
   uploadSessionPart,
 } from "../../api/client";
-import { createUploadJobs, resumeKey, summarizeJobs, useUploadQueue } from "./useUploadQueue";
+import {
+  RESUME_TTL_MS,
+  createUploadJobs,
+  pruneStaleResumeEntries,
+  resumeKey,
+  summarizeJobs,
+  useUploadQueue,
+} from "./useUploadQueue";
 
-vi.mock("../../api/client", () => ({
-  createUploadSession: vi.fn(async (_kb: string, input: { filename: string; sizeBytes: number }) => ({
-    id: `upl-${input.filename}`,
-    knowledgeBaseId: "kb-1",
-    documentId: `doc-${input.filename}`,
-    filename: input.filename,
-    sizeBytes: input.sizeBytes,
-    partSize: input.sizeBytes,
-    partCount: 1,
-    transport: "proxy" as const,
-    status: "pending",
-    parts: [{ number: 1, sizeBytes: input.sizeBytes, uploaded: false }],
-    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
-    createdAt: new Date().toISOString(),
-  })),
-  getUploadSession: vi.fn(),
-  refreshUploadPartURLs: vi.fn(),
-  completeUploadSession: vi.fn(async () => ({})),
-  abortUploadSession: vi.fn(async () => undefined),
-  uploadSessionPart: vi.fn(async (_session: unknown, _part: unknown, _url: unknown, blob: Blob, onProgress?: (loaded: number, total: number) => void) => {
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    onProgress?.(blob.size, blob.size);
-  }),
-}));
+vi.mock("../../api/client", () => {
+  class MockApiError extends Error {
+    status: number;
+    code: string;
+    detail: string;
+    constructor(status: number, message: string, code = "", detail = "") {
+      super(message);
+      this.status = status;
+      this.code = code;
+      this.detail = detail;
+    }
+  }
+  return {
+    ApiError: MockApiError,
+    createUploadSession: vi.fn(async (_kb: string, input: { filename: string; sizeBytes: number }) => ({
+      id: `upl-${input.filename}`,
+      knowledgeBaseId: "kb-1",
+      documentId: `doc-${input.filename}`,
+      filename: input.filename,
+      sizeBytes: input.sizeBytes,
+      partSize: input.sizeBytes,
+      partCount: 1,
+      transport: "proxy" as const,
+      status: "pending",
+      parts: [{ number: 1, sizeBytes: input.sizeBytes, uploaded: false }],
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      createdAt: new Date().toISOString(),
+    })),
+    getUploadSession: vi.fn(),
+    refreshUploadPartURLs: vi.fn(),
+    completeUploadSession: vi.fn(async () => ({})),
+    abortUploadSession: vi.fn(async () => undefined),
+    uploadSessionPart: vi.fn(async (_session: unknown, _part: unknown, _url: unknown, blob: Blob, onProgress?: (loaded: number, total: number) => void) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      onProgress?.(blob.size, blob.size);
+    }),
+  };
+});
 
 function makeFile(name: string, size: number, lastModified = 1_700_000_000_000): File {
   return new File([new Uint8Array(size)], name, { type: "text/plain", lastModified });
@@ -277,5 +300,120 @@ describe("upload queue helpers", () => {
     await waitFor(() => expect(result.current.jobs.find((j) => j.name === "direct.pdf")?.status).toBe("done"));
     expect(vi.mocked(refreshUploadPartURLs)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(refreshUploadPartURLs)).toHaveBeenCalledWith("upl-direct", expect.any(AbortSignal));
+  });
+
+  it("includes folderId in resumeKey to prevent cross-folder resume collisions", () => {
+    const file = makeFile("report.pdf", 128);
+    const rootKey = resumeKey("kb-1", file, undefined, "t1:u1", "");
+    const folderA = resumeKey("kb-1", file, undefined, "t1:u1", "fld-a");
+    const folderB = resumeKey("kb-1", file, undefined, "t1:u1", "fld-b");
+    expect(folderA).not.toBe(rootKey);
+    expect(folderA).not.toBe(folderB);
+    expect(folderA).toContain(":folder=fld-a");
+  });
+
+  it("keeps stored resumeKey on transient getUploadSession failure and removes it only on 404/410 or completion", async () => {
+    const file = makeFile("resumable.pdf", 16);
+    const key = resumeKey("kb-1", file, undefined, undefined, "fld-1");
+    localStorage.setItem(key, "upl-existing");
+
+    // Transient 503 must preserve the stored resume pointer and NOT create a duplicate session.
+    vi.mocked(createUploadSession).mockClear();
+    vi.mocked(getUploadSession).mockRejectedValueOnce(new ApiError(503, "service unavailable"));
+
+    const { result } = renderHook(() => useUploadQueue({ knowledgeBaseId: "kb-1", folderId: "fld-1", onUploaded: vi.fn() }));
+    await act(async () => {
+      result.current.enqueue([file]);
+    });
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe("failed"));
+    expect(localStorage.getItem(key)).toBe("upl-existing");
+    expect(vi.mocked(createUploadSession)).not.toHaveBeenCalled();
+
+    // Once server confirms 404 Gone/Not Found, remove stale key and create a fresh session.
+    vi.mocked(getUploadSession).mockRejectedValueOnce(new ApiError(404, "not found"));
+    await act(async () => {
+      result.current.retry(result.current.jobs[0].id);
+    });
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe("done"));
+    expect(vi.mocked(createUploadSession)).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it("retries transient 5xx and network failures for proxy transport parts without calling refreshUploadPartURLs", async () => {
+    vi.mocked(refreshUploadPartURLs).mockClear();
+    vi.mocked(uploadSessionPart)
+      .mockRejectedValueOnce(new ApiError(503, "bad gateway"))
+      .mockRejectedValueOnce(new ApiError(0, "network drop"))
+      .mockResolvedValueOnce(undefined);
+
+    const onUploaded = vi.fn();
+    const { result } = renderHook(() => useUploadQueue({ knowledgeBaseId: "kb-1", folderId: "", onUploaded }));
+    await act(async () => {
+      result.current.enqueue([makeFile("proxy-retry.pdf", 8)]);
+    });
+
+    await waitFor(() => expect(result.current.jobs[0]?.status).toBe("done"), { timeout: 3000 });
+    expect(vi.mocked(refreshUploadPartURLs)).not.toHaveBeenCalled();
+    expect(onUploaded).toHaveBeenCalledTimes(1);
+  });
+
+  it("prunes expired rag-upload-resume entries from localStorage while retaining fresh ones", () => {
+    const now = 1_750_000_000_000;
+    const staleKey = "rag-upload-resume:kb-1:old.pdf:10:1";
+    const freshKey = "rag-upload-resume:kb-1:new.pdf:10:2";
+    const legacyKey = "rag-upload-resume:kb-1:legacy.pdf:10:3";
+    localStorage.setItem(staleKey, "upl-old");
+    localStorage.setItem(freshKey, "upl-new");
+    localStorage.setItem(legacyKey, "upl-legacy");
+    localStorage.setItem("rag-upload-resume-meta", JSON.stringify({
+      [staleKey]: now - 1000,
+      [freshKey]: now + 60_000,
+    }));
+
+    pruneStaleResumeEntries(now);
+
+    expect(localStorage.getItem(staleKey)).toBeNull();
+    expect(localStorage.getItem(freshKey)).toBe("upl-new");
+    expect(localStorage.getItem(legacyKey)).toBe("upl-legacy");
+
+    // Once TTL elapses, previously legacy entries are pruned too.
+    pruneStaleResumeEntries(now + RESUME_TTL_MS + 1);
+    expect(localStorage.getItem(legacyKey)).toBeNull();
+  });
+
+  it("clears stale localStorage resume entries on permanent 4xx (400/403) while preserving them on 401/408/429", async () => {
+    for (const status of [400, 403]) {
+      localStorage.clear();
+      vi.mocked(createUploadSession).mockClear();
+      const file = makeFile(`perm-${status}.pdf`, 16);
+      const key = resumeKey("kb-1", file, undefined, undefined, "fld-1");
+      localStorage.setItem(key, `upl-stale-${status}`);
+      vi.mocked(getUploadSession).mockRejectedValueOnce(new ApiError(status, `http ${status}`));
+
+      const { result } = renderHook(() => useUploadQueue({ knowledgeBaseId: "kb-1", folderId: "fld-1", onUploaded: vi.fn() }));
+      await act(async () => {
+        result.current.enqueue([file]);
+      });
+      await waitFor(() => expect(result.current.jobs[0]?.status).toBe("done"));
+      expect(vi.mocked(createUploadSession)).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem(key)).toBeNull();
+    }
+
+    for (const status of [401, 408, 429]) {
+      localStorage.clear();
+      vi.mocked(createUploadSession).mockClear();
+      const file = makeFile(`retryable-${status}.pdf`, 16);
+      const key = resumeKey("kb-1", file, undefined, undefined, "fld-1");
+      localStorage.setItem(key, `upl-keep-${status}`);
+      vi.mocked(getUploadSession).mockRejectedValueOnce(new ApiError(status, `http ${status}`));
+
+      const { result } = renderHook(() => useUploadQueue({ knowledgeBaseId: "kb-1", folderId: "fld-1", onUploaded: vi.fn() }));
+      await act(async () => {
+        result.current.enqueue([file]);
+      });
+      await waitFor(() => expect(result.current.jobs[0]?.status).toBe("failed"));
+      expect(vi.mocked(createUploadSession)).not.toHaveBeenCalled();
+      expect(localStorage.getItem(key)).toBe(`upl-keep-${status}`);
+    }
   });
 });

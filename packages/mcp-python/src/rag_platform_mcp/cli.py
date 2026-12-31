@@ -16,7 +16,7 @@ from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any
 
-PACKAGE_VERSION = "0.5.0"
+PACKAGE_VERSION = "0.17.0"
 DEFAULT_REPO = "hzc19970630/rag-platform"
 MAX_BINARY_BYTES = 128 * 1024 * 1024  # 128 MiB
 MAX_CHECKSUMS_BYTES = 1024 * 1024  # 1 MiB

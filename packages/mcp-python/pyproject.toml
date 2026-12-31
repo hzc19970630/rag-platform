@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rag-platform-mcp"
-version = "0.5.0"
+version = "0.17.0"
 description = "uvx launcher for the rag-mcp stdio Model Context Protocol binary"
 readme = "README.md"
 requires-python = ">=3.10"

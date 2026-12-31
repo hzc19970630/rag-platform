@@ -1,5 +1,5 @@
 import { Alert, App, Button, Descriptions, Drawer, Empty, Input, Select, Space, Table, Tag, Typography } from "antd";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, jsonInit } from "../../api/client";
 import { useTableAssets } from "../../api/hooks";
@@ -33,6 +33,34 @@ export function TableQaDrawer({
   const [preview, setPreview] = useState<TableAskSQLResult | null>(null);
   const [executed, setExecuted] = useState<TableAskSQLResult | null>(null);
   const controller = useRef<AbortController | null>(null);
+  const requestEpochRef = useRef(0);
+  const cancelledByUserRef = useRef(false);
+  const mounted = useRef(true);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      requestEpochRef.current += 1;
+      cancelledByUserRef.current = false;
+      controller.current?.abort();
+      controller.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    requestEpochRef.current += 1;
+    cancelledByUserRef.current = false;
+    controller.current?.abort();
+    controller.current = null;
+    setAssetId(initialAssetId ?? "");
+    setQuestion("");
+    setAction("");
+    setError("");
+    setAnswer(null);
+    setPreview(null);
+    setExecuted(null);
+  }, [knowledgeBaseId, initialAssetId]);
 
   const sheetOptions = (() => {
     const seen = new Set<string>();
@@ -50,6 +78,8 @@ export function TableQaDrawer({
       message.warning(t("tableQa.questionRequired"));
       return;
     }
+    const epoch = ++requestEpochRef.current;
+    cancelledByUserRef.current = false;
     controller.current?.abort();
     const request = new AbortController();
     controller.current = request;
@@ -57,16 +87,18 @@ export function TableQaDrawer({
     setError("");
     try {
       if (kind === "ask") {
-        const result = await api<TableAskResult>(`/knowledge-bases/${knowledgeBaseId}/tables/ask`, {
+        const result = await api<TableAskResult>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tables/ask`, {
           ...jsonInit({ question, assetId }), signal: request.signal,
         });
+        if (!mounted.current || requestEpochRef.current !== epoch || controller.current !== request) return;
         setAnswer(result);
         setPreview(null);
         setExecuted(null);
       } else {
-        const result = await api<TableAskSQLResult>(`/knowledge-bases/${knowledgeBaseId}/tables/ask/sql`, {
+        const result = await api<TableAskSQLResult>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tables/ask/sql`, {
           ...jsonInit({ question, assetId, preview: kind === "preview" }), signal: request.signal,
         });
+        if (!mounted.current || requestEpochRef.current !== epoch || controller.current !== request) return;
         if (kind === "preview") {
           setPreview(result);
           setExecuted(null);
@@ -76,22 +108,29 @@ export function TableQaDrawer({
         setAnswer(null);
       }
     } catch (cause) {
+      if (!mounted.current || requestEpochRef.current !== epoch) return;
       if (aborted(cause)) {
-        message.info(t("tableQa.cancelled"));
+        if (cancelledByUserRef.current) {
+          cancelledByUserRef.current = false;
+          message.info(t("tableQa.cancelled"));
+        }
       } else {
         setError(cause instanceof Error ? cause.message : t("tableQa.failed"));
       }
     } finally {
       if (controller.current === request) {
-        setAction("");
         controller.current = null;
+        if (mounted.current) setAction("");
       }
     }
   }
 
   function cancel() {
-    controller.current?.abort();
-    controller.current = null;
+    if (controller.current) {
+      cancelledByUserRef.current = true;
+      controller.current.abort();
+      controller.current = null;
+    }
     setAction("");
   }
 

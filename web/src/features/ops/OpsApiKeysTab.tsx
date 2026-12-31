@@ -90,7 +90,7 @@ export function OpsApiKeysTab({ active }: OpsApiKeysTabProps) {
       cancelText: t("common.cancel"),
       onOk: async () => {
         try {
-          await api(`/api-keys/${row.id}`, { method: "DELETE" });
+          await api(`/api-keys/${encodeURIComponent(row.id)}`, { method: "DELETE" });
           message.success(t("ops.revokedDone"));
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys }),

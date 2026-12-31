@@ -214,4 +214,63 @@ describe("MarkdownAnswer", () => {
     expect(sanitizeHref("file:///etc/passwd")).toBeNull();
     expect(sanitizeHref("/relative/path")).toBeNull();
   });
+
+  it("renders citation ranges [1-3] and full-width 【1】/【1-2】 citations cleanly", () => {
+    const citation3: Citation = {
+      ...citation2,
+      index: 3,
+      chunkId: "chunk-3",
+      documentId: "doc-3",
+      headingPath: "运维规范",
+    };
+    const onOpen = vi.fn();
+    render(
+      <MarkdownAnswer
+        content="范围引用 [1-3]，全角单引 【1】，全角多引 【2，3】，未知范围 [9-11]。"
+        citations={[citation1, citation2, citation3]}
+        onOpen={onOpen}
+      />,
+    );
+
+    const buttons1 = screen.getAllByRole("button", { name: /^\[1\]$/ });
+    const buttons2 = screen.getAllByRole("button", { name: /^\[2\]$/ });
+    const buttons3 = screen.getAllByRole("button", { name: /^\[3\]$/ });
+    expect(buttons1).toHaveLength(2);
+    expect(buttons2).toHaveLength(2);
+    expect(buttons3).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /^\[9\]$/ })).toBeNull();
+
+    fireEvent.click(buttons3[0]);
+    expect(onOpen).toHaveBeenCalledWith(citation3);
+  });
+
+  it("renders long streaming lines with thousands of unmatched delimiters in linear time", () => {
+    const pathological = "*a _b ~c `d [e ".repeat(800);
+    const start = performance.now();
+    const { container } = render(
+      <MarkdownAnswer content={pathological} citations={[]} onOpen={vi.fn()} />,
+    );
+    const elapsedMs = performance.now() - start;
+    expect(container.textContent).toContain("*a _b ~c");
+    expect(elapsedMs).toBeLessThan(1000);
+  });
+
+  it("keeps out-of-range and inverted numeric brackets intact instead of dropping part of the text", () => {
+    const onOpen = vi.fn();
+    const { container } = render(
+      <MarkdownAnswer
+        content="数值范围 [1-100]，反向范围 [3-1]，混合无效范围 [1, 1-100]，有效引用 [1]。"
+        citations={[citation1, citation2]}
+        onOpen={onOpen}
+      />,
+    );
+
+    expect(container.textContent).toContain("[1-100]");
+    expect(container.textContent).toContain("[3-1]");
+    expect(container.textContent).toContain("[1, 1-100]");
+    const citeButtons = screen.getAllByRole("button", { name: /^\[1\]$/ });
+    expect(citeButtons).toHaveLength(1);
+    fireEvent.click(citeButtons[0]);
+    expect(onOpen).toHaveBeenCalledWith(citation1);
+  });
 });

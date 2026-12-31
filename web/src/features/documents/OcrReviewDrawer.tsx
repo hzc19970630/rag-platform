@@ -9,7 +9,7 @@ import {
   ZoomOutOutlined,
 } from "@ant-design/icons";
 import { Alert, App, Button, Drawer, Empty, Flex, Segmented, Space, Spin, Tag, Typography } from "antd";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, fetchDocumentPageImage, LONG_REQUEST_TIMEOUT_MS } from "../../api/client";
@@ -100,12 +100,25 @@ export function OcrReviewDrawer({
     setZoomActual(false);
   }, [documentId]);
 
-  // Refresh OCR review automatically when the document version finishes rebuilding.
+  // Refresh OCR review automatically when the document version finishes rebuilding,
+  // without triggering a redundant double-fetch when the drawer first opens.
   const currentVersionId = status.data?.version.id ?? "";
   const currentVersionStatus = status.data?.version.status ?? "";
+  const lastVersionSigRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!open || !documentId || !currentVersionId) return;
-    void queryClient.invalidateQueries({ queryKey: queryKeys.documentOCRReview(documentId) });
+    if (!open || !documentId || !currentVersionId) {
+      lastVersionSigRef.current = null;
+      return;
+    }
+    const nextSig = `${documentId}:${currentVersionId}:${currentVersionStatus}`;
+    if (lastVersionSigRef.current === null) {
+      lastVersionSigRef.current = nextSig;
+      return;
+    }
+    if (lastVersionSigRef.current !== nextSig) {
+      lastVersionSigRef.current = nextSig;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.documentOCRReview(documentId) });
+    }
   }, [open, documentId, currentVersionId, currentVersionStatus, queryClient]);
 
   const activePage: OCRReviewPage | undefined =
@@ -158,7 +171,7 @@ export function OcrReviewDrawer({
     setRetryingPage(pageNumber);
     try {
       const result = await api<OCRPageRetryResult>(
-        `/documents/${documentId}/pages/${pageNumber}/ocr-retry`,
+        `/documents/${encodeURIComponent(documentId)}/pages/${encodeURIComponent(String(pageNumber))}/ocr-retry`,
         { method: "POST", timeoutMs: LONG_REQUEST_TIMEOUT_MS },
       );
       setFreshRetries((prev) => ({

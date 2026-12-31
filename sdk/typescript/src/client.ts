@@ -130,15 +130,27 @@ export type AskResult = {
   citations: Citation[];
 };
 
+export type RagApiErrorOptions = {
+  requestId?: string;
+  traceId?: string;
+  retryAfter?: number;
+};
+
 export class RagApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly requestId?: string;
+  readonly traceId?: string;
+  readonly retryAfter?: number;
 
-  constructor(status: number, code: string, message?: string) {
+  constructor(status: number, code: string, message?: string, options?: RagApiErrorOptions) {
     super(message ? `${code}: ${message}` : code);
     this.name = "RagApiError";
     this.status = status;
     this.code = code;
+    this.requestId = options?.requestId;
+    this.traceId = options?.traceId;
+    this.retryAfter = options?.retryAfter;
   }
 }
 
@@ -334,6 +346,83 @@ export class RagClient {
     return this.request<ConversationList>("GET", "/sessions", undefined, signal);
   }
 
+  async *askStream(
+    input: Omit<AskInput, "onDelta">,
+  ): AsyncGenerator<StreamEvent, void, void> {
+    let sessionId = input.sessionId;
+    if (!sessionId) {
+      if (!input.knowledgeBaseId) {
+        throw new Error("knowledgeBaseId is required when sessionId is absent");
+      }
+      const conversation = await this.createSession(input.knowledgeBaseId, input.title, input.signal);
+      if (!conversation.id) throw new Error("session creation returned no id");
+      sessionId = conversation.id;
+    }
+    const requestId = input.requestId ?? `sdk-${globalThis.crypto.randomUUID()}`;
+    const askPayload: Record<string, unknown> = { query: input.question, requestId };
+    if (input.sessionOverride) askPayload.sessionOverride = input.sessionOverride;
+    if (input.tagIds?.length) askPayload.tagIds = input.tagIds;
+
+    let lastSequence = 0;
+    let complete = false;
+    let tailTimeout = false;
+
+    const process = (event: StreamEvent): boolean => {
+      if (complete) return false;
+      const sequence =
+        typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
+      if (event.type !== "error" && sequence > 0 && sequence <= lastSequence) {
+        return false;
+      }
+      if (sequence > lastSequence) lastSequence = sequence;
+      if (event.type === "error") {
+        const data =
+          event.data !== null && typeof event.data === "object" && !Array.isArray(event.data)
+            ? (event.data as Record<string, unknown>)
+            : {};
+        const errorCode = typeof data.code === "string" ? data.code : "error";
+        if (errorCode === "tail_timeout") {
+          tailTimeout = true;
+          return false;
+        }
+        throw new RagApiError(0, errorCode, typeof data.message === "string" ? data.message : "");
+      }
+      if (event.type === "complete") {
+        complete = true;
+      }
+      return true;
+    };
+
+    for await (const event of this.streamEvents(
+      "POST",
+      `/sessions/${encodeURIComponent(sessionId)}/messages`,
+      askPayload,
+      input.signal,
+    )) {
+      if (process(event)) {
+        yield event;
+        if (complete) return;
+      }
+    }
+
+    for (let attempt = 0; attempt < 3 && !complete; attempt++) {
+      if (!tailTimeout && lastSequence === 0) break;
+      tailTimeout = false;
+      await delay(250 * (attempt + 1), input.signal);
+      for await (const event of this.streamEvents(
+        "GET",
+        `/requests/${encodeURIComponent(requestId)}/events?stream=1&after=${lastSequence}`,
+        undefined,
+        input.signal,
+      )) {
+        if (process(event)) {
+          yield event;
+          if (complete) return;
+        }
+      }
+    }
+  }
+
   async ask(input: AskInput): Promise<AskResult> {
     let sessionId = input.sessionId;
     if (!sessionId) {
@@ -350,18 +439,16 @@ export class RagClient {
     let status = "";
     let code = "";
     let citations: Citation[] = [];
-    let lastSequence = 0;
     let complete = false;
-    let tailTimeout = false;
 
-    const handle = (event: StreamEvent) => {
-      if (complete) return;
-      const sequence =
-        typeof event.sequence === "number" && Number.isFinite(event.sequence) ? event.sequence : 0;
-      if (event.type !== "error" && sequence > 0 && sequence <= lastSequence) {
-        return;
-      }
-      if (sequence > lastSequence) lastSequence = sequence;
+    for await (const event of this.askStream({
+      question: input.question,
+      sessionId,
+      requestId,
+      sessionOverride: input.sessionOverride,
+      tagIds: input.tagIds,
+      signal: input.signal,
+    })) {
       const data =
         event.data !== null && typeof event.data === "object" && !Array.isArray(event.data)
           ? (event.data as Record<string, unknown>)
@@ -395,39 +482,7 @@ export class RagClient {
           code = typeof data.code === "string" ? data.code : code;
           complete = true;
           break;
-        case "error": {
-          const errorCode = typeof data.code === "string" ? data.code : "error";
-          if (errorCode === "tail_timeout") {
-            tailTimeout = true;
-            break;
-          }
-          throw new RagApiError(0, errorCode, typeof data.message === "string" ? data.message : "");
-        }
       }
-    };
-
-    const askPayload: Record<string, unknown> = { query: input.question, requestId };
-    if (input.sessionOverride) askPayload.sessionOverride = input.sessionOverride;
-    if (input.tagIds?.length) askPayload.tagIds = input.tagIds;
-
-    await this.stream(
-      "POST",
-      `/sessions/${encodeURIComponent(sessionId)}/messages`,
-      askPayload,
-      handle,
-      input.signal,
-    );
-    for (let attempt = 0; attempt < 3 && !complete; attempt++) {
-      if (!tailTimeout && lastSequence === 0) break;
-      tailTimeout = false;
-      await delay(250 * (attempt + 1), input.signal);
-      await this.stream(
-        "GET",
-        `/requests/${encodeURIComponent(requestId)}/events?stream=1&after=${lastSequence}`,
-        undefined,
-        handle,
-        input.signal,
-      );
     }
     if (!complete) {
       throw new Error(`answer stream ended before a terminal event (request ${requestId})`);
@@ -518,54 +573,14 @@ export class RagClient {
       payload,
       signal,
     );
-    if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
-      throw new RagPlatformError(
-        response.status,
-        "invalid_content_type",
-        `expected an event stream, got ${response.headers.get("content-type")}`,
-      );
-    }
-    if (!response.body) throw new Error("event stream has no body");
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let finished = false;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          finished = true;
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
-        let separator = buffer.indexOf("\n\n");
-        while (separator >= 0) {
-          const block = buffer.slice(0, separator);
-          buffer = buffer.slice(separator + 2);
-          const parsed = parseOpenAISseBlock(block);
-          if (parsed === "DONE") {
-            return;
-          }
-          if (parsed) {
-            yield parsed;
-          }
-          separator = buffer.indexOf("\n\n");
-        }
+    for await (const block of iterSseBlocks(response)) {
+      const parsed = parseOpenAISseBlock(block);
+      if (parsed === "DONE") {
+        return;
       }
-      buffer += decoder.decode();
-      buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      if (buffer.trim() !== "") {
-        const parsed = parseOpenAISseBlock(buffer);
-        if (parsed && parsed !== "DONE") {
-          yield parsed;
-        }
+      if (parsed) {
+        yield parsed;
       }
-    } finally {
-      if (!finished) {
-        await reader.cancel().catch(() => {});
-      }
-      reader.releaseLock();
     }
   }
 
@@ -615,6 +630,21 @@ export class RagClient {
     return response;
   }
 
+  private async *streamEvents(
+    method: string,
+    path: string,
+    body: unknown,
+    signal?: AbortSignal,
+  ): AsyncGenerator<StreamEvent, void, void> {
+    const response = await this.fetchWithRetry(method, path, "text/event-stream", body, signal);
+    for await (const block of iterSseBlocks(response)) {
+      const event = parseSseBlock(block);
+      if (event) {
+        yield event;
+      }
+    }
+  }
+
   private async stream(
     method: string,
     path: string,
@@ -622,34 +652,8 @@ export class RagClient {
     onEvent: (event: StreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<void> {
-    const response = await this.fetchWithRetry(method, path, "text/event-stream", body, signal);
-    if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
-      throw new Error(`expected an event stream, got ${response.headers.get("content-type")}`);
-    }
-    if (!response.body) throw new Error("event stream has no body");
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let finished = false;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          finished = true;
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
-        buffer = drainSseBuffer(buffer, onEvent, false);
-      }
-      buffer += decoder.decode();
-      buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      drainSseBuffer(buffer, onEvent, true);
-    } finally {
-      if (!finished) {
-        await reader.cancel().catch(() => {});
-      }
-      reader.releaseLock();
+    for await (const event of this.streamEvents(method, path, body, signal)) {
+      onEvent(event);
     }
   }
 
@@ -703,7 +707,10 @@ export class RagClient {
       if (retryable && RETRYABLE_STATUSES.has(response.status) && attempt < maxAttempts - 1) {
         const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
         await response.body?.cancel().catch(() => {});
-        const waitMs = retryAfterMs ?? computeBackoffMs(attempt, this.retryBaseDelayMs);
+        const waitMs =
+          retryAfterMs !== undefined
+            ? Math.min(retryAfterMs, MAX_RETRY_DELAY_MS)
+            : computeBackoffMs(attempt, this.retryBaseDelayMs);
         await delay(waitMs, effectiveSignal);
         continue;
       }
@@ -742,26 +749,49 @@ function deriveOpenAIBaseUrl(baseUrl: string): string {
   return `${baseUrl}/v1`;
 }
 
-function drainSseBuffer(
-  buffer: string,
-  onEvent: (event: StreamEvent) => void,
-  flushEof: boolean,
-): string {
-  let remaining = buffer;
-  let separator = remaining.indexOf("\n\n");
-  while (separator >= 0) {
-    const block = remaining.slice(0, separator);
-    remaining = remaining.slice(separator + 2);
-    const event = parseSseBlock(block);
-    if (event) onEvent(event);
-    separator = remaining.indexOf("\n\n");
+async function* iterSseBlocks(response: Response): AsyncGenerator<string, void, void> {
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("text/event-stream")) {
+    await response.body?.cancel().catch(() => {});
+    throw new RagPlatformError(
+      response.status,
+      "invalid_content_type",
+      `expected an event stream, got ${response.headers.get("content-type")}`,
+    );
   }
-  if (flushEof && remaining.trim() !== "") {
-    const event = parseSseBlock(remaining);
-    if (event) onEvent(event);
-    return "";
+  if (!response.body) throw new Error("event stream has no body");
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finished = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      buffer = buffer.replace(/\r\n/g, "\n").replace(/\r(?!$)/g, "\n");
+      let separator = buffer.indexOf("\n\n");
+      while (separator >= 0) {
+        const block = buffer.slice(0, separator);
+        buffer = buffer.slice(separator + 2);
+        yield block;
+        separator = buffer.indexOf("\n\n");
+      }
+    }
+    buffer += decoder.decode();
+    buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (buffer.trim() !== "") {
+      yield buffer;
+    }
+  } finally {
+    if (!finished) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
   }
-  return remaining;
 }
 
 function stripSingleLeadingSpace(value: string): string {
@@ -856,7 +886,11 @@ async function toApiError(response: Response): Promise<RagApiError> {
   } catch {
     // keep the defaults
   }
-  return new RagApiError(response.status, code, message);
+  const requestId = response.headers.get("x-request-id")?.trim() || undefined;
+  const traceId = response.headers.get("x-trace-id")?.trim() || undefined;
+  const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+  const retryAfter = retryAfterMs !== undefined ? retryAfterMs / 1000 : undefined;
+  return new RagApiError(response.status, code, message, { requestId, traceId, retryAfter });
 }
 
 function parseRetryAfterMs(header: string | null): number | undefined {
@@ -865,14 +899,15 @@ function parseRetryAfterMs(header: string | null): number | undefined {
   if (!trimmed) return undefined;
   if (/^\d+(\.\d+)?$/.test(trimmed)) {
     const seconds = Number(trimmed);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(Math.round(seconds * 1000), MAX_RETRY_DELAY_MS);
+    const ms = Math.round(seconds * 1000);
+    if (Number.isFinite(seconds) && seconds >= 0 && Number.isFinite(ms)) {
+      return ms;
     }
     return undefined;
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    return Math.min(Math.max(0, dateMs - Date.now()), MAX_RETRY_DELAY_MS);
+    return Math.max(0, dateMs - Date.now());
   }
   return undefined;
 }

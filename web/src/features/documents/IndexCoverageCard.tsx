@@ -85,7 +85,7 @@ export function IndexCoverageCard({
   async function retryOcr() {
     setBusy("reparse");
     try {
-      await api(`/documents/${documentId}/reparse`, { method: "POST" });
+      await api(`/documents/${encodeURIComponent(documentId)}/reparse`, { method: "POST" });
       message.success(t("document.reparseStarted"));
       await invalidateCoverage();
     } catch (cause) {
@@ -98,7 +98,7 @@ export function IndexCoverageCard({
   async function apply(mode: string) {
     setBusy(mode);
     try {
-      await api(`/documents/${documentId}/index-mode`, jsonInit({ mode }));
+      await api(`/documents/${encodeURIComponent(documentId)}/index-mode`, jsonInit({ mode }));
       message.success(t("indexCoverage.switchStarted"));
       await invalidateCoverage();
     } catch (cause) {
@@ -111,7 +111,7 @@ export function IndexCoverageCard({
   async function rebuildTables() {
     setBusy("rebuild");
     try {
-      await api(`/documents/${documentId}/tables/rebuild`, { method: "POST" });
+      await api(`/documents/${encodeURIComponent(documentId)}/tables/rebuild`, { method: "POST" });
       message.success(t("indexCoverage.rebuildStarted"));
       await invalidateCoverage();
     } catch (cause) {

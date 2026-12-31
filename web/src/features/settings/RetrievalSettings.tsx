@@ -72,12 +72,17 @@ export function RetrievalSettings({ knowledgeBaseId, configuration, canWrite, on
 
   async function saveStrategy() {
     if (!canWrite || !strategyDirty || savingStrategy) return;
-    if (switches.required_capabilities.length === 0) switches.required_capabilities = ["evidence"];
+    const payload: IndexingStrategy = {
+      ...switches,
+      required_capabilities: switches.required_capabilities.length > 0
+        ? [...switches.required_capabilities]
+        : ["evidence"],
+    };
     if (!(await confirmStrategy())) return;
     setSavingStrategy(true);
     setFormError("");
     try {
-      await api(`/knowledge-bases/${knowledgeBaseId}`, jsonInit({ indexing_strategy: switches }, "PATCH"));
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}`, jsonInit({ indexing_strategy: payload }, "PATCH"));
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.configuration(knowledgeBaseId) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.projection(knowledgeBaseId) }),
@@ -98,7 +103,7 @@ export function RetrievalSettings({ knowledgeBaseId, configuration, canWrite, on
     try {
       const preview = await previewConfigChange({ scope: "knowledge_base", knowledgeBaseId, retrieval: override });
       if (!(await confirmConfigPreview(preview, modal, t))) return;
-      await api(`/knowledge-bases/${knowledgeBaseId}/retrieval-config`, jsonInit(override, "PUT"));
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/retrieval-config`, jsonInit(override, "PUT"));
       await queryClient.invalidateQueries({ queryKey: queryKeys.configuration(knowledgeBaseId) });
       onSaved();
     } finally {

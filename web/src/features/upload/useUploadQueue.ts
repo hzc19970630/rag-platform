@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ApiError,
   abortUploadSession,
   completeUploadSession,
   createUploadSession,
@@ -30,18 +31,101 @@ export type UploadJob = {
 
 const CONCURRENCY = 2;
 const RESUME_PREFIX = "rag-upload-resume:";
+const RESUME_META_KEY = "rag-upload-resume-meta";
+export const RESUME_TTL_MS = 24 * 60 * 60 * 1000;
+const PROXY_PART_RETRY_DELAYS_MS = [150, 450];
 
-function safeStorageGet(key: string): string | null {
+function readResumeMeta(): Record<string, number> {
   try {
+    const raw = localStorage.getItem(RESUME_META_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const cleaned: Record<string, number> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        cleaned[key] = value;
+      }
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function writeResumeMeta(meta: Record<string, number>): void {
+  try {
+    if (Object.keys(meta).length === 0) {
+      localStorage.removeItem(RESUME_META_KEY);
+    } else {
+      localStorage.setItem(RESUME_META_KEY, JSON.stringify(meta));
+    }
+  } catch {
+    // Private browsing or storage quota errors should not break uploads.
+  }
+}
+
+export function pruneStaleResumeEntries(now = Date.now(), ttlMs = RESUME_TTL_MS): void {
+  try {
+    const meta = readResumeMeta();
+    const existingKeys = new Set<string>();
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(RESUME_PREFIX)) continue;
+      existingKeys.add(key);
+      const expiresAt = meta[key];
+      if (typeof expiresAt === "number") {
+        if (expiresAt <= now) {
+          toRemove.push(key);
+          delete meta[key];
+        }
+      } else {
+        // Legacy entries without a recorded deadline expire after ttlMs.
+        meta[key] = now + ttlMs;
+      }
+    }
+    for (const key of toRemove) {
+      localStorage.removeItem(key);
+    }
+    for (const key of Object.keys(meta)) {
+      if (!existingKeys.has(key)) {
+        delete meta[key];
+      }
+    }
+    writeResumeMeta(meta);
+  } catch {
+    // Ignore storage failures in restricted environments.
+  }
+}
+
+function safeStorageGet(key: string, now = Date.now()): string | null {
+  try {
+    const meta = readResumeMeta();
+    const expiresAt = meta[key];
+    if (typeof expiresAt === "number" && expiresAt <= now) {
+      localStorage.removeItem(key);
+      delete meta[key];
+      writeResumeMeta(meta);
+      return null;
+    }
     return localStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function safeStorageSet(key: string, value: string): void {
+function safeStorageSet(key: string, value: string, expiresAtIso?: string): void {
   try {
     localStorage.setItem(key, value);
+    const parsed = expiresAtIso ? Date.parse(expiresAtIso) : Number.NaN;
+    const maxDeadline = Date.now() + RESUME_TTL_MS;
+    const deadline = Number.isFinite(parsed) && parsed > Date.now()
+      ? Math.min(parsed, maxDeadline)
+      : maxDeadline;
+    const meta = readResumeMeta();
+    meta[key] = deadline;
+    writeResumeMeta(meta);
   } catch {
     // Private browsing or storage quota errors should not break uploads.
   }
@@ -50,15 +134,53 @@ function safeStorageSet(key: string, value: string): void {
 function safeStorageRemove(key: string): void {
   try {
     localStorage.removeItem(key);
+    const meta = readResumeMeta();
+    if (key in meta) {
+      delete meta[key];
+      writeResumeMeta(meta);
+    }
   } catch {
     // Ignore storage failures during cleanup.
   }
 }
 
-export function resumeKey(knowledgeBaseId: string, file: File, tagNames?: string[], scopeKey?: string): string {
+export function resumeKey(
+  knowledgeBaseId: string,
+  file: File,
+  tagNames?: string[],
+  scopeKey?: string,
+  folderId?: string,
+): string {
   const scopePrefix = scopeKey ? `${scopeKey}:` : "";
+  const folderSegment = folderId ? `:folder=${folderId}` : "";
   const tagSuffix = tagNames && tagNames.length > 0 ? `:tags=${tagNames.join(",")}` : "";
-  return `${RESUME_PREFIX}${scopePrefix}${knowledgeBaseId}:${file.name}:${file.size}:${file.lastModified}${tagSuffix}`;
+  return `${RESUME_PREFIX}${scopePrefix}${knowledgeBaseId}:${file.name}:${file.size}:${file.lastModified}${folderSegment}${tagSuffix}`;
+}
+
+function isTransientPartError(cause: unknown): boolean {
+  if (cause instanceof TypeError) return true;
+  if (cause instanceof ApiError) {
+    return cause.status === 0 || cause.status === 408 || cause.status === 429 || cause.status >= 500;
+  }
+  return false;
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("upload aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("upload aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function createUploadJobs(
@@ -130,6 +252,7 @@ export function useUploadQueue(options: {
 
   useEffect(() => {
     mounted.current = true;
+    pruneStaleResumeEntries();
     const activeControllers = controllers.current;
     return () => {
       mounted.current = false;
@@ -150,7 +273,7 @@ export function useUploadQueue(options: {
     const currentFolder = job.folderId ?? callbacks.current.folderId;
     const jobScopeKey = job.scopeKey ?? callbacks.current.scopeKey;
     const uploaded = callbacks.current.onUploaded;
-    const key = resumeKey(kbId, job.file, job.tagNames, jobScopeKey);
+    const key = resumeKey(kbId, job.file, job.tagNames, jobScopeKey, currentFolder);
     const controller = new AbortController();
     controllers.current.set(job.id, controller);
     running.current.add(job.id);
@@ -159,20 +282,39 @@ export function useUploadQueue(options: {
     let session: UploadSession | undefined;
     try {
       const storedId = job.uploadId || safeStorageGet(key) || "";
-      safeStorageRemove(key);
       if (storedId) {
         try {
           const resumed = await getUploadSession(storedId, controller.signal);
           if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
           if (resumed.status === "completed") {
+            safeStorageRemove(key);
             patch(job.id, { status: "done", progress: 1, uploadedBytes: job.size });
             await uploaded();
             return;
           }
-          if (["pending", "uploading", "completing"].includes(resumed.status)) session = resumed;
+          if (["pending", "uploading", "completing"].includes(resumed.status)) {
+            session = resumed;
+          } else {
+            // Server confirmed the previous session is aborted, expired, or failed.
+            safeStorageRemove(key);
+            session = undefined;
+          }
         } catch (cause) {
           if (controller.signal.aborted) throw cause;
-          session = undefined;
+          const isPermanentClientError =
+            cause instanceof ApiError &&
+            cause.status >= 400 &&
+            cause.status < 500 &&
+            cause.status !== 401 &&
+            cause.status !== 408 &&
+            cause.status !== 429;
+          if (isPermanentClientError) {
+            safeStorageRemove(key);
+            session = undefined;
+          } else {
+            // Preserve the resume key across transient network/5xx/401/408/429 errors so retry can resume.
+            throw cause;
+          }
         }
       }
       if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
@@ -189,7 +331,7 @@ export function useUploadQueue(options: {
           throw new DOMException("upload aborted", "AbortError");
         }
       }
-      safeStorageSet(key, session.id);
+      safeStorageSet(key, session.id, session.expiresAt);
       patch(job.id, { uploadId: session.id });
       let parts = session.parts ?? (await getUploadSession(session.id, controller.signal)).parts ?? [];
       if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
@@ -215,12 +357,33 @@ export function useUploadQueue(options: {
         try {
           await send(part.url);
         } catch (cause) {
-          if (controller.signal.aborted || session.transport !== "direct") throw cause;
-          // Presigned URLs expire; re-sign once and retry the same part in direct mode.
-          session = await refreshUploadPartURLs(session.id, controller.signal);
-          if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
-          const refreshed = session.parts?.find((candidate) => candidate.number === part.number);
-          await send(refreshed?.url);
+          if (controller.signal.aborted) throw cause;
+          if (session.transport === "direct") {
+            // Presigned URLs expire; re-sign once and retry the same part in direct mode.
+            session = await refreshUploadPartURLs(session.id, controller.signal);
+            if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
+            const refreshed = session.parts?.find((candidate) => candidate.number === part.number);
+            await send(refreshed?.url);
+          } else if (isTransientPartError(cause)) {
+            // Retry transient 5xx/network failures in proxy mode with bounded backoff.
+            let lastCause: unknown = cause;
+            let recovered = false;
+            for (const delay of PROXY_PART_RETRY_DELAYS_MS) {
+              await sleepWithAbort(delay, controller.signal);
+              if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
+              try {
+                await send(part.url);
+                recovered = true;
+                break;
+              } catch (retryCause) {
+                if (controller.signal.aborted || !isTransientPartError(retryCause)) throw retryCause;
+                lastCause = retryCause;
+              }
+            }
+            if (!recovered) throw lastCause;
+          } else {
+            throw cause;
+          }
         }
         uploadedBytes += part.sizeBytes;
         if (!isCurrent()) throw new DOMException("upload aborted", "AbortError");
@@ -272,8 +435,9 @@ export function useUploadQueue(options: {
   const cleanupJobSession = useCallback((job: UploadJob | undefined) => {
     if (!job) return;
     const kbId = job.knowledgeBaseId ?? callbacks.current.knowledgeBaseId;
+    const jobFolderId = job.folderId ?? callbacks.current.folderId;
     const jobScopeKey = job.scopeKey ?? callbacks.current.scopeKey;
-    safeStorageRemove(resumeKey(kbId, job.file, job.tagNames, jobScopeKey));
+    safeStorageRemove(resumeKey(kbId, job.file, job.tagNames, jobScopeKey, jobFolderId));
     if (job.uploadId) {
       void abortUploadSession(job.uploadId).catch(() => undefined);
     }

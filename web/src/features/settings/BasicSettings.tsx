@@ -40,7 +40,7 @@ export function BasicSettings({ knowledgeBase, canWrite, onSaved }: Props) {
     setSaving(true);
     setError("");
     try {
-      await api(`/knowledge-bases/${knowledgeBase.id}`, jsonInit({
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBase.id)}`, jsonInit({
         name: name.trim(), description, table_qa_enabled: tableQaEnabled,
       }, "PATCH"));
       await Promise.all([

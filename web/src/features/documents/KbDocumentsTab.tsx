@@ -4,6 +4,7 @@ import {
   FolderOutlined,
   QuestionCircleOutlined,
   ReloadOutlined,
+  SearchOutlined,
   SyncOutlined,
   TagsOutlined,
   UploadOutlined,
@@ -25,7 +26,7 @@ import {
   type TableColumnsType,
 } from "antd";
 import { useQueryClient } from "@tanstack/react-query";
-import { useRef, useState, type ChangeEvent } from "react";
+import { useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { api, downloadDocument, jsonInit, uploadDocument } from "../../api/client";
@@ -89,6 +90,7 @@ export function KbDocumentsTab({
   const canWriteAnywhere = hasAnyFolderWrite(knowledgeBaseId);
   const writableIds = me.scope.writableFolderIds?.[knowledgeBaseId] ?? [];
   const [folderKey, setFolderKey] = useState(FOLDER_ALL);
+  const [filenameFilter, setFilenameFilter] = useState("");
   const [tagFilter, setTagFilter] = useState<string[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [batchBusy, setBatchBusy] = useState("");
@@ -124,9 +126,19 @@ export function KbDocumentsTab({
     },
   });
   const documents = useDocuments(knowledgeBaseId, { folderId, tagIds: tagFilter });
-  const items = documents.data?.pages.flatMap((page) => page.items) ?? [];
+  const items = useMemo(
+    () => documents.data?.pages.flatMap((page) => page.items) ?? [],
+    [documents.data],
+  );
+  const normalizedFilenameFilter = filenameFilter.trim().toLowerCase();
+  const visibleItems = useMemo(
+    () => (normalizedFilenameFilter
+      ? items.filter((item) => item.document.filename.toLowerCase().includes(normalizedFilenameFilter))
+      : items),
+    [items, normalizedFilenameFilter],
+  );
   const processing = items.some((item) => !terminalVersionStatuses.has(item.version.status));
-  const filtered = folderId !== "" || tagFilter.length > 0;
+  const filtered = folderId !== "" || tagFilter.length > 0 || normalizedFilenameFilter !== "";
 
   const disabledFolderIds = folderDialog ? folderSubtreeIds(folders, folderDialog.folder.id) : [];
   const nonWritableFolderIds = folders
@@ -146,7 +158,7 @@ export function KbDocumentsTab({
     if (selected.length === 0) return;
     setBatchBusy(action);
     try {
-      const result = await api<BatchDocumentsResult>(`/knowledge-bases/${knowledgeBaseId}/documents/batch`, jsonInit({
+      const result = await api<BatchDocumentsResult>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/batch`, jsonInit({
         action, documentIds: selected, ...extra,
       }));
       const failed = result.items.filter((item) => !item.ok).length;
@@ -166,7 +178,7 @@ export function KbDocumentsTab({
 
   async function createFolder(parentID: string, name: string) {
     try {
-      await api(`/knowledge-bases/${knowledgeBaseId}/folders`, jsonInit({ name, parentId: parentID }));
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/folders`, jsonInit({ name, parentId: parentID }));
       message.success(t("folder.createSuccess"));
       await refresh();
     } catch (cause) {
@@ -193,7 +205,7 @@ export function KbDocumentsTab({
         do {
           const params = new URLSearchParams({ limit: "50", folder_id: folder.id });
           if (cursor) params.set("cursor", cursor);
-          const page = await api<DocumentPage>(`/knowledge-bases/${knowledgeBaseId}/documents?${params.toString()}`);
+          const page = await api<DocumentPage>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents?${params.toString()}`);
           for (const item of page.items) {
             files.set(item.document.id, item.document.filename);
           }
@@ -225,7 +237,7 @@ export function KbDocumentsTab({
         let failed = 0;
         for (const folder of selectedFolders) {
           try {
-            await api(`/folders/${folder.id}?recursive=true`, { method: "DELETE" });
+            await api(`/folders/${encodeURIComponent(folder.id)}?recursive=true`, { method: "DELETE" });
           } catch {
             failed += 1;
           }
@@ -248,9 +260,9 @@ export function KbDocumentsTab({
         const body = folderParent !== (folderDialog.folder.parentId ?? "")
           ? { name: folderName, parentId: folderParent }
           : { name: folderName };
-        await api(`/folders/${folderDialog.folder.id}`, jsonInit(body, "PATCH"));
+        await api(`/folders/${encodeURIComponent(folderDialog.folder.id)}`, jsonInit(body, "PATCH"));
       } else {
-        await api(`/folders/${folderDialog.folder.id}`, jsonInit({ parentId: folderParent }, "PATCH"));
+        await api(`/folders/${encodeURIComponent(folderDialog.folder.id)}`, jsonInit({ parentId: folderParent }, "PATCH"));
       }
       message.success(t("folder.updateSuccess"));
       setFolderDialog(undefined);
@@ -269,7 +281,7 @@ export function KbDocumentsTab({
       cancelText: t("common.cancel"),
       onOk: async () => {
         try {
-          await api(`/folders/${folder.id}`, { method: "DELETE" });
+          await api(`/folders/${encodeURIComponent(folder.id)}`, { method: "DELETE" });
           if (folderKey === folder.id) setFolderKey(FOLDER_ALL);
           message.success(t("folder.deleteSuccess"));
           await refresh();
@@ -284,7 +296,7 @@ export function KbDocumentsTab({
     if (!tagName.trim() || tagBusy) return;
     setTagBusy("create");
     try {
-      await api(`/knowledge-bases/${knowledgeBaseId}/tags`, jsonInit({ name: tagName }));
+      await api(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/tags`, jsonInit({ name: tagName }));
       setTagName("");
       message.success(t("tag.createSuccess"));
       await refresh();
@@ -299,7 +311,7 @@ export function KbDocumentsTab({
     if (!editingTag || tagBusy) return;
     setTagBusy("rename");
     try {
-      await api(`/tags/${editingTag.id}`, jsonInit({ name: editingTag.name }, "PATCH"));
+      await api(`/tags/${encodeURIComponent(editingTag.id)}`, jsonInit({ name: editingTag.name }, "PATCH"));
       setEditingTag(undefined);
       message.success(t("tag.updateSuccess"));
       await refresh();
@@ -319,7 +331,7 @@ export function KbDocumentsTab({
       cancelText: t("common.cancel"),
       onOk: async () => {
         try {
-          await api(`/tags/${tag.id}`, { method: "DELETE" });
+          await api(`/tags/${encodeURIComponent(tag.id)}`, { method: "DELETE" });
           setTagFilter((current) => current.filter((id) => id !== tag.id));
           message.success(t("tag.deleteSuccess"));
           await refresh();
@@ -402,7 +414,7 @@ export function KbDocumentsTab({
       cancelText: t("common.cancel"),
       onOk: async () => {
         try {
-          await api(`/documents/${item.document.id}`, { method: "DELETE" });
+          await api(`/documents/${encodeURIComponent(item.document.id)}`, { method: "DELETE" });
           message.success(t("document.deleted", { name: item.document.filename }));
           await refresh();
           await queryClient.invalidateQueries({ queryKey: queryKeys.knowledgeBase(knowledgeBaseId) });
@@ -420,7 +432,7 @@ export function KbDocumentsTab({
       render: (_, item) => (
         <div className="doc-name">
           <span data-testid="document-name" data-document-id={item.document.id}>
-            <Typography.Link onClick={() => navigate(`/documents/${item.document.id}?from=${encodeURIComponent(knowledgeBaseId)}`)}>
+            <Typography.Link onClick={() => navigate(`/documents/${encodeURIComponent(item.document.id)}?from=${encodeURIComponent(knowledgeBaseId)}`)}>
               {item.document.filename}
             </Typography.Link>
           </span>
@@ -454,7 +466,7 @@ export function KbDocumentsTab({
       fixed: "right",
       render: (_, item) => (
         <Space size={2} className="table-actions">
-          <Button className="table-action-btn" type="text" size="small" onClick={() => navigate(`/documents/${item.document.id}?from=${encodeURIComponent(knowledgeBaseId)}`)}>
+          <Button className="table-action-btn" type="text" size="small" onClick={() => navigate(`/documents/${encodeURIComponent(item.document.id)}?from=${encodeURIComponent(knowledgeBaseId)}`)}>
             {t("knowledgeBase.details")}
           </Button>
           {canWriteInFolder(knowledgeBaseId, item.document.folderId ?? "") && (
@@ -498,10 +510,22 @@ export function KbDocumentsTab({
           <Flex justify="space-between" align="center" gap={12} wrap="wrap" className="tab-toolbar">
             <Space size={10}>
               <Typography.Text strong style={{ fontSize: "0.96rem" }}>{t("knowledgeBase.tabs.documents")}</Typography.Text>
-              <span className="kb-count-pill">{items.length}</span>
+              <span className="kb-count-pill">{visibleItems.length}</span>
               {processing && <Tag color="processing">{t("document.processingTag")}</Tag>}
             </Space>
             <Space wrap size={8}>
+              <Input
+                allowClear
+                size="small"
+                className="recessed-input"
+                style={{ width: 200 }}
+                prefix={<SearchOutlined />}
+                placeholder={t("document.searchPlaceholder")}
+                aria-label={t("document.searchPlaceholder")}
+                value={filenameFilter}
+                onChange={(event) => { setFilenameFilter(event.target.value); setSelected([]); }}
+                data-testid="document-search-input"
+              />
               <Select
                 mode="multiple"
                 allowClear
@@ -589,12 +613,12 @@ export function KbDocumentsTab({
           )}
           {documents.isLoading && <LoadingBlock variant="list" />}
           {documents.error && <QueryFallback error={documents.error} retry={() => void refresh()} />}
-          {!documents.isLoading && items.length === 0 && (
+          {!documents.isLoading && visibleItems.length === 0 && (
             filtered
               ? (
                 <EmptyState
                   description={t("knowledgeBase.noMatchDocuments")}
-                  action={() => { setFolderKey(FOLDER_ALL); setTagFilter([]); setSelected([]); }}
+                  action={() => { setFolderKey(FOLDER_ALL); setFilenameFilter(""); setTagFilter([]); setSelected([]); }}
                   actionLabel={t("knowledgeBase.clearFilters", { defaultValue: "清除筛选" })}
                 />
               )
@@ -606,12 +630,12 @@ export function KbDocumentsTab({
                 />
               )
           )}
-          {items.length > 0 && (
+          {visibleItems.length > 0 && (
             <Table<DocumentSummary>
               rowKey={(item) => item.document.id}
               size="middle"
               columns={columns}
-              dataSource={items}
+              dataSource={visibleItems}
               pagination={false}
               scroll={{ x: 640 }}
               tableLayout="fixed"

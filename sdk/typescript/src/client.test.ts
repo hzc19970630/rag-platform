@@ -515,3 +515,129 @@ test("enterprise KB, document upload, folders, tags, federated search, sessions,
   assert.equal(chunks[1]?.choices[0]?.delta.content, "hi [1]");
   assert.equal(chunks[2]?.rag_status, "COMPLETED");
 });
+
+test("RagApiError exposes requestId, traceId and retryAfter from response headers", async () => {
+  const errFetch = (() =>
+    Promise.resolve(
+      Response.json(
+        { error: "rate_limited", message: "too many requests" },
+        {
+          status: 429,
+          headers: {
+            "x-request-id": "req-abc-123",
+            "x-trace-id": "trace-xyz-789",
+            "retry-after": "120",
+          },
+        },
+      ),
+    )) as unknown as typeof fetch;
+
+  await assert.rejects(
+    () => client(errFetch, { maxRetries: 0 }).search({ query: "q", knowledgeBaseId: "kb1" }),
+    (error: unknown) =>
+      error instanceof RagApiError &&
+      error.status === 429 &&
+      error.code === "rate_limited" &&
+      error.requestId === "req-abc-123" &&
+      error.traceId === "trace-xyz-789" &&
+      error.retryAfter === 120,
+  );
+});
+
+test("auto-retry clamps internal Retry-After sleep to 30s without clamping RagApiError.retryAfter", async () => {
+  const recordedDelays: number[] = [];
+  const originalSetTimeout = globalThis.setTimeout;
+  let calls = 0;
+  const retryFetch = (() => {
+    calls++;
+    if (calls === 1) {
+      return Promise.resolve(
+        Response.json({ error: "rate_limited" }, { status: 429, headers: { "retry-after": "120" } }),
+      );
+    }
+    return Promise.resolve(Response.json({ items: [{ id: "kb-clamped" }] }));
+  }) as unknown as typeof fetch;
+
+  globalThis.setTimeout = ((cb: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    recordedDelays.push(ms ?? 0);
+    return originalSetTimeout(cb, 0, ...args);
+  }) as typeof setTimeout;
+  try {
+    const res = await client(retryFetch, { maxRetries: 1 }).listKnowledgeBases();
+    assert.equal(calls, 2);
+    assert.equal(res.items?.[0]?.id, "kb-clamped");
+    assert.deepEqual(recordedDelays, [30_000]);
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+});
+
+test("SSE stream checks content-type case-insensitively and cancels body on invalid content-type", async () => {
+  const upperCtFetch = (() =>
+    Promise.resolve(
+      new Response(sse, { status: 200, headers: { "content-type": "TEXT/EVENT-STREAM; charset=utf-8" } }),
+    )) as unknown as typeof fetch;
+
+  const ok = await client(upperCtFetch).ask({ sessionId: "s1", question: "q", requestId: "req-1" });
+  assert.equal(ok.content, "answer text");
+
+  let bodyCancelled = false;
+  const htmlBody = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      ctrl.enqueue(new TextEncoder().encode("<html>bad gateway</html>"));
+    },
+    cancel() {
+      bodyCancelled = true;
+    },
+  });
+  const htmlFetch = (() =>
+    Promise.resolve(
+      new Response(htmlBody, { status: 200, headers: { "content-type": "text/html" } }),
+    )) as unknown as typeof fetch;
+
+  await assert.rejects(
+    () => client(htmlFetch).ask({ sessionId: "s1", question: "q", requestId: "req-1" }),
+    (error: unknown) => error instanceof RagPlatformError && error.code === "invalid_content_type",
+  );
+  assert.equal(bodyCancelled, true);
+});
+
+test("askStream yields StreamEvents and reconnects on tail_timeout", async () => {
+  let calls = 0;
+  const streamFetch = ((input: RequestInfo | URL) => {
+    calls++;
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.includes("/sessions/s1/messages")) {
+      return Promise.resolve(
+        chunkedSseResponse([
+          'event: delta\ndata: {"request_id":"req-st","sequence":1,"type":"delta","data":{"delta":"Part 1 "}}\n\n',
+          'event: error\ndata: {"request_id":"req-st","sequence":2,"type":"error","data":{"code":"tail_timeout","message":"still running"}}\n\n',
+        ]),
+      );
+    }
+    if (url.includes("/requests/req-st/events?stream=1&after=2")) {
+      return Promise.resolve(
+        chunkedSseResponse([
+          'event: delta\ndata: {"request_id":"req-st","sequence":3,"type":"delta","data":{"delta":"Part 2"}}\n\n',
+          'event: answer\ndata: {"request_id":"req-st","sequence":4,"type":"answer","data":{"content":"Part 1 Part 2","status":"COMPLETED"}}\n\n',
+          'event: complete\ndata: {"request_id":"req-st","sequence":5,"type":"complete","data":{"status":"COMPLETED"}}\n\n',
+        ]),
+      );
+    }
+    return Promise.resolve(Response.json({ error: "not_found" }, { status: 404 }));
+  }) as unknown as typeof fetch;
+
+  const events = [];
+  for await (const ev of client(streamFetch).askStream({
+    sessionId: "s1",
+    question: "hello",
+    requestId: "req-st",
+  })) {
+    events.push(ev);
+  }
+  assert.equal(calls, 2);
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ["delta", "delta", "answer", "complete"],
+  );
+});

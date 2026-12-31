@@ -5099,6 +5099,15 @@ export interface components {
             content: string;
             role: string;
         };
+        OpenAIErrorDetail: {
+            code?: string;
+            message: string;
+            param?: string;
+            type: string;
+        };
+        OpenAIErrorResponse: {
+            error: components["schemas"]["OpenAIErrorDetail"];
+        };
         OpenAIModel: {
             /** Format: int64 */
             created: number;
@@ -5115,6 +5124,7 @@ export interface components {
         OpenAIRAGOptions: {
             include_citations?: boolean;
             knowledge_base_id?: string;
+            persist_session?: boolean;
             session_id?: string;
             session_override?: string;
             tag_ids?: string[];
@@ -5126,6 +5136,23 @@ export interface components {
         };
         OpsMetrics: {
             [key: string]: unknown;
+        };
+        OpsSnapshot: {
+            deadLetters?: {
+                [key: string]: number;
+            };
+            /** Format: int64 */
+            modelErrors24h?: number;
+            /** Format: int64 */
+            outboxBacklog?: number;
+            /** Format: int64 */
+            outboxParked?: number;
+            parseFailureRate?: number;
+            stages?: {
+                [key: string]: {
+                    [key: string]: number;
+                };
+            };
         };
         OutboxEvent: {
             aggregateId?: string;
@@ -6574,6 +6601,96 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description Invalid OpenAI-compatible request */
+        OpenAIBadRequest: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description Resource state conflict */
+        OpenAIConflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description The caller may not access this resource */
+        OpenAIForbidden: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description Request timed out waiting for a downstream dependency */
+        OpenAIGatewayTimeout: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description Unexpected server error */
+        OpenAIInternalError: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description The requested resource was not found */
+        OpenAINotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description Request body exceeds size limit */
+        OpenAIPayloadTooLarge: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description Rate limit or quota exceeded */
+        OpenAITooManyRequests: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description Authentication required or invalid */
+        OpenAIUnauthorized: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
+        /** @description Request was blocked by policy or could not be processed */
+        OpenAIUnprocessableEntity: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["OpenAIErrorResponse"];
+            };
+        };
         /** @description Request body exceeds size limit */
         PayloadTooLarge: {
             headers: {
@@ -6594,6 +6711,15 @@ export interface components {
         };
         /** @description Authentication required or invalid */
         Unauthorized: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description Request was blocked by policy or could not be processed */
+        UnprocessableEntity: {
             headers: {
                 [name: string]: unknown;
             };
@@ -12007,6 +12133,8 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            422: components["responses"]["UnprocessableEntity"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -12746,15 +12874,16 @@ export interface operations {
                     "application/json": components["schemas"]["OpenAIChatCompletionResponse"];
                 };
             };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            413: components["responses"]["PayloadTooLarge"];
-            429: components["responses"]["TooManyRequests"];
-            500: components["responses"]["InternalError"];
-            504: components["responses"]["GatewayTimeout"];
+            400: components["responses"]["OpenAIBadRequest"];
+            401: components["responses"]["OpenAIUnauthorized"];
+            403: components["responses"]["OpenAIForbidden"];
+            404: components["responses"]["OpenAINotFound"];
+            409: components["responses"]["OpenAIConflict"];
+            413: components["responses"]["OpenAIPayloadTooLarge"];
+            422: components["responses"]["OpenAIUnprocessableEntity"];
+            429: components["responses"]["OpenAITooManyRequests"];
+            500: components["responses"]["OpenAIInternalError"];
+            504: components["responses"]["OpenAIGatewayTimeout"];
         };
     };
     get_openai_models: {
@@ -12775,10 +12904,10 @@ export interface operations {
                     "application/json": components["schemas"]["OpenAIModelList"];
                 };
             };
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            429: components["responses"]["TooManyRequests"];
-            500: components["responses"]["InternalError"];
+            401: components["responses"]["OpenAIUnauthorized"];
+            403: components["responses"]["OpenAIForbidden"];
+            429: components["responses"]["OpenAITooManyRequests"];
+            500: components["responses"]["OpenAIInternalError"];
         };
     };
 }

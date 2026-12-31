@@ -1,4 +1,5 @@
 import { ApiError, api, streamGet, streamPost } from "./client";
+import { friendlyStreamIncompleteMessage } from "./errorMessages";
 import type { StreamEvent } from "./types";
 
 export type AnswerStreamPhase = "connecting" | "streaming" | "reconnecting";
@@ -20,6 +21,13 @@ export type AnswerStreamOptions = {
 // the client saw; the server keeps polling until the answer is terminal.
 const defaultReconnectDelays = [250, 500, 1000, 2000, 4000];
 const DEFAULT_MAX_TOTAL_RECONNECTS = 60;
+
+export function jitterDelayMs(baseDelayMs: number, random: () => number = Math.random): number {
+  if (!Number.isFinite(baseDelayMs) || baseDelayMs <= 0) return 0;
+  // Apply ±25% randomized jitter to prevent reconnect thundering herds across clients.
+  const factor = 0.75 + random() * 0.5;
+  return Math.max(0, Math.round(baseDelayMs * factor));
+}
 
 export function cancelAnswerRequest(requestId: string): Promise<void> {
   return api<void>(`/requests/${encodeURIComponent(requestId)}/cancel`, { method: "POST" });
@@ -104,7 +112,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   let totalReconnects = 0;
   while (attempt < delays.length && totalReconnects < maxTotalReconnects) {
     if (options.signal.aborted) throw abortError();
-    const delay = delays[attempt];
+    const delay = jitterDelayMs(delays[attempt]);
     totalReconnects += 1;
     options.onStatus?.("reconnecting");
     await sleep(delay, options.signal);
@@ -135,7 +143,7 @@ export async function streamAnswer(options: AnswerStreamOptions): Promise<void> 
   }
   if (lastError !== undefined) throw lastError;
   if (postError !== undefined) throw postError;
-  throw new Error("answer stream ended before a terminal event");
+  throw new Error(friendlyStreamIncompleteMessage());
 }
 
 function isClientError(cause: unknown): boolean {
@@ -144,7 +152,7 @@ function isClientError(cause: unknown): boolean {
 
 function couldHavePersisted(cause: unknown): boolean {
   if (!(cause instanceof ApiError)) return true;
-  if (cause.status === 502 || cause.status === 504) return true;
+  if (cause.status === 0 || cause.status === 502 || cause.status === 504) return true;
   return cause.status >= 500 && !cause.code;
 }
 
