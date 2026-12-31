@@ -199,3 +199,40 @@ func TestPurgeAuditLogsSkipsTenantUnderActiveLegalHold(t *testing.T) {
 		}
 	}
 }
+
+// Regression test for NEW-P0-4: Purge MUST execute the per-tenant deletion
+// transaction on maintenanceDB (rag_maintenance with BYPASSRLS) rather than the
+// runtime db handle (rag_app) so migration 0066/0068 accepts retention purges
+// in TENANT_RLS_MODE=enforce.
+func TestPurgeAuditLogsUsesMaintenanceDBForPerTenantDelete(t *testing.T) {
+	maintDB := openAuthzDB(t)
+	appDB := openAuthzDB(t) // distinct empty DB representing non-privileged runtime pool
+	if err := maintDB.AutoMigrate(&models.AuditChainHead{}, &models.AuditChainCheckpoint{}); err != nil {
+		t.Fatalf("migrate maint audit tables: %v", err)
+	}
+	old := time.Now().UTC().Add(-48 * time.Hour)
+	if err := maintDB.Create(&models.AuditLog{
+		TenantID: "tenant-maint", ActorID: "u1", Action: "read", ResourceType: "doc", ResourceID: "d1", Allowed: true, CreatedAt: old,
+	}).Error; err != nil {
+		t.Fatalf("seed maint audit log: %v", err)
+	}
+
+	store := NewPostgresAuditStore(appDB)
+	store.SetMaintenanceDB(maintDB)
+	service := &Service{auditStore: store}
+
+	purged, err := service.PurgeAuditLogs(context.Background(), time.Now().UTC().Add(-24*time.Hour), 100)
+	if err != nil {
+		t.Fatalf("PurgeAuditLogs via maintenanceDB: %v", err)
+	}
+	if purged != 1 {
+		t.Fatalf("purged = %d, want 1", purged)
+	}
+	var remaining int64
+	if err := maintDB.Model(&models.AuditLog{}).Where("tenant_id = ?", "tenant-maint").Count(&remaining).Error; err != nil {
+		t.Fatalf("count remaining: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("remaining audit logs on maintDB = %d, want 0", remaining)
+	}
+}

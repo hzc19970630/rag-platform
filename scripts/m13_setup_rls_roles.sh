@@ -52,6 +52,35 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO rag_app, rag_maintenanc
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO rag_app, rag_maintenance;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO rag_app, rag_maintenance;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO rag_app, rag_maintenance;
+
+-- Least-privilege revocations for rag_app: never allow the runtime role to
+-- delete global non-RLS tables (which would cascade-delete audit trails) or
+-- mutate/forge append-only audit logs and retention checkpoints.
+DO $$
+BEGIN
+    IF to_regclass('public.tenants') IS NOT NULL THEN
+        REVOKE DELETE, TRUNCATE ON TABLE public.tenants FROM rag_app;
+    END IF;
+    IF to_regclass('public.users') IS NOT NULL THEN
+        REVOKE DELETE, TRUNCATE ON TABLE public.users FROM rag_app;
+    END IF;
+    IF to_regclass('public.platform_settings') IS NOT NULL THEN
+        REVOKE DELETE, TRUNCATE ON TABLE public.platform_settings FROM rag_app;
+    END IF;
+    IF to_regclass('public.seed_runs') IS NOT NULL THEN
+        REVOKE DELETE, TRUNCATE ON TABLE public.seed_runs FROM rag_app;
+    END IF;
+    IF to_regclass('public.audit_logs') IS NOT NULL THEN
+        REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_logs FROM rag_app;
+    END IF;
+    IF to_regclass('public.audit_chain_heads') IS NOT NULL THEN
+        REVOKE DELETE, TRUNCATE ON TABLE public.audit_chain_heads FROM rag_app;
+    END IF;
+    IF to_regclass('public.audit_chain_checkpoints') IS NOT NULL THEN
+        REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.audit_chain_checkpoints FROM rag_app;
+    END IF;
+END
+$$;
 SQL
 
 echo "RLS roles ready: rag_app (NOBYPASSRLS), rag_maintenance (BYPASSRLS)"

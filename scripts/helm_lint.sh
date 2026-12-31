@@ -64,8 +64,17 @@ run_helm template rag-inline-secret "${CHART_DIR}" \
   --set bundledDependencies.enabled=false \
   --set app.redis.addr=valkey:6379 \
   --set app.s3.endpoint=minio:9000 \
-  --set secrets.create=true > "${tmp_dir}/inline-secret.yaml"
+  --set secrets.create=true \
+  --set hooks.seed.enabled=true > "${tmp_dir}/inline-secret.yaml"
 run_kubeconform < "${tmp_dir}/inline-secret.yaml"
+
+run_helm template rag-bundled-noseed "${CHART_DIR}" \
+  --set app.env=development \
+  --set app.tenantRlsMode=enforce \
+  --set bundledDependencies.enabled=true \
+  --set secrets.create=true \
+  --set hooks.seed.enabled=false > "${tmp_dir}/bundled-noseed.yaml"
+run_kubeconform < "${tmp_dir}/bundled-noseed.yaml"
 
 echo "== 3. negative fail-fast guards (production must fail without existingSecret or enforce RLS)"
 if run_helm template rag-bad-secret "${CHART_DIR}" >/dev/null 2>&1; then
@@ -91,13 +100,14 @@ py_tmp_dir="${tmp_dir}"
 if command -v cygpath >/dev/null 2>&1; then
   py_tmp_dir="$(cygpath -m "${tmp_dir}")"
 fi
-"${PYTHON_BIN}" - "${py_tmp_dir}/prod.yaml" "${py_tmp_dir}/airgap.yaml" "${py_tmp_dir}/bundled.yaml" "${py_tmp_dir}/inline-secret.yaml" <<'PY'
+"${PYTHON_BIN}" - "${py_tmp_dir}/prod.yaml" "${py_tmp_dir}/airgap.yaml" "${py_tmp_dir}/bundled.yaml" "${py_tmp_dir}/inline-secret.yaml" "${py_tmp_dir}/bundled-noseed.yaml" <<'PY'
 import re, sys
 
 prod_raw = open(sys.argv[1], encoding="utf-8").read()
 airgap_raw = open(sys.argv[2], encoding="utf-8").read()
 bundled_raw = open(sys.argv[3], encoding="utf-8").read()
 inline_secret_raw = open(sys.argv[4], encoding="utf-8").read()
+bundled_noseed_raw = open(sys.argv[5], encoding="utf-8").read()
 
 docs = [d.strip() for d in re.split(r"(?m)^---\s*$", prod_raw) if d.strip()]
 
@@ -172,12 +182,18 @@ assert '$(POD_IP):9091' in worker_dep
 assert "path: /readyz" in worker_dep and "path: /healthz" in worker_dep
 assert "podAntiAffinity:" in worker_dep, "prod worker must configure podAntiAffinity"
 
-# 5) migrate hook passes SEARCH_BACKEND & MIGRATE_LOCK_TIMEOUT_SECONDS, PDBs, HPAs, Ingress SSE annotations, monitoring CRDs
+# 5) migrate hook binds dedicated pre-install hook ServiceAccount (avoiding missing-SA install deadlock),
+#    passes SEARCH_BACKEND & MIGRATE_LOCK_TIMEOUT_SECONDS, PDBs, HPAs, Ingress SSE annotations, monitoring CRDs
+hook_sa = find_doc("ServiceAccount", "-hook")
+assert '"pre-install,pre-upgrade"' in hook_sa and '"-20"' in hook_sa, f"hook ServiceAccount missing pre-install hook weight -20\n{hook_sa}"
+assert "automountServiceAccountToken: false" in hook_sa
 migrate_job = find_doc("Job", "-migrate")
 assert '"pre-install,pre-upgrade"' in migrate_job
 assert '"-10"' in migrate_job
+assert "serviceAccountName: rag-prod-rag-platform-hook" in migrate_job, f"prod migrate Job must bind hook ServiceAccount\n{migrate_job}"
 assert "name: SEARCH_BACKEND" in migrate_job, "migrate Job must pass SEARCH_BACKEND"
 assert "name: MIGRATE_LOCK_TIMEOUT_SECONDS" in migrate_job, "migrate Job must pass MIGRATE_LOCK_TIMEOUT_SECONDS"
+assert "wait-db-migrate" not in api_dep and "wait-db-migrate" not in worker_dep, "prod profile should use pre-install migrate Job, not initContainer"
 
 for comp in ("-api", "-worker", "-docreader", "-tablehouse"):
     find_doc("PodDisruptionBudget", comp)
@@ -199,12 +215,25 @@ assert "valkey/valkey:8.1-alpine@sha256:" in bundled_raw
 assert "wait-db-migrate" in bundled_raw
 assert 'MCP_REMOTE_STATELESS: "true"' in bundled_raw, "default values.yaml must set app.mcp.remoteStateless=true"
 
-# 8) Non-bundled secrets.create=true uses post-install,pre-upgrade migrate hook so Secret exists first
+# 8) Non-bundled secrets.create=true uses post-install,pre-upgrade on BOTH migrate and seed Jobs
+#    and attaches wait-db-migrate initContainers so api/worker never race ahead of schema creation.
 inline_docs = [d.strip() for d in re.split(r"(?m)^---\s*$", inline_secret_raw) if d.strip()]
 inline_migrate = [d for d in inline_docs if re.search(r"(?m)^kind:\s*Job\s*$", d) and "-migrate" in d]
 assert inline_migrate and '"post-install,pre-upgrade"' in inline_migrate[0], (
     f"non-bundled secrets.create=true migrate Job must use post-install,pre-upgrade\n{inline_migrate}"
 )
+inline_seed = [d for d in inline_docs if re.search(r"(?m)^kind:\s*Job\s*$", d) and "-seed" in d]
+assert inline_seed and '"post-install,pre-upgrade"' in inline_seed[0], (
+    f"non-bundled secrets.create=true seed Job must use post-install,pre-upgrade\n{inline_seed}"
+)
+inline_api = [d for d in inline_docs if re.search(r"(?m)^kind:\s*Deployment\s*$", d) and "-api" in d]
+inline_worker = [d for d in inline_docs if re.search(r"(?m)^kind:\s*Deployment\s*$", d) and "-worker" in d]
+assert inline_api and "wait-db-migrate" in inline_api[0], "inline-secret api Deployment must run wait-db-migrate initContainer"
+assert inline_worker and "wait-db-migrate" in inline_worker[0], "inline-secret worker Deployment must run wait-db-migrate initContainer"
+
+# 9) Bundled profile respects hooks.seed.enabled=false in wait-db-migrate initContainer
+assert "wait-db-migrate" in bundled_noseed_raw and "/usr/local/bin/migrate" in bundled_noseed_raw
+assert "/usr/local/bin/seed" not in bundled_noseed_raw, "hooks.seed.enabled=false must NOT invoke /usr/local/bin/seed in initContainer"
 print("All Helm security & contract invariants verified")
 PY
 

@@ -1,4 +1,8 @@
 {{- if and .Values.hooks.seed.enabled (not .Values.bundledDependencies.enabled) }}
+{{- $hookEvents := "pre-install,pre-upgrade" -}}
+{{- if and .Values.secrets.create (not .Values.secrets.existingSecret) -}}
+  {{- $hookEvents = "post-install,pre-upgrade" -}}
+{{- end -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -6,7 +10,7 @@ metadata:
   labels:
     {{- include "rag-platform.componentLabels" (dict "root" . "component" "seed") | nindent 4 }}
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook": {{ $hookEvents | quote }}
     "helm.sh/hook-weight": "0"
     "helm.sh/hook-delete-policy": before-hook-creation
 spec:
@@ -19,7 +23,7 @@ spec:
         {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "seed") | nindent 8 }}
     spec:
       restartPolicy: OnFailure
-      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      serviceAccountName: {{ include "rag-platform.hookServiceAccountName" . }}
       automountServiceAccountToken: false
       {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
       securityContext:

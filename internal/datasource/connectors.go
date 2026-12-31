@@ -213,9 +213,14 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 			updates["next_sync_at"] = &next
 		}
 	}
-	var aclChanged bool
+	var (
+		aclChanged        bool
+		sourceACLResyncID []string
+	)
 	now := time.Now().UTC()
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		aclChanged = false
+		sourceACLResyncID = nil
 		if revokeManagedFolderACLs || clearSourceItemACLs {
 			var active int64
 			if err := tenantdb.MustScoped(tx, principal.TenantID).
@@ -244,13 +249,14 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 			}
 		}
 		if clearSourceItemACLs {
-			cleared, clearErr := clearConnectorSourceACLsTx(tx, principal.TenantID, connector.ID, now)
+			cleared, docIDs, clearErr := clearConnectorSourceACLsTx(tx, principal.TenantID, connector.ID, now)
 			if clearErr != nil {
 				return clearErr
 			}
 			if cleared {
 				aclChanged = true
 			}
+			sourceACLResyncID = docIDs
 		}
 		return nil
 	}); err != nil {
@@ -270,14 +276,40 @@ func (s *ConnectorManager) Update(ctx context.Context, principal authz.Principal
 				"error", bumpErr)
 		}
 	}
-	if err := s.audit(ctx, principal, "write", connector.ID, "connector_updated"); err != nil {
-		return ConnectorView{}, err
+	auditErr := s.audit(ctx, principal, "write", connector.ID, "connector_updated")
+	var updated models.Connector
+	var loadErr error
+	if auditErr == nil {
+		updated, loadErr = s.loadConnector(ctx, principal.TenantID, connector.ID)
 	}
-	connector, err = s.loadConnector(ctx, principal.TenantID, connector.ID)
-	if err != nil {
-		return ConnectorView{}, err
+	if len(sourceACLResyncID) > 0 && s.ingestion != nil {
+		// NEW-P0-6: Refresh external search indexes (OpenSearch) so cleared
+		// source_acl_enforced / allowed_principals take effect immediately
+		// rather than permanently locking out documents in OpenSearch.
+		// Detach request cancellation with a bounded timeout so client
+		// disconnects after DB commit cannot strand OpenSearch state, and run
+		// after audit/load so slow external index I/O cannot drop the audit log.
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		for idx, docID := range sourceACLResyncID {
+			if syncCtx.Err() != nil {
+				slog.Warn("datasource connector source-acl index resync timed out",
+					"tenant_id", principal.TenantID,
+					"connector_id", connector.ID,
+					"remaining", len(sourceACLResyncID)-idx,
+					"error", syncCtx.Err())
+				break
+			}
+			s.ingestion.SyncDocumentIndex(syncCtx, principal.TenantID, docID)
+		}
 	}
-	return connectorView(connector), nil
+	if auditErr != nil {
+		return ConnectorView{}, auditErr
+	}
+	if loadErr != nil {
+		return ConnectorView{}, loadErr
+	}
+	return connectorView(updated), nil
 }
 
 func (s *ConnectorManager) Delete(ctx context.Context, principal authz.Principal, connectorID string) error {

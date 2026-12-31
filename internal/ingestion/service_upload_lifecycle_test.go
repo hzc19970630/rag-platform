@@ -103,6 +103,14 @@ func TestUploadCreatesVersionPipelineAndOutbox(t *testing.T) {
 
 func TestUploadSupersedesTheCurrentVersion(t *testing.T) {
 	service, db, _ := newReparseFixture(t)
+	// When the existing document is still STORED (not yet published), a newer
+	// upload supersedes the unfinished version immediately.
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Update("status", StatusStored).Error; err != nil {
+		t.Fatalf("set doc STORED: %v", err)
+	}
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", "ver-1").Update("status", StatusStored).Error; err != nil {
+		t.Fatalf("set ver-1 STORED: %v", err)
+	}
 	result, err := service.Upload(context.Background(), ownerPrincipal(), UploadInput{
 		KnowledgeBaseID: "kb-a", DocumentID: "doc-a", Filename: "doc.txt", MimeType: "text/plain", Content: []byte("second version"),
 	})

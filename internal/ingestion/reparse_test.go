@@ -141,8 +141,8 @@ func TestRebuildTablesStartsParse(t *testing.T) {
 }
 
 // A completed rebuild must not block the next one: unlike Reparse, the rebuild
-// endpoint exists to retry a finished sheet, so it reuses the target version
-// but starts a fresh run. While a run is still active it is coalesced.
+// endpoint exists to retry a finished sheet, so each completed rebuild allows a
+// fresh shadow candidate version + run while coalescing active in-flight runs.
 func TestRebuildTablesRestartsAfterCompletion(t *testing.T) {
 	service, db, _ := newReparseFixture(t)
 	principal := authz.Principal{SubjectID: "user-a", TenantID: "tenant-a", CredentialType: "session"}
@@ -155,8 +155,8 @@ func TestRebuildTablesRestartsAfterCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("active rebuild: %v", err)
 	}
-	if active.Pipeline.ID != first.Pipeline.ID {
-		t.Fatalf("active rebuild created a second run: %s vs %s", active.Pipeline.ID, first.Pipeline.ID)
+	if active.Pipeline.ID != first.Pipeline.ID || active.Version.ID != first.Version.ID {
+		t.Fatalf("active rebuild created a second run: %s/%s vs %s/%s", active.Pipeline.ID, active.Version.ID, first.Pipeline.ID, first.Version.ID)
 	}
 	if err := db.Model(&models.PipelineRun{}).Where("id = ?", first.Pipeline.ID).Update("status", StatusEvidenceReady).Error; err != nil {
 		t.Fatalf("finish pipeline: %v", err)
@@ -164,7 +164,9 @@ func TestRebuildTablesRestartsAfterCompletion(t *testing.T) {
 	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", first.Version.ID).Update("status", StatusEvidenceReady).Error; err != nil {
 		t.Fatalf("finish version: %v", err)
 	}
-	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Update("status", StatusEvidenceReady).Error; err != nil {
+	if err := db.Model(&models.Document{}).Where("id = ?", "doc-a").Updates(map[string]any{
+		"status": StatusEvidenceReady, "latest_version_id": first.Version.ID,
+	}).Error; err != nil {
 		t.Fatalf("finish document: %v", err)
 	}
 	second, err := service.RebuildTables(ctx, principal, "doc-a")
@@ -174,15 +176,15 @@ func TestRebuildTablesRestartsAfterCompletion(t *testing.T) {
 	if second.Pipeline.ID == first.Pipeline.ID {
 		t.Fatalf("completed rebuild was reused instead of restarted")
 	}
-	if second.Version.ID != first.Version.ID {
-		t.Fatalf("rebuild changed the target version: %s vs %s", second.Version.ID, first.Version.ID)
+	if second.Version.ID == first.Version.ID {
+		t.Fatalf("zero-downtime rebuild must allocate a fresh candidate version instead of mutating live version %s in place", first.Version.ID)
 	}
-	var old models.PipelineRun
-	if err := db.First(&old, "id = ?", first.Pipeline.ID).Error; err != nil {
-		t.Fatalf("reload old pipeline: %v", err)
+	var doc models.Document
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc: %v", err)
 	}
-	if old.Status != StatusCancelled {
-		t.Fatalf("old pipeline status = %s, want CANCELLED", old.Status)
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != first.Version.ID {
+		t.Fatalf("live document blacked out during second rebuild: status=%s latest=%s want %s", doc.Status, doc.LatestVersionID, first.Version.ID)
 	}
 }
 
@@ -531,8 +533,15 @@ func TestReparseVersionRejectsConcurrentNewerVersion(t *testing.T) {
 	if err := db.First(&reloaded, "id = ?", "doc-a").Error; err != nil {
 		t.Fatalf("reload doc: %v", err)
 	}
-	if reloaded.LatestVersionID != newerVersionID {
-		t.Fatalf("LatestVersionID = %s, want untouched newer version %s", reloaded.LatestVersionID, newerVersionID)
+	if reloaded.Status != StatusEvidenceReady || reloaded.LatestVersionID != "ver-1" {
+		t.Fatalf("live version must stay active during shadow upload: status=%s latest=%s", reloaded.Status, reloaded.LatestVersionID)
+	}
+	var newerVer models.DocumentVersion
+	if err := db.First(&newerVer, "id = ?", newerVersionID).Error; err != nil {
+		t.Fatalf("reload newer shadow version: %v", err)
+	}
+	if newerVer.Status != StatusStored {
+		t.Fatalf("newer shadow upload version status = %s, want STORED (untouched by rejected Reparse)", newerVer.Status)
 	}
 }
 
@@ -679,5 +688,241 @@ func TestReparseKeepsPreviousVersionSearchableUntilCutoverOrOnFailure(t *testing
 	}
 	if oldVer.Status != StatusCancelled || oldVer.ErrorCode != "superseded" {
 		t.Fatalf("old version not superseded after cutover: status=%s code=%s", oldVer.Status, oldVer.ErrorCode)
+	}
+}
+
+// NEW-P0-5 Regression: RebuildTables on an EVIDENCE_READY document must build
+// a shadow candidate version so live chunks, EvidencePackage, and Parquet remain
+// queryable throughout rebuild and on failure, cutting over atomically at StageIndex.
+func TestRebuildTablesKeepsPreviousVersionAndTablesLiveUntilCutoverOrOnFailure(t *testing.T) {
+	service, db, objects := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	now := time.Now().UTC()
+	if err := db.Create(&models.Chunk{
+		ID: "chunk-tbl-live", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", Ordinal: 0, Content: "live table summary",
+		ContentHash: "h-tbl-live", Status: StatusEvidenceReady, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed live chunk: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-tbl-live", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", ContentHash: "h-tbl-live", ACLVersion: 1,
+		Status: StatusEvidenceReady, PackageJSON: "{}", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed live package: %v", err)
+	}
+
+	rebuilt, err := service.RebuildTables(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("RebuildTables: %v", err)
+	}
+	if rebuilt.Version.ID == "ver-1" {
+		t.Fatalf("RebuildTables reused live version ver-1 in place (would wipe live Parquet/chunks)")
+	}
+
+	// 1. Live version and chunks stay EVIDENCE_READY while rebuild runs.
+	var doc models.Document
+	var liveVer models.DocumentVersion
+	var liveChunk models.Chunk
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("load doc: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != "ver-1" {
+		t.Fatalf("RebuildTables blacked out live doc: status=%s latest=%s", doc.Status, doc.LatestVersionID)
+	}
+	if err := db.First(&liveVer, "id = ?", "ver-1").Error; err != nil {
+		t.Fatalf("load live ver: %v", err)
+	}
+	if liveVer.Status != StatusEvidenceReady {
+		t.Fatalf("live version superseded prematurely during rebuild: status=%s", liveVer.Status)
+	}
+	if err := db.First(&liveChunk, "id = ?", "chunk-tbl-live").Error; err != nil {
+		t.Fatalf("load live chunk: %v", err)
+	}
+	if liveChunk.Status != StatusEvidenceReady {
+		t.Fatalf("live chunk marked stale prematurely during rebuild: status=%s", liveChunk.Status)
+	}
+
+	// 2. If rebuild fails, live version remains untouched and queryable.
+	if err := failStageRecords(db, Task{
+		Envelope: Envelope{
+			TenantID: "tenant-a", PipelineRunID: rebuilt.Pipeline.ID,
+			DocumentVersionID: rebuilt.Version.ID, IdempotencyKey: rebuilt.Stages[0].IdempotencyKey,
+		},
+	}, "tablehouse_error", "simulated rebuild failure", now); err != nil {
+		t.Fatalf("failStageRecords: %v", err)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc after rebuild failure: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != "ver-1" {
+		t.Fatalf("failed rebuild broke live doc: status=%s latest=%s", doc.Status, doc.LatestVersionID)
+	}
+
+	// 3. Subsequent rebuild succeeds and cuts over atomically at StageIndex.
+	rebuilt2, err := service.RebuildTables(ctx, principal, "doc-a")
+	if err != nil {
+		t.Fatalf("second RebuildTables: %v", err)
+	}
+	if err := db.Create(&models.Chunk{
+		ID: "tbl-cand-p", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: rebuilt2.Version.ID, Ordinal: 0, Content: "rebuilt table",
+		ContentHash: "h-r-p", Status: StatusParent, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed parent chunk: %v", err)
+	}
+	if err := db.Create(&models.Chunk{
+		ID: "tbl-cand-c", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: rebuilt2.Version.ID, ParentID: "tbl-cand-p", Ordinal: 0, Content: "rebuilt table",
+		ContentHash: "h-r-c", Status: StatusEmbedded, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed child chunk: %v", err)
+	}
+	worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
+	if err := worker.index(ctx, Task{
+		Stage: StageIndex,
+		Envelope: Envelope{
+			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: rebuilt2.Version.ID, PipelineRunID: rebuilt2.Pipeline.ID,
+			IdempotencyKey: rebuilt2.Pipeline.ID + ":" + StageIndex,
+		},
+	}); err != nil {
+		t.Fatalf("rebuild StageIndex cutover: %v", err)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc after rebuild cutover: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != rebuilt2.Version.ID {
+		t.Fatalf("StageIndex failed to cut over rebuilt version: status=%s latest=%s want %s", doc.Status, doc.LatestVersionID, rebuilt2.Version.ID)
+	}
+	if err := db.First(&liveVer, "id = ?", "ver-1").Error; err != nil {
+		t.Fatalf("reload old ver: %v", err)
+	}
+	if liveVer.Status != StatusCancelled {
+		t.Fatalf("old ver status after rebuild cutover = %s, want CANCELLED", liveVer.Status)
+	}
+}
+
+// NEW-P0-5 Regression: Uploading a new version of an EVIDENCE_READY document
+// must keep the live version and its chunks searchable during processing and on
+// failure, cancel superseded in-flight shadow uploads on rapid updates, and cut
+// over atomically at StageIndex.
+func TestUploadNewVersionKeepsPreviousVersionLiveUntilCutoverOrOnFailure(t *testing.T) {
+	service, db, objects := newReparseFixture(t)
+	ctx := context.Background()
+	principal := ownerPrincipal()
+
+	now := time.Now().UTC()
+	if err := db.Create(&models.Chunk{
+		ID: "chunk-up-live", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", Ordinal: 0, Content: "v1 searchable text",
+		ContentHash: "h-up-live", Status: StatusEvidenceReady, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed live chunk: %v", err)
+	}
+	if err := db.Create(&models.EvidencePackage{
+		ID: "pkg-up-live", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: "ver-1", ContentHash: "h-up-live", ACLVersion: 1,
+		Status: StatusEvidenceReady, PackageJSON: "{}", CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed live package: %v", err)
+	}
+
+	v2, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", DocumentID: "doc-a", Filename: "doc.txt",
+		MimeType: "text/plain", Content: []byte("v2 replacement content"),
+	})
+	if err != nil {
+		t.Fatalf("upload v2: %v", err)
+	}
+
+	// 1. Live v1 remains EVIDENCE_READY and searchable while v2 is processing.
+	var doc models.Document
+	var v1 models.DocumentVersion
+	var liveChunk models.Chunk
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("load doc: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != "ver-1" {
+		t.Fatalf("new-version upload blacked out live doc: status=%s latest=%s", doc.Status, doc.LatestVersionID)
+	}
+	if err := db.First(&v1, "id = ?", "ver-1").Error; err != nil {
+		t.Fatalf("load v1: %v", err)
+	}
+	if v1.Status != StatusEvidenceReady {
+		t.Fatalf("v1 superseded prematurely: status=%s", v1.Status)
+	}
+	if err := db.First(&liveChunk, "id = ?", "chunk-up-live").Error; err != nil {
+		t.Fatalf("load live chunk: %v", err)
+	}
+	if liveChunk.Status != StatusEvidenceReady {
+		t.Fatalf("v1 chunk marked stale prematurely: status=%s", liveChunk.Status)
+	}
+
+	// 2. Rapidly uploading v3 (with a new filename & MIME type) cancels
+	// in-flight shadow v2 without disturbing live v1's content or metadata.
+	v3, err := service.Upload(ctx, principal, UploadInput{
+		KnowledgeBaseID: "kb-a", DocumentID: "doc-a", Filename: "doc-v3.md",
+		MimeType: "text/markdown", Content: []byte("# v3 replacement content"),
+	})
+	if err != nil {
+		t.Fatalf("upload v3: %v", err)
+	}
+	var v2Row models.DocumentVersion
+	if err := db.First(&v2Row, "id = ?", v2.Version.ID).Error; err != nil {
+		t.Fatalf("load v2: %v", err)
+	}
+	if v2Row.Status != StatusCancelled {
+		t.Fatalf("superseded in-flight shadow v2 status = %s, want CANCELLED", v2Row.Status)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc after v3: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != "ver-1" || doc.Filename != "doc.txt" || doc.MimeType != "text/plain" {
+		t.Fatalf("v3 upload disturbed live v1 before cutover: status=%s latest=%s filename=%s mime=%s", doc.Status, doc.LatestVersionID, doc.Filename, doc.MimeType)
+	}
+
+	// 3. StageIndex on v3 atomically switches LatestVersionID, filename,
+	// mime_type, and supersedes v1.
+	if err := db.Create(&models.Chunk{
+		ID: "v3-p", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: v3.Version.ID, Ordinal: 0, Content: "v3 content",
+		ContentHash: "h-v3-p", Status: StatusParent, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed v3 parent: %v", err)
+	}
+	if err := db.Create(&models.Chunk{
+		ID: "v3-c", TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+		DocumentVersionID: v3.Version.ID, ParentID: "v3-p", Ordinal: 0, Content: "v3 content",
+		ContentHash: "h-v3-c", Status: StatusEmbedded, CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("seed v3 child: %v", err)
+	}
+	worker := NewPipelineWorker(db, objects, nil, nil, &recordingIndexWriter{}, nil, 0)
+	if err := worker.index(ctx, Task{
+		Stage: StageIndex,
+		Envelope: Envelope{
+			SchemaVersion: SchemaTask, TenantID: "tenant-a", KnowledgeBaseID: "kb-a",
+			DocumentID: "doc-a", DocumentVersionID: v3.Version.ID, PipelineRunID: v3.Pipeline.ID,
+			IdempotencyKey: v3.Pipeline.ID + ":" + StageIndex,
+		},
+	}); err != nil {
+		t.Fatalf("v3 StageIndex cutover: %v", err)
+	}
+	if err := db.First(&doc, "id = ?", "doc-a").Error; err != nil {
+		t.Fatalf("reload doc after v3 cutover: %v", err)
+	}
+	if doc.Status != StatusEvidenceReady || doc.LatestVersionID != v3.Version.ID || doc.Filename != "doc-v3.md" || doc.MimeType != "text/markdown" {
+		t.Fatalf("v3 StageIndex failed cutover: status=%s latest=%s filename=%s mime=%s want %s/doc-v3.md/text/markdown",
+			doc.Status, doc.LatestVersionID, doc.Filename, doc.MimeType, v3.Version.ID)
+	}
+	if err := db.First(&v1, "id = ?", "ver-1").Error; err != nil {
+		t.Fatalf("reload v1 after cutover: %v", err)
+	}
+	if v1.Status != StatusCancelled || v1.ErrorCode != "superseded" {
+		t.Fatalf("v1 not superseded after v3 cutover: status=%s code=%s", v1.Status, v1.ErrorCode)
 	}
 }

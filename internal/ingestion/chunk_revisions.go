@@ -405,11 +405,15 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 	txWriter, hasTxWriter := s.index.(TxEmbeddingWriter)
 	now := time.Now().UTC()
 	var (
-		updatedChunk models.Chunk
-		auditReason  string
-		noOp         bool
+		updatedChunk  models.Chunk
+		auditReason   string
+		noOp          bool
+		blockedHold   *LegalHoldMatch
+		blockedDoc    models.Document
+		blockedAction string
 	)
 	if err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		blockedHold = nil
 		doc, lockErr := lockDocumentForUpdate(tx, principal.TenantID, target.document.ID)
 		if lockErr != nil {
 			if errors.Is(lockErr, gorm.ErrRecordNotFound) {
@@ -420,14 +424,22 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 		if doc.DeletedAt != nil {
 			return apperror.ErrNotFound
 		}
-		// Re-check legal hold inside the transaction to close the TOCTOU window
-		// across external embedding HTTP I/O.
+		// Re-check legal hold read-only inside tx (reusing tx connection) to
+		// close the TOCTOU window across external embedding HTTP I/O, deferring
+		// blocked-deletion audit logging until after InTx releases tx.
 		holdAction := "activate_chunk_revision"
 		if spec.appendNew {
 			holdAction = "edit_chunk"
 		}
-		if err := s.ensureNotUnderLegalHoldWithVersions(ctx, doc, []string{target.version.ID}, principal.SubjectID, holdAction, principal.RequestID, principal.IPAddress, principal.UserAgent, "api"); err != nil {
-			return err
+		match, holdErr := s.checkLegalHoldTx(tenantdb.WithTx(ctx, tx), doc, []string{target.version.ID})
+		if holdErr != nil {
+			return holdErr
+		}
+		if match != nil {
+			blockedHold = match
+			blockedDoc = doc
+			blockedAction = holdAction
+			return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
 		}
 		lockedVersion, writable, err := lockVersionForWrite(tx, principal.TenantID, target.version.ID)
 		if err != nil {
@@ -564,6 +576,9 @@ func (s *Service) commitChunkMutation(ctx context.Context, principal authz.Princ
 			UserAgent:    principal.UserAgent,
 		}).Error
 	}); err != nil {
+		if blockedHold != nil {
+			s.RecordLegalHoldBlocked(ctx, blockedDoc, blockedHold, principal.SubjectID, blockedAction, principal.RequestID, principal.IPAddress, principal.UserAgent, "api")
+		}
 		return ChunkView{}, err
 	}
 	if noOp {

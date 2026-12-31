@@ -284,7 +284,14 @@ func (s *Service) requeueStaleStages(ctx context.Context, base *gorm.DB, tenantI
 			}
 			return requeued, cancelled, fmt.Errorf("load stage document: %w", err)
 		}
-		isShadowReparseCandidate := document.Status == StatusEvidenceReady && document.LatestVersionID != version.ID && version.Status != StatusCancelled && version.Status != StatusFailed && version.Status != StatusEvidenceReady
+		isShadowReparseCandidate := false
+		if document.Status == StatusEvidenceReady && document.LatestVersionID != "" && document.LatestVersionID != version.ID &&
+			version.Status != StatusCancelled && version.Status != StatusFailed && version.Status != StatusEvidenceReady {
+			var currentLatest models.DocumentVersion
+			if err := tenantdb.MustScoped(base.WithContext(ctx), pipeline.TenantID).Select("id, version").First(&currentLatest, "id = ?", document.LatestVersionID).Error; err == nil {
+				isShadowReparseCandidate = version.Version > currentLatest.Version
+			}
+		}
 		if document.DeletedAt != nil || version.Status == StatusCancelled || (document.LatestVersionID != version.ID && !isShadowReparseCandidate) {
 			if err := tenantdb.InTx(ctx, s.db, pipeline.TenantID, func(tx *gorm.DB) error {
 				if err := cancelStages(tx, pipeline.ID, "superseded"); err != nil {

@@ -68,8 +68,9 @@ app:
   httpReadTimeoutSeconds: 900
   httpRequestTimeoutSeconds: 60
   # Sized so max HPA replicas (api=8*(8 app + 8 maint) + worker=8*(8 app + 6 maint) = 240)
-  # stay safely below PostgreSQL's default max_connections=300 with 60 connections headroom
-  # for migrate-job, rolling-update surge pods, and superuser/monitoring sessions.
+  # stay safely below our HA PostgreSQL baseline max_connections=300 (note: upstream
+  # PostgreSQL defaults to 100 — ensure max_connections >= 300 in production) with 60
+  # connections headroom for migrate-job, rolling-update surge pods, and monitoring sessions.
   databaseMaxOpenConns: 8
   databaseMaxIdleConns: 4
   databaseConnMaxLifetimeSeconds: 1800

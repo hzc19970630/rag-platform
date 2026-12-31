@@ -45,17 +45,89 @@ func (s *Service) Delete(ctx context.Context, principal authz.Principal, documen
 // binding before calling this, and the document lifecycle itself is identical to
 // a user delete so a late ingestion task cannot publish deleted content.
 func (s *Service) TombstoneExternal(ctx context.Context, tenantID, documentID, actorID string) error {
-	var document models.Document
-	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id = ?", documentID).First(&document).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil
+	var (
+		doc         *models.Document
+		blockedDoc  models.Document
+		blockedHold *LegalHoldMatch
+	)
+	if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		doc = nil
+		blockedHold = nil
+		var err error
+		doc, blockedHold, err = s.TombstoneExternalTx(tx, ctx, tenantID, documentID, actorID)
+		if blockedHold != nil && doc != nil {
+			blockedDoc = *doc
 		}
-		return fmt.Errorf("load connector document: %w", err)
-	}
-	if err := s.ensureNotUnderLegalHold(ctx, document, actorID, "delete", "", "", "", "connector"); err != nil {
+		return err
+	}); err != nil {
+		if blockedHold != nil {
+			s.RecordLegalHoldBlocked(ctx, blockedDoc, blockedHold, actorID, "delete", "", "", "", "connector")
+		}
 		return err
 	}
-	return s.softDelete(ctx, document, actorID)
+	return s.FinalizeTombstone(ctx, doc)
+}
+
+// TombstoneExternalTx performs ONLY the database-side soft-delete and read-only
+// legal-hold check inside the caller's tenant-scoped transaction, deferring
+// external search index deletion, projection invalidation, and blocked-deletion
+// audit logging until after the transaction finishes so a rolled-back tx never
+// split-brains OpenSearch or deadlocks a saturated DB connection pool.
+func (s *Service) TombstoneExternalTx(tx *gorm.DB, ctx context.Context, tenantID, documentID, actorID string) (*models.Document, *LegalHoldMatch, error) {
+	var document models.Document
+	if err := tenantdb.MustScoped(tx, tenantID).Where("id = ?", documentID).First(&document).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("load connector document: %w", err)
+	}
+	txCtx := tenantdb.WithTx(ctx, tx)
+	match, err := s.checkLegalHoldTx(txCtx, document, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if match != nil {
+		return &document, match, fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
+	}
+	if document.DeletedAt != nil {
+		return &document, nil, nil
+	}
+	retentionWindow := s.effectiveRetentionWindow(txCtx, document.TenantID, document.KnowledgeBaseID)
+	if err := s.softDeleteTx(tx, document, actorID, time.Now(), retentionWindow); err != nil {
+		return nil, nil, fmt.Errorf("delete document: %w", err)
+	}
+	return &document, nil, nil
+}
+
+// FinalizeTombstone executes post-commit external search index cleanup and
+// projection invalidation for a document tombstoned by TombstoneExternalTx.
+func (s *Service) FinalizeTombstone(ctx context.Context, document *models.Document) error {
+	if s == nil || document == nil {
+		return nil
+	}
+	s.deleteDocumentFromIndex(ctx, *document)
+	return s.invalidateDeletedDocument(ctx, *document)
+}
+
+// RecordLegalHoldBlocked writes the regulated blocked-deletion audit record
+// strictly outside any rolled-back transaction so RecordBlockedDeletion never
+// competes with an open transaction for a second DB pool connection.
+func (s *Service) RecordLegalHoldBlocked(ctx context.Context, document models.Document, match *LegalHoldMatch, actorID, action, requestID, ipAddress, userAgent, source string) {
+	if s == nil || s.legalHold == nil || match == nil {
+		return
+	}
+	actor := actorID
+	if actor == "" {
+		actor = document.OwnerID
+	}
+	s.legalHold.RecordBlockedDeletion(ctx, document.TenantID, actor, action, "document", document.ID, requestID, ipAddress, userAgent, *match, source)
+}
+
+func (s *Service) checkLegalHoldTx(txCtx context.Context, document models.Document, versionIDs []string) (*LegalHoldMatch, error) {
+	if s.legalHold == nil {
+		return nil, nil
+	}
+	return s.legalHold.CheckDocumentHold(txCtx, document.TenantID, document.KnowledgeBaseID, document.ID, versionIDs)
 }
 
 func (s *Service) ensureNotUnderLegalHold(ctx context.Context, document models.Document, actorID, action, requestID, ipAddress, userAgent, source string) error {
@@ -143,6 +215,16 @@ func (s *Service) syncVersionIndex(ctx context.Context, tenantID, documentID, ve
 	if err := s.index.IndexVersion(tenantdb.WithTenant(ctx, tenantID), versionID); err != nil {
 		slog.Warn("index_sync_failed", "document_id", documentID, "document_version_id", versionID, "error", err)
 	}
+}
+
+// SyncDocumentIndex refreshes a live EVIDENCE_READY document's latest version
+// in external search indexes (best-effort) after metadata or D4 source-ACL
+// changes committed by another domain (such as datasource connectors).
+func (s *Service) SyncDocumentIndex(ctx context.Context, tenantID, documentID string) {
+	if s == nil {
+		return
+	}
+	s.syncDocumentIndex(ctx, tenantID, documentID)
 }
 
 // syncDocumentIndex refreshes a live EVIDENCE_READY document's latest version

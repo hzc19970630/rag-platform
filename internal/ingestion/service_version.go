@@ -110,7 +110,7 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 	var existing models.PipelineRun
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("idempotency_key = ?", input.IdempotencyKey).First(&existing).Error; err == nil {
 		if restoreDeleted {
-			if err := s.clearTombstone(ctx, principal.TenantID, existing.DocumentID); err != nil {
+			if err := s.clearTombstone(ctx, principal.TenantID, existing.DocumentID, input.SourceACLEnforced); err != nil {
 				return UploadResult{}, err
 			}
 			if _, err := s.restartDeletionCancelledPipeline(ctx, principal, existing.ID); err != nil {
@@ -177,15 +177,6 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "upload_new_version", input.RequestID, principal.IPAddress, principal.UserAgent, source); err != nil {
 			return UploadResult{}, err
 		}
-		if restoreDeleted && document.DeletedAt != nil {
-			if err := s.clearTombstone(ctx, principal.TenantID, document.ID); err != nil {
-				return UploadResult{}, err
-			}
-			document.DeletedAt = nil
-			document.DeletedBy = ""
-			document.PurgeAfter = nil
-			document.Status = StatusStored
-		}
 		var duplicate models.DocumentVersion
 		dupQuery := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
 			Where("document_id = ? AND content_hash = ?", documentID, hash)
@@ -199,6 +190,11 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 			var pipeline models.PipelineRun
 			if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).Where("document_version_id = ?", duplicate.ID).Order("created_at DESC").First(&pipeline).Error; err != nil {
 				return UploadResult{}, fmt.Errorf("load duplicate pipeline: %w", err)
+			}
+			if restoreDeleted && document.DeletedAt != nil {
+				if err := s.clearTombstone(ctx, principal.TenantID, document.ID, input.SourceACLEnforced); err != nil {
+					return UploadResult{}, err
+				}
 			}
 			if restoreDeleted {
 				if _, err := s.restartDeletionCancelledPipeline(ctx, principal, pipeline.ID); err != nil {
@@ -277,7 +273,19 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 	version := models.DocumentVersion{ID: versionID, DocumentID: documentID, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID, Version: 1, ContentHash: hash, SizeBytes: sizeBytes, SourceObjectKey: objectKey, Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion}
 	pipeline := models.PipelineRun{ID: pipelineID, PipelineType: PipelineTypeEvidence, TenantID: principal.TenantID, KnowledgeBaseID: input.KnowledgeBaseID, DocumentID: documentID, DocumentVersionID: versionID, RequestID: input.RequestID, TraceID: input.TraceID, IdempotencyKey: input.IdempotencyKey, Status: StatusStored}
 	stage := models.StageRun{PipelineRunID: pipelineID, Stage: StageParse, Status: StagePending, IdempotencyKey: stageKey}
+	var (
+		keepLiveVersion          bool
+		sourceACLEnforcedFlipped bool
+		folderChanged            bool
+		blockedHold              *LegalHoldMatch
+		blockedDoc               models.Document
+		blockedSource            string
+	)
 	err := tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
+		keepLiveVersion = false
+		sourceACLEnforcedFlipped = false
+		folderChanged = false
+		blockedHold = nil
 		// The pre-transaction check can race with another upload. Re-check under
 		// a tenant-scoped lock so the count and the insert are one serial unit.
 		if err := lockTenantQuota(tx, principal.TenantID); err != nil {
@@ -319,11 +327,33 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 			if createMissing {
 				source = "connector"
 			}
-			if err := s.ensureNotUnderLegalHold(ctx, document, principal.SubjectID, "upload_new_version", input.RequestID, principal.IPAddress, principal.UserAgent, source); err != nil {
-				return err
+			// Check legal hold read-only inside tx (reusing tx connection) and
+			// defer blocked-deletion audit logging until after InTx releases tx.
+			match, holdErr := s.checkLegalHoldTx(tenantdb.WithTx(ctx, tx), document, nil)
+			if holdErr != nil {
+				return holdErr
+			}
+			if match != nil {
+				blockedHold = match
+				blockedDoc = document
+				blockedSource = source
+				return fmt.Errorf("%w: hold=%s case=%s", apperror.ErrLegalHoldActive, match.HoldID, match.CaseNumber)
 			}
 			var currentVersion models.DocumentVersion
-			if document.LatestVersionID != "" && tenantdb.MustScoped(tx, principal.TenantID).First(&currentVersion, "id = ?", document.LatestVersionID).Error == nil {
+			hasCurrentVersion := document.LatestVersionID != "" &&
+				tenantdb.MustScoped(tx, principal.TenantID).First(&currentVersion, "id = ?", document.LatestVersionID).Error == nil
+			// NEW-P0-5 (Zero-Downtime New-Version Upload): When the existing
+			// document is already EVIDENCE_READY (and not being restored from
+			// tombstone), keep its published version, chunks, and EvidencePackage
+			// live and searchable while the new version parses/chunks/embeds.
+			// StageIndex atomically supersedes the prior version and switches
+			// documents.latest_version_id only once the replacement is ready.
+			keepLiveVersion = !restoreDeleted &&
+				document.DeletedAt == nil &&
+				document.Status == StatusEvidenceReady &&
+				hasCurrentVersion &&
+				currentVersion.Status == StatusEvidenceReady
+			if hasCurrentVersion && !keepLiveVersion {
 				if err := tx.Model(&currentVersion).Updates(map[string]any{"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by a newer document version"}).Error; err != nil {
 					return err
 				}
@@ -338,22 +368,36 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 				return err
 			}
 			now := time.Now()
-			updates := map[string]any{"filename": input.Filename, "mime_type": mimeType, "status": StatusStored, "latest_version_id": versionID, "updated_at": now}
-			if input.FolderID != "" {
+			updates := map[string]any{}
+			if !keepLiveVersion {
+				updates["filename"] = input.Filename
+				updates["mime_type"] = mimeType
+				updates["status"] = StatusStored
+				updates["latest_version_id"] = versionID
+				updates["updated_at"] = now
+			}
+			if input.FolderID != "" && input.FolderID != document.FolderID {
 				updates["folder_id"] = input.FolderID
+				updates["updated_at"] = now
+				folderChanged = true
 			}
 			if input.SourceACLEnforced && !document.SourceACLEnforced {
 				updates["source_acl_enforced"] = true
+				updates["updated_at"] = now
 				document.SourceACLEnforced = true
+				sourceACLEnforcedFlipped = true
 			}
 			if restoreDeleted && document.DeletedAt != nil {
 				updates["deleted_at"] = nil
 				updates["deleted_by"] = ""
 				updates["purge_after"] = nil
 				updates["restored_at"] = &now
+				updates["updated_at"] = now
 			}
-			if err := tx.Model(&document).Where("tenant_id = ?", principal.TenantID).Updates(updates).Error; err != nil {
-				return err
+			if len(updates) > 0 {
+				if err := tx.Model(&document).Where("tenant_id = ?", principal.TenantID).Updates(updates).Error; err != nil {
+					return err
+				}
 			}
 		}
 		var count int64
@@ -364,8 +408,10 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		if err := tx.Create(&version).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&document).Where("tenant_id = ?", principal.TenantID).Updates(map[string]any{"status": StatusStored, "latest_version_id": versionID, "updated_at": time.Now()}).Error; err != nil {
-			return err
+		if isNewDocument || !keepLiveVersion {
+			if err := tx.Model(&document).Where("tenant_id = ?", principal.TenantID).Updates(map[string]any{"status": StatusStored, "latest_version_id": versionID, "updated_at": time.Now()}).Error; err != nil {
+				return err
+			}
 		}
 		if err := attachDocumentTagsTx(tx, principal.TenantID, input.KnowledgeBaseID, documentID, input.TagIDs, input.TagNames); err != nil {
 			return err
@@ -395,9 +441,19 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 		return tx.Create(&models.OutboxEvent{TenantID: principal.TenantID, AggregateType: "document_version", AggregateID: versionID, EventType: "document.parse", IdempotencyKey: stageKey, Payload: string(payload)}).Error
 	})
 	if err != nil {
+		if blockedHold != nil {
+			s.RecordLegalHoldBlocked(ctx, blockedDoc, blockedHold, principal.SubjectID, "upload_new_version", input.RequestID, principal.IPAddress, principal.UserAgent, blockedSource)
+		}
 		return UploadResult{}, fmt.Errorf("create ingestion transaction: %w", err)
 	}
 	cleanupObject = false
+	tagsAttached := len(input.TagIDs) > 0 || len(input.TagNames) > 0
+	if keepLiveVersion && (sourceACLEnforcedFlipped || folderChanged || tagsAttached) {
+		// Propagate source_acl_enforced / folder_id / tag changes immediately to
+		// external search indexes (OpenSearch) for the still-live version before
+		// the shadow candidate finishes indexing.
+		s.syncDocumentIndex(ctx, principal.TenantID, documentID)
+	}
 	return s.loadResult(ctx, principal.TenantID, documentID, versionID, pipelineID)
 }
 
@@ -406,7 +462,7 @@ func (s *Service) storeVersion(ctx context.Context, principal authz.Principal, k
 // item restores the existing document instead of creating a duplicate. A
 // current version whose evidence survived the delete comes back searchable; one
 // without evidence comes back STORED and must be processed again.
-func (s *Service) clearTombstone(ctx context.Context, tenantID, documentID string) error {
+func (s *Service) clearTombstone(ctx context.Context, tenantID, documentID string, enforceSourceACL bool) error {
 	var document models.Document
 	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Where("id = ?", documentID).First(&document).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -433,9 +489,22 @@ func (s *Service) clearTombstone(ctx context.Context, tenantID, documentID strin
 		}
 	}
 	now := time.Now()
-	return tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.Document{}).
+	updates := map[string]any{"status": status, "deleted_at": nil, "deleted_by": "", "purge_after": nil, "restored_at": &now, "updated_at": now}
+	if enforceSourceACL && !document.SourceACLEnforced {
+		// Set source_acl_enforced atomically BEFORE syncDocumentIndex so a
+		// reappearing tombstoned item under source_item_acl never opens a
+		// fail-open window in OpenSearch.
+		updates["source_acl_enforced"] = true
+	}
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).Model(&models.Document{}).
 		Where("id = ? AND deleted_at IS NOT NULL", documentID).
-		Updates(map[string]any{"status": status, "deleted_at": nil, "deleted_by": "", "purge_after": nil, "restored_at": &now, "updated_at": now}).Error
+		Updates(updates).Error; err != nil {
+		return err
+	}
+	if status == StatusEvidenceReady {
+		s.syncDocumentIndex(ctx, tenantID, documentID)
+	}
+	return nil
 }
 
 func (s *Service) taskFor(principal authz.Principal, document models.Document, version models.DocumentVersion, pipeline models.PipelineRun, stage models.StageRun, stageName string) Task {

@@ -163,9 +163,15 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 	if w.indexWriter == nil {
 		return fmt.Errorf("evidence index writer is not configured")
 	}
-	var knowledgeBase struct{ ACLVersion int64 }
+	var (
+		knowledgeBase struct{ ACLVersion int64 }
+		blockedHold   *LegalHoldMatch
+		blockedDocID  string
+	)
 	packageID := task.PackageID
 	err := w.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		blockedHold = nil
+		blockedDocID = ""
 		// Establish global lock order (documents -> document_versions) so
 		// concurrent StageIndex cutovers, Reparse, ActivateVersion, and Upload
 		// never AB-BA deadlock in PostgreSQL.
@@ -191,13 +197,15 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 			return apperror.ErrVersionSuperseded
 		}
 		version = locked
+		var priorLatest models.DocumentVersion
+		hasPriorLatest := false
 		if doc.LatestVersionID != "" && doc.LatestVersionID != version.ID {
 			if doc.Status != StatusEvidenceReady {
 				return apperror.ErrVersionSuperseded
 			}
-			var currentLatest models.DocumentVersion
-			if err := tenantdb.MustScoped(tx, version.TenantID).Select("id, version").First(&currentLatest, "id = ?", doc.LatestVersionID).Error; err == nil {
-				if version.Version <= currentLatest.Version {
+			if err := tenantdb.MustScoped(tx, version.TenantID).Select("id, version, source_object_key").First(&priorLatest, "id = ?", doc.LatestVersionID).Error; err == nil {
+				hasPriorLatest = true
+				if version.Version <= priorLatest.Version {
 					return apperror.ErrVersionSuperseded
 				}
 			}
@@ -213,12 +221,14 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 				return apperror.ErrVersionSuperseded
 			}
 			if w.legalHold != nil {
-				match, holdErr := w.legalHold.CheckDocumentHold(tenantdb.WithTenant(ctx, version.TenantID), version.TenantID, version.KnowledgeBaseID, version.DocumentID, []string{doc.LatestVersionID, version.ID})
+				holdCtx := tenantdb.WithTx(tenantdb.WithTenant(ctx, version.TenantID), tx)
+				match, holdErr := w.legalHold.CheckDocumentHold(holdCtx, version.TenantID, version.KnowledgeBaseID, version.DocumentID, []string{doc.LatestVersionID, version.ID})
 				if holdErr != nil {
 					return holdErr
 				}
 				if match != nil {
-					w.legalHold.RecordBlockedDeletion(tenantdb.WithTenant(ctx, version.TenantID), version.TenantID, task.ActorID, "reparse_cutover", "document", version.DocumentID, task.RequestID, "", "", *match, "worker")
+					blockedHold = match
+					blockedDocID = version.DocumentID
 					return apperror.Terminalf(apperror.CodeLegalHoldActive, "legal hold %s (case %s) blocks replacing live document version", match.HoldID, match.CaseNumber)
 				}
 			}
@@ -284,11 +294,24 @@ func (w *PipelineWorker) index(ctx context.Context, task Task) error {
 		if strings.TrimSpace(version.IndexMode) != "" {
 			docUpdates["index_mode"] = version.IndexMode
 		}
+		if hasPriorLatest && version.SourceObjectKey != "" && version.SourceObjectKey != priorLatest.SourceObjectKey {
+			newName := filenameFromKey(version.SourceObjectKey)
+			oldName := filenameFromKey(priorLatest.SourceObjectKey)
+			if newName != "" && newName != oldName {
+				docUpdates["filename"] = newName
+				if newMime := w.mimeForFilename(newName); newMime != "" {
+					docUpdates["mime_type"] = newMime
+				}
+			}
+		}
 		return tenantdb.MustScoped(tx, version.TenantID).Model(&models.Document{}).
 			Where("id = ?", version.DocumentID).
 			Updates(docUpdates).Error
 	})
 	if err != nil {
+		if blockedHold != nil && w.legalHold != nil {
+			w.legalHold.RecordBlockedDeletion(tenantdb.WithTenant(ctx, version.TenantID), version.TenantID, task.ActorID, "reparse_cutover", "document", blockedDocID, task.RequestID, "", "", *blockedHold, "worker")
+		}
 		return err
 	}
 	// Run derived/external index publication strictly AFTER the PostgreSQL

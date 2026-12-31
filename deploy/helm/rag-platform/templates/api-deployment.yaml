@@ -37,14 +37,18 @@ spec:
       {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- include "rag-platform.appPodSecurityContext" . | nindent 8 }}
-      {{- if .Values.bundledDependencies.enabled }}
+      {{- if eq (include "rag-platform.needsInitMigrate" .) "true" }}
       initContainers:
         - name: wait-db-migrate
           image: {{ include "rag-platform.image" (dict "root" . "image" .Values.images.api) }}
           imagePullPolicy: {{ .Values.images.api.pullPolicy }}
-          command: ["/bin/sh", "-c", "/usr/local/bin/migrate && /usr/local/bin/seed"]
+          command: ["/bin/sh", "-c", {{ include "rag-platform.initMigrateCommand" . | quote }}]
           securityContext:
             {{- include "rag-platform.containerSecurityContext" . | nindent 12 }}
+          {{- with .Values.hooks.migrate.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           env:
             - name: APP_ENV
               value: {{ .Values.app.env | quote }}

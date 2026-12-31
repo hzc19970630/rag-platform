@@ -1149,13 +1149,16 @@ func revokeConnectorFolderACLsTx(tx *gorm.DB, tenantID, connectorID string) (int
 
 // clearConnectorSourceACLsTx removes document_source_acls owned by connectorID,
 // clears documents.source_acl_enforced for affected documents that do not retain
-// grants from another connector, and resets connector_items.acl_hash.
-func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now time.Time) (bool, error) {
+// grants from another connector, resets connector_items.acl_hash, and returns
+// the sorted document IDs whose external search index metadata (source_acl_enforced
+// or allowed_principals) must be refreshed after commit.
+func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now time.Time) (bool, []string, error) {
 	if tx == nil {
-		return false, nil
+		return false, nil, nil
 	}
 	changed := false
 	docIDSet := map[string]struct{}{}
+	affectedIndexDocs := map[string]struct{}{}
 	if hasTableCached(tx, &models.ConnectorItem{}, "connector_items") {
 		var itemDocIDs []string
 		if err := tenantdb.MustScoped(tx, tenantID).
@@ -1163,7 +1166,7 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 			Where("connector_id = ? AND document_id IS NOT NULL AND document_id <> ''", connectorID).
 			Distinct().
 			Pluck("document_id", &itemDocIDs).Error; err != nil {
-			return false, fmt.Errorf("load connector item document ids: %w", err)
+			return false, nil, fmt.Errorf("load connector item document ids: %w", err)
 		}
 		for _, id := range itemDocIDs {
 			if id != "" {
@@ -1174,7 +1177,7 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 			Model(&models.ConnectorItem{}).
 			Where("connector_id = ? AND acl_hash <> ''", connectorID).
 			Updates(map[string]any{"acl_hash": "", "updated_at": now}).Error; err != nil {
-			return false, fmt.Errorf("clear connector item acl hashes: %w", err)
+			return false, nil, fmt.Errorf("clear connector item acl hashes: %w", err)
 		}
 	}
 	hasSourceACL := hasTableCached(tx, &models.DocumentSourceACL{}, "document_source_acls")
@@ -1185,18 +1188,19 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 			Where("connector_id = ?", connectorID).
 			Distinct().
 			Pluck("document_id", &aclDocIDs).Error; err != nil {
-			return false, fmt.Errorf("load connector source acl document ids: %w", err)
+			return false, nil, fmt.Errorf("load connector source acl document ids: %w", err)
 		}
 		for _, id := range aclDocIDs {
 			if id != "" {
 				docIDSet[id] = struct{}{}
+				affectedIndexDocs[id] = struct{}{}
 			}
 		}
 		del := tenantdb.MustScoped(tx, tenantID).
 			Where("connector_id = ?", connectorID).
 			Delete(&models.DocumentSourceACL{})
 		if del.Error != nil {
-			return false, fmt.Errorf("delete connector document source acls: %w", del.Error)
+			return false, nil, fmt.Errorf("delete connector document source acls: %w", del.Error)
 		}
 		if del.RowsAffected > 0 {
 			changed = true
@@ -1215,22 +1219,40 @@ func clearConnectorSourceACLsTx(tx *gorm.DB, tenantID, connectorID string, now t
 				end = len(docIDs)
 			}
 			batch := docIDs[start:end]
-			query := tenantdb.MustScoped(tx, tenantID).
+			selectQuery := tenantdb.MustScoped(tx, tenantID).
 				Model(&models.Document{}).
 				Where("id IN ? AND source_acl_enforced = ?", batch, true)
 			if hasSourceACL {
-				query = query.Where("NOT EXISTS (SELECT 1 FROM document_source_acls dsa WHERE dsa.tenant_id = ? AND dsa.document_id = documents.id)", tenantID)
+				selectQuery = selectQuery.Where("NOT EXISTS (SELECT 1 FROM document_source_acls dsa WHERE dsa.tenant_id = ? AND dsa.document_id = documents.id)", tenantID)
 			}
-			upd := query.Updates(map[string]any{"source_acl_enforced": false, "updated_at": now})
+			var clearedBatch []string
+			if err := selectQuery.Pluck("id", &clearedBatch).Error; err != nil {
+				return false, nil, fmt.Errorf("select documents clearing source_acl_enforced: %w", err)
+			}
+			if len(clearedBatch) == 0 {
+				continue
+			}
+			upd := tenantdb.MustScoped(tx, tenantID).
+				Model(&models.Document{}).
+				Where("id IN ?", clearedBatch).
+				Updates(map[string]any{"source_acl_enforced": false, "updated_at": now})
 			if upd.Error != nil {
-				return false, fmt.Errorf("clear document source_acl_enforced: %w", upd.Error)
+				return false, nil, fmt.Errorf("clear document source_acl_enforced: %w", upd.Error)
 			}
 			if upd.RowsAffected > 0 {
 				changed = true
+				for _, id := range clearedBatch {
+					affectedIndexDocs[id] = struct{}{}
+				}
 			}
 		}
 	}
-	return changed, nil
+	syncDocIDs := make([]string, 0, len(affectedIndexDocs))
+	for id := range affectedIndexDocs {
+		syncDocIDs = append(syncDocIDs, id)
+	}
+	sort.Strings(syncDocIDs)
+	return changed, syncDocIDs, nil
 }
 
 // reconcileDocumentSourceACLsTx atomically enables source_acl_enforced on the

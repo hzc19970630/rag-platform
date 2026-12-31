@@ -25,7 +25,7 @@ spec:
         {{- include "rag-platform.componentSelectorLabels" (dict "root" . "component" "migrate") | nindent 8 }}
     spec:
       restartPolicy: OnFailure
-      serviceAccountName: {{ include "rag-platform.serviceAccountName" . }}
+      serviceAccountName: {{ include "rag-platform.hookServiceAccountName" . }}
       automountServiceAccountToken: false
       {{- include "rag-platform.imagePullSecrets" . | nindent 6 }}
       securityContext:

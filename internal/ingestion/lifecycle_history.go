@@ -102,6 +102,14 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 	if current.SourceObjectKey == "" {
 		return UploadResult{}, apperror.ErrNotReady
 	}
+	var maxVersionBeforeLock int
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+		Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND status <> ?", document.ID, StatusCancelled).
+		Select("COALESCE(MAX(version), 0)").
+		Scan(&maxVersionBeforeLock).Error; err != nil {
+		return UploadResult{}, fmt.Errorf("load max document version: %w", err)
+	}
 	sizeBytes, err := s.objects.Stat(ctx, current.SourceObjectKey)
 	if err != nil {
 		return UploadResult{}, fmt.Errorf("load source object: %w", err)
@@ -188,16 +196,34 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 		if lockedDoc.LatestVersionID != "" && lockedDoc.LatestVersionID != current.ID {
 			return fmt.Errorf("%w: document version changed concurrently", apperror.ErrConflict)
 		}
+		var newerCount int64
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentVersion{}).
+			Where("document_id = ? AND version > ? AND status <> ?", document.ID, maxVersionBeforeLock, StatusCancelled).
+			Count(&newerCount).Error; err != nil {
+			return err
+		}
+		if newerCount > 0 {
+			return fmt.Errorf("%w: document version changed concurrently", apperror.ErrConflict)
+		}
 		supersedeID := lockedDoc.LatestVersionID
 		if supersedeID == "" {
 			supersedeID = current.ID
+		}
+		// Reload current inside the lock so a version that reached EVIDENCE_READY
+		// while waiting for lockTenantQuota/lockDocumentForUpdate is preserved.
+		lockedCurrent := current
+		if supersedeID != "" {
+			var refreshed models.DocumentVersion
+			if err := tenantdb.MustScoped(tx, principal.TenantID).First(&refreshed, "id = ?", supersedeID).Error; err == nil {
+				lockedCurrent = refreshed
+			}
 		}
 		// P0-2 (Zero-Downtime Reparse): When the current published version is
 		// already EVIDENCE_READY, keep it live and searchable while the new
 		// candidate version runs through Parse -> Chunk -> Embed -> Index.
 		// StageIndex atomically supersedes the prior version and flips
 		// documents.latest_version_id only once the replacement is ready.
-		keepLiveVersion := lockedDoc.Status == StatusEvidenceReady && current.Status == StatusEvidenceReady && supersedeID != ""
+		keepLiveVersion := lockedDoc.Status == StatusEvidenceReady && lockedCurrent.Status == StatusEvidenceReady && supersedeID != ""
 		if !keepLiveVersion && supersedeID != "" {
 			if err := supersedeVersion(tx, principal.TenantID, supersedeID, "superseded by reparse"); err != nil {
 				return err
@@ -256,8 +282,10 @@ func (s *Service) reparseVersion(ctx context.Context, principal authz.Principal,
 // RebuildTables regenerates a document's columnar copy from the same source
 // object. Rows live only in the Parquet copy, so a failed or missing sheet
 // cannot be retried without parsing again. Unlike Reparse, a completed prior
-// run does not satisfy the request: every rebuild starts a new pipeline on the
-// target version, and the worker clears the version prefix before writing.
+// run does not satisfy the request: every rebuild starts a new pipeline. When
+// the current published version is already EVIDENCE_READY, RebuildTables builds
+// a shadow candidate version so live chunks, TableAssets, and Parquet remain
+// queryable with zero downtime until StageIndex cuts over atomically.
 func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, documentID string) (UploadResult, error) {
 	document, err := s.loadActiveDocument(ctx, principal, documentID, "write")
 	if err != nil {
@@ -276,13 +304,24 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 	if current.ContentHash == "" || current.SourceObjectKey == "" {
 		return UploadResult{}, apperror.ErrNotReady
 	}
-	versionID := stableID("ver", document.ID, current.ContentHash)
-	if active, found, err := findActivePipeline(s.db.WithContext(ctx), principal.TenantID, document.ID, versionID); err != nil {
+	if active, found, err := findActiveRebuildPipeline(s.db.WithContext(ctx), principal.TenantID, document.ID); err != nil {
 		return UploadResult{}, err
 	} else if found {
 		return s.loadResult(ctx, principal.TenantID, active.DocumentID, active.DocumentVersionID, active.ID)
 	}
+	var maxVersionBeforeLock int
+	if err := tenantdb.MustScoped(s.db.WithContext(ctx), principal.TenantID).
+		Model(&models.DocumentVersion{}).
+		Where("document_id = ? AND status <> ?", document.ID, StatusCancelled).
+		Select("COALESCE(MAX(version), 0)").
+		Scan(&maxVersionBeforeLock).Error; err != nil {
+		return UploadResult{}, fmt.Errorf("load max document version: %w", err)
+	}
 	knowledgeBase, err := s.authorizedDocument(ctx, principal, document, "write")
+	if err != nil {
+		return UploadResult{}, err
+	}
+	versionID, err := newID("ver")
 	if err != nil {
 		return UploadResult{}, err
 	}
@@ -302,7 +341,7 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 	version := models.DocumentVersion{
 		ID: versionID, DocumentID: document.ID, TenantID: principal.TenantID, KnowledgeBaseID: document.KnowledgeBaseID,
 		ContentHash: current.ContentHash, SizeBytes: current.SizeBytes, SourceObjectKey: current.SourceObjectKey,
-		Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion,
+		Status: StatusStored, ACLVersion: knowledgeBase.ACLVersion, IndexMode: current.IndexMode,
 	}
 	var reused *models.PipelineRun
 	err = tenantdb.InTx(ctx, s.db, principal.TenantID, func(tx *gorm.DB) error {
@@ -320,8 +359,8 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 			return apperror.ErrNotFound
 		}
 		// A concurrent rebuild may have committed while this request waited for
-		// the tenant lock. Reusing its run keeps one rebuild per target version.
-		if active, found, err := findActivePipeline(tx, principal.TenantID, document.ID, versionID); err != nil {
+		// the tenant lock. Reusing its active run keeps one rebuild per document.
+		if active, found, err := findActiveRebuildPipeline(tx, principal.TenantID, document.ID); err != nil {
 			return err
 		} else if found {
 			reused = &active
@@ -330,51 +369,45 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 		if lockedDoc.LatestVersionID != "" && lockedDoc.LatestVersionID != current.ID {
 			return fmt.Errorf("%w: document version changed concurrently", apperror.ErrConflict)
 		}
-		if err := cancelOtherPipelines(tx, principal.TenantID, document.ID, versionID); err != nil {
+		var newerCount int64
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentVersion{}).
+			Where("document_id = ? AND version > ? AND status <> ?", document.ID, maxVersionBeforeLock, StatusCancelled).
+			Count(&newerCount).Error; err != nil {
 			return err
 		}
-		// The previous evidence run for this version is replaced; leaving it
-		// READY would make reconcile see two finished runs for one version.
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.PipelineRun{}).
-			Where("document_id = ? AND document_version_id = ? AND status = ?", document.ID, versionID, StatusEvidenceReady).
-			Updates(map[string]any{
-				"status": StatusCancelled, "error_code": "superseded", "error_message": "superseded by table rebuild", "updated_at": now,
-			}).Error; err != nil {
-			return err
+		if newerCount > 0 {
+			return fmt.Errorf("%w: document version changed concurrently", apperror.ErrConflict)
 		}
-		if current.ID != versionID {
+		lockedCurrent := current
+		if current.ID != "" {
+			var refreshed models.DocumentVersion
+			if err := tenantdb.MustScoped(tx, principal.TenantID).First(&refreshed, "id = ?", current.ID).Error; err == nil {
+				lockedCurrent = refreshed
+			}
+		}
+		keepLiveVersion := lockedDoc.Status == StatusEvidenceReady && lockedCurrent.Status == StatusEvidenceReady && lockedCurrent.ID != ""
+		if !keepLiveVersion && current.ID != "" {
 			if err := supersedeVersion(tx, principal.TenantID, current.ID, "superseded by table rebuild"); err != nil {
 				return err
 			}
 		}
-		var existing models.DocumentVersion
-		loadErr := tenantdb.MustScoped(tx, principal.TenantID).Where("document_id = ?", document.ID).First(&existing, "id = ?", versionID).Error
-		switch {
-		case loadErr == nil:
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentVersion{}).Where("id = ?", versionID).Updates(map[string]any{
-				"status": StatusStored, "error_code": "", "error_message": "", "acl_version": knowledgeBase.ACLVersion, "updated_at": now,
+		if err := cancelOtherPipelines(tx, principal.TenantID, document.ID, versionID); err != nil {
+			return err
+		}
+		var count int64
+		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentVersion{}).Where("document_id = ?", document.ID).Count(&count).Error; err != nil {
+			return err
+		}
+		version.Version = int(count) + 1
+		if err := tx.Create(&version).Error; err != nil {
+			return err
+		}
+		if !keepLiveVersion {
+			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Document{}).Where("id = ?", document.ID).Updates(map[string]any{
+				"status": StatusStored, "latest_version_id": versionID, "updated_at": now,
 			}).Error; err != nil {
 				return err
 			}
-			existing.Status = StatusStored
-			existing.ACLVersion = knowledgeBase.ACLVersion
-			version = existing
-		case errors.Is(loadErr, gorm.ErrRecordNotFound):
-			var count int64
-			if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.DocumentVersion{}).Where("document_id = ?", document.ID).Count(&count).Error; err != nil {
-				return err
-			}
-			version.Version = int(count) + 1
-			if err := tx.Create(&version).Error; err != nil {
-				return err
-			}
-		default:
-			return loadErr
-		}
-		if err := tenantdb.MustScoped(tx, principal.TenantID).Model(&models.Document{}).Where("id = ?", document.ID).Updates(map[string]any{
-			"status": StatusStored, "latest_version_id": versionID, "updated_at": now,
-		}).Error; err != nil {
-			return err
 		}
 		if err := tx.Create(&pipeline).Error; err != nil {
 			return err
@@ -402,18 +435,18 @@ func (s *Service) RebuildTables(ctx context.Context, principal authz.Principal, 
 	return s.loadResult(ctx, principal.TenantID, document.ID, versionID, pipelineID)
 }
 
-// findActivePipeline returns an unfinished run for one target version. Terminal
-// runs are ignored so an explicit rebuild can start again after completion.
-func findActivePipeline(db *gorm.DB, tenantID, documentID, versionID string) (models.PipelineRun, bool, error) {
+// findActiveRebuildPipeline returns an unfinished rebuild run for one document
+// so concurrent RebuildTables calls coalesce onto the active candidate version.
+func findActiveRebuildPipeline(db *gorm.DB, tenantID, documentID string) (models.PipelineRun, bool, error) {
 	var pipeline models.PipelineRun
-	err := db.Where("tenant_id = ? AND document_id = ? AND document_version_id = ? AND status NOT IN ?",
-		tenantID, documentID, versionID, terminalPipelineStatuses).
+	err := tenantdb.MustScoped(db, tenantID).Where("document_id = ? AND idempotency_key LIKE ? AND status NOT IN ?",
+		documentID, "rebuild:"+documentID+":%", terminalPipelineStatuses).
 		Order("created_at DESC").First(&pipeline).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return models.PipelineRun{}, false, nil
 	}
 	if err != nil {
-		return models.PipelineRun{}, false, fmt.Errorf("load active pipeline: %w", err)
+		return models.PipelineRun{}, false, fmt.Errorf("load active rebuild pipeline: %w", err)
 	}
 	return pipeline, true, nil
 }

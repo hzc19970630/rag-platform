@@ -111,6 +111,55 @@ func TestReadinessPassesWhenInjectedChecksSucceed(t *testing.T) {
 	}
 }
 
+func TestReadinessAcceptsGRPCResolverDocreaderTargets(t *testing.T) {
+	addr := startTCPProbe(t)
+	redisAddr := startTCPProbe(t)
+	for _, target := range []string{
+		"dns:///" + addr,
+		"dns:///" + addr + "/",
+		"dns://10.96.0.10:53/" + addr,
+		"dns:" + addr,
+		"passthrough:///" + addr,
+		"passthrough:" + addr,
+		"ipv4:" + addr,
+	} {
+		t.Run(target, func(t *testing.T) {
+			cfg := config.Config{
+				AppEnv:        "test",
+				RedisAddr:     redisAddr,
+				DocreaderAddr: target,
+			}
+			router := NewRouterWithReadiness(cfg, slog.Default(), observability.New(), func(context.Context) (string, string) {
+				return "ok", "ok"
+			})
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("expected 200 for docreader target %q, got %d: %s", target, recorder.Code, recorder.Body.String())
+			}
+			if !strings.Contains(recorder.Body.String(), `"docreader":"ok"`) {
+				t.Fatalf("expected docreader=ok for %q, got %s", target, recorder.Body.String())
+			}
+		})
+	}
+	for _, invalid := range []string{
+		"dns:///",
+		"dns://10.96.0.10:53",
+		"passthrough:///",
+		"ipv4:",
+	} {
+		if got := probeTCP(invalid); got != "invalid_address" {
+			t.Fatalf("probeTCP(%q) = %q, want invalid_address", invalid, got)
+		}
+	}
+	if got := extractProbeTarget("dns:///[::1]:50051"); got != "[::1]:50051" {
+		t.Fatalf("extractProbeTarget(ipv6 dns) = %q, want [::1]:50051", got)
+	}
+	if got := extractProbeTarget("ipv6:[::1]:50051"); got != "[::1]:50051" {
+		t.Fatalf("extractProbeTarget(ipv6) = %q, want [::1]:50051", got)
+	}
+}
+
 func TestReadinessMergesUnconfiguredDependencies(t *testing.T) {
 	router := NewRouterWithReadiness(config.Config{AppEnv: "test"}, slog.Default(), observability.New(), func(context.Context) (string, string) {
 		return "ok", "ok"

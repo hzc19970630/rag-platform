@@ -235,7 +235,7 @@ func TestAllTenantAndChildTablesEnforceRLSAndRuntimeIsolation(t *testing.T) {
 		}
 	}
 
-	// Verify 0067 BEFORE UPDATE immutability trigger on audit_chain_checkpoints.
+	// Verify 0067/0068 audit immutability triggers & least-privilege rag_app revocations.
 	_ = tx.Rollback()
 	cpTx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
@@ -243,7 +243,7 @@ func TestAllTenantAndChildTablesEnforceRLSAndRuntimeIsolation(t *testing.T) {
 	}
 	defer func() { _ = cpTx.Rollback() }()
 
-	var hasNoUpdateTrigger bool
+	var hasNoUpdateTrigger, hasHeadTamperTrigger bool
 	if err := cpTx.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM pg_trigger t
@@ -251,12 +251,20 @@ func TestAllTenantAndChildTablesEnforceRLSAndRuntimeIsolation(t *testing.T) {
 			WHERE c.relname = 'audit_chain_checkpoints'
 			  AND t.tgname = 'audit_chain_checkpoints_no_update'
 			  AND NOT t.tgisinternal
-		)`).Scan(&hasNoUpdateTrigger); err != nil {
-		t.Fatalf("probe audit_chain_checkpoints_no_update trigger: %v", err)
+		),
+		EXISTS (
+			SELECT 1 FROM pg_trigger t
+			JOIN pg_class c ON c.oid = t.tgrelid
+			WHERE c.relname = 'audit_chain_heads'
+			  AND t.tgname = 'audit_chain_heads_no_tamper'
+			  AND NOT t.tgisinternal
+		)`).Scan(&hasNoUpdateTrigger, &hasHeadTamperTrigger); err != nil {
+		t.Fatalf("probe audit chain hardening triggers: %v", err)
 	}
-	if !hasNoUpdateTrigger {
-		skipOrFailInCI(t, "audit_chain_checkpoints_no_update trigger missing; apply migration 0067")
+	if !hasNoUpdateTrigger || !hasHeadTamperTrigger {
+		skipOrFailInCI(t, "audit chain hardening triggers missing; apply migrations 0067 and 0068")
 	}
+
 	suffix := time.Now().UnixNano()
 	cpTenant := fmt.Sprintf("cp-immut-%d", suffix)
 	cpID := fmt.Sprintf("acp-immut-%d", suffix)
@@ -264,20 +272,125 @@ func TestAllTenantAndChildTablesEnforceRLSAndRuntimeIsolation(t *testing.T) {
 		t.Fatalf("seed checkpoint tenant: %v", err)
 	}
 	if _, err := cpTx.ExecContext(ctx,
+		`INSERT INTO audit_chain_heads (tenant_id, last_seq, last_hash, anchor_seq, anchor_hash)
+		 VALUES ($1, 10, 'headhash10', 0, '')`, cpTenant); err != nil {
+		t.Fatalf("seed chain head: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx,
 		`INSERT INTO audit_chain_checkpoints (id, tenant_id, purged_up_to_seq, anchor_hash, purged_count)
 		 VALUES ($1, $2, 10, 'abc123', 10)`, cpID, cpTenant); err != nil {
 		t.Fatalf("seed checkpoint: %v", err)
 	}
+
+	// 1. Even superuser / maintenance role cannot UPDATE, TRUNCATE, or DELETE
+	// audit_chain_checkpoints while the tenant still exists.
+	if _, err := cpTx.ExecContext(ctx, "SAVEPOINT sp_cp_upd"); err != nil {
+		t.Fatalf("savepoint sp_cp_upd: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx,
+		"UPDATE audit_chain_checkpoints SET anchor_hash = 'tampered' WHERE id = $1", cpID); err == nil {
+		t.Fatal("audit_chain_checkpoints UPDATE succeeded as privileged role; expected immutable trigger rejection")
+	} else if !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("expected immutable trigger error on audit_chain_checkpoints UPDATE, got: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT sp_cp_upd"); err != nil {
+		t.Fatalf("rollback sp_cp_upd: %v", err)
+	}
+
+	if _, err := cpTx.ExecContext(ctx, "SAVEPOINT sp_cp_del"); err != nil {
+		t.Fatalf("savepoint sp_cp_del: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx,
+		"DELETE FROM audit_chain_checkpoints WHERE id = $1", cpID); err == nil {
+		t.Fatal("audit_chain_checkpoints DELETE succeeded while tenant exists; expected trigger rejection")
+	}
+	if _, err := cpTx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT sp_cp_del"); err != nil {
+		t.Fatalf("rollback sp_cp_del: %v", err)
+	}
+
+	// 2. As rag_app: DELETE on tenants is revoked (cannot cascade-wipe audit
+	// trails), INSERT/UPDATE/DELETE on audit_chain_checkpoints is denied, and
+	// mutating audit_chain_heads.anchor_seq / rolling back last_seq is rejected,
+	// while normal monotonic chain appends and verification updates succeed.
 	if _, err := cpTx.ExecContext(ctx, "SET LOCAL ROLE rag_app"); err != nil {
 		t.Fatalf("SET LOCAL ROLE rag_app: %v", err)
 	}
 	if _, err := cpTx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", cpTenant); err != nil {
 		t.Fatalf("set cp app.tenant_id: %v", err)
 	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"delete_tenants", "DELETE FROM tenants WHERE id = $1", []any{cpTenant}},
+		{"update_checkpoint", "UPDATE audit_chain_checkpoints SET anchor_hash = 'tampered' WHERE id = $1", []any{cpID}},
+		{"insert_checkpoint", "INSERT INTO audit_chain_checkpoints (id, tenant_id, purged_up_to_seq, anchor_hash, purged_count) VALUES ('acp-forged', $1, 10, 'forged', 10)", []any{cpTenant}},
+		{"advance_head_anchor", "UPDATE audit_chain_heads SET anchor_seq = 10, anchor_hash = 'headhash10' WHERE tenant_id = $1", []any{cpTenant}},
+		{"rollback_head_seq", "UPDATE audit_chain_heads SET last_seq = 5 WHERE tenant_id = $1", []any{cpTenant}},
+		{"corrupt_head_hash_in_place", "UPDATE audit_chain_heads SET last_hash = 'corrupted' WHERE tenant_id = $1", []any{cpTenant}},
+	} {
+		sp := "sp_" + tc.name
+		if _, err := cpTx.ExecContext(ctx, "SAVEPOINT "+sp); err != nil {
+			t.Fatalf("savepoint %s: %v", sp, err)
+		}
+		if _, err := cpTx.ExecContext(ctx, tc.sql, tc.args...); err == nil {
+			t.Fatalf("rag_app %s unexpectedly succeeded", tc.name)
+		}
+		if _, err := cpTx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+sp); err != nil {
+			t.Fatalf("rollback %s: %v", sp, err)
+		}
+	}
+	// Normal monotonic append & verification metadata updates remain allowed for rag_app.
 	if _, err := cpTx.ExecContext(ctx,
-		"UPDATE audit_chain_checkpoints SET anchor_hash = 'tampered' WHERE id = $1", cpID); err == nil {
-		t.Fatal("audit_chain_checkpoints UPDATE succeeded as rag_app; expected immutable trigger rejection")
-	} else if !strings.Contains(err.Error(), "immutable") {
-		t.Fatalf("expected immutable trigger error on audit_chain_checkpoints UPDATE, got: %v", err)
+		"UPDATE audit_chain_heads SET last_seq = 11, last_hash = 'headhash11', last_verified_seq = 11, last_verified_valid = true WHERE tenant_id = $1",
+		cpTenant); err != nil {
+		t.Fatalf("rag_app monotonic audit_chain_heads update failed: %v", err)
+	}
+
+	// 3. As rag_maintenance with app.audit_retention_purge='on' (the NEW-P0-4
+	// enforce-mode Purge path): deleting expired audit_logs, inserting a
+	// checkpoint, and advancing anchor_seq/anchor_hash succeed cleanly.
+	if _, err := cpTx.ExecContext(ctx, "RESET ROLE"); err != nil {
+		t.Fatalf("RESET ROLE: %v", err)
+	}
+	var maintRoleExists bool
+	if err := cpTx.QueryRowContext(ctx, "SELECT to_regrole('rag_maintenance') IS NOT NULL").Scan(&maintRoleExists); err != nil {
+		t.Fatalf("check rag_maintenance role: %v", err)
+	}
+	if !maintRoleExists {
+		skipOrFailInCI(t, "rag_maintenance role is not created; run make m13-rls-setup")
+	}
+	cpUser := fmt.Sprintf("u-cp-%d", suffix)
+	if _, err := cpTx.ExecContext(ctx,
+		"INSERT INTO users (id, email, display_name) VALUES ($1, $2, $3)",
+		cpUser, cpUser+"@test.local", "CP Test User"); err != nil {
+		t.Fatalf("seed user for maintenance purge test: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx,
+		`INSERT INTO audit_logs (tenant_id, actor_id, action, resource_type, resource_id, allowed, chain_seq, prev_hash, entry_hash, hash_alg)
+		 VALUES ($1, $2, 'write', 'doc', 'd1', true, 11, 'headhash10', 'headhash11', 'sha256')`, cpTenant, cpUser); err != nil {
+		t.Fatalf("seed audit_log for maintenance purge test: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx, "SET LOCAL ROLE rag_maintenance"); err != nil {
+		t.Fatalf("SET LOCAL ROLE rag_maintenance: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", cpTenant); err != nil {
+		t.Fatalf("set maint app.tenant_id: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx, "SELECT set_config('app.audit_retention_purge', 'on', true)"); err != nil {
+		t.Fatalf("set app.audit_retention_purge: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx, "DELETE FROM audit_logs WHERE tenant_id = $1 AND chain_seq = 11", cpTenant); err != nil {
+		t.Fatalf("rag_maintenance guarded audit_logs DELETE failed: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx,
+		`INSERT INTO audit_chain_checkpoints (id, tenant_id, purged_up_to_seq, anchor_hash, purged_count)
+		 VALUES ($1, $2, 11, 'headhash11', 1)`, cpID+"-maint", cpTenant); err != nil {
+		t.Fatalf("rag_maintenance checkpoint INSERT failed: %v", err)
+	}
+	if _, err := cpTx.ExecContext(ctx,
+		"UPDATE audit_chain_heads SET anchor_seq = 11, anchor_hash = 'headhash11' WHERE tenant_id = $1", cpTenant); err != nil {
+		t.Fatalf("rag_maintenance guarded anchor advance failed: %v", err)
 	}
 }

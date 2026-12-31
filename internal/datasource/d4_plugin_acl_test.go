@@ -1101,3 +1101,157 @@ func TestConnectorPluginV2ExplicitDeletesOnTruncatedManifestAndItemCapCursor(t *
 		t.Fatalf("mid-page itemCap must keep truncated page cursor c2: got truncated=%v len=%d nextCursor=%q", manifest.Truncated, len(manifest.Items), manifest.NextCursor)
 	}
 }
+
+type recordingD4IndexWriter struct {
+	indexedVersions []string
+	deletedVersions []string
+}
+
+func (r *recordingD4IndexWriter) IndexChunks(context.Context, string, []ingestion.ChunkDocument) error {
+	return nil
+}
+
+func (r *recordingD4IndexWriter) WriteEmbeddings(context.Context, string, string, []ingestion.EmbeddingRecord) error {
+	return nil
+}
+
+func (r *recordingD4IndexWriter) IndexVersion(_ context.Context, versionID string) error {
+	r.indexedVersions = append(r.indexedVersions, versionID)
+	return nil
+}
+
+func (r *recordingD4IndexWriter) DeleteVersion(_ context.Context, versionID string) error {
+	r.deletedVersions = append(r.deletedVersions, versionID)
+	return nil
+}
+
+// Regression test for NEW-P0-6: transitioning a connector/document between
+// source_acl_enforced=false and source_acl_enforced=true (and modifying
+// document_source_acls grants) MUST refresh the external search index writer
+// (OpenSearch) so restricted documents never fail open or lock out permanently.
+func TestSourceACLTransitionsRefreshExternalSearchIndex(t *testing.T) {
+	ctx := context.Background()
+	db, svc, _ := setupD4TestEnv(t)
+	idxWriter := &recordingD4IndexWriter{}
+	svc.ingestion.SetIndexWriter(idxWriter)
+
+	var aclPhase atomic.Int32
+	aclPhase.Store(1)
+	pluginServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/manifest":
+			w.Header().Set("Content-Type", "application/json")
+			acl := &SourceACL{Departments: []string{"oa:risk-dept"}}
+			if aclPhase.Load() == 2 {
+				acl = &SourceACL{Groups: []string{"ext-audit-grp"}}
+			}
+			_ = json.NewEncoder(w).Encode(pluginV2ManifestResponse{
+				Items: []ManifestItem{
+					{
+						ExternalID: "doc-acl-sync-1",
+						Path:       "policy.md",
+						Version:    "v1",
+						ACL:        acl,
+					},
+				},
+			})
+		case "/v2/fetch":
+			w.Header().Set("Content-Type", "text/markdown")
+			_, _ = w.Write([]byte("confidential policy text"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer pluginServer.Close()
+
+	const pluginType = "v2_acl_index_sync"
+	defer UnregisterConnectorType(pluginType)
+	manifestJSON, _ := json.Marshal(PluginManifest{
+		SchemaVersion:     pluginSchemaVersionV2,
+		Type:              pluginType,
+		DisplayName:       "V2 ACL Index Sync",
+		Endpoint:          pluginServer.URL,
+		SupportsSourceACL: true,
+	})
+	if _, err := LoadExternalPlugins(PluginLoadOptions{PluginsJSON: string(manifestJSON)}); err != nil {
+		t.Fatalf("LoadExternalPlugins: %v", err)
+	}
+
+	owner := authz.Principal{SubjectID: "u-owner", TenantID: "t1", CredentialType: "session"}
+	// 1. Start in knowledge_base mode (source_acl_enforced = false).
+	conn, err := svc.Connectors().Create(ctx, owner, "kb1", CreateConnectorInput{
+		Name:   "ACL Index Sync",
+		Type:   pluginType,
+		Config: ConnectorConfig{ACLMode: ACLModeKnowledgeBase, MaxItemsPerRun: 50},
+	})
+	if err != nil {
+		t.Fatalf("Create connector: %v", err)
+	}
+	run1, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 1: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run1.ID}); err != nil {
+		t.Fatalf("ProcessSync 1: %v", err)
+	}
+	// Mark synced document & version as live EVIDENCE_READY (simulating completed pipeline).
+	var item models.ConnectorItem
+	if err := db.Where("connector_id = ? AND external_id = ?", conn.ID, "doc-acl-sync-1").First(&item).Error; err != nil {
+		t.Fatalf("load connector item: %v", err)
+	}
+	docID := *item.DocumentID
+	verID := *item.DocumentVersionID
+	if err := db.Model(&models.Document{}).Where("id = ?", docID).Updates(map[string]any{
+		"status": ingestion.StatusEvidenceReady, "latest_version_id": verID,
+	}).Error; err != nil {
+		t.Fatalf("mark doc ready: %v", err)
+	}
+	if err := db.Model(&models.DocumentVersion{}).Where("id = ?", verID).Update("status", ingestion.StatusEvidenceReady).Error; err != nil {
+		t.Fatalf("mark ver ready: %v", err)
+	}
+	idxWriter.indexedVersions = nil
+
+	// 2. Switch connector to source_item_acl and re-sync: source_acl_enforced flips
+	// false -> true on an existing EVIDENCE_READY doc -> MUST re-index OpenSearch!
+	cfgSource := conn.Config
+	cfgSource.ACLMode = ACLModeSourceItemACL
+	if _, err := svc.Connectors().Update(ctx, owner, conn.ID, UpdateConnectorInput{Config: &cfgSource}); err != nil {
+		t.Fatalf("Update connector to source_item_acl: %v", err)
+	}
+	run2, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 2: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run2.ID}); err != nil {
+		t.Fatalf("ProcessSync 2: %v", err)
+	}
+	if len(idxWriter.indexedVersions) == 0 || idxWriter.indexedVersions[len(idxWriter.indexedVersions)-1] != verID {
+		t.Fatalf("false->true source_acl_enforced did not trigger external index sync for %s: got %v", verID, idxWriter.indexedVersions)
+	}
+
+	// 3. ACL-only grant change (risk-dept -> audit-grp) -> MUST re-index OpenSearch!
+	idxWriter.indexedVersions = nil
+	aclPhase.Store(2)
+	run3, err := svc.Runs().TriggerSync(ctx, owner, conn.ID)
+	if err != nil {
+		t.Fatalf("TriggerSync 3: %v", err)
+	}
+	if err := svc.ProcessSync(ctx, SyncTask{TenantID: "t1", ConnectorID: conn.ID, SyncRunID: run3.ID}); err != nil {
+		t.Fatalf("ProcessSync 3: %v", err)
+	}
+	if len(idxWriter.indexedVersions) == 0 || idxWriter.indexedVersions[len(idxWriter.indexedVersions)-1] != verID {
+		t.Fatalf("ACL-only update did not trigger external index sync for %s: got %v", verID, idxWriter.indexedVersions)
+	}
+
+	// 4. Switch connector back to knowledge_base (source_acl_enforced true -> false)
+	// -> ConnectorManager.Update MUST re-index OpenSearch so doc is not permanently hidden!
+	idxWriter.indexedVersions = nil
+	cfgKB := cfgSource
+	cfgKB.ACLMode = ACLModeKnowledgeBase
+	if _, err := svc.Connectors().Update(ctx, owner, conn.ID, UpdateConnectorInput{Config: &cfgKB}); err != nil {
+		t.Fatalf("Update connector back to knowledge_base: %v", err)
+	}
+	if len(idxWriter.indexedVersions) == 0 || idxWriter.indexedVersions[len(idxWriter.indexedVersions)-1] != verID {
+		t.Fatalf("true->false source_acl_enforced did not trigger external index sync for %s: got %v", verID, idxWriter.indexedVersions)
+	}
+}

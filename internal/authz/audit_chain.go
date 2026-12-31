@@ -147,6 +147,10 @@ type auditChainSnapshotStore interface {
 	InAuditVerifySnapshot(ctx context.Context, tenantID string, fn func(snapCtx context.Context) error) error
 }
 
+type auditChainCheckpointStore interface {
+	FindAnchorCheckpoint(ctx context.Context, tenantID string, purgedUpTo int64) (models.AuditChainCheckpoint, bool, error)
+}
+
 // VerifyAuditChain verifies the tamper-evident hash chain for principal's
 // tenant in O(n) time and O(1) memory using keyset pagination inside a single
 // REPEATABLE READ read-only transaction on PostgreSQL so concurrent retention
@@ -214,13 +218,34 @@ func (s *Service) VerifyAuditChain(ctx context.Context, principal Principal) (Au
 			result.Valid = false
 			result.BrokenAtSeq = head.AnchorSeq
 			result.BrokenReason = "invalid_chain_head_bounds"
+		} else if head.LastSeq > 0 && head.AnchorSeq == head.LastSeq && head.AnchorHash != head.LastHash {
+			result.Valid = false
+			result.BrokenAtSeq = head.LastSeq
+			result.BrokenReason = "anchor_head_hash_mismatch"
 		} else {
+			if head.AnchorSeq > 0 {
+				if cpStore, ok := s.auditStore.(auditChainCheckpointStore); ok {
+					cp, found, cpErr := cpStore.FindAnchorCheckpoint(readCtx, principal.TenantID, head.AnchorSeq)
+					if cpErr != nil {
+						return cpErr
+					}
+					if !found {
+						result.Valid = false
+						result.BrokenAtSeq = head.AnchorSeq
+						result.BrokenReason = "missing_anchor_checkpoint"
+					} else if cp.AnchorHash != head.AnchorHash {
+						result.Valid = false
+						result.BrokenAtSeq = head.AnchorSeq
+						result.BrokenReason = "anchor_checkpoint_hash_mismatch"
+					}
+				}
+			}
 			// Cap verification at the snapshot head.LastSeq so concurrent audit
 			// writes committed during scanning never trigger false tamper alerts.
 			// Enforce monotonic keyed-hash policy: once a keyed HMAC row appears,
 			// any subsequent unkeyed row is rejected as an algorithm downgrade.
 			seenKeyed := false
-			for cursor < head.LastSeq {
+			for result.Valid && cursor < head.LastSeq {
 				remaining := head.LastSeq - cursor
 				batchLimit := auditVerifyBatchSize
 				if remaining < int64(batchLimit) {

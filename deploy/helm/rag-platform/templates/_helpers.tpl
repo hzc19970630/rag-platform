@@ -79,6 +79,55 @@ ServiceAccount name.
 {{- end -}}
 
 {{/*
+Whether migrate/seed Jobs run during pre-install (external DB + pre-existing Secret).
+When secrets.create=true (without existingSecret) or bundledDependencies.enabled=true,
+chart resources must exist before migrate/seed Jobs run, so pre-install hooks are skipped.
+*/}}
+{{- define "rag-platform.hooksUsePreInstall" -}}
+{{- if and (not .Values.bundledDependencies.enabled) (not (and .Values.secrets.create (not .Values.secrets.existingSecret))) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+ServiceAccount name used by migrate/seed Helm hook Jobs.
+When serviceAccount.create=true and hooks run during pre-install, the main release
+ServiceAccount does not exist yet; bind to a dedicated pre-install hook ServiceAccount
+so fresh `helm install` never deadlocks waiting on a missing ServiceAccount.
+*/}}
+{{- define "rag-platform.hookServiceAccountName" -}}
+{{- if and .Values.serviceAccount.create (eq (include "rag-platform.hooksUsePreInstall" .) "true") -}}
+{{- printf "%s-hook" (include "rag-platform.fullname" . | trunc 58 | trimSuffix "-") -}}
+{{- else -}}
+{{- include "rag-platform.serviceAccountName" . -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Whether api/worker Deployments should run the idempotent wait-db-migrate initContainer
+so Pods never start against an unmigrated schema when migrate cannot run in pre-install
+(bundledDependencies.enabled=true or chart-managed secrets.create=true).
+*/}}
+{{- define "rag-platform.needsInitMigrate" -}}
+{{- if and (or .Values.hooks.migrate.enabled .Values.hooks.seed.enabled) (or .Values.bundledDependencies.enabled (and .Values.secrets.create (not .Values.secrets.existingSecret))) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/*
+Shell command executed by wait-db-migrate initContainer, respecting hooks.migrate/seed toggles.
+*/}}
+{{- define "rag-platform.initMigrateCommand" -}}
+{{- if and .Values.hooks.migrate.enabled .Values.hooks.seed.enabled -}}
+/usr/local/bin/migrate && /usr/local/bin/seed
+{{- else if .Values.hooks.migrate.enabled -}}
+/usr/local/bin/migrate
+{{- else if .Values.hooks.seed.enabled -}}
+/usr/local/bin/seed
+{{- end -}}
+{{- end -}}
+
+{{/*
 Resolve a container image reference supporting global.imageRegistry and @sha256 digest pinning.
 */}}
 {{- define "rag-platform.image" -}}

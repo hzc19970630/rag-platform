@@ -377,14 +377,57 @@ func probeTCPAddrs(addrs []string) string {
 	return lastStatus
 }
 
+// extractProbeTarget normalizes bare host:port values, standard URLs, and gRPC
+// resolver target strings (such as dns:///host:port, dns://authority/host:port,
+// dns:host:port, passthrough:///host:port, passthrough:host:port, and
+// ipv4:/ipv6: endpoints) into a TCP dial target. An empty return value for a
+// non-empty input indicates an invalid target.
+func extractProbeTarget(raw string) string {
+	address := strings.TrimSpace(raw)
+	if address == "" {
+		return ""
+	}
+	lower := strings.ToLower(address)
+	switch {
+	case strings.HasPrefix(lower, "dns://"):
+		rest := address[len("dns://"):]
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			// In gRPC dns://[authority]/endpoint syntax, a missing slash after
+			// authority leaves no service endpoint (the segment is only the DNS
+			// authority, never the target host).
+			return ""
+		}
+		return strings.Trim(strings.TrimSpace(rest[slash+1:]), "/")
+	case strings.HasPrefix(lower, "dns:"):
+		return strings.Trim(strings.TrimSpace(address[len("dns:"):]), "/")
+	case strings.HasPrefix(lower, "passthrough://"):
+		rest := address[len("passthrough://"):]
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			return ""
+		}
+		return strings.Trim(strings.TrimSpace(rest[slash+1:]), "/")
+	case strings.HasPrefix(lower, "passthrough:"):
+		return strings.Trim(strings.TrimSpace(address[len("passthrough:"):]), "/")
+	case strings.HasPrefix(lower, "ipv4:"):
+		return strings.TrimSpace(address[len("ipv4:"):])
+	case strings.HasPrefix(lower, "ipv6:"):
+		return strings.TrimSpace(address[len("ipv6:"):])
+	}
+	if parsed, err := url.Parse(address); err == nil && parsed.Host != "" {
+		return parsed.Host
+	}
+	return address
+}
+
 func probeTCP(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return "not_configured"
 	}
-
-	address := raw
-	if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
-		address = parsed.Host
+	address := extractProbeTarget(raw)
+	if address == "" {
+		return "invalid_address"
 	}
 	if strings.Contains(address, ",") {
 		return probeTCPAddrs(strings.Split(address, ","))

@@ -227,3 +227,59 @@ func TestAuditChainRejectsAlgorithmDowngrade(t *testing.T) {
 		t.Fatalf("expected monotonic alg_downgrade_rejected at seq %d, got %+v", downgraded.ChainSeq, downgradeRes)
 	}
 }
+
+// Regression test for NEW-P0-3: advancing audit_chain_heads.anchor_seq without
+// an immutable matching audit_chain_checkpoints row (or with a mismatched hash)
+// MUST fail VerifyAuditChain closed and MUST NOT emit a HeadSignature.
+func TestVerifyAuditChainRejectsForgedOrMismatchedAnchorCheckpoint(t *testing.T) {
+	db, svc := openAuditChainTestDB(t)
+	ctx := context.Background()
+	owner := Principal{TenantID: "t-a", SubjectID: "u-owner", CredentialType: "session"}
+
+	for i := 0; i < 3; i++ {
+		if err := db.Create(&models.AuditLog{
+			TenantID: "t-a", ActorID: "u-owner", Action: "write", ResourceType: "document", ResourceID: "doc-1", Allowed: true, Reason: "ok",
+		}).Error; err != nil {
+			t.Fatalf("create audit %d: %v", i, err)
+		}
+	}
+	var head models.AuditChainHead
+	if err := db.First(&head, "tenant_id = ?", "t-a").Error; err != nil {
+		t.Fatalf("load head: %v", err)
+	}
+
+	// 1. Forged anchor_seq = last_seq with NO matching audit_chain_checkpoints row.
+	if err := db.Model(&models.AuditChainHead{}).Where("tenant_id = ?", "t-a").
+		Updates(map[string]any{"anchor_seq": head.LastSeq, "anchor_hash": head.LastHash}).Error; err != nil {
+		t.Fatalf("forge head anchor: %v", err)
+	}
+	missingRes, err := svc.VerifyAuditChain(ctx, owner)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain missing checkpoint: %v", err)
+	}
+	if missingRes.Valid || missingRes.BrokenAtSeq != head.LastSeq || missingRes.BrokenReason != "missing_anchor_checkpoint" {
+		t.Fatalf("expected missing_anchor_checkpoint at seq %d, got %+v", head.LastSeq, missingRes)
+	}
+	if missingRes.HeadSignature != "" {
+		t.Fatalf("forged chain must not receive HeadSignature, got %q", missingRes.HeadSignature)
+	}
+
+	// 2. Checkpoint exists for anchor_seq, but its anchor_hash disagrees with head.AnchorHash.
+	if err := db.Create(&models.AuditChainCheckpoint{
+		ID: "acp-mismatch-1", TenantID: "t-a", PurgedUpTo: head.LastSeq,
+		AnchorHash: "0000000000000000000000000000000000000000000000000000000000000000", PurgedCount: head.LastSeq,
+		CreatedAt: time.Now().UTC(),
+	}).Error; err != nil {
+		t.Fatalf("seed mismatched checkpoint: %v", err)
+	}
+	mismatchRes, err := svc.VerifyAuditChain(ctx, owner)
+	if err != nil {
+		t.Fatalf("VerifyAuditChain mismatched checkpoint: %v", err)
+	}
+	if mismatchRes.Valid || mismatchRes.BrokenAtSeq != head.LastSeq || mismatchRes.BrokenReason != "anchor_checkpoint_hash_mismatch" {
+		t.Fatalf("expected anchor_checkpoint_hash_mismatch at seq %d, got %+v", head.LastSeq, mismatchRes)
+	}
+	if mismatchRes.HeadSignature != "" {
+		t.Fatalf("mismatched checkpoint chain must not receive HeadSignature, got %q", mismatchRes.HeadSignature)
+	}
+}

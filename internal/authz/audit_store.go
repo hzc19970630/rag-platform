@@ -25,7 +25,8 @@ func NewPostgresAuditStore(db *gorm.DB) *PostgresAuditStore {
 }
 
 // SetMaintenanceDB configures the BYPASSRLS handle used for cross-tenant
-// retention discovery while per-tenant purge transactions stay on db.
+// retention discovery and per-tenant retention purge transactions (required by
+// migrations 0066/0068 in TENANT_RLS_MODE=enforce).
 func (s *PostgresAuditStore) SetMaintenanceDB(db *gorm.DB) {
 	if s != nil {
 		s.maintenanceDB = db
@@ -104,9 +105,10 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 	if limit <= 0 {
 		return 0, nil
 	}
+	maint := s.maintDB()
 	cutoff := before.UTC()
 	var tenantIDs []string
-	if err := tenantdb.Unscoped(s.maintDB().WithContext(ctx), "retention: list tenants with expired audit logs").
+	if err := tenantdb.Unscoped(maint.WithContext(ctx), "retention: list tenants with expired audit logs").
 		Model(&models.AuditLog{}).
 		Distinct("tenant_id").
 		Where("created_at < ?", cutoff).
@@ -118,9 +120,9 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 		return 0, nil
 	}
 
-	hasHeads := s.db.Migrator().HasTable(&models.AuditChainHead{})
-	hasCheckpoints := s.db.Migrator().HasTable(&models.AuditChainCheckpoint{})
-	hasLegalHolds := s.db.Migrator().HasTable(&models.LegalHold{})
+	hasHeads := maint.Migrator().HasTable(&models.AuditChainHead{})
+	hasCheckpoints := maint.Migrator().HasTable(&models.AuditChainCheckpoint{})
+	hasLegalHolds := maint.Migrator().HasTable(&models.LegalHold{})
 	nowUTC := time.Now().UTC()
 	remaining := limit
 	var deleted int64
@@ -130,7 +132,10 @@ func (s *PostgresAuditStore) Purge(ctx context.Context, before time.Time, limit 
 			break
 		}
 		var tenantDeleted int64
-		if err := tenantdb.InTx(ctx, s.db, tenantID, func(tx *gorm.DB) error {
+		// Run the per-tenant purge transaction on maintDB (rag_maintenance with
+		// BYPASSRLS) while still setting app.tenant_id and MustScoped so
+		// migrations 0066/0068 accept the retention purge guard in enforce mode.
+		if err := tenantdb.InTx(ctx, maint, tenantID, func(tx *gorm.DB) error {
 			if tx.Dialector != nil && tx.Dialector.Name() == "postgres" {
 				if err := tx.Exec("SELECT set_config('app.audit_retention_purge', 'on', true)").Error; err != nil {
 					return fmt.Errorf("set audit retention purge guard: %w", err)
@@ -341,6 +346,21 @@ func (s *PostgresAuditStore) LoadChainHead(ctx context.Context, tenantID string)
 		return models.AuditChainHead{}, false, fmt.Errorf("load audit chain head: %w", err)
 	}
 	return head, true, nil
+}
+
+func (s *PostgresAuditStore) FindAnchorCheckpoint(ctx context.Context, tenantID string, purgedUpTo int64) (models.AuditChainCheckpoint, bool, error) {
+	var cp models.AuditChainCheckpoint
+	err := tenantdb.MustScoped(s.db.WithContext(ctx), tenantID).
+		Where("purged_up_to_seq = ?", purgedUpTo).
+		Order("created_at DESC, id DESC").
+		First(&cp).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return models.AuditChainCheckpoint{}, false, nil
+	}
+	if err != nil {
+		return models.AuditChainCheckpoint{}, false, fmt.Errorf("load audit chain checkpoint: %w", err)
+	}
+	return cp, true, nil
 }
 
 func (s *PostgresAuditStore) UpdateChainVerification(ctx context.Context, tenantID string, verifiedSeq int64, verifiedAt time.Time, valid bool) error {

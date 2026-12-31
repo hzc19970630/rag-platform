@@ -557,6 +557,12 @@ func (w *Worker) syncItemACLOnly(ctx context.Context, exec *syncExecution, mappi
 	}
 	if changed {
 		exec.aclChanged = true
+		// NEW-P0-6: Refresh external search indexes (OpenSearch) so
+		// source_acl_enforced and allowed_principals stay strictly consistent
+		// with PostgreSQL after ACL-only sync updates.
+		if w.ingestion != nil && mapping.DocumentID != nil && *mapping.DocumentID != "" {
+			w.ingestion.SyncDocumentIndex(ctx, exec.connector.TenantID, *mapping.DocumentID)
+		}
 	}
 	mapping.ACLHash = aclHash
 	if remoteVersion != "" {
@@ -661,6 +667,12 @@ func (w *Worker) persistSyncedMapping(ctx context.Context, exec *syncExecution, 
 	}
 	if aclChanged {
 		exec.aclChanged = true
+		// NEW-P0-6: Refresh external search indexes (OpenSearch) after
+		// persistSyncedMapping commits source_acl_enforced / document_source_acls
+		// changes so live EVIDENCE_READY documents never serve stale ACL flags.
+		if w.ingestion != nil && documentID != "" {
+			w.ingestion.SyncDocumentIndex(ctx, exec.connector.TenantID, documentID)
+		}
 	}
 	stored := row
 	mappings[item.ExternalID] = &stored
@@ -777,16 +789,26 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			return errSyncCancelled
 		}
 		itemNow := time.Now().UTC()
-		var sourceACLDeleted bool
+		var (
+			sourceACLDeleted bool
+			tombstonedDoc    *models.Document
+			blockedHold      *ingestion.LegalHoldMatch
+		)
 		// The document soft-delete, source ACL cleanup, and mapping transition
 		// share one tenant-scoped transaction: a crash can leave neither or
 		// both, never a tombstoned document with an ACTIVE mapping or stale
-		// source ACL rows.
+		// source ACL rows. External index deletion and blocked-deletion audit
+		// logging run strictly AFTER InTx exits so rollback never split-brains
+		// OpenSearch or deadlocks a saturated DB connection pool.
 		err := tenantdb.InTx(ctx, w.db, exec.connector.TenantID, func(tx *gorm.DB) error {
+			tombstonedDoc = nil
+			blockedHold = nil
+			sourceACLDeleted = false
 			if mapping.DocumentID != nil && *mapping.DocumentID != "" {
-				txCtx := tenantdb.WithTx(ctx, tx)
-				if err := w.ingestion.TombstoneExternal(txCtx, exec.connector.TenantID, *mapping.DocumentID, exec.connector.CreatedBy); err != nil && !errors.Is(err, apperror.ErrNotFound) {
-					return fmt.Errorf("tombstone document for %q: %w", mapping.ExternalID, err)
+				var tombErr error
+				tombstonedDoc, blockedHold, tombErr = w.ingestion.TombstoneExternalTx(tx, ctx, exec.connector.TenantID, *mapping.DocumentID, exec.connector.CreatedBy)
+				if tombErr != nil && !errors.Is(tombErr, apperror.ErrNotFound) {
+					return fmt.Errorf("tombstone document for %q: %w", mapping.ExternalID, tombErr)
 				}
 				if hasSourceACLTable {
 					del := tenantdb.MustScoped(tx, exec.connector.TenantID).
@@ -810,6 +832,18 @@ func (w *Worker) reconcileTombstones(ctx context.Context, exec *syncExecution, m
 			nextCounters.deleted++
 			return w.saveProgressTx(tx, exec.connector.TenantID, exec.run.ID, exec.run.Attempts, exec.state, nextCounters, exec.summary)
 		})
+		if err != nil && blockedHold != nil && tombstonedDoc != nil {
+			w.ingestion.RecordLegalHoldBlocked(ctx, *tombstonedDoc, blockedHold, exec.connector.CreatedBy, "delete", "", "", "", "connector")
+		}
+		if err == nil && tombstonedDoc != nil {
+			if finErr := w.ingestion.FinalizeTombstone(ctx, tombstonedDoc); finErr != nil {
+				slog.Warn("datasource finalize tombstone failed",
+					"tenant_id", exec.connector.TenantID,
+					"connector_id", exec.connector.ID,
+					"document_id", tombstonedDoc.ID,
+					"error", finErr)
+			}
+		}
 		if err != nil {
 			if errors.Is(err, errSyncLeaseLost) {
 				return err
